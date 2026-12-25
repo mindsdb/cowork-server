@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
@@ -199,6 +200,23 @@ def forget_for_call(scope: Any = None) -> None:
         _call_cache.clear()
     else:
         _call_cache.pop(_person(scope), None)
+
+
+async def screen_allowed(scope: Any) -> bool:
+    """Whether this person's screen may be read for voice (the step loop's
+    element tables and pictures, the frontmost window, look_at_screen): on
+    the desktop, with ``computer_control_enabled``, a registered helper
+    bridge and the organization's switch on. ZDR is the caller's own check.
+    Never raises."""
+    from cowork.common.settings.user_settings import get_user_settings
+    from cowork.db.units import run_on_unit_threads
+
+    try:
+        user = await run_on_unit_threads(partial(get_user_settings, scope))
+        return unavailable_reason(user, agent=False) is None and not await organization_off()
+    except Exception:
+        logger.warning("computer: couldn't tell whether the screen may be read", exc_info=True)
+        return False
 
 
 def attached_decisions_model(user_settings: "UserSettings", *, zdr: ZdrState | None) -> Literal["mindshub", "own"] | None:

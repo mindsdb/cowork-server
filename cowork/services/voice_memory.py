@@ -630,6 +630,23 @@ def _keep(task: asyncio.Task) -> None:
     task.add_done_callback(_background.discard)
 
 
+def learn_from(scope: Any, access: tool_router.Access, action: Action, write: LessonWriter) -> None:
+    """Consider *action* for a lesson in the background, when the person's
+    settings let voice memory learn. Never raises, never waits."""
+
+    async def run() -> None:
+        try:
+            gate = await _settings(gate_for, scope)
+            if not gate.learn:
+                return
+            root = await _store(partial(memory_root, scope), scope)
+            await consider_lesson(access, root, action, write, scope)
+        except Exception:
+            logger.info("voice memory: no lesson", extra={"event": "voice_lesson_failed"}, exc_info=True)
+
+    _keep(asyncio.create_task(run()))
+
+
 class VoiceMemory:
     """One round's memory: started beside the round's decision, read by its LLM call."""
 

@@ -1,9 +1,14 @@
-"""The voice call's decisions as tool lists for the tool router (ENG-5770), built here from the state
-(``tools_for``), so they live in one place:
+"""The voice call's decisions as tool lists for the tool router (ENG-5770).
 
-* ``voice_step``: the next step on the front window (v1's step, which voice v2's plan asks). State:
-  ``step_state``'s shape; the tools take their control ids from ``controls`` and their input names from ``inputs``.
-* ``voice_route``: which of the voice operator's own tools a request needs (``route_state``).
+The client asks both through ``POST /api/v1/decide`` by purpose, with only
+the state; the tools are built here from that state (``tools_for``), so they
+live in one place:
+
+* ``voice_intent``: what the person's latest words mean for the running
+  computer task (ARCHITECTURE.md section 4). State: ``intent_state``'s shape.
+* ``voice_step``: the executor's next step on the front window (section 5).
+  State: ``step_state``'s shape; the tools take their control ids from
+  ``controls`` and their input names from ``inputs``.
 
 The eval (evals/voice_agent) builds the same states and asks the same way.
 """
@@ -17,21 +22,28 @@ from typing import Any
 
 from cowork.services import computer_platform
 from cowork.services.computer_platform import DARWIN, WIN32
-from cowork.services.tool_router import ToolSchemaError
+from cowork.services.tool_router import NO_TOOL, ToolSchemaError
 
 logger = logging.getLogger(__name__)
 
+VOICE_INTENT = "voice_intent"
 VOICE_STEP = "voice_step"
+#: What /decide asks by name; the tools are built here from the state.
+PURPOSES = frozenset({VOICE_INTENT, VOICE_STEP})
 #: The server's own question on each voice request, before the operator's LLM
 #: (``voice_operator.run_round``): which of the operator's own tools it needs.
-#: Its tools are the operator's, gated by capability.
+#: Not a /decide purpose: its tools are the operator's, gated by capability.
 VOICE_ROUTE = "voice_route"
-#: Each purpose's threshold, unless the request says: a step below 0.6 is
-#: re-asked with a frame (phase 2) or handed back.
-THRESHOLDS = {VOICE_STEP: 0.6, VOICE_ROUTE: 0.85}
+#: Each purpose's threshold, unless the request says: the intent acts with no
+#: model to second-guess it; a step below 0.6 is re-asked with a frame
+#: (phase 2) or handed back.
+THRESHOLDS = {VOICE_INTENT: 0.85, VOICE_STEP: 0.6, VOICE_ROUTE: 0.85}
 #: Thresholds measured for a model family (evals/voice_agent/RESULTS.md),
 #: chosen on the eval's dev split, over THRESHOLDS:
-#: - Jev step 0.7 (Jev rounds its probabilities to 2 decimals): 90.1% right on 71.7% of dev (held-out 89.6% on 67.6%);
+#: - d1.3 / d1.3-ultra intent 0.7: every dev case it decided was right, 93-95% decided.
+#: - Jev (jev-1.13.0) intent 0.6: 98.9% right on 90.9% of dev (held-out 100% on 93%);
+#:   Jev rounds its probabilities to 2 decimals.
+#: - Jev step 0.7: 90.1% right on 71.7% of dev (held-out 89.6% on 67.6%);
 #:   on the re-ranked recording 90.9% on 78.0% (held-out 89.4% on 65.3%).
 #: - d1.3-ultra step 0.65 (re-ranked recording): the lowest dev threshold at
 #:   90% (91.3% on 81.1%); held-out 91.1% on 77.8%, where 0.6 gave 89.7%.
@@ -49,6 +61,8 @@ MODEL_THRESHOLDS = {
     ("d1.3-ultra", VOICE_ROUTE): 0.7,
     ("d1.3", VOICE_ROUTE): 0.6,
     ("jev", VOICE_ROUTE): 0.85,
+    ("d1.3", VOICE_INTENT): 0.7,
+    ("jev", VOICE_INTENT): 0.6,
     ("jev", VOICE_STEP): 0.7,
 }
 
@@ -69,9 +83,118 @@ def _tool(name: str, description: str, properties: dict[str, Any] | None = None,
     }
 
 
-#: The most of the task's state the route reads, serialized.
+# ── intent ───────────────────────────────────────────────────────────────
+
+ANSWER_QUESTION = "answer_question"
+APPEND_TO_OBJECTIVE = "append_to_objective"
+UPDATE_OBJECTIVE = "update_objective"
+NEW_OBJECTIVE = "new_objective"
+STOP_TASK = "stop_task"
+SWITCH_TO = "switch_to"
+CONFIRM = "confirm"
+END_CALL = "end_call"
+#: The router's own "nothing fits": chit-chat, which the voice answers itself.
+NONE = NO_TOOL
+
+INTENT_TOOLS: list[dict] = [
+    _tool(
+        ANSWER_QUESTION,
+        "The person asks the assistant about the running computer task: how it is going, what it is doing or "
+        "waiting for, what it found or typed. A question, not a yes or no to a confirmation; nothing changes.",
+    ),
+    _tool(
+        APPEND_TO_OBJECTIVE,
+        "The person adds a detail to the running task while keeping its aim and its target: one more item, a "
+        "preference, where to put it, how to do it.",
+        {"text": {"type": "string", "description": "The detail to add, in the person's words."}},
+        ["text"],
+    ),
+    _tool(
+        UPDATE_OBJECTIVE,
+        "The person replaces part of what the running task should achieve: a different person, app, date, time, "
+        "place or result instead of the one they asked for (\"instead\", \"not X, Y\", \"actually\").",
+    ),
+    _tool(
+        NEW_OBJECTIVE,
+        "The person asks for something else to be done on the computer, separate from what the running task "
+        "does, even in the same app: open, find, start, write, play or set up something new.",
+        {"text": {"type": "string", "description": "What to achieve, in the person's words."}},
+        ["text"],
+    ),
+    _tool(
+        STOP_TASK,
+        "The person wants the running computer task stopped, cancelled or dropped, while staying in the "
+        "conversation.",
+    ),
+    _tool(
+        SWITCH_TO,
+        "The person wants another app, window or browser tab in front right now, or what was in front before "
+        "(\"switch to Slack\", \"back to Terminal\", \"go back to what I had before\"): only bringing it "
+        "forward, with nothing to do there.",
+        {
+            "app": {"type": "string", "description": "The app, window or tab to bring forward, in the person's words."},
+            "back": {"type": "boolean", "description": (
+                "Whether they ask for what was in front before without naming it (\"go back\", \"the previous "
+                "window\"); false when they name the app."
+            )},
+        },
+        ["back"],
+    ),
+    _tool(
+        CONFIRM,
+        "The task's status is waiting_confirm and the person answers its question: yes, go ahead; or no, don't, "
+        "not yet, hold off.",
+        {"yes": {"type": "boolean", "description": "Whether they said yes, go ahead."}},
+        ["yes"],
+    ),
+    _tool(
+        END_CALL,
+        "The person is ending this voice conversation with the assistant: goodbye, hang up, that's all, we're "
+        "done, stop listening.",
+    ),
+]
+INTENT_NAMES = frozenset(t["function"]["name"] for t in INTENT_TOOLS)
+#: The most of the task's state the intent reads, serialized.
 MAX_TASK_STATE_CHARS = 4_000
+MAX_RECENT_UTTERANCES = 4
 MAX_UTTERANCE_CHARS = 500
+
+
+#: What stop_task adds beside switch_to (ENG-5822): "actually, forget that,
+#: show me my tabs" read as a stop when it is a new goal.
+_STOP_ONLY = ", and asks for nothing else"
+
+
+def intent_tools(*, apps: bool = False) -> list[dict]:
+    """The intent's choices. A client that lists the apps running (*apps*,
+    ENG-5822) also gets switch_to, and a stop_task that asks for nothing
+    else (a new goal may follow dropping the task); one that predates it
+    gets today's choices, word for word."""
+    if not apps:
+        return [t for t in INTENT_TOOLS if t["function"]["name"] != SWITCH_TO]
+    out = []
+    for t in INTENT_TOOLS:
+        if t["function"]["name"] == STOP_TASK:
+            fn = t["function"]
+            t = {**t, "function": {**fn, "description": fn["description"].removesuffix(".") + _STOP_ONLY + "."}}
+        out.append(t)
+    return out
+
+
+def intent_state(*, utterance: str, recent: list[str], task: dict | None, apps: list[str] | None = None) -> dict:
+    """What the intent reads: the latest words, the few before them, the
+    running computer task (the client's TaskState, compact), or that there
+    is none, and the apps running now (*apps*, front first), if listed."""
+    task_text = (
+        json.dumps(task, ensure_ascii=False, separators=(",", ":"))[:MAX_TASK_STATE_CHARS]
+        if task else "No computer task is running."
+    )
+    return {
+        "utterance": utterance[:MAX_UTTERANCE_CHARS],
+        "recent_utterances": [u[:MAX_UTTERANCE_CHARS] for u in recent[-MAX_RECENT_UTTERANCES:]],
+        "task": task_text,
+        **({"apps": list(apps)} if apps else {}),
+    }
 
 
 # ── the executor's step ──────────────────────────────────────────────────
@@ -167,6 +290,9 @@ KEYS = keys_for(DARWIN)
 #: A key's name as the helper's ``press`` takes it (modifiers cmd ctrl alt shift fn).
 _HELPER_KEY = {"opt": "alt"}
 DIRECTIONS = ("up", "down")
+STEP_NAMES = frozenset({
+    CLICK, TYPE, PRESS_KEY, SCROLL, DONE, ASK_PERSON, READ, LIST_TABS, SWITCH_TAB, SWITCH_APP, COPY, PASTE, CLIPBOARD_TEXT,
+})
 #: The apps switch_app offers, at most: the ones the objective points at.
 MAX_SWITCH_APPS = 8
 #: The browsers whose tabs the client lists and switches (the helper reads their tab strip).
@@ -230,6 +356,20 @@ def clean_tabs(value: Any) -> list[dict]:
         if len(out) == MAX_TABS:
             break
     return out
+
+
+def finish_call(name: str, arguments: dict) -> dict:
+    """A decided step's arguments as the client runs them: switch_tab's
+    ``tab`` id becomes ``{window, tab}``."""
+    if name == SWITCH_TAB:
+        window, tab = arguments.get("window"), arguments.get("tab")
+        match = _TAB_ID.match(str(tab or ""))
+        if match is not None:
+            return {"window": int(match.group(1)), "tab": int(match.group(2))}
+        if all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (window, tab)):
+            return {"window": window, "tab": tab}
+        raise ValueError("switch_tab's tab isn't one of the listed tabs")
+    return arguments
 
 
 def switch_targets(objective: str, front: str, apps: list[str] | None) -> list[str]:
@@ -501,7 +641,7 @@ def step_state(
 # The step loop runs on the computer helper's bridge (tests/fixtures/
 # computer_contract): ``POST /observe`` gives the element table (``frame:
 # false`` for the table alone), the step's state is built from it
-# (``step_state_from_observe``), the decisions model picks the step (with the
+# (``step_state_from_observe``), POST /decide picks the step (with the
 # window's picture, ``window: true``, as its frame when it is unsure), and
 # ``act_request`` turns the pick into the bridge's ``POST /act`` body.
 # Control ids are ``c<n>``, ``n`` the table's own.
@@ -726,6 +866,76 @@ def act_request(
     return {"frame_seq": frame.get("seq"), "table_id": elements.get("table_id"), "commands": [command]}
 
 
+#: The most lines of a window a read gets, of each line, and in all
+#: (contract v1.5's ``elements.text``: 250 lines, 300 a line, 6000 in all).
+MAX_READ_LINES = 250
+MAX_READ_LINE_CHARS = 300
+MAX_READ_CHARS = 6_000
+
+
+def _text_lines(elements: dict) -> list[str]:
+    """The helper's ``elements.text.lines`` (static text, never a field's
+    value), each with where it sits, within the read's limits."""
+    text = elements.get("text")
+    raw = text.get("lines") if isinstance(text, dict) else None
+    secure = {
+        str(i.get("value") or "").strip() for i in elements.get("items") or []
+        if isinstance(i, dict) and (i.get("secure") or str(i.get("role") or "").lower() == "securetextfield")
+    } - {""}
+    lines: list[str] = []
+    total = 0
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        said = " ".join(item["text"].split())
+        if not said or said in secure:
+            continue
+        path = " ".join(str(item.get("path") or "").split())
+        line = _field(f"{said} (in {path})" if path else said, MAX_READ_LINE_CHARS)
+        if total + len(line) > MAX_READ_CHARS:
+            break
+        lines.append(line)
+        total += len(line)
+        if len(lines) == MAX_READ_LINES:
+            break
+    return lines
+
+
+def readable_lines(observe: dict | None = None, controls: list[str] | None = None) -> list[str]:
+    """What a window shows, as lines for a read: the helper's text read
+    (``elements.text``, contract v1.5) when it sent one, else its element
+    table (every item with text, in its reading order, never a secure
+    field's), else a step's control lines."""
+    if observe is None:
+        return [_field(c, MAX_READ_LINE_CHARS) for c in (controls or [])][:MAX_READ_LINES]
+    elements = observe.get("elements") if isinstance(observe.get("elements"), dict) else {}
+    if text := _text_lines(elements):
+        return text
+    lines: list[str] = []
+    seen: set[str] = set()
+    total = 0
+    for item in elements.get("items") or []:
+        if not isinstance(item, dict) or item.get("secure") or str(item.get("role") or "").lower() == "securetextfield":
+            continue
+        name, value = str(item.get("name") or "").strip(), str(item.get("value") or "").strip()
+        if not name and not value:
+            continue
+        line = f"{item.get('role') or 'text'} '{name}'" + (f" ({value})" if value and value != name else "")
+        if item.get("path"):
+            line += f" in {item['path']}"
+        line = _field(line, MAX_READ_LINE_CHARS)
+        if line in seen:
+            continue
+        if total + len(line) > MAX_READ_CHARS:
+            break
+        seen.add(line)
+        lines.append(line)
+        total += len(line)
+        if len(lines) == MAX_READ_LINES:
+            break
+    return lines
+
+
 def observe_step_state(state: dict) -> tuple[dict, dict]:
     """A voice_step request's ``{observe, objective, inputs, last_steps, tabs?, apps?}``
     as the step state (``step_state_from_observe``) and the observe answer
@@ -784,6 +994,13 @@ def tools_for(purpose: str, state: Any, *, platform: str = DARWIN) -> list[dict]
     Raises ToolSchemaError on a state that isn't the purpose's shape."""
     if not isinstance(state, dict):
         raise ToolSchemaError(f"a {purpose} state is a JSON object")
+    if purpose == VOICE_INTENT:
+        if not isinstance(state.get("utterance"), str) or not state["utterance"].strip():
+            raise ToolSchemaError("state.utterance is what the person said")
+        _strings(state.get("recent_utterances"), "recent_utterances", most=MAX_RECENT_UTTERANCES * 2, longest=MAX_UTTERANCE_CHARS * 2)
+        if not isinstance(state.get("task", ""), str) or len(state.get("task", "")) > MAX_TASK_STATE_CHARS * 2:
+            raise ToolSchemaError("state.task is the running task's compact state as JSON text")
+        return intent_tools(apps=bool(_apps(state)))
     if purpose == VOICE_STEP:
         if state.get("tabs") is not None and not isinstance(state["tabs"], list):
             raise ToolSchemaError("state.tabs is a list of {window, tab, title, active?}")
@@ -817,6 +1034,16 @@ WORDING: dict[str, dict[str, str]] = {
             "Anything else: small talk, thanks, a question the assistant can answer by itself, a request too "
             "vague to act on without asking them first (such as a new task with no aim), or something none of "
             "these does."
+        ),
+    },
+    VOICE_INTENT: {
+        "instructions": (
+            "The person is on a voice call with an assistant that is running a computer task for them (the "
+            "task). What does the person's latest utterance ask for?"
+        ),
+        "none": (
+            "Small talk, thanks, a reaction, or a question unrelated to the task (general knowledge, the "
+            "assistant itself): nothing about the task or the call changes."
         ),
     },
 }
@@ -866,7 +1093,7 @@ ATTENTION_LEAD = "Attention: "
 
 def model_state(purpose: str, state: dict) -> dict:
     """The state as the decisions model reads it, from the client's
-    (``step_state``'s shape): the step's fields under
+    (``step_state``'s or ``intent_state``'s shape): the step's fields under
     names that say what they are. The client's shape stays the API."""
     if purpose != VOICE_STEP:
         return state
@@ -898,8 +1125,8 @@ MOVES_BETWEEN_APPS = (
 
 def router_options(purpose: str, model: str = "", tools: list[dict] | None = None) -> dict[str, Any]:
     """The tool router's options for *purpose* on *model*: its threshold,
-    ``__tool`` instructions and ``none`` description (as the server and the
-    eval ask it). A step whose *tools* offer switch_app is told that a
+    ``__tool`` instructions and ``none`` description (as ``POST /decide`` and
+    the eval ask it). A step whose *tools* offer switch_app is told that a
     task may move between apps; any other step reads as before."""
     options = {"threshold": threshold_for(purpose, model), **WORDING.get(purpose, {})}
     if purpose == VOICE_STEP and any(t["function"]["name"] == SWITCH_APP for t in tools or ()):

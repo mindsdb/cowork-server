@@ -18,7 +18,13 @@ import pytest
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.runtime_credential import LocalComputerBridge
 from cowork.harnesses.anton_harness import harness
-from cowork.services import computer_platform, voice_apps, voice_consult, voice_operator, voice_tools
+from cowork.services import (
+    computer_platform,
+    voice_apps,
+    voice_consult,
+    voice_operator,
+    voice_tools,
+)
 
 CONTRACT = Path(__file__).parent / "fixtures" / "computer_contract"
 REGISTRATION = json.loads((CONTRACT / "runtime-credential.json").read_text())
@@ -250,6 +256,16 @@ def test_no_platforms_key_deletes_or_closes(platform):
         assert not (len(parts) > 1 and parts[-1] in {"q", "w"}), key
 
 
+def test_the_decide_endpoints_act_checks_the_platforms_keys():
+    """/decide answers a step's /act body only for a key of the registered platform."""
+    from cowork.api.v1.endpoints import decide
+
+    result = type("R", (), {"tool_calls": [{"function": {"name": "press_key", "arguments": '{"key": "ctrl+tab"}'}}]})()
+    assert decide._act(result, _observe(), "win32")["commands"] == [{"op": "press", "keys": ["ctrl", "tab"]}]
+    with pytest.raises(ValueError):
+        decide._act(result, _observe(), "darwin")
+
+
 # ── apps: one table, each computer's own names ────────────────────────────
 
 
@@ -286,6 +302,19 @@ def test_the_voice_sessions_say_nothing_about_a_mac_on_a_pc():
         instructions = voice.session_body("v=0", context=context, mode=mode)["session"]["instructions"]
         assert not MAC_WORDING.search(instructions), mode
     assert not MAC_WORDING.search(voice.VOICE_PROMPT + voice.COMPUTER_PROMPT + voice.COMPUTER_SCREEN)
+
+
+def test_a_terminals_read_is_its_output_lines_first():
+    """Contract v1.7 (ENG-5770): a terminal's output comes first in elements.text, masked by the desktop."""
+    observe = json.loads((CONTRACT / "observe-terminal.json").read_text())
+    lines = voice_tools.readable_lines(observe)
+    assert lines[:4] == [
+        "$ cat card.txt (in terminal)", "name: Ada Lovelace (in terminal)",
+        "email: ada@example.com (in terminal)", "company: Acme (in terminal)",
+    ]
+    assert "$ export OPENAI_API_KEY=[redacted] (in terminal)" in lines
+    state = voice_tools.step_state_from_observe(objective="read the card", observe=observe, inputs=[], steps=[])
+    assert state["app"] == "Terminal"
 
 
 def test_the_front_apps_other_windows_reach_the_step_and_a_mac_may_cycle_to_them():
