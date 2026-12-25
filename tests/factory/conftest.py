@@ -36,7 +36,7 @@ from sqlmodel import Session, SQLModel
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import connection_rules, launches, lineage, relaunch, write_path
+from cowork.factory import caller, connection_rules, launches, lineage, relaunch, write_path
 from cowork.factory.library_contracts import NameFolding
 from cowork.factory.models import FactoryWorkItemRow
 from cowork.factory.shared_context import SharedContextWrite, save_shared_context
@@ -79,6 +79,26 @@ def loopback_server():
 @pytest.fixture(autouse=True)
 def rules_on(monkeypatch):
     monkeypatch.setattr(connection_rules, "rules_enabled", True)
+
+
+_organization_id = caller.organization_id
+_work_for_organization = write_path.work_for_organization
+
+
+@pytest.fixture(autouse=True)
+def test_organization(monkeypatch):
+    """Outside org mode, give the Factory's transactions on PostgreSQL ``TEST_ORGANIZATION``, in the test's own
+    threads too, and give it to a session of cowork's own that reaches the Factory's rows. In org mode a test gets
+    no default, as the server doesn't, since one would hide product code that lost its caller."""
+    def organization_or_default() -> str:
+        return _organization_id() if caller.in_org_mode() else postgres_databases.TEST_ORGANIZATION
+
+    def work_for_organization_or_default(*, session: Session, org_id: str | None) -> None:
+        default = None if caller.in_org_mode() else postgres_databases.TEST_ORGANIZATION
+        _work_for_organization(session=session, org_id=org_id or default)
+
+    monkeypatch.setattr(caller, "organization_id", organization_or_default)
+    monkeypatch.setattr(write_path, "work_for_organization", work_for_organization_or_default)
 
 
 #: The go check's budget in these tests, in seconds, for a go (``launches.use_go``) and a relaunch

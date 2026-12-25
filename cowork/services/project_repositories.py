@@ -388,6 +388,7 @@ class ProjectRepositoryService:
         if previous == selected_linear_connection(connections):
             return
         if self.session.has_table(FactoryProjectLinearTeam):
+            self.session.reach_factory_rows()
             team = self.session.get(FactoryProjectLinearTeam, project.id)
             if team:
                 self.session.delete(team)

@@ -18,7 +18,8 @@ from cowork.factory.contract import (
 from cowork.factory.coordinator import FactoryCoordinator, read_coordinator
 from cowork.factory.coordinator_lifecycle import CoordinatorChanged, LifecycleAction, act
 from cowork.factory.stop_commands import StopBatch
-from cowork.factory.environment import factory_owner_user_id, require_signed_in_owner
+from cowork.factory.caller import in_org_mode
+from cowork.factory.environment import factory_owner_user_id, require_factory_owner, require_signed_in_owner
 from cowork.factory.first_start import FactoryFirstStart, FactoryLaunchOpening
 from cowork.factory.launch_routes import LaunchRoute
 from cowork.factory.model_menu import FactoryModelMenu, record_model_menu
@@ -42,6 +43,9 @@ router = APIRouter(route_class=LaunchRoute)
 
 
 def start_owner(*, request: Request) -> str:
+    if in_org_mode():
+        # The gate proved who calls, and no desktop window is there to prove anything more.
+        return require_factory_owner()
     # WindowProof is optional on public servers without a launch hand-off.
     # Creating a Factory launch always needs a verified window and account.
     if app_secret.held_handoff() is None:

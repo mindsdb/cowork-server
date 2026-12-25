@@ -43,8 +43,10 @@ def _append(*, store):
 
 
 async def test_cursor_survives_restart_and_out_of_order_retries(store):
+    seq = _append(store=store)
+    # Read after the first write, which makes an organization's stream on PostgreSQL.
     epoch = stream_position(db_uri=store.db_uri).epoch
-    first = {"epoch": epoch, "last_notified_seq": _append(store=store)}
+    first = {"epoch": epoch, "last_notified_seq": seq}
     second = {"epoch": epoch, "last_notified_seq": _append(store=store)}
     async with _client() as client:
         initial = await client.get(PATH, headers=BEARER)

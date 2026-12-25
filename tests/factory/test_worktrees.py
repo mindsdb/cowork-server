@@ -40,6 +40,7 @@ from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory import events, token_routes, worktree_routes
 from cowork.factory import worktrees as worktrees_module
 from cowork.factory.contract import LAUNCH_SEQ_HEADER
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
@@ -2064,7 +2065,11 @@ def test_the_worktree_table_keeps_one_index_beside_its_unique_keys(factory_home)
     assert sorted(index["name"] for index in indexes if not index.get("duplicates_constraint")) == [
         "ix_factory_worktrees_work_item_id",
     ]
-    assert sorted(key["column_names"] for key in unique_keys) == [["public_id"], ["session_id", "position"]]
+    # On PostgreSQL each unique key starts with the organization.
+    organization = ["org_id"] if on_postgresql(db_session.get_engine(factory_home.db_uri)) else []
+    assert sorted(key["column_names"] for key in unique_keys) == [
+        [*organization, "public_id"], [*organization, "session_id", "position"],
+    ]
 
 
 @pytest.mark.parametrize("method, path", [

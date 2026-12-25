@@ -4,7 +4,7 @@ from datetime import datetime
 
 from sqlmodel import Session, col, select
 
-from cowork.factory.dialect import insert_for
+from cowork.factory.dialect import conflict_target, insert_for
 from cowork.factory.models import ClaudeHookPolicy, ClaudeHookWindow, FactoryEventRow
 from cowork.factory.otlp_observations import Observation, hook_lock_cause
 
@@ -16,7 +16,7 @@ def remember_policy(*, session: Session, launch: FactoryEventRow, observation: O
         event_sequence=observation.settings_sequence if observation.settings_sequence is not None else -1, cause=cause,
     )
     result = session.execute(stmt.on_conflict_do_update(
-        index_elements=["session_id", "launch_seq", "at"],
+        index_elements=conflict_target(session, ClaudeHookPolicy.__table__, "session_id", "launch_seq", "at"),
         set_={"cause": stmt.excluded.cause, "event_sequence": stmt.excluded.event_sequence},
         where=stmt.excluded.event_sequence > ClaudeHookPolicy.event_sequence,
     ).returning(ClaudeHookPolicy.event_sequence))

@@ -5,9 +5,10 @@ from datetime import UTC, datetime
 import pytest
 from sqlmodel import col, select
 
-from cowork.factory.dialect import contains_bytes, is_postgresql_uri, utf8_text
+from cowork.factory.dialect import conflict_target, contains_bytes, is_postgresql_uri, utf8_text
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryHookTimingRow, PageBlobRow
+from cowork.factory.models import FACTORY_METADATA, FactoryHookTimingRow, PageBlobRow
+from cowork.factory.organization_schema import SHARED_TABLES
 from cowork.factory.write_path import read_transaction, write_transaction
 
 
@@ -47,3 +48,11 @@ def test_bytes_are_searched_as_bytes_and_read_as_text(db_uri):
         assert texts == {"plain": "Größe 15%_", "quote": r"a\000b"}
         if is_postgresql_uri(db_uri):
             assert session.exec(select(utf8_text(session, body)).where(PageBlobRow.sha256 == "nul")).one() is None
+
+
+def test_an_upserts_key_is_the_key_its_table_has(db_uri):
+    fenced, shared = FACTORY_METADATA.tables["asks"], FACTORY_METADATA.tables["factory_price_catalog"]
+    assert shared.name in SHARED_TABLES
+    with read_transaction(db_uri=db_uri) as session:
+        assert conflict_target(session, fenced, "ask_id") == (["org_id", "ask_id"] if is_postgresql_uri(db_uri) else ["ask_id"])
+        assert conflict_target(session, shared, "id") == ["id"]

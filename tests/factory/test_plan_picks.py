@@ -1345,8 +1345,8 @@ async def test_one_query_reads_the_held_go_of_every_row(store, tmp_path):
         statements: list[str] = []
 
         def record(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
-            # The transaction's own BEGIN is no read.
-            if statement.lstrip().upper().startswith("SELECT"):
+            # The transaction's own BEGIN is no read, nor is naming its organization on PostgreSQL.
+            if statement.lstrip().upper().startswith("SELECT") and "set_config" not in statement:
                 statements.append(statement)
 
         with read_transaction(db_uri=store.db_uri) as db:

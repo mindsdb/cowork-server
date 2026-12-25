@@ -53,6 +53,11 @@ _REFUSAL_REASONS = frozenset(
         "agent_running",
         "unknown_agent",
         "records_delete_cleanup_failed",
+        # The Factory's gate in org mode (cowork.factory.cloud.FactoryCaller),
+        # which answers the caller a plain 404: the route isn't open there, or
+        # the caller's organization isn't served.
+        "factory_route_closed",
+        "factory_not_served",
         # The preview listener (cowork/preview_host/app.py).
         "preview_no_fetch_metadata",
         "preview_token_malformed",

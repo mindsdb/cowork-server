@@ -8,9 +8,10 @@ from sqlalchemy import CTE, and_, case, func, or_, select, tuple_
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session
 
-from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
+from cowork.factory.cloud import FactoryCaller
 from cowork.factory.contract import LaunchMode
 from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.findings_document import findings_page_id, latest_contributors
@@ -306,7 +307,7 @@ def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
     return [MessageHit.model_validate(row) for row in session.execute(query).mappings()]
 
 
-router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))])
+router = APIRouter(dependencies=[Depends(require(FactoryCaller)), Depends(require(WindowProof))])
 
 
 @router.get(FACTORY_SEARCH_PATH.removeprefix("/api/v1/search"), response_model=FactorySearchResponse)
