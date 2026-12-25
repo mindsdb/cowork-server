@@ -15,36 +15,32 @@ from cowork.docs.store import DOC_HTML
 from cowork.services import publish
 from cowork.services.agent_share import run_share_tool
 from cowork.services.artifact_identity import ensure_full_id
+from cowork.services.artifact_ownership import OwnerResolution
 from cowork.turnqueue.share_tools import WebShareBackend
 from _async_stub import awaitable
-from tests._org_sharing import ADMIN, BOB, CAROL, artifact_rule
+from tests._org_sharing import ADMIN, BOB, CAROL, EMAILS, artifact_rule
 
 OWNER = TenantScope(org_mode=True, org_id="0a0a0a0a-0000-4000-8000-000000000001", user_id=ADMIN)
 PROJECT_ID = "0d0d0d0d-0000-4000-8000-000000000001"
 PASSWORD = "open sesame"
 URL = "https://view.example/a/1"
-CAROL_EMAIL = "carol@example.com"
 
 
 @pytest.fixture
 def doc(tmp_path, monkeypatch):
     """A doc its owner may share, with the rule MindsHub holds for it in ``rule``."""
-    folder = create_doc(
-        tmp_path / OWNER.org_id / "proj" / ".anton" / "artifacts", title="Launch plan", markdown="Launch is Nov 18."
-    ).folder
+    folder = create_doc(tmp_path, title="Launch plan", markdown="Launch is Nov 18.").folder
     artifact_id, metadata = ensure_full_id(folder)
-    source = SimpleNamespace(project_id=PROJECT_ID)
-    state = SimpleNamespace(folder=folder, id=artifact_id, metadata=metadata, rule=None)
-    resolved = (source, folder, metadata, {})
+    state = SimpleNamespace(folder=folder, id=artifact_id, rule=None)
+    resolved = (SimpleNamespace(project_id=PROJECT_ID), folder, metadata, {})
     monkeypatch.setattr(aw, "_owner_workspace", awaitable(lambda *_args: resolved))
     monkeypatch.setattr(aw, "review_artifact_for_request", awaitable(lambda *_args: resolved))
     monkeypatch.setattr(
         "cowork.services.artifact_ownership.resolve_artifact_owner",
-        lambda *_args: SimpleNamespace(owner_user_id=OWNER.user_id, unknown=False),
+        lambda *_args: OwnerResolution(OWNER.user_id, "recorded"),
     )
     monkeypatch.setattr(publish, "_authorization_key", lambda *_args: "artifact/k")
-    monkeypatch.setattr(publish, "stored_rule_under", lambda _keys, _scope: state.rule)
-    monkeypatch.setattr(publish, "held_rule_under", lambda _keys, _scope: state.rule)
+    monkeypatch.setattr(publish, "_read_rule", lambda _key, _scope: state.rule)
     return state
 
 
@@ -55,18 +51,14 @@ def _published(doc, **entry) -> None:
 
 
 def _published_with_password(doc) -> None:
-    _published(doc, mode="password", requires_password=True, access_password=PASSWORD)
+    _published(doc, mode="password", access_password=PASSWORD)
 
 
-async def _share_tool(doc, asked: list[str], **call) -> str:
+async def _share_tool(doc, **call) -> str:
+    """The tool's answer for a call whose confirmation card is accepted."""
     backend = WebShareBackend(scope=OWNER, project_id=PROJECT_ID, principal=None, bearer_token="tok")
-    backend._ids["plan"] = doc.id
-
-    async def ask(prompt: str) -> str:
-        asked.append(prompt)
-        return "confirmed"
-
-    return await run_share_tool({"artifact": "plan", **call}, backend, ask)
+    backend.members = awaitable(lambda _emails: {EMAILS[CAROL]: CAROL})
+    return await run_share_tool({"artifact": doc.id, **call}, backend, awaitable(lambda _prompt: "confirmed"))
 
 
 async def test_the_owner_reads_a_password_docs_mode_and_password(doc):
@@ -115,23 +107,23 @@ async def test_a_doc_with_no_live_page_reads_as_unpublished(doc, entry):
     assert (state.access_mode, state.access_password, state.report_id) == ("public", "", "")
 
 
-async def test_the_share_tool_leaves_a_password_doc_to_the_share_dialog(doc, monkeypatch):
+async def test_the_share_tool_leaves_a_password_doc_to_the_share_dialog(doc):
     _published_with_password(doc)
-    monkeypatch.setattr(WebShareBackend, "members", awaitable(lambda _self, _emails: {CAROL_EMAIL: CAROL}))
-    asked: list[str] = []
 
-    shown = await _share_tool(doc, asked, action="show")
-    answer = await _share_tool(doc, asked, people=[CAROL_EMAIL])
-
-    assert "opens for anyone with its password" in shown
-    assert "is protected by a password" in answer
-    assert asked == []
+    assert "opens for anyone with its password" in await _share_tool(doc, action="show")
+    assert "is protected by a password" in await _share_tool(doc, people=[EMAILS[CAROL]])
 
 
-async def test_the_share_tool_keeps_everyone_a_restricted_doc_is_shared_with(doc, monkeypatch):
-    _published(doc, mode="restricted")
+async def test_the_share_tool_leaves_a_public_doc_as_it_is(doc):
+    _published(doc, mode="public")
+
+    assert "is already open to anyone with its link" in await _share_tool(doc, people=[EMAILS[CAROL]])
+
+
+@pytest.mark.parametrize("url", [URL, ""], ids=["live", "first_publish_still_building"])
+async def test_the_share_tool_keeps_everyone_a_restricted_doc_is_shared_with(doc, monkeypatch, url):
+    _published(doc, mode="restricted", url=url)
     doc.rule = artifact_rule(people=[BOB], emails=["pat@client.example"])
-    monkeypatch.setattr(WebShareBackend, "members", awaitable(lambda _self, _emails: {CAROL_EMAIL: CAROL}))
     saved = []
 
     async def save(_scope, _project, _artifact_id, access, **_kwargs):
@@ -140,7 +132,7 @@ async def test_the_share_tool_keeps_everyone_a_restricted_doc_is_shared_with(doc
 
     monkeypatch.setattr(aw, "save_artifact_access", save)
 
-    await _share_tool(doc, [], people=[CAROL_EMAIL])
+    await _share_tool(doc, people=[EMAILS[CAROL]])
 
     (access,) = saved
     assert access.allowed_user_ids == [BOB, CAROL]

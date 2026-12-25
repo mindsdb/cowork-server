@@ -1460,7 +1460,9 @@ def _refuse_widget(metadata: ArtifactMetadata | None) -> None:
 def _artifact_primary(folder: Path, metadata: ArtifactMetadata | None):
     from cowork.services.artifacts import _pick_primary, _user_files
 
-    return _pick_primary(folder, _user_files(folder), primary_hint=metadata.primary if metadata is not None else None)
+    hint = metadata.primary if metadata is not None else None
+    # A recorded primary that resolves needs no walk of the artifact tree.
+    return _pick_primary(folder, [], primary_hint=hint) or _pick_primary(folder, _user_files(folder))
 
 
 def _access_state(folder: Path, metadata: ArtifactMetadata) -> ArtifactAccessView:
@@ -1483,7 +1485,7 @@ def _access_state(folder: Path, metadata: ArtifactMetadata) -> ArtifactAccessVie
 
 class _AccessRead(NamedTuple):
     """What artifact_access reads from the file store in its one hop: the
-    primary file's access state, and in MindsHub mode the keys the artifact's
+    published page's access state, and in MindsHub mode the keys the artifact's
     rule is read under, which only MindsHub then answers."""
 
     state: ArtifactAccessView
@@ -2703,14 +2705,7 @@ def _draft_link_file_parts(folder: Path, metadata: ArtifactMetadata) -> tuple[st
     Blocking (path resolution on the file store), so the endpoint runs it in
     the lookup's file store thread.
     """
-    from cowork.services.artifacts import _pick_primary
-
-    hint = metadata.primary
-    # A recorded primary that resolves needs no walk of the artifact tree.
-    primary = _pick_primary(folder, [], primary_hint=hint) if hint else None
-    if primary is None:
-        primary = _artifact_primary(folder, metadata)
-    return _draft_file_parts(_primary_rel_path(folder, primary), metadata)
+    return _draft_file_parts(_primary_rel_path(folder, _artifact_primary(folder, metadata)), metadata)
 
 
 class _DraftLinkBody(BaseModel):
