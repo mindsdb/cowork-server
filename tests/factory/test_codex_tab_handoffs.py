@@ -1181,6 +1181,67 @@ async def test_a_codex_build_that_came_back_and_then_failed_reads_failed(
 
 
 @pytest.mark.parametrize("harness", ["codex_tab", "claude_code"])
+async def test_stop_at_a_submitted_sign_off_keeps_the_conversation_and_the_card_through_quit_and_resume(
+    api, body, factory_home, parser_checkout, harness,
+):
+    from cowork.factory.contract import SESSION_RESUME_RECEIPT_PATH, STOP_NOW_PATH
+    from cowork.factory.events import SessionStarted, SessionStartedData, TurnEnded, TurnEndedData
+    from tests.factory.test_handoff_answers import _submit_draft
+    from tests.factory.test_hosted_tab_relaunch import Agent, exited
+    from tests.factory.test_session_resume import confirm, preview
+
+    async with api as client:
+        writer = (await hosted_codex_writer(client, body, factory_home) if harness == "codex_tab"
+                  else await hosted_claude_writer(client, body, factory_home, conversation=str(uuid4())))
+        sid = writer.session_id
+        conversation = writer.spawn["harness_session_id"]
+        scope = dict(user_id=OWNER, project_id=writer.project_id, work_item_id=writer.item_id, session_id=sid,
+                     harness=harness, harness_session_id=conversation, source="hook")
+        append_event(db_uri=writer.db_uri, event=TurnStarted(
+            **scope, data=TurnStartedData(turn_index=1, opened_by="user"),
+        ))
+        card = _submit_draft(db_uri=writer.db_uri, item=item_of(factory_home, writer.item_id), sid=sid,
+                             draft="Built the parser change and checked the tests.")
+        append_event(db_uri=writer.db_uri, event=TurnEnded(**scope, data=TurnEndedData(turn_index=1, reason="stop")))
+        stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": sid})
+        assert stopped.status_code == 200 and stopped.json()["commands"] == [], stopped.text
+        assert agent_line(factory_home, sid) == ("stopped", "stopped", "resume")
+        assert _only_card(factory_home).ask_id == card.ask_id
+
+        agent = Agent(session_id=sid, launch_seq=writer.seq, conversation=conversation)
+        await exited(client=client, agent=agent, quitting=True, pid=PID)
+        refused = await relaunch(client=client, session_id=sid, intent="restore", seq=writer.seq)
+        assert (refused.status_code, refused.json()["detail"]) == (409, "not_restorable")
+        shown = await preview(client=client, session_id=sid)
+        assert shown.status_code == 200, shown.text
+        confirmed = await confirm(client=client, session_id=sid, revision=shown.json()["revision"])
+        assert confirmed.status_code == 200, confirmed.text
+        target = confirmed.json()["agent"]
+        assert (target["state"], target["harness_session_id"], target["pid"]) == ("stopped", conversation, None)
+        resumed = await relaunch(client=client, session_id=sid, intent="resume", seq=writer.seq,
+                                 prompt_follows=harness == "claude_code")
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["harness_session_id"] == conversation
+        seq = resumed.json()["launch_seq"]
+        spawn = {**codex_spawn(), **writer.spawn} if harness == "codex_tab" else writer.spawn
+        registered = await client.put(HOSTED_TAB_PATH.format(session_id=sid), headers=seq_headers(seq=seq),
+                                      json={**spawn, "pid": PID + 1})
+        assert registered.status_code == 204, registered.text
+        append_event(db_uri=writer.db_uri, event=SessionStarted(**scope, data=SessionStartedData(cwd=spawn["cwd"])))
+        turn = append_event(db_uri=writer.db_uri, event=TurnStarted(
+            **scope, data=TurnStartedData(turn_index=2, opened_by="user", prompt=target["input"]),
+        ))
+        receipt = await client.post(SESSION_RESUME_RECEIPT_PATH.format(session_id=sid), headers=START_HEADERS,
+                                    json={"launch_seq": seq, "turn_seq": turn.row.seq})
+        assert receipt.status_code == 204, receipt.text
+        assert agent_line(factory_home, sid)[0] == "working"
+        assert _only_card(factory_home).ask_id == card.ask_id
+        answered = await _answer(client, card, "sign_off")
+        assert answered.status_code == 200, answered.text
+        assert _row(factory_home, card.ask_id).state == "answered"
+
+
+@pytest.mark.parametrize("harness", ["codex_tab", "claude_code"])
 async def test_a_quit_in_the_middle_of_a_turn_keeps_the_builds_submitted_sign_off(
     api, body, factory_home, parser_checkout, harness,
 ):

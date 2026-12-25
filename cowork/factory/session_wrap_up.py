@@ -216,6 +216,9 @@ def claimable(*, attempt: StopAttempt, at: datetime) -> bool:
 def request(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt) -> SessionProjection:
     """The user's Stop on a row with no stop in flight. An idle agent's attempt starts ``ready`` with no turn to
     wait for, so the claim stops it with nothing typed (``stop_commands.claim_stop``)."""
+    # An idle tab at its sign-off still owes a note. Only an already idle row can keep its previous one.
+    already_idle = row.state == "idle" and not any(ask.kind == "sign_off" for ask in row.released_asks.values())
+    row = row.for_stop(how="wrap_up", at=event.at)
     if row.state == "idle":
         phase: StopPhase = "ready"
     elif row.state == "waiting_outside":
@@ -226,7 +229,7 @@ def request(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtte
         phase = "awaiting_turn_end"
     attempt = _phase(attempt=attempt, phase=phase, at=event.at,
                      turn_open=row.state not in {"idle", "waiting_outside"} and not row.idle_under_ask)
-    if phase == "ready" and row.state == "idle":
+    if phase == "ready" and already_idle:
         return row.model_copy(update={"stop_attempt": attempt, "last_signal_at": max(row.last_signal_at, event.at)})
     return show(row=row, attempt=attempt, at=event.at)
 

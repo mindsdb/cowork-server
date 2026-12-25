@@ -136,6 +136,20 @@ def finish_managed_hook_gap(*, session: Session, session_id: str, until: datetim
     return False
 
 
+def _identify_waits(*, session: Session, owner: str, current: SessionProjection) -> SessionProjection:
+    """Older projections kept only the ask id and opening sequence. Trust only a matching original opening."""
+    asks = current.blocking_asks.copy()
+    for seq, ask in asks.items():
+        if ask.kind is not None:
+            continue
+        opened = session.get(FactoryEventRow, seq)
+        if (opened is not None and opened.kind == "ask.opened" and opened.session_id == current.session_id
+                and opened.user_id == owner and opened.project_id == current.project_id
+                and opened.harness == current.harness and opened.data.get("ask_id") == ask.ask_id):
+            asks[seq] = ask.model_copy(update={"kind": opened.data.get("kind"), "source": opened.source})
+    return current.model_copy(update={"blocking_asks": asks})
+
+
 def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionEffects:
     """Apply one stored event. Only an authoritative launcher event can create a row."""
     # A quiet receipt has an explicit null decision, including when the
@@ -164,6 +178,8 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
             and row.source == "launcher" and row.kind in {"session.ended", "session.launching"}):
         finish_managed_hook_gap(session=session, session_id=row.session_id, until=row.at)
         current = current.model_copy(update={"managed_hook_gap_since": None})
+    if current and current.harness in HOSTED_HARNESSES and row.kind == "stop.requested" and current.blocking_asks:
+        current = _identify_waits(session=session, owner=row.user_id, current=current)
     updated = reduce_session(current, row)
     effects = SessionEffects()
     if current is not None and updated is not None and (current.stop_attempt or current.past_stops):

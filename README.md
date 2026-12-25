@@ -4,6 +4,8 @@ Factory lets Plan draft a Linear ticket and lets the user edit the title and des
 
 Each work item keeps [one findings page](FACTORY.md#work-item-findings) across Plan, Build, and Review. When you enable sync, Factory reserves a stable UUID in Linear’s required v4 format before creating the document. Retries reuse that ID. For an older reservation, Factory checks for an existing document before switching IDs. An agent’s update preserves the signed plan, hand-offs and other stages. The shared page stays in the Library while work is in progress. A stale editor save leaves a comparison. Retry sends the latest draft after a refusal and checks for an existing copy after an uncertain delivery.
 
+On a Claude Code or Codex tab, [Stop](FACTORY.md#factory-agent-stops) leaves an open sign-off in the Inbox. Pause all lets the agent write a note first. Signing off while the agent is stopped saves the answer for Resume.
+
 In the desktop Factory, the private mail wait wakes an eligible idle Claude Code agent once per announcement. The sidecar checks the agent's state, permission class, and message chain before recording a mail-opened turn. Viewing an agent's message history leaves its unread mail available to the agent.
 
 FastAPI backend for [MindsHub Cowork](https://github.com/mindsdb/cowork). Manages projects, conversations, files, scheduling, memory, and agent orchestration with a SQLite-backed data layer.
