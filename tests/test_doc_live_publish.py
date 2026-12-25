@@ -13,8 +13,9 @@ import pytest
 
 import cowork.services.publish as publish
 from cowork.db.units import FilesystemBusy
-from cowork.docs.service import create_doc
-from cowork.docs.store import DOC_HTML
+from cowork.docs.model import DocError
+from cowork.docs.service import create_doc, ops_change
+from cowork.docs.store import DOC_HTML, Write, mutate_batch
 from cowork.services import live_publish as lp
 from cowork.services.artifact_access import (
     ArtifactAccessRefused,
@@ -477,3 +478,36 @@ def test_a_bad_slug_is_refused_before_the_owner_lookup(doc, monkeypatch):
     monkeypatch.setattr(lp, "_owner_of", no_lookup)
     result, done = asyncio.run(_run(_job(doc, slug="../other")))
     assert result == lp.PublishResult(lp.Outcome.SKIPPED, "bad_slug") and done == [1]
+
+
+def test_the_page_sent_holds_edits_it_had_not_caught_up_with(doc, monkeypatch):
+    """doc.html follows the edits a moment later; the publish renders it before comparing."""
+    lead = doc.doc["tabs"][0]["blocks"][0]["id"]
+    change = ops_change([{"op": "update", "id": lead, "set": {"text": "Later."}}], by="user")
+    mutate_batch(doc.folder, [Write(change, "user")])
+    page = doc.folder / DOC_HTML
+    assert "Later." not in page.read_text()
+    sent = []
+    monkeypatch.setattr(lp, "publish_artifact", lambda folder, **kw: sent.append(page.read_text()) or {"url": "u"})
+    result, _ = asyncio.run(_run(_job(doc)))
+    assert result.outcome is lp.Outcome.PUBLISHED and "Later." in sent[0]
+
+
+def test_a_doc_being_saved_is_published_later(doc, monkeypatch):
+    def busy(folder):
+        raise DocError("busy", "held")
+
+    monkeypatch.setattr(lp, "refresh_page", busy)
+    monkeypatch.setattr(lp, "publish_artifact", lambda *a, **k: pytest.fail("uploaded"))
+    result, done = asyncio.run(_run(_job(doc)))
+    assert result == lp.PublishResult(lp.Outcome.RETRY, "doc_busy") and done == [1]
+
+
+def test_a_doc_the_upload_finds_being_saved_is_published_later(doc, monkeypatch, released):
+    def busy(*_a, **_k):
+        raise publish.DocBeingSaved("held")
+
+    monkeypatch.setattr(lp, "publish_artifact", busy)
+    result, done = asyncio.run(_run(_job(doc)))
+    assert result == lp.PublishResult(lp.Outcome.RETRY, "doc_busy") and done == [1]
+    assert released == [doc.folder.name]

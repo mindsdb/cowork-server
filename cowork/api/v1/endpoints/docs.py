@@ -5,8 +5,8 @@ A doc is addressed like every other artifact workspace route: the project
 access; every write needs ``artifact.manage`` and ownership, exactly as a
 source edit through the artifact workspace does.
 
-Writes from the editor and from the agent's tools share one path
-(``cowork.docs.service``), so the person typing and the agent writing are
+Writes from the editor and from the agent's tools go to the doc's writer
+(``cowork.docs.writer``), so the person typing and the agent writing are
 serialised on the same lock and announced on the same hub; ``/events`` streams
 those announcements to every open editor. ``/history`` lists the versions the
 doc's editing sessions left and restores one, for its owner alone.
@@ -38,14 +38,15 @@ from cowork.docs.export import CONVERTED_FORMATS, MEDIA_TYPES, clipboard, export
 from cowork.services.artifact_export import ExportRefusal, ExportRefused, export_slot, org_export_refused
 from cowork.services.artifact_identity import opened_artifact_folder
 from cowork.services.render_pdf_client import RenderPdfFailed
-from cowork.docs.history import LIST_LIMIT, LIST_MAX, list_versions, read_version, restore
+from cowork.docs.applied import without_applied
+from cowork.docs.history import LIST_LIMIT, LIST_MAX, list_versions, read_version, restore_change
 from cowork.docs.hub import NUDGE, conv_topic, doc_topic, hub
 from cowork.docs.images import MAX_IMAGE_BYTES, store_image
 from cowork.docs.model import MAX_BLOCKS_PER_TAB, DocError
 from cowork.docs.ops import MAX_OPS
-from cowork.docs.service import apply, create_doc
-from cowork.docs.store import doc_file, is_doc_folder, load_doc
-from cowork.docs.sync import after_write
+from cowork.docs.service import create_doc, ops_change
+from cowork.docs.store import doc_file, is_doc_folder, load_doc, page_is_behind
+from cowork.docs.writer import Edit, page_behind, submit
 from cowork.models.conversation import Conversation
 from cowork.services.artifact_ownership import record_artifact_owner
 from cowork.services.artifact_permissions import artifact_capabilities, current_capabilities, require_artifact_owner
@@ -231,9 +232,11 @@ async def conversation_doc_events(
 async def get_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantScope = Depends(get_tenant_scope)):
     source, folder, metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
     try:
-        doc = await run_efs(partial(load_doc, folder), scope=scope)
+        doc, behind = await run_efs(lambda: (load_doc(folder), page_is_behind(folder)), scope=scope)
     except DocError as err:
         raise _doc_error(err) from err
+    if behind:
+        page_behind(folder, scope=scope)
     capabilities = await current_capabilities(
         scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
     # A doc's export is a download, a reader's as much as its owner's: what this deployment converts.
@@ -244,7 +247,7 @@ async def get_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantSco
     return {
         "artifactId": artifact_id,
         "slug": folder.name,
-        "doc": doc,
+        "doc": without_applied(doc),
         "card": card,
         "capabilities": capabilities,
         "originConversationId": origin_conversation_id(metadata),
@@ -265,14 +268,13 @@ async def edit_doc(
     await require_product_permission(scope, "artifact.manage")
     source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
     try:
-        doc, result = await run_efs(
-            lambda: apply(folder, body.ops, tab=body.tab, by="user", if_rev=body.ifRev), scope=scope
-        )
+        written = await submit(folder, Edit(
+            ops_change(body.ops, tab=body.tab, by="user", if_rev=body.ifRev), by="user", scope=scope,
+            client_id=body.clientId, project_id=_project_id(source),
+        ))
     except DocError as err:
         raise _doc_error(err) from err
-    after_write(folder, doc, result, by="user", scope=scope, client_id=body.clientId,
-                project_id=_project_id(source))
-    return {"doc": doc, **result}
+    return {"doc": without_applied(written.latest), **(written.result or {})}
 
 
 async def _body_within(request: Request, limit: int) -> bytes:
@@ -458,12 +460,14 @@ async def restore_version(
     await require_product_permission(scope, "artifact.manage")
     source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
     try:
-        doc, replaced = await run_efs(partial(restore, folder, rev), scope=scope)
+        write = await run_efs(partial(restore_change, folder, rev), scope=scope)
+        written = await submit(folder, Edit(
+            write.change, by="user", scope=scope, client_id=body.clientId if body else None,
+            own_version=write.own_version, project_id=_project_id(source),
+        ))
     except DocError as err:
         raise _doc_error(err) from err
-    after_write(folder, doc, None, by="user", scope=scope, client_id=body.clientId if body else None,
-                project_id=_project_id(source))
-    return {"doc": doc, "replacedRev": replaced}
+    return {"doc": without_applied(written.latest), "replacedRev": written.before["rev"]}
 
 
 # ---------------------------------------------------------------- SSE
@@ -498,7 +502,7 @@ def _latest_write(doc: dict[str, Any]) -> tuple[dict[str, list[str]], str]:
 def _updated_frame(doc: dict[str, Any], *, client_id: str | None = None) -> str:
     """``doc.updated`` for a write this stream learned of from the file, not from its own hub."""
     touched, by = _latest_write(doc)
-    data = {"type": "doc.updated", "rev": doc["rev"], "by": by, "doc": doc, "touched": touched, "removed": {}}
+    data = {"type": "doc.updated", "rev": doc["rev"], "by": by, "doc": without_applied(doc), "touched": touched, "removed": {}}
     if client_id:
         data["clientId"] = client_id
     return _frame("doc.updated", data)

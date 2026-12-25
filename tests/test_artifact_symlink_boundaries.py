@@ -1,6 +1,7 @@
 """Artifact discovery and identity never cross writable directory links."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -315,6 +316,29 @@ async def test_pinned_delete_unpublishes_before_removing_the_folder(tmp_path, mo
 
     assert revoked == ["remote-id"]
     assert not folder.exists()
+
+
+async def test_pinned_delete_finishes_when_a_file_appears_in_the_folder_meanwhile(tmp_path, monkeypatch):
+    """A doc's page is rendered on its own schedule, a delete under way or not."""
+    project = tmp_path / "project"
+    folder = project / ".anton" / "artifacts" / "draft"
+    _write_metadata(folder)
+    real, runs = artifacts.dir_rmtree, []
+
+    def raced(root, name):
+        runs.append(name)
+        if len(runs) == 1:
+            (folder / "metadata.json").unlink()
+            (folder / "doc.html").write_text("late", encoding="utf-8")
+            raise OSError(errno.ENOTEMPTY, "Directory not empty")
+        real(root, name)
+
+    monkeypatch.setattr(artifacts, "dir_rmtree", raced)
+    await artifacts.delete_artifact_from_source(
+        source=_source(project), folder_name="draft", expected_artifact_id=FULL_ID,
+        api_key="key", publish_url="https://publish.example", scope=LOCAL_SCOPE,
+    )
+    assert runs == ["draft", "draft"] and not folder.exists()
 
 
 async def test_pinned_delete_keeps_the_folder_when_unpublish_fails(tmp_path, monkeypatch):

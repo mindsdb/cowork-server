@@ -11,12 +11,16 @@ restore is undone by restoring the version it replaced.
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from . import applied
+from .applied import without_applied
 from .changes import describe
 from .model import Doc, DocError, normalize_doc
 from .service import render_page
@@ -114,31 +118,46 @@ def _first_draft(doc: Doc) -> str:
     return "First draft" + (f" · {tabs} tabs" if tabs > 1 else "")
 
 
-def restore(folder: Path, rev: int, *, by: str = "user") -> tuple[Doc, int]:
-    """Bring version ``rev`` back as the doc's newest write; returns (the doc now, the rev it replaced).
+class Restore(NamedTuple):
+    """Bringing a version back, as a write: its change and the version it is."""
 
-    The doc as it was is kept as a version first, so restoring the rev
-    returned undoes this. Every block takes the new rev, so an edit made
+    change: Callable[[Doc], tuple[Doc, None]]
+    own_version: dict[str, Any]
+
+
+def restore_change(folder: Path, rev: int, *, by: str = "user") -> Restore:
+    """The write that brings version ``rev`` back as the doc's newest.
+
+    The doc as it was is kept as a version first, so restoring the rev it
+    replaced undoes this. Every block takes the new rev, so an edit made
     against the doc before the restore (the agent mid-reply, say) is refused
     as stale rather than written over it, and ``by`` as its author: the
     restore wrote it, whoever wrote it first.
     """
     entry = next((e for e in list_history(folder) if e.get("rev") == rev), None)
     old = read_version(folder, rev)
-    replaced: list[int] = []
 
     def change(current: Doc) -> tuple[Doc, None]:
-        replaced.append(current["rev"])
-        restored = {**old, "id": current["id"], "rev": current["rev"] + 1, "created_at": current.get("created_at")}
+        restored = {**without_applied(copy.deepcopy(old)), "id": current["id"], "rev": current["rev"] + 1,
+                    "created_at": current.get("created_at")}
+        if applied.FIELD in current:
+            # What each client has sent is about the clients, not about the text brought back.
+            restored[applied.FIELD] = current[applied.FIELD]
         for tab in restored["tabs"]:
             for block in tab["blocks"]:
                 block["v"] = restored["rev"]
                 block["by"] = by
         return restored, None
 
-    doc, _ = mutate_doc(folder, change, by=by, own_version={"restored_from": {"rev": rev, "at": (entry or {}).get("at")}},
+    return Restore(change, {"restored_from": {"rev": rev, "at": (entry or {}).get("at")}})
+
+
+def restore(folder: Path, rev: int, *, by: str = "user") -> tuple[Doc, int]:
+    """Restore at once, for a caller with no event loop; returns (the doc now, the rev it replaced)."""
+    write = restore_change(folder, rev, by=by)
+    doc, _ = mutate_doc(folder, write.change, by=by, own_version=write.own_version,
                         after=lambda d: render_page(folder, d))
-    return doc, replaced[0]
+    return doc, doc["rev"] - 1
 
 
-__all__ = ["LIST_LIMIT", "LIST_MAX", "list_versions", "read_version", "restore"]
+__all__ = ["LIST_LIMIT", "LIST_MAX", "Restore", "list_versions", "read_version", "restore", "restore_change"]

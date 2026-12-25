@@ -38,7 +38,7 @@ def one_second_wait(monkeypatch):
 
 
 @contextlib.asynccontextmanager
-async def holding(count: int, scope: TenantScope):
+async def holding(count: int, scope: TenantScope, share_as: str | None = None):
     """``count`` calls running on the file store, blocked until the block ends."""
     release = threading.Event()
     started = threading.Semaphore(0)
@@ -47,7 +47,7 @@ async def holding(count: int, scope: TenantScope):
         started.release()
         release.wait(timeout=30)
 
-    calls = [asyncio.create_task(run_efs(blocked, scope=scope)) for _ in range(count)]
+    calls = [asyncio.create_task(run_efs(blocked, scope=scope, share_as=share_as)) for _ in range(count)]
     for _ in range(count):
         await asyncio.to_thread(started.acquire)
     try:
@@ -84,6 +84,24 @@ async def test_one_person_holding_their_share_leaves_slots_for_everyone_else():
         with pytest.raises(FilesystemBusy):
             await run_efs(lambda: "alice again", scope=ALICE)
         assert await asyncio.wait_for(run_efs(lambda: "bob", scope=BOB), timeout=0.5) == "bob"
+
+
+async def test_work_under_another_name_takes_no_slot_of_its_callers_share():
+    async with holding(db_session.settings.storage.efs_share, ALICE):
+        done = run_efs(lambda: "doc", scope=ALICE, share_as="doc:plan")
+        assert await asyncio.wait_for(done, timeout=0.5) == "doc"
+    async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
+        # On the desktop there are no shares, whatever the name.
+        with pytest.raises(FilesystemBusy) as refused:
+            await run_efs(lambda: "doc", scope=LOCAL_SCOPE, share_as="doc:plan")
+    assert refused.value.share is None
+
+
+async def test_work_under_one_name_shares_its_slots_whoever_calls():
+    async with holding(db_session.settings.storage.efs_share, ALICE, share_as="doc:plan"):
+        with pytest.raises(FilesystemBusy) as refused:
+            await run_efs(lambda: "doc", scope=BOB, share_as="doc:plan")
+    assert (refused.value.limiter, refused.value.share) == ("efs_share", "doc:plan")
 
 
 async def test_a_refusal_names_the_full_share_and_whose_it_is():

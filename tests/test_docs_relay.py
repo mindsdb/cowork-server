@@ -199,6 +199,41 @@ async def test_stop_detaches_the_relay_and_ends_its_tasks(server, tmp_path):
     hub.publish(doc_topic(tmp_path), {"type": "doc.updated", "rev": 1})  # no relay, no error
 
 
+async def test_stop_sends_an_event_offered_just_before_it(server, tmp_path):
+    hub_a, relay_a = await _replica(server)
+    hub_b, relay_b = await _replica(server)
+    try:
+        await _subscribed(relay_b, server)
+        topic = conv_topic("c-1")
+        queue = hub_b.subscribe(topic)
+        hub_a.publish(topic, {"type": "doc.updated", "rev": 2}, keep=True)
+        await relay_a.stop()
+        assert await _until(lambda: not queue.empty())
+        assert [e["rev"] for e in _drain(queue)] == [2]
+    finally:
+        await relay_a.stop()
+        await relay_b.stop()
+
+
+async def test_a_hanging_publish_holds_stop_no_longer_than_its_flush(server, tmp_path, caplog):
+    client = _client(server)
+
+    async def hanging_publish(channel, payload):
+        await asyncio.Event().wait()
+
+    client.publish = hanging_publish
+    hub = DocHub()
+    relay = DocRelay(hub, client)
+    relay.start()
+    for rev in (1, 2):
+        hub.publish(doc_topic(tmp_path), {"type": "doc.updated", "rev": rev})
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(relay.stop(flush_s=0.2), timeout=2)
+    assert 0.2 <= asyncio.get_running_loop().time() - started < 1.0
+    (left,) = [r for r in caplog.records if getattr(r, "event", None) == "doc_relay_unflushed"]
+    assert left.count == 2
+
+
 async def test_no_relay_without_the_redis_backend(monkeypatch):
     monkeypatch.setattr(relay_mod, "get_backend", lambda: "file")
     monkeypatch.setattr(relay_mod, "get_redis", lambda: pytest.fail("no Redis client without the redis backend"))
@@ -257,7 +292,7 @@ def two_replicas(monkeypatch, server):
 def test_an_edit_announced_on_one_replica_reaches_the_editor_on_the_other(two_replicas, server, tmp_path):
     from cowork.api.v1.endpoints import docs
     from cowork.db.scoped import LOCAL_SCOPE
-    from cowork.docs.service import announce, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc
 
     relay_a, relay_b = two_replicas
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -271,7 +306,7 @@ def test_an_edit_announced_on_one_replica_reaches_the_editor_on_the_other(two_re
             stream = docs._sse(_Open(), doc_topic(made.folder), initial=made.folder, scope=LOCAL_SCOPE).body_iterator
             ready = _sse_frame(await anext(stream))
             doc, result = apply(made.folder, [{"op": "update", "id": lead, "set": {"text": "Agent."}}], by="agent")
-            announce(made.artifact_id, doc, result, folder=made.folder, by="agent", client_id="tab-1")
+            announce_doc(made.folder, doc, by="agent", client_id="tab-1", touched=result["touched"])
             updated = _sse_frame(await asyncio.wait_for(anext(stream), 3))
             await stream.aclose()
             return ready, updated
@@ -292,7 +327,7 @@ def test_the_editors_write_and_the_agents_through_the_other_replica_arrive_as_on
     """Both writes land on replica A before replica B reads the doc."""
     from cowork.api.v1.endpoints import docs
     from cowork.db.scoped import LOCAL_SCOPE
-    from cowork.docs.service import announce, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc
 
     relay_a, relay_b = two_replicas
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -306,9 +341,9 @@ def test_the_editors_write_and_the_agents_through_the_other_replica_arrive_as_on
             stream = docs._sse(_Open(), doc_topic(made.folder), initial=made.folder, scope=LOCAL_SCOPE).body_iterator
             await anext(stream)  # doc.ready
             own, result = apply(made.folder, [{"op": "edit_text", "find": "Hi", "replace": "Hello"}], by="user")
-            announce(made.artifact_id, own, result, folder=made.folder, by="user", client_id="tab-1")
+            announce_doc(made.folder, own, by="user", client_id="tab-1", touched=result["touched"])
             agent, result = apply(made.folder, [{"op": "update", "id": lead, "set": {"text": "Agent."}}], by="agent")
-            announce(made.artifact_id, agent, result, folder=made.folder, by="agent")
+            announce_doc(made.folder, agent, by="agent", touched=result["touched"])
             frame = _sse_frame(await asyncio.wait_for(anext(stream), 3))
             try:
                 extra = await asyncio.wait_for(anext(stream), 0.5)

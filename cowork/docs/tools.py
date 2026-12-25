@@ -2,14 +2,13 @@
 
 One executor for both places the agent runs: a turn this server runs wraps it
 in anton ToolDefs (cowork.harnesses.anton_harness.doc_tools), and a remote
-turn's pod calls it as host tools (cowork.docs.remote). The doc goes through
-cowork.docs.service, the same write path the editor uses. Every read, write
-and render runs in a worker thread (``DocToolContext.run_in_thread``): a write
-fsyncs and waits for the doc's lock, which the person's typing may hold, and on
-the event loop it would hold every request and stream with it. The desktop
-uses ``asyncio.to_thread``; a remote turn uses the file store's threads
-(``run_efs``). Both copy the context, so the turn's settings scope still
-applies there.
+turn's pod calls it as host tools (cowork.docs.remote). An edit goes to the
+doc's writer (cowork.docs.writer), as the editor's do. Creating, reading and
+preparing an edit run in a worker thread (``DocToolContext.run_in_thread``):
+they touch the file store, and on the event loop they would hold every request
+and stream with it. The desktop uses ``asyncio.to_thread``; a remote turn uses
+the file store's threads (``run_efs``). Both copy the context, so the turn's
+settings scope still applies there.
 """
 
 from __future__ import annotations
@@ -41,9 +40,9 @@ from cowork.docs.prompt import (
     DOC_SKILL_LABEL,
     REMOTE_DOC_PROMPT,
 )
-from cowork.docs.service import announce, apply, create_doc
+from cowork.docs.service import announce_doc, announce_in_chat, create_doc, ops_change
 from cowork.docs.store import NewDoc, find_doc_folder, list_doc_folders, load_doc
-from cowork.docs.sync import after_write
+from cowork.docs.writer import Edit, submit
 from cowork.services.artifacts import card_for_folder
 
 logger = logging.getLogger(__name__)
@@ -100,7 +99,8 @@ class DocToolContext:
         run_in_thread: RunInThread | None = None,
     ) -> None:
         self.artifacts_base = Path(artifacts_base)
-        # Where every blocking step of a call runs, owner check and on_written included.
+        # Where a call's blocking steps run, the owner check and create_doc's on_written
+        # included. An edit's write and its on_written run in the doc writer's thread.
         self.run_in_thread: RunInThread = run_in_thread or asyncio.to_thread
         self.conversation_id = conversation_id
         self.project_id = project_id
@@ -137,7 +137,7 @@ class DocToolContext:
                 project_label=self.project_label,
                 artifacts_base=folder.parent,
             )
-            # The card rides on a JSON event (cowork.docs.service.announce).
+            # The card rides on a JSON event (cowork.docs.service.announce_in_chat).
             return card.to_json() if card is not None else None
         except Exception:  # noqa: BLE001 - the doc is written; failing here would have the agent make it again
             # At warning, with the stack: a bug here once sent every doc.created out without its card, unseen.
@@ -348,9 +348,9 @@ async def _create(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, a
         made, card, text = await ctx.run_in_thread(create)
     except DocError as err:
         return _refusal(err)
-    announce(made.artifact_id, made.doc, None, folder=made.folder, by="agent",
-             conversation_id=ctx.conversation_id, created=True, card=card)
-    # Not after_write: the announce above already told the editors.
+    announce_doc(made.folder, made.doc, by="agent")
+    if ctx.conversation_id:
+        announce_in_chat(ctx.conversation_id, made.doc, by="agent", created=True, card=card)
     republish.schedule(made.folder, scope=current_settings_scope() or LOCAL_SCOPE,
                        project_id=ctx.project_id, artifact_id=made.artifact_id)
     return DocToolResult(text, touched_slug=made.slug)
@@ -398,22 +398,22 @@ async def _edit(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, art
     ops = tc_input.get("ops")
     await emit_step(edit_label(ops, before["title"]))
 
-    def edit() -> tuple[Doc, dict[str, Any], str]:
+    def prepare() -> list[dict[str, Any]]:
         if ctx.owner_check is not None:
             ctx.owner_check(folder)
         local_ops, images = localize_images(ops, ctx.may_use_image, reader=ctx.image_reader)
         write_images(folder, images)
-        # The report compares against the doc the ops replaced, read under the
-        # lock: the person may have written since `before` was read.
-        replaced: list[Doc] = []
-        doc, result = apply(folder, local_ops, tab=tc_input.get("tab"), by="agent", if_rev=if_rev, turn=ctx.turn,
-                            replaced=replaced)
-        if on_written is not None:
-            on_written(folder.name, "edit_doc")
-        return doc, result, _edit_report(replaced[-1] if replaced else before, doc, result, ops)
+        return local_ops
 
     try:
-        doc, result, text = await ctx.run_in_thread(edit)
+        local_ops = await ctx.run_in_thread(prepare)
+        # Awaited with no worker thread held: the writer needs one to write.
+        written = await submit(folder, Edit(
+            ops_change(local_ops, tab=tc_input.get("tab"), by="agent", if_rev=if_rev), by="agent",
+            scope=current_settings_scope() or LOCAL_SCOPE, turn=ctx.turn, conversation_id=ctx.conversation_id,
+            project_id=ctx.project_id,
+            on_written=partial(on_written, folder.name, "edit_doc") if on_written is not None else None,
+        ))
     except DocError as err:
         current = None
         if err.code == "stale":
@@ -422,8 +422,8 @@ async def _edit(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, art
             except Exception:  # noqa: BLE001 - nothing was written; the refusal stands without the block's text
                 logger.debug("could not reread %s for a stale refusal", folder, exc_info=True)
         return _refusal(err, current)
-    after_write(folder, doc, result, by="agent", scope=current_settings_scope() or LOCAL_SCOPE,
-                conversation_id=ctx.conversation_id, project_id=ctx.project_id)
+    # Against the doc the ops replaced, not the one read above: the person may have written since.
+    text = await ctx.run_in_thread(partial(_edit_report, written.before, written.doc, written.result or {}, ops))
     return DocToolResult(text, touched_slug=folder.name)
 
 
