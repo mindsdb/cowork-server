@@ -32,8 +32,9 @@ The cases:
   every declared route reaches its endpoint. A wrong proof is refused on each
   declared route.
 - A server that holds no hand-off, started from a terminal or by an older
-  desktop app with the app secret alone: no route gives the refusal, and every
-  declared route reaches its endpoint.
+  desktop app with the app secret alone: attachment availability still
+  requires a handed-off window. The bearer-required routes answer 401
+  without the hand-off's token. Every other declared route reaches its endpoint.
 
 tests/test_window_proof_pin.py pins the declared set, with a reason per route.
 """
@@ -56,6 +57,8 @@ from cowork import app_secret
 from cowork.api.v1.permissions import WindowProof
 from cowork.api.v1.route_walker import declared_permissions
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, SECRET, TOKEN
 
@@ -73,6 +76,45 @@ _PATH_PARAMETER = re.compile(r"\{[^}]+\}")
 class Call(NamedTuple):
     path: str
     method: str
+
+
+# The Library preflight declares its signed-in window check ahead of endpoint validation.
+ATTACHMENT_AVAILABILITY = Call("/api/v1/factory/library/pages/attachment/availability", "GET")
+
+
+#: Routes that also take desktop main's bearer token on a server started with
+#: authentication off (cowork/factory/credentials.py), so a call without the
+#: hand-off's token stops there. Worktree setup runs the Project's commands,
+#: branch routes run Git with the caller's environment, Settings writes
+#: persist the signed-in user's kind rows and default picks for future starts,
+#: and a Project's extra folders widen what every agent of the Project can write.
+#: Resume reads private note and turn data, and can authorize another turn or a new agent.
+FAIL_CLOSED_WITHOUT_AUTHENTICATION = {
+    Call("/api/v1/factory/sessions/{session_id}/resume", "GET"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/confirm", "POST"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/signal", "GET"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/receipt", "POST"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/missing-transcript", "POST"),
+    Call("/api/v1/factory/sessions/{session_id}/resume/continuation", "POST"),
+    Call("/api/v1/factory/worktrees/preview", "POST"),
+    Call("/api/v1/factory/worktrees/authority/{session_id}", "GET"),
+    Call("/api/v1/factory/worktrees/reacquire", "POST"),
+    Call("/api/v1/factory/worktrees", "POST"),
+    Call("/api/v1/factory/worktrees/restore", "POST"),
+    Call("/api/v1/factory/worktrees/release", "POST"),
+    Call("/api/v1/factory/worktrees/{worktree_id}", "DELETE"),
+    Call("/api/v1/factory/work-items/{work_item_id}/branch-check", "POST"),
+    Call("/api/v1/factory/work-items/{work_item_id}/branch", "POST"),
+    Call("/api/v1/factory/kind-of-work/{work_kind}", "PUT"),
+    Call("/api/v1/factory/kind-of-work/{work_kind}", "DELETE"),
+    Call("/api/v1/factory/kind-of-work/{work_kind}/reset", "POST"),
+    Call("/api/v1/factory/default-picks/{harness}", "PUT"),
+    Call("/api/v1/factory/default-picks/{harness}", "DELETE"),
+    Call("/api/v1/factory/projects/{project_id}/extra-folders", "PUT"),
+    Call("/api/v1/factory/projects/{project_id}/claude-trust", "PUT"),
+    Call("/api/v1/factory/projects/{project_id}/repository-import/preview", "POST"),
+    Call("/api/v1/factory/projects/{project_id}/repository-import/add", "POST"),
+}
 
 
 @dataclass(frozen=True)
@@ -193,8 +235,9 @@ def test_with_a_hand_off_exactly_the_declared_routes_refuse_a_call_without_the_p
 def test_with_the_proof_no_route_refuses_and_every_declared_route_reaches_its_endpoint(
     handoff_held, monkeypatch, tmp_path
 ):
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "proof-matrix-owner")
     app = _app(monkeypatch=monkeypatch, tmp_path=tmp_path)
-    headers = {**BEARER_AND_APP_SECRET, app_secret.WINDOW_PROOF_HEADER: PROOF}
+    headers = {**BEARER_AND_APP_SECRET, app_secret.WINDOW_PROOF_HEADER: PROOF, FACTORY_SIGNED_IN_HEADER: "1"}
     answers = _ask(app, calls=_calls(app), headers=headers)
 
     assert sorted(_refused(answers)) == []
@@ -211,7 +254,7 @@ def test_a_wrong_proof_is_refused_on_every_declared_route(handoff_held, monkeypa
 
 
 @pytest.mark.parametrize("app_secret_alone", [False, True], ids=["started-from-a-terminal", "app-secret-alone"])
-def test_without_a_hand_off_no_route_refuses_and_every_declared_route_reaches_its_endpoint(
+def test_without_a_hand_off_only_attachment_availability_still_requires_the_window(
     nothing_held, monkeypatch, tmp_path, app_secret_alone
 ):
     if app_secret_alone:
@@ -219,8 +262,12 @@ def test_without_a_hand_off_no_route_refuses_and_every_declared_route_reaches_it
     app = _app(monkeypatch=monkeypatch, tmp_path=tmp_path)
     answers = _ask(app, calls=_calls(app), headers=BEARER_AND_APP_SECRET)
 
-    assert sorted(_refused(answers)) == []
-    assert _not_reached(answers, _declared(app)) == {}
+    assert _refused(answers) == {ATTACHMENT_AVAILABILITY}
+    assert answers[ATTACHMENT_AVAILABILITY] == Answer(status.HTTP_403_FORBIDDEN, REFUSAL, REFUSAL)
+    assert _not_reached(answers, _declared(app) - FAIL_CLOSED_WITHOUT_AUTHENTICATION - {ATTACHMENT_AVAILABILITY}) == {}
+    assert {answers[call] for call in FAIL_CLOSED_WITHOUT_AUTHENTICATION} == {
+        Answer(status.HTTP_401_UNAUTHORIZED, "Unauthorized", None)
+    }
 
 
 def test_no_other_code_gives_the_refusal():

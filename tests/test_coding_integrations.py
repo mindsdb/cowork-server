@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
@@ -17,8 +18,9 @@ from cowork.coding.project_models import (
     SourceActionRequest,
     WorkItemSearchRequest,
 )
-from cowork.coding.workspace import WorkspaceError
+from cowork.coding.workspace import GitRunner, WorkspaceError
 from cowork.schemas.connectors import ConnectionSummaryResponse
+from tests.support.git_https import git_https_remote, plant_credential_helper
 
 
 class FakeConnections:
@@ -73,6 +75,8 @@ def test_github_token_is_never_attached_to_an_insecure_or_private_base_url(tmp_p
         ))
     with pytest.raises(WorkspaceError):
         integration.git_push_credentials(current, f"{base_url}/mindsdb/cowork.git", "github-work")
+    with pytest.raises(WorkspaceError):
+        integration.git_clone_credentials(repository_url=f"{base_url}/mindsdb/cowork.git", connection_name="github-work")
     with pytest.raises(WorkspaceError):
         integration.search(current, WorkItemSearchRequest(provider="github", query="login"))
 
@@ -676,7 +680,12 @@ def test_github_draft_pull_request_retry_reuses_the_task_branch(tmp_path: Path) 
     assert posted == []
 
 
-def test_github_pull_request_status_condenses_review_and_ci_state(tmp_path: Path) -> None:
+@pytest.mark.parametrize("check_status,conclusion,aggregate", [
+    ("completed", "success", "passing"), ("Completed", "Success", "pending"), ("completed", "SUCCESS", "failing"),
+])
+def test_github_pull_request_status_condenses_review_and_ci_state(
+    tmp_path: Path, check_status: str, conclusion: str, aggregate: str,
+) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/pulls/99"):
             return httpx.Response(200, json={
@@ -699,7 +708,7 @@ def test_github_pull_request_status_condenses_review_and_ci_state(tmp_path: Path
         if request.url.path.endswith("/commits/head-sha/check-runs"):
             return httpx.Response(200, json={
                 "check_runs": [{
-                    "name": "test", "status": "completed", "conclusion": "success",
+                    "name": "test", "status": check_status, "conclusion": conclusion,
                     "details_url": "https://github.com/mindsdb/cowork/actions/runs/1",
                 }],
             })
@@ -716,7 +725,7 @@ def test_github_pull_request_status_condenses_review_and_ci_state(tmp_path: Path
 
     assert status.state == "open"
     assert status.review_state == "approved"
-    assert status.ci_state == "passing"
+    assert status.ci_state == aggregate
     assert status.title == "Project delivery"
     assert status.updated_at == "2026-08-24T10:00:00Z"
     assert [(item.name, item.state) for item in status.checks] == [("test", "passing")]
@@ -897,6 +906,75 @@ def test_github_push_credentials_keep_the_token_out_of_the_remote_url(tmp_path: 
     assert credentials.environment["GIT_CONFIG_VALUE_0"].startswith("Authorization: Basic ")
 
 
+def test_github_clone_credentials_come_from_the_picked_account_without_a_project() -> None:
+    integration = service(lambda _: httpx.Response(500), {
+        ("github", "github-work"): {"access_token": "work-secret"},
+        ("github", "github-personal"): {"access_token": "personal-secret"},
+    })
+
+    credentials = integration.git_clone_credentials(
+        repository_url="git@github.com:mindsdb/cowork.git", connection_name="github-personal",
+    )
+
+    assert credentials.remote_url == "https://github.com/mindsdb/cowork.git"
+    assert "secret" not in credentials.remote_url
+    assert credentials.environment == {
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/mindsdb/cowork.git.extraHeader",
+        "GIT_CONFIG_VALUE_0": "Authorization: Basic " + base64.b64encode(b"x-access-token:personal-secret").decode(),
+        "GIT_CONFIG_KEY_1": "credential.helper",
+        "GIT_CONFIG_VALUE_1": "",
+        "GIT_CONFIG_KEY_2": "http.followRedirects",
+        "GIT_CONFIG_VALUE_2": "false",
+    }
+
+
+@pytest.mark.parametrize("scope_variable", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])
+def test_github_git_credentials_ask_no_credential_helper_from_the_users_git_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope_variable: str,
+) -> None:
+    """A clone and a fetch keep the user's Git config, so the connection's environment itself keeps a helper the
+    user's config names from hearing a refused request."""
+    integration = service(lambda _: httpx.Response(500), {("github", "github-work"): {"access_token": "secret"}})
+    environment = integration.git_clone_credentials(
+        repository_url="https://github.com/mindsdb/cowork.git", connection_name="github-work",
+    ).environment
+    planted = plant_credential_helper(folder=tmp_path, monkeypatch=monkeypatch, variable=scope_variable)
+    git = GitRunner()
+    with git_https_remote(folder=tmp_path / "remote") as github:
+        url = f"{github.origin}/mindsdb/cowork.git"
+        assert git.run(tmp_path, "ls-remote", url, environment=environment, check=False).returncode != 0
+        assert github.seen and not planted.asked.exists()
+        # Without the connection's environment the planted helper hears the refusal.
+        git.run(tmp_path, "ls-remote", url, check=False)
+    assert "get" in planted.asked.read_text(encoding="utf-8").split()
+
+
+@pytest.mark.parametrize("accounts", [
+    {("github", "github-work"): {"access_token": "secret"}},
+    {("github", "github-work"): {"access_token": "secret"}, ("github", "github-personal"): {"access_token": "other"}},
+])
+def test_github_clone_credentials_refuse_an_account_name_that_is_not_connected(accounts: dict) -> None:
+    """The picked name must match exactly, even when one account is the only one connected."""
+    integration = service(lambda _: httpx.Response(500), accounts)
+
+    with pytest.raises(WorkspaceError, match="Choose which GitHub connection"):
+        integration.git_clone_credentials(
+            repository_url="https://github.com/mindsdb/cowork.git", connection_name="github-gone",
+        )
+
+
+def test_github_clone_credentials_refuse_an_account_that_needs_reconnecting() -> None:
+    integration = service(lambda _: httpx.Response(500), {
+        ("github", "github-work"): {"status": "needs_reconnect", "access_token": "old"},
+    })
+
+    with pytest.raises(WorkspaceError, match="Reconnect GitHub"):
+        integration.git_clone_credentials(
+            repository_url="https://github.com/mindsdb/cowork.git", connection_name="github-work",
+        )
+
+
 def test_missing_expired_and_ambiguous_connections_have_actionable_errors(tmp_path: Path) -> None:
     current = project(tmp_path)
     current.connections.append(ProjectConnection(provider="github", name="github-second", label="Second"))
@@ -915,3 +993,48 @@ def test_missing_expired_and_ambiguous_connections_have_actionable_errors(tmp_pa
         integration.read(current, SourceContextRequest(
             provider="github", kind="issue", url="https://github.com/mindsdb/cowork/issues/42",
         ))
+
+
+LINEAR_IMAGE = "https://uploads.linear.app/workspace/image"
+
+
+def linear_image_reader(handler, tmp_path: Path):
+    integration = service(handler, {("linear", "linear-work"): {"api_key": "linear-secret"}})
+    return integration.pin_project_linear_image(project=project(tmp_path), connection_name="linear-work")
+
+
+def test_a_linear_image_is_read_with_the_projects_own_credential(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert (str(request.url), request.headers["authorization"]) == (LINEAR_IMAGE, "linear-secret")
+        return httpx.Response(200, content=b"image")
+
+    assert linear_image_reader(handler, tmp_path)(url=LINEAR_IMAGE, max_bytes=5) == b"image"
+
+
+@pytest.mark.parametrize("url", [
+    "http://uploads.linear.app/image",
+    "https://uploads.linear.app.example/image",
+    "https://uploads.linear.app@evil.example/image",
+    "https://uploads.linear.app:8443/image",
+    "https://linear.app/image",
+])
+def test_the_linear_credential_never_goes_to_another_host(tmp_path: Path, url: str) -> None:
+    read = linear_image_reader(lambda _request: pytest.fail("the token was sent to the network"), tmp_path)
+    with pytest.raises(WorkspaceError):
+        read(url=url, max_bytes=9)
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(302, headers={"location": "https://evil.example/image"}),
+    httpx.Response(200, content=b"0123456789"),
+])
+def test_a_redirected_or_oversized_linear_image_is_refused(tmp_path: Path, response: httpx.Response) -> None:
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        return response
+
+    with pytest.raises(WorkspaceError):
+        linear_image_reader(handler, tmp_path)(url=LINEAR_IMAGE, max_bytes=9)
+    assert asked == ["uploads.linear.app"]

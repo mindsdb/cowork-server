@@ -43,14 +43,14 @@ Swap `CI_ENVIRONMENT_SLUG` / `K8S_NAMESPACE` for `staging` or `prod` to target t
 - **A PR's own environment:** CI, when the PR carries the `deploy` label. It gets a namespace of its own, `pr-cowork-server-<N>`.
 - **dev** (`cowork.dev.mindshub.ai`): CI, when a PR carries the `deploy-to-dev` label (the `deploy-dev` job). That PR's `development` image rolls into `dev` on every push while the label stays. Removing the label leaves the last rollout in place. Two labeled PRs take turns, so the last push wins.
 
-Each rollout runs `alembic upgrade head` on that environment's database first. A PR that adds a migration leaves `dev`'s database at its revision, so a later rollout from a branch without that revision fails its `db-migrate` init container until a branch that has it rolls out again. The running pods keep serving meanwhile.
+Each rollout runs `python -m cowork.db.hosted_migrate` on that environment's database first: cowork's lineage, then the Factory's PostgreSQL lineage, in one transaction. A PR that adds a migration leaves `dev`'s database at its revision, so a later rollout from a branch without that revision fails its `db-migrate` init container until a branch that has it rolls out again. The running pods keep serving meanwhile.
 
 ## Required cluster secrets
 
 The chart references these Secrets in the target namespace:
 
 - `cowork-db` — key `database_uri`, a Postgres SQLAlchemy URI. Consumed by the
-  `db-migrate` initContainer (`alembic upgrade head`) and the app's
+  `db-migrate` initContainer (`python -m cowork.db.hosted_migrate`) and the app's
   `DATABASE_URI`.
 - `mindsdb-secrets` — provider API keys: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
   `GEMINI_API_KEY`.
@@ -72,6 +72,16 @@ The chart references these Secrets in the target namespace:
   the pod starts, logs `draft_host_misconfigured` at boot and keeps previews
   on srcdoc. The pod reads the key at start, so a change needs a rollout
   restart.
+- `mindsdb-secrets`, key `COWORK_FACTORY_CLOUD_ORG_IDS` — the ids of the
+  organizations the Factory is offered to, comma-separated UUIDs. They stay
+  out of the values files because this repository is public. The reference is
+  optional: without the key the Factory is offered to nobody. The pod reads
+  the key at start, so a change needs a rollout restart. A new pod refuses to
+  start on an entry that isn't a UUID, and the old pods serve on, so check the
+  rollout's status. Then `GET /api/v1/capabilities`, asked by a member of the
+  organization, answers `"factory_cloud": true`. To undo it, take the id out,
+  or delete the key, and restart the rollout. The Factory closes for the
+  organization once the last old pod has stopped, and its records stay.
 
 ## Draft-preview host
 
@@ -416,7 +426,7 @@ and today's overlays no longer set it.
   prunes the oldest. `helm history --max 256` only caps the listing and cannot
   bring a pruned revision back. Staging retains no revision from before the
   September 13 boundary change.
-- Each pod's `db-migrate` initContainer runs `alembic upgrade head` from its
+- Each pod's `db-migrate` initContainer runs cowork's `alembic upgrade head` from its
   own image. Every production image built before 2026-09-13 lacks
   `e2262a14c001_artifact_identities.py`, which reached production in the same
   release as the boundary change. A production rollback to one of those

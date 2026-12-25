@@ -10,7 +10,6 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
-from anton.publisher import list_published
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, select
@@ -247,6 +246,8 @@ def _published_record(base: Path, *names: str) -> list[tuple[str, str]]:
 
 def _inventory(api_key: str, publish_url: str) -> dict[str, set[str]]:
     try:
+        from anton.publisher import list_published
+
         values = list_published(
             api_key=api_key, publish_url=publish_url,
             ssl_verify=publisher_request_ssl_verify(),

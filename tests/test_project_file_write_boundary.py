@@ -76,7 +76,8 @@ def test_write_sanitizes_each_component_at_the_filesystem_boundary(
     # The replacement and cleanup helpers also sanitize their direct children.
     temporary = sanitized[4]
     assert temporary.startswith(".cowork-file-") and temporary.endswith(".tmp")
-    assert sanitized[4:] == [temporary, "notes.txt", temporary]
+    # Unlink also takes the basename of the temporary path after checking containment in its parent.
+    assert sanitized[4:] == [temporary, "notes.txt", temporary, str(base / "nested" / temporary)]
     assert opened == [(base, ("nested",), {"create": True})]
     assert (base / "nested" / "notes.txt").read_text(encoding="utf-8") == "hello"
     assert result["path"] == "nested/notes.txt"

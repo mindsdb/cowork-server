@@ -250,6 +250,31 @@ ALLOWLIST = (
         "fixed Git command, optionally wrapped by the bundled sandbox for filtered reads; refused in org mode",
     ),
     (
+        "coding/workspace.py",
+        "GitRunner.run",
+        "subprocess.Popen",
+        "the same Git argv and environment as subprocess.run above, started so a caller can "
+        "stop it (a clone the window stops); refused before spawn by _org_mode()",
+    ),
+    (
+        "coding/workspace.py",
+        "GitRunner.open_ref_transaction",
+        "subprocess.Popen(git)",
+        "fixed shell-free update-ref protocol for a local Factory checkout, refused before spawn by _org_mode()",
+    ),
+    (
+        "coding/workspace.py",
+        "GitRunner.run",
+        "subprocess.CompletedProcess",
+        "the result record of the Popen(git) run above; it starts no process",
+    ),
+    (
+        "factory/worktrees.py",
+        "<module>",
+        "subprocess",
+        "type-only import of CompletedProcess for _FactoryGit, which runs Git only through GitRunner.run",
+    ),
+    (
         "server.py",
         "_warm_agent_runtime",
         "importlib.import_module",
@@ -311,6 +336,20 @@ ALLOWLIST = (
         "a conversion: a fixed command that runs cowork's own "
         "cowork.services.export_child module, never a name or path from input or "
         "an agent's file",
+    ),
+    (
+        "factory/library_watch_runner.py",
+        "<module>",
+        "subprocess",
+        "import backing the Library watcher's helper process below",
+    ),
+    (
+        "factory/library_watch_runner.py",
+        "ChildWatch.__init__",
+        "subprocess.Popen",
+        "the Library watcher's helper on a desktop's Factory sidecar, refused before spawn by _org_mode(): a fixed "
+        "command that runs cowork's own cowork.factory.library_watch_child module, never a name or path from "
+        "input or an agent's file; the watched paths reach it as data on its standard input",
     ),
     (
         "services/desktop_page_checker.py",

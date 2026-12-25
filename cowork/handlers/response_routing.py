@@ -846,7 +846,9 @@ def ineligible_reason(
     has_attachments: bool,
     has_disabled_connections: bool,
     is_comparison_side: bool = False,
+    is_factory_anton: bool = False,
     is_pinned_schedule: bool = False,
+    is_wrap_up: bool = False,
     has_doc: bool = False,
     is_computer: bool = False,
 ) -> str | None:
@@ -855,6 +857,8 @@ def ineligible_reason(
     A model-comparison side always goes to the agent: the gate answers on its
     own model, so a direct answer would compare the gate against itself.
     A pinned schedule also requires its selected model to answer.
+    A Factory Stop's wrap-up asks the agent to write its note, which only
+    the agent's tools can do (``ResponsesHandler.wrap_up_attempt_id``).
 
     `has_doc`: the turn asks for its answer as a doc, or acts on the open
     doc ("Edit with agent", a selection). The answer belongs in the doc,
@@ -866,10 +870,14 @@ def ineligible_reason(
     Only the agent has the `computer` tool, so a direct answer could only
     say it can't act.
     """
+    if is_factory_anton:
+        return "factory_anton"
     if is_comparison_side:
         return "comparison_side"
     if is_pinned_schedule:
         return "pinned_schedule"
+    if is_wrap_up:
+        return "wrap_up"
     if has_non_text_input:
         return "non_text_input"
     if has_attachments:

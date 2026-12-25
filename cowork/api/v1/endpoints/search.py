@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
 from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope
 from cowork.db.units import run_db, run_efs
+from cowork.factory.search import router as factory_search_router
 from cowork.services.artifact_metadata import is_widget
 from cowork.services.artifact_roots import artifacts_sources_for_scan as _sources_for_scan
 from cowork.services.artifacts import list_artifacts as _list_artifacts
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 # artifact listing is a separate, desktop-only filesystem scan of the caller's
 # own projects root; org mode skips it explicitly below.)
 router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
+router.include_router(factory_search_router)
 
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 

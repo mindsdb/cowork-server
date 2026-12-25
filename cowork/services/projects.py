@@ -20,6 +20,7 @@ from cowork.common.paths import (
     PinnedDir,
     dir_mkdir,
     dir_rename,
+    dir_rmdir,
     dir_rmtree,
     pinned_dir,
     safe_join,
@@ -39,6 +40,8 @@ from cowork.services.shared_resources import RESOURCE_LOCK_TIMEOUT_SECONDS
 from cowork.turnqueue.redis_client import SYNC_CALL_BUDGET_S, redis_deadline
 
 if TYPE_CHECKING:
+    from cowork.coding.project_models import ProjectResource
+    from cowork.factory.other_stores import OtherStoresFolders, ProjectFolder
     from cowork.services.skills import ProjectReferenceRewrite
 
 logger = logging.getLogger(__name__)
@@ -200,6 +203,97 @@ class ProjectPathNotAllowedError(ValueError):
     """A caller chose a project folder on a deployment that does not allow one."""
 
 
+def library_folder_overlap(*, folder: str | Path, project_name: str, removes_a_remote: bool = False) -> str:
+    """Why a project can't take `folder`, which equals, sits inside or holds
+    the own Library folder of the project `project_name`
+    (`LibraryFolderOwners`). With `removes_a_remote`, the
+    change only removes a checkout's remote, so the text says why that
+    matters and what the person can do instead."""
+    overlap = f"'{folder}' is the Library folder of the project '{project_name}', sits inside it, or holds it."
+    if removes_a_remote:
+        return f"{overlap} A checkout with no remote is where agents work in place, so keep its remote."
+    return f"{overlap} Choose another folder."
+
+
+class LibraryFolderOwners:
+    """The projects whose own Factory Library folder a folder equals, sits
+    inside or holds: in this store, and in the other stores of this build
+    (``cowork.factory.other_stores``). A project's chats and agents work in
+    its own folder in place, and Factory's agents in each folder it lists and
+    each checkout with no remote, so the files they work on would list as the
+    Library folder's project's pages, as a worktree's would. A project refuses
+    such a folder, and the Library folder's Save refuses the same overlap from
+    its side (``cowork.factory.library_folder``). Both compare folders as
+    their volume opens them (``real_folders_overlap``), so on a volume that
+    tells case apart ``Notes`` neither is nor holds ``notes``.
+
+    A comparison reads the disk, and a saved Library folder may sit on a slow
+    share, so each pair of folders is compared once per instance. The other
+    stores are read once per instance (``read_other_stores``), since this
+    store's lock doesn't guard them. A caller that must check under the
+    store's writer lock reads the other stores, and checks each folder it
+    knows of, before it takes the lock, so the check under the lock reads the
+    disk only for a row saved since."""
+
+    def __init__(self, session: ScopedSession) -> None:
+        self.session = session
+        self._others: list[ProjectFolder] | None = None
+        self._overlaps: dict[tuple[str, str], bool] = {}
+
+    def read_other_stores(self, *, found: list[ProjectFolder] | None = None) -> list[ProjectFolder]:
+        """The other stores' Library folders, read once per instance. A
+        caller that checks a folder under this store's writer lock calls this
+        before it takes the lock. A caller that has read the other stores
+        already (``other_stores.other_stores_folders``) passes their Library
+        folders as ``found``, so no store is read twice."""
+        from cowork.factory.other_stores import other_stores_library_folders
+
+        if self._others is None and found is not None:
+            self._others = found
+        if self._others is None:
+            url = self.session.get_bind().url.render_as_string(hide_password=False)
+            self._others = other_stores_library_folders(db_uri=url)
+        return self._others
+
+    def _saved(self) -> list[ProjectFolder]:
+        from cowork.factory.models import FactoryProjectLibraryFolder
+        from cowork.factory.other_stores import ProjectFolder
+
+        others = self.read_other_stores()
+        self.session.reach_factory_rows()
+        rows = self.session.exec(
+            self.session.select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)
+        ).all()
+        here = []
+        for row in rows:
+            owner = self.session.get(Project, row.project_id)
+            name = display_label(owner) if owner else str(row.project_id)
+            here.append(ProjectFolder(
+                folder=Path(row.folder), project_name=name, kind="library", project_id=row.project_id,
+            ))
+        return [*here, *others]
+
+    def _overlap(self, *, path: Path, saved: Path) -> bool:
+        from cowork.factory.library_folder import real_folder, real_folders_overlap
+
+        key = (str(path), str(saved))
+        if key not in self._overlaps:
+            self._overlaps[key] = real_folders_overlap(left=real_folder(folder=path), right=real_folder(folder=saved))
+        return self._overlaps[key]
+
+    def owner(self, *, path: Path) -> str | None:
+        """The name of the first project whose own Library folder ``path``
+        equals, sits inside or holds, or None when it overlaps none."""
+        from cowork.factory.models import FactoryProjectLibraryFolder
+
+        if not self.session.has_table(FactoryProjectLibraryFolder):
+            return None
+        for saved in self._saved():
+            if self._overlap(path=path, saved=saved.folder):
+                return saved.project_name
+        return None
+
+
 class ProjectInUseError(Exception):
     """Another person still has conversations or schedules in a shared project.
 
@@ -292,6 +386,11 @@ def sits_in_another_partition(
 class ProjectService:
     def __init__(self, session: ScopedSession) -> None:
         self.session = session
+        #: The projects whose own Library folder an adopted folder, or a
+        #: folder a new project lists, overlaps. A caller that stages a
+        #: project's folders hands this to its ``ProjectRepositoryService``,
+        #: so the other stores are read once.
+        self.library_folders = LibraryFolderOwners(session)
 
     def ensure_general_for_scope(self) -> Project | None:
         """The caller's default project, provisioned on demand.
@@ -782,6 +881,16 @@ class ProjectService:
         ) as destination:
             dir_rename(source, source_name, destination, destination_name)
 
+    def discard_allocated_dir(self, path: Path) -> None:
+        """Undo allocation on rollback only if the new directory is still empty."""
+        try:
+            with self._root_fd() as root:
+                dir_rmdir(root, self._child_name(path))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Could not remove the empty project folder %s after rollback", path)
+
     def _rmtree_in_root(self, path: Path) -> None:
         with self._root_fd() as root:
             dir_rmtree(root, self._child_name(path))
@@ -1098,8 +1207,63 @@ class ProjectService:
                 continue
         return False
 
-    def _adopt_project_dir(self, base: str, path: Path) -> tuple[str, Path]:
+    def _republish_library_pages_in_the_store(self, project_id: UUID) -> None:
+        """Mark each Factory Library page Cowork made in the project's own
+        Library folder as waiting for its publish, before the delete's
+        cascade takes the folder's row. Each such page then has its file in
+        the store's Library folder again, where a page copied at the folder's
+        Save still has its file from before the Save. The mark makes the next
+        open, list or start write the head there
+        (`cowork.factory.library.publish_pending_page`), where the
+        outside-change check would keep that older file as an `external`
+        version on top of the head. A page whose file the Save found at its
+        path, which the person's file there makes `file_origin` `folder`,
+        counts too: Cowork made it in the store, where its file lives from now
+        on, so it takes `file_origin` `cowork` again, and the person's file in
+        the folder stays as it is. A page a listing made from the folder fits
+        no place in the store, so the Library leaves it out instead
+        (`cowork.factory.library.made_by_a_listing`)."""
+        from cowork.factory.library import made_by_a_listing
+        from cowork.factory.models import FactoryProjectLibraryFolder, LibraryPageRow
+
+        if (
+            not self.session.has_table(FactoryProjectLibraryFolder)
+            or self.session.get(FactoryProjectLibraryFolder, project_id) is None
+        ):
+            return
+        pages = self.session.select(LibraryPageRow).where(
+            LibraryPageRow.project_id == str(project_id), LibraryPageRow.head_version > 0,
+        )
+        for page in self.session.exec(pages).all():
+            if made_by_a_listing(page=page):
+                continue
+            page.pending_version = page.head_version
+            page.file_origin = "cowork"
+            self.session.add(page)
+
+    def _forget_unlisted_library_files(self, project_id: UUID) -> None:
+        """Delete the project's records of the files in its own Library
+        folder whose listed pages were deleted (`library_unlisted_files`),
+        which only that folder's listing reads. The table keys them by the
+        project's id with no foreign key, so the delete's cascade leaves them,
+        and no listing of the folder runs for the project again."""
+        from cowork.factory.models import LibraryUnlistedFile
+
+        if not self.session.has_table(LibraryUnlistedFile):
+            return
+        unlisted = self.session.select(LibraryUnlistedFile).where(LibraryUnlistedFile.project_id == str(project_id))
+        for row in self.session.exec(unlisted).all():
+            self.session.delete(row)
+
+    def _adopt_project_dir(
+        self, base: str, path: Path, *, location_others: OtherStoresFolders | None = None,
+    ) -> tuple[str, Path]:
         """Take a folder the user already has, creating nothing.
+
+        With ``location_others``, the other stores' folders New project's
+        create read before the name lock, the folder must also pass
+        ``project_location.refuse_location``. Code mode's create and the
+        legacy import pass none and keep their own rules.
 
         The tenancy refusal comes before any filesystem access on purpose: an
         org deployment does not run on the caller's machine, so statting a
@@ -1125,6 +1289,12 @@ class ProjectService:
             raise ValueError("Choose a folder outside the Cowork projects directory")
         if self._path_in_use(resolved):
             raise ValueError("Another project already uses this folder")
+        if location_others is not None:
+            from cowork.services.project_location import refuse_location
+
+            refuse_location(session=unsafe_unscoped_session(self.session), folder=resolved, others=location_others)
+        if (owner := self.library_folders.owner(path=resolved)) is not None:
+            raise ValueError(library_folder_overlap(folder=resolved, project_name=owner))
         # Refused rather than bumped to `<name>-2`. The allocated path can
         # safely bump because `mkdir` arbitrates a concurrent pair; adoption
         # creates nothing, so it has no such backstop and `projects` has no
@@ -1143,52 +1313,76 @@ class ProjectService:
             )
         return base, resolved
 
+    def stage_project_create(
+        self, name: str, *, project_id: UUID | None = None, path: Path | None = None,
+        allow_name_collision: bool = False, location_others: OtherStoresFolders | None = None,
+    ) -> Project:
+        """Allocate a Project in the caller's transaction and name namespace lock."""
+        sanitized = self._sanitize_name(name)
+        if sanitized == GENERAL_PROJECT:
+            sanitized = f"{GENERAL_PROJECT}-2"
+        if path is not None:
+            if allow_name_collision:
+                sanitized = self._unique_name(sanitized)
+            final_name, project_dir = self._adopt_project_dir(sanitized, path, location_others=location_others)
+        else:
+            final_name, project_dir = self._allocate_project_dir(sanitized)
+        try:
+            project = Project(
+                id=project_id or uuid4(), name=final_name,
+                display_name=self._unique_display_name(self._display_base(name, final_name)),
+                path=str(project_dir), is_active=False,
+            )
+            self.session.add(project)
+        except Exception:
+            if path is None:
+                self.discard_allocated_dir(project_dir)
+            raise
+        return project
+
     def create_project(
         self,
         name: str,
         *,
         project_id: UUID | None = None,
         path: Path | None = None,
+        repositories: list[ProjectResource] | None = None,
     ) -> Project:
-        sanitized = self._sanitize_name(name)
-        # `general` belongs to the system row. A member creating it first would own
-        # an undeletable, user-attributed project AND block the real default,
-        # which is looked up by name.
-        if sanitized == GENERAL_PROJECT:
-            sanitized = f"{GENERAL_PROJECT}-2"
-        with self._name_namespace_lock():
-            if path is not None:
-                final_name, project_dir = self._adopt_project_dir(sanitized, path)
-            else:
-                # No exist_ok: `_unique_name` is a read-then-write with no unique
-                # constraint behind it, so two concurrent creates can pick the same name.
-                # Letting mkdir fail keeps them from sharing one directory (where deleting
-                # either would rmtree the other's files) and stops a leftover directory
-                # being adopted with stale contents. On collision, take the next name.
-                final_name, project_dir = self._allocate_project_dir(sanitized)
-            # self._scaffold(project_dir)
-            # The literal input, kept verbatim; `final_name` stays the slug. A new
-            # project always gets an explicit display_name -- NULL means "predates
-            # the column", never "the user typed nothing" (ENG-1676).
-            display = self._unique_display_name(self._display_base(name, final_name))
-            project = (
-                Project(
-                    id=project_id,
-                    name=final_name,
-                    display_name=display,
-                    path=str(project_dir),
-                    is_active=False,
-                )
-                if project_id is not None
-                else Project(
-                    name=final_name,
-                    display_name=display,
-                    path=str(project_dir),
-                    is_active=False,
-                )
+        from cowork.services.project_repositories import ProjectRepositoryService
+
+        repository_service = ProjectRepositoryService(self.session, library_folders=self.library_folders)
+        # The Library folder checks read the other stores and the disk, so they run before the name lock and before
+        # the INSERT takes this store's writer lock. The checks under those locks then compare only a Library folder
+        # saved since. A deployment that refuses a chosen folder (`_adopt_project_dir`) reads nothing for one.
+        location_others = None
+        if path is not None and not tenant_scope_required():
+            from cowork.factory.other_stores import other_stores_folders
+
+            location_others = other_stores_folders(
+                db_uri=self.session.get_bind().url.render_as_string(hide_password=False),
             )
-            self.session.add(project)
-            self.session.commit()
+            self.library_folders.read_other_stores(found=location_others.library_folders)
+        repository_service.compare_library_folders(repositories or [])
+        with self._name_namespace_lock():
+            project = self.stage_project_create(
+                name, project_id=project_id, path=path, location_others=location_others,
+            )
+            project_dir = Path(project.path)
+            final_name = project.name
+            try:
+                if repositories:
+                    from cowork.coding.project_models import repository_connections
+
+                    repository_service.stage_resources(project, repositories)
+                    chosen = repository_connections(repositories, [])
+                    if chosen:
+                        project.code_connections = [connection.model_dump() for connection in chosen]
+                self.session.commit()
+            except Exception:
+                self.session.rollback()
+                if path is None:
+                    self.discard_allocated_dir(project_dir)
+                raise
 
         # Skill symlink distribution only runs where skills and projects stay
         # unpartitioned (skill_links.links_apply_to; see SkillService).
@@ -1234,6 +1428,9 @@ class ProjectService:
 
     def resolve_update_name(self, project: Project, name: str) -> str:
         """Return the canonical collision-resolved name for an update."""
+        if not self.session.scope.partitioned and not tenant_scope_required() and self.directory_is_external(project):
+            # The label can change without moving a user-owned folder or its slug.
+            return project.name
         sanitized = self._sanitize_name(name)
         if sanitized == GENERAL_PROJECT and project.name != GENERAL_PROJECT:
             sanitized = f"{GENERAL_PROJECT}-2"
@@ -1590,6 +1787,7 @@ class ProjectService:
         # left behind instead — an orphaned directory beats a wrong-target rm.
         path = Path(project.path)
         staged_path: Path | None = None
+        kept_folder: Path | None = None
         try:
             safe = self._project_path(project.name)
         except ValueError:
@@ -1612,6 +1810,7 @@ class ProjectService:
                     "root; leaving it in place",
                     project.name,
                 )
+                kept_folder = path
             else:
                 logger.warning(
                     "delete_project: stored path %s does not match the derived "
@@ -1631,7 +1830,27 @@ class ProjectService:
             self._stage_default_fallback(project)
             if before_commit is not None:
                 before_commit()
+            # After before_commit, which can end a transaction, and with it the reach.
+            self.session.reach_factory_rows()
+            self._republish_library_pages_in_the_store(project_id)
+            self._forget_unlisted_library_files(project_id)
             self.session.delete(project)
+            from cowork.factory.models import KindOfWorkRow, MemoryFolderRow
+
+            if self.session.has_table(KindOfWorkRow):
+                # Flush the deletion before reading overrides. On SQLite a concurrent Factory
+                # settings write then either finishes first or sees a missing project, since
+                # the flush takes the one write lock. PostgreSQL orders the two by no such
+                # lock, so there a write that began first can leave its override behind.
+                self.session.flush()
+                overrides = self.session.select(KindOfWorkRow).where(KindOfWorkRow.project_id == str(project_id))
+                for override in self.session.exec(overrides).all():
+                    self.session.delete(override)
+            if self.session.has_table(MemoryFolderRow):
+                self.session.flush()
+                folders = self.session.select(MemoryFolderRow).where(MemoryFolderRow.project_key == str(project_id))
+                for folder in self.session.exec(folders).all():
+                    self.session.delete(folder)
             self.session.commit()
         except Exception:
             self.session.rollback()
@@ -1669,6 +1888,21 @@ class ProjectService:
                 "Could not remove the deleted project's memory tiers",
                 extra=log_context(project_id=project_id),
             )
+        if kept_folder is not None:
+            # After the commit, so no fan-out that reads the project rows
+            # (skill_links._all_projects) links into the folder again.
+            from cowork.services.skill_links import links_apply_to, remove_store_links
+
+            try:
+                if links_apply_to(self.session.scope):
+                    remove_store_links(project_dir=kept_folder)
+            except Exception:
+                # Committed already: a link left behind must not turn the
+                # delete into a 500 the client retries against a missing row.
+                logger.exception(
+                    "Could not remove skill links from the deleted project's folder",
+                    extra=log_context(project_id=project_id),
+                )
         if staged_path is not None and staged_path.exists():
             try:
                 self._rmtree_in_root(staged_path)

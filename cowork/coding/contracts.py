@@ -4,9 +4,10 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, StringConstraints, computed_field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator, model_validator
 
 from cowork.coding.redaction import redact_text, sanitize
+from cowork.factory.input_contracts import EngineSubmission, SubmittedInput
 from cowork.coding.command_approvals import CommandWarning, command_warning
 from cowork.coding.questions import PendingQuestion
 from cowork.coding.repository_setup_models import TaskRepositorySetup
@@ -319,6 +320,8 @@ class PendingApproval(BaseModel):
     #: What Always allow keeps allowing for the rest of the task: commands that start with these words, run in
     #: ``cwd``, as ``command_rule`` remembers them, or on a ``site`` card the site. Set whenever ``allow_session`` is: a card shows what it keeps.
     session_rule: str | None = None
+    #: Approving runs ``detail`` as written and nothing else (``runs_only_the_command``).
+    command_only: bool = False
     created_at: datetime = Field(default_factory=utc_now)
 
     @computed_field
@@ -327,6 +330,55 @@ class PendingApproval(BaseModel):
         """Why Always allow keeps more than its words say, as the Factory's card warns of the same rule: its program
         runs any code it is handed, or scripts the agent can edit. A card asks a second click for it."""
         return command_warning(self.session_rule) if self.session_rule else None
+
+
+#: The titles of Code's records that open and close an engine approval or
+#: question, and of the marker a Stop writes before it cancels them. The
+#: Factory's engine adapter reads them (cowork/factory/engine_capture.py).
+ANSWER_NEEDED = "Answer needed"
+YOUR_ANSWERS = "Your answers"
+QUESTION_CANCELLED = "Question cancelled"
+APPROVAL_RESOLVED = "Approval resolved"
+STOPPING_TASK = "Stopping task"
+
+
+class ApprovalRecordData(BaseModel):
+    """The data of Code's records of one engine approval.
+
+    The pending record describes the request. The closing record carries the
+    decision, or the status of a close: "expired", "withdrawn" or "failed"
+    when no one decided, and "cancelled" on Stop's own deny.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    approval_id: str = Field(alias="approvalId")
+    kind: str | None = None
+    cwd: str | None = None
+    risk: str | None = None
+    scope: str | None = None
+    allow_session: bool | None = Field(default=None, alias="allowSession")
+    session_rule: str | None = Field(default=None, alias="sessionRule")
+    command_only: bool | None = Field(default=None, alias="commandOnly")
+    decision: str | None = None
+    status: str | None = None
+
+    def record(self) -> dict:
+        """The record's data, with only the fields its writer set."""
+        return self.model_dump(by_alias=True, exclude_unset=True)
+
+
+class QuestionRecordData(BaseModel):
+    """The data of Code's records of one engine question; ``status`` is "expired" when the broker's own timer canceled it."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    question_id: str = Field(alias="questionId")
+    status: str | None = None
+
+    def record(self) -> dict:
+        """The record's data, with only the fields its writer set."""
+        return self.model_dump(by_alias=True, exclude_unset=True)
 
 
 class InputReference(BaseModel):
@@ -351,10 +403,17 @@ class InputReference(BaseModel):
 
 
 class QueuedInstruction(BaseModel):
+    factory_input: EngineSubmission | None = None
     id: str
     prompt: str = Field(min_length=1, max_length=200_000)
     attachments: list[InputReference] = Field(default_factory=list, max_length=20)
     created_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def wrap_up_attempt_id(self) -> str | None:
+        """The Factory Stop attempt whose wrap-up text this is, which only Factory queues
+        (``cowork.factory.engine_wrap_up``)."""
+        return self.factory_input.wrap_up_attempt_id if self.factory_input is not None else None
 
 
 class TaskWorkspace(BaseModel):
@@ -367,6 +426,7 @@ class TaskWorkspace(BaseModel):
     base_revision: str | None = None
     base_branch: str | None = None
     task_branch: str | None = None
+    reused_task_branch: bool = Field(default=False, exclude_if=lambda reused: not reused)
     source_dirty: bool = False
 
 
@@ -376,6 +436,7 @@ class SourceComment(BaseModel):
     body: str = Field(default="", max_length=20_000)
     url: str = Field(default="", max_length=8_192)
     created_at: str = Field(default="", max_length=120)
+    body_truncated: bool = Field(default=False, exclude=True)
 
 
 class SourceAttachment(BaseModel):
@@ -396,6 +457,9 @@ class SourceContext(BaseModel):
     author: str = Field(default="", max_length=512)
     comments: list[SourceComment] = Field(default_factory=list, max_length=100)
     attachments: list[SourceAttachment] = Field(default_factory=list, max_length=100)
+    # Factory reports bounded provider reads. Existing Code response models omit these internal flags.
+    comments_truncated: bool = Field(default=False, exclude=True)
+    body_truncated: bool = Field(default=False, exclude=True)
 
 
 class DeliveryRecord(BaseModel):
@@ -448,6 +512,11 @@ class ResolvedSkill(BaseModel):
     version: str | None = None
     content_hash: str
 
+    @property
+    def factory_snapshot(self) -> bool:
+        """A Factory bundle's winner, from whichever layer (``SkillRuntimeResolver._bundle_factory_skill``)."""
+        return self.id == f"factory:{self.name}"
+
 
 class TerminalTab(BaseModel):
     id: str = Field(min_length=1, max_length=128)
@@ -465,7 +534,21 @@ class TerminalTab(BaseModel):
         return label
 
 
+def task_runs_only_here(task_mode: TaskMode, *, factory_owned: bool) -> bool:
+    """Plan mode and a Factory agent work only in a workspace on this computer."""
+    return task_mode == "plan" or factory_owned
+
+
+def local_only_reason(task_mode: TaskMode) -> str:
+    """Who a this-computer-only refusal names: Plan mode, or else the Factory agent."""
+    return "Plan mode" if task_mode == "plan" else "A Factory agent"
+
+
 class CodingSession(BaseModel):
+    # Set only by the desktop Factory launcher. A stored task predating it is direct.
+    factory_owned: bool = False
+    # Set by the Factory launcher for an agent that writes no code: its Read only can't change.
+    factory_reads_only: bool = False
     schema_version: int = SCHEMA_VERSION
     id: str
     title: str
@@ -476,6 +559,9 @@ class CodingSession(BaseModel):
     # Chosen while a turn was running, which keeps the mode it started with;
     # the next turn takes this one.
     next_permission_mode: PermissionMode | None = None
+    # Set once the person picks a permission for the task, so the approval of a
+    # Factory writer's plan keeps that pick (CodingPlanningOperations.submit_mode_turn).
+    permission_picked: bool = False
     task_mode: TaskMode = "build"
     reasoning_effort: ReasoningEffort | None = None
     service_tier: ServiceTier = "standard"
@@ -510,7 +596,8 @@ class CodingSession(BaseModel):
     computer_status: Literal["online", "offline", "draining"] | None = None
     computer_is_local: bool = True
     task_capabilities: TaskCapabilities = Field(default_factory=TaskCapabilities)
-    resource_ids: list[str] = Field(default_factory=list, max_length=64)
+    # A full-project snapshot can contain more resources than an explicit selection.
+    resource_ids: list[str] = Field(default_factory=list)
     scope_all_project_resources: bool = True
     runtime_epoch: int = Field(default=1, ge=1)
     project_id: str | None = None
@@ -561,10 +648,30 @@ class CodingSession(BaseModel):
     event_count: int = 0
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    # When the task's last turn started. None before its first turn, and for a
+    # task whose last turn an older build ran.
+    turn_started_at: datetime | None = None
+
+    @property
+    def runs_only_here(self) -> bool:
+        return task_runs_only_here(self.task_mode, factory_owned=self.factory_owned)
 
     @property
     def effective_permission_mode(self) -> PermissionMode:
         return effective_permission_mode(self.permission_mode, self.task_mode, self.writes_allowed)
+
+    @property
+    def picked_permission_mode(self) -> PermissionMode | None:
+        """The permission the person picked for the task's next turn, or None when they picked none."""
+        return (self.next_permission_mode or self.permission_mode) if self.permission_picked else None
+
+    @property
+    def effective_network_access(self) -> bool:
+        """Whether the task's sandbox reaches the network now. A Factory agent's does only in a build in Full access,
+        whatever ``network_access`` holds: a plan never does, since Codex can't ask while it plans."""
+        if self.factory_owned:
+            return self.task_mode == "build" and self.permission_mode == PermissionMode.full_access
+        return self.network_access
 
 
 class WorkspaceInspection(BaseModel):
@@ -736,8 +843,13 @@ class SessionRecoverRequest(BaseModel):
 
 
 class TurnRequest(BaseModel):
+    factory_input: SubmittedInput | None = None
     prompt: str = Field(min_length=1, max_length=200_000)
     attachments: list[InputReference] = Field(default_factory=list, max_length=20)
+
+
+class CancelTurnRequest(BaseModel):
+    expected_turn_id: str = Field(min_length=1)
 
 
 class ModeTurnRequest(TurnRequest):

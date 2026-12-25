@@ -27,6 +27,7 @@ import ntpath
 import os
 import re
 import stat
+import unicodedata
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -239,9 +240,11 @@ def existing_draft_entry_name(
     is ever supplied to ``openat``.  A replacement after the scan remains safe:
     the subsequent descriptor-relative open uses ``O_NOFOLLOW``.
 
-    ``native_case`` also accepts a spelling the filesystem itself accepts. It
-    exists because ``resolve_source`` opens by path and so inherits the
-    volume's own case rules, and a boundary stricter than the gate behind it
+    ``native_case`` also accepts a spelling the filesystem itself accepts,
+    one that differs only in case or in Unicode normalization (APFS keeps
+    a name as it was written, often NFD, and opens it by its NFC spelling
+    too). It exists because ``resolve_source`` opens by path and so inherits
+    the volume's own rules, and a boundary stricter than the gate behind it
     makes a reported source unsaveable. The filesystem decides, never the
     platform: the requested spelling has to name the same inode as the entry,
     which on a case-sensitive volume it cannot. The name returned is still the
@@ -253,16 +256,17 @@ def existing_draft_entry_name(
     the walk.
     """
     insensitive_matches: list[str] = []
+    folded = unicodedata.normalize("NFC", requested).casefold()
     with dir_scandir(directory) as entries:
         for entry in entries:
             if budget is not None:
                 budget.spend()
             if entry.name == requested:
                 return entry.name
-            if native_case and entry.name.lower() == requested.lower():
+            if native_case and unicodedata.normalize("NFC", entry.name).casefold() == folded:
                 insensitive_matches.append(entry.name)
-    # Ambiguous only on a case-sensitive volume, where the exact match above
-    # is the only correct answer anyway.
+    # Ambiguous only on a volume that keeps both spellings apart, where the
+    # exact match above is the only correct answer anyway.
     if len(insensitive_matches) == 1:
         if _names_one_inode(directory, requested, insensitive_matches[0]):
             return insensitive_matches[0]
@@ -322,7 +326,9 @@ def refuse_housekeeping(*, parts: tuple[str, ...]) -> None:
         raise ArtifactFileRefused(OmittedReason.HOUSEKEEPING, "housekeeping name")
 
 
-def _disk_name(*, directory: PinnedDir, requested: str, budget: ScanBudget | None) -> str:
+def _disk_name(
+    *, directory: PinnedDir, requested: str, budget: ScanBudget | None, native_case: bool = False
+) -> str:
     """The directory's own spelling of *requested*, or a refusal.
 
     Without a directory descriptor the name is joined onto a path, so a name
@@ -332,13 +338,15 @@ def _disk_name(*, directory: PinnedDir, requested: str, budget: ScanBudget | Non
     without a scan. The scan still decides every name that exists, so an open
     only ever receives the spelling the directory returned. A name the
     filesystem can't encode, such as one holding a lone surrogate, names
-    nothing on disk either.
+    nothing on disk either. *native_case* is ``existing_draft_entry_name``'s.
     """
     if directory.fd is None and _windows_rewrites(name=requested):
         raise ArtifactFileRefused(OmittedReason.TRAVERSAL, "segment is not a plain name")
     try:
         dir_lstat(directory, requested)
-        return existing_draft_entry_name(directory, requested, budget=budget)
+        return existing_draft_entry_name(
+            directory, requested, native_case=native_case, budget=budget
+        )
     except (OSError, ValueError) as exc:
         raise ArtifactFileRefused(OmittedReason.MISSING, "no such entry") from exc
 
@@ -426,6 +434,7 @@ def _open_regular_file(
     parts: tuple[str, ...],
     resources: ExitStack,
     budget: ScanBudget | None,
+    native_case: bool = False,
 ) -> _OpenedFile:
     """Walk *parts* down from *folder* and open the regular file at the end.
 
@@ -433,6 +442,7 @@ def _open_regular_file(
     directory on the way is closed once its child is open, so the walk holds
     at most two descriptors of its own at a time. With a *budget*, every
     directory entry the walk reads spends one; without one it reads them all.
+    *native_case* is ``existing_draft_entry_name``'s, for every segment.
     """
     if not parts:
         raise ArtifactFileRefused(OmittedReason.TRAVERSAL, "empty path")
@@ -443,7 +453,12 @@ def _open_regular_file(
         for requested in parts[:-1]:
             child = _descend(
                 directory=current,
-                name=_disk_name(directory=current, requested=requested, budget=budget),
+                name=_disk_name(
+                    directory=current,
+                    requested=requested,
+                    budget=budget,
+                    native_case=native_case,
+                ),
                 checked=checked,
             )
             # Swap before closing, so the finally below still closes the child
@@ -451,7 +466,9 @@ def _open_regular_file(
             parent, current = current, child
             if parent is not folder:
                 parent.close()
-        name = _disk_name(directory=current, requested=parts[-1], budget=budget)
+        name = _disk_name(
+            directory=current, requested=parts[-1], budget=budget, native_case=native_case
+        )
         seen = refuse_link_by_lstat(directory=current, name=name)
         if seen is not None:
             checked.append(seen)
@@ -519,6 +536,7 @@ def read_artifact_file_entry(
     parts: tuple[str, ...],
     max_bytes: int,
     scan_budget: ScanBudget | None = None,
+    native_case: bool = False,
 ) -> ArtifactFileContent:
     """Read the regular file at *parts* below *folder*, at most *max_bytes* long.
 
@@ -537,6 +555,8 @@ def read_artifact_file_entry(
 
     *scan_budget* is shared by every read of one export: each read spends
     from it too, and an export that has spent it gets ``BUDGET`` for the rest.
+    With *native_case*, each segment also matches the spelling the volume
+    itself accepts, as ``existing_draft_entry_name`` decides it.
     """
     refuse_unsafe_parts(parts=parts)
     if len(parts) > MAX_PATH_PARTS:
@@ -548,7 +568,11 @@ def read_artifact_file_entry(
     with ExitStack() as resources:
         try:
             opened = _open_regular_file(
-                folder=folder, parts=parts, resources=resources, budget=budget
+                folder=folder,
+                parts=parts,
+                resources=resources,
+                budget=budget,
+                native_case=native_case,
             )
         finally:
             if scan_budget is not None:

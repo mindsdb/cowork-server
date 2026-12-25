@@ -1,0 +1,170 @@
+{
+  "base": "14f0783b8ba1464626f0719b337087390857a525",
+  "cases": [
+    {
+      "name": "clean",
+      "action": "done",
+      "ask": null,
+      "running": false,
+      "should_confirm": false,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": false,
+      "ask_state": null
+    },
+    {
+      "name": "rule only",
+      "action": "done",
+      "ask": "rule_proposal",
+      "running": false,
+      "should_confirm": false,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": false,
+      "ask_state": "open"
+    },
+    {
+      "name": "regular next agent",
+      "action": "done",
+      "ask": "next_agent",
+      "running": false,
+      "should_confirm": false,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": false,
+      "ask_state": "withdrawn"
+    },
+    {
+      "name": "rerun proposal",
+      "action": "done",
+      "ask": "rerun",
+      "running": false,
+      "should_confirm": true,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": true,
+      "ask_state": "open"
+    },
+    {
+      "name": "permission prompt",
+      "action": "done",
+      "ask": "permission",
+      "running": false,
+      "should_confirm": true,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": true,
+      "ask_state": "open"
+    },
+    {
+      "name": "ordinary question",
+      "action": "done",
+      "ask": "question",
+      "running": false,
+      "should_confirm": true,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": true,
+      "ask_state": "open"
+    },
+    {
+      "name": "running Build",
+      "action": "done",
+      "ask": null,
+      "running": true,
+      "should_confirm": true,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": false,
+      "ask_state": null
+    },
+    {
+      "name": "running Build and permission",
+      "action": "done",
+      "ask": "permission",
+      "running": true,
+      "should_confirm": true,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": true,
+      "ask_state": "open"
+    },
+    {
+      "name": "clean drop",
+      "action": "drop",
+      "ask": null,
+      "running": false,
+      "should_confirm": false,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": false,
+      "ask_state": null
+    },
+    {
+      "name": "drop at next agent",
+      "action": "drop",
+      "ask": "next_agent",
+      "running": false,
+      "should_confirm": false,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": false,
+      "ask_state": "withdrawn"
+    },
+    {
+      "name": "drop running Build",
+      "action": "drop",
+      "ask": null,
+      "running": true,
+      "should_confirm": true,
+      "base_http": 404,
+      "base_state": "in_progress",
+      "names_ask": false,
+      "ask_state": null
+    },
+    {
+      "name": "drop permission",
+      "action": "drop",
+      "ask": "permission",
+      "running": false,
+      "should_confirm": false,
+      "names_ask": false,
+      "ask_state": "open",
+      "base_http": 404,
+      "base_state": "in_progress"
+    },
+    {
+      "name": "drop rerun",
+      "action": "drop",
+      "ask": "rerun",
+      "running": false,
+      "should_confirm": false,
+      "names_ask": false,
+      "ask_state": "withdrawn",
+      "base_http": 404,
+      "base_state": "in_progress"
+    },
+    {
+      "name": "drop with a rule",
+      "action": "drop",
+      "ask": "rule_proposal",
+      "running": false,
+      "should_confirm": false,
+      "names_ask": false,
+      "ask_state": "open",
+      "base_http": 404,
+      "base_state": "in_progress"
+    },
+    {
+      "name": "drop pending permission and running agent",
+      "action": "drop",
+      "ask": "permission",
+      "running": true,
+      "should_confirm": true,
+      "names_ask": false,
+      "ask_state": "open",
+      "base_http": 404,
+      "base_state": "in_progress"
+    }
+  ]
+}

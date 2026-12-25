@@ -51,12 +51,17 @@ class SqliteConnectionRules:
     durability WAL is designed for: a power cut can lose the last commits,
     never corrupt the file. ``busy_timeout_ms`` is how long a statement waits
     for another connection's lock before it fails with "database is locked".
+    ``secure_delete`` overwrites what a delete or an update frees with zeros.
+    SQLite zeroes only what it frees while it is on, so a page this
+    connection frees never keeps a deleted row's text for a later scrub to
+    miss.
     """
 
     foreign_keys: bool
     journal_mode: JournalMode = JournalMode.WAL
     synchronous: Synchronous = Synchronous.NORMAL
     busy_timeout_ms: int = 5000
+    secure_delete: bool = True
 
     def pragmas(self) -> tuple[str, ...]:
         """The statements that apply these rules, in order. The busy timeout
@@ -66,6 +71,7 @@ class SqliteConnectionRules:
             f"PRAGMA journal_mode={self.journal_mode.value}",
             f"PRAGMA synchronous={self.synchronous.value}",
             f"PRAGMA foreign_keys={'ON' if self.foreign_keys else 'OFF'}",
+            f"PRAGMA secure_delete={'ON' if self.secure_delete else 'OFF'}",
         )
 
 

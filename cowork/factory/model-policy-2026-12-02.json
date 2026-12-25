@@ -1,0 +1,1938 @@
+{
+  "model_policy_version": "1",
+  "models": {
+    "mindshub_air": {
+      "name": "mindshub_air",
+      "provider": "mindshub",
+      "label": "MindsHub Air",
+      "default_for": ["planning", "coding", "router"],
+      "free_bucket": true,
+      "fallbacks": ["gemini-flash"],
+      "reasoning": { "levels": ["none", "low", "medium"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 1 },
+        "cache_write": { "placeholder_unit_price_cents": 12.5 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 20 },
+          "output": { "placeholder_unit_price_cents": 75 },
+          "cached_input": { "placeholder_unit_price_cents": 2 },
+          "cache_write": { "placeholder_unit_price_cents": 25 }
+        }
+      }
+    },
+    "mindshub_blaze": {
+      "name": "mindshub_blaze",
+      "provider": "mindshub",
+      "label": "MindsHub Blaze",
+      "free_bucket": false,
+      "reasoning": { "levels": ["none", "high"], "default": "high" },
+      "search": { "mode": "none" },
+      "caching": { "write_billable": false },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 99 },
+        "output": { "placeholder_unit_price_cents": 149 },
+        "cached_input": { "placeholder_unit_price_cents": 99 }
+      }
+    },
+    "sonnet": {
+      "name": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "label": "Claude Sonnet",
+      "accepted_aliases": ["claude-sonnet-5-5"],
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 250 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "sonnet-5-5": {
+      "name": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "label": "Claude Sonnet 5.5",
+      "accepted_aliases": ["sonnet-5.5"],
+      "family": "sonnet",
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 250 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "sonnet-5": {
+      "name": "claude-sonnet-5",
+      "provider": "anthropic",
+      "label": "Claude Sonnet 5",
+      "accepted_aliases": ["claude-sonnet-5"],
+      "family": "sonnet",
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 250 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "opus": {
+      "name": "claude-opus-5-5",
+      "provider": "anthropic",
+      "label": "Claude Opus",
+      "accepted_aliases": ["claude-opus-5-5"],
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 400 },
+        "output": { "placeholder_unit_price_cents": 2000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 500 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "opus-5-5": {
+      "name": "claude-opus-5-5",
+      "provider": "anthropic",
+      "label": "Claude Opus 5.5",
+      "accepted_aliases": ["opus-5.5"],
+      "family": "opus",
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 400 },
+        "output": { "placeholder_unit_price_cents": 2000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 500 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "opus-5": {
+      "name": "claude-opus-5",
+      "provider": "anthropic",
+      "label": "Claude Opus 5",
+      "accepted_aliases": ["claude-opus-5"],
+      "family": "opus",
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 500 },
+        "output": { "placeholder_unit_price_cents": 2500 },
+        "cached_input": { "placeholder_unit_price_cents": 50 },
+        "cache_write": { "placeholder_unit_price_cents": 625 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "fable": {
+      "name": "claude-fable-5-1",
+      "provider": "anthropic",
+      "label": "Claude Fable",
+      "accepted_aliases": ["claude-fable-5-1"],
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 1000 },
+        "output": { "placeholder_unit_price_cents": 5000 },
+        "cached_input": { "placeholder_unit_price_cents": 25 },
+        "cache_write": { "placeholder_unit_price_cents": 1250 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "fable-5-1": {
+      "name": "claude-fable-5-1",
+      "provider": "anthropic",
+      "label": "Claude Fable 5.1",
+      "accepted_aliases": ["fable-5.1"],
+      "family": "fable",
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 1000 },
+        "output": { "placeholder_unit_price_cents": 5000 },
+        "cached_input": { "placeholder_unit_price_cents": 25 },
+        "cache_write": { "placeholder_unit_price_cents": 1250 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "fable-5-2": {
+      "name": "claude-fable-5-2",
+      "provider": "anthropic",
+      "label": "Claude Fable 5.2",
+      "accepted_aliases": ["claude-fable-5-2", "fable-5.2"],
+      "family": "fable",
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 800 },
+        "output": { "placeholder_unit_price_cents": 4000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 1000 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "fable-5": {
+      "name": "claude-fable-5",
+      "provider": "anthropic",
+      "label": "Claude Fable 5",
+      "accepted_aliases": ["claude-fable-5"],
+      "family": "fable",
+      "free_bucket": false,
+      "fallbacks": ["gpt"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 1000 },
+        "output": { "placeholder_unit_price_cents": 5000 },
+        "cached_input": { "placeholder_unit_price_cents": 100 },
+        "cache_write": { "placeholder_unit_price_cents": 1250 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "haiku": {
+      "name": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "label": "Claude Haiku",
+      "accepted_aliases": ["claude-haiku-5-5"],
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 100000 },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 1 },
+        "cache_write": { "placeholder_unit_price_cents": 12.5 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 50 },
+          "output": { "placeholder_unit_price_cents": 250 },
+          "cached_input": { "placeholder_unit_price_cents": 5 },
+          "cache_write": { "placeholder_unit_price_cents": 62.5 }
+        }
+      }
+    },
+    "haiku-4-5": {
+      "name": "claude-haiku-4-5-20251001",
+      "provider": "anthropic",
+      "label": "Claude Haiku 4.5",
+      "accepted_aliases": ["claude-haiku-4-5-20251001", "claude-haiku-4-5", "haiku-4.5"],
+      "family": "haiku",
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "deepseek-v4-flash"],
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 200000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 100 },
+        "output": { "placeholder_unit_price_cents": 500 },
+        "cached_input": { "placeholder_unit_price_cents": 10 },
+        "cache_write": { "placeholder_unit_price_cents": 125 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "haiku-5-5": {
+      "name": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "label": "Claude Haiku 5.5",
+      "accepted_aliases": ["haiku-5.5"],
+      "family": "haiku",
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 100000 },
+      "context": { "window_tokens": 1000000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 1 },
+        "cache_write": { "placeholder_unit_price_cents": 12.5 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 50 },
+          "output": { "placeholder_unit_price_cents": 250 },
+          "cached_input": { "placeholder_unit_price_cents": 5 },
+          "cache_write": { "placeholder_unit_price_cents": 62.5 }
+        }
+      }
+    },
+    "gpt": {
+      "name": "gpt-6-astra",
+      "provider": "openai",
+      "label": "GPT",
+      "free_bucket": false,
+      "fallbacks": ["opus", "gemini"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 1000 },
+        "output": { "placeholder_unit_price_cents": 5000 },
+        "cached_input": { "placeholder_unit_price_cents": 100 },
+        "cache_write": { "placeholder_unit_price_cents": 1250 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 2000 },
+          "output": { "placeholder_unit_price_cents": 7500 },
+          "cached_input": { "placeholder_unit_price_cents": 200 },
+          "cache_write": { "placeholder_unit_price_cents": 2500 }
+        }
+      }
+    },
+    "gpt-6-astra": {
+      "name": "gpt-6-astra",
+      "provider": "openai",
+      "label": "GPT-6 Astra",
+      "family": "gpt",
+      "free_bucket": false,
+      "fallbacks": ["opus", "gemini"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 1000 },
+        "output": { "placeholder_unit_price_cents": 5000 },
+        "cached_input": { "placeholder_unit_price_cents": 100 },
+        "cache_write": { "placeholder_unit_price_cents": 1250 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 2000 },
+          "output": { "placeholder_unit_price_cents": 7500 },
+          "cached_input": { "placeholder_unit_price_cents": 200 },
+          "cache_write": { "placeholder_unit_price_cents": 2500 }
+        }
+      }
+    },
+    "gpt-6-2-astra": {
+      "name": "gpt-6.2-astra",
+      "provider": "openai",
+      "label": "GPT-6.2 Astra",
+      "accepted_aliases": ["gpt-6.2-astra"],
+      "family": "gpt",
+      "free_bucket": false,
+      "fallbacks": ["opus", "gemini"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 800 },
+        "output": { "placeholder_unit_price_cents": 4000 },
+        "cached_input": { "placeholder_unit_price_cents": 40 },
+        "cache_write": { "placeholder_unit_price_cents": 1000 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 1600 },
+          "output": { "placeholder_unit_price_cents": 6000 },
+          "cached_input": { "placeholder_unit_price_cents": 80 },
+          "cache_write": { "placeholder_unit_price_cents": 2000 }
+        }
+      }
+    },
+    "gpt-5-6-sol": {
+      "name": "gpt-5.6-sol",
+      "provider": "openai",
+      "label": "GPT 5.6 Sol",
+      "accepted_aliases": ["gpt-5.6-sol"],
+      "family": "gpt",
+      "free_bucket": false,
+      "fallbacks": ["opus", "gemini"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 500 },
+        "output": { "placeholder_unit_price_cents": 3000 },
+        "cached_input": { "placeholder_unit_price_cents": 50 },
+        "cache_write": { "placeholder_unit_price_cents": 625 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 1000 },
+          "output": { "placeholder_unit_price_cents": 4500 },
+          "cached_input": { "placeholder_unit_price_cents": 100 },
+          "cache_write": { "placeholder_unit_price_cents": 1250 }
+        }
+      }
+    },
+    "gpt-sol": {
+      "name": "gpt-6.1-sol",
+      "provider": "openai",
+      "label": "GPT Sol",
+      "accepted_aliases": ["gpt-6.1-sol"],
+      "free_bucket": false,
+      "fallbacks": ["opus", "gemini"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 10 },
+        "cache_write": { "placeholder_unit_price_cents": 250 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1500 },
+          "cached_input": { "placeholder_unit_price_cents": 20 },
+          "cache_write": { "placeholder_unit_price_cents": 500 }
+        }
+      }
+    },
+    "gpt-sol-6": {
+      "name": "gpt-6-sol",
+      "provider": "openai",
+      "label": "GPT-6 Sol",
+      "accepted_aliases": ["gpt-6-sol"],
+      "family": "gpt-sol",
+      "free_bucket": false,
+      "fallbacks": ["opus", "gemini"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 250 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1500 },
+          "cached_input": { "placeholder_unit_price_cents": 40 },
+          "cache_write": { "placeholder_unit_price_cents": 500 }
+        }
+      }
+    },
+    "gpt-sol-6-1": {
+      "name": "gpt-6.1-sol",
+      "provider": "openai",
+      "label": "GPT-6.1 Sol",
+      "family": "gpt-sol",
+      "free_bucket": false,
+      "fallbacks": ["opus", "gemini"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 10 },
+        "cache_write": { "placeholder_unit_price_cents": 250 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1500 },
+          "cached_input": { "placeholder_unit_price_cents": 20 },
+          "cache_write": { "placeholder_unit_price_cents": 500 }
+        }
+      }
+    },
+    "gpt-sol-6-2": {
+      "name": "gpt-6.2-sol",
+      "provider": "openai",
+      "label": "GPT-6.2 Sol",
+      "accepted_aliases": ["gpt-6.2-sol"],
+      "family": "gpt-sol",
+      "free_bucket": false,
+      "fallbacks": ["opus", "gemini"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 10 },
+        "cache_write": { "placeholder_unit_price_cents": 250 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1500 },
+          "cached_input": { "placeholder_unit_price_cents": 20 },
+          "cache_write": { "placeholder_unit_price_cents": 500 }
+        }
+      }
+    },
+    "gpt-terra": {
+      "name": "gpt-6.1-terra",
+      "provider": "openai",
+      "label": "GPT Terra",
+      "accepted_aliases": ["gpt-6.1-terra"],
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gemini"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 100 },
+        "output": { "placeholder_unit_price_cents": 500 },
+        "cached_input": { "placeholder_unit_price_cents": 5 },
+        "cache_write": { "placeholder_unit_price_cents": 125 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 200 },
+          "output": { "placeholder_unit_price_cents": 750 },
+          "cached_input": { "placeholder_unit_price_cents": 10 },
+          "cache_write": { "placeholder_unit_price_cents": 250 }
+        }
+      }
+    },
+    "gpt-terra-5-6": {
+      "name": "gpt-5.6-terra",
+      "provider": "openai",
+      "label": "GPT 5.6 Terra",
+      "accepted_aliases": ["gpt-terra-5.6", "gpt-5.6-terra"],
+      "family": "gpt-terra",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gemini"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1200 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 250 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1800 },
+          "cached_input": { "placeholder_unit_price_cents": 40 },
+          "cache_write": { "placeholder_unit_price_cents": 500 }
+        }
+      }
+    },
+    "gpt-terra-6-1": {
+      "name": "gpt-6.1-terra",
+      "provider": "openai",
+      "label": "GPT-6.1 Terra",
+      "family": "gpt-terra",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gemini"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 100 },
+        "output": { "placeholder_unit_price_cents": 500 },
+        "cached_input": { "placeholder_unit_price_cents": 5 },
+        "cache_write": { "placeholder_unit_price_cents": 125 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 200 },
+          "output": { "placeholder_unit_price_cents": 750 },
+          "cached_input": { "placeholder_unit_price_cents": 10 },
+          "cache_write": { "placeholder_unit_price_cents": 250 }
+        }
+      }
+    },
+    "gpt-luna": {
+      "name": "gpt-6-luna",
+      "provider": "openai",
+      "label": "GPT Luna",
+      "accepted_aliases": ["gpt-6-luna"],
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "haiku"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 1 },
+        "cache_write": { "placeholder_unit_price_cents": 12.5 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 20 },
+          "output": { "placeholder_unit_price_cents": 75 },
+          "cached_input": { "placeholder_unit_price_cents": 2 },
+          "cache_write": { "placeholder_unit_price_cents": 25 }
+        }
+      }
+    },
+    "gpt-luna-5-6": {
+      "name": "gpt-5.6-luna",
+      "provider": "openai",
+      "label": "GPT 5.6 Luna",
+      "accepted_aliases": ["gpt-5.6-luna", "gpt-luna-5.6"],
+      "family": "gpt-luna",
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "haiku"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 20 },
+        "output": { "placeholder_unit_price_cents": 120 },
+        "cached_input": { "placeholder_unit_price_cents": 2 },
+        "cache_write": { "placeholder_unit_price_cents": 25 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 40 },
+          "output": { "placeholder_unit_price_cents": 180 },
+          "cached_input": { "placeholder_unit_price_cents": 4 },
+          "cache_write": { "placeholder_unit_price_cents": 50 }
+        }
+      }
+    },
+    "gpt-luna-6": {
+      "name": "gpt-6-luna",
+      "provider": "openai",
+      "label": "GPT-6 Luna",
+      "family": "gpt-luna",
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "haiku"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh", "max"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 272000 },
+      "context": { "window_tokens": 1050000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 1 },
+        "cache_write": { "placeholder_unit_price_cents": 12.5 },
+        "search": { "placeholder_unit_price_cents": 1000 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 20 },
+          "output": { "placeholder_unit_price_cents": 75 },
+          "cached_input": { "placeholder_unit_price_cents": 2 },
+          "cache_write": { "placeholder_unit_price_cents": 25 }
+        }
+      }
+    },
+    "gpt-codex": {
+      "name": "gpt-5.3-codex",
+      "provider": "openai",
+      "label": "GPT Codex",
+      "accepted_aliases": ["gpt-5.3-codex"],
+      "free_bucket": false,
+      "fallbacks": ["sonnet"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 400000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 175 },
+        "output": { "placeholder_unit_price_cents": 1400 },
+        "cached_input": { "placeholder_unit_price_cents": 18 },
+        "cache_write": { "placeholder_unit_price_cents": 175 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "gpt-codex-5-3": {
+      "name": "gpt-5.3-codex",
+      "provider": "openai",
+      "label": "GPT 5.3 Codex",
+      "accepted_aliases": ["gpt-codex-5.3"],
+      "family": "gpt-codex",
+      "free_bucket": false,
+      "fallbacks": ["sonnet"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k"], "max_output_tokens": 128000 },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 400000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 175 },
+        "output": { "placeholder_unit_price_cents": 1400 },
+        "cached_input": { "placeholder_unit_price_cents": 18 },
+        "cache_write": { "placeholder_unit_price_cents": 175 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "gpt-mini": {
+      "name": "gpt-5.4-mini",
+      "provider": "openai",
+      "label": "GPT Mini",
+      "accepted_aliases": ["gpt-5.4-mini"],
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "haiku"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh"], "default": "none" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 400000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 75 },
+        "output": { "placeholder_unit_price_cents": 450 },
+        "cached_input": { "placeholder_unit_price_cents": 8 },
+        "cache_write": { "placeholder_unit_price_cents": 75 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "gpt-mini-5-4": {
+      "name": "gpt-5.4-mini",
+      "provider": "openai",
+      "label": "GPT 5.4 Mini",
+      "accepted_aliases": ["gpt-mini-5.4"],
+      "family": "gpt-mini",
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "haiku"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh"], "default": "none" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 400000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 75 },
+        "output": { "placeholder_unit_price_cents": 450 },
+        "cached_input": { "placeholder_unit_price_cents": 8 },
+        "cache_write": { "placeholder_unit_price_cents": 75 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "gpt-nano": {
+      "name": "gpt-5.4-nano",
+      "provider": "openai",
+      "label": "GPT Nano",
+      "accepted_aliases": ["gpt-5.4-nano"],
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh"], "default": "none" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 400000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 20 },
+        "output": { "placeholder_unit_price_cents": 125 },
+        "cached_input": { "placeholder_unit_price_cents": 2 },
+        "cache_write": { "placeholder_unit_price_cents": 20 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "gpt-nano-5-4": {
+      "name": "gpt-5.4-nano",
+      "provider": "openai",
+      "label": "GPT 5.4 Nano",
+      "accepted_aliases": ["gpt-nano-5.4"],
+      "family": "gpt-nano",
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash"],
+      "reasoning": { "levels": ["none", "low", "medium", "high", "xhigh"], "default": "none" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 400000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 20 },
+        "output": { "placeholder_unit_price_cents": 125 },
+        "cached_input": { "placeholder_unit_price_cents": 2 },
+        "cache_write": { "placeholder_unit_price_cents": 20 },
+        "search": { "placeholder_unit_price_cents": 1000 }
+      }
+    },
+    "gemini": {
+      "name": "gemini-3.1-pro-preview",
+      "provider": "gemini",
+      "label": "Gemini Pro",
+      "accepted_aliases": ["gemini-3.1-pro-preview"],
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gpt"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "long_context": { "threshold_tokens": 200000 },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1200 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "search": { "placeholder_unit_price_cents": 1400 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1800 },
+          "cached_input": { "placeholder_unit_price_cents": 40 }
+        }
+      }
+    },
+    "gemini-3-1-pro": {
+      "name": "gemini-3.1-pro-preview",
+      "provider": "gemini",
+      "label": "Gemini 3.1 Pro Preview",
+      "family": "gemini",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gpt"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "long_context": { "threshold_tokens": 200000 },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1200 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "search": { "placeholder_unit_price_cents": 1400 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1800 },
+          "cached_input": { "placeholder_unit_price_cents": 40 }
+        }
+      }
+    },
+    "gemini-argon": {
+      "name": "gemini-4-argon",
+      "provider": "gemini",
+      "label": "Gemini Argon",
+      "accepted_aliases": ["gemini-4-argon"],
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gpt"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "low" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": {
+        "unsupported": ["temperature", "top_p", "top_k", "thinking", "presence_penalty", "frequency_penalty"],
+        "max_output_tokens": 65536
+      },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 10 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-argon-4": {
+      "name": "gemini-4-argon",
+      "provider": "gemini",
+      "label": "Gemini 4 Argon",
+      "family": "gemini-argon",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gpt"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "low" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": {
+        "unsupported": ["temperature", "top_p", "top_k", "thinking", "presence_penalty", "frequency_penalty"],
+        "max_output_tokens": 65536
+      },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 10 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-neon": {
+      "name": "gemini-4-neon",
+      "provider": "gemini",
+      "label": "Gemini Neon",
+      "accepted_aliases": ["gemini-4-neon"],
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gpt"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": {
+        "unsupported": ["temperature", "top_p", "top_k", "thinking", "presence_penalty", "frequency_penalty"],
+        "max_output_tokens": 65536
+      },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 300 },
+        "output": { "placeholder_unit_price_cents": 1500 },
+        "cached_input": { "placeholder_unit_price_cents": 15 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-neon-4": {
+      "name": "gemini-4-neon",
+      "provider": "gemini",
+      "label": "Gemini 4 Neon",
+      "family": "gemini-neon",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "gpt"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": {
+        "unsupported": ["temperature", "top_p", "top_k", "thinking", "presence_penalty", "frequency_penalty"],
+        "max_output_tokens": 65536
+      },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 300 },
+        "output": { "placeholder_unit_price_cents": 1500 },
+        "cached_input": { "placeholder_unit_price_cents": 15 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-flash": {
+      "name": "gemini-3.8-flash",
+      "provider": "gemini",
+      "label": "Gemini Flash",
+      "accepted_aliases": ["gemini-3.8-flash"],
+      "free_bucket": false,
+      "fallbacks": ["gpt-mini", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 75 },
+        "output": { "placeholder_unit_price_cents": 375 },
+        "cached_input": { "placeholder_unit_price_cents": 8 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-flash-3-8": {
+      "name": "gemini-3.8-flash",
+      "provider": "gemini",
+      "label": "Gemini 3.8 Flash",
+      "accepted_aliases": ["gemini-flash-3.8"],
+      "family": "gemini-flash",
+      "free_bucket": false,
+      "fallbacks": ["gpt-mini", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 75 },
+        "output": { "placeholder_unit_price_cents": 375 },
+        "cached_input": { "placeholder_unit_price_cents": 8 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-flash-3-7": {
+      "name": "gemini-3.7-flash",
+      "provider": "gemini",
+      "label": "Gemini 3.7 Flash",
+      "accepted_aliases": ["gemini-3.7-flash", "gemini-flash-3.7"],
+      "family": "gemini-flash",
+      "free_bucket": false,
+      "fallbacks": ["gpt-mini", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 75 },
+        "output": { "placeholder_unit_price_cents": 375 },
+        "cached_input": { "placeholder_unit_price_cents": 8 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-flash-3-6": {
+      "name": "gemini-3.6-flash",
+      "provider": "gemini",
+      "label": "Gemini 3.6 Flash",
+      "accepted_aliases": ["gemini-3.6-flash", "gemini-flash-3.6"],
+      "family": "gemini-flash",
+      "free_bucket": false,
+      "fallbacks": ["gpt-mini", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 75 },
+        "output": { "placeholder_unit_price_cents": 375 },
+        "cached_input": { "placeholder_unit_price_cents": 8 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-flash-3-5": {
+      "name": "gemini-3.5-flash",
+      "provider": "gemini",
+      "label": "Gemini 3.5 Flash",
+      "accepted_aliases": ["gemini-3.5-flash", "gemini-flash-3.5"],
+      "family": "gemini-flash",
+      "free_bucket": false,
+      "fallbacks": ["gpt-mini", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high"], "default": "medium" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 150 },
+        "output": { "placeholder_unit_price_cents": 900 },
+        "cached_input": { "placeholder_unit_price_cents": 15 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-flash-3": {
+      "name": "gemini-3-flash-preview",
+      "provider": "gemini",
+      "label": "Gemini 3 Flash Preview",
+      "accepted_aliases": ["gemini-3-flash-preview"],
+      "family": "gemini-flash",
+      "free_bucket": false,
+      "fallbacks": ["gpt-mini", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 50 },
+        "output": { "placeholder_unit_price_cents": 300 },
+        "cached_input": { "placeholder_unit_price_cents": 5 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-flash-lite": {
+      "name": "gemini-3.1-flash-lite",
+      "provider": "gemini",
+      "label": "Gemini Flash-Lite",
+      "accepted_aliases": ["gemini-3.1-flash-lite"],
+      "free_bucket": false,
+      "fallbacks": ["gpt-nano", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high"], "default": "minimal" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 25 },
+        "output": { "placeholder_unit_price_cents": 150 },
+        "cached_input": { "placeholder_unit_price_cents": 3 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "gemini-flash-lite-3-1": {
+      "name": "gemini-3.1-flash-lite",
+      "provider": "gemini",
+      "label": "Gemini 3.1 Flash-Lite",
+      "accepted_aliases": ["gemini-flash-lite-3.1"],
+      "family": "gemini-flash-lite",
+      "free_bucket": false,
+      "fallbacks": ["gpt-nano", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high"], "default": "minimal" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": ["temperature", "top_p", "top_k", "thinking"], "max_output_tokens": 65536 },
+      "caching": { "write_billable": false },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 25 },
+        "output": { "placeholder_unit_price_cents": 150 },
+        "cached_input": { "placeholder_unit_price_cents": 3 },
+        "search": { "placeholder_unit_price_cents": 1400 }
+      }
+    },
+    "kimi": {
+      "name": "accounts/fireworks/models/kimi-k3",
+      "provider": "fireworks",
+      "label": "Kimi",
+      "accepted_aliases": ["accounts/fireworks/models/kimi-k3"],
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 300 },
+        "output": { "placeholder_unit_price_cents": 1500 },
+        "cached_input": { "placeholder_unit_price_cents": 30 },
+        "cache_write": { "placeholder_unit_price_cents": 300 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "kimi-k3": {
+      "name": "accounts/fireworks/models/kimi-k3",
+      "provider": "fireworks",
+      "label": "Kimi K3",
+      "family": "kimi",
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 300 },
+        "output": { "placeholder_unit_price_cents": 1500 },
+        "cached_input": { "placeholder_unit_price_cents": 30 },
+        "cache_write": { "placeholder_unit_price_cents": 300 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "kimi-pro": {
+      "name": "kimi-k3.1-pro",
+      "provider": "moonshot",
+      "label": "Kimi Pro",
+      "accepted_aliases": ["kimi-k3.1-pro"],
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": ["temperature", "top_p", "presence_penalty", "frequency_penalty"] },
+      "caching": { "write_billable": false },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "kimi-k3-1-pro": {
+      "name": "kimi-k3.1-pro",
+      "provider": "moonshot",
+      "label": "Kimi K3.1 Pro",
+      "family": "kimi-pro",
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": ["temperature", "top_p", "presence_penalty", "frequency_penalty"] },
+      "caching": { "write_billable": false },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "kimi-k3-1-pro-fireworks": {
+      "name": "accounts/fireworks/models/kimi-k3p1-pro",
+      "provider": "fireworks",
+      "label": "Kimi K3.1 Pro (Fireworks)",
+      "accepted_aliases": ["accounts/fireworks/models/kimi-k3p1-pro", "kimi-k3p1-pro"],
+      "family": "kimi-pro",
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": ["top_p", "presence_penalty", "frequency_penalty"] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 1000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 200 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "deepseek-v4-flash": {
+      "name": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+      "provider": "fireworks",
+      "label": "DeepSeek Flash",
+      "accepted_aliases": ["accounts/fireworks/models/deepseek-v4p1-flash-1017", "deepseek-v4p1-flash-1017"],
+      "free_bucket": false,
+      "fallbacks": ["glm-5-3-flash"],
+      "reasoning": { "levels": ["none", "low", "high", "max"], "default": "high" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 30 },
+        "output": { "placeholder_unit_price_cents": 120 },
+        "cached_input": { "placeholder_unit_price_cents": 0.6 },
+        "cache_write": { "placeholder_unit_price_cents": 30 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "deepseek-v4-1-flash-1017": {
+      "name": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+      "provider": "fireworks",
+      "label": "DeepSeek V4.1 Flash 1017",
+      "family": "deepseek-v4-flash",
+      "free_bucket": false,
+      "fallbacks": ["glm-5-3-flash"],
+      "reasoning": { "levels": ["none", "low", "high", "max"], "default": "high" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 30 },
+        "output": { "placeholder_unit_price_cents": 120 },
+        "cached_input": { "placeholder_unit_price_cents": 0.6 },
+        "cache_write": { "placeholder_unit_price_cents": 30 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "deepseek-v4-1-flash": {
+      "name": "deepseek-v4.1-flash",
+      "provider": "mindshub",
+      "label": "DeepSeek V4.1 Flash",
+      "accepted_aliases": ["deepseek-v4.1-flash"],
+      "family": "deepseek-v4-flash",
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-1-flash-fireworks", "glm-5-3-flash"],
+      "alternate_hosts": ["deepseek-v4-1-flash-fireworks"],
+      "reasoning": {
+        "levels": ["none", "low", "high", "max"],
+        "default": "high",
+        "wire": { "max": "xhigh" }
+      },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 30 },
+        "output": { "placeholder_unit_price_cents": 120 },
+        "cached_input": { "placeholder_unit_price_cents": 0.6 },
+        "cache_write": { "placeholder_unit_price_cents": 30 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "deepseek-v4-1-flash-fireworks": {
+      "name": "accounts/fireworks/models/deepseek-v4p1-flash",
+      "provider": "fireworks",
+      "label": "DeepSeek V4.1 Flash (Fireworks)",
+      "accepted_aliases": ["accounts/fireworks/models/deepseek-v4p1-flash", "deepseek-v4p1-flash"],
+      "family": "deepseek-v4-flash",
+      "free_bucket": false,
+      "fallbacks": ["glm-5-3-flash"],
+      "reasoning": { "levels": ["none", "low", "high", "max"], "default": "high" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 30 },
+        "output": { "placeholder_unit_price_cents": 120 },
+        "cached_input": { "placeholder_unit_price_cents": 0.6 },
+        "cache_write": { "placeholder_unit_price_cents": 30 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "qwen": {
+      "name": "accounts/fireworks/models/qwen3p8-2p4t-a95b",
+      "provider": "fireworks",
+      "label": "Qwen",
+      "accepted_aliases": ["accounts/fireworks/models/qwen3p8-2p4t-a95b", "qwen3p8-2p4t-a95b"],
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "medium", "xhigh"], "default": "xhigh" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 600 },
+        "cached_input": { "placeholder_unit_price_cents": 25 },
+        "cache_write": { "placeholder_unit_price_cents": 200 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "qwen-3-8-a95b": {
+      "name": "accounts/fireworks/models/qwen3p8-2p4t-a95b",
+      "provider": "fireworks",
+      "label": "Qwen3.8-2.4T-A95B",
+      "family": "qwen",
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "medium", "xhigh"], "default": "xhigh" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 600 },
+        "cached_input": { "placeholder_unit_price_cents": 25 },
+        "cache_write": { "placeholder_unit_price_cents": 200 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "gpt-oss-fireworks": {
+      "name": "accounts/fireworks/models/gpt-oss-120b",
+      "provider": "fireworks",
+      "label": "GPT-OSS 120B (Fireworks)",
+      "accepted_aliases": ["accounts/fireworks/models/gpt-oss-120b", "gpt-oss-120b"],
+      "free_bucket": false,
+      "search": { "mode": "none" },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 131072 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 15 },
+        "output": { "placeholder_unit_price_cents": 60 },
+        "cached_input": { "placeholder_unit_price_cents": 2 },
+        "cache_write": { "placeholder_unit_price_cents": 15 }
+      }
+    },
+    "glm": {
+      "name": "glm-5.3",
+      "provider": "mindshub",
+      "label": "GLM",
+      "free_bucket": false,
+      "fallbacks": ["glm-5-3-fireworks", "deepseek-v4-flash"],
+      "alternate_hosts": ["glm-5-3-fireworks"],
+      "reasoning": {
+        "levels": ["low", "high", "max"],
+        "default": "max",
+        "wire": { "max": "" }
+      },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 140 },
+        "output": { "placeholder_unit_price_cents": 440 },
+        "cached_input": { "placeholder_unit_price_cents": 26 },
+        "cache_write": { "placeholder_unit_price_cents": 140 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "glm-5-3": {
+      "name": "glm-5.3",
+      "provider": "mindshub",
+      "label": "GLM 5.3",
+      "accepted_aliases": ["glm-5.3"],
+      "family": "glm",
+      "free_bucket": false,
+      "fallbacks": ["glm-5-3-fireworks", "deepseek-v4-flash"],
+      "alternate_hosts": ["glm-5-3-fireworks"],
+      "reasoning": {
+        "levels": ["low", "high", "max"],
+        "default": "max",
+        "wire": { "max": "" }
+      },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 140 },
+        "output": { "placeholder_unit_price_cents": 440 },
+        "cached_input": { "placeholder_unit_price_cents": 26 },
+        "cache_write": { "placeholder_unit_price_cents": 140 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "glm-5-3-fireworks": {
+      "name": "accounts/fireworks/models/glm-5p3",
+      "provider": "fireworks",
+      "label": "GLM 5.3 (Fireworks)",
+      "accepted_aliases": ["accounts/fireworks/models/glm-5p3", "glm-5p3"],
+      "family": "glm",
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "high", "max"], "default": "max" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 140 },
+        "output": { "placeholder_unit_price_cents": 440 },
+        "cached_input": { "placeholder_unit_price_cents": 26 },
+        "cache_write": { "placeholder_unit_price_cents": 140 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "glm-5-3-flash": {
+      "name": "glm-5.3-flash",
+      "provider": "mindshub",
+      "label": "GLM Flash",
+      "accepted_aliases": ["glm-5.3-flash"],
+      "free_bucket": false,
+      "fallbacks": ["glm-5-3-flash-fireworks", "deepseek-v4-flash"],
+      "alternate_hosts": ["glm-5-3-flash-fireworks"],
+      "reasoning": {
+        "levels": ["low", "high", "max"],
+        "default": "max",
+        "wire": { "max": "" }
+      },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 15 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 3 },
+        "cache_write": { "placeholder_unit_price_cents": 15 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "glm-flash-5-3": {
+      "name": "glm-5.3-flash",
+      "provider": "mindshub",
+      "label": "GLM 5.3 Flash",
+      "accepted_aliases": ["glm-flash-5.3"],
+      "family": "glm-5-3-flash",
+      "free_bucket": false,
+      "fallbacks": ["glm-5-3-flash-fireworks", "deepseek-v4-flash"],
+      "alternate_hosts": ["glm-5-3-flash-fireworks"],
+      "reasoning": {
+        "levels": ["low", "high", "max"],
+        "default": "max",
+        "wire": { "max": "" }
+      },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 15 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 3 },
+        "cache_write": { "placeholder_unit_price_cents": 15 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "glm-5-3-flash-fireworks": {
+      "name": "accounts/fireworks/models/glm-5p3-flash",
+      "provider": "fireworks",
+      "label": "GLM 5.3 Flash (Fireworks)",
+      "accepted_aliases": ["accounts/fireworks/models/glm-5p3-flash", "glm-5p3-flash"],
+      "family": "glm-5-3-flash",
+      "free_bucket": false,
+      "fallbacks": ["deepseek-v4-flash"],
+      "reasoning": { "levels": ["low", "high", "max"], "default": "max" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 15 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 3 },
+        "cache_write": { "placeholder_unit_price_cents": 15 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "muse-spark": {
+      "name": "muse-spark-1.3",
+      "provider": "meta",
+      "label": "Muse Spark",
+      "accepted_aliases": ["muse-spark-1.3"],
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 125 },
+        "output": { "placeholder_unit_price_cents": 425 },
+        "cached_input": { "placeholder_unit_price_cents": 15 },
+        "cache_write": { "placeholder_unit_price_cents": 125 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "muse-spark-1-3": {
+      "name": "muse-spark-1.3",
+      "provider": "meta",
+      "label": "Muse Spark 1.3",
+      "family": "muse-spark",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high", "xhigh", "max"], "default": "high" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 125 },
+        "output": { "placeholder_unit_price_cents": 425 },
+        "cached_input": { "placeholder_unit_price_cents": 15 },
+        "cache_write": { "placeholder_unit_price_cents": 125 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "muse-spark-1-2": {
+      "name": "muse-spark-1.2",
+      "provider": "meta",
+      "label": "Muse Spark 1.2",
+      "accepted_aliases": ["muse-spark-1.2"],
+      "family": "muse-spark",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 125 },
+        "output": { "placeholder_unit_price_cents": 425 },
+        "cached_input": { "placeholder_unit_price_cents": 15 },
+        "cache_write": { "placeholder_unit_price_cents": 125 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "muse-spark-1-1": {
+      "name": "muse-spark-1.1",
+      "provider": "meta",
+      "label": "Muse Spark 1.1",
+      "accepted_aliases": ["muse-spark-1.1"],
+      "family": "muse-spark",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 125 },
+        "output": { "placeholder_unit_price_cents": 425 },
+        "cached_input": { "placeholder_unit_price_cents": 15 },
+        "cache_write": { "placeholder_unit_price_cents": 125 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "muse-wonder": {
+      "name": "muse-wonder-1.0",
+      "provider": "meta",
+      "label": "Muse Wonder",
+      "accepted_aliases": ["muse-wonder-1.0"],
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high", "xhigh", "max"], "default": "max" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": ["top_k", "stop_sequences", "thinking", "verbosity"] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 400 },
+        "output": { "placeholder_unit_price_cents": 2000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 400 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "muse-wonder-1-0": {
+      "name": "muse-wonder-1.0",
+      "provider": "meta",
+      "label": "Muse Wonder 1.0",
+      "family": "muse-wonder",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high", "xhigh", "max"], "default": "max" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": ["top_k", "stop_sequences", "thinking", "verbosity"] },
+      "caching": { "write_billable": true },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 400 },
+        "output": { "placeholder_unit_price_cents": 2000 },
+        "cached_input": { "placeholder_unit_price_cents": 20 },
+        "cache_write": { "placeholder_unit_price_cents": 400 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 }
+      }
+    },
+    "muse-ember": {
+      "name": "muse-ember-1.0",
+      "provider": "meta",
+      "label": "Muse Ember",
+      "accepted_aliases": ["muse-ember-1.0"],
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high", "xhigh", "max"], "default": "max" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": ["top_k", "stop_sequences", "verbosity"] },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 200000 },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 0.4 },
+        "cache_write": { "placeholder_unit_price_cents": 10 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 30 },
+          "output": { "placeholder_unit_price_cents": 150 },
+          "cached_input": { "placeholder_unit_price_cents": 1.2 },
+          "cache_write": { "placeholder_unit_price_cents": 30 }
+        }
+      }
+    },
+    "muse-ember-1-0": {
+      "name": "muse-ember-1.0",
+      "provider": "meta",
+      "label": "Muse Ember 1.0",
+      "family": "muse-ember",
+      "free_bucket": false,
+      "fallbacks": ["gemini-flash", "deepseek-v4-flash"],
+      "reasoning": { "levels": ["minimal", "low", "medium", "high", "xhigh", "max"], "default": "max" },
+      "search": { "mode": "external", "provider": "exa", "billable": true, "fetch_billable": true },
+      "params": { "unsupported": ["top_k", "stop_sequences", "verbosity"] },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 200000 },
+      "context": { "window_tokens": 1048576 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 },
+        "output": { "placeholder_unit_price_cents": 50 },
+        "cached_input": { "placeholder_unit_price_cents": 0.4 },
+        "cache_write": { "placeholder_unit_price_cents": 10 },
+        "search": { "placeholder_unit_price_cents": 700 },
+        "fetch": { "placeholder_unit_price_cents": 100 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 30 },
+          "output": { "placeholder_unit_price_cents": 150 },
+          "cached_input": { "placeholder_unit_price_cents": 1.2 },
+          "cache_write": { "placeholder_unit_price_cents": 30 }
+        }
+      }
+    },
+    "grok": {
+      "name": "grok-4.7",
+      "provider": "xai",
+      "label": "Grok",
+      "accepted_aliases": ["grok-4.7"],
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 199999 },
+      "context": { "window_tokens": 500000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 600 },
+        "cached_input": { "placeholder_unit_price_cents": 50 },
+        "cache_write": { "placeholder_unit_price_cents": 200 },
+        "search": { "placeholder_unit_price_cents": 500 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1200 },
+          "cached_input": { "placeholder_unit_price_cents": 100 },
+          "cache_write": { "placeholder_unit_price_cents": 400 }
+        }
+      }
+    },
+    "grok-4-7": {
+      "name": "grok-4.7",
+      "provider": "xai",
+      "label": "Grok 4.7",
+      "family": "grok",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 199999 },
+      "context": { "window_tokens": 500000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 600 },
+        "cached_input": { "placeholder_unit_price_cents": 50 },
+        "cache_write": { "placeholder_unit_price_cents": 200 },
+        "search": { "placeholder_unit_price_cents": 500 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1200 },
+          "cached_input": { "placeholder_unit_price_cents": 100 },
+          "cache_write": { "placeholder_unit_price_cents": 400 }
+        }
+      }
+    },
+    "grok-4-6": {
+      "name": "grok-4.6",
+      "provider": "xai",
+      "label": "Grok 4.6",
+      "accepted_aliases": ["grok-4.6"],
+      "family": "grok",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "reasoning": { "levels": ["low", "medium", "high", "xhigh"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 199999 },
+      "context": { "window_tokens": 500000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 600 },
+        "cached_input": { "placeholder_unit_price_cents": 50 },
+        "cache_write": { "placeholder_unit_price_cents": 200 },
+        "search": { "placeholder_unit_price_cents": 500 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1200 },
+          "cached_input": { "placeholder_unit_price_cents": 100 },
+          "cache_write": { "placeholder_unit_price_cents": 400 }
+        }
+      }
+    },
+    "grok-4-5": {
+      "name": "grok-4.5",
+      "provider": "xai",
+      "label": "Grok 4.5",
+      "accepted_aliases": ["grok-4.5"],
+      "family": "grok",
+      "free_bucket": false,
+      "fallbacks": ["sonnet", "kimi"],
+      "reasoning": { "levels": ["low", "medium", "high"], "default": "high" },
+      "search": { "mode": "native", "billable": true, "fetch_billable": false },
+      "params": { "unsupported": [] },
+      "caching": { "write_billable": true },
+      "long_context": { "threshold_tokens": 199999 },
+      "context": { "window_tokens": 500000 },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 200 },
+        "output": { "placeholder_unit_price_cents": 600 },
+        "cached_input": { "placeholder_unit_price_cents": 30 },
+        "cache_write": { "placeholder_unit_price_cents": 200 },
+        "search": { "placeholder_unit_price_cents": 500 },
+        "long_context": {
+          "input": { "placeholder_unit_price_cents": 400 },
+          "output": { "placeholder_unit_price_cents": 1200 },
+          "cached_input": { "placeholder_unit_price_cents": 60 },
+          "cache_write": { "placeholder_unit_price_cents": 400 }
+        }
+      }
+    },
+    "embed-small": {
+      "name": "text-embedding-3-small",
+      "provider": "openai",
+      "label": "Text Embedding",
+      "accepted_aliases": ["text-embedding-3-small"],
+      "free_bucket": false,
+      "embedding": true,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 2 }
+      }
+    },
+    "embed-3-small": {
+      "name": "text-embedding-3-small",
+      "provider": "openai",
+      "label": "Text Embedding 3 (small)",
+      "family": "embed-small",
+      "free_bucket": false,
+      "embedding": true,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 2 }
+      }
+    },
+    "embed-large": {
+      "name": "text-embedding-3-large",
+      "provider": "openai",
+      "label": "Text Embedding (large)",
+      "accepted_aliases": ["text-embedding-3-large"],
+      "free_bucket": false,
+      "embedding": true,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 13 }
+      }
+    },
+    "embed-3-large": {
+      "name": "text-embedding-3-large",
+      "provider": "openai",
+      "label": "Text Embedding 3 (large)",
+      "family": "embed-large",
+      "free_bucket": false,
+      "embedding": true,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 13 }
+      }
+    },
+    "embed-qwen": {
+      "name": "accounts/fireworks/models/qwen3-embedding-8b",
+      "provider": "fireworks",
+      "label": "Qwen Embedding",
+      "accepted_aliases": ["accounts/fireworks/models/qwen3-embedding-8b", "qwen3-embedding-8b"],
+      "free_bucket": false,
+      "embedding": true,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 }
+      }
+    },
+    "embed-qwen3-8b": {
+      "name": "accounts/fireworks/models/qwen3-embedding-8b",
+      "provider": "fireworks",
+      "label": "Qwen3 Embedding 8B",
+      "family": "embed-qwen",
+      "free_bucket": false,
+      "embedding": true,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 10 }
+      }
+    },
+    "jev": {
+      "name": "jev-1.13.0",
+      "provider": "typesafe",
+      "kind": "decision",
+      "label": "Jev",
+      "free_bucket": false,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 4.2 },
+        "output": { "placeholder_unit_price_cents": 0 }
+      },
+      "accepted_aliases": ["jev-latest"]
+    },
+    "jev-1.13.0": {
+      "name": "jev-1.13.0",
+      "provider": "typesafe",
+      "kind": "decision",
+      "label": "Jev 1.13.0",
+      "free_bucket": false,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 4.2 },
+        "output": { "placeholder_unit_price_cents": 0 }
+      },
+      "family": "jev"
+    },
+    "gpt-image-2.6-flare": {
+      "name": "gpt-image-2.6-flare",
+      "provider": "openai",
+      "kind": "image",
+      "label": "GPT Image 2.6 Flare",
+      "default_for": ["image"],
+      "free_bucket": false,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 500 },
+        "image_input": { "placeholder_unit_price_cents": 800 },
+        "image_output": { "placeholder_unit_price_cents": 3000 }
+      }
+    },
+    "gpt-image-2.6-sunburst": {
+      "name": "gpt-image-2.6-sunburst",
+      "provider": "openai",
+      "kind": "image",
+      "label": "GPT Image 2.6 Sunburst",
+      "free_bucket": false,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 500 },
+        "image_input": { "placeholder_unit_price_cents": 800 },
+        "image_output": { "placeholder_unit_price_cents": 3000 }
+      }
+    },
+    "gpt-live-1": {
+      "name": "gpt-live-1",
+      "provider": "openai",
+      "kind": "voice",
+      "label": "GPT-Live 1",
+      "free_bucket": false,
+      "search": { "mode": "none" },
+      "pricing": {
+        "input": { "placeholder_unit_price_cents": 500 },
+        "output": { "placeholder_unit_price_cents": 0 }
+      }
+    }
+  }
+}

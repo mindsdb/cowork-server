@@ -1,0 +1,191 @@
+{
+  "commit": "bdfbdd466922a035c1d79b64746661794092e040",
+  "runs": [
+    {
+      "case": "claude_branch_for_head",
+      "steps": [
+        {
+          "hook": "none",
+          "message": null,
+          "asks": [
+            "reaches_people open tab"
+          ]
+        },
+        {
+          "hook": "held",
+          "message": null,
+          "asks": [
+            "reaches_people open tab",
+            "reaches_people open inbox+tab"
+          ]
+        }
+      ],
+      "result": "acme/alpha#100 draft",
+      "pushes": 1
+    },
+    {
+      "case": "claude_missing_title",
+      "steps": [
+        {
+          "hook": "none",
+          "message": null,
+          "asks": [
+            "reaches_people open tab"
+          ]
+        },
+        {
+          "hook": "held",
+          "message": null,
+          "asks": [
+            "reaches_people open tab",
+            "reaches_people open inbox+tab"
+          ]
+        }
+      ],
+      "result": "acme/alpha#100 draft",
+      "pushes": 1
+    },
+    {
+      "case": "claude_extra_field",
+      "steps": [
+        {
+          "hook": "none",
+          "message": null,
+          "asks": [
+            "reaches_people open tab"
+          ]
+        },
+        {
+          "hook": "held",
+          "message": null,
+          "asks": [
+            "reaches_people open tab",
+            "reaches_people open inbox+tab"
+          ]
+        }
+      ],
+      "result": "acme/alpha#100 draft",
+      "pushes": 1
+    },
+    {
+      "case": "claude_title_too_long",
+      "steps": [
+        {
+          "hook": "none",
+          "message": null,
+          "asks": [
+            "reaches_people open tab"
+          ]
+        },
+        {
+          "hook": "held",
+          "message": null,
+          "asks": [
+            "reaches_people open tab",
+            "reaches_people open inbox+tab"
+          ]
+        }
+      ],
+      "result": "acme/alpha#100 draft",
+      "pushes": 1
+    },
+    {
+      "case": "codex_branch_for_head",
+      "steps": [
+        {
+          "hook": "none",
+          "message": null,
+          "asks": []
+        }
+      ],
+      "result": null,
+      "pushes": 0
+    },
+    {
+      "case": "engine_branch_for_head",
+      "steps": [],
+      "result": "invalid_argument",
+      "pushes": 0
+    },
+    {
+      "case": "engine_missing_body",
+      "steps": [],
+      "result": "invalid_argument",
+      "pushes": 0
+    },
+    {
+      "case": "claude_well_formed",
+      "steps": [
+        {
+          "hook": "held",
+          "message": null,
+          "asks": [
+            "reaches_people open inbox+tab"
+          ]
+        }
+      ],
+      "result": "acme/alpha#100 draft",
+      "pushes": 1
+    },
+    {
+      "case": "claude_without_merge_after",
+      "steps": [
+        {
+          "hook": "held",
+          "message": null,
+          "asks": [
+            "reaches_people open inbox+tab"
+          ]
+        }
+      ],
+      "result": "acme/alpha#100 draft",
+      "pushes": 1
+    },
+    {
+      "case": "claude_old_release_misnamed",
+      "steps": [
+        {
+          "hook": "none",
+          "message": null,
+          "asks": [
+            "reaches_people open tab"
+          ]
+        }
+      ],
+      "result": null,
+      "pushes": 0
+    },
+    {
+      "case": "claude_plan_agent_misnamed",
+      "steps": [
+        {
+          "hook": "none",
+          "message": null,
+          "asks": [
+            "reaches_people open tab"
+          ]
+        }
+      ],
+      "result": null,
+      "pushes": 0
+    },
+    {
+      "case": "codex_well_formed",
+      "steps": [
+        {
+          "hook": "none",
+          "message": null,
+          "asks": []
+        }
+      ],
+      "result": null,
+      "pushes": 0
+    },
+    {
+      "case": "engine_well_formed",
+      "steps": [],
+      "result": "acme/alpha#100 draft",
+      "pushes": 1
+    }
+  ]
+}

@@ -138,16 +138,34 @@ def validate_references(
     return tuple(resolved)
 
 
+class FolderUnavailable(ValueError):
+    """A folder ``validate_directories`` could not resolve: it doesn't exist, can't be reached, or is a link loop."""
+
+    def __init__(self, folder: str) -> None:
+        self.folder = folder
+        super().__init__(f"Additional folder is unavailable: {folder}")
+
+
+class NotAFolder(ValueError):
+    """A path ``validate_directories`` resolved to something other than a folder."""
+
+    def __init__(self, folder: str) -> None:
+        self.folder = folder
+        super().__init__(f"Additional folder is not a directory: {folder}")
+
+
 def validate_directories(directories: list[str]) -> list[str]:
-    """Resolve existing folders once, preserving the user's order."""
+    """Resolve existing folders once, preserving the user's order. Raises ``FolderUnavailable`` or ``NotAFolder``
+    for the first folder that fails."""
     resolved: list[str] = []
     for value in directories:
         try:
             path = Path(value).expanduser().resolve(strict=True)
-        except (FileNotFoundError, OSError) as exc:
-            raise ValueError(f"Additional folder is unavailable: {value}") from exc
+        except (OSError, RuntimeError) as exc:
+            # Python before 3.13 raises a link loop as RuntimeError.
+            raise FolderUnavailable(value) from exc
         if not path.is_dir():
-            raise ValueError(f"Additional folder is not a directory: {value}")
+            raise NotAFolder(value)
         normalized = str(path)
         if normalized not in resolved:
             resolved.append(normalized)

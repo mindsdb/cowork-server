@@ -10,15 +10,15 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import httpx
 import psutil
 
-from cowork.common.settings import runtime_credential
 from cowork.coding import windows_setup
 from cowork.coding.contracts import (
     CodingEvent,
@@ -31,17 +31,20 @@ from cowork.coding.contracts import (
     TerminalShellPreference,
 )
 from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError
-from cowork.coding.engines import codex_config, codex_events, turn_files
+from cowork.coding.engines import codex_config, codex_events, codex_skills, turn_files
 from cowork.coding.engines.base import (
     ApprovalHandler,
     EngineCredentials,
     EngineInputReference,
+    EngineMcpServer,
+    EngineSession,
     EngineSessionConfig,
     SteerOutcome,
     TerminalExitHandler,
     TerminalOutputHandler,
 )
 from cowork.coding.engines.codex_extensions import add_extension_response
+from cowork.coding.engines.codex_history import developer_texts, text_to_send
 from cowork.coding.engines.codex_models import model_catalog
 from cowork.coding.site_gateway import SiteGateway, terminal_environment
 from cowork.coding.processes import (
@@ -52,7 +55,10 @@ from cowork.coding.processes import (
     terminate_descendants,
 )
 from cowork.coding.redaction import redact_text, sanitize
+from cowork.coding.service_questions import LocalEngineRequests
+from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.contract import COWORK_TOOL_TIMEOUT_SECONDS
 
 logger = logging.getLogger(__name__)
 ADAPTER_VERSION = "1"
@@ -64,6 +70,8 @@ _TERMINAL_WRITE_RETRY_SECONDS = 0.02
 _CANCEL_WATCHDOG_TIMEOUT_SECONDS = 5.0
 _STEER_TIMEOUT_SECONDS = 15.0
 _CANCEL_WIND_DOWN_TIMEOUT_SECONDS = 60.0
+# As long as resume_goal waits for the turn Codex starts by itself.
+_COMPACTION_START_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass
@@ -131,6 +139,7 @@ class CodexEngine:
         credentials: EngineCredentials,
         existing_session_id: str | None,
         approval_handler: ApprovalHandler,
+        on_closed: Callable[[EngineSession], None] | None = None,
     ) -> CodexEngineSession:
         return CodexEngineSession(
             cowork_root=Path(cowork_root),
@@ -139,6 +148,7 @@ class CodexEngine:
             credentials=credentials,
             existing_session_id=existing_session_id,
             approval_handler=approval_handler,
+            on_closed=on_closed,
         )
 
     def discover_models(self, credentials: EngineCredentials) -> list[str]:
@@ -199,6 +209,7 @@ class CodexEngineSession:
         credentials: EngineCredentials,
         existing_session_id: str | None,
         approval_handler: ApprovalHandler,
+        on_closed: Callable[[EngineSession], None] | None = None,
     ) -> None:
         from cowork.code_sandbox import NO_CODE_MODE_DETAIL, code_sandbox_on
 
@@ -211,30 +222,46 @@ class CodexEngineSession:
 
         from openai_codex.client import CodexConfig
 
-        from cowork.coding.engines.codex_client import PatchFilesCodexClient
+        from cowork.coding.engines.codex_client import LocalCodexClient, PatchFilesCodexClient
 
         if not credentials.minds_api_key:
             raise RuntimeError(runtime_credential.missing_minds_key_message())
-        # Thread IDs stored in CodingSession are only resumable from the Codex
-        # home that owns their rollout files. Keep that home under Cowork's
-        # persistent data root instead of inheriting the launching shell's
-        # CODEX_HOME (or the user's unrelated Codex Desktop state).
+        # Keep thread history under Cowork's data root. Factory uses its own
+        # configuration home so direct Code and trusted workspace connectors
+        # cannot become part of a Factory thread.
+        self._factory_mcp = config.factory_mcp
         if config.windows_local:
             from cowork.coding.windows_local import local_home
             cowork_root = local_home(cowork_root)
-        codex_home = codex_config.prepare_home(cowork_root=cowork_root)
+        codex_home = codex_config.prepare_home(cowork_root=cowork_root, factory=self._factory_mcp is not None)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
         self._windows_local = config.windows_local
         self._full_access = config.permission_mode == PermissionMode.full_access
         endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)
         self._resources = contextlib.ExitStack()
-        gateway = SiteGateway(approval_handler) if codex_config.uses_site_gateway(config) else None
-        self._gateway = gateway
-        if gateway is not None:
-            self._resources.callback(gateway.close)
+        self._gateway = None
         try:
-            launch = codex_config.prepare_launch(config, workspace, endpoint, site_gateway=gateway is not None)
+            if codex_config.uses_site_gateway(config):
+                # The gateway blocks its own connection's thread on the answer, never the engine's reader.
+                self._gateway = SiteGateway(
+                    approval_handler.ask if isinstance(approval_handler, LocalEngineRequests) else approval_handler
+                )
+                self._resources.callback(self._gateway.close)
+            launch = codex_config.prepare_launch(config, workspace, endpoint, site_gateway=self._gateway is not None)
+            allowed = frozenset(
+                (Path(root) / slug / "SKILL.md").resolve()
+                for root in config.skill_roots or () for slug in config.factory_skill_names
+            )
+            # Workers open a new thread for each lease. Desktop rollouts, by
+            # contrast, retain their task profile path in the native thread index.
+            if config.worker_storage_root:
+                profile = Path(self._resources.enter_context(TemporaryDirectory(dir=cowork_root, prefix=".worker-codex-")))
+            else:
+                profile = cowork_root / "sessions" / (config.session_id or "local") / codex_home.name
+            self._skill_policy = codex_skills.NativeSkillPolicy(
+                codex_home, profile, workspace, allowed, bundled_names=frozenset(config.factory_skill_names),
+            )
         except Exception:
             self._resources.close()
             raise
@@ -246,17 +273,24 @@ class CodexEngineSession:
             # commands.
             env={
                 **codex_config.client_environment(
-                    codex_home,
+                    profile,
                     config.environment,
                     inference_api_key=config.inference_api_key,
                 ),
-                **(gateway.environment if gateway is not None else {}),
+                **(self._gateway.environment if self._gateway is not None else {}),
             },
             config_overrides=launch.config_overrides,
             client_name="mindshub_cowork",
             client_title="MindsHub Cowork",
         )
-        self._client = PatchFilesCodexClient(config=client_config, approval_handler=approval_handler)
+        roots = codex_skills.extra_skill_roots(config.skill_roots)
+        index_home = codex_config.persistent_home(cowork_root)
+        sqlite_home = str(index_home) if self._factory_mcp else self._skill_policy.sqlite_home
+        client_config.config_overrides += (f"sqlite_home={codex_config.toml_string(sqlite_home)}",)
+        if isinstance(approval_handler, LocalEngineRequests):
+            self._client = LocalCodexClient(config=client_config, requests=approval_handler)
+        else:
+            self._client = PatchFilesCodexClient(config=client_config, approval_handler=approval_handler)
         self._workspace = workspace
         self._turn_roots = tuple(dict.fromkeys([workspace, *map(Path, config.additional_dirs)]))
         self._file_baselines: dict[str, dict[Path, set[str] | None]] = {}
@@ -268,7 +302,11 @@ class CodexEngineSession:
         )
         self._skill_roots = None if config.skill_roots is None else tuple(config.skill_roots)
         self._model = config.model
-        self._task_mode = config.task_mode
+        # A Factory agent's plan step saves its page and asks for the go through
+        # Cowork's tools, which Plan mode's instructions keep the model from
+        # calling. prepare_launch's read-only sandbox and approval "never"
+        # still keep it from writing until its build turn.
+        self._collaboration_mode = "plan" if config.task_mode == "plan" and config.factory_mcp is None else "default"
         self._reasoning_effort = config.reasoning_effort
         self._service_tier = config.service_tier
         self._personality = config.personality
@@ -280,14 +318,24 @@ class CodexEngineSession:
         # app-server next to the turn's commands and must outlive the turn.
         self._mcp_servers = tuple((server.command, tuple(server.args)) for server in (config.mcp_servers or ()))
         self._closed = threading.Event()
+        self._close_lock = threading.Lock()
+        self._on_closed = on_closed
         self._cancel_watchdogs: dict[str, _CancelWatch] = {}
+        self._last_finished_turn: str | None = None
         self._cancel_lock = threading.Lock()
         self._terminal_handlers: dict[str, TerminalOutputHandler] = {}
         self._terminal_lock = threading.Lock()
-        # The exact argv of every interactive shell this session has started;
-        # a turn-completion reap recognises terminal tabs by it.
-        self._terminal_commands: set[tuple[str, ...]] = set()
+        # Exact argv survives macOS hiding a terminal's environment, and the
+        # Factory shim replacing itself with its isolated Python interpreter.
+        self._persistent_commands: set[tuple[str, ...]] = set()
+        if config.factory_mcp:
+            from cowork.factory.mcp_bridge import shim_interpreter
+
+            shim = (config.factory_mcp.command, *config.factory_mcp.args)
+            self._persistent_commands.update((shim, ("/bin/sh", *shim), (*shim_interpreter(), *shim)))
         self._goal_states: dict[str, Any] = {}
+        self._compaction_states: dict[str, Any] = {}
+        self._windows_setup_client = None
         try:
             catalog_path = self._resources.enter_context(model_catalog(
                 endpoint,
@@ -305,13 +353,25 @@ class CodexEngineSession:
             thread_params = launch.thread_params
             self._client.start()
             self._client.initialize()
+            if self._factory_mcp:
+                self._check_factory_mcp(workspace, self._factory_mcp)
             if config.windows_local:
                 from cowork.coding.windows_local import ready
                 if not ready(self._client):
                     raise RuntimeError("The Windows sandbox is not ready. Set up Local again.")
-            self._register_skill_roots()
-            if existing_session_id:
+            self._register_skill_roots(roots)
+            self._skill_policy.refresh(self._client)
+            if config.fork_from_thread_id:
+                response = self._client.thread_fork(config.fork_from_thread_id, {
+                    **thread_params, "deferGoalContinuation": True,
+                })
+            elif existing_session_id:
                 response = self._client.thread_resume(existing_session_id, thread_params)
+                if self._factory_mcp:
+                    self._renew_instructions(
+                        thread_id=response.thread.id, rollout=response.thread.path,
+                        text=thread_params.get("developerInstructions", ""),
+                    )
             else:
                 response = self._client.thread_start(thread_params)
         except Exception:
@@ -342,6 +402,7 @@ class CodexEngineSession:
         attachments: tuple[EngineInputReference, ...] = (),
     ) -> str:
         self._require_windows_sandbox()
+        self._skill_policy.refresh(self._client)
         before = {root: turn_files.untracked(root) for root in self._turn_roots}
         self._start_gateway_turn()
         response = self._client.turn_start(
@@ -358,7 +419,7 @@ class CodexEngineSession:
                 **self._sandbox_params(self._sandbox_policy),
                 "summary": "concise",
                 "collaborationMode": {
-                    "mode": "plan" if self._task_mode == "plan" else "default",
+                    "mode": self._collaboration_mode,
                     "settings": {
                         "model": self._model,
                         "reasoning_effort": self._reasoning_effort,
@@ -400,6 +461,7 @@ class CodexEngineSession:
 
     def start_goal(self, objective: str) -> str:
         self._require_windows_sandbox()
+        self._skill_policy.refresh(self._client)
         self._start_gateway_turn()
         state, turn_id = self._client.start_goal_operation(self._session_id, objective)
         self._goal_states[turn_id] = state
@@ -409,6 +471,7 @@ class CodexEngineSession:
         self._require_windows_sandbox()
         from openai_codex.generated.v2_all import ThreadGoalStatus
 
+        self._skill_policy.refresh(self._client)
         goal = self.goal_status()
         if goal is None:
             raise RuntimeError("There is no goal to resume")
@@ -459,6 +522,7 @@ class CodexEngineSession:
         self._start_gateway_turn()
         from openai_codex.generated.v2_all import ReviewStartResponse
 
+        self._skill_policy.refresh(self._client)
         response = self._client.request(
             "review/start",
             {
@@ -480,6 +544,15 @@ class CodexEngineSession:
                 self._require_windows_sandbox(event)
 
     def _turn_events(self, turn_id: str) -> Iterator[CodingEvent]:
+        compaction_state = self._compaction_states.pop(turn_id, None)
+        if compaction_state is not None:
+            try:
+                yield from self._compaction_events(turn_id, compaction_state)
+            finally:
+                compaction_state.finish()
+                self._client.unregister_goal_operation(compaction_state)
+                self._finish_cancel_watchdog(turn_id)
+            return
         goal_state = self._goal_states.get(turn_id)
         if goal_state is not None:
             try:
@@ -523,7 +596,7 @@ class CodexEngineSession:
             return True
         # macOS hides a PTY shell's environment from psutil, so terminal tabs
         # are also recognised by the exact argv this session launched them with.
-        if tuple(cmdline) in self._terminal_commands:
+        if tuple(cmdline) in self._persistent_commands:
             return True
         if any("cowork.coding.integration_mcp" in part for part in cmdline):
             return True
@@ -641,6 +714,10 @@ class CodexEngineSession:
         # still converge instead of waiting forever to start its fallback.
         start_watchdog = False
         with self._cancel_lock:
+            # A stop can have been claimed while this stream was active and
+            # reach the adapter after it finished. Its watchdog would never settle.
+            if turn_id == self._last_finished_turn:
+                return
             watch = self._cancel_watchdogs.get(turn_id)
             if watch is None:
                 watch = _CancelWatch()
@@ -660,10 +737,45 @@ class CodexEngineSession:
             self._client.turn_interrupt(self._session_id, turn_id)
         watch.acknowledged.set()
 
-    def compact(self) -> None:
-        # This can run hooks the person has trusted, and their connections go through the gateway.
-        self._start_gateway_turn()
-        self._client.thread_compact(self._session_id)
+    def start_compaction(self) -> str:
+        """Start Codex's /compact and return the turn Codex runs it in.
+
+        thread/compact/start answers without a turn ID, and the SDK drops the
+        events of a turn nobody registered once that turn completes. The SDK's
+        thread route, which it names for goals, is its one public way to receive
+        a turn the runtime starts by itself, so it is registered first.
+        """
+        state = self._client.register_goal_operation(self._session_id)
+        try:
+            # Codex can run the project's compaction hooks in this turn.
+            self._start_gateway_turn()
+            self._client.thread_compact(self._session_id)
+            turn_id = state.wait_for_start(_COMPACTION_START_TIMEOUT_SECONDS)
+            if not turn_id:
+                raise RuntimeError("Timed out waiting for Codex to start compacting this task")
+        except BaseException:
+            state.finish()
+            self._client.unregister_goal_operation(state)
+            raise
+        self._compaction_states[turn_id] = state
+        return turn_id
+
+    def _compaction_events(self, turn_id: str, state: Any) -> Iterator[CodingEvent]:
+        while True:
+            notification = self._client.next_goal_notification(state)
+            event = codex_events.map_codex_notification(notification.method, notification.payload)
+            if event is not None:
+                event = codex_events.redact_event(event, self._secrets)
+                event.turn_id = event.turn_id or turn_id
+                # Codex marks neither as a /compact. An automatic compaction
+                # inside a prompt turn has the same item, left unmarked.
+                if notification.method == "turn/started":
+                    event.data = {**event.data, "command": "compact"}
+                elif event.data.get("type") == "contextCompaction":
+                    event.data = {**event.data, "trigger": "manual"}
+                yield event
+            if notification.method == "turn/completed" and (event is None or event.turn_id == turn_id):
+                return
 
     def goal_status(self) -> dict[str, Any] | None:
         from openai_codex.generated.v2_all import ThreadGoalGetResponse
@@ -697,13 +809,50 @@ class CodexEngineSession:
         )
         for kind, method, params, response_model in calls:
             try:
-                response = self._client.request(method, params, response_model=response_model)
-                add_extension_response(inventory, kind, response, skill_roots=self._skill_roots or ())
+                response = (
+                    self._skill_policy.refresh(self._client) if kind == "skills"
+                    else self._client.request(method, params, response_model=response_model)
+                )
+                add_extension_response(
+                    inventory, kind, response, skill_roots=self._skill_roots or (),
+                    hidden_skill_paths=self._skill_policy.hidden,
+                )
             except Exception as exc:  # noqa: BLE001 - one unavailable extension must not hide the rest.
                 inventory.errors.append(f"{kind}: {redact_text(str(exc), self._secrets)[:1_000]}")
         return inventory
 
+    def _check_factory_mcp(self, workspace: Path, bridge: EngineMcpServer) -> None:
+        from openai_codex.generated.v2_all import ConfigReadResponse
+
+        # Machine policy has higher priority than our flags. Inspect what the
+        # pinned app-server resolved before starting a thread or MCP process.
+        response = self._client.request("config/read", {"cwd": str(workspace)}, response_model=ConfigReadResponse)
+        config = response.config.model_extra or {}
+        servers = config.get("mcp_servers", {})
+        enabled = {name: server for name, server in servers.items() if server["enabled"]}
+        expected = {
+            "command": bridge.command, "args": list(bridge.args), "enabled": True,
+            "environment_id": "local", "required": True, "startup_timeout_sec": 30,
+            "tool_timeout_sec": COWORK_TOOL_TIMEOUT_SECONDS,
+            "default_tools_approval_mode": codex_config.FACTORY_MCP_TOOLS_APPROVAL,
+        }
+        features = config.get("features", {})
+        if set(enabled) != {"cowork"} or any(
+            features.get(key) is not False for key in ("apps", "plugins", "skill_mcp_dependency_install")
+        ):
+            raise RuntimeError("Factory requires the session-scoped cowork MCP server as its only connector.")
+        cowork = enabled["cowork"]
+        changed = sorted(key for key in expected.keys() | cowork.keys() if cowork.get(key) != expected.get(key))
+        # Without MCP elicitation, Codex asks before a tool as a question,
+        # which no Read only check answers.
+        if features.get("tool_call_mcp_elicitation") is False:
+            changed.append("features.tool_call_mcp_elicitation")
+        if changed:
+            raise RuntimeError(f"Another Codex config layer changed the Factory's cowork MCP server: {', '.join(changed)}.")
+
     def fork(self, workspace: str, additional_dirs: tuple[str, ...] = ()) -> str:
+        if self._factory_mcp:
+            self._check_factory_mcp(Path(workspace), self._factory_mcp)
         sandbox_policy = self._sandbox_policy and dict(self._sandbox_policy)
         if sandbox_policy and sandbox_policy.get("type") == "workspaceWrite":
             sandbox_policy["writableRoots"] = [workspace, *additional_dirs]
@@ -718,6 +867,11 @@ class CodexEngineSession:
             },
         )
         return response.thread.id
+
+    def discard_unpublished_fork(self, thread_id: str) -> None:
+        from openai_codex.generated.v2_all import ThreadDeleteResponse
+
+        self._client.request("thread/delete", {"threadId": thread_id}, response_model=ThreadDeleteResponse)
 
     @staticmethod
     def _sandbox_params(policy: dict | None) -> dict:
@@ -740,9 +894,29 @@ class CodexEngineSession:
     def setup_windows_sandbox(self) -> RuntimePlatformStatus:
         if os.name != "nt":
             raise RuntimeError("Windows sandbox setup is only available on Windows")
+        from openai_codex.client import CodexClient
         from openai_codex.generated.v2_all import WindowsSandboxSetupStartResponse
 
-        response = self._client.request(
+        # Setup installs helpers and persists the chosen mode in config.toml.
+        # Run the user-requested setup against the durable operator home.
+        with self._close_lock:
+            if self.is_closed:
+                raise RuntimeError("The coding runtime is no longer connected")
+            if self._windows_setup_client is None:
+                config = self._client.config
+                setup_client = CodexClient(config=replace(
+                    config, env={**(config.env or {}), "CODEX_HOME": str(self._config_path.parent)},
+                ))
+                try:
+                    setup_client.start()
+                    setup_client.initialize()
+                except Exception:
+                    setup_client.close()
+                    raise
+                self._resources.callback(setup_client.close)
+                self._windows_setup_client = setup_client
+            client = self._windows_setup_client
+        response = client.request(
             "windowsSandbox/setupStart",
             {"mode": "elevated", "cwd": str(self._workspace)},
             response_model=WindowsSandboxSetupStartResponse,
@@ -751,22 +925,9 @@ class CodexEngineSession:
         status.setup_started = response.started
         return status
 
-    def _register_skill_roots(self) -> None:
+    def _register_skill_roots(self, roots: list[Path]) -> None:
         from openai_codex.generated.v2_all import SkillsExtraRootsSetResponse
 
-        configured_roots = getattr(self, "_skill_roots", None)
-        roots = [Path(root).expanduser() for root in configured_roots or ()]
-        if configured_roots is None:
-            # Backward compatibility for sessions created before task-scoped
-            # skill snapshots existed. Keep the fallback inside Code's own
-            # store; the general Cowork catalogue must never leak into Code.
-            cowork_root = Path(get_app_settings().skill.root_dir).expanduser()
-            code_root = cowork_root.parent / "code-skills"
-            code_root.mkdir(parents=True, exist_ok=True)
-            roots.append(code_root)
-        user_root = codex_config.user_skills_root()
-        if user_root.is_dir() and all(user_root.resolve() != root.resolve() for root in roots):
-            roots.append(user_root)
         self._client.request(
             "skills/extraRoots/set",
             {"extraRoots": [str(root) for root in roots]},
@@ -848,21 +1009,26 @@ class CodexEngineSession:
         )
 
     def close(self) -> None:
-        if self._closed.is_set():
-            return
-        self._closed.set()
-        with self._cancel_lock:
-            watches = list(self._cancel_watchdogs.values())
-            self._cancel_watchdogs.clear()
-        for watch in watches:
-            watch.settle()
-        try:
-            terminate_descendants(self._app_server_pid())
-        finally:
+        # A manager close may coincide with the notification reader losing the
+        # transport. Notify the owner once, after teardown and outside the lock.
+        with contextlib.ExitStack() as finished, self._close_lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            if self._on_closed is not None:
+                finished.callback(self._on_closed, self)
+            with self._cancel_lock:
+                watches = list(self._cancel_watchdogs.values())
+                self._cancel_watchdogs.clear()
+            for watch in watches:
+                watch.settle()
             try:
-                self._client.close()
+                terminate_descendants(self._app_server_pid())
             finally:
-                self._resources.close()
+                try:
+                    self._client.close()
+                finally:
+                    self._resources.close()
 
     def _cancel_watchdog(self, watch: _CancelWatch) -> None:
         if not self._settled(watch.acknowledged, _CANCEL_WATCHDOG_TIMEOUT_SECONDS):
@@ -889,6 +1055,7 @@ class CodexEngineSession:
 
     def _finish_cancel_watchdog(self, turn_id: str) -> None:
         with self._cancel_lock:
+            self._last_finished_turn = turn_id
             watch = self._cancel_watchdogs.pop(turn_id, None)
         if watch is not None:
             watch.settle()
@@ -907,7 +1074,7 @@ class CodexEngineSession:
         error: str | None = None
         try:
             command = codex_config.interactive_shell(shell)
-            self._terminal_commands.add(tuple(command))
+            self._persistent_commands.add(tuple(command))
             response = self._client.request(
                 "command/exec",
                 {
@@ -916,6 +1083,7 @@ class CodexEngineSession:
                     "env": {
                         **(terminal_environment() if self._gateway is not None else {}),
                         **codex_config.interactive_shell_environment(command, self._terminal_workspace),
+                        "CODEX_HOME": str(self._config_path.parent),
                         # Marks the shell (and everything started in it) as the
                         # user's, so finishing a turn never reaps a terminal tab
                         # or a Run action.
@@ -996,11 +1164,34 @@ class CodexEngineSession:
             state.finish()
             self._client.unregister_goal_operation(state)
 
+    def _renew_instructions(self, *, thread_id: str, rollout: str | None, text: str) -> None:
+        """Give a resumed thread ``text`` unless its newest copy is already that. Codex takes ``thread/resume``'s
+        developer instructions only at the next compaction, so until then the agent would follow the ones the thread
+        started with. A Factory agent's change between two opens, as when the user applies a team source's update."""
+        from openai_codex.generated.v2_all import ThreadInjectItemsResponse
+
+        held = None
+        if rollout:
+            try:
+                with open(rollout, "rb") as lines:
+                    held = developer_texts(lines)
+            except (OSError, ValueError):
+                logger.warning("A Codex thread's rollout can't be read, so it gets its instructions again")
+        # A thread that holds none hasn't run a turn since it started or compacted. Its next turn takes the new ones.
+        if not text or held == []:
+            return
+        renewed = text_to_send(text=text, held=held)
+        if renewed:
+            self._client.request("thread/inject_items", {"threadId": thread_id, "items": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": renewed}]},
+            ]}, response_model=ThreadInjectItemsResponse)
+
     def _route_global_notifications(self) -> None:
         while not self.is_closed:
             try:
                 notification = self._client.next_notification()
-            except Exception:  # noqa: BLE001 - a closed SDK stream is terminal output completion.
+            except Exception:  # The SDK fails this queue when its reader exits.
+                self.close()
                 return
             if notification.method != "command/exec/outputDelta":
                 continue

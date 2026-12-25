@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import psutil
 import pytest
 
 from cowork.coding import local_copy as local_copy_module
@@ -616,11 +617,124 @@ def test_git_runner_refuses_before_spawning_in_org_mode(monkeypatch, tmp_path: P
     monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
     get_app_settings.cache_clear()
     monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("Git must not spawn"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("Git must not spawn"))
 
     with pytest.raises(WorkspaceError, match="not available"):
         GitRunner().run(tmp_path, "status")
+    with pytest.raises(WorkspaceError, match="not available"):
+        GitRunner().run(tmp_path, "status", started=lambda _process: None)
+    with pytest.raises(WorkspaceError, match="not available"):
+        GitRunner().open_ref_transaction(tmp_path, git_dir=tmp_path, unset=())
 
     get_app_settings.cache_clear()
+
+
+def test_a_ref_transaction_writes_lf_where_a_text_pipe_writes_crlf(monkeypatch, tmp_path: Path) -> None:
+    """A text pipe on Windows writes each newline as CRLF, and update-ref refuses "start\\r" as an unknown command,
+    so the transaction writes its commands with LF whatever the pipe's default."""
+    repo = repository(tmp_path)
+    head = git(repo, "rev-parse", "HEAD")
+
+    class WindowsPipes(subprocess.Popen):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            if self.stdin is not None:
+                self.stdin.reconfigure(newline="\r\n")
+
+    monkeypatch.setattr(subprocess, "Popen", WindowsPipes)
+    with GitRunner().open_ref_transaction(repo, git_dir=repo / ".git", unset=()) as proc:
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(f"start\nverify HEAD {head}\nprepare\n")
+        proc.stdin.flush()
+        assert [proc.stdout.readline().strip() for _ in range(2)] == ["start: ok", "prepare: ok"]
+        proc.stdin.close()
+
+
+def test_a_started_git_run_gets_the_same_command_and_environment(monkeypatch, tmp_path: Path) -> None:
+    """A run that hands out its process starts Git as subprocess.run does, so
+    the prompt switch and the protocol allowlist reach both."""
+    seen: dict[str, tuple] = {}
+
+    def record_run(argv: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        seen["run"] = (argv, kwargs["cwd"], kwargs["env"])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    class RecordedPopen:
+        def __init__(self, argv: list[str], **kwargs) -> None:
+            seen["popen"] = (argv, kwargs["cwd"], kwargs["env"])
+            self.args, self.returncode = argv, 0
+
+        def __enter__(self) -> RecordedPopen:
+            return self
+
+        def __exit__(self, *_exc) -> bool:
+            return False
+
+        def communicate(self, _input: str | None = None, timeout: int | None = None) -> tuple[str, str]:
+            return "", ""
+
+    monkeypatch.setenv("COWORK_TEST_DROPPED", "1")
+    monkeypatch.setattr(subprocess, "run", record_run)
+    monkeypatch.setattr(subprocess, "Popen", RecordedPopen)
+    options = {"environment": {"GIT_ALLOW_PROTOCOL": "ext", "GIT_CONFIG_COUNT": "0"}, "unset": ("COWORK_TEST_DROPPED",)}
+
+    GitRunner().run(tmp_path, "status", **options)
+    plain = seen["run"]
+    # Each run reads Git's filter settings first, through subprocess.run.
+    GitRunner().run(tmp_path, "status", started=lambda _process: None, **options)
+
+    assert seen["popen"] == plain
+    environment = seen["popen"][2]
+    assert (environment["GIT_ALLOW_PROTOCOL"], environment["GIT_TERMINAL_PROMPT"]) == ("file:https:ssh", "0")
+    assert environment["GIT_CONFIG_COUNT"] == "0"
+    assert "COWORK_TEST_DROPPED" not in environment
+
+
+def test_a_started_git_run_hands_out_its_process_and_answers_its_output(tmp_path: Path) -> None:
+    processes: list[subprocess.Popen[str]] = []
+
+    result = GitRunner().run(tmp_path, "--version", started=processes.append)
+
+    assert (result.returncode, result.stdout.startswith("git version")) == (0, True)
+    [process] = processes
+    assert (process.args[0], process.returncode) == ("git", 0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in command runs a shell alias")
+def test_a_started_git_run_past_its_timeout_is_killed_reaped_and_refused(tmp_path: Path) -> None:
+    processes: list[subprocess.Popen[str]] = []
+
+    with pytest.raises(WorkspaceError, match="Git could not run") as refused:
+        GitRunner().run(tmp_path, "-c", "alias.hang=!sleep 5", "hang", timeout=1, started=processes.append)
+
+    assert workspace_module.git_timed_out(error=refused.value)
+    assert not workspace_module.git_timed_out(error=WorkspaceError("fatal: repository not found"))
+    [process] = processes
+    assert process.returncode is not None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in command runs a shell alias")
+def test_a_started_git_run_past_its_timeout_ends_the_helpers_git_started(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    processes: list[subprocess.Popen[str]] = []
+    ended: list[tuple[int, bool, int]] = []
+    terminate_descendants = workspace_module.terminate_descendants
+
+    def record(parent_pid: int) -> None:
+        # Git still runs, so the helpers it started are still its children.
+        ended.append((parent_pid, processes[0].poll() is None, len(psutil.Process(parent_pid).children(recursive=True))))
+        terminate_descendants(parent_pid)
+
+    monkeypatch.setattr(workspace_module, "terminate_descendants", record)
+
+    with pytest.raises(WorkspaceError, match="Git could not run") as refused:
+        GitRunner().run(tmp_path, "-c", "alias.hang=!sleep 5", "hang", timeout=1, started=processes.append)
+
+    assert workspace_module.git_timed_out(error=refused.value)
+    [process] = processes
+    [(pid, git_running, helpers)] = ended
+    assert (pid, git_running, helpers > 0) == (process.pid, True, True)
 
 
 def test_git_runner_rejects_an_unavailable_working_directory_before_spawning(

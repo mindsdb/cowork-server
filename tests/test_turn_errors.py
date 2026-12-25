@@ -3456,8 +3456,9 @@ async def test_an_in_process_channel_zdr_refusal_refreshes_the_saved_model_list(
     assert scheduled == ([LOCAL_SCOPE] if refreshes else [])
 
 
-async def test_an_in_process_channel_turn_refused_for_zdr_refreshes_and_keeps_its_error(monkeypatch):
-    # The turn's own exception propagates unchanged, and the question is still saved.
+async def test_an_in_process_channel_turn_refused_for_zdr_refreshes_and_keeps_its_error(monkeypatch, self_hosted_minds_url):
+    # The turn's own exception propagates unchanged, and the question is still saved. The runtime reads
+    # minds_url on a unit thread, so the fixture pins it: a setting another test left can't move the host.
     from types import SimpleNamespace
 
     from cowork.channels import runtime as runtime_mod

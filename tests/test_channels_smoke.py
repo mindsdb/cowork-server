@@ -104,8 +104,10 @@ def telegram_update(update_id: int, chat_id: int, message_id: int, text: str, ch
     }).encode()
 
 
-def inbound_events(session):
-    return session.exec(select(ChannelEvent).where(ChannelEvent.direction == "inbound")).all()
+def inbound_events(session, dedupe_key):
+    return session.exec(select(ChannelEvent).where(
+        ChannelEvent.direction == "inbound", ChannelEvent.dedupe_key == dedupe_key,
+    )).all()
 
 
 def test_telegram_end_to_end(monkeypatch):
@@ -143,25 +145,28 @@ def test_telegram_end_to_end(monkeypatch):
             assert secret not in json.dumps(cfg) and "T:tok" not in json.dumps(cfg)
 
             body = telegram_update(1, 7, 5, "hi anton")
+            # This test's own rows only: the test database is shared by the whole session, and under
+            # ``--dist worksteal`` a later test in this file can run first on the same worker.
+            update_key = "telegram:update:1"
             headers = {"x-telegram-bot-api-secret-token": secret}
             r = await client.post("/api/v1/channels/telegram/webhook", content=body, headers=headers)
             assert r.status_code == 200
             s = get_open_session()
-            assert len(inbound_events(s)) == 1
+            assert len(inbound_events(s, update_key)) == 1
             s.close()
             await drain_background_tasks()
 
             s = get_open_session()
-            binding = s.exec(select(ChannelBinding)).one()
+            binding = s.exec(select(ChannelBinding).where(ChannelBinding.external_group_id == "7")).one()
             assert binding.channel_type == "telegram" and binding.anton_conversation_id is not None
-            sessions = s.exec(select(ChannelSession)).all()
+            sessions = s.exec(select(ChannelSession).where(ChannelSession.binding_id == binding.id)).all()
             assert len(sessions) == 1 and sessions[0].binding_id == binding.id
             conversation_id = binding.anton_conversation_id
             msgs = s.exec(select(Message).where(Message.conversation_id == conversation_id)).all()
             assert sorted(m.role for m in msgs) == ["assistant", "user"]
             assistant = next(m for m in msgs if m.role == "assistant")
             assert assistant.content == REPLY and assistant.harness == "anton"
-            assert inbound_events(s)[0].status == "routed"
+            assert inbound_events(s, update_key)[0].status == "routed"
             s.close()
 
             # A channel turn never passes through ResponsesHandler, so it has
@@ -179,7 +184,7 @@ def test_telegram_end_to_end(monkeypatch):
             assert r.status_code == 200
             await drain_background_tasks()
             s = get_open_session()
-            assert len(inbound_events(s)) == 1
+            assert len(inbound_events(s, update_key)) == 1
             # Scoped to THIS binding's conversation: the test DB is shared by
             # the whole session, so a global Message count is really counting
             # every other test's turns too (it only passed by file ordering).

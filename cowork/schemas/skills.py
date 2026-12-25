@@ -1,8 +1,13 @@
 from datetime import datetime
 from enum import StrEnum
+from typing import get_args
 
-from pydantic import AliasChoices, Field
+from anton.core.tools.skill_format import validate_name
+from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic_core import PydanticCustomError
 
+from cowork.factory.stage_steps import StepsError, check_declaration
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ResourceAttribution, SkillCapabilities
 
@@ -21,7 +26,96 @@ class SkillSection(StrEnum):
     ORG = "org"
 
 
-class SkillCreateRequest(CamelRequest):
+class AdaptedForm(StrEnum):
+    """How the caller's own version of a Factory built-in relates to it
+    (cowork.services.skill_adaptation)."""
+
+    # Starts from the shipped text and lists changes, so it gets the built-in's updates.
+    THIN = "thin"
+    # A full copy: a later change to the built-in reaches it only when the person takes it.
+    COPY = "copy"
+
+
+class AdaptationState(StrEnum):
+    """How the shipped text an adapted skill started from compares with the
+    one shipped now (skill_adaptation.adaptation_of)."""
+
+    UP_TO_DATE = "up_to_date"
+    # A copy whose built-in changed: the person decides whether to take the change.
+    UPDATE_AVAILABLE = "update_available"
+    # A thin version whose built-in changed: it follows the new text already.
+    SOURCE_CHANGED = "source_changed"
+
+
+FACTORY_METADATA_FIELDS = {"factory_agents": "cowork.agents", "factory_requires": "cowork.requires",
+                           "factory_steps": "cowork.steps"}
+_FACTORY_ROLES = {role.replace("_", "-") for role in get_args(FlowAgent)}
+
+
+class StoredFactorySkillFields(BaseModel):
+    """The skill's own declarations. An absent key can inherit from a lower layer."""
+
+    factory_agents: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    factory_requires: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    factory_steps: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class FactorySkillFields(StoredFactorySkillFields, CamelRequest):
+    """An omitted field keeps the stored value, null restores inheritance, and an empty
+    string clears the declaration. Validate edits, leaving earlier stored text readable."""
+
+    @field_validator("factory_steps")
+    @classmethod
+    def _stage_steps(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                check_declaration(value)
+            except StepsError as error:
+                # The type tells the editor which reason to show.
+                raise PydanticCustomError(f"stage_steps_{error.code}", "{reason}", {"reason": str(error)}) from error
+        return value
+
+    @field_validator("factory_agents")
+    @classmethod
+    def _agent_pairs(cls, value: str | None) -> str | None:
+        if value:
+            roles: set[str] = set()
+            for pair in value.split(","):
+                role, _, slug = pair.partition(":")
+                role = role.strip()
+                if role not in _FACTORY_ROLES:
+                    raise ValueError("Use comma-separated role: skill pairs with a valid Factory role and skill name.")
+                validate_name(slug.strip())
+                if role in roles:
+                    raise ValueError(f"Choose only one skill for the {role} role.")
+                roles.add(role)
+        return value
+
+    @field_validator("factory_requires")
+    @classmethod
+    def _skill_names(cls, value: str | None) -> str | None:
+        if value:
+            for slug in value.split(","):
+                validate_name(slug.strip())
+        return value
+
+    def apply_to(self, metadata: dict[str, str]) -> bool:
+        changed = False
+        for field, key in FACTORY_METADATA_FIELDS.items():
+            if field not in self.model_fields_set:
+                continue
+            value = getattr(self, field)
+            if value == metadata.get(key):
+                continue
+            changed = True
+            if value is None:
+                metadata.pop(key)
+            else:
+                metadata[key] = value
+        return changed
+
+
+class SkillCreateRequest(FactorySkillFields):
     label: str
     name: str | None = None
     description: str | None = None
@@ -87,13 +181,52 @@ class SkillOwner(CamelResponse):
     is_owner: bool = False
 
 
-class SkillUpdateRequest(CamelRequest):
+class SkillUpdateRequest(FactorySkillFields):
     label: str | None = None
     name: str | None = None
     description: str | None = None
     instructions: str | None = Field(default=None, alias="declarative")
     enabled: bool | None = None
     projects: list[str] | None = None
+
+
+class SkillAdaptRequest(FactorySkillFields):
+    """POST /skills/{slug}/adapt: the caller's own version of the Factory
+    built-in ``slug``, under its name (cowork.services.skill_adaptation).
+    ``declarative`` is the whole body; a thin one starts with
+    skill_adaptation.THIN_HEADER. With ``team_item_id``, the version is of
+    that team library item's skill instead, whose name must be ``slug``
+    (skill_adaptation.adapt_team_skill), and a thin one starts with
+    skill_adaptation.TEAM_THIN_HEADER."""
+
+    form: AdaptedForm
+    instructions: str = Field(alias="declarative")
+    # A Skills Library item id, ``<source id>:<path of its SKILL.md>``.
+    team_item_id: str | None = Field(default=None, min_length=1, max_length=4096)
+
+
+class SkillAdaptationView(CamelResponse):
+    """The caller's own version of a Factory built-in: its form, and how the
+    shipped text it started from compares with the one shipped now
+    (skill_adaptation.adaptation_of). ``adapted_from`` and ``current`` are
+    ``built-in@<fingerprint>``; ``adapted_from`` is None for a copy edited
+    before Adapt recorded one."""
+
+    form: AdaptedForm
+    state: AdaptationState
+    adapted_from: str | None
+    current: str
+
+
+class BuiltinUpdate(CamelResponse):
+    """GET /skills/{slug}/update: what changed in the Factory built-in since
+    the caller's version started from it (skill_adaptation.builtin_update).
+    ``diff`` is a unified diff of SKILL.md from the kept starting text to the
+    package shipped now, or None when no starting text is kept for the
+    version's ``adapted_from``; ``current`` is the shipped SKILL.md text."""
+
+    diff: str | None
+    current: str
 
 
 class SkillEnabledForMeRequest(CamelRequest):
@@ -103,7 +236,7 @@ class SkillEnabledForMeRequest(CamelRequest):
     enabled: bool
 
 
-class SkillResponse(CamelResponse):
+class SkillResponse(StoredFactorySkillFields, CamelResponse):
     id: str  # the slug
     label: str
     # get "name" (is the human-readable display name) from skill.display_name
@@ -132,6 +265,9 @@ class SkillResponse(CamelResponse):
     projects: list[str]
     attribution: ResourceAttribution
     is_builtin: bool
+    # Shipped Factory instructions and copies with their origin marker appear
+    # in the library. Ordinary chat offers the other entries.
+    factory_only: bool = Field(default=False, exclude_if=lambda value: not value)
     # In the shared-skill list: one someone else shares with the caller,
     # read-only for them, or one of the caller's own they share. With skills
     # left shared, also one someone else created, read-only for the caller.
@@ -144,6 +280,12 @@ class SkillResponse(CamelResponse):
     section: SkillSection = SkillSection.MINE
     can_edit: bool = False
     owner: SkillOwner = Field(default_factory=SkillOwner)
+    # The caller's own skill that replaces the Factory built-in of its name,
+    # where adapting is available.
+    adaptation: SkillAdaptationView | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Whether the caller may make their own version of this packaged Factory
+    # built-in (POST /skills/{slug}/adapt).
+    can_adapt: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class SkillListResponse(CamelResponse):

@@ -13,7 +13,10 @@ from cowork.db.scoped import LOCAL_SCOPE
 from cowork.services import voice_screen
 
 
-def test_the_work_is_the_persons_latest_task_read_by_the_server():
+def test_the_work_is_the_persons_latest_task_read_by_the_server(monkeypatch):
+    # The test checks what the read finds, not how fast: a loaded runner can
+    # take longer than the operator's 0.5 s for a real database read.
+    monkeypatch.setattr(voice_screen, "WORK_TIMEOUT_S", 30)
     app = FastAPI()
     app.include_router(api_router)
     app.dependency_overrides[get_principal] = lambda: None

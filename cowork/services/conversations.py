@@ -39,6 +39,7 @@ from cowork.services.schedules import ScheduleService
 from cowork.services.scratchpad_sessions import remove_conversation_sessions
 from cowork.services.task_objects import TaskObjectService
 from cowork.streaming.answer_text import coalesce_text_deltas
+from cowork.streaming.turn_observers import note_conversation_deleted
 
 # Defaults/bounds for GET /conversations/{id}/items's opt-in pagination
 # (see get_messages_page). Omitting both limit and before keeps the route's
@@ -121,6 +122,18 @@ def _encode_message_cursor(message: Message) -> str:
     seq, role_rank, message_id = _message_cursor_key(message)
     payload = [seq, role_rank, str(message_id)]
     return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+
+
+@dataclass(frozen=True)
+class StartLine:
+    """The approved start line of a Factory agent, and the message of its chat that carries it."""
+
+    message_id: UUID
+    text: str
+
+
+class FactoryConversationMove(ValueError):
+    """A Factory conversation belongs to the Project that launched it."""
 
 
 class InvalidPaginationParams(ValueError):
@@ -502,6 +515,29 @@ class ConversationService:
                     )
                 )
             )
+        if self._holds_factory_chats():
+            from cowork.factory.dialect import on_postgresql
+            from cowork.factory.models import FactorySessionRecordRow, FactorySessionRow
+
+            # Factory stores UUIDs as text with hyphens. SQLite's Conversation
+            # UUIDs are hex. A Factory chat moved by an older client keeps its identity.
+            records = sa_select(
+                func.replace(FactorySessionRecordRow.session_id, "-", ""),
+            ).where(FactorySessionRecordRow.agent == "anton")
+            # Delete records retains the Agents row after removing its record.
+            # A launcher event with no record on an ordinary chat proves no ownership.
+            deleted = sa_select(
+                func.replace(FactorySessionRow.session_id, "-", ""),
+            ).where(
+                FactorySessionRow.projection["harness"].as_string() == "anton",
+                FactorySessionRow.projection["records_deleted"].as_boolean().is_(True),
+            )
+            # PostgreSQL's uuid column compares to no text, so its hyphen-free text form takes the hex's place.
+            conversation_id = (
+                func.replace(cast(Conversation.id, Text), "-", "")
+                if on_postgresql(self.session.get_bind()) else Conversation.id
+            )
+            stmt = stmt.where(conversation_id.not_in(records.union_all(deleted)))
         # created_at then id break ties deterministically so equal-activity rows
         # (e.g. two empty conversations) keep a stable order across polls.
         stmt = stmt.order_by(
@@ -652,6 +688,28 @@ class ConversationService:
 
         return ProjectService(self.session).get_or_provision_by_name_or_none(name)
 
+    def check_project_move(self, conversation: Conversation, destination: UUID) -> None:
+        if conversation.project_id == destination:
+            return
+        if not self._holds_factory_chats():
+            return
+        from cowork.factory.models import FactorySessionRecordRow, FactorySessionRow
+        from cowork.factory.session_state import SessionProjection
+
+        session_id = str(conversation.id)
+        record = self.session.get(FactorySessionRecordRow, session_id)
+        if record is not None and record.agent == "anton":
+            owner = record.project_id
+        else:
+            row = self.session.get(FactorySessionRow, session_id)
+            projection = SessionProjection.model_validate(row.projection) if row is not None else None
+            if projection is None or projection.harness != "anton" or not projection.records_deleted:
+                return
+            owner = row.project_id
+        # Older clients may already have moved it. A move back to its owning Project repairs it.
+        if owner != str(destination):
+            raise FactoryConversationMove("This Factory agent stays in the Project that started it.")
+
     def update_conversation(
         self,
         conversation_id: UUID,
@@ -676,6 +734,7 @@ class ConversationService:
             if visible_project_or_none(self.session, project_id) is None:
                 raise ValueError("Project not found")
             require_project_editor(self.session, project_id, refusal=VIEWER_RUN_REFUSAL)
+            self.check_project_move(conversation, project_id)
             conversation.project_id = project_id
         self.session.add(conversation)
         self.session.commit()
@@ -861,12 +920,19 @@ class ConversationService:
         *,
         cleanup_project_files: bool = True,
     ) -> None:
-        """Remove external state only after the staged DB transaction commits."""
+        """Remove external state only after the staged DB transaction commits,
+        and tell the conversation deleted hooks (turn_observers)."""
         from cowork.services.files import (
             remove_conversation_workspace_dir,
             unlink_file_dirs,
         )
 
+        # Before the stream discard below, whose cancelled turn ends as
+        # discarded: the hooks then see the delete first, so a turn still
+        # waiting on a question closes it as a deleted chat's. Before the
+        # file cleanup below too, which can raise. The hooks log and swallow
+        # their own failures.
+        note_conversation_deleted(conversation_id=str(stage.conversation_id))
         # Its buffers and turn-index entry outlive the rows otherwise: on the
         # Redis backend /in-flight keeps naming a turn whose conversation is
         # gone, and a reused turn_id would replay a deleted turn's answer.
@@ -1336,6 +1402,40 @@ class ConversationService:
             stmt = stmt.where(Message.pending == False)  # noqa: E712 — SQL boolean column, not Python identity
         return stmt.order_by(*(_MESSAGE_ORDER_NEWEST_FIRST if newest_first else _MESSAGE_ORDER))
 
+    def _holds_factory_chats(self) -> bool:
+        """Whether this session reads the desktop's own Factory store, which keeps its Anton agents' chats
+        beside the ordinary ones. The open transaction may then read the Factory's rows."""
+        from cowork.factory.anton_events import registered_anton_store
+        from cowork.factory.dialect import bound_db_uri
+
+        if registered_anton_store() != bound_db_uri(self.session.get_bind()):
+            return False
+        self.session.reach_factory_rows()
+        return True
+
+    def _start_line(self, conversation_id: UUID) -> StartLine | None:
+        """The start line a Factory Anton agent's chat opened with, or None for any other chat. The chat's first
+        question holds it among the rest of the launch's text (``anton_launch.launch_anton``)."""
+        if not self._holds_factory_chats():
+            return None
+        from cowork.factory.models import AskRow
+
+        go = self.session.exec(
+            self.session.select(AskRow).where(AskRow.launch_session_id == str(conversation_id))
+        ).first()
+        if go is None or not go.go_start_line:
+            return None
+        first = self.session.exec(
+            self.session.select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .where(Message.role == Role.user)
+            .order_by(*_MESSAGE_ORDER)
+            .limit(1)
+        ).first()
+        if first is None or not isinstance(first.content, str) or go.go_start_line not in first.content:
+            return None
+        return StartLine(message_id=first.id, text=go.go_start_line)
+
     def _hydrate_message_items(self, messages: Iterable[Message]) -> list[dict]:
         """Turn ordered Message rows into the UI-facing item-dict shape,
         skipping hidden tool rows. Fetches every included message's events in
@@ -1359,6 +1459,7 @@ class ConversationService:
                 .order_by(MessageEvent.message_id, MessageEvent.sequence_number)
             ).all():
                 events_by_message.setdefault(event.message_id, []).append(event.event_data)
+        start = self._start_line(visible[0].conversation_id)
         result = []
         for message in visible:
             item = {
@@ -1372,6 +1473,8 @@ class ConversationService:
                 item["harness"] = message.harness
             if message.origin:
                 item["origin"] = message.origin
+            if start is not None and message.id == start.message_id:
+                item["start_line"] = start.text
             result.append(item)
         return result
 

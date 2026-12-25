@@ -465,6 +465,8 @@ class CodeOnlyRuntime:
             return None
         if command == "review":
             return session.start_review()
+        if command == "compact":
+            return session.start_compaction()
         return session.start_turn(str(
             start.payload.get("engine_prompt")
             or start.payload.get("prompt")
@@ -479,16 +481,6 @@ class CodeOnlyRuntime:
         goal_action: str,
         goal_objective: str | None,
     ) -> bool:
-        if command == "compact":
-            session.compact()
-            self._compacting = True
-            self._emit_session_event(
-                lease,
-                "Compaction started",
-                "Codex compacted this task's context for future turns.",
-                {"command": "compact"},
-            )
-            return True
         if command == "status":
             goal = session.goal_status()
             goal_line = goal_status_text(goal) if goal else "Goal: none"

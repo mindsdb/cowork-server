@@ -543,7 +543,7 @@ def test_a_conversion_failure_answers_500_and_writes_nothing(client, local_artif
     def broken(**_kwargs):
         raise export_runner.ConversionError("ValueError")
 
-    monkeypatch.setattr(artifact_export, "convert_in_child", broken)
+    monkeypatch.setattr(export_runner, "convert_in_child", broken)
 
     response = client.post(EXPORT_URL, json={"format": "docx"})
 
@@ -886,7 +886,10 @@ def test_a_second_export_while_one_runs_answers_429_at_once(
 
     assert second.status_code == 429, second.text
     assert second.json()["detail"] == "An export is already running; try again in a moment."
-    assert elapsed < 1.0
+    # A second export that waited for the slot would hold until the release above, which comes only after it
+    # answers, so any bound well short of the join's 10 seconds shows it didn't wait. A loaded CI runner takes
+    # over a second for the round trip.
+    assert elapsed < 5.0
     assert answers == [200]
     # The slot is free again once the first export answers.
     after = canonical_client.post(EXPORT_URL, json={"format": "html"})
@@ -1076,14 +1079,14 @@ async def test_the_word_inline_budget_and_conversion_memory_are_smaller_in_org_m
         get_app_settings.cache_clear()
     budgets: list[int] = []
     limits: list[ChildLimits] = []
-    convert = artifact_export.convert_in_child
+    convert = export_runner.convert_in_child
 
     def spy(**kwargs):
         budgets.append(kwargs["request"].limits.max_total_bytes)
         limits.append(kwargs["limits"])
         return convert(**kwargs)
 
-    monkeypatch.setattr(artifact_export, "convert_in_child", spy)
+    monkeypatch.setattr(export_runner, "convert_in_child", spy)
     folder = org_world.artifacts["mine"].folder
     source = ProjectArtifacts(
         base=folder.parent,

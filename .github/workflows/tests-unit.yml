@@ -90,6 +90,26 @@ jobs:
             number: 7
           - shard: 7
             number: 8
+          - shard: 8
+            number: 9
+          - shard: 9
+            number: 10
+          - shard: 10
+            number: 11
+          - shard: 11
+            number: 12
+          - shard: 12
+            number: 13
+          - shard: 13
+            number: 14
+          - shard: 14
+            number: 15
+          - shard: 15
+            number: 16
+          - shard: 16
+            number: 17
+          - shard: 17
+            number: 18
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -141,9 +161,9 @@ jobs:
           retention-days: 14
 
   builtin-skills-manifest:
-    # A changed or new builtin skill must bump its store's version, or stores
-    # already at that version never receive it. The script refuses that, but
-    # only if something runs it.
+    # A changed or new builtin skill must bump its store's version above its
+    # baseline's, or stores already at that version never receive it on a
+    # release. The script refuses that, but only if something runs it.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -161,8 +181,11 @@ jobs:
         env:
           # A pull request is compared with its base branch. A push is compared
           # with the commit before it, so of two PRs that both bumped from the
-          # same version, the second to merge fails here.
-          BUILTIN_SKILLS_BASELINE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          # same version, the second to merge fails here. factory-m0, as a pull
+          # request's base or a pushed branch, is compared with staging: its
+          # stores also re-seed when the packaged builtins differ from what they
+          # recorded at the same version, so its PRs never bump the version.
+          BUILTIN_SKILLS_BASELINE_REF: ${{ (github.base_ref || github.ref_name) == 'factory-m0' && 'origin/staging' || (github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before) }}
         run: uv run --locked python scripts/builtin_skills_shipped.py --check
 
   unit-tests:
@@ -331,10 +354,25 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Run export, migration backup, and skill upload boundary tests
+      - name: Run export, migration backup, skill upload boundary, Claude transcript, Factory skill bundle, draft PR, and work item cleanup tests
         # -rs names every skipped test and its reason in the log. The export
         # service tests and the migration backup tests place files through
-        # Windows' rename, which runs only here.
+        # Windows' rename, which runs only here. The transcript reader opens
+        # and reads Claude Code's session file through Windows' own calls.
+        # The Factory skill bundle copies a user's, the operator's or a team's
+        # skill folder, where Windows has junctions and a Read-only attribute
+        # and Python 3.12 walks into a junction; their link and POSIX mode
+        # cases skip here. Codex on Windows can report a skill's path in its
+        # verbatim form, which a Factory task's skill hide must still match.
+        # A Factory draft PR's push leaves out the user's global and system
+        # Git config, which Git for Windows' installer writes, through
+        # Windows' null device, and the tests run a remote's hook and a
+        # planted credential helper through Git for Windows' shell. A work
+        # item's close moves its worktree folders through Windows' rename and
+        # removes them with Git for Windows; its symlink and POSIX mode cases
+        # skip here, and so do its writes through a file open across the move,
+        # which Windows refuses. Git for Windows lists a worktree with forward
+        # slashes, which test_git_worktree_list.py reads as paths.
         run: >-
           uv run python -m pytest -rs
           tests/test_artifact_files.py
@@ -351,6 +389,14 @@ jobs:
           tests/test_skill_upload_limits.py::test_an_md_upload_past_the_skill_md_bound_answers_413_and_one_at_it_imports
           tests/test_skill_upload_limits.py::test_a_zip_whose_skill_md_is_at_the_bound_imports
           tests/test_skill_upload_limits.py::test_plain_upload_stages_the_original_bytes_at_the_limit
+          tests/factory/test_claude_transcript.py
+          tests/test_factory_skill_layers.py
+          tests/factory/test_team_skill_layer.py
+          tests/test_coding_codex_adapter.py::test_a_skill_nested_in_a_bundled_skills_folder_is_hidden
+          tests/test_coding_codex_adapter.py::test_a_verbatim_path_codex_reports_for_the_bundled_skill_stays_visible
+          tests/factory/test_draft_prs.py
+          tests/factory/test_work_item_cleanup.py
+          tests/factory/test_git_worktree_list.py
           -p scripts.pytest_inventory --test-cohort=desktop-export
           --test-inventory="$TEST_REPORT_DIR/inventory.json"
           --junitxml="$TEST_REPORT_DIR/junit.xml"

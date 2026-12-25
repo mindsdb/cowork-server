@@ -27,11 +27,48 @@ CHECK_STEP = "Check the inventory and require the native cases to pass"
 PLATFORMS = ("darwin", "linux", "win32")
 
 # These skip themselves at run time on a case-sensitive volume, which every
-# Linux runner has, so no marker names macOS.
+# Linux runner has, so no marker names macOS. The both-ways rows and the
+# rewrite from NFD to NFC also skip away from APFS's one spelling of a name in
+# NFC and NFD, and the both-ways rows from macOS's /var link, which a
+# pytest.param can't mark.
+_BOTH_WAYS = "tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must"
+_VOLUME_NAMES = "tests/factory/test_library_folder_volume_names.py"
+_NFD_TO_NFC = (
+    f"{_VOLUME_NAMES}::test_a_name_rewritten_from_nfd_to_nfc_stays_one_page_where_the_volume_opens_both_as_one_file"
+)
 CASE_INSENSITIVE_VOLUME_CASES = frozenset({
     "tests/test_artifact_workspace_identity_gate.py::test_a_case_mismatched_primary_reports_the_disk_spelling",
     "tests/test_artifact_workspace_identity_gate.py::test_the_recorded_primary_is_accepted_on_a_case_insensitive_volume",
+    f"{_BOTH_WAYS}[the-notes-by-macos-var-spelling]",
+    f"{_BOTH_WAYS}[the-data-folder-in-another-case]",
+    f"{_BOTH_WAYS}[another-projects-folder-in-another-case]",
+    f"{_BOTH_WAYS}[a-different-file-at-that-path-in-another-case]",
+    f"{_BOTH_WAYS}[a-folder-named-with-an-accent-picked-in-nfd]",
+    f"{_BOTH_WAYS}[look-after-a-case-only-rename-of-the-folder]",
+    f"{_VOLUME_NAMES}::test_another_spelling_of_a_folder_is_that_folder_where_the_volume_folds_case",
+    # pytest spells a node ID's characters outside ASCII as escapes.
+    _NFD_TO_NFC + r"[tmp_path-\ud55c\uae00\uba54\ubaa8]",
+    _NFD_TO_NFC + r"[tmp_path-\u30c7\u30fc\u30bf]",
+    _NFD_TO_NFC + r"[tmp_path-\u041d\u043e\u0432\u044b\u0439 \u043f\u043b\u0430\u043d]",
+    _NFD_TO_NFC + r"[tmp_path-caf\xe9 \u65e5\u672c]",
 })
+# These skip themselves at run time where no Data volume holds the system's
+# folders, as everywhere but macOS, so no marker names macOS.
+_DATA_VOLUME_REFUSAL = f"{_VOLUME_NAMES}::test_a_save_refuses_the_data_volumes_path_to_a_folder_as_that_folder"
+DATA_VOLUME_CASES = frozenset({
+    *(f"{_DATA_VOLUME_REFUSAL}[{row}]" for row in (
+        "the-library-folder", "inside-it", "holding-it", "inside-the-project-folder", "holding-the-project-folder",
+    )),
+    f"{_VOLUME_NAMES}::test_a_save_of_the_data_volumes_path_to_the_projects_own_folder_answers_its_setting",
+    "tests/factory/test_library_memory_folder.py::"
+    "test_a_memory_folder_by_the_data_volumes_path_into_a_library_folder_is_refused",
+    "tests/factory/test_library_memory_folder.py::"
+    "test_a_save_of_the_data_volumes_path_to_the_notes_that_hold_a_memory_folder_is_refused",
+    "tests/factory/test_library_agent_config_folder.py::"
+    "test_a_save_of_the_data_volumes_path_to_an_agents_config_folder_is_refused",
+})
+#: Every macOS-only case no ``skipif`` marks.
+RUN_TIME_CASES = CASE_INSENSITIVE_VOLUME_CASES | DATA_VOLUME_CASES
 # A macOS-only case the job doesn't require, mapped to the reason.
 NOT_REQUIRED: dict[str, str] = {
     "tests/test_desktop_sandbox.py::test_a_real_cell_under_the_servers_sandbox_is_refused_the_data_home": (
@@ -216,7 +253,7 @@ def test_the_check_requires_every_macos_only_case_to_pass():
         source = path.read_text(encoding="utf-8")
         if "skipif" in source:
             prefixes |= _macos_only_prefixes(module=path.relative_to(ROOT).as_posix(), source=source)
-    modules = {prefix.split("::")[0] for prefix in prefixes | CASE_INSENSITIVE_VOLUME_CASES}
+    modules = {prefix.split("::")[0] for prefix in prefixes | RUN_TIME_CASES}
     collected = _collect(modules=modules)
     # A mark on a class pytest doesn't collect, such as a base class, reaches
     # its cases under the subclass's name, which this scan can't follow.
@@ -225,8 +262,8 @@ def test_the_check_requires_every_macos_only_case_to_pass():
     )
     assert unmatched == [], f"these macOS-only skips mark no collected case: {unmatched}"
     macos_only = {nodeid for nodeid in collected if _marked(nodeid=nodeid, prefixes=prefixes)}
-    macos_only |= CASE_INSENSITIVE_VOLUME_CASES
+    macos_only |= RUN_TIME_CASES
 
-    assert CASE_INSENSITIVE_VOLUME_CASES <= collected
+    assert RUN_TIME_CASES <= collected
     assert set(NOT_REQUIRED) <= macos_only
     assert set(required_cases(ROOT)) == macos_only - set(NOT_REQUIRED)

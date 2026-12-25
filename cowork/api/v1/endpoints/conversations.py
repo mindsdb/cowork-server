@@ -27,7 +27,7 @@ from cowork.services.conversation_folders import (
     FolderRefused,
     folder_refusal,
 )
-from cowork.services.conversations import ConversationService, InvalidPaginationParams
+from cowork.services.conversations import ConversationService, FactoryConversationMove, InvalidPaginationParams
 from cowork.services.project_access import (
     VIEWER_RUN_REFUSAL,
     ProjectRoleRefused,
@@ -139,6 +139,7 @@ def _create_conversation(scoped: ScopedSession, *, body: ConversationCreateReque
             project_id=project_id,
             harness=body.harness,
             model=body.model,
+            reasoning_effort=body.reasoning_effort,
         )
     except ValueError as e:
         # e.g. a project_id that isn't visible in this scope
@@ -187,6 +188,8 @@ def _update_conversation(
             conversation, updated_at=svc.last_message_at(conversation_id),
             scheduled_id=_scheduled_ids(scoped, [conversation]).get(conversation.id),
         )
+    except FactoryConversationMove as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except ProjectRoleRefused as e:
@@ -232,6 +235,11 @@ def _move_conversation(
         require_project_editor(scoped, dest.id, refusal=VIEWER_RUN_REFUSAL)
     except ProjectRoleRefused as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+
+    try:
+        svc.check_project_move(conversation, dest.id)
+    except FactoryConversationMove as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
 
     source = conversation.project
     if body.move_objects and source is not None and dest.id != source.id:

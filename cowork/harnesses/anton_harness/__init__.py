@@ -1,1 +1,1 @@
-from cowork.harnesses.anton_harness import harness as _  # noqa: F401
+"""Anton chat runtime and settings."""

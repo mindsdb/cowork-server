@@ -20,6 +20,9 @@ from cowork.coding.workspace_mode import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_a_task_here_works_in_the_folder_unless_it_asks_for_a_worktree(platform: str) -> None:
     assert resolve_workspace_mode(
@@ -784,7 +787,7 @@ def test_windows_local_rechecks_identity_after_pinning_before_any_grant(windows_
     session = SimpleNamespace(
         workspace_path=str(folder), windows_local_identity=windows_local.folder_key(folder, service.root)[1:],
         workspace_mode=WorkspaceMode.in_place, permission_mode=PermissionMode.workspace, engine_id="codex",
-        network_access=False, additional_dirs=[],
+        network_access=False, additional_dirs=[], factory_owned=False,
     )
 
     @contextmanager
@@ -799,3 +802,24 @@ def test_windows_local_rechecks_identity_after_pinning_before_any_grant(windows_
     with pytest.raises(RuntimeError, match="folder.*changed"):
         with service.runtimes.turn_access(session):
             pytest.fail("opened a replacement folder")
+
+
+def test_a_factory_agent_works_in_its_own_folders_without_windows_local(windows_local_task, monkeypatch):
+    """Factory prepares a Factory agent's folders itself and starts it in place
+    there, so its runtime needs no Windows Local identity, while a Code task in
+    place on Windows still does."""
+    from types import SimpleNamespace
+    from cowork.coding import windows_ancestors
+    from cowork.coding.contracts import PermissionMode
+
+    service, folder = windows_local_task
+    monkeypatch.setattr(windows_ancestors, "_grant", lambda path: pytest.fail("granted a Factory agent's folder"))
+    task = dict(
+        workspace_path=str(folder), windows_local_identity=None, workspace_mode=WorkspaceMode.in_place,
+        permission_mode=PermissionMode.workspace, engine_id="codex", network_access=False, additional_dirs=[],
+    )
+    with service.runtimes.turn_access(SimpleNamespace(**task, factory_owned=True)):
+        pass
+    with pytest.raises(RuntimeError, match="verified folder"):
+        with service.runtimes.turn_access(SimpleNamespace(**task, factory_owned=False)):
+            pytest.fail("opened an unverified folder")

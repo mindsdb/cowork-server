@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import socket
 import subprocess
 import sys
 import threading
 import tomllib
+from fnmatch import fnmatchcase
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 from pathlib import Path
 from shlex import quote
 
@@ -17,11 +21,13 @@ import pytest
 
 from cowork.coding import site_gateway
 from cowork.coding.approvals import ApprovalBroker
-from cowork.coding.contracts import ChangedFile, GrantedPath, PermissionMode
+from cowork.coding.contracts import ChangedFile, GrantedPath, PermissionMode, TaskWorkspace, WorkspaceKind
 from cowork.coding.engines import codex_config
-from cowork.coding.engines.base import EngineSessionConfig
+from cowork.coding.engines.base import EngineMcpServer, EngineSessionConfig
+from cowork.coding.private_state import deny_other_children
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.project_extra_folders import _UNSUPPORTED_CHARACTERS
 
 
 _TASK = "e6bb1ba5-27bb-4960-9e0b-e1416901d2fe"
@@ -46,6 +52,10 @@ def _home(tmp_path: Path) -> Path:
     return home.resolve()
 
 
+def _resource_key(index: int) -> str:
+    return hashlib.sha256(str(index).encode()).hexdigest()
+
+
 def _launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, *, resources=2,
     endpoint="http://127.0.0.1:1/api/v1/coding/inference", site_gateway=False, **config,
@@ -54,16 +64,16 @@ def _launch(
     desktop_home = tmp_path / "desktop" if config.get("worker_storage_root") else home
     monkeypatch.setenv("COWORK_HOME", str(desktop_home))
     get_app_settings.cache_clear()
-    monkeypatch.setattr(codex_config, "private_roots", lambda: [desktop_home])
+    monkeypatch.setattr(codex_config, "private_roots", lambda *, platform=None: [desktop_home])
     workspace = home / "coding" / "workspaces" / _TASK / "selected"
     workspace.mkdir(parents=True)
-    repo = home / "coding" / "repositories" / "561c7842cbff4d24f20cbb44"
+    repo = home / "coding" / "repositories" / _resource_key(0)[:24]
     skills = home / "coding" / "skill-library" / "snapshots" / _TASK
     second = workspace.with_name("selected-secondary")
     checkouts = [workspace, second]
     caches = [repo]
     for index in range(1, resources):
-        key = hashlib.sha256(str(index).encode()).hexdigest()
+        key = _resource_key(index)
         caches.append(repo.with_name(key[:24]))
         if index > 1:
             checkouts.append(workspace.with_name(key[:36]))
@@ -113,6 +123,244 @@ def test_a_mac_read_only_task_gets_no_writable_folder(tmp_path: Path, monkeypatc
     assert filesystem[str(home)] == "read"
 
 
+@pytest.mark.parametrize("grants", [
+    {"aab", "bbb", "abc"},  # Combining aa and bb into [ab][ab] also matches ab, which takes c.
+    {"ab", "abaa", "acba", "baba", "bbaa", "-ab", ".a-b"},  # A complete name is also a prefix.
+])
+@pytest.mark.parametrize("extra_names", [set(), {f"cache-{i:02}" for i in range(24)}])
+def test_sibling_denials_preserve_the_exact_granted_names(tmp_path: Path, grants: set[str], extra_names: set[str]) -> None:
+    grants = grants | extra_names
+    rules = deny_other_children(tmp_path, grants)
+    assert set(rules.values()) == {"none"}
+    patterns = [Path(path).relative_to(tmp_path).as_posix() for path in rules]
+    for name in grants:
+        assert not any(fnmatchcase(name, pattern) for pattern in patterns)
+    for length in range(1, 6):
+        for letters in product("abc.-", repeat=length):
+            name = "".join(letters)
+            if name in {".", ".."}:
+                continue
+            denied = any(fnmatchcase(name, pattern) for pattern in patterns)
+            assert denied == (name not in grants), name
+
+
+@pytest.mark.parametrize("mode", [PermissionMode.read_only, PermissionMode.supervised, PermissionMode.workspace])
+def test_an_extra_folders_agent_settings_and_git_store_stay_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode,
+) -> None:
+    extra = tmp_path / "extra"
+    _home, _workspace, launch = _launch(
+        tmp_path, monkeypatch, mode, additional_dirs=(str(extra),), extra_folders=(str(extra),),
+    )
+
+    filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+    assert filesystem.get(str(extra)) == (None if mode == PermissionMode.read_only else "write")
+    assert (filesystem[str(extra / ".claude")], filesystem[str(extra / ".git")]) == ("read", "read")
+
+
+def _glob_names(pattern: str, path: str) -> bool:
+    """Whether Codex's filesystem glob ``pattern`` names ``path``: ``**`` crosses folders, and ``*``, ``?`` and a
+    character class each stay inside one name."""
+    regex, index = "", 0
+    while index < len(pattern):
+        if pattern.startswith("**", index):
+            regex, index = regex + ".*", index + 2
+        elif pattern[index] in "*?":
+            regex, index = regex + ("[^/]*" if pattern[index] == "*" else "[^/]"), index + 1
+        elif pattern[index] == "[":
+            end = pattern.index("]", index + 2)
+            chars = pattern[index + 1:end]
+            regex += f"[^/{re.escape(chars[1:])}]" if chars.startswith("!") else f"[{re.escape(chars)}]"
+            index = end + 1
+        else:
+            regex, index = regex + re.escape(pattern[index]), index + 1
+    return re.fullmatch(regex, path) is not None
+
+
+def _codex_denies(filesystem: dict[str, str], path: Path) -> bool:
+    """Whether a ``none`` entry of the profile's table names ``path`` or a folder it is in."""
+    names = [str(path), *map(str, path.parents)]
+    return any(access == "none" and any(_glob_names(key, name) for name in names) for key, access in filesystem.items())
+
+
+def test_large_cache_rules_preserve_exact_ids_and_their_descendants(tmp_path: Path) -> None:
+    # The aa and bb prefixes share continuation b; their column-wise combination ab needs c.
+    prefix = "a" * 21
+    names = {f"{i:024x}" for i in range(24)} | {prefix + ending for ending in ("aab", "bbb", "abc")}
+    patterns = []
+    for key, access in deny_other_children(tmp_path, names).items():
+        assert access == "none"
+        pattern = Path(key).relative_to(tmp_path).as_posix()
+        before, brace, rest = pattern.partition("{")
+        if brace:
+            alternatives, after = rest.split("}")
+            patterns.extend(before + part + after for part in alternatives.split(","))
+        else:
+            patterns.append(pattern)
+
+    candidates = names | {prefix + "".join(ending) for ending in product("abc", repeat=3)}
+    candidates.update({prefix[:1], prefix + "ab", prefix + "abcd", prefix + "ab-"})
+    for name in sorted(candidates):
+        denied = False
+        for path in (name, name + "/.git", name + "/.git/marker"):
+            denied = denied or any(_glob_names(pattern, path) for pattern in patterns)
+            assert denied == (name not in names), path
+
+
+@pytest.mark.parametrize("mode", [PermissionMode.read_only, PermissionMode.supervised, PermissionMode.workspace])
+def test_a_factory_agent_reads_its_projects_images_folder_and_nothing_else_in_the_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode,
+) -> None:
+    """A Factory agent's project Library images/ (``library.agent_images_folder``) sits in Cowork's home, which the
+    profile denies, so it is granted to read whatever the mode, and never to write. Every other folder of the Library
+    stays denied."""
+    library = (tmp_path / "home").resolve() / "library"
+    images = library / "p1" / "images"
+    _home, _workspace, launch = _launch(tmp_path, monkeypatch, mode, read_folders=(str(images),))
+
+    filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+    assert not _codex_denies(filesystem, images / "0123456789abcdef0123456789abcdef.png")
+    assert filesystem.get(str(images), "read") == "read"
+    for private in (library / "p1" / "note", library / "p2" / "images", _home / "cowork.db"):
+        assert _codex_denies(filesystem, private), private
+
+
+def test_a_read_folder_outside_cowork_s_home_changes_no_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``:root`` reads the disk already, so a project's own Library folder's images/ needs no entry."""
+    images = (tmp_path / "Team Library" / "images").resolve()
+    without = _launch(tmp_path / "a", monkeypatch, PermissionMode.workspace)[2]
+    with_folder = _launch(tmp_path / "b", monkeypatch, PermissionMode.workspace, read_folders=(str(images),))[2]
+
+    def table(launch, root: Path) -> dict[str, str]:
+        filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+        return {key.replace(str(root.resolve()), "<root>"): access for key, access in filesystem.items()}
+
+    assert table(with_folder, tmp_path / "b") == table(without, tmp_path / "a")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+def test_codex_writes_an_extra_folder_but_not_its_agent_settings_or_git_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runs the bundled Codex: a command writes in the extra folder, and its ``.claude`` and ``.git`` refuse, even
+    in a folder that has neither yet, where a sandboxed agent could otherwise plant settings Claude Code loads."""
+    from openai_codex.client import CodexClient, CodexConfig
+    from openai_codex.generated.v2_all import CommandExecResponse
+
+    extra = (tmp_path / "extra").resolve()
+    for folder in (".claude/skills", ".git/hooks"):
+        (extra / folder).mkdir(parents=True)
+    (extra / ".claude" / "settings.json").write_text("{}\n")
+    bare = (tmp_path / "bare").resolve()
+    bare.mkdir()
+    folders = (str(extra), str(bare))
+    _home, workspace, launch = _launch(
+        tmp_path, monkeypatch, PermissionMode.workspace, additional_dirs=folders, extra_folders=folders,
+    )
+    denied = [extra / ".claude" / "settings.json", extra / ".claude" / "skills" / "SKILL.md",
+              extra / ".git" / "hooks" / "pre-commit"]
+    planted = [bare / ".claude", bare / ".git"]
+    script = "\n".join([
+        f"echo note > {quote(str(extra / 'note.txt'))} && echo wrote",
+        *(f"echo x > {quote(str(path))}" for path in denied),
+        *(f"mkdir {quote(str(path))}" for path in planted),
+        f"mkdir {quote(str(bare / 'staged'))} && mv {quote(str(bare / 'staged'))} {quote(str(bare / '.claude'))}",
+        f"ln -s {quote(str(tmp_path))} {quote(str(bare / '.git'))}",
+    ])
+    client = CodexClient(
+        config=CodexConfig(
+            cwd=str(workspace),
+            env={"CODEX_HOME": str(tmp_path / "codex-home"), "MINDSHUB_CODEX_API_KEY": "x"},
+            config_overrides=launch.config_overrides,
+            client_name="test",
+            client_title="test",
+        ),
+        approval_handler=lambda _method, _params: {"decision": "decline"},
+    )
+    (tmp_path / "codex-home").mkdir()
+    client.start()
+    try:
+        client.initialize()
+        client.thread_start(launch.thread_params)
+        result = client.request(
+            "command/exec",
+            {"command": ["/bin/sh", "-c", script], "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
+            response_model=CommandExecResponse,
+        )
+    finally:
+        client.close()
+
+    assert result.stdout.splitlines() == ["wrote"], result.stderr
+    assert (extra / "note.txt").read_text() == "note\n"
+    for path in denied:
+        assert f"{path}: Operation not permitted" in result.stderr
+    assert (extra / ".claude" / "settings.json").read_text() == "{}\n"
+    assert not (extra / ".git" / "hooks" / "pre-commit").exists()
+    for path in planted:
+        assert not path.exists() and not path.is_symlink(), path
+
+
+def _writes_in_extra_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> bool:
+    """Whether the bundled Codex starts with an extra folder named ``name`` and writes in it. False when Codex
+    refuses to load the profile or its sandbox refuses the write."""
+    from openai_codex.client import CodexClient, CodexConfig
+    from openai_codex.errors import InternalRpcError, TransportClosedError
+    from openai_codex.generated.v2_all import CommandExecResponse
+
+    folder = (tmp_path / "user").resolve() / name
+    folder.mkdir(parents=True)
+    folders = (str(folder),)
+    _home, workspace, launch = _launch(
+        tmp_path, monkeypatch, PermissionMode.workspace, additional_dirs=folders, extra_folders=folders,
+    )
+    (tmp_path / "codex-home").mkdir()
+    client = CodexClient(
+        config=CodexConfig(
+            cwd=str(workspace),
+            env={"CODEX_HOME": str(tmp_path / "codex-home"), "MINDSHUB_CODEX_API_KEY": "x"},
+            config_overrides=launch.config_overrides,
+            client_name="test",
+            client_title="test",
+        ),
+        approval_handler=lambda _method, _params: {"decision": "decline"},
+    )
+    try:
+        client.start()
+        client.initialize()
+        client.thread_start(launch.thread_params)
+        result = client.request(
+            "command/exec",
+            {"command": ["/bin/sh", "-c", f"echo note > {quote(str(folder / 'note.txt'))} && echo wrote"],
+             "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
+            response_model=CommandExecResponse,
+        )
+    except TransportClosedError as error:
+        assert "only supports `deny` access" in str(error), error
+        return False
+    except InternalRpcError as error:
+        # Codex writes a double quote into its sandbox policy unescaped, so the thread never starts.
+        assert "sandbox-exec: unbound variable" in str(error), error
+        return False
+    finally:
+        client.close()
+    return result.stdout.splitlines() == ["wrote"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+@pytest.mark.parametrize("name", [
+    *(f"notes {character} 2026" for character in sorted(_UNSUPPORTED_CHARACTERS)),
+    "notes {draft} (v2) - what's next! ^ & $ # % ~ \\ 2026",
+])
+def test_codex_writes_an_extra_folder_unless_its_name_holds_a_character_save_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    """Runs the bundled Codex: a folder whose path holds one of the characters Save refuses
+    (``project_extra_folders._UNSUPPORTED_CHARACTERS``) stops Codex from loading the profile or from writing the
+    folder, and every other character a name may hold works. Once Codex takes one of them, Save can let it through."""
+    refused = bool(set(name) & _UNSUPPORTED_CHARACTERS)
+    assert _writes_in_extra_folder(tmp_path, monkeypatch, name) is not refused
+
+
 def test_full_access_keeps_the_built_in_policy_on_mac(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _home_path, _workspace, launch = _launch(tmp_path, monkeypatch, PermissionMode.full_access)
 
@@ -121,7 +369,10 @@ def test_full_access_keeps_the_built_in_policy_on_mac(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
-@pytest.mark.parametrize(("mode", "resources"), [(PermissionMode.workspace, MAX_PROJECT_RESOURCES), (PermissionMode.read_only, 2)])
+@pytest.mark.parametrize(("mode", "resources"), [
+    # Intermediate cache sets can generate longer regexes than the largest project.
+    (PermissionMode.workspace, 32), (PermissionMode.workspace, MAX_PROJECT_RESOURCES), (PermissionMode.read_only, 2),
+])
 @pytest.mark.parametrize("connected_worker", [False, True], ids=["desktop", "worker"])
 def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, resources: int, connected_worker: bool,
@@ -143,7 +394,9 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
         tmp_path, monkeypatch, mode, resources=resources, additional_dirs=(str(tmp_path),),
         worker_storage_root=str(worker) if connected_worker else None,
     )
-    repo = home / "coding" / "repositories" / "561c7842cbff4d24f20cbb44"
+    repositories = home / "coding" / "repositories"
+    caches = [repositories / _resource_key(index)[:24] for index in range(resources)]
+    repo = caches[0]
     subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.org",
                     "commit", "--quiet", "--allow-empty", "-m", "baseline"], check=True)
@@ -152,8 +405,8 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     # Siblings and private files can appear after the profile has been compiled.
     sibling = workspace.parent.with_name(_TASK + "-other") / "selected"
     sibling.mkdir(parents=True)
-    other_repo = repo.with_name("other-repository")
-    other_repo.mkdir()
+    other_repo = repo.with_name(repo.name[:-1])
+    (other_repo / ".git").mkdir(parents=True)
     # A cache differing only at the final digit must not expose Git metadata.
     similar_repo = repo.with_name(repo.name[:-1] + "5")
     (similar_repo / ".git").mkdir(parents=True)
@@ -164,12 +417,21 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
         run_secrets / "current.json", run_secrets / "another-run.json",
         home / ".master_key", home / "cowork.db", home / "coding/codex-home/config.toml",
         relocated / "key", relocated / "database-wal", relocated / "vault/secret", relocated / "pending",
-        similar_repo / ".git/config", sibling / "a.txt", other_repo / "data", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
+        similar_repo / ".git/config", sibling / "a.txt", other_repo / ".git/marker", repo / "checkout-data", home / "oauth_state.json", home / "new-state",
     ]
     for path in denied:
         path.write_text("private")
     second = workspace.with_name("selected-secondary")
     (second / "file").write_text("second\n")
+    checkouts = sorted(workspace.parent.iterdir())
+    assert len(checkouts) == resources
+    for checkout in checkouts:
+        (checkout / "marker").write_text(checkout.name + "\n")
+    markers = " ".join(quote(f"../{checkout.name}/marker") for checkout in checkouts)
+    for cache in caches:
+        (cache / ".git").mkdir(parents=True, exist_ok=True)
+        (cache / ".git" / "marker").write_text(cache.name + "\n")
+    cache_markers = " ".join(quote(f"{cache.name}/.git/marker") for cache in caches)
     skill = home / "coding/skill-library/snapshots" / _TASK / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("skill\n")
@@ -177,6 +439,8 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
         *(f"cat {quote(str(path))}" for path in denied),
         "git log -1 --format=%s",
         f"cat {quote(str(second / 'file'))}",
+        f"cat {markers}",
+        f"(cd {quote(str(repositories))} && cat {cache_markers})",
         f"cat {quote(str(skill))}",
         "cat a.txt",
         "echo w > b.txt && echo wrote",
@@ -197,8 +461,7 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     try:
         client.initialize()
         client.thread_start(launch.thread_params)
-        # On a busy Mac, Codex's default command timeout ends the 24-resource
-        # run with exit code 124 before it prints anything.
+        # On a busy Mac, the multi-workspace run can exceed Codex's default command timeout.
         result = client.request(
             "command/exec",
             {"command": ["/bin/sh", "-c", script], "cwd": str(workspace), "timeoutMs": COMMAND_TIMEOUT_MS},
@@ -207,7 +470,8 @@ def test_codex_refuses_private_reads_and_keeps_the_workspace_working(
     finally:
         client.close()
 
-    expected = ["baseline", "second", "skill", "hi"]
+    expected = ["baseline", "second", *(checkout.name for checkout in checkouts), *(cache.name for cache in caches),
+                "skill", "hi"]
     if mode != PermissionMode.read_only:
         expected.append("wrote")
     assert result.stdout.splitlines() == expected, result.stderr
@@ -235,6 +499,144 @@ def test_user_selected_private_directories_cannot_become_workspace_grants(tmp_pa
     private = {"home": home, "vault": home / "data-vault", "sibling": home / "coding/workspaces/another-task"}
     with pytest.raises(ValueError, match="private storage"):
         _launch(tmp_path, monkeypatch, PermissionMode.workspace, additional_dirs=(str(private[selection]),))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+def test_factory_repository_is_read_only_and_other_prepared_folders_stay_private(tmp_path, monkeypatch):
+    from openai_codex.client import CodexClient, CodexConfig
+    from openai_codex.generated.v2_all import CommandExecResponse
+
+    from cowork.factory.worktrees import managed_engine_workspace_paths
+
+    home = _home(tmp_path)
+    monkeypatch.setenv("COWORK_HOME", str(home))
+    monkeypatch.setattr(codex_config, "private_roots", lambda *, platform=None: [home])
+    root = home / "factory" / "worktrees" / "workspaces"
+    source = tmp_path / "source"
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    (source / "tracked").write_text("selected\n")
+    subprocess.run(["git", "-C", str(source), "add", "tracked"], check=True)
+    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                    "-C", str(source), "commit", "-qm", "baseline"], check=True)
+    workspace = root / _TASK / "repo"
+    workspace.parent.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(source), "worktree", "add", "--detach", str(workspace)], check=True)
+    folders = [TaskWorkspace(folder_id="repo", folder_name="repo", source_path=str(workspace),
+                             workspace_path=str(workspace), workspace_kind=WorkspaceKind.direct_folder,
+                             base_revision=subprocess.check_output(["git", "-C", str(workspace), "rev-parse", "HEAD"], text=True).strip())]
+    denied = [root / _TASK / "another-repo" / "data", root / "other-session" / "repo" / "data", home / ".master_key"]
+    for path in denied[:2]:
+        path.parent.mkdir(parents=True)
+        path.write_text("private")
+    config = EngineSessionConfig(
+        model="fixture", permission_mode=PermissionMode.read_only, task_mode="plan", session_id=_TASK,
+        cowork_root=str(home / "coding"), skill_roots=(),
+        factory_workspaces=managed_engine_workspace_paths(_TASK, folders),
+        factory_mcp=EngineMcpServer(name="cowork", command="/usr/bin/false", args=()),
+    )
+    # A Project may also point to an ordinary folder outside Cowork's stores.
+    # The default Projects store remains private even for a Factory launch.
+    external = tmp_path / "external-project"
+    external.mkdir()
+    codex_config.prepare_launch(config, external, "http://127.0.0.1:1")
+    with pytest.raises(ValueError, match="private storage"):
+        codex_config.prepare_launch(config, home / "projects" / "stored-project", "http://127.0.0.1:1")
+    rules, writes = codex_config.task_private_rules(config, workspace)
+    profile = codex_config.permissions_profile(config.permission_mode, private_rules=rules, managed_writes=writes)
+    assert "write" not in tomllib.loads("\n".join(profile))["permissions"]["cowork"]["filesystem"].values()
+    with pytest.raises(ValueError, match="private storage"):
+        codex_config.task_private_rules(config, denied[0].parent)
+    client_home = tmp_path / "codex-home"
+    client_home.mkdir()
+    (client_home / "config.toml").write_text(
+        'cli_auth_credentials_store="file"\nmcp_oauth_credentials_store="file"\n[analytics]\nenabled=false\n'
+    )
+    client = CodexClient(config=CodexConfig(cwd=str(workspace), env={"CODEX_HOME": str(client_home)},
+                                          config_overrides=tuple(profile), client_name="test", client_title="test"))
+    client.start()
+    try:
+        client.initialize()
+        script = "\n".join(["git log -1 --format=%s", "cat tracked", "echo changed > tracked",
+                            *(f"cat {quote(str(path))}" for path in denied)])
+        result = client.request("command/exec", {"cwd": str(workspace), "command": ["/bin/sh", "-c", script],
+                                                "timeoutMs": COMMAND_TIMEOUT_MS}, response_model=CommandExecResponse)
+    finally:
+        client.close()
+    assert result.stdout.splitlines() == ["baseline", "selected"], result.stderr
+    assert (workspace / "tracked").read_text() == "selected\n"
+    for path in denied:
+        assert f"{path}: Operation not permitted" in result.stderr
+
+
+def test_a_case_variant_of_a_private_root_is_inside_private_storage(tmp_path, monkeypatch):
+    root = tmp_path / ".cowork-factory"
+    (root / "projects").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    variant = tmp_path / ".COWORK-FACTORY" / "projects"
+    if not variant.exists():
+        pytest.skip("this disk is case-sensitive")
+    monkeypatch.setattr(codex_config, "private_roots", lambda *, platform=None: [root])
+    assert codex_config.inside_private_storage(path=variant)
+    assert codex_config.inside_private_storage(path=root / "projects")
+    assert not codex_config.inside_private_storage(path=tmp_path / "outside")
+    assert not codex_config.inside_private_storage(path=tmp_path)
+
+
+def test_the_shared_home_desktop_main_names_is_private_storage(tmp_path, monkeypatch):
+    """Desktop main runs a second account's sidecar on ``accounts/<id>`` in its shared home and names the
+    shared home in COWORK_SHARED_HOME. Every build's home is private by its name. A home a developer put
+    elsewhere is private through the variable alone, never through the shape of COWORK_HOME."""
+    from cowork.coding.private_state import private_roots
+
+    shared = tmp_path / "qa-home"
+    (shared / "accounts" / "second").mkdir(parents=True)
+    (shared / ".master_key").write_text("KEY")
+    monkeypatch.setenv("COWORK_HOME", str(shared / "accounts" / "second"))
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    assert shared.resolve() not in private_roots()
+    assert not codex_config.inside_private_storage(path=shared / ".master_key")
+
+    monkeypatch.setenv("COWORK_SHARED_HOME", str(shared))
+    assert shared.resolve() in private_roots()
+    assert codex_config.inside_private_storage(path=shared / ".master_key")
+    assert codex_config.inside_private_storage(path=shared / "factory" / "worktrees")
+    assert not codex_config.inside_private_storage(path=tmp_path / "notes")
+
+
+
+@pytest.mark.parametrize("host", ["darwin", "linux"])
+def test_a_profile_built_for_macos_denies_macos_s_data_on_any_host(tmp_path, monkeypatch, host):
+    """A profile ``prepare_launch`` builds for macOS denies the Electron profiles in macOS's app-data folder and the
+    pkg's system provision folder whatever platform the sidecar runs on, so a Linux run builds the profile a Mac
+    does. A check of a folder on this machine reads this machine's list: on Linux, Electron keeps the profiles in
+    ~/.config. ``host`` stands in for the machine through the one platform ``private_roots`` reads."""
+    from types import SimpleNamespace
+
+    from cowork.coding import private_state
+    from cowork.common.paths import SYSTEM_PROVISION
+
+    user = (tmp_path / "user").resolve()
+    user.mkdir()
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("COWORK_SHARED_HOME", raising=False)
+    monkeypatch.setenv("COWORK_HOME", str(_home(tmp_path)))
+    get_app_settings.cache_clear()
+    monkeypatch.setattr(private_state, "sys", SimpleNamespace(platform=host))
+    workspace = (tmp_path / "project").resolve()
+    workspace.mkdir()
+    config = EngineSessionConfig(model="fable", permission_mode=PermissionMode.workspace)
+
+    launch = codex_config.prepare_launch(config, workspace, "http://127.0.0.1:1", platform="darwin")
+
+    filesystem = tomllib.loads("\n".join(launch.config_overrides))["permissions"]["cowork"]["filesystem"]
+    support = user / "Library" / "Application Support"
+    for denied in (support / "anton", support / "MindsHub Cowork (Preview)", SYSTEM_PROVISION):
+        assert filesystem[str(Path(os.path.realpath(denied)))] == "none"
+    assert str(user / ".config" / "anton") not in filesystem
+    on_this_machine = user / ".config" / "anton"
+    assert codex_config.inside_private_storage(path=on_this_machine) is (host == "linux")
+    assert codex_config.inside_private_storage(path=support / "anton") is (host == "darwin")
 
 
 def test_only_a_mac_task_that_can_ask_gets_per_command_permissions(tmp_path, monkeypatch):

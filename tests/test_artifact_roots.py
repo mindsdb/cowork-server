@@ -590,7 +590,8 @@ async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_on
             raise DatabaseBusy("no database connection freed within POOL_TIMEOUT")
         return await counted_run_db(fn, scope=scope)
 
-    # error_type comes from a filter on the app's handler, and a migration test replaces the root's.
+    # The record's error_type comes from the production handler's database filter. The test's own handler
+    # carries it, so a root console an earlier test replaced can't drop it.
     owned_logger(artifact_scope.logger.name, level=logging.WARNING)
     with monkeypatch.context() as busy:
         busy.setattr(artifact_scope, "run_db", busy_record)

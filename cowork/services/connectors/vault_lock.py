@@ -20,6 +20,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 from typing import NamedTuple
+from weakref import WeakValueDictionary
 
 
 class _RecordKey(NamedTuple):
@@ -28,7 +29,8 @@ class _RecordKey(NamedTuple):
     name: str
 
 
-_locks: dict[_RecordKey, threading.Lock] = {}
+# A deleted record keeps its lock while any reader or writer still holds it.
+_locks: WeakValueDictionary[_RecordKey, threading.Lock] = WeakValueDictionary()
 _locks_guard = threading.Lock()
 
 
@@ -40,12 +42,3 @@ def lock_for(*, vault_root: Path, engine: str, name: str) -> threading.Lock:
             lock = threading.Lock()
             _locks[key] = lock
         return lock
-
-
-def discard_lock(*, vault_root: Path, engine: str, name: str) -> None:
-    """Drop the lock for a deleted connection so `_locks` doesn't grow
-    unbounded over the life of the process. Safe to call even while another
-    thread holds the lock — it only removes the registry's reference, not
-    the Lock object itself, so anyone still holding it keeps working."""
-    with _locks_guard:
-        _locks.pop(_RecordKey(vault_root, engine, name), None)

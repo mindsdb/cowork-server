@@ -8,7 +8,9 @@ from fastapi import HTTPException
 
 from cowork.api.v1.endpoints import coding
 from cowork.coding.contracts import WorkspaceReasonCode
-from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError, StateConflict
+from cowork.coding.control_errors import (
+    EngineRecordsDeleted, ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError, StateConflict,
+)
 from cowork.coding.run_recovery import NoEligibleComputer
 from cowork.coding.run_state import InvalidRunTransition
 from cowork.coding.workspace import GitIdentityMissingError, WorkspaceError
@@ -99,6 +101,13 @@ def test_a_missing_git_identity_is_a_409_with_a_stable_code_the_desktop_can_act_
     assert error.status_code == 409
     assert error.headers == {"X-MindsHub-Error-Code": "git_identity_missing"}
     assert error.detail.startswith("Git needs your name and email before it can commit on this computer.")
+
+
+def test_a_factory_agent_whose_records_were_deleted_is_a_409_with_a_stable_code() -> None:
+    error = coding._http_error(EngineRecordsDeleted("This agent's records were deleted, so it can't continue."))
+
+    assert error.status_code == 409
+    assert error.headers == {"X-MindsHub-Error-Code": "records_deleted"}
 
 
 def test_git_identity_routes_read_and_fill_the_global_identity(monkeypatch: pytest.MonkeyPatch) -> None:

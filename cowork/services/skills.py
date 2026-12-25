@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -9,7 +10,7 @@ import shutil
 import stat
 import tempfile
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -17,6 +18,8 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, NamedTuple
 from uuid import uuid4
+
+from pydantic import BaseModel, ValidationError
 
 from anton.core.tools.skill_format import (
     SKILL_FILE,
@@ -28,9 +31,11 @@ from anton.core.tools.skill_format import (
 )
 
 from cowork import shared_skills
+from cowork.coding.guidance_items import is_factory_guidance
 from cowork.common.paths import (
     O_NOFOLLOW,
     O_NONBLOCK,
+    PinnedDir,
     dir_atomic_write,
     dir_open,
     dir_rename,
@@ -38,6 +43,7 @@ from cowork.common.paths import (
     dir_rmtree,
     dir_scandir,
     dir_unlink,
+    is_staged_copy,
     opened_subdir_nofollow,
     pinned_dir,
     read_bounded,
@@ -47,6 +53,7 @@ from cowork.common.settings import get_app_settings
 from cowork.creators import changer_for, turn_changer_for
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import TenantScope, scope_for_identity, scoped_storage_root
+from cowork.factory.starter_skills import FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
 from cowork.managed import (
     ManagedFolder,
     SharedSkill,
@@ -64,6 +71,7 @@ from cowork.models.skill import (
     META_PROJECTS,
     META_UPDATED_AT,
     Skill,
+    is_factory_skill,
 )
 from cowork.services.skill_archive import SkillArchive, SkillTooLargeError
 from cowork.services.skill_links import (
@@ -76,6 +84,7 @@ from cowork.services.skill_links import (
 # operator command.
 from cowork.shared_skills import SKILL_SHARING_BUSY, SharedSkillsBusyError  # noqa: F401
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills
+from cowork.schemas.skills import FactorySkillFields
 from cowork.services.skill_sharing import (
     BUILTIN_RULE,
     SkillAccessRule,
@@ -98,6 +107,10 @@ class SkillNotFoundError(ValueError):
 
 class SkillAlreadyExistsError(ValueError):
     """A create or rename conflicts with an existing skill identity."""
+
+
+class SkillDocumentInvalid(ValueError):
+    """The serialized skill would exceed the reader's limits or have invalid frontmatter."""
 
 
 class SkillImmutableError(PermissionError):
@@ -146,13 +159,20 @@ SKILL_MD_TOO_LARGE = (
 )
 SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 
-# Packaged skills shipped with cowork. Bump BUILTIN_SKILLS_VERSION when the set
-# changes; seeding re-runs only when the stored version is lower, so a future
-# release can ship more skills without touching ones the user edited or deleted.
+# Packaged skills shipped with cowork. A release to staging that changes the
+# set bumps BUILTIN_SKILLS_VERSION above staging's number. Between bumps, as on
+# factory-m0, a change to a builtin needs no bump: each store keeps a record of
+# what its last seeding brought it (SeededBuiltins), and a store at this
+# version whose record differs from the packaged builtins seeds again
+# (builtin_seeding_due). Seeding never touches a skill the user edited or
+# deleted, and never runs in a store whose version is higher than this one.
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
+# 25 and the Code store's 2 are the last bumps on factory-m0: a store seeded
+# before records existed crosses them once and writes its first record, so a
+# builtin added later reaches it by the record, not by the version it came in.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 10
+BUILTIN_SKILLS_VERSION = 25
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
@@ -168,16 +188,24 @@ BUILTIN_SKILL_SLUGS = frozenset(
         "scheduled-artifact-refresh",
         "skill-creator",
     }
-)
+) | FACTORY_SKILL_SLUGS
 #: Org-mode version marker, a file in the org's own store. See
 #: ``SkillService.ensure_builtin_skills`` for why this is not a Setting row.
+#: It holds only the number: an older build reads it with ``isdigit``.
 BUILTIN_SKILLS_MARKER = ".builtins_seeded"
+#: Org-mode record of the last seeding (``SeededBuiltins`` as JSON), a file
+#: beside the marker.
+BUILTIN_SKILLS_RECORD = ".builtins_seeded.json"
 
 #: Every version of each packaged builtin we have shipped, as fingerprints, and
-#: the BUILTIN_SKILLS_VERSION each one first shipped in. Regenerated from git
-#: history by ``scripts/builtin_skills_shipped.py``; a test fails when a packaged
-#: skill's current content is missing from it.
+#: the BUILTIN_SKILLS_VERSION each one first shipped in. For a Factory
+#: built-in it also lists each version's ``shipped_skill_fingerprint`` under
+#: ``SHIPPED_SKILLS_KEY``. Regenerated from git history by
+#: ``scripts/builtin_skills_shipped.py``; a test fails when a packaged skill's
+#: current content is missing from it.
 BUILTIN_SKILLS_SHIPPED = BUILTIN_SKILLS_DIR / "shipped.json"
+#: The manifest's list of a Factory built-in's ``shipped_skill_fingerprint``s.
+SHIPPED_SKILLS_KEY = "shipped_skills"
 
 #: Written into a skill's folder at run time (anton's usage counters), so it is
 #: left out of a fingerprint and carried over when a builtin is updated.
@@ -212,8 +240,61 @@ def builtin_fingerprint(skill_dir: Path) -> str | None:
 
 
 def _is_skill_write_temp(name: str) -> bool:
-    """A temp file a skill write leaves beside SKILL.md if it is interrupted."""
-    return name.startswith(f".{SKILL_FILE}.") and name.endswith((".tmp", ".restore"))
+    """A temp file a skill write leaves beside SKILL.md if it is interrupted:
+    a builtin's update stages its copy through ``dir_atomic_write``
+    (``is_staged_copy``), and the other writes beside it."""
+    return is_staged_copy(name, of=SKILL_FILE) or (
+        name.startswith(f".{SKILL_FILE}.") and name.endswith((".tmp", ".restore"))
+    )
+
+
+#: The metadata keys the store's own writes stamp into a skill (``create_skill``, ``update_skill``, ``_write``):
+#: what a switch, a Projects pick or a save writes, which changes nothing the skill tells an agent.
+STORE_BOOKKEEPING_KEYS = frozenset({META_UPDATED_AT, META_CREATED_AT, META_ENABLED, META_PROJECTS, META_DISPLAY_NAME})
+
+
+def _read_skill_document(*, slug: str, document: bytes) -> Skill | None:
+    """The skill of ``slug`` that a ``SKILL.md`` ``document`` holds, as the store reads it, or None when it isn't
+    UTF-8 or holds no skill."""
+    try:
+        text = document.decode("utf-8")
+    except UnicodeError:
+        return None
+    return _skill_from_dir(Path(slug), text=text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def shipped_skill_fingerprint(*, slug: str, document: bytes) -> str | None:
+    """One fingerprint for the skill a Factory built-in ``slug``'s ``SKILL.md`` ``document`` holds, as the store
+    reads it, with the store's own bookkeeping (``STORE_BOOKKEEPING_KEYS``) left out. A copy that a switch or a
+    Projects pick rewrote, which no longer holds the bytes it was seeded with, keeps the fingerprint of the version
+    it was seeded from. None when the document isn't UTF-8 or holds no skill."""
+    skill = _read_skill_document(slug=slug, document=document)
+    if skill is None:
+        return None
+    fields = dict(skill)
+    fields["metadata"] = {key: value for key, value in skill.metadata.items() if key not in STORE_BOOKKEEPING_KEYS}
+    canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _seeded_copy_document(*, folder: PinnedDir) -> bytes | None:
+    """The ``SKILL.md`` of the skill folder open at ``folder`` when it holds nothing a person added: no link, and
+    beside ``SKILL.md`` only regular files that are the usage sidecar or a dot-file, such as a write temp or the
+    ``.DS_Store`` Finder leaves on a visit. None when it holds anything else or no ``SKILL.md``. Raises
+    ``OSError`` when the folder or the file can't be read."""
+    found = False
+    with dir_scandir(folder) as entries:
+        for entry in entries:
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                return None
+            if entry.name not in (SKILL_FILE, BUILTIN_RUNTIME_SIDECAR) and not entry.name.startswith("."):
+                return None
+            found = found or entry.name == SKILL_FILE
+    if not found:
+        return None
+    fd = dir_open(folder, SKILL_FILE, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    with os.fdopen(fd, "rb") as document:
+        return document.read() if stat.S_ISREG(os.fstat(fd).st_mode) else None
 
 
 @lru_cache(maxsize=1)
@@ -229,10 +310,94 @@ def shipped_builtin_fingerprints(slug: str) -> frozenset[str]:
     return frozenset(_builtin_skills_shipped().get(slug, {}).get("shipped", ()))
 
 
+def shipped_skill_fingerprints(*, slug: str) -> frozenset[str]:
+    """The ``shipped_skill_fingerprint`` of every version of the Factory built-in ``slug`` that the manifest lists."""
+    return frozenset(_builtin_skills_shipped().get(slug, {}).get(SHIPPED_SKILLS_KEY, ()))
+
+
+def _with_copy_bookkeeping(*, slug: str, current: bytes, packaged: bytes) -> bytes | None:
+    """The packaged ``SKILL.md`` of the Factory built-in ``slug`` with the store's bookkeeping that ``current``, a
+    copy the store rewrote from a shipped version, carries, so its switch, Projects pick, name and dates survive the
+    update. None when ``current`` is no such copy."""
+    fingerprint = shipped_skill_fingerprint(slug=slug, document=current)
+    if fingerprint is None or fingerprint not in shipped_skill_fingerprints(slug=slug):
+        return None
+    copy = _read_skill_document(slug=slug, document=current)
+    package = _read_skill_document(slug=slug, document=packaged)
+    if copy is None or package is None:
+        return None
+    bookkeeping = {key: value for key, value in copy.metadata.items() if key in STORE_BOOKKEEPING_KEYS}
+    return dump_skill(package.model_copy(update={"metadata": {**package.metadata, **bookkeeping}})).encode("utf-8")
+
+
 def builtin_introduced_in(slug: str) -> int:
     """The BUILTIN_SKILLS_VERSION a packaged builtin first shipped in. A slug the
     manifest doesn't know counts as new, so it is still seeded."""
     return int(_builtin_skills_shipped().get(slug, {}).get("introduced", 1 << 30))
+
+
+class SeededBuiltins(BaseModel):
+    """What one seeding brought a store: the store's version number then, and
+    each packaged builtin the store includes, by slug, with the fingerprint of
+    its packaged folder (``builtin_fingerprint``).
+
+    A store keeps it beside its integer version marker, which keeps its format
+    because an older build reads only the marker.
+    """
+
+    version: int
+    builtins: dict[str, str]
+
+    @classmethod
+    def parse(cls, raw: str | None) -> SeededBuiltins | None:
+        """The record stored as ``raw``, or None when there is none or it is not
+        a record (a torn write, say). None seeds as a store without a record."""
+        if raw is None:
+            return None
+        try:
+            return cls.model_validate_json(raw)
+        except ValidationError:
+            return None
+
+
+@lru_cache(maxsize=4)
+def _packaged_builtin_fingerprints(builtin_dir: Path) -> dict[str, str]:
+    """Each packaged builtin in ``builtin_dir`` by slug, with its fingerprint
+    (empty for a folder holding a link). The package doesn't change while the
+    server runs, and every skills read and turn asks, so it is read once.
+    Callers must not change the dict."""
+    if not builtin_dir.is_dir():
+        return {}
+    return {
+        src.name: builtin_fingerprint(src) or ""
+        for src in sorted(builtin_dir.iterdir())
+        if src.is_dir() and (src / SKILL_FILE).exists()
+    }
+
+
+def builtin_seeding_due(*, stored: int, seeded: SeededBuiltins | None, packaged: SeededBuiltins) -> bool:
+    """Whether a store whose marker holds ``stored`` and whose record is
+    ``seeded`` needs seeding with ``packaged``.
+
+    A lower number seeds. A higher number never does: a newer build seeded the
+    store, and this older one leaves it alone. At the same number, a store seeds
+    when its record differs from ``packaged``, so each change to a builtin under
+    one number reaches a store seeded before it. A store without a record, or
+    with one of another number, seeds once too, by the introduced-in rule
+    (``SkillService._copy_builtin_skills``).
+    """
+    if stored != packaged.version:
+        return stored < packaged.version
+    return seeded != packaged
+
+
+def _seeded_before(slug: str, *, seeded_version: int, recorded: dict[str, str] | None) -> bool:
+    """Whether a seeding of the store before this one brought it the builtin
+    ``slug``: by ``recorded``, the builtins of its record of ``seeded_version``,
+    or without such a record, by the version the builtin was introduced in."""
+    if recorded is not None:
+        return slug in recorded
+    return bool(seeded_version) and builtin_introduced_in(slug) <= seeded_version
 
 # Skills in this set belong to the coding product, not the general Cowork
 # assistant. They remain packaged beside the other builtins for now, but are
@@ -240,8 +405,9 @@ def builtin_introduced_in(slug: str) -> int:
 CODE_ONLY_BUILTIN_SKILL_NAMES = frozenset({
     "thermo-nuclear-code-quality-review",
 })
-CODE_BUILTIN_SKILLS_VERSION = 1
+CODE_BUILTIN_SKILLS_VERSION = 2
 CODE_BUILTIN_SKILLS_MARKER = ".builtins_seeded"
+CODE_BUILTIN_SKILLS_RECORD = ".builtins_seeded.json"
 
 
 # The org's Brand guidelines skill: generated from the org's branding in
@@ -269,6 +435,28 @@ BRAND_GUIDELINES_REFUSAL = (
 def is_builtin_skill(slug: str) -> bool:
     """Whether ``slug`` is reserved by the packaged, immutable skill set."""
     return slug in BUILTIN_SKILL_SLUGS
+
+
+# The organization catalog names a shipped starter as Claude Code names it in the Factory's plugin.
+FACTORY_CATALOG_PREFIX = FACTORY_PLUGIN_SKILL_PREFIX
+
+
+class FactorySkillUnavailable(OSError):
+    """The package or a store entry could not be classified on this read."""
+
+
+@lru_cache(maxsize=len(FACTORY_SKILL_SLUGS))
+def _packaged_factory_skill(path: Path) -> tuple[bytes, Skill]:
+    """Cache good package reads. An unavailable file must be retried."""
+    try:
+        content = (path / SKILL_FILE).read_bytes()
+        text = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        skill = _skill_from_dir(path, text=text)
+    except (OSError, UnicodeError) as exc:
+        raise FactorySkillUnavailable(path.name) from exc
+    if skill is None:
+        raise FactorySkillUnavailable(path.name)
+    return content, skill
 
 
 def builtin_skill_refusal(slug: str) -> str:
@@ -379,8 +567,14 @@ class TurnSkill:
 def _used_in(skill: Skill, *, project_name: str | None) -> bool:
     """The selection rule every turn applies to a skill: enabled, and its
     ``metadata.projects`` empty or naming this project."""
-    if not skill.enabled:
+    if not skill.enabled or is_factory_skill(skill.metadata):
         return False
+    return reaches_project(skill, project_name=project_name)
+
+
+def reaches_project(skill: Skill, *, project_name: str | None) -> bool:
+    """Whether a skill's ``metadata.projects`` is empty or names the project
+    ``project_name``; with no project, only an empty list reaches it."""
     if not skill.projects or project_name is None:
         return not skill.projects
     if project_name in skill.projects:
@@ -471,14 +665,12 @@ def _selected_turn_skills(
     return selected
 
 
-def _always_on_rank(service: SkillService, slug: str, skill: Skill) -> int | None:
+def _always_on_rank(service: SkillService, skill: Skill) -> int | None:
     """0 for an always-on skill shared with everyone, 1 for an always-on one
     shared with one of the viewer's teams, None for a skill that is only on
     demand, a skill shared with the viewer personally among them. Packaged
     built-ins are never always on: they read as shared with everyone only
     because they predate sharing."""
-    if is_builtin_skill(slug):
-        return None
     viewer = service.viewer
     rule = service.access_rule(skill)
     if viewer is not None:
@@ -503,7 +695,7 @@ def _split_always_on(service: SkillService, selected: list[SelectedSkill]) -> Al
     ranked: list[tuple[int, str, TurnSkill]] = []
     on_demand: list[TurnSkill] = []
     for chosen in selected:
-        rank = _always_on_rank(service, chosen.turn_skill.slug, chosen.skill)
+        rank = _always_on_rank(service, chosen.skill)
         if rank is None:
             on_demand.append(chosen.turn_skill)
         else:
@@ -563,6 +755,16 @@ def reads_shared_skills(scope: TenantScope | None) -> bool:
     shared-skill list (cowork.shared_skills): a person's scope that keeps
     skills personal (cowork.managed.reads_shared_registry)."""
     return reads_shared_registry(scope, resource=PersonalResource.SKILLS)
+
+
+def managed_turn_skill_dirs(folder: ManagedFolder) -> dict[str, Path]:
+    """Operator-provided copies keep their Factory identity when installed as managed skills."""
+    ordinary = {}
+    for slug, directory in folder.skill_dirs().items():
+        document = (directory / SKILL_FILE).resolve()
+        if not is_factory_guidance(document.parent, document.name):
+            ordinary[slug] = directory
+    return ordinary
 
 
 def _turn_skill_service(
@@ -833,6 +1035,7 @@ class SkillOrigin(StrEnum):
     MANAGED = "managed"  # the operator's managed folder: nobody created it
     OWN = "own"  # the reader's own store
     SHARED = "shared"  # someone else's own store, shared with the reader
+    PACKAGED = "packaged"  # read-only Factory catalog entry from the application package
 
 
 @dataclass(frozen=True)
@@ -844,6 +1047,14 @@ class VisibleSkill:
     # In the shared-skill list: every SHARED skill, and an OWN one its
     # reader shares.
     shared: bool = False
+    packaged: bool = False  # classification of the store snapshot used to read this entry
+    setting_slug: str | None = None  # the original setting of an unshadowed, seeded package
+
+    @property
+    def catalog_id(self) -> str:
+        if self.origin is SkillOrigin.PACKAGED:
+            return FACTORY_CATALOG_PREFIX + self.skill.name
+        return self.skill.name
 
 
 class _Sharing(NamedTuple):
@@ -875,6 +1086,30 @@ class ProjectReferenceRewrite:
     slug: str
     previous_content: bytes
     updated_skill: Skill
+
+
+@dataclass(frozen=True)
+class SkillStoreFolders:
+    """Where a skills store keeps its files: the store's own folder for a scope, the
+    folder beside it that keeps each adapted skill's starting text, and the packaged
+    built-ins. Built from the scope and the store's name alone, never from who reads the
+    store: a SkillService's viewer only filters what it shows, so no path rests on it."""
+
+    root: Path
+    starting_texts: Path
+    packaged: Path
+
+    @classmethod
+    def for_scope(cls, scope: TenantScope | None, *, store: str = "skills") -> SkillStoreFolders:
+        base = Path(get_app_settings().skill.root_dir)
+        if store != "skills":
+            base = base.parent / store
+        root = scoped_storage_root(base, scope, store=store)
+        return cls(
+            root=root,
+            starting_texts=scoped_storage_root(root.parent / "skill-bases", scope, store="skill-bases"),
+            packaged=BUILTIN_SKILLS_DIR,
+        )
 
 
 class SkillService:
@@ -938,10 +1173,7 @@ class SkillService:
         # turn reads them in its own unit of work, else read once from
         # ``session``. Without either, none.
         self._off_for_me = off_for_me
-        base = Path(settings.skill.root_dir)
-        if self.store_name != "skills":
-            base = base.parent / self.store_name
-        self.root = scoped_storage_root(base, scope, store=self.store_name)
+        self.root = SkillStoreFolders.for_scope(scope, store=self.store_name).root
         # Symlink distribution resolves the unkeyed root and scans all project
         # dirs, so it runs only where skills and projects stay unpartitioned
         # (links_apply_to). Keyed on deployment mode too, not just scope — an
@@ -966,13 +1198,118 @@ class SkillService:
         store in MindsHub mode (cowork.services.skill_sharing)."""
         return self.store_name == "skills" and sharing_applies(self._scope)
 
-    def visible_to_viewer(self, skill: Skill) -> bool:
+    def visible_to_viewer(self, skill: Skill, *, packaged: bool | None = None) -> bool:
         """Whether this instance's viewer sees ``skill``, one of the store's
         own. Always outside MindsHub mode, without a viewer, and for a
         packaged built-in."""
-        if not self.org_sharing or self.viewer is None or is_builtin_skill(skill.name):
+        if not self.org_sharing or self.viewer is None:
             return True
-        return self.viewer.sees(self.access_rule(skill))
+        return self.viewer.sees(self.access_rule(skill, packaged=packaged))
+
+    def is_packaged_skill(self, skill: Skill, *, strict: bool = False) -> bool:
+        """A new Factory name may already belong to a private skill.
+
+        Only the shipped file and its parsed response can take the built-in
+        audience. Ignore Anton's private usage counters, as the turn payload
+        does. Extra resources, links, or an unreadable package keep the
+        original audience. Mutations still use the immutable slug manifest.
+        ``strict`` raises a read error of the package or the store instead,
+        for a caller that changes the skill on the answer.
+        """
+        if skill.name not in self.packaged_builtin_slugs:
+            return False
+        if skill.name not in FACTORY_SKILL_SLUGS:
+            return True
+        if self.has_stored_factory_identity(skill.name):
+            return False
+        try:
+            content, shipped = _packaged_factory_skill(BUILTIN_SKILLS_DIR / skill.name)
+            return skill == shipped and self._matches_factory_files(skill.name, content)
+        except OSError:
+            if strict:
+                raise
+            return False
+        except ValueError:
+            return False
+
+    def is_shipped_copy(self, *, slug: str) -> bool:
+        """Whether the store's copy of a packaged skill still says what Cowork shipped, so a Factory
+        agent runs the packaged built-in in its place. Sharing uses ``is_packaged_skill``.
+
+        The copy's folder holds nothing a person added (``_seeded_copy_document``), and its ``SKILL.md`` is a
+        shipped version's exact bytes, or a shipped version's skill, the current package's included, once the
+        store's own bookkeeping (``STORE_BOOKKEEPING_KEYS``) is left out (``shipped_skill_fingerprint``), since a
+        switch or a Projects pick rewrites the whole file. False for a copy that is missing or a link. Raises
+        ``OSError`` when the copy or the package can't be read."""
+        if slug not in self.packaged_builtin_slugs:
+            return False
+        try:
+            with opened_subdir_nofollow(self.root, self._skill_entry(slug).name) as folder:
+                document = _seeded_copy_document(folder=folder)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return False
+            raise
+        if document is None:
+            return False
+        if fingerprint_skill_files({SKILL_FILE: document}) in shipped_builtin_fingerprints(slug):
+            return True
+        fingerprint = shipped_skill_fingerprint(slug=slug, document=document)
+        if fingerprint is None:
+            return False
+        content, _ = _packaged_factory_skill(BUILTIN_SKILLS_DIR / slug)
+        return fingerprint in shipped_skill_fingerprints(slug=slug) or fingerprint == shipped_skill_fingerprint(
+            slug=slug, document=content,
+        )
+
+    def has_stored_factory_identity(self, slug: str) -> bool:
+        """A pre-existing org resource keeps its sharing rule even at a newly reserved slug."""
+        return (
+            slug in FACTORY_SKILL_SLUGS and self._session is not None and self.org_sharing
+            and (slug in self._access_rows() or slug in self._creator_ids())
+        )
+
+    def _matches_factory_files(self, slug: str, expected: bytes) -> bool:
+        """The returned Markdown and the only distributable file are the shipped bytes."""
+        try:
+            with opened_subdir_nofollow(self.root, slug) as folder:
+                with dir_scandir(folder) as entries:
+                    for entry in entries:
+                        if (
+                            entry.name not in (SKILL_FILE, BUILTIN_RUNTIME_SIDECAR)
+                            or not entry.is_file(follow_symlinks=False)
+                        ):
+                            return False
+                fd = dir_open(folder, SKILL_FILE, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+                with os.fdopen(fd, "rb") as document:
+                    return stat.S_ISREG(os.fstat(fd).st_mode) and document.read(len(expected) + 1) == expected
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            return False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return False
+            raise
+
+    def _legacy_access_slugs(self) -> Iterator[str]:
+        # Before sharing, everyone could read each skill in the org store.
+        # A user folder whose name is newly reserved still gets that existing
+        # audience on the first backfill. New folders after it get no such row.
+        for slug in self.store_slugs():
+            if not is_builtin_skill(slug):
+                yield slug
+            elif slug in FACTORY_SKILL_SLUGS:
+                if slug in self._creator_ids():
+                    yield slug
+                    continue
+                expected, _ = _packaged_factory_skill(BUILTIN_SKILLS_DIR / slug)
+                try:
+                    matches = self._matches_factory_files(slug, expected)
+                except OSError as exc:
+                    raise FactorySkillUnavailable(slug) from exc
+                if not matches:
+                    yield slug
 
     def _access_rows(self) -> dict[str, SkillAccess]:
         if self._session is None or not self.org_sharing:
@@ -981,27 +1318,33 @@ class SkillService:
             from cowork.services.skill_access import access_rows, backfill_legacy_access
 
             if not self._backfilled:
-                backfill_legacy_access(
-                    self._session,
-                    lambda: [slug for slug in self.store_slugs() if not is_builtin_skill(slug)],
-                )
-                self._backfilled = True
+                try:
+                    backfill_legacy_access(self._session, self._legacy_access_slugs)
+                except FactorySkillUnavailable as exc:
+                    # backfill_legacy_access reads the complete slug list before writing any
+                    # rows or its marker. Existing rows remain usable until the next request.
+                    logger.warning("Deferring skill access backfill for %s", exc)
+                else:
+                    self._backfilled = True
             self._rows = access_rows(self._session)
         return self._rows
 
-    def access_rule(self, skill: Skill) -> SkillAccessRule:
+    def access_rule(self, skill: Skill, *, packaged: bool | None = None) -> SkillAccessRule:
         """Who ``skill``, one of the store's own, is shared with in MindsHub
         mode, and who owns it: its skill_access row's rule, or with no row the
         creator its SharedResourceAttribution records alone (access_rule_for).
         A packaged built-in is shared with everyone and never always on. The
         org's default team is left as stored; SkillViewer.effective reads it
         as everyone."""
-        if is_builtin_skill(skill.name):
+        if is_builtin_skill(skill.name) and skill.name not in FACTORY_SKILL_SLUGS:
             return BUILTIN_RULE
         row = self._access_rows().get(skill.name)
-        if row is None and self._session is not None and self.org_sharing:
-            return access_rule_for(None, self._creator_ids().get(skill.name))
-        return access_rule_for(row)
+        if row is not None:
+            return access_rule_for(row)
+        creators = self._creator_ids() if self._session is not None and self.org_sharing else {}
+        if skill.name not in creators and (packaged if packaged is not None else self.is_packaged_skill(skill)):
+            return BUILTIN_RULE
+        return access_rule_for(None, creators.get(skill.name))
 
     def _creator_ids(self) -> dict[str, str | None]:
         """Every skill's recorded creator in the org, by slug, read once per
@@ -1045,6 +1388,18 @@ class SkillService:
     @property
     def builtin_skills_marker(self) -> str:
         return BUILTIN_SKILLS_MARKER
+
+    @property
+    def builtin_skills_record(self) -> str:
+        return BUILTIN_SKILLS_RECORD
+
+    def packaged_builtins_record(self) -> SeededBuiltins:
+        """The record a seeding of this store with the packaged builtins writes."""
+        fingerprints = _packaged_builtin_fingerprints(self.builtin_skills_dir)
+        return SeededBuiltins(
+            version=self.builtin_skills_version,
+            builtins={slug: fp for slug, fp in fingerprints.items() if self.includes_packaged_builtin(slug)},
+        )
 
     def allows_skill(self, slug: str) -> bool:
         """Whether this store owns ``slug`` at its product boundary."""
@@ -1162,9 +1517,10 @@ class SkillService:
 
         A skill someone else shares is skipped when its creator's store no
         longer holds it, and hidden by a same-named skill earlier in the
-        owner's order: a packaged built-in, one the agent already has
-        (agent_skill_names), a managed skill, then any entry of the owner's
-        own store. For a name two people share, the first entry wins. A
+        owner's order: a built-in, one the agent already has (agent_skill_names),
+        a managed skill, then an entry of the owner's own store. A new Factory
+        starter leaves the name of an existing share available. For a name
+        two people share, the first entry wins. A
         malformed list shares nothing and logs a warning naming the file
         (read_shared_skills).
         """
@@ -1174,15 +1530,24 @@ class SkillService:
         partition = self._scope.org_id
         managed = managed_folder()
         taken = {
-            *self.packaged_builtin_slugs,
+            *(self.packaged_builtin_slugs - FACTORY_SKILL_SLUGS),
             *agent_skill_names(),
             *(() if managed is None else managed.skill_slugs()),
-            *self._own_entry_names(),
         }
+        own_entries = self._own_entry_names()
         with_owner: dict[str, Path] = {}
         for entry in registry:
             if entry.partition_id == partition or entry.skill in taken or entry.skill in with_owner:
                 continue
+            if entry.skill in own_entries:
+                if entry.skill not in FACTORY_SKILL_SLUGS:
+                    continue
+                try:
+                    own = self.get_skill(entry.skill)
+                except ValueError:
+                    continue
+                if not self.is_packaged_skill(own):
+                    continue
             skill_dir = _shared_skill_dir(entry)
             if skill_dir is not None:
                 with_owner[entry.skill] = skill_dir
@@ -1235,6 +1600,8 @@ class SkillService:
         managed name keeps SHARED_SKILL_REFUSAL even on a create, since nobody
         may hold the operator's reserved name.
         """
+        if any(slug.startswith(FACTORY_CATALOG_PREFIX) for slug in slugs):
+            raise SkillImmutableError("Packaged Factory skills are read-only.")
         if any(self.is_managed_skill(slug) for slug in slugs):
             raise SkillImmutableError(SHARED_SKILL_REFUSAL)
         if any(self.is_brand_guidelines(slug) for slug in slugs):
@@ -1468,10 +1835,11 @@ class SkillService:
             self._rmtree_direct_child(self.root, slug, ignore_errors=True)
             raise
 
-    def as_own(self, skill: Skill) -> VisibleSkill:
+    def as_own(self, skill: Skill, *, packaged: bool | None = None) -> VisibleSkill:
         """``skill``, one of the store's own, as its owner sees it."""
         return VisibleSkill(
-            skill=skill, origin=SkillOrigin.OWN, shared=skill.name in self.shared_by_owner()
+            skill=skill, origin=SkillOrigin.OWN, shared=skill.name in self.shared_by_owner(),
+            packaged=self.is_packaged_skill(skill) if packaged is None else packaged,
         )
 
     def _refuse_if_reserved(self, slug: str, *, creating: bool = False) -> None:
@@ -1665,21 +2033,59 @@ class SkillService:
         visible = [
             VisibleSkill(skill=skill, origin=SkillOrigin.MANAGED) for skill in managed.values()
         ]
-        visible.extend(
-            VisibleSkill(skill=skill, origin=SkillOrigin.OWN, shared=skill.name in sharing.by_owner)
-            for skill in self.list_skills()
-            if skill.name not in managed and self.visible_to_viewer(skill)
-        )
+        # In an org the package always has its own public identity. Its presence or
+        # address must never reveal that another member owns a private name collision.
+        packaged_names = set(FACTORY_SKILL_SLUGS) if self.org_sharing else set()
+        unshadowed_packages = set()
+        for skill in self.list_skills():
+            reserved = skill.name in FACTORY_SKILL_SLUGS
+            shadowed = skill.name in managed or skill.name in sharing.with_owner
+            packaged = self.is_packaged_skill(skill)
+            if reserved and (shadowed or not packaged):
+                packaged_names.add(skill.name)
+            if reserved and packaged and not shadowed:
+                unshadowed_packages.add(skill.name)
+            if shadowed or (packaged and skill.name in packaged_names):
+                continue
+            if self.visible_to_viewer(skill, packaged=packaged):
+                visible.append(self.as_own(skill, packaged=packaged))
         for skill_dir in sharing.with_owner.values():
             skill = _skill_from_dir(skill_dir)
             if skill is not None:
                 visible.append(VisibleSkill(skill=skill, origin=SkillOrigin.SHARED, shared=True))
+        if self.store_name == "skills":
+            for slug in sorted(packaged_names):
+                try:
+                    visible.append(self._factory_catalog_entry(slug, seeded=slug in unshadowed_packages))
+                except FactorySkillUnavailable:
+                    logger.warning("Cannot read packaged Factory skill %s", slug)
         return sorted(visible, key=lambda seen: _creation_order(seen.skill), reverse=True)
+
+    def _factory_catalog_entry(self, slug: str, *, seeded: bool | None = None) -> VisibleSkill:
+        if slug not in FACTORY_SKILL_SLUGS or self.store_name != "skills":
+            raise SkillNotFoundError(f"Unknown Factory skill: {slug!r}")
+        _, skill = _packaged_factory_skill(BUILTIN_SKILLS_DIR / slug)
+        if seeded is None:
+            # Existing bare URLs and per-person overrides still select a genuine
+            # store package. A collision keeps every bare override on the old skill.
+            seeded = False
+            if slug not in self.managed_skill_slugs() and slug not in self.shared_with_owner():
+                try:
+                    own = self.get_skill(slug)
+                except (OSError, ValueError):
+                    pass
+                else:
+                    seeded = self.is_packaged_skill(own)
+        return VisibleSkill(
+            skill=skill, origin=SkillOrigin.PACKAGED, packaged=True, setting_slug=slug if seeded else None,
+        )
 
     def get_visible_skill(self, slug: str) -> VisibleSkill:
         """The skill ``slug`` names for its owner: the managed one when the
         managed folder holds it, one someone else shares with them, else the
         store's own (get_skill)."""
+        if slug.startswith(FACTORY_CATALOG_PREFIX):
+            return self._factory_catalog_entry(slug.removeprefix(FACTORY_CATALOG_PREFIX))
         managed = self._managed_skills().get(slug)
         if managed is not None:
             return VisibleSkill(skill=managed, origin=SkillOrigin.MANAGED)
@@ -1687,7 +2093,13 @@ class SkillService:
         shared = None if shared_dir is None else _skill_from_dir(shared_dir)
         if shared is not None:
             return VisibleSkill(skill=shared, origin=SkillOrigin.SHARED, shared=True)
-        return self.as_own(self.get_seen_skill(slug))
+        skill = self.get_skill(slug)
+        packaged = self.is_packaged_skill(skill)
+        if not self.visible_to_viewer(skill, packaged=packaged):
+            raise SkillNotFoundError(f"Skill {slug!r} not found.")
+        if self.org_sharing and packaged and slug in FACTORY_SKILL_SLUGS:
+            return self._factory_catalog_entry(slug, seeded=True)
+        return self.as_own(skill, packaged=packaged)
 
     def get_seen_skill(self, slug: str) -> Skill:
         """get_skill, kept to what this instance's viewer sees: a skill they
@@ -1787,6 +2199,7 @@ class SkillService:
         projects: list[str] | None = None,
         *,
         shared: bool = False,
+        factory_fields: FactorySkillFields | None = None,
     ) -> Skill:
         """Create a skill, shared with everyone, read-only, when ``shared``.
 
@@ -1809,6 +2222,8 @@ class SkillService:
 
         metadata = self._build_metadata(label, name, datetime.now(UTC))
         self._apply_metadata_flags(metadata, enabled, projects)
+        if factory_fields is not None:
+            factory_fields.apply_to(metadata)
         self._stamp_creator(metadata)
         skill = Skill(
             name=label,
@@ -1835,6 +2250,8 @@ class SkillService:
         instructions: str | None = None,
         enabled: bool | None = None,
         projects: list[str] | None = None,
+        *,
+        factory_fields: FactorySkillFields | None = None,
     ) -> Skill:
         self._refuse_if_reserved(skill_id)
         skill = self.get_skill(skill_id)
@@ -1852,6 +2269,7 @@ class SkillService:
         )
         metadata = dict(skill.metadata)
         self._apply_metadata_flags(metadata, enabled, projects)
+        factory_changed = factory_fields is not None and factory_fields.apply_to(metadata)
 
         new_slug = skill.name
         if label is not None:
@@ -1886,7 +2304,7 @@ class SkillService:
             candidate.instructions,
             candidate.enabled,
             candidate.projects,
-        ) == original_state:
+        ) == original_state and not factory_changed:
             return skill
 
         # Write the updated content into the current dir first, then rename the
@@ -2227,9 +2645,9 @@ class SkillService:
 
         if not self.org_sharing or self._session is None:
             raise SkillSharingUnavailableError(SKILL_SHARING_UNAVAILABLE)
-        self._refuse_if_reserved(slug)
+        self.refuse_unchangeable(slug)
         skill = self.get_seen_skill(slug)
-        if is_builtin_skill(skill.name):
+        if is_builtin_skill(skill.name) and not self.has_stored_factory_identity(skill.name):
             raise SkillImmutableError(builtin_skill_refusal(skill.name))
         row = access_row(self._session, skill.name)
         if row is not None and SkillAccessRule.from_row(row) == rule.normalized():
@@ -2338,6 +2756,9 @@ class SkillService:
     ) -> None:
         self._ensure_root()
         skill.metadata[META_UPDATED_AT] = datetime.now(UTC).isoformat()
+        document = dump_skill(skill)
+        if parse_skill_text(document, skill.name) is None:
+            raise SkillDocumentInvalid("Skill frontmatter is invalid or too long. Shorten the description or metadata.")
         skill_dir = self._skill_dir(directory_slug or skill.name)
         skill_dir.mkdir(parents=True, exist_ok=not create)
         target = skill_dir / SKILL_FILE
@@ -2350,7 +2771,7 @@ class SkillService:
         tmp = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(dump_skill(skill))
+                handle.write(document)
             self._replace_direct_child(skill_dir, tmp.name, target.name)
         except Exception:
             self._unlink_direct_child(skill_dir, tmp.name, ignore_errors=True)
@@ -2392,7 +2813,7 @@ class SkillService:
             raise
 
     # ── builtin seeding ──────────────────────────────────────────────────────
-    def _refresh_builtin_skill(self, src: Path) -> bool:
+    def _refresh_builtin_skill(self, *, src: Path) -> bool:
         """Replace a store's copy of a packaged builtin with the packaged one,
         only when that copy is exactly a version we shipped.
 
@@ -2401,8 +2822,13 @@ class SkillService:
         renamed over it, and the skill is never missing or half written. The
         folder is opened without following links and the rename replaces the
         name itself, so a link anywhere in the copy is never written through.
-        A copy someone edited, one holding anything but SKILL.md and the usage
-        sidecar, and one holding a link are all left alone.
+        The copy's folder follows the rule ``is_shipped_copy`` reads, so a
+        ``.DS_Store`` or a write temp beside SKILL.md stays and the update
+        still lands. A copy of a Factory built-in that the store rewrote with
+        its own bookkeeping, as a switch or a Projects pick does, is updated
+        too when it is otherwise a shipped version, and the update keeps that
+        bookkeeping (``_with_copy_bookkeeping``). A copy someone edited, one
+        holding anything else, and one holding a link are all left alone.
         """
         slug = src.name
         shipped = shipped_builtin_fingerprints(slug)
@@ -2414,23 +2840,17 @@ class SkillService:
             return False
         new_body = packaged[0].read_bytes()
         with opened_subdir_nofollow(self.root, entry.name) as skill_dir:
-            names = set()
-            for child in dir_scandir(skill_dir):
-                if _is_skill_write_temp(child.name):
-                    continue  # left by an interrupted write; not part of the skill
-                if child.is_symlink() or not child.is_file(follow_symlinks=False):
-                    return False
-                names.add(child.name)
-            if names - {BUILTIN_RUNTIME_SIDECAR} != {SKILL_FILE}:
+            current = _seeded_copy_document(folder=skill_dir)
+            if current is None:
                 return False
-            fd = dir_open(skill_dir, SKILL_FILE, os.O_RDONLY | O_NOFOLLOW)
-            with os.fdopen(fd, "rb") as handle:
-                current = handle.read()
-            current_print = fingerprint_skill_files({SKILL_FILE: current})
-            if current_print not in shipped or current == new_body:
+            if fingerprint_skill_files({SKILL_FILE: current}) in shipped:
+                updated = new_body
+            else:
+                updated = _with_copy_bookkeeping(slug=slug, current=current, packaged=new_body)
+            if updated is None or current == updated:
                 return False
             dir_atomic_write(
-                skill_dir, SKILL_FILE, content=new_body,
+                skill_dir, SKILL_FILE, content=updated,
                 mode=stat.S_IMODE(packaged[0].stat().st_mode),
             )
         return True
@@ -2449,20 +2869,24 @@ class SkillService:
             shutil.copy2(child, target)
         return True
 
-    def _copy_builtin_skills(self, seeded_version: int = 0) -> int:
+    def _copy_builtin_skills(self, seeded_version: int = 0, *, seeded: SeededBuiltins | None = None) -> int:
         """Bring this store's packaged builtins up to the packaged versions.
 
         ``seeded_version`` is the version this store was last seeded at (0 for
-        never). A builtin the store lacks is copied only if it is new since
-        then, so a builtin someone deleted stays deleted. A builtin the store
-        has is replaced only when it is exactly a version we shipped, so a
-        skill someone edited stays as they left it.
+        never), and ``seeded`` the store's record of that seeding, if any. A
+        builtin the store lacks is copied only if it is new since then, so a
+        builtin someone deleted stays deleted: with a record of
+        ``seeded_version``, new means its slug is not in the record; without
+        one, it means the builtin was introduced after ``seeded_version``. A
+        builtin the store has is replaced only when it is exactly a version we
+        shipped, so a skill someone edited stays as they left it.
 
         Returns how many were copied or updated.
         """
         builtin_dir = self.builtin_skills_dir
         if not builtin_dir.exists():
             return 0
+        recorded = seeded.builtins if seeded is not None and seeded.version == seeded_version else None
         self._ensure_root()
         copied = 0
         for src in sorted(builtin_dir.iterdir()):
@@ -2473,9 +2897,9 @@ class SkillService:
             slug = src.name
             try:
                 if os.path.lexists(self._skill_entry(slug)):
-                    if not self._refresh_builtin_skill(src):
+                    if not self._refresh_builtin_skill(src=src):
                         continue  # current already, or edited: leave it
-                elif seeded_version and builtin_introduced_in(slug) <= seeded_version:
+                elif _seeded_before(slug, seeded_version=seeded_version, recorded=recorded):
                     continue  # it was seeded before and has been deleted since
                 elif not self._copy_builtin_skill(src):
                     continue
@@ -2495,7 +2919,7 @@ class SkillService:
             except OSError as exc:
                 # A locked or unreadable file (Windows antivirus, say) costs
                 # this one builtin, never the boot or the request. Its old copy
-                # is still a shipped version, so the next version bump retries.
+                # is still a shipped version, so the next change retries.
                 logger.warning("Could not update builtin %r: %s", slug, type(exc).__name__)
                 continue
             copied += 1
@@ -2518,6 +2942,9 @@ class SkillService:
         - a deliberate deletion of every skill is still respected, since the marker
           survives it and blocks a re-seed
 
+        The record of the last seeding (``SeededBuiltins``) is a second file
+        beside the marker. Seeding runs when ``builtin_seeding_due`` says so.
+
         Returns True if seeding ran. Fail-soft: a filesystem problem leaves the org
         unseeded and retries on the next read rather than failing the request.
         """
@@ -2531,11 +2958,14 @@ class SkillService:
             return False
         try:
             marker = self.root / self.builtin_skills_marker
+            record = self.root / self.builtin_skills_record
             current = 0
             if marker.is_file():
                 raw = marker.read_text(encoding="utf-8").strip()
                 current = int(raw) if raw.isdigit() else 0
-            if current >= self.builtin_skills_version:
+            seeded = SeededBuiltins.parse(record.read_text(encoding="utf-8") if record.is_file() else None)
+            packaged = self.packaged_builtins_record()
+            if not builtin_seeding_due(stored=current, seeded=seeded, packaged=packaged):
                 return False
             if not self.builtin_skills_dir.exists():
                 # Nothing to seed from — a packaging fault, not a seeded org. Writing
@@ -2547,8 +2977,9 @@ class SkillService:
                     self.root,
                 )
                 return False
-            copied = self._copy_builtin_skills(current)
-            marker.write_text(f"{self.builtin_skills_version}\n", encoding="utf-8")
+            copied = self._copy_builtin_skills(current, seeded=seeded)
+            marker.write_text(f"{packaged.version}\n", encoding="utf-8")
+            record.write_text(packaged.model_dump_json(), encoding="utf-8")
         except OSError:
             logger.warning(
                 "Could not seed builtin skills for org %s",
@@ -2574,6 +3005,10 @@ class CodeSkillService(SkillService):
     @property
     def builtin_skills_marker(self) -> str:
         return CODE_BUILTIN_SKILLS_MARKER
+
+    @property
+    def builtin_skills_record(self) -> str:
+        return CODE_BUILTIN_SKILLS_RECORD
 
     def allows_skill(self, slug: str) -> bool:
         return True

@@ -32,9 +32,12 @@ from cowork.coding.service import CodingService
 from cowork.coding.workspace import WorkspaceError
 from cowork.coding.workspace_mode import resolve_workspace_mode, supported_workspace_modes
 
-pytestmark = pytest.mark.skipif(
-    sys.platform not in {"darwin", "linux"}, reason="in-place tasks are offered on macOS and Linux only",
-)
+pytestmark = [
+    pytest.mark.usefixtures("desktop_project_catalogue"),
+    pytest.mark.skipif(
+        sys.platform not in {"darwin", "linux"}, reason="in-place tasks are offered on macOS and Linux only",
+    ),
+]
 
 
 def in_place(service: CodingService, path: Path, prompt: str = "Change it"):

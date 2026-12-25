@@ -17,6 +17,9 @@ from cowork.coding.runtime_protocol import RuntimeLease
 from cowork.coding.runtime_worker import CodeOnlyRuntime
 
 
+pytestmark = pytest.mark.usefixtures("desktop_project_catalogue")
+
+
 class ControlPlaneRuntimeClient:
     """Exercise the runtime protocol in-process without bypassing its fences."""
 

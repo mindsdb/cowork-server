@@ -9,6 +9,45 @@ import pytest
 from cowork.common.logger import setup_console_handler
 
 
+@pytest.mark.parametrize(("logger", "event", "keeps_counts"), [
+    ("cowork.factory.mindshub_reads", "factory_anton_usage_comparison", True),
+    ("cowork.factory.mindshub_reads", "other_event", False),
+    ("cowork.other", "factory_anton_usage_comparison", False),
+])
+def test_anton_comparison_accepts_only_scoped_aggregate_counts(monkeypatch, logger, event, keeps_counts):
+    from cowork.common.structured_logging import make_formatter
+
+    monkeypatch.setenv("LOG_FORMAT", "json")
+    record = logging.getLogger(logger).makeRecord(logger, logging.INFO, __file__, 1, "Comparison", (), None, extra={
+        "event": event, "gateway_requests": 7, "gateway_paid_tokens": (0, 5, 4, 3),
+        "local_requests": "private-value", "local_tokens": [1, 2, "private-value", 3],
+        "included_requests": True, "unpriced_requests": -1, "unknown_local": 4.2, "prompt": "private-value",
+    })
+    rendered = json.loads(make_formatter().format(record))
+    assert "private-value" not in json.dumps(rendered)
+    assert not {"local_requests", "local_tokens", "included_requests", "unpriced_requests", "unknown_local"} & rendered.keys()
+    if keeps_counts:
+        assert (rendered["gateway_requests"], rendered["gateway_paid_tokens"]) == (7, [0, 5, 4, 3])
+    else:
+        assert not {"gateway_requests", "gateway_paid_tokens"} & rendered.keys()
+
+
+@pytest.mark.parametrize(("event", "field", "identifier"), [
+    ("factory_library_backfill_too_large", "work_item_id", "wi_7"),
+    ("factory_library_publish_pending", "page_id", "pg_345"),
+])
+def test_factory_library_diagnostics_keep_the_record_identifier(event, field, identifier):
+    from cowork.common.structured_logging import make_formatter
+
+    record = logging.getLogger("cowork.factory.library").makeRecord(
+        "cowork.factory.library", logging.WARNING, __file__, 1, "Library write deferred", (), None,
+        extra={"event": event, field: identifier, "markdown": "private report", "url": "https://private.example"},
+    )
+    rendered = json.loads(make_formatter().format(record))
+    assert (rendered["event"], rendered[field]) == (event, identifier)
+    assert "private" not in json.dumps(rendered)
+
+
 @pytest.mark.parametrize(
     ("expected_org", "status", "reason"),
     [

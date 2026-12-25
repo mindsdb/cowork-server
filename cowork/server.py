@@ -30,11 +30,12 @@ from starlette.datastructures import MutableHeaders
 
 from cowork.api.body_limits import BodyLimitMiddleware
 from cowork.api.v1.route_walker import checked_routes, contradictory_routes, route_key, undeclared_routes
-from cowork.api.v1.router import api_router as v1_router
+from cowork.api.v1.route_groups import V1_DEPENDENCIES, V1_PREFIX, V1_ROUTERS
 from cowork.realtime.router import ws_router as realtime_ws_router
 from starlette.responses import JSONResponse
 
 from cowork import app_secret
+from cowork.agent_warmup import own_agent_warmup, wait_for_agent_runtime
 from cowork.launch_switches import dropped_env_names, ignored_env_lines, launch_only_lines
 from cowork.auth_middleware import (
     BearerTokenMiddleware,
@@ -45,6 +46,8 @@ from cowork.auth_middleware import (
 from cowork.code_sandbox import check_startup as check_code_sandbox_startup
 from cowork.desktop_sandbox import check_startup as check_desktop_sandbox_startup
 from cowork.coding.inference_proxy import INFERENCE_PATHS
+from cowork.coding import anthropic_access
+from cowork.api.v1.endpoints.coding_anthropic import AGENT_PATHS
 from cowork.db.personal_resources import PersonalResource, check_personal_resource_dependencies
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession
 from cowork.db.units import (
@@ -92,6 +95,8 @@ from cowork.common.settings.app_settings import (
 )
 from cowork.common.settings.secret_files import file_variable, process_secret
 from cowork.dev_setup import run_dev_setup
+from cowork.factory.hook_listener import start_hook_listener, stop_hook_listener
+from cowork.factory.start import refuse_newer_data_at_start
 from cowork.scheduler import start_scheduler, stop_scheduler, wait_for_scheduled_notices, wait_for_scheduled_runs
 from cowork.services.artifact_autopublish import cancel_self_heals
 from cowork.services.artifact_heal_sweep import cancel_heal_sweep
@@ -108,6 +113,9 @@ _PROCESS_STARTED_AT = psutil.Process().create_time()
 # A lifespan step still running this long logs startup_step_running, and logs
 # startup_step_slow as it ends.
 _SLOW_STEP_S = 10.0
+# How long a shutdown, or a start that replaces an earlier start's Anton adapter,
+# waits for the Anton agents' queued events to reach the Factory store.
+ANTON_EVENTS_DRAIN_SECONDS = 3.0
 
 
 def _log_running_step(name: str, started: float) -> None:
@@ -169,7 +177,12 @@ class _StartupClock:
         self._name = None
 
     def finished(self) -> None:
-        """End the running step and log the boot's length and every step's."""
+        """End the running step and log the boot's length, every step's, and
+        whether the sidecar holds a Factory owner, which says whether its
+        signed-in routes can answer anything but 401
+        ``signed_in_account_required``. The line never names the owner."""
+        from cowork.factory.environment import factory_owner_user_id
+
         self._end()
         logger.warning(
             "Startup finished",
@@ -177,6 +190,7 @@ class _StartupClock:
                 "event": "startup_finished",
                 "duration_ms": round((time.time() - _PROCESS_STARTED_AT) * 1000),
                 "steps": ", ".join(self._steps),
+                "factory_owner_present": factory_owner_user_id() is not None,
             },
         )
 
@@ -583,11 +597,24 @@ def _warm_agent_runtime() -> None:
     """Import the agent runtime at startup. A module that fails is left for the turn."""
     import importlib
 
+    # These implementations are required for turns. Keep imports ahead of
+    # turn admission and let failures reach the caller waiting for the runtime.
+    from cowork.handlers import responses  # noqa: F401
+    from cowork.turnqueue import remote_turn  # noqa: F401
+
     for name in AGENT_RUNTIME_MODULES:
         try:
             importlib.import_module(name)
         except Exception:
             logger.debug("agent runtime warm-up skipped %s", name, exc_info=True)
+
+
+async def _warm_desktop_agent_runtime() -> None:
+    try:
+        await asyncio.to_thread(_warm_agent_runtime)
+    except Exception:
+        logger.exception("Factory desktop agent runtime could not start")
+        raise
 
 
 async def _revoke_turn_keys() -> None:
@@ -623,6 +650,7 @@ async def _run_sealing_start_check(*, check: Callable[[], None]) -> None:
         raise
 
 
+@own_agent_warmup
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     clock = _StartupClock()
@@ -630,6 +658,9 @@ async def lifespan(app: FastAPI):
     # still log it as running once _SLOW_STEP_S passed. The end of the task
     # that runs the lifespan stops that timer.
     asyncio.current_task().add_done_callback(lambda _task: clock.stop_timer())
+    from cowork.db.scoped import SYSTEM_SCOPE
+
+    await run_efs(refuse_newer_data_at_start, scope=SYSTEM_SCOPE, deadline=False)
     clock.begin("sealing_check")
     # Before anything reads a setting or could make a legacy key: a deployment
     # sealed under a key file doesn't start without one.
@@ -637,7 +668,7 @@ async def lifespan(app: FastAPI):
 
     await _run_sealing_start_check(check=refuse_sealed_state_without_key_file)
     clock.begin("dev_setup")
-    run_dev_setup()
+    factory_store = run_dev_setup()
     clock.begin("sealed_data_check")
     # After migrations, before anything serves: every sealed setting and
     # connection opens with the key file, or the start stops naming each one.
@@ -646,14 +677,24 @@ async def lifespan(app: FastAPI):
     # After migrations and the .env seed, before anything reads a credential.
     app_settings = get_app_settings()
     consume_pending_credential_clear(app_settings.database.uri, app_settings.tenancy_mode)
+    clock.begin("records_delete")
+    if factory_store is not None:
+        # Before the port binds: a Delete all that marked this store finishes
+        # here, and a marker that fails stays for the next start.
+        from cowork.factory.records_delete import apply_pending_records_delete_at_start
+
+        await asyncio.to_thread(apply_pending_records_delete_at_start, db_uri=factory_store)
     clock.begin("shared_root")
     # Once, before the port binds: a database unit that checks which partition
     # of the shared root a project's folder sits in then reads this answer
     # rather than resolving the root on the file store.
-    from cowork.db.scoped import SYSTEM_SCOPE
     from cowork.services.projects import resolve_shared_root
 
     await run_efs(resolve_shared_root, scope=SYSTEM_SCOPE, deadline=False)
+    clock.begin("code_project_import")
+    from cowork.coding.project_import import import_code_projects
+
+    await asyncio.to_thread(import_code_projects)
     clock.begin("published_page_backfill")
     # Ownership recovery runs before the first request can mint a page. A pass
     # that cannot read publish history or verify the publisher does not stop
@@ -672,7 +713,7 @@ async def lifespan(app: FastAPI):
             "Published page ownership backfill did not finish; publishing answers 503 and retries it",
             extra={"event": "published_page_backfill_unavailable", "reason": str(exc)},
         )
-    clock.begin("warm_agent_runtime")
+    clock.begin("launch_settings")
     # A .env line for a security switch the desktop app set in the launch
     # environment has no effect, and agent code can write that file
     # (cowork.launch_switches): name each file and switch.
@@ -715,8 +756,17 @@ async def lifespan(app: FastAPI):
             logger.warning(memory_warning)
     except Exception:
         logger.exception("memory start warning failed (non-fatal)")
-    # Before the server reports ready, so the first turn does not pay for imports.
-    await asyncio.to_thread(_warm_agent_runtime)
+    from cowork.factory.environment import factory_desktop_owner
+
+    # The Factory desktop can display recovered work while the optional agent SDKs import.
+    # Agent turns wait on this lifespan's one worker. Other deployments retain whole-server readiness.
+    if (factory_store is not None and app_settings.tenancy_mode == "local"
+            and app_settings.deployment_kind != "self-hosted" and not TurnQueueSettings().is_remote
+            and app_secret.held_handoff() is not None and factory_desktop_owner() is not None):
+        app.state.agent_warmup = asyncio.create_task(_warm_desktop_agent_runtime(), name="factory-agent-warmup")
+    else:
+        clock.begin("warm_agent_runtime")
+        await asyncio.to_thread(_warm_agent_runtime)
     clock.begin("turn_history_recovery")
     # History recovery also retries buffers sealed by an earlier failed sweep.
     try:
@@ -806,7 +856,10 @@ async def lifespan(app: FastAPI):
     if await _warm_model_map_on_boot():
         logger.info("warmed MindsHub model-availability map on boot")
     clock.begin("scheduler_and_channels")
-    start_scheduler()
+    if app.state.agent_warmup is None:
+        start_scheduler()
+    else:
+        start_scheduler(agent_warmup=app.state.agent_warmup)
     await _start_channels(app)
     # Shared docs catch up on what was still waiting when the app quit (see
     # cowork.docs.sync; on a background thread, so boot never waits).
@@ -852,6 +905,7 @@ async def lifespan(app: FastAPI):
         # not delay readiness while the configured endpoint is unavailable.
         app.state.router_startup_probe = asyncio.create_task(run_router_startup_probe())
     draft_listener = None
+    hook_listener = None
     preview_listener = None
     # Only where turns run remotely: desktop and in-process deployments keep
     # Uvicorn's own SIGTERM handling and end their turns in the teardown below.
@@ -859,12 +913,101 @@ async def lifespan(app: FastAPI):
     if remote_turns:
         _end_remote_turns_on_sigterm()
     watchdog = None
+    request_settlement = None
+    codex_trust_watch = None
+    codex_measurements_watch = None
+    coordinator_watch = None
+    library_reminders = None
+    inbox_watch = None
+    tray_checks = None
+    mindshub_reads = None
+    findings_sync_task = None
+    library_watch = None
+    library_text_index = None
+    library_folder_listing = None
+    pr_worker = None
+    work_item_cleanup = None
+    price_refresh = None
     try:
         # Doc events reach the other replicas' editors; only where replicas share Redis.
         app.state.doc_relay = start_doc_relay()
         # Shared doc pages follow their edits; only on an org deployment with Redis.
         app.state.doc_publish_worker = start_doc_publish_worker()
+        from cowork.db.session import sqlite_database_file
+
+        if factory_store is not None:
+            from datetime import UTC, datetime
+
+            from cowork.factory.checkout import read_checkout_revision
+            from cowork.factory.claude_agent_view import record_sidecar_restart
+            from cowork.factory.codex_health import watch_codex_measurements
+            from cowork.factory.codex_trust import watch_codex_trust
+            from cowork.factory.engine_events import recover_asks_on_start
+            from cowork.factory.environment import factory_owner_user_id
+
+            from cowork.factory.measurement_writer import settle_pending_requests
+            from cowork.factory.mindshub_reads import read_due_totals
+            from cowork.factory.coordinator_lifecycle import watch_coordinators
+            from cowork.factory.inbox_watch import watch_inbox
+            from cowork.factory.library_folder import list_library_folders_after_start
+            from cowork.factory.library_reminders import watch_library_reminders
+            from cowork.factory.library_text_index import index_library_text
+            from cowork.factory.findings_sync_worker import FindingsSyncWorker
+            from cowork.factory.library_watcher import watch_library
+            from cowork.factory.pr_worker import follow_work_item_prs
+            from cowork.factory.tray_checks import watch_send_checks
+            from cowork.factory.work_item_lifecycle import follow_pending_cleanup
+
+            request_settlement = asyncio.create_task(settle_pending_requests(db_uri=factory_store))
+            coordinator_watch = asyncio.create_task(watch_coordinators(db_uri=factory_store))
+            library_reminders = asyncio.create_task(watch_library_reminders(db_uri=factory_store))
+            inbox_watch = asyncio.create_task(watch_inbox(db_uri=factory_store))
+            # Its first pass settles the send checks that fell due while no sidecar ran.
+            tray_checks = asyncio.create_task(watch_send_checks(db_uri=factory_store))
+            library_watch = asyncio.create_task(watch_library(db_uri=factory_store))
+            app.state.findings_sync_worker = FindingsSyncWorker(db_uri=factory_store)
+            findings_sync_task = asyncio.create_task(app.state.findings_sync_worker.run())
+            # Its first pass indexes the words of each page the store's word index lacks.
+            library_text_index = asyncio.create_task(index_library_text(db_uri=factory_store))
+            if factory_owner_user_id():
+                pr_worker = asyncio.create_task(follow_work_item_prs(db_uri=factory_store))
+                # Beside the port, not before it: each project's own Library folder the owner saved lists its new files.
+                library_folder_listing = asyncio.create_task(list_library_folders_after_start(db_uri=factory_store))
+            work_item_cleanup = asyncio.create_task(follow_pending_cleanup(db_uri=factory_store))
+            await asyncio.to_thread(recover_asks_on_start, db_uri=factory_store)
+            from cowork.factory.anton_events import register_anton_hooks, sweep_interrupted_anton_agents
+
+            # After the recovery above closed their asks as "Cowork restarted", the
+            # Anton agents whose turns the previous process ran show as Interrupted.
+            await asyncio.to_thread(sweep_interrupted_anton_agents, db_uri=factory_store)
+            # Before the first turn starts: the Anton agents' turns, answers, picks and chat deletes reach Factory.
+            # On a worker thread, since an adapter a previous start left registered drains first.
+            await asyncio.to_thread(register_anton_hooks, db_uri=factory_store,
+                                    drain_seconds=ANTON_EVENTS_DRAIN_SECONDS)
+            # The hosted tabs that kept running while no sidecar watched them.
+            await asyncio.to_thread(record_sidecar_restart, db_uri=factory_store, now=datetime.now(UTC))
+            codex_trust_watch = asyncio.create_task(watch_codex_trust(db_uri=factory_store))
+            codex_measurements_watch = asyncio.create_task(watch_codex_measurements(db_uri=factory_store))
+            # After the restart recovery above. What it or the engine adapter's
+            # thread appends marks its own reads; the worker's start sweep marks
+            # the agents whose activity no read has covered.
+            mindshub_reads = asyncio.create_task(read_due_totals(db_uri=factory_store))
+            # Read at the start, before a pull can move the checkout away from
+            # the code this process loaded.
+            await asyncio.to_thread(read_checkout_revision)
         draft_listener = await start_draft_listener()
+        hook_listener = await start_hook_listener(app, factory_store=factory_store)
+
+        from cowork.factory.price_refresh import refresh_prices_daily
+
+        if (
+            app_settings.tenancy_mode == "local"
+            and app_settings.factory_statsig_client_key
+            and sqlite_database_file(db_uri=app_settings.database.uri) is not None
+        ):
+            price_refresh = asyncio.create_task(refresh_prices_daily(
+                db_uri=app_settings.database.uri, key=app_settings.factory_statsig_client_key,
+            ))
         preview_listener = await start_preview_listener()
         clock.finished()
         # Last, once nothing left in startup blocks the loop on purpose.
@@ -874,6 +1017,28 @@ async def lifespan(app: FastAPI):
     finally:
         # Turns still draining queue their pages for the other replicas; this
         # replica stops taking new uploads it would have to abandon.
+        await _cancel_and_wait(work_item_cleanup)
+        await _cancel_and_wait(pr_worker)
+        await _cancel_and_wait(request_settlement)
+        await _cancel_and_wait(codex_trust_watch)
+        await _cancel_and_wait(codex_measurements_watch)
+        await _cancel_and_wait(coordinator_watch)
+        await _cancel_and_wait(library_reminders)
+        await _cancel_and_wait(inbox_watch)
+        await _cancel_and_wait(tray_checks)
+        await _cancel_and_wait(mindshub_reads)
+        if findings_sync_task is not None:
+            # It ends at its next image, which can take a storage request's whole timeout. Waited for below.
+            findings_sync_task.cancel()
+        await _cancel_and_wait(library_watch)
+        await _cancel_and_wait(library_text_index)
+        await _cancel_and_wait(library_folder_listing)
+        if factory_store is not None:
+            from cowork.factory.library_folder_runs import stop_library_folder_runs
+
+            # A Save lists its folder on a thread of its own, which writes to the store until it stops.
+            await asyncio.to_thread(stop_library_folder_runs)
+        await _cancel_and_wait(price_refresh)
         await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:
             watchdog.stop()
@@ -883,6 +1048,10 @@ async def lifespan(app: FastAPI):
         # Early, so no draft request is still reading files or the database
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
+        await stop_hook_listener(hook_listener)
+        if (receiver := getattr(app.state, "hook_receiver", None)) is not None:
+            await receiver.stop_feedback()
+            await receiver.stop_timings()
         await stop_preview_listener(preview_listener)
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
@@ -894,7 +1063,7 @@ async def lifespan(app: FastAPI):
         from cowork.services.memory_compaction import cancel_compactions
         from cowork.services.model_list_refresh import cancel_background_refreshes as cancel_model_list_refreshes
         from cowork.services.scratchpad_runtime import close_all as close_scratchpads
-        from cowork.coding.service import get_coding_service
+        from cowork.coding.service import close_cached_coding_service
 
         # Uvicorn's request drain is bounded by the image command. Persist
         # interrupted turns before their database and runtime resources close.
@@ -906,6 +1075,11 @@ async def lifespan(app: FastAPI):
         else:
             _log_cancelled_turns(await registry.shutdown())
         await revoking_turn_keys
+        await _cancel_and_wait(findings_sync_task)
+        from cowork.factory.anton_events import close_anton_hooks
+
+        # After the turn drains above, whose endings each queued an Anton agent's turn end.
+        await asyncio.to_thread(close_anton_hooks, timeout_seconds=ANTON_EVENTS_DRAIN_SECONDS)
 
         await _cancel_and_wait(getattr(app.state, "channel_ingress_reconciler", None))
         await _cancel_and_wait(getattr(app.state, "artifact_owner_backfill", None))
@@ -943,7 +1117,7 @@ async def lifespan(app: FastAPI):
         teams_bot = getattr(app.state, "teams_bot", None)
         if teams_bot is not None:
             await teams_bot.aclose()
-        get_coding_service().close_all()
+        close_cached_coding_service()
         shutdown_launched_backends()
         await close_scratchpads()
         await close_proxy_client()
@@ -1143,13 +1317,25 @@ def create_app() -> FastAPI:
 
     # No database connection freed within POOL_TIMEOUT. DatabaseBusy, a unit
     # that waited for its slot or its connection, subclasses the pool timeout,
-    # so this answers both. The web UI waits for Retry-After before it offers
-    # a retry, and the sentence names the wait for clients that don't read it.
+    # so this answers both, and so does a Factory request that waited too long
+    # for its place or the store's lock (cowork.factory.cloud). The web UI
+    # waits for Retry-After before it offers a retry, and the sentence names
+    # the wait for clients that don't read it.
     @app.exception_handler(PoolTimeoutError)
     async def _database_busy(request, exc):
         logger.warning(
-            "%s %s refused with 503: no database connection freed in time",
-            request.method, request.url.path,
+            "Request refused with 503: the database was busy",
+            extra={
+                "event": "database_busy",
+                "method": request.method,
+                "route": getattr(request.scope.get("route"), "path", None),
+                # Which wait ran out. DatabaseBusy's text is cowork's own;
+                # SQLAlchemy's stays out of the log, as every database error's does.
+                "reason": (
+                    str(exc) if isinstance(exc, DatabaseBusy)
+                    else "no database connection freed within POOL_TIMEOUT"
+                ),
+            },
         )
         return _server_busy(retry_after=busy_retry_seconds(), status_code=DatabaseBusy.status_code)
 
@@ -1417,6 +1603,7 @@ def create_app() -> FastAPI:
             logger.info("storage: org-keyed shared root at %s", settings.storage.shared_root)
 
     handoff = app_secret.held_handoff()
+    token = None
     if settings.require_auth or handoff is not None:
         # Outside a launch hand-off the token is mirrored into
         # cowork_home()/.env so a desktop app that predates the hand-off, or a
@@ -1477,10 +1664,20 @@ def create_app() -> FastAPI:
         channel_webhook_paths.update(
             f"/api/v1/coding/inference/{path}" for path in INFERENCE_PATHS
         )
-        app.add_middleware(
-            BearerTokenMiddleware, token=token, exempt_paths=channel_webhook_paths
-        )
+        # A Claude tab's two Messages routes likewise check the token minted
+        # for that tab themselves (coding_anthropic._authorization).
+        if anthropic_access.is_desktop_sidecar():
+            channel_webhook_paths.update(AGENT_PATHS)
         logger.info("auth: bearer-token authentication enabled")
+
+    if settings.tenancy_mode == "local" and not settings.trust_identity_headers:
+        from cowork.factory.credentials import FactoryBearerTokenMiddleware
+
+        app.add_middleware(
+            FactoryBearerTokenMiddleware, token=token, exempt_paths=channel_webhook_paths, db_uri=settings.database.uri,
+        )
+    elif token is not None:
+        app.add_middleware(BearerTokenMiddleware, token=token, exempt_paths=channel_webhook_paths)
 
     # Configure CORS outside the authentication and principal layers. Only the
     # no-store wrapper and, when present, the Host check sit outside it.
@@ -1529,9 +1726,9 @@ def create_app() -> FastAPI:
             exempt_paths=channel_webhook_paths,
         )
 
-    # Include v1 API routes
-    app.include_router(v1_router)
-    # Beside api_router: its bind_project_viewer takes a Request, which a WebSocket route cannot give.
+    for router, prefix, tags in V1_ROUTERS:
+        app.include_router(router, prefix=V1_PREFIX + prefix, tags=tags, dependencies=V1_DEPENDENCIES)
+    # Beside the v1 routers: their bind_project_viewer takes a Request, which a WebSocket route cannot give.
     app.include_router(realtime_ws_router)
 
     _install_channels(app, channel_webhook_paths)
@@ -1634,7 +1831,10 @@ def _install_channels(app: FastAPI, webhook_paths: set[str]) -> None:
 
     load_first_party_plugins()
     adapters = LiveAdapterRegistry()
-    runtime = AntonChannelRuntime(adapters)
+    async def wait_for_agent():
+        await wait_for_agent_runtime(getattr(app.state, "agent_warmup", None))
+
+    runtime = AntonChannelRuntime(adapters, wait_for_agent=wait_for_agent)
 
     for plugin in get_registry().all():
         if not plugin.webhooks:

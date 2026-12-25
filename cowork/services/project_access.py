@@ -24,7 +24,8 @@ The caller's MindsHub teams are the ones skill sharing reads
 (cowork.services.mindshub_teams.fetch_mindshub_teams, cached per caller). A
 request binds who the caller is (``bind_project_viewer``) without asking
 MindsHub; the teams are read the first time a project shared only with teams
-is checked, from the database unit's worker thread. Where they can't be read
+is checked, from the database unit's worker thread, or ahead of a check that
+must not wait for MindsHub (``learn_teams``). Where they can't be read
 the caller is in no team, which fails closed: they still see their own
 projects, the org-wide ones and the ones naming them.
 
@@ -44,7 +45,6 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Literal
 from uuid import UUID
 
@@ -204,6 +204,26 @@ class ProjectViewer:
             self._team_ids, self._teams_known = _read_team_ids(self)
         return self._team_ids
 
+    async def learn_teams(self) -> None:
+        """Read the teams now, on the event loop, so ``team_ids`` answers from memory."""
+        if self._team_ids is None:
+            self._team_ids, self._teams_known = await _ask_team_ids(self)
+
+    def teams_unanswered(self) -> bool:
+        """Whether MindsHub was asked for the caller's teams and couldn't say, so a refusal may be wrong and a
+        retry can help. False for a caller with no credential to ask with, whom a retry doesn't help."""
+        return self._can_ask() and not self.teams_known()
+
+    def may_edit_through_a_team(self, audience: ProjectAudience) -> bool:
+        """Whether a team of the project could make the caller its editor, while MindsHub can't say which teams they
+        are in."""
+        return self.teams_unanswered() and any(
+            allows(audience.role_of(team_principal(team)), ShareRole.EDITOR) for team in audience.allowed_team_ids
+        )
+
+    def _can_ask(self) -> bool:
+        return bool(self.bearer_token and self.user_id and self.org_id)
+
     def teams_known(self) -> bool:
         """Whether MindsHub answered with the caller's teams. While it
         hasn't, a project shared only with teams reads as not visible, and
@@ -257,30 +277,33 @@ class ProjectViewer:
 
 
 def _read_team_ids(viewer: ProjectViewer) -> tuple[frozenset[str], bool]:
-    """The viewer's MindsHub teams, and whether MindsHub answered, read
-    through the cache skill sharing reads them through. Asked from the
-    database unit's worker thread on the event loop that runs the request
-    (anyio.from_thread). Anywhere else, or without the caller's bearer, or
-    while MindsHub can't be asked: no team, unknown."""
-    if not (viewer.bearer_token and viewer.user_id and viewer.org_id):
+    """``_ask_team_ids``, asked from the database unit's worker thread on the
+    event loop that runs the request (anyio.from_thread). Anywhere else: no
+    team, unknown."""
+    if not viewer._can_ask():
         return frozenset(), False
     import anyio.from_thread
 
-    from cowork.services.mindshub_teams import fetch_mindshub_teams
-
     try:
-        listing = anyio.from_thread.run(
-            partial(
-                fetch_mindshub_teams,
-                bearer_token=viewer.bearer_token,
-                org_id=viewer.org_id,
-                user_id=viewer.user_id,
-            )
-        )
+        return anyio.from_thread.run(_ask_team_ids, viewer)
     except RuntimeError:
         # Not on a worker thread of a running event loop: nothing to ask with.
         logger.debug("project visibility read no teams: no event loop to ask MindsHub from")
         return frozenset(), False
+
+
+async def _ask_team_ids(viewer: ProjectViewer) -> tuple[frozenset[str], bool]:
+    """The viewer's MindsHub teams, and whether MindsHub answered, read
+    through the cache skill sharing reads them through. Without the caller's
+    bearer, or while MindsHub can't be asked: no team, unknown."""
+    if not viewer._can_ask():
+        return frozenset(), False
+    from cowork.services.mindshub_teams import fetch_mindshub_teams
+
+    try:
+        listing = await fetch_mindshub_teams(
+            bearer_token=viewer.bearer_token, org_id=viewer.org_id or "", user_id=viewer.user_id or "",
+        )
     except Exception:
         logger.warning("project visibility could not read the caller's teams", exc_info=True)
         return frozenset(), False
@@ -335,6 +358,14 @@ def current_viewer(scope: TenantScope) -> ProjectViewer:
     if bound is not None and bound.user_id == scope.user_id and bound.org_id == scope.org_id:
         return bound
     return ProjectViewer(user_id=scope.user_id, org_id=scope.org_id)
+
+
+async def learn_teams(scope: TenantScope) -> None:
+    """Read the MindsHub teams of ``scope``'s person now, for the rest of the
+    request, so a project check that holds a transaction or a lock never waits
+    for MindsHub. It keeps what it read on the viewer the request bound."""
+    if visibility_applies(scope):
+        await current_viewer(scope).learn_teams()
 
 
 # ── reads ─────────────────────────────────────────────────────────────────
@@ -429,6 +460,7 @@ VIEWER_RUN_REFUSAL = "You can view this project but not run tasks in it. Ask its
 VIEWER_SCHEDULE_REFUSAL = (
     "You can view this project but not schedule tasks in it. Ask its owner to make you an editor."
 )
+VIEWER_WORK_ITEM_REFUSAL = "You can view this project but not add work to it. Ask its owner to make you an editor."
 VIEWER_WRITE_REFUSAL = "You can view this project but not change its files. Ask its owner to make you an editor."
 
 

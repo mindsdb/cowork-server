@@ -16,7 +16,7 @@ from cowork.coding.contracts import PermissionMode, TaskWorkspace, WorkspaceKind
 from cowork.coding.engines.codex_config import persistent_home
 from cowork.coding.project_models import CodeProject, ProjectCommand, ProjectEnvironment, ProjectFolder
 from cowork.coding.project_workspaces import ProjectCommandRunner, ProjectWorkspaceManager
-from cowork.coding.workspace import WorkspaceError, WorkspaceManager
+from cowork.coding.workspace import GitRunner, WorkspaceError, WorkspaceManager
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -966,12 +966,270 @@ def test_filtered_git_reads_use_read_only_sandbox_and_can_export_patch(tmp_path:
     assert len(reads) == 2
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
+def test_an_output_option_after_end_of_options_writes_no_file(tmp_path: Path) -> None:
+    """After ``--end-of-options`` Git reads ``--output=…`` as a revision, so a
+    sandboxed diff must not open it as the patch file."""
+    repo = repository(tmp_path / "repo")
+    git(repo, "config", "filter.normalize.clean", "tr a-z A-Z")
+    (repo / ".gitattributes").write_text("README.md filter=normalize\n", encoding="utf-8")
+    manager = WorkspaceManager(tmp_path / "manager")
+
+    result = manager.git.run(repo, "diff", "--end-of-options", "--output=written-by-a-revision.patch", check=False)
+
+    assert result.returncode != 0
+    assert not (repo / "written-by-a-revision.patch").exists()
+
+
+#: The options a work item's close puts before each Git command (``work_item_cleanup._git``).
+CLOSE_OPTIONS = (
+    "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+    "-c", f"core.hooksPath={os.devnull}",
+)
+
+
+def filtered_repository(path: Path) -> Path:
+    """A repository whose ``README.md`` goes through a filter and holds an uncommitted change."""
+    repo = repository(path)
+    git(repo, "config", "filter.normalize.clean", "tr a-z A-Z")
+    (repo / ".gitattributes").write_text("README.md filter=normalize\n", encoding="utf-8")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    return repo
+
+
+def test_a_sandboxed_reads_codex_home_sits_beside_the_launchers_temp_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex on Linux won't make its helper links in a CODEX_HOME under its temp folder, and says so on stderr, which a
+    close reads as Git's. A read's own Codex home is not under the temp folder its launcher gets."""
+    repo = filtered_repository(tmp_path / "repo")
+    real_run = subprocess.run
+    launches: list[dict[str, str]] = []
+
+    def record(argv, **kwargs):
+        if argv[1:2] == ["sandbox"]:
+            launches.append(kwargs["env"])
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    GitRunner().run(repo, *CLOSE_OPTIONS, "status", check=False)
+
+    [launch] = launches
+    assert not Path(launch["CODEX_HOME"]).is_relative_to(launch["TMPDIR"])
+
+
+def record_git_reads(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The command line of each ``status`` or ``diff`` that starts, in or out of the sandbox."""
+    real_run = subprocess.run
+    reads: list[list[str]] = []
+
+    def record(argv, **kwargs):
+        if "status" in argv or "diff" in argv:
+            reads.append(list(argv))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    return reads
+
+
+@pytest.mark.parametrize(
+    "options",
+    [(), ("--no-replace-objects",), ("-c", "core.untrackedCache=false"), CLOSE_OPTIONS],
+    ids=["none", "no-replace-objects", "config", "the-close"],
+)
+@pytest.mark.parametrize("operation", ["status", "diff"])
+def test_options_before_the_command_keep_a_filtered_read_in_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: tuple[str, ...], operation: str,
+) -> None:
+    """A close puts ``--no-replace-objects`` and ``-c`` options before ``status``. The read still runs in the
+    read-only sandbox, as the same read with no options does."""
+    repo = filtered_repository(tmp_path / "repo")
+    reads = record_git_reads(monkeypatch)
+
+    GitRunner().run(repo, *options, operation)
+
+    assert len(reads) == 1
+    assert reads[0][1] == "sandbox"
+
+
+@pytest.mark.parametrize(
+    ("command", "reads_filters"),
+    [
+        (("rev-parse", "HEAD"), False),
+        (("for-each-ref", "refs/heads"), False),
+        (("ls-remote", "--heads", "."), False),
+        (("worktree", "list", "--porcelain"), False),
+        (("--version",), False),
+        (("ls-files",), True),
+        (("status", "--porcelain"), True),
+        (("cat-file", "-e", "HEAD"), True),
+    ],
+)
+def test_options_before_the_command_get_the_same_filter_settings_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: tuple[str, ...], reads_filters: bool,
+) -> None:
+    """A command that never reads the working tree skips the filter settings, with options before it or not, and
+    one that can run a filter reads them either way. ``worktree list`` reads nothing, though ``worktree add`` checks
+    files out."""
+    repo = repository(tmp_path / "repo")
+    real = GitRunner._filter_settings
+    reads: list[Path] = []
+
+    def counted(self, cwd, *args, **kwargs):
+        reads.append(cwd)
+        return real(self, cwd, *args, **kwargs)
+
+    monkeypatch.setattr(GitRunner, "_filter_settings", counted)
+    for options in ((), CLOSE_OPTIONS):
+        reads.clear()
+        GitRunner().run(repo, *options, *command)
+        assert bool(reads) is reads_filters, options
+
+
+def test_a_status_with_no_filter_or_submodule_runs_outside_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = repository(tmp_path / "repo")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    reads = record_git_reads(monkeypatch)
+
+    result = GitRunner().run(repo, *CLOSE_OPTIONS, "status", "--porcelain")
+
+    assert [argv[0] for argv in reads] == ["git"]
+    assert result.stdout == " M README.md\n"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [("-C", "."), ("--git-dir=.git",), ("--git-dir", ".git", "--work-tree", "."), ("--work-tree=.",)],
+    ids=["C", "git-dir-attached", "git-dir-and-work-tree", "work-tree-attached"],
+)
+@pytest.mark.parametrize("operation", [("status", "--porcelain"), ("diff", "--output=review.patch")])
+def test_a_status_or_diff_behind_an_option_that_points_git_elsewhere_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: tuple[str, ...], operation: tuple[str, ...],
+) -> None:
+    """``GitRunner`` checks the filters and ``.gitmodules`` of its working directory, grants the sandbox that
+    repository, and writes a relative ``--output`` there. ``-C``, ``--git-dir`` and ``--work-tree`` point Git at
+    another folder or repository, so a ``status`` or ``diff`` behind them starts no Git at all."""
+    repo = repository(tmp_path / "repo")
+    reads = record_git_reads(monkeypatch)
+
+    with pytest.raises(WorkspaceError, match="not behind -C, --git-dir or --work-tree"):
+        GitRunner().run(repo, *options, *operation)
+
+    assert reads == []
+
+
+def test_a_read_that_runs_no_filter_still_works_behind_git_dir_and_work_tree(tmp_path: Path) -> None:
+    """The close reads a branch folder's refs and its tracked skills through ``--git-dir`` and ``--work-tree``."""
+    repo = repository(tmp_path / "repo")
+
+    head = GitRunner().run(repo, "--git-dir=.git", "--work-tree=.", "rev-parse", "HEAD").stdout.strip()
+    tracked = GitRunner().run(repo, "--git-dir", ".git", "--work-tree", ".", "ls-files").stdout.split()
+
+    assert head == git(repo, "rev-parse", "HEAD")
+    assert "README.md" in tracked
+
+
+@pytest.mark.parametrize(
+    ("options", "environment"),
+    [
+        (("-c", "filter.inline.clean=cat"), None),
+        (("-c", "Filter.inline.Clean=cat"), None),
+        (("--config-env", "filter.inline.clean=INLINE_FILTER"), {"INLINE_FILTER": "cat"}),
+        (("--config-env=filter.inline.clean=INLINE_FILTER",), {"INLINE_FILTER": "cat"}),
+        ((), {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "filter.inline.clean", "GIT_CONFIG_VALUE_0": "cat"}),
+        ((), {"GIT_CONFIG_PARAMETERS": "'filter.inline.clean'='cat'"}),
+    ],
+    ids=["c", "c-mixed-case", "config-env", "config-env-attached", "config-count", "config-parameters"],
+)
+def test_a_filter_the_run_sets_in_its_own_config_keeps_its_status_in_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: tuple[str, ...], environment: dict[str, str] | None,
+) -> None:
+    """The filter-settings read leaves out the run's own config, so a filter set there would otherwise run outside
+    the sandbox in a checkout with no filter of its own."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = repository(tmp_path / "repo")
+    (repo / ".gitattributes").write_text("README.md filter=inline\n", encoding="utf-8")
+    reads = record_git_reads(monkeypatch)
+
+    # The sandbox passes only its own environment on, so a --config-env variable fails there. This checks the path.
+    GitRunner().run(repo, *options, "status", "--porcelain", environment=environment, check=False)
+
+    assert [argv[1] for argv in reads] == ["sandbox"]
+
+
+def test_a_setting_that_runs_no_filter_leaves_a_plain_status_outside_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = repository(tmp_path / "repo")
+    reads = record_git_reads(monkeypatch)
+
+    GitRunner().run(repo, "-c", "filter.inline.required=true", "-c", "core.untrackedCache=false", "status")
+
+    assert [argv[0] for argv in reads] == ["git"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason=SANDBOX_VERIFIED_ON_MACOS)
+def test_a_filter_cannot_write_outside_the_checkout_from_a_status_behind_options(tmp_path: Path) -> None:
+    """The close's ``status`` starts with ``--no-replace-objects``. A filter whose program lies outside the checkout
+    still runs in the read-only sandbox, so it can't write its marker."""
+    repo = repository(tmp_path / "repo")
+    marker = tmp_path / "filter-ran"
+    git(repo, "config", "filter.outside.clean", f"sh -c 'touch {marker}; cat'")
+    (repo / ".gitattributes").write_text("*.txt filter=outside\n", encoding="utf-8")
+    (repo / "note.txt").write_text("one\n", encoding="utf-8")
+    git(repo, "-c", "filter.outside.clean=", "add", ".")
+    git(repo, "-c", "filter.outside.clean=", "commit", "-q", "-m", "filtered")
+    (repo / "note.txt").write_text("two\n", encoding="utf-8")
+
+    result = GitRunner().run(repo, "--no-replace-objects", "status", "--porcelain", check=False)
+
+    assert not marker.exists()
+    assert " M note.txt" in result.stdout
+
+
+def test_hook_discovery_behind_options_reads_the_repositorys_hook_folder(tmp_path: Path) -> None:
+    repo = repository(tmp_path / "repo")
+
+    hooks = GitRunner().run(repo, "--no-replace-objects", "rev-parse", "--git-path", "hooks").stdout.strip()
+
+    assert (repo / hooks).resolve() == (repo / ".git" / "hooks").resolve()
+
+
+def test_a_filtered_diff_behind_options_still_streams_its_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sandbox can't write the caller's file, so ``GitRunner`` takes ``--output=`` off the sandboxed diff and
+    writes what it prints."""
+    repo = filtered_repository(tmp_path / "repo")
+    patch = tmp_path / "review.patch"
+    reads = record_git_reads(monkeypatch)
+
+    GitRunner().run(repo, *CLOSE_OPTIONS, "diff", f"--output={patch}", "HEAD", "--", "README.md")
+
+    assert reads[0][1] == "sandbox"
+    assert not any(argument.startswith("--output") for argument in reads[0])
+    assert "+CHANGED" in patch.read_text()
+
+
+def pretend_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report Windows as the platform. The logger's filter imports anthropic on its first warning, and aiohttp can't
+    load its certificates under a faked win32, so anthropic loads first."""
+    import anthropic  # noqa: F401
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+
 def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from cowork.coding import check_sandbox
 
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "cat")
-    monkeypatch.setattr(sys, "platform", "win32")
+    pretend_windows(monkeypatch)
     monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     manager = WorkspaceManager(tmp_path / "coding")
     # Windows shutil.which needs _winapi, which this host lacks.
@@ -1013,7 +1271,7 @@ def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Pa
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "cat")
     manager = WorkspaceManager(tmp_path / "coding")
-    monkeypatch.setattr(sys, "platform", "win32")
+    pretend_windows(monkeypatch)
     monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")

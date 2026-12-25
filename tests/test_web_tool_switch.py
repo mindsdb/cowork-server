@@ -1,6 +1,9 @@
 """ANTON_WEB_*_ENABLED and ANTON_INTERNET_RESEARCH_ENABLED in the server's env turn
 anton's web tools or internet research off for every session."""
 
+# Imported before any test here swaps anton's CoreSettings for a stand-in: the first import of
+# anton.config.settings builds AntonSettings on whatever CoreSettings is then, and keeps it.
+import anton.config.settings  # noqa: F401
 import pytest
 
 from cowork.common.settings.user_settings import Provider

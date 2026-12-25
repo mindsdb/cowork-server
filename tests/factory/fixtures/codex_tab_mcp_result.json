@@ -1,0 +1,19 @@
+{
+  "hook_event_name": "PostToolUse",
+  "session_id": "0199a2b4-7c1d-7e2f-8a3b-4c5d6e7f8091",
+  "turn_id": "019a2222-2222-7222-a222-222222222222",
+  "cwd": "/example/project",
+  "transcript_path": "/example/codex/sessions/2026/12/01/rollout-2026-12-01T12-00-00-0199a2b4-7c1d-7e2f-8a3b-4c5d6e7f8091.jsonl",
+  "model": "gpt-5.5",
+  "permission_mode": "default",
+  "tool_name": "mcp__cowork__ask_user",
+  "tool_use_id": "ask",
+  "tool_input": {
+    "question": "Pick a target",
+    "options": ["use the staging bucket"]
+  },
+  "tool_response": {
+    "content": [{"type": "text", "text": "{\"answer\":\"use the staging bucket\",\"answered_in\":\"inbox\"}"}],
+    "isError": false
+  }
+}

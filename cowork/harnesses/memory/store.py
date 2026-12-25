@@ -20,24 +20,34 @@ from anton.core.memory.hippocampus import writer_lock_name
 from cowork.common.paths import (
     PinnedDir,
     O_NOFOLLOW,
+    O_NONBLOCK,
+    dir_atomic_write,
+    dir_fsync,
     dir_lstat,
     dir_open,
     dir_scandir,
     dir_unlink,
     opened_subdir_nofollow,
     pinned_dir,
+    cowork_home,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope, scoped_user_storage_root
+from cowork.db.session import sqlite_database_file
+from cowork.factory.memory_slot_files import slot_file_text, slot_version_bytes, version_folder
 from cowork.harnesses.memory.policy import memory_shared
-from cowork.harnesses.memory.registry import MemorySlot, SLOT_REGISTRY
+from cowork.harnesses.memory.registry import STANDARD_REGISTRY, MemorySlot, SLOT_REGISTRY, StandardSlot, VersionedSlot
 
 PROJECT_SLOTS = (MemorySlot.RULES, MemorySlot.LESSONS)
 
 # Inside a global tier, on a deployment that trusts identity headers: one
 # folder per project that tier has memory for (NestedProjectMemoryStore).
 PROJECT_TIERS_DIRNAME = "projects"
+
+# Inside the desktop's global tier: one folder per repository host, holding a
+# folder per repository path (RepositoryMemoryStore).
+REPOSITORY_TIERS_DIRNAME = "repositories"
 
 # The filesystem store name for memory, shared so every reference keys it the
 # same (scoped_user_storage_root here and remove_project_memory_tiers).
@@ -58,6 +68,30 @@ _LOCK_RETRY_SECONDS = 0.05
 
 class MemorySlotBusyError(TimeoutError):
     """A memory slot's writer lock was not free within MEMORY_SLOT_LOCK_TIMEOUT."""
+
+
+@contextmanager
+def _slot_writer(*, root: PinnedDir, name: str, wait: bool = True) -> Iterator[None]:
+    """Take Anton's writer lock for Factory's version writer.
+
+    It takes the same lock file as ``MemoryStore._writer_lock``, which
+    ``write``, ``restore_exact`` and ``delete`` use, but with no time bound:
+    ``wait=False`` fails at once, so a publication answers 503 rather than
+    waiting, and ``wait=True`` blocks for a migration.
+    """
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    descriptor = dir_open(root, writer_lock_name(name), os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("Memory slot writer lock is unavailable")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def _undo_text_mode_double_cr(text: str) -> str:
@@ -116,6 +150,10 @@ class MemoryStore:
     def _validate_slot(self, slot_id: MemorySlot) -> None:
         return
 
+    def slot_id(self, name: str) -> VersionedSlot:
+        """The slot ``name`` names in this store, for Factory's version writer. Raises ValueError for any other."""
+        return MemorySlot(name)
+
     def _filename(self, slot_id: MemorySlot | str) -> str:
         slot_id = MemorySlot(slot_id) if isinstance(slot_id, str) else slot_id
         self._validate_slot(slot_id)
@@ -151,10 +189,7 @@ class MemoryStore:
     def read(self, slot_id: MemorySlot | str) -> str:
         name = self._filename(slot_id)
         try:
-            with self._root_fd(create=False) as root:
-                sfd = dir_open(root, name, os.O_RDONLY | O_NOFOLLOW)
-                with open(sfd, encoding="utf-8", newline="") as f:
-                    raw = f.read()
+            raw = slot_file_text(self, name)
             # Universal newlines, as ``newline=None`` would have applied, with
             # the legacy \r\r\n read as one break (see _undo_text_mode_double_cr).
             return _LINE_BREAK.sub("\n", raw)
@@ -172,15 +207,36 @@ class MemoryStore:
         """
         name = self._filename(slot_id)
         try:
-            with self._root_fd(create=False) as root:
-                sfd = dir_open(root, name, os.O_RDONLY | O_NOFOLLOW)
-                # Keep valid legacy newline bytes intact for an exact
-                # compensation snapshot. ``newline=None`` would translate
-                # CRLF to LF before ``restore_exact`` can put it back.
-                with open(sfd, encoding="utf-8", newline="") as f:
-                    return True, _undo_text_mode_double_cr(f.read())
+            return True, _undo_text_mode_double_cr(slot_file_text(self, name))
         except FileNotFoundError:
             return False, ""
+
+    def read_version_bytes(self, *, slot: VersionedSlot, limit: int) -> bytes | None:
+        """Capture the exact file for versioning. Only absence means no file."""
+        return slot_version_bytes(self, self._filename(slot), limit)
+
+    @contextmanager
+    def version_writer(self, *, slot: VersionedSlot, wait: bool = False) -> Iterator[None]:
+        """Keep an Anton or Cowork writer out of Factory's compare-and-replace."""
+        name = self._filename(slot)
+        with version_folder(self, create=True) as root, _slot_writer(root=root, name=name, wait=wait):
+            yield
+
+    def publish_version_bytes(self, *, slot: VersionedSlot, body: bytes | None, create_only: bool = False) -> None:
+        """Publish the committed bytes, refusing to replace a newly occupied slot on first Save."""
+        if create_only and body is None:
+            raise ValueError("A create-only publication requires file content")
+        name = self._filename(slot)
+        with version_folder(self, create=True) as root:
+            if body is None:
+                try:
+                    dir_unlink(root, name)
+                except FileNotFoundError:
+                    pass
+                else:
+                    dir_fsync(root)
+            else:
+                dir_atomic_write(root, name, content=body, mode=0o600, create_only=create_only)
 
     def read_state(self, slot_id: MemorySlot | str) -> SlotRead:
         """Classify a slot instead of failing when it cannot be read.
@@ -367,6 +423,44 @@ class GlobalMemoryStore(MemoryStore):
         return list(SLOT_REGISTRY.keys())
 
 
+#: The folder that holds the user's standards, one file per ``StandardSlot``.
+STANDARDS_DIRNAME = "standards"
+_KNOWN_STANDARD_FILENAMES = frozenset(spec.filename for spec in STANDARD_REGISTRY.values())
+
+
+def standards_folder() -> Path:
+    """Beside the database that holds the standards' versions, as the Library's folder is: ``<Cowork home>/standards``
+    on the desktop's own store, and in the organization's own store folder on a desktop that switches
+    organizations, so a file and its history never sit in different stores. A PostgreSQL store has no
+    folder of its own, so its standards sit in ``<Cowork home>/standards``."""
+    database = sqlite_database_file(db_uri=get_app_settings().database.uri)
+    if database is None:
+        return cowork_home() / STANDARDS_DIRNAME
+    return database.parent / STANDARDS_DIRNAME
+
+
+class StandardsStore(MemoryStore):
+    """The user's standards, global only: ``standards_folder()/<kind>.md``.
+
+    The folder is Cowork's own, as the global memory tier's is, so the root is
+    trusted and only the slot file is opened without following links. Factory's
+    version writer is the only writer; it takes the same per-file writer lock a
+    memory slot's writers take.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(standards_folder())
+
+    def slot_id(self, name: str) -> StandardSlot:
+        return StandardSlot(name)
+
+    def _filename(self, slot_id: VersionedSlot | str) -> str:
+        name = STANDARD_REGISTRY[StandardSlot(slot_id)].filename
+        if name not in _KNOWN_STANDARD_FILENAMES or os.sep in name or (os.altsep and os.altsep in name):
+            raise ValueError(f"invalid standard filename: {name!r}")
+        return os.path.basename(name)
+
+
 class ProjectMemoryStore(MemoryStore):
     """The ``project`` memory scope: rules and lessons shared by everyone in the
     org who works in this project."""
@@ -413,6 +507,38 @@ class NestedProjectMemoryStore(ProjectMemoryStore):
     @contextmanager
     def _root_fd(self, *, create: bool) -> Iterator[PinnedDir]:
         # The global tier is created on first use, like the store above it.
+        if create:
+            self._global_root.mkdir(parents=True, exist_ok=True)
+        with super()._root_fd(create=create) as d:
+            yield d
+
+
+class RepositoryMemoryStore(MemoryStore):
+    """A repository tier inside a global tier: ``<global tier>/repositories/<host>/<path>/``.
+
+    It holds one slot, ``lessons``: the facts agents learned about the
+    repository, which every Cowork project that names the repository shares.
+    The walk from the global tier down is O_NOFOLLOW, as for
+    NestedProjectMemoryStore. The caller checks each name in ``parts``
+    (cowork.factory.repository_memory.repository_parts).
+    """
+
+    def __init__(self, *, global_root: Path, parts: tuple[str, ...]) -> None:
+        self._global_root = Path(global_root)
+        tail = (REPOSITORY_TIERS_DIRNAME, *parts)
+        MemoryStore.__init__(
+            self,
+            self._global_root.joinpath(*tail),
+            nofollow_base=self._global_root,
+            nofollow_tail=tail,
+        )
+
+    def _validate_slot(self, slot_id: MemorySlot) -> None:
+        if slot_id is not MemorySlot.LESSONS:
+            raise ValueError(f"{slot_id.value} is not supported for repository memory.")
+
+    @contextmanager
+    def _root_fd(self, *, create: bool) -> Iterator[PinnedDir]:
         if create:
             self._global_root.mkdir(parents=True, exist_ok=True)
         with super()._root_fd(create=create) as d:

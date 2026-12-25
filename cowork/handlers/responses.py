@@ -80,10 +80,14 @@ from cowork.models.conversation import Conversation
 from cowork.models.message import Message
 from cowork.streaming import StreamBuffer, TurnLifecycle, new_buffer, registry, sse_frame
 from cowork.streaming.answer_text import accumulate_answer_text
+from cowork.streaming.sse import sse_from_buffer
 from cowork.streaming import liveness
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, WORKER_ALIVE_PHASE, ModelWaitTicker
 from cowork.streaming.records import TerminalReason
-from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved
+from cowork.streaming.registry import RunHandle, RunIdentity, mark_question_saved, observe_collected_turn
+from cowork.factory.input_contracts import TrayInput
+from cowork.streaming.turn_observers import TurnContext as ObservedTurnContext
+from cowork.streaming.turn_observers import TurnObservation, TurnPicks
 from cowork.turnqueue.addons import ADDON_STEP, relay_addon_step
 from cowork.turnqueue.host_tools import HOST_TOOL_CALL_STEP
 from cowork.turnqueue.preview_checks import ARTIFACT_CHECK_STEP, register_remote_check
@@ -586,6 +590,10 @@ class _TurnStart:
     # Set when the conversation is a contained model-comparison side: what it
     # was set up with, read here because the side row stays in the unit.
     comparison_pin: "_ComparisonPin | None" = None
+    factory_anton: bool = False
+    # The model and effort the turn runs on as the chat saved them, which an
+    # Anton agent's observer compares with the agent's recorded pick.
+    picks: TurnPicks | None = None
 
 
 @dataclass(frozen=True)
@@ -680,6 +688,26 @@ def _conversation_for_harness(session: ScopedSession, *, conversation_id: UUID) 
     conversation = ConversationService(session).get_conversation(conversation_id)
     _ = conversation.project
     return conversation
+
+
+def _factory_anton_turn(session: ScopedSession, conversation_id: UUID, conversation: Conversation | None) -> bool:
+    """Route a local Factory chat only while its agent still owns it. A missing one cannot be adopted."""
+    from cowork.factory.anton_events import registered_anton_store
+    from cowork.factory.dialect import bound_db_uri
+
+    store = registered_anton_store()
+    if store is None or store != bound_db_uri(session.get_bind()):
+        return False
+    session.reach_factory_rows()
+    from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, requires_anton_turn
+
+    try:
+        return requires_anton_turn(session=unsafe_unscoped_session(session), conversation_id=str(conversation_id),
+                                   project_id=str(conversation.project_id) if conversation is not None else None)
+    except AntonWorkspaceUnavailable as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except AntonTooOld as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail, headers=error.headers) from None
 
 
 def _origin_kw(origin: str | None) -> dict[str, str]:
@@ -1044,6 +1072,10 @@ class ResponsesHandler:
     origin: str | None = None
     schedule_id: str | None = None
     schedule_timezone: str | None = None
+    wrap_up_attempt_id: str | None = None
+    before_start: Callable[[], Awaitable[None]] | None = None
+    tray_input: TrayInput | None = None
+    adopt_missing_conversation: bool = True
 
     def __init__(
         self,
@@ -1054,6 +1086,8 @@ class ResponsesHandler:
         ui_locale: str | None = None,
         schedule_id: str | None = None,
         schedule_timezone: str | None = None,
+        wrap_up_attempt_id: str | None = None,
+        adopt_missing_conversation: bool = True,
     ) -> None:
         self.principal = principal
         # The app's language, normalized from X-Cowork-UI-Locale
@@ -1091,6 +1125,18 @@ class ResponsesHandler:
         # The run's schedule's time zone, so the turn is told the task's
         # local date and time. Set by the scheduler only, like schedule_id.
         self.schedule_timezone = schedule_timezone
+        # The Factory Stop wrap-up whose turn this is. Set by the sidecar's
+        # own wrap-up start only (cowork.factory.anton_wrap_up), never read
+        # from the request: the turn's observers mark the turn the wrap-up's
+        # from it (TurnLifecycle.wrap_up_attempt_id), and it goes straight
+        # to the agent, whose tools write the note.
+        self.wrap_up_attempt_id = wrap_up_attempt_id
+        # Whether a request that names a conversation id no conversation has
+        # creates the conversation under that id (_read_turn_start), as the
+        # composer's first send needs. The sidecar's wrap-up start
+        # (cowork.factory.anton_wrap_up) turns it off, so a chat the person
+        # deleted refuses the start with 404 and doesn't come back.
+        self.adopt_missing_conversation = adopt_missing_conversation
         # The instant first take, started beside the gate by
         # _route_request and handed to the turn's producer if it delegates.
         self.first_take: FirstTake | None = None
@@ -1256,7 +1302,9 @@ class ResponsesHandler:
                     has_always_on_skills=start.always_on_skills,
                     has_files=has_files,
                     is_comparison_side=start.comparison_pin is not None,
+                    is_factory_anton=start.factory_anton,
                     is_pinned_schedule=self.schedule_id is not None and request.model is not None,
+                    is_wrap_up=self.wrap_up_attempt_id is not None,
                     trace_metadata=trace_metadata,
                     first_take=first_take,
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
@@ -1310,6 +1358,7 @@ class ResponsesHandler:
                         original_content=original_content,
                         question=prompt_text(start.harness_input),
                         route=route,
+                        picks=start.picks,
                     )
                 finally:
                     # The gate minted this key for a turn that now never runs.
@@ -1359,6 +1408,7 @@ class ResponsesHandler:
                                     route, text=completed.text, model=answer_binding.model,
                                     served_model=completed.served_model,
                                 ),
+                                picks=start.picks,
                             )
                         finally:
                             # Answered without the agent: no turn runs on the gate's key.
@@ -1395,7 +1445,11 @@ class ResponsesHandler:
                         remote=TurnQueueSettings().is_remote,
                     ),
                     interactive=self.interactive,
+                    harness=self.harness_name,
+                    picks=start.picks,
+                    tray_input=self.tray_input, before_start=self.before_start,
                     zdr=self.turn_zdr,
+                    wrap_up_attempt_id=self.wrap_up_attempt_id,
                 )
 
                 def delegated(buffer: StreamBuffer, metadata: dict[str, str]):
@@ -1512,6 +1566,16 @@ class ResponsesHandler:
                     zdr=self.turn_zdr,
                     brand=await self._started_turn_brand(),
                 )
+                if start.factory_anton and self.interactive and self.schedule_id is None and self.harness_name == "anton":
+                    context = ObservedTurnContext(
+                        conversation_id=str(start.conversation_id), turn_id=start.turn_id, run_id=str(uuid4()),
+                        interactive=True, harness=self.harness_name, user_id=self.scope.user_id,
+                        org_id=self.scope.org_id, picks=start.picks, wrap_up_attempt_id=self.wrap_up_attempt_id,
+                        tray_input=self.tray_input,
+                    )
+                    async with observe_collected_turn(context=context) as observation:
+                        return await self._collect(stream, start.conversation_id, request.model, original_content,
+                                                   observation=observation)
                 return await self._collect(stream, start.conversation_id, request.model, original_content)
 
     def _read_turn_start(
@@ -1546,7 +1610,10 @@ class ResponsesHandler:
             if conv_id is not None:
                 try:
                     conversation = conversation_service.get_conversation(conv_id)
-                except ValueError:
+                except ValueError as missing:
+                    if not self.adopt_missing_conversation:
+                        raise HTTPException(status_code=404, detail="Conversation not found") from missing
+                    _factory_anton_turn(session, conv_id, None)
                     # Unknown UUID — the composer allocates a conversation id
                     # up front so attachments can be uploaded against it before
                     # the first stream. Adopt it, otherwise those uploads strand
@@ -1622,6 +1689,13 @@ class ResponsesHandler:
             require_project_editor(session, conversation.project_id, refusal=VIEWER_RUN_REFUSAL)
 
         conversation_id = conversation.id
+        factory_anton = _factory_anton_turn(session, conversation_id, conversation)
+        if self.tray_input is not None and (
+            not factory_anton or conversation.harness != "anton" or conversation.project_id != request.project_id
+        ):
+            raise HTTPException(status_code=409, detail="tray_handoff_changed")
+        if factory_anton:
+            harness_name = "anton"
         side = ComparisonService(session).contained_side(conversation)
         comparison_pin = _ComparisonPin(side.model, side.reasoning_effort) if side is not None else None
         if comparison_pin is None:
@@ -1630,6 +1704,14 @@ class ResponsesHandler:
                 conversation=conversation, model=request.model, reasoning_effort=request.reasoning_effort,
                 reset=request.reset_picks,
             )
+            # The harness runs on the send's own picks: one it leaves out runs on the default,
+            # whatever the conversation saved.
+            picks = TurnPicks(model=request.model, effort=request.reasoning_effort, carried=frozenset(
+                pick for pick, value in (("model", request.model), ("reasoning_effort", request.reasoning_effort))
+                if value is not None or pick in request.reset_picks
+            ))
+        else:
+            picks = TurnPicks(model=comparison_pin.model, effort=comparison_pin.reasoning_effort)
         # turn_id: prior message count. The current user message is NOT
         # persisted yet (deferred to the producer for the streaming path), so
         # this is a stable per-conversation index for the buffer file.
@@ -1645,7 +1727,9 @@ class ResponsesHandler:
             has_attachments=bool(request.attachment_ids),
             has_disabled_connections=has_disabled_connections,
             is_comparison_side=comparison_pin is not None,
+            is_factory_anton=factory_anton,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
+            is_wrap_up=self.wrap_up_attempt_id is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
             is_computer=request.computer,
         ) is None
@@ -1677,6 +1761,8 @@ class ResponsesHandler:
             attached_files=attached_files,
             project_path=project_path,
             comparison_pin=comparison_pin,
+            factory_anton=factory_anton,
+            picks=picks,
         )
 
     async def _settle_always_on(self, start: _TurnStart, *, read_history: bool) -> _TurnStart:
@@ -1803,7 +1889,9 @@ class ResponsesHandler:
         has_always_on_skills: bool = False,
         has_files: bool = False,
         is_comparison_side: bool = False,
+        is_factory_anton: bool = False,
         is_pinned_schedule: bool = False,
+        is_wrap_up: bool = False,
         trace_metadata: dict[str, str] | None = None,
         first_take: bool = False,
         has_doc: bool = False,
@@ -1836,7 +1924,9 @@ class ResponsesHandler:
             has_attachments=has_attachments,
             has_disabled_connections=has_disabled_connections,
             is_comparison_side=is_comparison_side,
+            is_factory_anton=is_factory_anton,
             is_pinned_schedule=is_pinned_schedule,
+            is_wrap_up=is_wrap_up,
             has_doc=has_doc,
             is_computer=is_computer,
         )
@@ -2285,11 +2375,13 @@ class ResponsesHandler:
         original_content,
         question: str,
         route: RouteDecision,
+        picks: TurnPicks | None = None,
     ) -> AsyncGenerator[str, None] | Response:
         """Return the router model's direct answer without initializing Anton.
 
         `question` is the text the turn was sent with (prompt_text), which a
-        figure in the answer may repeat."""
+        figure in the answer may repeat. `picks` goes to the turn's observers
+        (TurnLifecycle.picks)."""
         # One id for the turn, not one per consumer: both halves quote it on a
         # failure. The streaming half also carries it on the turn's identity,
         # which registry.start records in the turn index on the Redis backend,
@@ -2355,7 +2447,9 @@ class ResponsesHandler:
 
         # turn_id comes from handle(): same numbering as the delegated path.
         lifecycle = TurnLifecycle(
-            identity=RunIdentity(correlation_id=corr), interactive=self.interactive, zdr=self.turn_zdr,
+            identity=RunIdentity(correlation_id=corr), interactive=self.interactive,
+            harness=self.harness_name, picks=picks, zdr=self.turn_zdr, wrap_up_attempt_id=self.wrap_up_attempt_id,
+            tray_input=self.tray_input, before_start=self.before_start,
         )
         handle = await registry.start(
             conversation_id=str(conversation_id),
@@ -5040,6 +5134,7 @@ class ResponsesHandler:
         conversation_id: UUID,
         model: str,
         original_content,
+        *, observation: TurnObservation | None = None,
     ) -> Response:
         collected_text: list[str] = []
         collected_events: list[dict] = []
@@ -5063,8 +5158,12 @@ class ResponsesHandler:
                 figure_sources = FigureSources.model_validate(data)
 
         try:
-            async for _ in self._get_harness().formatter(stream, model, event_sink, routers=await self._router_ids()):
-                pass
+            routers = await self._router_ids()
+            async for frame in self._get_harness().formatter(stream, model, event_sink, routers=routers):
+                if observation is not None:
+                    frame = self._inject_created(frame, conversation_id, observation.context.harness,
+                                                 run_id=observation.context.run_id)
+                    observation.record(type_="sse", data={"sse": frame})
         except PoolTimeoutError:
             # No database connection freed in time: the app answers 503 with
             # the wait, not a turn failure.
@@ -5438,124 +5537,3 @@ async def save_turn_compaction(
             "[responses] failed to persist history compaction",
             extra=log_context(request_id=request_id, conversation_id=conv_id),
         )
-
-
-# A card waiting on a human produces no events, so the stream can be quiet for
-# the whole question timeout. Cloudflare (proxied, in the path for every cloud
-# instance) drops quiet connections; its documented threshold covers
-# time-to-first-byte rather than mid-stream idle, so the exact mid-stream bound
-# is unpublished. 20 s is chosen to be below any plausible one — Cloudflare's
-# own published timeouts start at 100 s and no proxy in common use idles out
-# under 30 s — and sits inside the design's 15-30 s window. If a stream is ever
-# observed dropping mid-question in the cloud, the thing to measure is the
-# elapsed time between the last byte written and the disconnect, at the edge;
-# do not tune this value from a local test, where no proxy is in the path.
-SSE_KEEPALIVE_SECONDS = 20.0
-
-
-def sse_from_buffer(
-    buffer, from_seq: int = 0, *, watching: tuple[str, int] | None = None,
-) -> AsyncGenerator[str, None]:
-    """``_sse_from_buffer``. With ``watching`` (conversation id, turn id) the
-    reader also counts as watching that turn while it streams, which holds
-    back the turn's "task finished" push (cowork.streaming.watchers). Where
-    push is off nothing reads that signal, so the stream skips recording it."""
-    if watching is None or not _push_reads_watchers():
-        return _sse_from_buffer(buffer, from_seq)
-    return _watched_sse_from_buffer(buffer, from_seq, watching)
-
-
-def _push_reads_watchers() -> bool:
-    from cowork.services.push.dispatch import push_enabled
-
-    return push_enabled()
-
-
-async def _watched_sse_from_buffer(
-    buffer, from_seq: int, watching: tuple[str, int],
-) -> AsyncGenerator[str, None]:
-    from cowork.streaming import watchers
-
-    async with watchers.watch(*watching) as held:
-        # aclosing: closing this generator closes the inner one at once, so
-        # its own finally (which settles the prefetch) runs before the watch
-        # is released.
-        async with aclosing(_sse_from_buffer(buffer, from_seq, held)) as frames:
-            async for frame in frames:
-                yield frame
-
-
-async def _sse_from_buffer(buffer, from_seq: int = 0, held=None) -> AsyncGenerator[str, None]:
-    """Serialize a turn buffer to the SSE wire, replaying from ``from_seq``
-    then live-tailing. Used by both the initial POST /responses stream
-    (from_seq=0) and reconnects via GET /responses/tail. The terminal record
-    ends the stream — the harness's own response.completed/failed frame was
-    already written as a normal record. User Stop has no such frame, so its
-    terminal is turned into ``response.cancelled`` here.
-
-    Emits a comment heartbeat whenever the buffer has been quiet for
-    ``SSE_KEEPALIVE_SECONDS``, so an intermediary cannot mistake a pending
-    ask_user card for a dead connection.
-
-    Prefetch semantics: unlike a plain ``async for``, this loop keeps one
-    ``__anext__()`` in flight while the current record is being yielded, so it
-    runs one record ahead of the wire. That is safe only because
-    ``buffer.tail(from_seq)`` is replayable — if the consumer goes away and a
-    prefetched record is discarded unrendered, the client reconnects via
-    ``GET /responses/tail`` from its last rendered seq and the record is
-    replayed. Do not introduce a non-replayable source under this loop.
-    """
-    records = buffer.tail(from_seq).__aiter__()
-    pending = asyncio.ensure_future(records.__anext__())
-    try:
-        while True:
-            try:
-                rec = await asyncio.wait_for(
-                    asyncio.shield(pending), timeout=SSE_KEEPALIVE_SECONDS
-                )
-            except asyncio.TimeoutError:
-                yield ": keepalive\n\n"
-                continue
-            except StopAsyncIteration:
-                return
-            # Checked BEFORE prefetching: the terminal record ends the stream,
-            # so scheduling another __anext__() here would only be cancelled.
-            if rec.is_terminal:
-                if held is not None:
-                    held.saw_end = True
-                if rec.data.get("reason") == "cancelled":
-                    yield sse_frame("response.cancelled", {"type": "response.cancelled"})
-                return
-            pending = asyncio.ensure_future(records.__anext__())
-            sse = rec.data.get("sse")
-            if sse:
-                yield sse
-    finally:
-        # Let the cancellation actually land before closing. Task.cancel() is
-        # asynchronous, so closing immediately after it hits the underlying async
-        # generator while ag_running_async is still set, and aclose() raises
-        # "RuntimeError: aclose(): asynchronous generator is already running" —
-        # which then REPLACES the CancelledError on the real disconnect path
-        # (StreamingResponse cancels this task), leaving the iterator open.
-        pending.cancel()
-        # Narrower than suppress(BaseException) and exactly as wide as needed:
-        # asyncio.wait() returns (done, pending) *sets* and never re-raises the
-        # awaited task's exception, so nothing the prefetch did can surface
-        # here. The only reachable exception is a cancellation of the enclosing
-        # task arriving during this await — swallowing that is deliberate, so
-        # that aclose() below still runs.
-        cancelled: asyncio.CancelledError | None = None
-        try:
-            await asyncio.wait([pending])
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-        aclose = getattr(records, "aclose", None)
-        if aclose is not None:
-            await aclose()
-        # ...but do not LOSE it. Task.__step has already cleared must_cancel by
-        # the time we catch it, so on the normal-exhaustion path the generator
-        # would return cleanly, the consumer's `async for` would end normally,
-        # and the cancellation would vanish. Re-raise now that the iterator is
-        # closed.
-        if cancelled is not None:
-            raise cancelled

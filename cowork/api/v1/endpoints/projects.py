@@ -1,7 +1,7 @@
 import logging
 import os
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse
 
 from cowork.api.v1.permissions import Authenticated, AuthenticatedInOrgMode, WindowProof, require
-from cowork.db.scoped import ScopedSession, TenantScopeDep
+from cowork.db.scoped import ScopedSession, TenantScopeDep, tenant_scope_required
 from cowork.db.units import run_db, run_efs_unit
 from cowork.harnesses.memory.registry import MemorySlot
 from cowork.harnesses.memory.store import PROJECT_SLOTS, ProjectMemoryStore
@@ -44,6 +44,8 @@ from cowork.services.projects import (
     display_label,
     is_own_general,
 )
+from cowork.services.project_location import ProjectLocationRefused
+from cowork.services.project_repositories import carries_local_data, refuse_local_data_on_shared_deployments
 from cowork.services.shared_resources import (
     PROJECT,
     PROJECT_INSTRUCTIONS,
@@ -317,9 +319,11 @@ def _project_response(
             fallback_modified_at=project.modified_at,
         ),
         "capabilities": ProjectCapabilities(
-            # A rename moves the directory, which is only defined inside the
-            # projects root. A folder the user chose is theirs, not ours to move.
-            can_rename=can_change and not directory_is_external,
+            # On a single-user desktop an external Project can change its
+            # display label while its directory and lookup name stay put.
+            can_rename=can_change and (
+                not directory_is_external or (not access.session.scope.partitioned and not tenant_scope_required())
+            ),
             can_delete=can_change and not builtin,
             can_edit_instructions=not pending and access.can_edit_project_instructions(project, audience=audience),
             can_run=edits,
@@ -426,7 +430,7 @@ async def require_local_for_chosen_folder(
     loopback default inside the container. The service refuses org
     deployments outright as a second layer.
     """
-    if body.path is None:
+    if body.path is None and not any(carries_local_data(resource) for resource in body.repositories):
         return
     require_local(request)
 
@@ -458,6 +462,8 @@ def _create_project(
     claim_token = None
     project_id = uuid4() if session.scope.org_mode else None
     try:
+        for resource in body.repositories:
+            refuse_local_data_on_shared_deployments(resource)
         with ExitStack() as locks:
             try:
                 if project_id is not None:
@@ -483,6 +489,7 @@ def _create_project(
                     body.name,
                     project_id=project_id,
                     path=Path(body.path) if body.path is not None else None,
+                    repositories=body.repositories,
                 )
                 if claim is not None and claim_token is not None:
                     finalized = access.finalize_claim(
@@ -510,6 +517,13 @@ def _create_project(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except ProjectNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectLocationRefused as e:
+        from cowork.factory.project_extra_folders import refusal_headers
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(e),
+            headers=refusal_headers(code=e.code, folder=str(e.folder)),
+        )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     return _project_response(project, access)
@@ -539,6 +553,10 @@ def _update_project(
     pending_guards: list[tuple[object, str]] = []
     legacy_guards: list[object] = []
     try:
+        if not session.scope.partitioned and not tenant_scope_required() and session.get(Project, project_id) is None:
+            from cowork.coding.project_identity import resolve_project_id
+
+            project_id = resolve_project_id(session, str(project_id)) or project_id
         current = service.get_project(project_id)
         if body.name is not None and is_org_general(current):
             if body.name.strip().lower() in {current.name.lower(), display_label(current).lower()}:
@@ -796,15 +814,40 @@ async def delete_project(
     principal: Principal | None = Depends(get_principal),
     others_work: OthersWorkAction = Query("return"),
 ):
-    # Other people's work is given back before anything is taken down
-    # (ENG-4943), so their published pages stay up with their artifacts,
-    # unless the owner chose to delete it with the project.
-    if others_work == "return":
-        await run_efs_unit(
-            partial(_give_back_before_delete, project_id=project_id, principal=principal), scope=scope
-        )
-    await _take_down_published_pages(scope, project_id=project_id, principal=principal)
-    return await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
+    from cowork.coding.control_errors import StateConflict
+    from cowork.coding.project_activity import project_activity
+
+    reservation = nullcontext()
+    if not scope.partitioned and not tenant_scope_required():
+        reservation = project_activity(str(project_id), deleting=True)
+    try:
+        with reservation:
+            # Return other people's work before taking down the pages that will be deleted.
+            if others_work == "return":
+                await run_efs_unit(
+                    partial(_give_back_before_delete, project_id=project_id, principal=principal), scope=scope
+                )
+            await _take_down_published_pages(scope, project_id=project_id, principal=principal)
+            await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
+    except StateConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    _publish_deleted_coordinator()
+
+
+def _publish_deleted_coordinator() -> None:
+    """Have the desktop read its agents again: the deleted project's coordinator is off its Agents list, and the Stop
+    batch owes its end (``cowork.factory.deleted_projects``). The project is gone by now, so a failure here leaves the
+    delete as it was, and the desktop finds both at its next read."""
+    from cowork.dev_setup import local_factory_store
+    from cowork.factory.notifier import notifier_for
+
+    try:
+        db_uri = local_factory_store()
+        if db_uri is not None:
+            notifier_for(db_uri=db_uri).publish_state_change()
+    except Exception as error:  # noqa: BLE001 - the delete has committed.
+        logger.warning("Could not publish a project's delete to the Factory windows",
+                       extra={"error_type": type(error).__name__})
 
 
 ORG_GENERAL_IMMUTABLE = "The General project is immutable"
@@ -889,6 +932,18 @@ _TAKE_DOWN_FAILED = (
 )
 
 
+def _refuse_project_with_code_tasks(session: ScopedSession, project_id: UUID) -> None:
+    if session.scope.partitioned or tenant_scope_required():
+        return
+    from cowork.coding.service import desktop_project_has_tasks
+
+    if desktop_project_has_tasks(str(project_id), session):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Remove this project's coding tasks before deleting the project.",
+        )
+
+
 def _take_down_plan(session: ScopedSession, *, project_id: UUID, principal: Principal | None):
     """The roots of a project its delete takes published pages down from,
     once the caller may delete it: the checks `_delete_project` makes before
@@ -910,6 +965,7 @@ def _take_down_plan(session: ScopedSession, *, project_id: UUID, principal: Prin
                 project,
                 detail="Only the project creator or an organization admin can delete this project",
             )
+        _refuse_project_with_code_tasks(session, project_id)
         service._refuse_while_others_use(project_id)
         if not _delete_removes_folder(service, project):
             return None
@@ -1042,6 +1098,7 @@ def _delete_project(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="The General project is immutable",
                 )
+            _refuse_project_with_code_tasks(session, project_id)
             if not service.delete_project(project_id):
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,

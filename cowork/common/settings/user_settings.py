@@ -7,7 +7,7 @@ from collections.abc import Collection
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
-from typing import TYPE_CHECKING, Annotated, Any, Callable, NamedTuple, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, NamedTuple, get_args
 
 if TYPE_CHECKING:
     from cowork.db.scoped import TenantScope
@@ -772,6 +772,9 @@ class UserSettings(Settings):
         title="Auto Pin",
         description="Automatically pin important items.",
     )
+    factory_branch_prefix: str | None = Field(default=None, title="Branch Prefix", description="The Factory's branch prefix: null until filled once, empty when the person cleared it.")
+    factory_suggest_picks: bool = Field(default=True, title="Suggest each agent's picks", description="The Factory opens a next-agent ask on the picks the agent that hands off suggests, and a plan ask on the effort and Ultracode its plan suggests.")
+    factory_new_work_item_mode: Literal["manual", "auto"] = Field(default="manual", title="Mode for new work items", description="The mode a Factory work item started with no kind of work starts in, unless its project's Start box kept a Mode pick.")
     show_dots: bool = Field(
         default=True,
         title="Show Dots",
@@ -963,10 +966,11 @@ class UserSettings(Settings):
         title="Enable Claude Code in the Harness Picker",
         description="Offer Claude Code as a per-task harness choice in Coding Mode.",
     )
+    # A mode someone picked is a stored row; with no row, the default applies.
     memory_mode: Annotated[str, PINNED] = Field(
         default="autopilot",
         title="Memory Mode",
-        description="How memory is managed (autopilot or manual).",
+        description="How memory is managed: autopilot, copilot or off.",
     )
     episodic_memory: Annotated[bool, PINNED] = Field(
         default=True,
@@ -1779,14 +1783,27 @@ class UserSettings(Settings):
         """
         if get_app_settings().tenancy_mode == "org":
             return True
+        return any(self._role_on_mindshub(p) for p in self._anton_role_providers())
+
+    def _anton_role_providers(self) -> tuple[Provider, Provider, Provider]:
+        """The providers of the three roles an Anton turn calls a model in (planning, coding, and routing and
+        summarization), as its LLM client resolves them (``build_llm_client``)."""
+        return self.resolved_planning_provider, self.resolved_coding_provider, self.resolved_router_provider
+
+    def _role_on_mindshub(self, provider: Provider) -> bool:
+        """Whether a role on ``provider`` calls MindsHub: MindsHub itself, or an OpenAI-compatible endpoint on a
+        MindsHub host."""
         from cowork.services.providers import is_minds_host
 
-        for p in (self.resolved_planning_provider, self.resolved_coding_provider, self.resolved_router_provider):
-            if p is Provider.MINDS_CLOUD:
-                return True
-            if p is Provider.OPENAI_COMPATIBLE and is_minds_host(self.openai_base_url):
-                return True
-        return False
+        return provider is Provider.MINDS_CLOUD or (
+            provider is Provider.OPENAI_COMPATIBLE and is_minds_host(self.openai_base_url)
+        )
+
+    @property
+    def anton_on_mindshub(self) -> bool:
+        """Whether an Anton turn runs on MindsHub alone: each of its roles calls MindsHub. A role on the person's
+        own provider key puts that role's calls on the key. Org mode resolves every role to MindsHub."""
+        return all(self._role_on_mindshub(p) for p in self._anton_role_providers())
 
     @property
     def resolved_gate_model(self) -> str | None:
@@ -1979,6 +1996,13 @@ def use_settings_scope(scope: "TenantScope"):
         yield
     finally:
         _current_scope.reset(token)
+
+
+def bind_settings_scope(scope: "TenantScope") -> None:
+    """``use_settings_scope`` for the rest of the request, from a coroutine
+    dependency: the route runs in its context, and so do the threads the route
+    starts with ``asyncio.to_thread``. No other request shares that context."""
+    _current_scope.set(scope)
 
 
 def current_settings_scope() -> "TenantScope | None":

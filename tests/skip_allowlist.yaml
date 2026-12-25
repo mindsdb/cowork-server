@@ -30,3 +30,101 @@
     fact about the deployment's speed, not a defect. It also skips in every CI
     run: it needs two pods reached directly, and CI has no path to a pod, so
     it runs only by hand.
+
+- test: tests/factory/test_repository_facts.py::test_evidence_must_keep_its_own_exit_code
+  reason: >-
+    A case of the matrix, not a missing prerequisite. Codex cites only the
+    command, so the cases that cite a tool_use_id skip for codex_engine. The
+    factory-postgres job runs this file with COWORK_REQUIRE_SERVICES on.
+
+- test: tests/factory/test_ask_hunks.py::test_windows_workspace_file_read_and_outside_refusal
+  reason: >-
+    Windows only. The factory-postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[a-folder-on-another-volume]
+  reason: >-
+    It needs COWORK_TEST_OTHER_VOLUME, a writable folder on a second volume,
+    and the factory-postgres job's runner has one disk.
+
+- test: tests/factory/test_anton_events.py::test_paired_observer_stays_with_the_producing_task_after_a_coordinator_turn
+  reason: >-
+    It needs anton.core.llm.call_usage, which the anton-agent release uv.lock
+    pins doesn't ship yet; the test imports it with importorskip.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[another-projects-folder-in-another-case]
+  reason: >-
+    macOS only: it needs a case-insensitive volume, as APFS is. The factory-
+    postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[this-projects-own-folder-another-projects-folder-in-another-case]
+  reason: >-
+    macOS only: it needs a case-insensitive volume, as APFS is. The factory-
+    postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[the-data-folder-in-another-case]
+  reason: >-
+    macOS only: it needs a case-insensitive volume, as APFS is. The factory-
+    postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[a-different-file-at-that-path-in-another-case]
+  reason: >-
+    macOS only: it needs a case-insensitive volume, as APFS is. The factory-
+    postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[look-after-a-case-only-rename-of-the-folder]
+  reason: >-
+    macOS only: it needs a case-insensitive volume, as APFS is. The factory-
+    postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[a-folder-named-with-an-accent-picked-in-nfd]
+  reason: >-
+    macOS only: it needs a volume that opens a name in NFC and in NFD as one,
+    as APFS does. The factory-postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_each_row_gets_what_it_must[the-notes-by-macos-var-spelling]
+  reason: >-
+    macOS only: it reads /var, a link to /private/var. The factory-postgres job
+    runs on Linux.
+
+- test: tests/factory/test_library_folder_both_ways.py::test_the_macos_row_gets_what_it_must
+  reason: >-
+    macOS only: it reads the pkg's system provision folder. The factory-
+    postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder.py::test_a_save_of_the_pkg_s_system_provision_folder_is_refused_and_changes_nothing
+  reason: >-
+    macOS only: it reads the pkg's system provision folder. The factory-
+    postgres job runs on Linux.
+
+- test: tests/factory/test_library_folder.py::test_a_project_never_adopts_a_folder_inside_a_library_folder_spelled_in_another_case
+  reason: >-
+    macOS only: APFS opens a name in another case. The factory-postgres job
+    runs on Linux.
+
+- test: tests/factory/test_library_folder.py::test_a_save_of_the_folder_the_project_has_spelled_another_way_on_apfs_answers_the_setting
+  reason: >-
+    macOS only: APFS opens a name in another case or Unicode normalization. The
+    factory-postgres job runs on Linux.
+
+- test: tests/factory/test_library_memory_folder.py::test_a_memory_folder_by_the_data_volumes_path_into_a_library_folder_is_refused
+  reason: >-
+    macOS only: its Data volume opens a folder by a path of its own. The
+    factory-postgres job runs on Linux.
+
+- test: tests/factory/test_library_memory_folder.py::test_a_save_of_the_data_volumes_path_to_the_notes_that_hold_a_memory_folder_is_refused
+  reason: >-
+    macOS only: its Data volume opens a folder by a path of its own. The
+    factory-postgres job runs on Linux.
+
+- test: tests/factory/test_library_own_folder_delete.py::test_a_put_back_keeps_the_spelling_the_person_gave_the_file
+  reason: >-
+    macOS only: it needs a folder that opens a name in another case. The
+    factory-postgres job runs on Linux.
+
+- test: tests/factory/test_library_versions.py::test_a_save_to_a_locked_file_is_409_and_adds_no_version
+  reason: >-
+    macOS only: it sets BSD file flags. The factory-postgres job runs on Linux.
+
+- test: tests/factory/test_library_versions.py::test_a_save_into_an_append_only_folder_is_409_and_leaves_no_temporary_file
+  reason: >-
+    macOS only: it sets BSD file flags. The factory-postgres job runs on Linux.

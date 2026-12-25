@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,7 +26,9 @@ from cowork.managed import (
     reads_shared_registry,
 )
 from cowork.services.connectors.identity import (
+    GITHUB_PR_REFUSAL_FIELD,
     derive_connection_name,
+    preserve_github_pr_refusal,
     resolve_keep_sentinels,
     resolve_unique_slug,
     secure_keys_for,
@@ -309,6 +312,8 @@ def persist_connection(
         vault = vault_for_scope(scope)
 
     cred = dict(credentials)
+    if connector_id == "github":
+        cred.pop(GITHUB_PR_REFUSAL_FIELD, None)
     label = str(
         label or cred.pop("label", "") or cred.pop("_label", "") or ""
     ).strip()
@@ -327,7 +332,9 @@ def persist_connection(
     # new connection can't race anything since nothing else references it
     # yet), and an unlocked interleaving with one of those would silently
     # revert whichever side saves first.
-    with lock_for(vault_root=own_vault_root(scope), engine=connector_id, name=base_slug):
+    root = own_vault_root(scope)
+    with ExitStack() as locks:
+        locks.enter_context(lock_for(vault_root=root, engine=connector_id, name=base_slug))
         # Resolve modify-flow "keep" sentinels against the record being
         # updated, so an unchanged secret keeps its stored value instead of
         # persisting the literal sentinel.
@@ -353,6 +360,9 @@ def persist_connection(
             slug = base_slug  # an edit targets the named connection — update in place
         else:
             slug = resolve_unique_slug(vault, connector_id, base_slug, payload, secure_keys)
+            if slug != base_slug:
+                # This save can replace an existing suffixed record while its request is in flight.
+                locks.enter_context(lock_for(vault_root=root, engine=connector_id, name=slug))
         # Carry an existing label forward when this save didn't set one (a full save
         # overwrites the record), so editing other fields doesn't drop the label.
         # Same reasoning applies to _picked_files (Google Picker grants) below — a
@@ -399,6 +409,8 @@ def persist_connection(
             # on every downstream reader defaulting it the same way).
             prior = (existing.get("fields") or {}).get(key) if existing is not None else None
             payload.setdefault(key, prior if prior is not None else value)
+        if connector_id == "github":
+            preserve_github_pr_refusal(existing_fields, payload)
         vault.save(connector_id, slug, payload, secure_keys=secure_keys)
         return slug
 

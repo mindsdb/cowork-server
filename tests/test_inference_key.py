@@ -458,18 +458,14 @@ class TestRoute:
         assert response.status_code == 200
         assert response.json() == {"value": ""}
 
-    def test_a_mint_in_flight_during_a_manual_key_swap_is_not_kept(self, http):
-        from cowork.api.v1.endpoints.runtime_credential import (
-            MindsCredentialBody,
-            put_minds_credential,
-        )
-
+    def test_a_mint_in_flight_during_a_manual_key_swap_is_not_kept(self, http, client):
         class SwapOnInstall(dict):
             # The swap lands after the pre-install check passed and before the key is held,
             # so only the post-install check can catch it.
             def __setitem__(self, instance_id, key):
                 super().__setitem__(instance_id, key)
-                put_minds_credential(MindsCredentialBody(value="mdb_manual"))
+                response = client.put("/api/v1/runtime-credential/minds", json={"value": "mdb_manual"})
+                assert response.status_code == 200
 
         with patch.object(inference_key, "_installed", SwapOnInstall()):
             inference_key.refresh_inference_key("jwt", ORG_A)
@@ -611,12 +607,14 @@ class TestTimeBudget:
     def test_a_slow_response_is_cut_off_at_the_budget(self, http, monkeypatch):
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.2)
         released = threading.Event()
-        http.post.side_effect = lambda *a, **k: released.wait(2) and MagicMock(is_success=False, is_server_error=False)
+        # A response far past both the budget and the limit, so a slow runner stays under the limit
+        # while a broken cut-off still fails it.
+        http.post.side_effect = lambda *a, **k: released.wait(10) and MagicMock(is_success=False, is_server_error=False)
 
         started = time.monotonic()
         inference_key.refresh_inference_key("jwt", ORG_A)
 
-        assert time.monotonic() - started < 1
+        assert time.monotonic() - started < 5
         assert runtime_credential.get_inference_key() is None
         http.schedule_retry.assert_called_once()
         released.set()

@@ -11,13 +11,21 @@ from datetime import timedelta
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import Path as PathParam
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BeforeValidator
 from sqlmodel import Session
 
 from cowork import capability_tokens
+from cowork.api.v1.endpoints import coding_anthropic
 from cowork.api.v1.endpoints.guards import refuse_code_mode_in_sandbox
-from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.api.v1.permissions import (
+    LoopbackDesktopOnly,
+    SingleUserOnly,
+    WindowProof,
+    require,
+)
 from cowork.coding.connector_capabilities import (
     ConnectorCapability,
     ConnectorCapabilityIssueRequest,
@@ -25,11 +33,17 @@ from cowork.coding.connector_capabilities import (
 from cowork.coding.contracts import (
     ApprovalRequest,
     BranchRequest,
+    CancelTurnRequest,
+    CodingSession,
     CommitRequest,
     DeliveryAutomationClaim,
     DeliveryAutomationClaimRequest,
     DeliveryAutomationPolicy,
     EventPage,
+    GitIdentity,
+    GitIdentityRequest,
+    InitializeGitRequest,
+    ModeTurnRequest,
     QueueRunRequest,
     RenameSessionRequest,
     SessionCreateRequest,
@@ -47,22 +61,20 @@ from cowork.coding.contracts import (
     TerminalTabPage,
     TerminalTabState,
     TurnRequest,
-    GitIdentity,
-    GitIdentityRequest,
-    InitializeGitRequest,
+    WorkspaceCleanupStatus,
     WorkspaceModeOptions,
     WorkspaceReasonCode,
     WorkspaceUsagePage,
-    WorkspaceCleanupStatus,
 )
 from cowork.coding.control_errors import (
+    EngineRecordsDeleted,
     ModelDiscoveryAuthenticationError,
     ModelDiscoveryUnavailableError,
+    StaleProjectSettings,
     StateConflict,
+    UnconfirmedCancellation,
     WaitStopped,
 )
-from cowork.coding.contracts import ModeTurnRequest
-from cowork.coding.questions import QuestionResponse
 from cowork.coding.control_models import TaskResourceScope
 from cowork.coding.delivery_automation import DeliveryAutomationService
 from cowork.coding.engines.base import EngineCredentials
@@ -79,8 +91,11 @@ from cowork.coding.inference_proxy import (
     proxy_inference,
 )
 from cowork.coding.integrations import DeveloperIntegrationService
-from cowork.coding.repository_discovery import GitHubRepositoryPage
 from cowork.coding.project_models import (
+    CLONE_ID_MAX_LENGTH,
+    CLONE_ID_PATTERN,
+    ApplyReviewRequest,
+    CloneStop,
     DraftPullRequestRequest,
     PlaybookConfigureRequest,
     PlaybookItemsRequest,
@@ -91,10 +106,11 @@ from cowork.coding.project_models import (
     ProjectCreateRequest,
     ProjectFolder,
     ProjectPage,
+    ProjectResource,
     ProjectUpdateRequest,
     PublishRequest,
     PullRequestActionRequest,
-    ApplyReviewRequest,
+    RepositoryClone,
     ReviewFileActionRequest,
     SourceActionRequest,
     SourceContextRequest,
@@ -102,22 +118,31 @@ from cowork.coding.project_models import (
     canonical_model_id,
     refuse_router_model,
 )
+from cowork.coding.project_service import stop_clone
+from cowork.coding.questions import QuestionResponse
 from cowork.coding.reasoning import advertised_levels, check_reasoning_effort
-from cowork.coding.repository_setup import RepositorySetupService
 from cowork.coding.redaction import redact_text
+from cowork.coding.repository_discovery import GitHubRepositoryPage
+from cowork.coding.repository_setup import RepositorySetupService
 from cowork.coding.runtime_protocol import (
     ComputerUpdateRequest,
     RegistrationTokenResponse,
 )
 from cowork.coding.service import CodingService, get_coding_service
+from cowork.coding.session_factory import FactoryTaskWorkspace
 from cowork.coding.shells import shell_inventory
+from cowork.coding.skill_folder import TeamSkillFolders
+from cowork.coding.skill_folder_contract import SkillFolderRefused
 from cowork.coding.skill_models import (
     SkillLibraryDocument,
     SkillLibraryPage,
     SkillLibrarySource,
     SkillSourceAssignmentsRequest,
     SkillSourceCreateRequest,
+    SkillSourceFolderStatus,
     SkillSourceItemsRequest,
+    TeamSkillFolderDocument,
+    TeamSkillFolderWrite,
 )
 from cowork.coding.workspace import GitIdentityMissingError, WorkspaceError
 from cowork.coding.workspace_models import (
@@ -126,9 +151,16 @@ from cowork.coding.workspace_models import (
     WorkspaceResourcePage,
     WorkspaceSearchPage,
 )
-from cowork.common.settings.user_settings import Provider, inference_api_key_str, mindshub_url_configured
+from cowork.common.settings.user_settings import (
+    Provider,
+    inference_api_key_str,
+    mindshub_url_configured,
+)
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
+from cowork.factory.engine_mcp import with_factory_ownership
+from cowork.factory.engine_plan_go import reconcile_writer_now
+from cowork.factory.prompt_origins import allow_engine_input
 from cowork.services.mindshub_zdr import self_hosted_auth_host_unchosen, zdr_org_id
 from cowork.services.providers import cached_minds_models, router_model_ids
 from cowork.services.settings import SettingService
@@ -143,13 +175,19 @@ from cowork.services.skills import CodeSkillService
 #
 # Every write route also declares WindowProof at the route, so agent code
 # holding the bearer token can't start, steer or deliver a task for the
-# person. Only the inference proxy doesn't: Codex calls it with its session's
-# inference token. tests/test_window_proof_pin.py walks every Code mode write
-# route and fails on one that neither declares WindowProof nor names its
-# caller there.
+# person. Only the inference routes don't: Codex calls its inference proxy with
+# its session's inference token, and a Claude tab calls the two Messages routes
+# in coding_anthropic with the token minted for that tab.
+# tests/test_window_proof_pin.py walks every Code mode write route and fails on
+# one that neither declares WindowProof nor names its caller there.
 router = APIRouter(
-    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(refuse_code_mode_in_sandbox)]
+    dependencies=[
+        Depends(require(LoopbackDesktopOnly)),
+        Depends(refuse_code_mode_in_sandbox),
+        Depends(require(SingleUserOnly)),
+    ]
 )
+router.include_router(coding_anthropic.router, prefix="/anthropic")
 logger = logging.getLogger(__name__)
 
 # The longest a stream waits for new output before it sends a keep-alive.
@@ -194,6 +232,11 @@ def _credentials(settings, scope: TenantScope) -> EngineCredentials:
     )
 
 
+def engine_credentials(settings, scope: TenantScope) -> EngineCredentials:
+    """The credentials a Code turn runs with, for a turn the Factory starts itself."""
+    return _credentials(settings, scope)
+
+
 def _model_levels(settings):
     """The cached MindsHub listing, fetched with the key turns bill with."""
     return cached_minds_models(
@@ -229,6 +272,15 @@ def list_github_repositories(
 
 
 def _http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, SkillFolderRefused):
+        # A Git read's refusal carries what Git printed, which is redacted as a WorkspaceError's message is.
+        return HTTPException(
+            status_code=exc.status,
+            detail=redact_text(str(exc))[:4_000],
+            headers={"X-MindsHub-Error-Code": exc.refusal.value},
+        )
+    if isinstance(exc, UnconfirmedCancellation):
+        return HTTPException(status_code=502, detail="The engine cancellation could not be confirmed")
     if isinstance(exc, KeyError):
         return HTTPException(status_code=404, detail=str(exc).strip("'"))
     if isinstance(exc, ModelDiscoveryAuthenticationError):
@@ -243,7 +295,7 @@ def _http_error(exc: Exception) -> HTTPException:
             detail=str(exc),
             headers={"X-MindsHub-Error-Code": exc.code},
         )
-    if isinstance(exc, GitIdentityMissingError):
+    if isinstance(exc, (GitIdentityMissingError, EngineRecordsDeleted, StaleProjectSettings)):
         return HTTPException(
             status_code=409,
             detail=str(exc),
@@ -276,7 +328,7 @@ def _call[Result](operation: Callable[..., Result], *args, **kwargs) -> Result:
     try:
         return operation(*args, **kwargs)
     except Exception as exc:
-        if not isinstance(exc, (KeyError, ValueError, WorkspaceError, RuntimeError)):
+        if not isinstance(exc, (KeyError, ValueError, WorkspaceError, RuntimeError, SkillFolderRefused)):
             logger.exception(
                 "Unexpected coding operation failure in %s",
                 getattr(operation, "__qualname__", type(operation).__name__),
@@ -287,8 +339,11 @@ def _call[Result](operation: Callable[..., Result], *args, **kwargs) -> Result:
 def _require_inference_client(request: Request) -> None:
     """Admit only a live Code mode engine session: the bearer must be an
     ``inference`` capability token (cowork.capability_tokens) that
-    RuntimeManager.open_locked minted and has not revoked. The bearer
-    middleware exempts these routes, so this is their whole credential check."""
+    RuntimeManager.open_locked minted and has not revoked. For a Factory
+    engine, the desktop middleware also binds the capability to this store."""
+    scoped = getattr(request.state, "capability", None)
+    if scoped is not None and scoped.purpose == "inference" and scoped.scope and scoped.scope.harness == "codex_engine":
+        return
     scheme, _, credential = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or capability_tokens.verify(token=credential, purpose="inference") is None:
         raise HTTPException(status_code=401, detail="invalid inference client")
@@ -444,6 +499,35 @@ def code_skill_document(
     return _call(_service().skill_library.document, CodeSkillService(scope), item_id, path)
 
 
+@router.get("/skills/library/folder", response_model=TeamSkillFolderDocument)
+def code_team_skill_folder(
+    item_id: str = Query(alias="itemId", min_length=1, max_length=2_000),
+    path: str | None = Query(default=None, max_length=2_000),
+):
+    """One file of a team skill from a folder source, read from the source's own folder rather than its clone."""
+    folders = TeamSkillFolders(_service().skill_library)
+    # A closure, not a `path=` keyword: _call passes its keywords to every operation it is given, and the query's
+    # path would then read as reaching the review actions' own `path` parameter.
+    return _call(lambda: folders.read(item_id, path=path))
+
+
+@router.put(
+    "/skills/library/folder",
+    response_model=TeamSkillFolderDocument,
+    dependencies=[Depends(require(WindowProof))],
+)
+def write_code_team_skill_folder(body: TeamSkillFolderWrite):
+    """Save one listed file of a team skill in its folder source's own folder. Agents keep the applied revision
+    until the edit is committed on the source's branch and the source is refreshed and applied."""
+    return _call(TeamSkillFolders(_service().skill_library).write, body)
+
+
+@router.get("/skills/sources/{source_id}/folder", response_model=SkillSourceFolderStatus)
+def code_skill_source_folder(source_id: str):
+    """A folder source's own folder: its branch, uncommitted edits under its team skills, and unapplied commits."""
+    return _call(TeamSkillFolders(_service().skill_library).status, source_id)
+
+
 @router.post("/skills/sources", response_model=SkillLibrarySource, dependencies=[Depends(require(WindowProof))])
 def add_code_skill_source(body: SkillSourceCreateRequest):
     return _call(_service().skill_library.add, body.repository, body.branch, body.name)
@@ -527,6 +611,18 @@ def get_code_project(project_id: str):
     return _call(_service().projects.get, project_id)
 
 
+@router.get("/projects/legacy/{project_id}")
+def resolve_legacy_code_project(project_id: str):
+    return {"id": _call(_service().project_store.resolve_legacy_id, project_id)}
+
+
+@router.post("/projects/import-notice/consume", dependencies=[Depends(require(WindowProof))])
+def consume_code_project_import_notice():
+    from cowork.coding.project_import import consume_import_notice
+
+    return {"count": consume_import_notice()}
+
+
 @router.patch("/projects/{project_id}", dependencies=[Depends(require(WindowProof))])
 def update_code_project(project_id: str, body: ProjectUpdateRequest, session: SessionDep, scope: ScopeDep):
     if body.default_model:
@@ -551,6 +647,41 @@ def inspect_code_project_folders(project_id: str):
 @router.post("/project-resources/inspect", dependencies=[Depends(require(WindowProof))])
 def inspect_local_project_resource(body: ProjectFolder):
     return _call(_service().projects.resolve_local_resource, body)
+
+
+@router.post(
+    "/project-resources/clone",
+    response_model=ProjectResource,
+    dependencies=[Depends(require(WindowProof))],
+)
+def clone_project_resource(body: RepositoryClone, integrations: IntegrationsDep):
+    """Clone a repository the user named into a new folder inside the one they
+    picked, and answer the checkout's row. A repository picked from a GitHub
+    account clones through that account, whether or not a Project holds it.
+    For a typed URL, Git uses the person's own sign-in. When the new folder is
+    already a checkout of the same repository, the route answers its row, and
+    ``update_existing`` first fast-forwards its default branch from
+    ``origin`` (CodeProjectService._update_checkout)."""
+    credentials = None
+    if body.connector_name:
+        credentials = _call(
+            integrations.git_clone_credentials, repository_url=body.source_url, connection_name=body.connector_name,
+        )
+    return _call(_service().projects.clone_repository, request=body, credentials=credentials)
+
+
+@router.post(
+    "/project-resources/clone/{clone_id}/stop",
+    response_model=CloneStop,
+    dependencies=[Depends(require(WindowProof))],
+)
+def stop_project_resource_clone(
+    clone_id: Annotated[str, PathParam(min_length=1, max_length=CLONE_ID_MAX_LENGTH, pattern=CLONE_ID_PATTERN)],
+):
+    """Stop a clone the window started. ``stopped`` says whether one with that
+    id was running. A stopped clone's own request answers 409 with
+    ``Stopped cloning <name>.`` and leaves no folder."""
+    return CloneStop(stopped=stop_clone(clone_id=clone_id))
 
 
 @router.get("/projects/{project_id}/repository-status")
@@ -661,27 +792,44 @@ def search_code_project_work(project_id: str, body: WorkItemSearchRequest, integ
 
 @router.get("/sessions", response_model=SessionPage)
 def list_sessions(include_archived: bool = Query(default=False, alias="includeArchived")):
-    return _service().list_sessions(include_archived)
+    service = _service()
+    page = service.list_sessions(include_archived)
+    return SessionPage(items=with_factory_ownership(db_uri=service.factory_db_uri, tasks=page.items))
+
+
+def _inherit_null_code_picks(value: object) -> object:
+    """Existing Code clients send null and omission interchangeably for Project defaults."""
+    if isinstance(value, dict):
+        return {key: field for key, field in value.items() if field is not None or key not in ("model", "reasoning_effort")}
+    return value
 
 
 @router.post("/sessions", dependencies=[Depends(require(WindowProof))])
-def create_session(body: SessionCreateRequest, session: SessionDep, scope: ScopeDep):
-    settings = _settings(session, scope)
-    return _call(
-        _service().create_session,
+def create_session(
+    body: Annotated[SessionCreateRequest, BeforeValidator(_inherit_null_code_picks)], session: SessionDep, scope: ScopeDep,
+):
+    return _call(create_coding_task, body=body, settings=_settings(session, scope), scope=scope, service=_service())
+
+
+def create_coding_task(*, body: SessionCreateRequest, settings, scope: TenantScope, service: CodingService,
+                       factory_workspace: FactoryTaskWorkspace | None = None) -> CodingSession:
+    return service.create_session(
         body,
         _credentials(settings, scope),
         default_engine=settings.coding_agent_engine,
         default_model=settings.coding_agent_model,
         code_skills=CodeSkillService(scope),
         model_levels=_model_levels(settings),
+        **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
         routers=_routers(settings, scope),
     )
 
 
 @router.get("/sessions/{session_id}")
 def get_session(session_id: str):
-    return _call(_service().get_session, session_id)
+    service = _service()
+    task = _call(service.get_session, session_id)
+    return with_factory_ownership(db_uri=service.factory_db_uri, tasks=[task])[0]
 
 
 @router.get("/sessions/{session_id}/workspace/files")
@@ -892,20 +1040,29 @@ async def stream_events(request: Request, session_id: str, after: int = Query(de
     return StreamingResponse(generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+def _submitted_input(*, body: TurnRequest, request: Request, session_id: str) -> dict:
+    if body.factory_input is None:
+        return {}
+    return {"factory_input": allow_engine_input(request=request, session_id=session_id, prompt=body.prompt,
+                                                 spans=body.factory_input.spans)}
+
+
 @router.post("/sessions/{session_id}/turns", dependencies=[Depends(require(WindowProof))])
-def submit_turn(session_id: str, body: TurnRequest, session: SessionDep, scope: ScopeDep):
+def submit_turn(session_id: str, body: TurnRequest, session: SessionDep, scope: ScopeDep, request: Request):
     return _call(
         _service().submit_turn,
         session_id,
         body.prompt,
         _credentials(_settings(session, scope), scope),
         body.attachments,
+        **_submitted_input(body=body, request=request, session_id=session_id),
     )
 
 
 @router.post("/sessions/{session_id}/steer", dependencies=[Depends(require(WindowProof))])
-def steer(session_id: str, body: TurnRequest):
-    return _call(_service().steer, session_id, body.prompt, body.attachments)
+def steer(session_id: str, body: TurnRequest, request: Request):
+    return _call(_service().steer, session_id, body.prompt, body.attachments,
+                 **_submitted_input(body=body, request=request, session_id=session_id))
 
 
 @router.post("/sessions/{session_id}/mode-turns", dependencies=[Depends(require(WindowProof))])
@@ -914,8 +1071,9 @@ def submit_mode_turn(session_id: str, body: ModeTurnRequest, session: SessionDep
 
 
 @router.post("/sessions/{session_id}/queue", dependencies=[Depends(require(WindowProof))])
-def queue_turn(session_id: str, body: TurnRequest):
-    return _call(_service().queue_turn, session_id, body.prompt, body.attachments)
+def queue_turn(session_id: str, body: TurnRequest, request: Request):
+    return _call(_service().queue_turn, session_id, body.prompt, body.attachments,
+                 **_submitted_input(body=body, request=request, session_id=session_id))
 
 
 @router.delete("/sessions/{session_id}/queue/{instruction_id}", dependencies=[Depends(require(WindowProof))])
@@ -945,8 +1103,33 @@ def run_next_queued(
 
 
 @router.post("/sessions/{session_id}/cancel", dependencies=[Depends(require(WindowProof))])
-def cancel(session_id: str):
-    return _call(_service().cancel, session_id)
+def cancel(session_id: str, background: BackgroundTasks, body: CancelTurnRequest | None = None):
+    service = _service()
+    if body is None:
+        return _call(service.cancel, session_id).session
+    try:
+        stopped = _call(service.cancel, session_id, expected_turn_id=body.expected_turn_id)
+    except HTTPException as refused:
+        unconfirmed = refused.__cause__
+        if not isinstance(unconfirmed, UnconfirmedCancellation):
+            raise
+        _reconcile_writer_after_stop(background, service, session_id,
+                                     turn_ended_under_stop=unconfirmed.turn_ended_under_stop)
+        # FastAPI runs no background task for a raised HTTPException, so the 502 goes out as a response that runs it,
+        # with the body FastAPI's handler gives that exception.
+        return JSONResponse(status_code=refused.status_code, content={"detail": refused.detail})
+    _reconcile_writer_after_stop(background, service, session_id, turn_ended_under_stop=stopped.turn_ended_under_stop)
+    return stopped.session
+
+
+def _reconcile_writer_after_stop(
+    background: BackgroundTasks, service: CodingService, session_id: str, *, turn_ended_under_stop: bool,
+) -> None:
+    """Reconcile a Factory writer after a Stop's response, whether the engine confirmed the Stop or not."""
+    if turn_ended_under_stop and service.factory_db_uri is not None:
+        # The Stop's reservation refused the mode change a Factory writer's turn end makes. Hold its revised plan, or
+        # send the build turn its go made due, after the response, since that closes and reopens the engine.
+        background.add_task(reconcile_writer_now, db_uri=service.factory_db_uri, session_id=session_id)
 
 
 @router.post("/sessions/{session_id}/questions/{question_id}", dependencies=[Depends(require(WindowProof))])

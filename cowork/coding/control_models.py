@@ -156,6 +156,8 @@ class CodeTask(BaseModel):
     # project can evolve independently without silently broadening an existing
     # task or changing the repositories used by a recovered run.
     execution_project: CodeProject | None = None
+    # Forks inherit the parent's frozen resource IDs, including pre-import IDs.
+    execution_project_saved_at: datetime | None = None
     repository_setup: TaskRepositorySetup | None = None
     source_contexts: list[SourceContext] = Field(default_factory=list, max_length=24)
     deliveries: list[DeliveryRecord] = Field(default_factory=list, max_length=250)
@@ -175,6 +177,9 @@ class TaskRun(BaseModel):
     last_event_seq: int = Field(default=0, ge=0)
     last_event_id: str | None = Field(default=None, max_length=128)
     checkpoint: dict[str, object] = Field(default_factory=dict)
+    # A reserved Factory start can be retried after a process exit until Code
+    # has published a usable workspace. Written with the task and its claims.
+    factory_start_pending: bool = False
     workspace_resume_mode: Literal["prepare", "restore", "recreate"] = "prepare"
     recovery_count: int = Field(default=0, ge=0)
     last_error: str | None = Field(default=None, max_length=4_000)

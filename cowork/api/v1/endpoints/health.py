@@ -26,7 +26,10 @@ def _preview_port() -> int | None:
     return listener.port if listener is not None else None
 
 
-def _pkg_version(name: str) -> str | None:
+def package_version(name: str) -> str | None:
+    """The installed distribution ``name``'s version, or None when it isn't
+    installed. ``/health`` reports cowork-server's and anton-agent's with it,
+    and the Factory usage summary reads both the same way."""
     try:
         return version(name)
     except PackageNotFoundError:
@@ -211,8 +214,8 @@ def health() -> dict:
         "preview_port": _preview_port(),
         "anton_available": True,
         "mode": "anton",
-        "server_version": _pkg_version("cowork-server"),
-        "anton_version": _pkg_version("anton-agent"),
+        "server_version": package_version("cowork-server"),
+        "anton_version": package_version("anton-agent"),
         "owner": get_app_settings().owner,
         # Provider config is org-owned (admin-only writes) in org mode, so the
         # client must not finalize onboarding by writing it. `config_ready` can't

@@ -25,6 +25,7 @@ deployment) never filters — today's behavior.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -525,6 +526,10 @@ class ScopedSession:
     def commit(self) -> None:
         self._session.commit()
 
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        """Run ``callback`` once, after this session's next commit, so it sees what the commit wrote."""
+        event.listen(self._session, "after_commit", lambda _session: callback(), once=True)
+
     def refresh(self, row: Any) -> None:
         self._session.refresh(row)
 
@@ -533,6 +538,20 @@ class ScopedSession:
 
     def rollback(self) -> None:
         self._session.rollback()
+
+    def has_table(self, model: type) -> bool:
+        """Check an optional model's table on the connection this unit already holds."""
+        return inspect(self._session.connection()).has_table(model.__tablename__)
+
+    def reach_factory_rows(self) -> None:
+        """Let this unit's open transaction read and write its organization's
+        rows in the Factory's tables. PostgreSQL's policies hide them
+        otherwise, so call it before each such read: one that finds nothing
+        looks the same as one that may not see. It lasts until the
+        transaction ends. Nothing happens on SQLite."""
+        from cowork.factory import write_path
+
+        write_path.work_for_organization(session=self._session, org_id=self.scope.org_id)
 
     def get_bind(self) -> Any:
         """Return the scoped session's engine for server-owned coordination.

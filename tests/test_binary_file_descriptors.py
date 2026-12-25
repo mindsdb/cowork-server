@@ -137,6 +137,11 @@ COWORK_ROOT = Path(paths.__file__).resolve().parents[1]
 # ``from os import open`` or ``posix.open``; the codebase uses neither.
 RAW_OS_OPEN_ALLOWED = {
     "common/paths.py": 6,
+    # A revision freezes its helpers rather than importing ``open_fd``. The
+    # put-back's copy passes ``O_BINARY``, and ``_no_link`` is an opener for
+    # the built-in ``open``, which passes ``O_BINARY`` itself.
+    "factory/alembic/versions/bd938e5909bb_project_library_folder.py": 2,
+    "factory/worktree_roots.py": 2,  # O_DIRECTORY on the root and each picked path component.
     "services/artifact_revisions.py": 1,
 }
 

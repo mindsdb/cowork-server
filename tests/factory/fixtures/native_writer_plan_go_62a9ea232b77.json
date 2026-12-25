@@ -1,0 +1,38 @@
+{
+  "commit": "62a9ea232b770fed3150f5e5ad4dd67a864244e6",
+  "runs": [
+    {
+      "agent": "build",
+      "plan_mode_instructions": true,
+      "page_saved": true,
+      "plan_ask_opened": false,
+      "worktree_unchanged_before_go": true,
+      "early_build_refused": false,
+      "build_started_by": "chat",
+      "write_landed": true,
+      "escalation_asked": true
+    },
+    {
+      "agent": "debug",
+      "plan_mode_instructions": true,
+      "page_saved": true,
+      "plan_ask_opened": false,
+      "worktree_unchanged_before_go": true,
+      "early_build_refused": false,
+      "build_started_by": "chat",
+      "write_landed": true,
+      "escalation_asked": true
+    },
+    {
+      "agent": "review",
+      "plan_mode_instructions": true,
+      "page_saved": true,
+      "plan_ask_opened": false,
+      "worktree_unchanged_before_go": true,
+      "early_build_refused": false,
+      "build_started_by": "chat",
+      "write_landed": true,
+      "escalation_asked": true
+    }
+  ]
+}

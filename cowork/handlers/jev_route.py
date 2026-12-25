@@ -26,10 +26,14 @@ import socket
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
+
+if TYPE_CHECKING:
+    from cowork.factory.anton_events import AntonTurnObserver
 
 _ANSWER_DIRECTLY = "answer_directly"
 _VALID_CHOICES = frozenset({_ANSWER_DIRECTLY, "needs_agent"})
@@ -619,10 +623,12 @@ async def decide_addon(
     model: str,
     timeout_seconds: float,
     min_p_add: float,
+    usage_observer: AntonTurnObserver | None = None,
 ) -> AddonRoute:
     """One `/v1/decisions` call for `ADDON_ROUTE_QUESTION`: add when Jev
     chooses to add with at least `min_p_add`. Never raises."""
     payload = {"model": model, "state": state, "questions": {"addon_route": ADDON_ROUTE_QUESTION}}
+    began_at = datetime.now(UTC)
     started = time.monotonic()
     try:
         body = await _post_decision(target, payload, timeout_seconds=timeout_seconds)
@@ -637,6 +643,11 @@ async def decide_addon(
         p_add = _probability(answer, _ADD_TO_CURRENT)
     except Exception:
         return AddonRoute(ms=ms, error="malformed_response")
+    if usage_observer is not None:
+        from cowork.factory.anton_usage import addon_usage
+
+        addon_usage(observer=usage_observer, body=body, mindshub=target.mindshub_gateway, model=model,
+                    began_at=began_at, latency_ms=ms)
     return AddonRoute(
         add=choice == _ADD_TO_CURRENT and p_add >= min_p_add,
         chose_add=choice == _ADD_TO_CURRENT, p_add=p_add,

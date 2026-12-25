@@ -2487,7 +2487,7 @@ def build_llm_client(
     # Its effort remains the operator's choice and its gate budgets still apply.
     agent_api = openai_compatible_agent_api()
 
-    def _make_provider(
+    def _transport(
         role: Provider,
         effort: str | None = None,
         *,
@@ -2628,6 +2628,16 @@ def build_llm_client(
                 api_key=key.get_secret_value(), base_url=base, **flavor_kw, **effort_kw
             )
         return cls(api_key=key.get_secret_value(), **effort_kw)
+
+    def _make_provider(role: Provider, effort: str | None, *, api: OpenAICompatibleAPI):
+        transport = _transport(role, effort, api=api)
+        # The same OpenAI transport serves MindsHub, OpenAI, Gemini and arbitrary endpoints.
+        # Older Anton versions have no Factory recorder and need no payer label.
+        if hasattr(transport, "usage_provider"):
+            transport.usage_provider = {
+                Provider.MINDS_CLOUD: "mindshub", Provider.OPENAI_COMPATIBLE: "openai-compatible",
+            }.get(role, role.value)
+        return transport
 
     # A reasoning-effort level is chosen in the Settings UI for a specific
     # model. When resolution swaps the model out from under the stored choice

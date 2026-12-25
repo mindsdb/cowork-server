@@ -96,24 +96,28 @@ def test_renaming_into_or_editing_a_builtin_is_refused(scoped):
 
 def test_with_shared_skills_a_builtin_copy_is_the_operator_views(scoped, skills_root):
     """Skills shared: the base store's builtin copy is mutable, but nobody
-    created it, so only the operator view edits it."""
+    created it, so only the operator view edits it. A builtin outside the
+    Factory set: an edit of a Factory built-in as shipped answers 409 for
+    everyone who may change it (tests/test_skill_adaptation.py)."""
     import shutil
 
+    from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
     from cowork.services.skills import BUILTIN_SKILLS_DIR, SHARED_SKILL_REFUSAL
 
-    shutil.copytree(BUILTIN_SKILLS_DIR / _builtin(), skills_root / _builtin())
+    builtin = min(BUILTIN_SKILL_SLUGS - FACTORY_SKILL_SLUGS)
+    shutil.copytree(BUILTIN_SKILLS_DIR / builtin, skills_root / builtin)
     person = _person(resources=frozenset())
     for scope, editable in ((person, False), (LOCAL_SCOPE, True)):
         listed = {s["id"]: s for s in skills_ep._list_skills(scoped(scope), principal=None, viewer=None)["skills"]}
-        assert listed[_builtin()]["capabilities"]["canEdit"] is editable
+        assert listed[builtin]["capabilities"]["canEdit"] is editable
 
     with pytest.raises(HTTPException) as refused:
         skills_ep._update_skill(
-            scoped(person), skill_id=_builtin(), body=SkillUpdateRequest(instructions="mine now"), principal=None, viewer=None
+            scoped(person), skill_id=builtin, body=SkillUpdateRequest(instructions="mine now"), principal=None, viewer=None
         )
     assert (refused.value.status_code, refused.value.detail) == (403, SHARED_SKILL_REFUSAL)
     edited = skills_ep._update_skill(
-        scoped(LOCAL_SCOPE), skill_id=_builtin(), body=SkillUpdateRequest(instructions="the operator's"), principal=None, viewer=None
+        scoped(LOCAL_SCOPE), skill_id=builtin, body=SkillUpdateRequest(instructions="the operator's"), principal=None, viewer=None
     )
     assert edited["declarative"] == "the operator's"
 

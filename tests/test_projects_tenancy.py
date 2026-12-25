@@ -656,8 +656,9 @@ def test_a_trusted_deployment_refuses_to_adopt_a_folder_with_projects_shared(
     assert _raw(db).exec(select(Project).where(Project.name == "notes")).first() is None
 
 
-def test_the_desktop_still_adopts_a_folder(db, tmp_path):
-    chosen = tmp_path / "outside" / "notes"
+def test_the_desktop_still_adopts_a_folder(db, tmp_path_factory):
+    # Outside tmp_path, which is Cowork's home here, since create refuses a Location inside Cowork's data.
+    chosen = tmp_path_factory.mktemp("outside") / "notes"
     chosen.mkdir(parents=True)
     desktop = _svc(db, LOCAL_SCOPE)
     project = desktop.create_project("notes", path=chosen)

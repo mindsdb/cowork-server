@@ -1,0 +1,555 @@
+{
+  "commit": "82f5afab1",
+  "tree": "base-82f5afab1",
+  "outcomes": [
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "manual",
+        "switch": "none",
+        "recorded": "as_recorded",
+        "id": "codex_tab/manual/switch=none/as_recorded"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "manual",
+        "switch": "none",
+        "recorded": "older_ask_first_off",
+        "id": "codex_tab/manual/switch=none/older_ask_first_off"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "manual",
+        "switch": "other",
+        "recorded": "as_recorded",
+        "id": "codex_tab/manual/switch=other/as_recorded"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "manual",
+        "switch": "other",
+        "recorded": "older_ask_first_off",
+        "id": "codex_tab/manual/switch=other/older_ask_first_off"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "manual",
+        "switch": "other_and_back",
+        "recorded": "as_recorded",
+        "id": "codex_tab/manual/switch=other_and_back/as_recorded"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "manual",
+        "switch": "other_and_back",
+        "recorded": "older_ask_first_off",
+        "id": "codex_tab/manual/switch=other_and_back/older_ask_first_off"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "auto",
+        "switch": "none",
+        "recorded": "as_recorded",
+        "id": "codex_tab/auto/switch=none/as_recorded"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "auto",
+        "switch": "none",
+        "recorded": "older_ask_first_off",
+        "id": "codex_tab/auto/switch=none/older_ask_first_off"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "auto",
+        "switch": "other",
+        "recorded": "as_recorded",
+        "id": "codex_tab/auto/switch=other/as_recorded"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "auto",
+        "switch": "other",
+        "recorded": "older_ask_first_off",
+        "id": "codex_tab/auto/switch=other/older_ask_first_off"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "auto",
+        "switch": "other_and_back",
+        "recorded": "as_recorded",
+        "id": "codex_tab/auto/switch=other_and_back/as_recorded"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_tab",
+        "pill": "auto",
+        "switch": "other_and_back",
+        "recorded": "older_ask_first_off",
+        "id": "codex_tab/auto/switch=other_and_back/older_ask_first_off"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "manual",
+        "switch": "none",
+        "recorded": "as_recorded",
+        "id": "codex_engine/manual/switch=none/as_recorded"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "manual",
+        "switch": "none",
+        "recorded": "older_ask_first_off",
+        "id": "codex_engine/manual/switch=none/older_ask_first_off"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "manual",
+        "switch": "other",
+        "recorded": "as_recorded",
+        "id": "codex_engine/manual/switch=other/as_recorded"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "manual",
+        "switch": "other",
+        "recorded": "older_ask_first_off",
+        "id": "codex_engine/manual/switch=other/older_ask_first_off"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "manual",
+        "switch": "other_and_back",
+        "recorded": "as_recorded",
+        "id": "codex_engine/manual/switch=other_and_back/as_recorded"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "manual",
+        "switch": "other_and_back",
+        "recorded": "older_ask_first_off",
+        "id": "codex_engine/manual/switch=other_and_back/older_ask_first_off"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "auto",
+        "switch": "none",
+        "recorded": "as_recorded",
+        "id": "codex_engine/auto/switch=none/as_recorded"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "auto",
+        "switch": "none",
+        "recorded": "older_ask_first_off",
+        "id": "codex_engine/auto/switch=none/older_ask_first_off"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "auto",
+        "switch": "other",
+        "recorded": "as_recorded",
+        "id": "codex_engine/auto/switch=other/as_recorded"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "auto",
+        "switch": "other",
+        "recorded": "older_ask_first_off",
+        "id": "codex_engine/auto/switch=other/older_ask_first_off"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "auto",
+        "switch": "other_and_back",
+        "recorded": "as_recorded",
+        "id": "codex_engine/auto/switch=other_and_back/as_recorded"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_held_go",
+        "harness": "codex_engine",
+        "pill": "auto",
+        "switch": "other_and_back",
+        "recorded": "older_ask_first_off",
+        "id": "codex_engine/auto/switch=other_and_back/older_ask_first_off"
+      },
+      "go": {
+        "mode": "auto",
+        "ask_first": false
+      },
+      "check": {
+        "status": 200
+      },
+      "kept": {
+        "mode": "auto",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_coordinator",
+        "previous": "as_recorded",
+        "id": "previous=as_recorded"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_coordinator",
+        "previous": "older_ask_first_off",
+        "id": "previous=older_ask_first_off"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": false
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": false
+      }
+    },
+    {
+      "cell": {
+        "group": "codex_coordinator",
+        "previous": "older_ask_first_on",
+        "id": "previous=older_ask_first_on"
+      },
+      "go": {
+        "mode": "manual",
+        "ask_first": true
+      },
+      "kept": {
+        "mode": "manual",
+        "ask_first": true
+      }
+    }
+  ]
+}

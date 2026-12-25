@@ -1,0 +1,137 @@
+{
+  "commit": "82f5afab1",
+  "runs": [
+    {
+      "agent": "start_work",
+      "project_mode": "read_only",
+      "shown": null,
+      "runs": "read_only",
+      "builds": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "build",
+      "project_mode": "read_only",
+      "shown": {
+        "engine_mode": "read_only",
+        "skips_asks": false
+      },
+      "runs": "read_only",
+      "builds": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "review",
+      "project_mode": "read_only",
+      "shown": {
+        "engine_mode": "read_only",
+        "skips_asks": false
+      },
+      "runs": "read_only",
+      "builds": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "start_work",
+      "project_mode": "supervised",
+      "shown": null,
+      "runs": "read_only",
+      "builds": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "build",
+      "project_mode": "supervised",
+      "shown": {
+        "engine_mode": "supervised",
+        "skips_asks": false
+      },
+      "runs": "supervised",
+      "builds": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "review",
+      "project_mode": "supervised",
+      "shown": {
+        "engine_mode": "supervised",
+        "skips_asks": false
+      },
+      "runs": "supervised",
+      "builds": "supervised",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "start_work",
+      "project_mode": "workspace",
+      "shown": null,
+      "runs": "read_only",
+      "builds": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "build",
+      "project_mode": "workspace",
+      "shown": {
+        "engine_mode": "workspace",
+        "skips_asks": true
+      },
+      "runs": "workspace",
+      "builds": "workspace",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "auto_review"
+    },
+    {
+      "agent": "review",
+      "project_mode": "workspace",
+      "shown": {
+        "engine_mode": "workspace",
+        "skips_asks": true
+      },
+      "runs": "workspace",
+      "builds": "workspace",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "auto_review"
+    },
+    {
+      "agent": "start_work",
+      "project_mode": "full_access",
+      "shown": null,
+      "runs": "read_only",
+      "builds": "read_only",
+      "approval_policy": "on-request",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "build",
+      "project_mode": "full_access",
+      "shown": {
+        "engine_mode": "full_access",
+        "skips_asks": true
+      },
+      "runs": "full_access",
+      "builds": "full_access",
+      "approval_policy": "never",
+      "approvals_reviewer": "user"
+    },
+    {
+      "agent": "review",
+      "project_mode": "full_access",
+      "shown": {
+        "engine_mode": "full_access",
+        "skips_asks": true
+      },
+      "runs": "full_access",
+      "builds": "full_access",
+      "approval_policy": "never",
+      "approvals_reviewer": "user"
+    }
+  ]
+}

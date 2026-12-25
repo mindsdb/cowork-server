@@ -28,6 +28,7 @@ from cowork.common.settings.app_settings import (
     get_app_settings,
     get_export_pdf_settings,
 )
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.realtime.limits import uvicorn_ws_options
 
 # Long enough for in-flight requests to finish, short enough that a supervisor
@@ -134,7 +135,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     # key log, the OpenSSL config and the page check's browser and app. Drop
     # each one the file added, in any spelling. load_dotenv never overwrote a started
     # value, so whatever reads them from here on, the copy the scrub below
-    # captures included, sees the launch environment's.
+    # captures included, sees the launch environment's. The Factory owner comes
+    # from the launcher alone in the same way: a value the file added can't name
+    # the owner.
     #
     # Only the launch environment names org tenancy for the auth-base filter
     # (app_settings.dotenv_may_set_auth_base), which reads the environment
@@ -145,8 +148,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     # (launch_switches.find_launch_only_lines).
     _drop_added_names(
         spawned=spawned,
-        folded=launch_switches.LAUNCH_ONLY_FOLDED_NAMES | {launch_switches.TENANCY_FOLDED_NAME},
+        folded=launch_switches.LAUNCH_ONLY_FOLDED_NAMES
+        | {launch_switches.TENANCY_FOLDED_NAME, FACTORY_OWNER_USER_ID_VAR.lower()},
     )
+    # The launcher's Factory owner stands as it started, even had the load
+    # changed it, so no settings file can name the owner.
+    if FACTORY_OWNER_USER_ID_VAR in spawned:
+        os.environ[FACTORY_OWNER_USER_ID_VAR] = spawned[FACTORY_OWNER_USER_ID_VAR]
     # anton's own settings read some ANTON_* names from their own chain
     # (launch_switches.find_launch_only_lines). Imported here, as the server
     # imports it anyway, after the drops above.

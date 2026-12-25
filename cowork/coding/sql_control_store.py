@@ -79,7 +79,8 @@ class SqlControlPlaneStore:
     def get_task(self, task_id: str) -> CodeTask:
         return self._get("tasks", task_id, CodeTask)
 
-    def list_tasks(self) -> list[CodeTask]:
+    def list_tasks(self, *, strict: bool = False) -> list[CodeTask]:
+        # The SQL catalogue always propagates query and decoding failures.
         return self._list("tasks", CodeTask)
 
     def save_run(self, run: TaskRun) -> TaskRun:

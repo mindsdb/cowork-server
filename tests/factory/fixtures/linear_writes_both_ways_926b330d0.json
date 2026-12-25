@@ -1,0 +1,165 @@
+{
+  "commit": "926b330d046b78484c0ac231296b3f8a83ebe531",
+  "cases": {
+    "ambiguous_account": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "auto_cannot_approve": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "combined_part": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "concurrent_create": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "foreign_update": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "list_sessions": {
+      "cards": [],
+      "results": [
+        "ok"
+      ],
+      "writes": []
+    },
+    "missing_team": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "native_allow": {
+      "cards": [
+        {
+          "kind": "permission",
+          "state": "open"
+        }
+      ],
+      "results": [
+        "terminal",
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "native_deny": {
+      "cards": [
+        {
+          "kind": "permission",
+          "state": "open"
+        }
+      ],
+      "results": [
+        "terminal",
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "parent_allow": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "parent_deny": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "read_after_deny": {
+      "cards": [],
+      "results": [
+        "ok",
+        "Unknown tool",
+        "ok"
+      ],
+      "writes": []
+    },
+    "read_in_build": {
+      "cards": [],
+      "results": [
+        "ok"
+      ],
+      "writes": []
+    },
+    "read_session": {
+      "cards": [],
+      "results": [
+        "ok"
+      ],
+      "writes": []
+    },
+    "read_work_item": {
+      "cards": [],
+      "results": [
+        "ok"
+      ],
+      "writes": []
+    },
+    "split_group": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "terminal_only": {
+      "cards": [
+        {
+          "kind": "permission",
+          "state": "open"
+        }
+      ],
+      "results": [
+        "terminal",
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "update_allow": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "update_deny": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    },
+    "update_timeout": {
+      "cards": [],
+      "results": [
+        "Unknown tool"
+      ],
+      "writes": []
+    }
+  }
+}

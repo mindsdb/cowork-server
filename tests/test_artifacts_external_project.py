@@ -29,9 +29,9 @@ pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
 @pytest.fixture()
 def projects_root(tmp_path, monkeypatch):
     root = tmp_path / "projects"
-    monkeypatch.setenv("COWORK_HOME", str(tmp_path))
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "cowork-home"))
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(root))
-    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path / "cowork-home"))
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
     from cowork.common.settings.app_settings import get_app_settings
 

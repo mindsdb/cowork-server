@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from anton.core.llm.provider import CURATED_PROVIDER_ERRORS
-from psycopg import Error as PsycopgError
 from sqlalchemy.exc import SQLAlchemyError, StatementError
 
 try:
@@ -27,32 +26,19 @@ try:
 except ImportError:
     HAS_COLORLOG = False
 
-try:
-    from rich.console import Console
-    from rich.logging import RichHandler
-
-    HAS_RICH = True
-except ImportError:
-    HAS_RICH = False
-
-
 if TYPE_CHECKING:
+    from psycopg import Error as PsycopgError
     from psycopg2 import Error as Psycopg2Error
 
 
-_DATABASE_ERROR_TYPES = (SQLAlchemyError, SQLiteError, PsycopgError)
-
-
 def _database_error_types() -> tuple[type[BaseException], ...]:
-    """The database errors a log keeps the class, SQLSTATE and site of.
-
-    psycopg2's counts once something has imported psycopg2, as SQLAlchemy does for
-    a bare ``postgresql://`` URI; no psycopg2 error exists before then. Importing it
-    here would load psycopg2's own libpq, libssl and libcrypto into a server that
-    connects with psycopg, beside psycopg's copies.
-    """
-    psycopg2 = sys.modules.get("psycopg2")
-    return _DATABASE_ERROR_TYPES if psycopg2 is None else (*_DATABASE_ERROR_TYPES, psycopg2.Error)
+    """Classify driver errors using the drivers already loaded by this process."""
+    types: tuple[type[BaseException], ...] = (SQLAlchemyError, SQLiteError)
+    for name in ("psycopg", "psycopg2"):
+        error = getattr(sys.modules.get(name), "Error", None)
+        if error is not None:
+            types += (error,)
+    return types
 
 # The cowork package directory. A logging call whose file is outside it, such
 # as Uvicorn's request runner, only relays the error it logs.

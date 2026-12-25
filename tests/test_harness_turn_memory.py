@@ -389,11 +389,33 @@ async def test_the_desktop_keeps_the_base_tiers(monkeypatch, dirs):
         assert PLANTED_GLOBAL_RULE in context
 
 
-async def test_the_desktop_with_memory_disabled_reads_nothing(monkeypatch, dirs):
+@pytest.mark.parametrize("mode", ["autopilot", "copilot", "off"])
+async def test_factory_desktop_suppresses_every_anton_memory_writer(monkeypatch, dirs, mode):
+    from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "tester")
+
+    def pick_mode(path: Path) -> None:
+        _plant(path)
+        user_settings.get_user_settings().memory_mode = mode
+
+    async with built_turn(monkeypatch=monkeypatch, tmp_path=dirs, scope=None, before_build=pick_mode) as turn:
+        assert turn.config.cortex.mode == "off"
+        assert not turn.config.background_memory
+        context = await turn.config.cortex.build_memory_context("how many?")
+        assert PLANTED_PROJECT_RULE in context
+
+
+@pytest.mark.parametrize("factory", [False, True])
+async def test_the_desktop_with_memory_disabled_reads_nothing(monkeypatch, dirs, factory):
     """MEMORY_ENABLED false now gates reads too: the turn gets two empty
     tiers in its scratch folder, like the trusted-identity "memory off" case,
     instead of the base tiers read-only."""
     monkeypatch.setenv("MEMORY_ENABLED", "false")
+    if factory:
+        from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
+
+        monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, "tester")
     async with _built(monkeypatch=monkeypatch, tmp_path=dirs, scope=None) as turn:
         config, scratch = turn.config, turn.scratch
         global_dir, project_dir = _tiers(config)

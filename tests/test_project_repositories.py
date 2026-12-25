@@ -155,10 +155,8 @@ def test_the_settings_keep_code_projects_rules():
         ProjectCodeSettings(connections=[ProjectConnection(provider="github", name="gh")] * 2)
     with pytest.raises(ValueError, match="same skill source"):
         ProjectCodeSettings(skill_sources=[ProjectSkillSource(source_id="team")] * 2)
-    with pytest.raises(ValueError):
-        ProjectCodeSettings(default_engine_id="x" * 256)
-    with pytest.raises(ValueError):
-        ProjectCodeSettings(default_model="x" * 256)
+    assert ProjectCodeSettings(default_engine_id="x" * 256).default_engine_id == "x" * 256
+    assert ProjectCodeSettings(default_model="x" * 256).default_model == "x" * 256
     assert ProjectCodeSettings(default_model="gpt-5.6-sol").default_model == "gpt"
 
     settings = ProjectCodeSettings(
@@ -213,6 +211,7 @@ def test_a_project_with_rows_and_settings_builds_a_code_project(db):
     assert built is not None
     assert built.id == str(project.id)
     assert built.name == "Alpha"
+    assert built.max_project_resources == MAX_PROJECT_RESOURCES
     assert built.resources == [remote, folder]
     assert [folder.id for folder in built.folders] == ["remote", "notes"]
     assert built.default_engine_id == "claude"
@@ -220,16 +219,35 @@ def test_a_project_with_rows_and_settings_builds_a_code_project(db):
     assert built.default_model == "gpt"
 
 
-def test_a_long_display_name_is_cut_to_a_code_projects_limit(db):
+def test_imported_branch_remote_survives_older_settings_saves_and_clears_on_manual_edit(db):
+    project = _project_row(db)
+    service = _service(db)
+    imported = RepositoryResource(**_remote(), default_branch="release", default_branch_remote="upstream")
+    service.add_resource(project, imported)
+    old_client = RepositoryResource.model_validate(imported.model_dump(exclude={"default_branch_remote"}))
+    service.stage_resources(project, [old_client.model_copy(update={"name": "renamed"})])
+    service.session.flush()
+    [kept] = service.list_resources(project)
+    assert kept.default_branch_remote == "upstream"
+    changed = apply_patch(kept, ProjectResourcePatch(default_branch="develop"))
+    assert changed.default_branch_remote is None
+
+    service.stage_resources(project, [kept.model_copy(update={"default_branch": "develop"})])
+    service.session.flush()
+    [changed] = service.list_resources(project)
+    assert changed.default_branch_remote is None
+
+
+def test_the_code_project_preserves_the_full_display_name(db):
     project = _project_row(db, display_name="x" * 255)
     service = _service(db)
     service.add_resource(project, RESOURCE.validate_python(_remote()))
 
-    assert service.code_project_for(project).name == "x" * 120
+    assert service.code_project_for(project).name == "x" * 255
 
 
-def test_a_project_with_no_rows_builds_no_code_project(db):
-    assert _service(db).code_project_for(_project_row(db)) is None
+def test_a_project_with_no_rows_is_a_chat_only_code_project(db):
+    assert _service(db).code_project_for(_project_row(db)).resources == []
 
 
 def test_a_code_projects_times_are_utc_and_move_with_every_row_write(db):
@@ -426,14 +444,14 @@ def test_a_repeated_id_is_refused_and_adds_nothing(local_api):
     assert len(_repositories(local_api, project["id"])) == 1
 
 
-def test_the_twenty_fifth_row_is_refused_and_adds_nothing(local_api):
+def test_one_past_the_project_resource_limit_is_refused_and_adds_nothing(local_api):
     project = _create_project(local_api, "beta")
     url = f"/api/v1/projects/{project['id']}/repositories"
     for index in range(MAX_PROJECT_RESOURCES):
         response = local_api.post(url, json=_remote(f"r{index}", f"https://github.com/example/r{index}"))
         assert response.status_code == 201, response.text
 
-    extra = local_api.post(url, json=_remote("r24", "https://github.com/example/r24"))
+    extra = local_api.post(url, json=_remote("overflow", "https://github.com/example/overflow"))
 
     assert extra.status_code == 422, extra.text
     assert len(_repositories(local_api, project["id"])) == MAX_PROJECT_RESOURCES
@@ -677,6 +695,29 @@ def test_trusted_headers_keep_one_persons_project_from_another(personal_api):
     assert len(_repositories(personal_api, gamma["id"], headers=_person(USER_A))) == 1
 
 
+@pytest.mark.parametrize("deployment", ["org_api", "personal_api"])
+def test_create_with_repositories_refuses_local_data_before_creating_the_project(deployment, request, tmp_path):
+    client = request.getfixturevalue(deployment)
+    headers = A if deployment == "org_api" else _person(USER_A)
+    name = f"resources-{uuid4().hex[:8]}"
+    url = "/api/v1/projects/"
+    response = client.post(url, headers=headers, json={
+        "name": name, "repositories": [_remote(), _checkout(str(tmp_path / "local-checkout"))],
+    })
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == LOCAL_RESOURCE_REFUSAL
+    assert name not in {row["name"] for row in client.get(url, headers=headers).json()}
+
+    remote_only = client.post(url, headers=headers, json={"name": name, "repositories": [_remote()]})
+    assert remote_only.status_code == 201, remote_only.text
+    assert [row["id"] for row in _repositories(client, remote_only.json()["id"], headers=headers)] == ["remote"]
+    for response in (
+        client.get("/api/v1/coding/projects", headers=headers),
+        client.post("/api/v1/coding/projects/import-notice/consume", headers=headers),
+    ):
+        assert response.status_code == 403, response.text
+
+
 def test_a_row_the_operator_view_adds_stays_in_its_projects_partition(personal_deployment, tmp_path, monkeypatch):
     """With identity enforcement in audit, the bearer token alone gets the
     operator view, whose scope stamps no partition. The row still lands in
@@ -725,7 +766,10 @@ def org_api(org_deployment, tmp_path, monkeypatch):
     monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path))
     get_app_settings.cache_clear()
     from cowork.server import create_app
+    from cowork.services.projects import resolve_shared_root
 
+    # This client skips the lifespan, which resolves the shared root before serving requests.
+    resolve_shared_root()
     client = TestClient(create_app(), base_url="http://127.0.0.1:26866", client=("127.0.0.1", 54321))
     yield client
     client.close()

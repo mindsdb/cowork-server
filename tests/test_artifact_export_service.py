@@ -227,7 +227,7 @@ def test_a_parent_folder_swapped_for_a_link_mid_export_is_never_written_through(
     )
     outside = tmp_path / "outside"
     outside.mkdir()
-    convert = artifact_export.convert_in_child
+    convert = export_runner.convert_in_child
 
     def swap_after_converting(**kwargs):
         conversion = convert(**kwargs)
@@ -235,7 +235,7 @@ def test_a_parent_folder_swapped_for_a_link_mid_export_is_never_written_through(
         (folder / "docs").symlink_to(outside, target_is_directory=True)
         return conversion
 
-    monkeypatch.setattr(artifact_export, "convert_in_child", swap_after_converting)
+    monkeypatch.setattr(export_runner, "convert_in_child", swap_after_converting)
 
     with pytest.raises(OSError):
         artifact_export.export_primary_file(

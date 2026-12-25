@@ -11,16 +11,18 @@ POST /responses/cancel remains available with an optional run-instance guard.
 """
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from typing import Annotated, NamedTuple
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 from redis.exceptions import RedisError
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response as HTTPResponse
 
+from cowork.agent_warmup import wait_for_request_agent_runtime
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, WindowProof, require
 from cowork.common.logger import setup_logging
 from cowork.common.settings.app_settings import TurnQueueSettings
@@ -32,6 +34,9 @@ from cowork.db.scoped import (
     get_tenant_scope,
     scope_from_principal,
 )
+from cowork.factory.cloud import FactoryCaller
+from cowork.factory.contract import FACTORY_TRAY_ANTON_RESPONSE_PATH, FACTORY_TRAY_ATTEMPT_HEADER
+from cowork.factory.input_contracts import TrayInput
 from cowork.handlers.addon_route import (
     budget_deadline,
     clean_local_key,
@@ -42,19 +47,20 @@ from cowork.handlers.addon_route import (
     turn_response_ids,
     valid_text,
 )
-from cowork.handlers.responses import ResponsesHandler, sse_from_buffer
 from cowork.principal import Principal, caller_bearer, get_principal
 from cowork.schemas.responses import ResponsesRequest
 from cowork.streaming import RunHandle, TurnInProgress, registry
 from cowork.streaming.addons import MAX_ADDON_CHARS, addons
-from cowork.streaming.answers import SubmitResult, broker
+from cowork.streaming.answers import AnswerPayload, SubmitResult, broker
 from cowork.streaming.backend import get_backend
 from cowork.streaming.cancellation import cancel_disconnected_run, cancel_run, request_cancel
 from cowork.streaming.disconnect import DisconnectStreamingResponse, DisconnectWatch
 from cowork.streaming.buffer import RedisStreamBuffer
 from cowork.streaming.registry import claim_held_refusal
+from cowork.streaming.sse import sse_from_buffer
 from cowork.streaming.turn_claim import REDIS_CALL_SECONDS, TurnClaimUnavailable, live_holder
 from cowork.streaming.turn_index import TurnIndexEntry, TurnOwner, get_turn, list_turns
+from cowork.streaming.turn_observers import ANSWER_SOURCE_HEADER, ANSWER_SOURCE_INBOX, AnswerNote, note_answer
 from cowork.turnqueue.addons import RemoteWithdrawResult, remote_addons_ready, withdraw_remote_addon
 from cowork.turnqueue.answers import RemoteAnswerResult, submit_remote_answer
 from cowork.turnqueue.host_cards import submit_card_answer
@@ -221,6 +227,17 @@ async def options_handler():
     )
 
 
+def _conversation_key(*, conversation: str | None) -> str | None:
+    """The registry's key for the conversation a request names; None for a
+    request that starts a new conversation, whose id is no UUID or missing."""
+    if not conversation:
+        return None
+    try:
+        return str(UUID(conversation))
+    except ValueError:
+        return None  # not a conversation id: handle() starts a new conversation
+
+
 async def _refuse_while_answering(*, conversation: str | None, scope: TenantScope) -> None:
     """Refuse a question into a conversation whose turn is still answering.
 
@@ -240,12 +257,9 @@ async def _refuse_while_answering(*, conversation: str | None, scope: TenantScop
     which start() releases. Raises TurnClaimUnavailable when Redis cannot
     answer.
     """
-    if not conversation:
+    conversation_id = _conversation_key(conversation=conversation)
+    if conversation_id is None:
         return
-    try:
-        conversation_id = str(UUID(conversation))
-    except ValueError:
-        return  # not a conversation id: handle() starts a new conversation
     _require_streaming_scope(scope)
     local = registry.get(conversation_id)
     handle = _authorized_handle(local, scope)
@@ -273,42 +287,123 @@ async def responses(
     request: Request,
     principal: Principal | None = Depends(get_principal),
 ):
+    return await _respond(responses_request, request, principal)
+
+
+@router.get(FACTORY_TRAY_ANTON_RESPONSE_PATH.removeprefix("/api/v1/responses"),
+            dependencies=[Depends(require(FactoryCaller)), Depends(require(WindowProof))])
+async def factory_tray_ready(send_id: str, request: Request, scope: TenantScopeDep):
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.factory.start_routes import start_owner
+    from cowork.factory.tray_anton import AntonTrayBusy, AntonTrayChanged, ready_conversation
+
+    owner = start_owner(request=request)
+    try:
+        conversation = await asyncio.to_thread(ready_conversation, db_uri=get_app_settings().database.uri,
+                                               owner=owner, send_id=send_id, attempt_id=request.headers.get(FACTORY_TRAY_ATTEMPT_HEADER, ""))
+    except AntonTrayChanged:
+        raise HTTPException(status_code=409, detail="tray_handoff_changed") from None
+    except AntonTrayBusy:
+        return {"ready": False}
+    try:
+        await _refuse_while_answering(conversation=conversation, scope=scope)
+    except TurnInProgress:
+        return {"ready": False}
+    return {"ready": True}
+
+
+@router.post(FACTORY_TRAY_ANTON_RESPONSE_PATH.removeprefix("/api/v1/responses"),
+             dependencies=[Depends(require(FactoryCaller)), Depends(require(WindowProof))])
+async def factory_tray_response(responses_request: ResponsesRequest, request: Request,
+                                principal: Principal | None = Depends(get_principal)):
+    """Submit the explicit Library handoff through the private conversation's ordinary turn machinery."""
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.factory.start_routes import start_owner
+    from cowork.factory.tray_anton import AntonTrayAdmission, AntonTrayBusy, AntonTrayChanged
+
+    owner = start_owner(request=request)
+    attempt_id = request.headers.get(FACTORY_TRAY_ATTEMPT_HEADER)
+    key = TrayInput.from_text(text=responses_request.input, attempt_id=attempt_id) if isinstance(responses_request.input, str) else None
+    conversation = _conversation_key(conversation=responses_request.conversation)
+    if (not attempt_id or key is None or conversation is None or responses_request.project_id is None
+            or not responses_request.stream or responses_request.harness != "anton" or responses_request.cancel_on_disconnect):
+        raise HTTPException(status_code=422, detail="invalid_tray_handoff")
+    admission = AntonTrayAdmission(db_uri=get_app_settings().database.uri, owner=owner, key=key, attempt_id=attempt_id,
+                                   session_id=conversation, project_id=str(responses_request.project_id))
+    try:
+        await asyncio.to_thread(admission.claim)
+    except AntonTrayBusy:
+        raise TurnInProgress(conversation_id=admission.session_id, turn_id=None) from None
+    except AntonTrayChanged:
+        raise HTTPException(status_code=409, detail="tray_handoff_changed") from None
+    try:
+        async def confirm():
+            try:
+                await asyncio.to_thread(admission.confirm)
+            except AntonTrayBusy:
+                raise TurnInProgress(conversation_id=admission.session_id, turn_id=None) from None
+            except AntonTrayChanged:
+                raise HTTPException(status_code=409, detail="tray_handoff_changed") from None
+
+        return await _respond(responses_request, request, principal, tray_input=key, before_start=confirm)
+    except TurnInProgress:
+        await asyncio.to_thread(admission.release, busy=True)
+        raise
+    except BaseException:
+        await asyncio.shield(asyncio.to_thread(admission.release, busy=False))
+        raise
+
+
+async def _respond(responses_request: ResponsesRequest, request: Request, principal: Principal | None, *,
+                   tray_input: TrayInput | None = None, before_start: Callable[[], Awaitable[None]] | None = None):
     # No request session: the handler runs its reads as short units, so no
     # connection stays checked out for the stream this returns.
     await _refuse_while_answering(
         conversation=responses_request.conversation, scope=scope_from_principal(principal)
     )
-    handler = ResponsesHandler(
-        principal=principal,
-        mindshub_bearer=caller_bearer(request),
-        # The app's language (ENG-4149): the agent replies in it when the
-        # user's own message does not say which language to use. The app's
-        # own header, never Accept-Language, which every browser sends.
-        ui_locale=normalize_ui_locale(request.headers.get(UI_LOCALE_HEADER)),
-    )
-    if responses_request.cancel_on_disconnect:
-        watch = DisconnectWatch(request.receive)
-        try:
-            result = await watch.prepare(handler.handle(responses_request))
-        except ClientDisconnect:
-            await watch.close()
-            await cancel_disconnected_run(handler.last_run_handle)
-            return HTTPResponse(status_code=204)
-        except BaseException:
-            await watch.close()
-            raise
-        handle = handler.last_run_handle
-        return DisconnectStreamingResponse(
-            result, watch=watch,
-            on_disconnect=lambda: cancel_disconnected_run(handle),
-            media_type="text/event-stream", headers=_SSE_HEADERS,
+    # From the check until its turn has started, or the request ended without
+    # one, the send is pending: a turn the sidecar starts in the same chat, a
+    # Factory Stop's wrap-up, goes after it rather than refusing it
+    # (RunRegistry.pending_start).
+    with registry.pending_start(conversation_id=_conversation_key(conversation=responses_request.conversation)):
+        await wait_for_request_agent_runtime(request)
+        from cowork.handlers.responses import ResponsesHandler
+
+        handler = ResponsesHandler(
+            principal=principal,
+            mindshub_bearer=caller_bearer(request),
+            # The app's language (ENG-4149): the agent replies in it when the
+            # user's own message does not say which language to use. The app's
+            # own header, never Accept-Language, which every browser sends.
+            ui_locale=normalize_ui_locale(request.headers.get(UI_LOCALE_HEADER)),
         )
-    result = await handler.handle(responses_request)
-    if responses_request.stream:
-        # `result` is sse_from_buffer(buffer, 0); the producer is already
-        # running detached in the registry.
-        return StreamingResponse(result, media_type="text/event-stream", headers=_SSE_HEADERS)
-    return result
+        if tray_input is not None:
+            handler.before_start = before_start
+            handler.tray_input = tray_input
+            handler.adopt_missing_conversation = False
+        if responses_request.cancel_on_disconnect:
+            watch = DisconnectWatch(request.receive)
+            try:
+                result = await watch.prepare(handler.handle(responses_request))
+            except ClientDisconnect:
+                await watch.close()
+                await cancel_disconnected_run(handler.last_run_handle)
+                return HTTPResponse(status_code=204)
+            except BaseException:
+                await watch.close()
+                raise
+            handle = handler.last_run_handle
+            return DisconnectStreamingResponse(
+                result, watch=watch,
+                on_disconnect=lambda: cancel_disconnected_run(handle),
+                media_type="text/event-stream", headers=_SSE_HEADERS,
+            )
+        result = await handler.handle(responses_request)
+        if responses_request.stream:
+            # `result` is sse_from_buffer(buffer, 0); the producer is already
+            # running detached in the registry.
+            return StreamingResponse(result, media_type="text/event-stream", headers=_SSE_HEADERS)
+        return result
 
 
 @router.get("/in-flight-list", dependencies=[Depends(require(AuthenticatedInOrgMode))])
@@ -546,13 +641,23 @@ async def _extend_turn_key_window(correlation_id: str) -> bool:
 
 
 @router.post("/answer", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
-async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
+async def answer_question(
+    req: AnswerRequest,
+    scope: TenantScopeDep,
+    answer_source: str | None = Header(default=None, alias=ANSWER_SOURCE_HEADER),
+):
     """Deliver the user's answer to a question a turn is blocked on.
 
     404 mirrors /cancel: no run the caller may touch, or no such pending
-    question. 409 means somebody already answered — a second tab, or a
-    double click. The client's source of truth for what was chosen is the
+    question. 409 means the question takes no answer any more: somebody
+    already answered (a second tab, a double click), its wait timed out, or
+    anton closed it. The client's source of truth for what was chosen is the
     response.ask_user_answered event, not its own click.
+
+    ``X-Cowork-Answer-Source: inbox`` says the person answered from the
+    Inbox or the work item's page; anything else records the agent's tab.
+    An accepted in-process answer goes to the answer hooks
+    (turn_observers.note_answer) with the typed text's length, never the text.
 
     On the remote backend the question lives in a pod: the answer is queued
     in Redis for the turn's controller and the status is the pod's own
@@ -590,23 +695,19 @@ async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
     if not (values or text or skipped):
         return JSONResponse(status_code=400, content={"status": "empty_answer"})
 
-    payload: dict = {}
-    if values:
-        payload["values"] = values
-    if text:
-        payload["text"] = text
-    if skipped:
-        payload["skipped"] = True
+    payload = AnswerPayload(values=tuple(values), text=text, skipped=skipped)
 
     if remote:
         if _keeps_going_past_a_limit(req.question_id, values) and not await _extend_turn_key_window(correlation_id):
             # Keep going on a key that won't last ends the turn on a model
             # 401 later; Stop here ends it now, with the time-limit summary.
-            payload = {**payload, "values": [_STOP_HERE]}
+            payload = payload.model_copy(update={"values": (_STOP_HERE,)})
+        # The pod's wire shape names only what the person gave.
+        wire = payload.model_dump(mode="json", exclude_defaults=True)
         # A card this server asked for one of its own tools is answered here;
         # the pod never heard of the question.
         card_result = await submit_card_answer(
-            correlation_id=correlation_id, question_id=req.question_id, payload=payload,
+            correlation_id=correlation_id, question_id=req.question_id, payload=wire,
         )
         if card_result is not None:
             return _answer_response(card_result)
@@ -614,11 +715,22 @@ async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
             conversation_id=req.conversation_id,
             correlation_id=correlation_id,
             question_id=req.question_id,
-            payload=payload,
+            payload=wire,
         )
         return _answer_response(remote_result)
 
-    return _answer_response(broker.submit(req.conversation_id, req.question_id, payload))
+    result = broker.submit(req.conversation_id, req.question_id, payload)
+    if result is SubmitResult.ACCEPTED:
+        # No await since the submit: the elicitor resumes on a later loop
+        # pass, so the note lands before its response.ask_user_answered frame.
+        note_answer(note=AnswerNote(
+            conversation_id=req.conversation_id,
+            question_id=req.question_id,
+            answered_in="inbox" if answer_source == ANSWER_SOURCE_INBOX else "tab",
+            answer_chars=len(text) if text else None,
+            values=values,
+        ))
+    return _answer_response(result)
 
 
 # The request bound (422 past it). A message over MAX_ADDON_CHARS but under

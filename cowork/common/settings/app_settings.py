@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
+from uuid import UUID
 
 from dotenv import dotenv_values
 from pydantic import (
@@ -1208,6 +1209,30 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_KIND"),
         description="Explicit self-hosted agent identity. Unset keeps the desktop and hosted defaults.",
     )
+    library_dir: Path | None = Field(
+        default=None,
+        validation_alias="COWORK_LIBRARY_DIR",
+        description="Factory Library directory. Defaults to library/ beside the active SQLite database.",
+    )
+    factory_cloud_org_ids: Annotated[frozenset[UUID], NoDecode] = Field(
+        default=frozenset(),
+        validation_alias=AliasChoices("COWORK_FACTORY_CLOUD_ORG_IDS"),
+        description=(
+            "Comma-separated ids of the organizations org mode serves the "
+            "Factory to (cowork.factory.cloud). Default and blank: none, so "
+            "every Factory route answers 404. An id that isn't a UUID fails "
+            "settings load, in local tenancy too, where the setting has no "
+            "other effect."
+        ),
+    )
+
+    @field_validator("factory_cloud_org_ids", mode="before")
+    @classmethod
+    def _split_factory_cloud_org_ids(cls, value: object) -> object:
+        if isinstance(value, str):
+            return frozenset(org_id.strip() for org_id in value.split(",") if org_id.strip())
+        return value
+
     deployment_brand_file: Path | None = Field(
         default=None,
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_BRAND_FILE"),
@@ -1391,6 +1416,11 @@ class AppSettings(Settings):
             "Bearer token clients must send as 'Authorization: Bearer <token>'. "
             "Only checked when COWORK_REQUIRE_AUTH=true. Auto-generated if empty."
         ),
+    )
+    factory_statsig_client_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("COWORK_FACTORY_STATSIG_CLIENT_KEY"),
+        description="Dedicated client key for the desktop factory's model price catalog.",
     )
     publish_token: SecretStr | None = Field(
         default=None,
@@ -1624,11 +1654,10 @@ class AppSettings(Settings):
         ),
     )
 
-    @field_validator("managed_dir", mode="before")
+    @field_validator("managed_dir", "library_dir", mode="before")
     @classmethod
-    def _blank_managed_dir_is_none(cls, value: object) -> object:
-        # A blank value read as a Path is ".", the working directory, which
-        # exists: the missing-folder refusal would then pass on a typo.
+    def _blank_directory_is_none(cls, value: object) -> object:
+        # Path("") is the working directory, while a blank override means unset.
         if isinstance(value, str) and not value.strip():
             return None
         return value

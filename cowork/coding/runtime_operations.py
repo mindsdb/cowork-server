@@ -249,7 +249,9 @@ class RuntimeWorkspaceOperations:
             raise WorkspaceError("This folder changed after you confirmed its draft pull request. Review it and confirm again.")
         # Authenticate with the runtime's own Git credentials. Keep the task's
         # configuration out of the push, including remote-specific push URLs.
-        ProjectDeliveryService(git).push_commit(workspace.workspace_path, revision, branch, remote_url, {})
+        ProjectDeliveryService(git).push_commit(
+            workspace.workspace_path, revision, branch, remote_url, {}, auth_in_git_config=True,
+        )
         return {"folder_id": folder_id, "task_branch": branch}
 
     def _terminal_page(self, payload: dict[str, object]) -> dict[str, object]:

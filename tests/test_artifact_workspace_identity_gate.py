@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -712,6 +713,61 @@ def test_a_case_variant_is_refused_where_the_volume_is_case_sensitive(
     res = client.get(f"{_WORKSPACE_URL}?path=Brief.md")
 
     assert res.status_code == 404, res.text
+
+
+#: One name in its two Unicode spellings: APFS keeps the one it was written
+#: in and opens it by either.
+_NFD_SOURCE = unicodedata.normalize("NFD", "caf\u00e9.md")
+_NFC_SOURCE = unicodedata.normalize("NFC", "caf\u00e9.md")
+
+
+def _opens_both_spellings(directory: Path) -> bool:
+    """Ask the volume whether an NFD name also opens by its NFC spelling."""
+    probe = directory / unicodedata.normalize("NFD", "\u00e9-probe.tmp")
+    probe.write_text("x", encoding="utf-8")
+    try:
+        return (directory / unicodedata.normalize("NFC", "\u00e9-probe.tmp")).exists()
+    finally:
+        probe.unlink()
+
+
+def test_an_nfd_source_is_found_by_its_nfc_spelling_where_the_volume_opens_it(
+    editable_artifact,
+):
+    """A name written in NFD, as macOS often writes one, is found by its NFC spelling.
+
+    The selector returns the directory's own spelling, so the read and the
+    save name the same file.
+    """
+    from cowork.api.v1.endpoints import artifact_workspace as workspace_ep
+
+    (editable_artifact.folder / _NFD_SOURCE).write_text("# notes\n", encoding="utf-8")
+    if not _opens_both_spellings(editable_artifact.folder):
+        pytest.skip("needs a volume that opens a name by either spelling")
+
+    selected = workspace_ep._editable_source_selector(
+        editable_artifact.source, editable_artifact.folder, _NFC_SOURCE
+    )
+
+    assert selected == _NFD_SOURCE
+
+
+def test_an_nfd_source_is_refused_by_its_nfc_spelling_where_the_volume_keeps_them_apart(
+    editable_artifact,
+):
+    """The other half: the NFC spelling names nothing on such a volume."""
+    from cowork.api.v1.endpoints import artifact_workspace as workspace_ep
+
+    (editable_artifact.folder / _NFD_SOURCE).write_text("# notes\n", encoding="utf-8")
+    if _opens_both_spellings(editable_artifact.folder):
+        pytest.skip("needs a volume that keeps the two spellings apart")
+
+    with pytest.raises(HTTPException) as refused:
+        workspace_ep._editable_source_selector(
+            editable_artifact.source, editable_artifact.folder, _NFC_SOURCE
+        )
+
+    assert refused.value.status_code == 404
 
 
 def test_a_name_absent_from_disk_is_refused_whatever_the_volume(editable_artifact):

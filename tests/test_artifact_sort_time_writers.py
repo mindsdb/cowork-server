@@ -402,7 +402,7 @@ def _a_write_that_raises(session, **kwargs) -> None:
 @pytest.mark.parametrize("refusal", ["raises", "statement"])
 @pytest.mark.parametrize("failing", list(_HEAL_WRITE_FAILURES))
 async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the_next_check(
-    tmp_path, monkeypatch, caplog, duplicates, failing, refusal,
+    tmp_path, monkeypatch, caplog, duplicates, failing, refusal, owned_logger,
 ):
     """The heal's three writes (_record_listing) each run on their own: a
     hold, a reconcile of the sort times or a check of the locations that
@@ -421,6 +421,9 @@ async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the
     real = getattr(module, name)
     monkeypatch.setattr(module, name, refused)
     heal = _location_check(project, org_id)
+    # error_type comes from the production handler's database filter; the test's own handler carries it, so a root
+    # console an earlier test replaced can't drop it.
+    owned_logger(ap.logger.name, level=logging.WARNING)
     with caplog.at_level(logging.WARNING, logger=ap.logger.name):
         await ap._record_listed_locations(heal)
 
@@ -462,7 +465,7 @@ async def test_a_heal_write_that_fails_skips_none_of_the_others_and_asks_for_the
 
 @pytest.mark.parametrize("refused_unit", ["rows", "record"])
 async def test_a_heal_whose_database_unit_is_refused_asks_for_the_next_check(
-    tmp_path, monkeypatch, caplog, refused_unit,
+    tmp_path, monkeypatch, caplog, refused_unit, owned_logger,
 ):
     """The pool refuses one of the heal's two database units: the read of
     the sort-time rows, before the listing, which then never runs; or the
@@ -490,6 +493,9 @@ async def test_a_heal_whose_database_unit_is_refused_asks_for_the_next_check(
 
     monkeypatch.setattr(units, "run_db", busy_pool)
     heal = _location_check(project, org_id)
+    # error_type comes from the production handler's database filter; the test's own handler carries it, so a root
+    # console an earlier test replaced can't drop it.
+    owned_logger(ap.logger.name, level=logging.WARNING)
 
     with caplog.at_level(logging.WARNING, logger=ap.logger.name):
         await ap._record_listed_locations(heal)

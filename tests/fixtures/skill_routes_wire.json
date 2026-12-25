@@ -631,6 +631,351 @@
       "body": {
         "skills": [
           {
+            "factoryRequires": "findings-format",
+            "id": "answer-question",
+            "label": "answer-question",
+            "name": "answer-question",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "anton-git-pr",
+            "label": "anton-git-pr",
+            "name": "anton-git-pr",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "architecture",
+            "label": "architecture",
+            "name": "architecture",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "coordinator",
+            "label": "coordinator",
+            "name": "coordinator",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "cowork-review",
+            "label": "cowork-review",
+            "name": "cowork-review",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, debug: find-and-fix, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "debug",
+            "label": "debug",
+            "name": "debug",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "dependency-update",
+            "label": "dependency-update",
+            "name": "dependency-update",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "docs",
+            "label": "docs",
+            "name": "docs",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
             "id": "documents",
             "label": "documents",
             "name": "documents",
@@ -690,6 +1035,179 @@
               "lastModifiedAt": null
             },
             "isBuiltin": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "feature",
+            "label": "feature",
+            "name": "feature",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryRequires": "findings-format, work-item-format",
+            "id": "find-and-fix",
+            "label": "find-and-fix",
+            "name": "find-and-fix",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "findings-format",
+            "label": "findings-format",
+            "name": "findings-format",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, answer: answer-question",
+            "factoryRequires": "findings-format",
+            "id": "general",
+            "label": "general",
+            "name": "general",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
             "shared": false,
             "capabilities": {
               "canEdit": false,
@@ -836,6 +1354,93 @@
             }
           },
           {
+            "factoryRequires": "cowork-review, findings-format, work-item-format",
+            "id": "kickoff-ticket",
+            "label": "kickoff-ticket",
+            "name": "kickoff-ticket",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "ops",
+            "label": "ops",
+            "name": "ops",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
             "id": "pdf",
             "label": "pdf",
             "name": "pdf",
@@ -854,6 +1459,94 @@
               "lastModifiedAt": null
             },
             "isBuiltin": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "review: review-own-pr",
+            "factoryRequires": "findings-format, work-item-format",
+            "id": "pr-fix",
+            "label": "pr-fix",
+            "name": "pr-fix",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "pr-review: pr-review",
+            "factoryRequires": "findings-format",
+            "id": "pr-review",
+            "label": "pr-review",
+            "name": "pr-review",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
             "shared": false,
             "capabilities": {
               "canEdit": false,
@@ -918,6 +1611,93 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "refactor",
+            "label": "refactor",
+            "name": "refactor",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryRequires": "cowork-review, findings-format, work-item-format",
+            "id": "review-own-pr",
+            "label": "review-own-pr",
+            "name": "review-own-pr",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
             "id": "scheduled-artifact-refresh",
             "label": "scheduled-artifact-refresh",
             "name": "scheduled-artifact-refresh",
@@ -959,6 +1739,50 @@
             }
           },
           {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "security",
+            "label": "security",
+            "name": "security",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
             "id": "skill-creator",
             "label": "skill-creator",
             "name": "skill-creator",
@@ -977,6 +1801,179 @@
               "lastModifiedAt": null
             },
             "isBuiltin": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "small-fix",
+            "label": "small-fix",
+            "name": "small-fix",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryRequires": "findings-format",
+            "id": "start-work",
+            "label": "start-work",
+            "name": "start-work",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "tests",
+            "label": "tests",
+            "name": "tests",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": false,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "mine",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "work-item-format",
+            "label": "work-item-format",
+            "name": "work-item-format",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
             "shared": false,
             "capabilities": {
               "canEdit": false,
@@ -1510,6 +2507,1003 @@
       "status": 200,
       "body": {
         "skills": [
+          {
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:answer-question",
+            "label": "cowork-factory:answer-question",
+            "name": "answer-question",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "cowork-factory:anton-git-pr",
+            "label": "cowork-factory:anton-git-pr",
+            "name": "anton-git-pr",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:architecture",
+            "label": "cowork-factory:architecture",
+            "name": "architecture",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "cowork-factory:coordinator",
+            "label": "cowork-factory:coordinator",
+            "name": "coordinator",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "cowork-factory:cowork-review",
+            "label": "cowork-factory:cowork-review",
+            "name": "cowork-review",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, debug: find-and-fix, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:debug",
+            "label": "cowork-factory:debug",
+            "name": "debug",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:dependency-update",
+            "label": "cowork-factory:dependency-update",
+            "name": "dependency-update",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:docs",
+            "label": "cowork-factory:docs",
+            "name": "docs",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:feature",
+            "label": "cowork-factory:feature",
+            "name": "feature",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryRequires": "findings-format, work-item-format",
+            "id": "cowork-factory:find-and-fix",
+            "label": "cowork-factory:find-and-fix",
+            "name": "find-and-fix",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "cowork-factory:findings-format",
+            "label": "cowork-factory:findings-format",
+            "name": "findings-format",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, answer: answer-question",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:general",
+            "label": "cowork-factory:general",
+            "name": "general",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryRequires": "cowork-review, findings-format, work-item-format",
+            "id": "cowork-factory:kickoff-ticket",
+            "label": "cowork-factory:kickoff-ticket",
+            "name": "kickoff-ticket",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:ops",
+            "label": "cowork-factory:ops",
+            "name": "ops",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "review: review-own-pr",
+            "factoryRequires": "findings-format, work-item-format",
+            "id": "cowork-factory:pr-fix",
+            "label": "cowork-factory:pr-fix",
+            "name": "pr-fix",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "pr-review: pr-review",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:pr-review",
+            "label": "cowork-factory:pr-review",
+            "name": "pr-review",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:refactor",
+            "label": "cowork-factory:refactor",
+            "name": "refactor",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryRequires": "cowork-review, findings-format, work-item-format",
+            "id": "cowork-factory:review-own-pr",
+            "label": "cowork-factory:review-own-pr",
+            "name": "review-own-pr",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:security",
+            "label": "cowork-factory:security",
+            "name": "security",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:small-fix",
+            "label": "cowork-factory:small-fix",
+            "name": "small-fix",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:start-work",
+            "label": "cowork-factory:start-work",
+            "name": "start-work",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "factoryAgents": "start-work: start-work, build: kickoff-ticket, review: review-own-pr",
+            "factoryRequires": "findings-format",
+            "id": "cowork-factory:tests",
+            "label": "cowork-factory:tests",
+            "name": "tests",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
+          {
+            "id": "cowork-factory:work-item-format",
+            "label": "cowork-factory:work-item-format",
+            "name": "work-item-format",
+            "description": "<built-in text>",
+            "declarative": "<built-in text>",
+            "createdAt": null,
+            "updatedAt": null,
+            "enabled": true,
+            "enabledForMe": true,
+            "canDisableForEveryone": false,
+            "visibleToOthers": true,
+            "projects": [],
+            "attribution": {
+              "createdBy": null,
+              "lastModifiedBy": null,
+              "lastModifiedAt": null
+            },
+            "isBuiltin": true,
+            "factoryOnly": true,
+            "shared": false,
+            "capabilities": {
+              "canEdit": false,
+              "canDelete": false,
+              "canDisable": false,
+              "canShare": false
+            },
+            "access": {
+              "orgAllowed": true,
+              "allowedTeamIds": [],
+              "allowedUserIds": [],
+              "alwaysOn": false,
+              "roles": {}
+            },
+            "section": "org",
+            "canEdit": false,
+            "owner": {
+              "id": null,
+              "email": null,
+              "isOwner": false
+            }
+          },
           {
             "id": "documents",
             "label": "documents",

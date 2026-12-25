@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import hashlib
 import json
 import os
@@ -118,13 +118,28 @@ def _module_path(name: str) -> str:
     return name
 
 
+def balanced(*, weights: Mapping[str, float], cases: Mapping[str, int], shards: int) -> list[list[str]]:
+    """Each module once, slowest first onto the shard with the least time so far, with stable ties.
+
+    Shards with equal time take the next module in order of fewest cases.
+    """
+    groups: list[list[str]] = [[] for _ in range(shards)]
+    totals = [0.0] * shards
+    counts = [0] * shards
+    for module in sorted(weights, key=lambda name: (-weights[name], name)):
+        index = min(range(shards), key=lambda candidate: (totals[candidate], counts[candidate], candidate))
+        groups[index].append(module)
+        totals[index] += weights[module]
+        counts[index] += cases[module]
+    return [sorted(group) for group in groups]
+
+
 def partition(collection: Report, modules: Iterable[str] = ()) -> list[list[str]]:
-    """Assign every collected module once, slowest first by recorded seconds, with stable ties.
+    """Assign every collected module to one shard by recorded seconds (``balanced``).
 
     A module the plan has no time for weighs its case count times the median recorded
     seconds per case, so a new module lands as if it ran at the suite's typical pace.
     Without any recorded time that rate is one second, which balances by case count.
-    Shards with equal time take the next module in order of fewest cases.
     """
     validate(collection)
     selection = collection.invocation.selection
@@ -146,16 +161,9 @@ def partition(collection: Report, modules: Iterable[str] = ()) -> list[list[str]
     rates = [plan.seconds[name] / counts[name] for name in counts if counts[name] and name in plan.seconds]
     rate = statistics.median(rates) if rates else 1.0
     weights = {name: plan.seconds.get(name, counts[name] * rate) for name in counts}
-    groups: list[list[str]] = [[] for _ in range(plan.shards)]
-    totals = [0.0] * plan.shards
-    cases = [0] * plan.shards
-    for module in sorted(counts, key=lambda name: (-weights[name], name)):
-        index = min(range(plan.shards), key=lambda candidate: (totals[candidate], cases[candidate], candidate))
-        groups[index].append(module)
-        totals[index] += weights[module]
-        cases[index] += counts[module]
-    _require(all(cases), "Every shard requires executable cases")
-    return [sorted(group) for group in groups]
+    groups = balanced(weights=weights, cases=counts, shards=plan.shards)
+    _require(all(sum(counts[module] for module in group) for group in groups), "Every shard requires executable cases")
+    return groups
 
 
 def record(inputs: Path) -> ShardPlan:
@@ -268,7 +276,10 @@ def run_shard(inputs: Path, output: Path, index: int) -> int:
     output = _output(output)
     environment = dict(os.environ, COVERAGE_FILE=str(output / "coverage.data"))
     command = [sys.executable, "-m", "pytest", "-q", "-o", "faulthandler_timeout=120",
-               "-n", "4", "--cov=cowork", "--cov-report=",
+               # worksteal: an idle worker takes pending cases from a busy one. The
+               # default load mode hands each worker a run of consecutive cases up
+               # front, so one module's slow cases can pile onto a single worker.
+               "-n", "4", "--dist", "worksteal", "--cov=cowork", "--cov-report=",
                *[f"--ignore={name}" for name in ignored], "-p", "scripts.pytest_inventory",
                f"--test-cohort=broad-shard-{index}", f"--test-inventory={output / 'inventory.json'}",
                f"--junitxml={output / 'junit.xml'}", "tests/"]

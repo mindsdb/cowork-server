@@ -35,6 +35,22 @@ EVENT_FIELDS = frozenset(
         "provider_error",
         "conversation_id",
         "project_id",
+        # Generated identifiers for a Library backfill or pending file write.
+        "work_item_id",
+        "page_id",
+        # A Library page's version (cowork.factory.library).
+        "version",
+        # The Library folder and the hidden file in it that a Library page's
+        # delete marker records, when nothing could look for the file there
+        # (cowork.factory.library_purge._set_aside_folder), and the hidden
+        # file a delete could not put back (_put_back).
+        "library_folder",
+        "set_aside_file",
+        # The file a Library page's delete put back beside a file that took
+        # its name, under a kept name (cowork.factory.library_purge._put_back).
+        "kept_file",
+        # Basename of a legacy Code project skipped by the desktop import.
+        "project_file",
         "schedule_id",
         "turn_id",
         # The turn whose saved question refused a stale start
@@ -102,6 +118,9 @@ EVENT_FIELDS = frozenset(
         "share",
         "step",
         "steps",
+        # Whether the sidecar held a Factory owner at the end of startup,
+        # never the owner's id (cowork.server._StartupClock.finished).
+        "factory_owner_present",
         # A desktop turn key's client-side id, desktop-<uuid>; not a secret
         # (cowork.services.inference_key).
         "instance_id",
@@ -128,6 +147,38 @@ EVENT_FIELDS = frozenset(
         # The .env names cowork.cli.main dropped because they spell a launch
         # environment name in another case, names only.
         "env_names",
+        # A factory session, and the event its session record failed to take
+        # (cowork.factory.records.update_session_records).
+        "session_id",
+        "seq",
+        "event_kind",
+        # How many of a session's events a records delete removed, beside its
+        # other rows in deleted_rows (cowork.factory.records_delete).
+        "deleted_events",
+        # The store a records marker belongs to, as its folder from the
+        # account root: "." or orgs/<organization id or bucket name>
+        # (cowork.factory.records_delete._store_folder); or a store whose
+        # folders an overlap check could not read, as its folder from the
+        # desktop's shared home (cowork.factory.other_stores._store_label).
+        "store_folder",
+        # A Factory ask whose stored deadline More time could not move
+        # (cowork.factory.ask_routes.more_time).
+        "ask_id",
+        # A skill's folder name in its store: a Factory skill whose adaptation
+        # the skills listing couldn't read
+        # (cowork.api.v1.endpoints.skills._read_adaptation), and the Factory
+        # skill a launch refused (factory_skill_unavailable) or whose linked
+        # folder in the Skills library stays out (factory_skill_link_skipped),
+        # both in cowork.coding.skill_layers, with the layer it comes from.
+        "skill",
+        "layer",
+        # A team Git skill source a Factory launch leaves out
+        # (factory_team_source_unavailable, in cowork.coding.skill_layers
+        # and cowork.factory.team_guidance).
+        "source_id",
+        # A tray send join that failed or left out a page's file
+        # (cowork.factory.tray_joins).
+        "join",
     ]
 )
 HEALTH_PATHS = frozenset(
@@ -264,6 +315,18 @@ def _event_schema(logger, method_name, event_dict):
             type(value) is float and isfinite(value)
         ):
             payload[field] = value
+    # This event carries aggregate counts only. Keep these names private to its producer and reject
+    # arbitrary strings, mixed lists and provider payloads, including on a malformed log record.
+    if record.name == "cowork.factory.mindshub_reads" and payload.get("event") == "factory_anton_usage_comparison":
+        for key in ("local_requests", "gateway_requests", "included_requests", "unpriced_requests", "unknown_local"):
+            value = getattr(record, key, None)
+            if type(value) is int and value >= 0:
+                payload[key] = value
+        for key in ("local_tokens", "gateway_paid_tokens"):
+            value = getattr(record, key, None)
+            if (isinstance(value, (list, tuple)) and len(value) == 4
+                    and all(type(count) is int and count >= 0 for count in value)):
+                payload[key] = list(value)
     # Turns already have a server-generated request ID in the response protocol.
     # Keep it separately when an HTTP request also supplies a correlation ID.
     correlation = context.get("request_id")

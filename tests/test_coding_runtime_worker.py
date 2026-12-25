@@ -1456,14 +1456,15 @@ def test_a_run_without_web_search_keeps_its_agent_when_zdr_comes_on(tmp_path: Pa
     assert [config.web_search for config in engine.configs] == [False]
 
 
-def test_the_turn_after_a_compaction_keeps_the_agent_and_the_next_one_drops_web_search(tmp_path: Path) -> None:
+def test_a_compaction_finishes_in_its_own_turn_so_the_next_command_drops_web_search(tmp_path: Path) -> None:
     turns = [("compact", False, "compact"), ("status", True, "status"), ("second", True, ""), ("third", True, "")]
     engine, _ = _run_turns(tmp_path, True, turns)
 
     assert engine.compactions == 1
-    # A /status starts no turn, so the turn after it still keeps the agent; the one after reopens it.
+    # A /compact streams its own turn to the end, so the reopen at the next command can't cut it short.
     assert [config.web_search for config in engine.configs] == [True, False]
-    assert engine.prompts_at_open == [0, 1]
+    assert engine.prompts_at_open == [0, 0]
+    assert engine.prompts == ["second", "third"]
 
 
 def test_a_running_terminal_keeps_the_agent_and_a_later_turn_drops_web_search(

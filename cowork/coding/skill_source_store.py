@@ -8,14 +8,14 @@ from pathlib import Path
 
 from cowork.coding.contracts import utc_now
 from cowork.coding.control_errors import StateConflict
-from cowork.coding.skill_models import TeamSkillSource
+from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, TeamSkillSource
 
 
 class SkillSourceStore:
     """Crash-safe catalogue for organisation-wide Git skill sources."""
 
     def __init__(self, root: Path) -> None:
-        self.root = root / "skill-library"
+        self.root = root / SKILL_LIBRARY_FOLDER
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "sources.json"
         self._lock = threading.RLock()
@@ -72,7 +72,7 @@ class SkillSourceStore:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return []
-        if raw.get("schema_version") != 1 or not isinstance(raw.get("items"), list):
+        if not isinstance(raw, dict) or raw.get("schema_version") != 1 or not isinstance(raw.get("items"), list):
             raise ValueError("unsupported skill source catalogue")
         return [TeamSkillSource.model_validate(item) for item in raw["items"]]
 

@@ -86,10 +86,13 @@ def _client(app) -> httpx.AsyncClient:
 
 
 async def test_an_org_member_lists_projects_while_every_default_thread_is_held(org_deployment):
+    # A member of its own: the store lives for the whole session, and other
+    # tests here make projects for USER.
+    member = {"X-User-Id": str(uuid4()), "X-Organization-Id": ORG}
     async with _client(create_app()) as client:
         async with _all_tokens_held(_default_threads()):
             response = await asyncio.wait_for(
-                client.get("/api/v1/projects/", headers=IDENTITY), BUDGET_SECONDS
+                client.get("/api/v1/projects/", headers=member), BUDGET_SECONDS
             )
 
     assert response.status_code == 200, response.text

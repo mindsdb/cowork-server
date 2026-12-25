@@ -366,7 +366,7 @@ def test_a_continued_side_with_no_artifacts_folder_holds_no_root(client, org, he
 
 
 def test_a_continued_sides_failed_hold_is_logged_and_the_continue_goes_on(
-    client, org, held_roots, caplog  # noqa: F811
+    client, org, held_roots, caplog, owned_logger,  # noqa: F811
 ):
     """After the carry the continue moves the conversation and marks the
     side in the same session, so the carry rolls its failed hold back
@@ -380,6 +380,9 @@ def test_a_continued_sides_failed_hold_is_logged_and_the_continue_goes_on(
 
     _add_privacy_filters(target=caplog.handler)
 
+    # error_type comes from the production handler's database filter; the test's own handler carries it, so a root
+    # console an earlier test replaced can't drop it.
+    owned_logger(comparisons.logger.name, level=logging.WARNING)
     with _held_root_inserts_fail(), caplog.at_level(logging.WARNING, logger=comparisons.logger.name):
         destination_id, conversation_id = _continue_a_side(client, org, artifact=True)
 

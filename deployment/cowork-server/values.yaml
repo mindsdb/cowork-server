@@ -240,18 +240,19 @@ deployment:
       maxSurge: "100%"
       maxUnavailable: 0
 
-  # The new pods of a rollout start together, and each runs this. On
-  # PostgreSQL, cowork/db/alembic/env.py takes an advisory lock first
-  # (cowork.db.migrations.lock_migrations), so they migrate one at a time and
-  # the later ones find nothing to do; on an already-migrated database this is
-  # a no-op. The deployment subchart applies `tpl` to top-level string fields
+  # The new pods of a rollout start together, and each runs this: cowork's
+  # lineage, then the Factory's PostgreSQL lineage, in one transaction
+  # (cowork.db.hosted_migrate). cowork/db/alembic/env.py takes an advisory lock
+  # first (cowork.db.migrations.lock_migrations), so they migrate one at a time
+  # and the later ones find nothing to do; on an already-migrated database this
+  # is a no-op. The deployment subchart applies `tpl` to top-level string fields
   # on each initContainer, so the image string can reference the same chart
   # helpers as the main container, with no need to repeat the repository/tag.
   initContainers:
     - name: db-migrate
       image: '{{ template "get-repository" . }}:{{ template "get-release-tag" . }}'
       imagePullPolicy: Always
-      command: ["python", "-m", "alembic", "upgrade", "head"]
+      command: ["python", "-m", "cowork.db.hosted_migrate"]
       env:
         - name: DATABASE_URI
           valueFrom:
@@ -538,6 +539,15 @@ deployment:
       value: '{{ $.Values.customMcpTurnsEnabled }}'
     - name: COWORK_WS_ENABLED
       value: '{{ $.Values.websocketEnabled }}'
+    # The ids of the organizations the Factory is offered to, comma-separated.
+    # From a Secret because this repository is public, and none without the key.
+    # README.md, "Required cluster secrets", says how to set and undo it.
+    - name: COWORK_FACTORY_CLOUD_ORG_IDS
+      valueFrom:
+        secretKeyRef:
+          name: mindsdb-secrets
+          key: COWORK_FACTORY_CLOUD_ORG_IDS
+          optional: true
     - name: COWORK_TURN_DATASOURCE_PRODUCER_KEY_ID
       valueFrom:
         secretKeyRef:

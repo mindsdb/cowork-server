@@ -9,6 +9,7 @@ broker's refusal keeps a Read only task from writing.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 import subprocess
 import threading
 import time
@@ -66,7 +67,8 @@ def _function_call(call_id: str, arguments: dict) -> dict:
 class ScriptedModel:
     """Answer each Responses request with the next scripted output items."""
 
-    def __init__(self, script: list[list[dict]]) -> None:
+    def __init__(self, script: list[list[dict]], *, requests: list[dict] | None = None,
+                 follow_tool: Callable[[str], dict | None] | None = None) -> None:
         replies = list(script)
         lock = threading.Lock()
         tool_outputs: list[str] = []
@@ -82,14 +84,20 @@ class ScriptedModel:
             def do_POST(self) -> None:  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
                 with lock:
+                    if requests is not None:
+                        requests.append(body)
                     tool_outputs.extend(
                         str(item.get("output")) for item in body.get("input", [])
                         if item.get("type") in {"function_call_output", "custom_tool_call_output"}
                     )
-                    items = replies.pop(0) if replies else [{
-                        "type": "message", "role": "assistant", "id": "msg_done",
-                        "content": [{"type": "output_text", "text": "Finished.", "annotations": []}],
-                    }]
+                    if replies:
+                        items = replies.pop(0)
+                    else:
+                        follow = follow_tool(tool_outputs[-1]) if tool_outputs and follow_tool else None
+                        items = [follow or {
+                            "type": "message", "role": "assistant", "id": "msg_done",
+                            "content": [{"type": "output_text", "text": "Finished.", "annotations": []}],
+                        }]
                 events = [{"type": "response.created", "response": {"id": "resp"}}]
                 events += [{"type": "response.output_item.done", "item": item} for item in items]
                 events.append({"type": "response.completed", "response": {"id": "resp", "usage": {

@@ -1,0 +1,173 @@
+{
+  "commit": "2a0e3ff21f7a30c5eb16abc9c6e0b4bfb31600e3",
+  "outcomes": [
+    {
+      "cell": "Claude Code tab: every typing refused for 60 s",
+      "state": "stopping",
+      "line": "stop_wrap_up_unfinished",
+      "cause": "not_typed",
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: no terminal for 60 s",
+      "state": "stopping",
+      "line": "stop_wrap_up_unfinished",
+      "cause": "no_row",
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: a dialog stays open for 60 s",
+      "state": "stopping",
+      "line": "stop_wrap_up_unfinished",
+      "cause": "dialog",
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: every typing refused for 60 s, then Stop now",
+      "state": "stopped",
+      "line": "stopped",
+      "cause": null,
+      "action": "resume"
+    },
+    {
+      "cell": "Claude Code tab: a restore dialog open for 40 s",
+      "state": "stopping",
+      "line": "stopping_wrap_up",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: the restore dialog closed, the text typed and its turn ended",
+      "state": "stopped",
+      "line": "stopped_no_note",
+      "cause": null,
+      "action": "resume"
+    },
+    {
+      "cell": "Claude Code tab: the user's unsent text sits in the box for 5 min",
+      "state": "stopping",
+      "line": "stop_wrap_up_waits_draft",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: the user's text is gone, and the next typing is refused once",
+      "state": "stopping",
+      "line": "stopping_wrap_up",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: a permission ask waits for 5 min",
+      "state": "needs_you",
+      "line": "stop_wrap_up_waits_ask",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: a usage limit holds it for 5 min",
+      "state": "limit_reached",
+      "line": "stop_wrap_up_waits_limit",
+      "cause": null,
+      "action": null
+    },
+    {
+      "cell": "Claude Code tab: its turn still runs 4 min after Stop",
+      "state": "stopping",
+      "line": "stopping_wrap_up",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: its turn ended after 5 min, the text typed and its turn ended",
+      "state": "stopped",
+      "line": "stopped_no_note",
+      "cause": null,
+      "action": "resume"
+    },
+    {
+      "cell": "Claude Code tab: refused for 60 s, then the user's own prompt opens a turn",
+      "state": "stopping",
+      "line": "stopping_wrap_up",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: the text went in, no turn 10 s later, then Stop now",
+      "state": "working",
+      "line": "stop_unconfirmed",
+      "cause": null,
+      "action": null
+    },
+    {
+      "cell": "Claude Code tab: the text went in and no turn opened for 60 s",
+      "state": "stopping",
+      "line": "stopping_wrap_up",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: the text went in, no turn for 60 s, then Stop now",
+      "state": "stopped",
+      "line": "stopped",
+      "cause": null,
+      "action": "resume"
+    },
+    {
+      "cell": "Codex tab: its wrap-up turn runs for 2 min",
+      "state": "stopping",
+      "line": "stopping_wrap_up",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Codex tab: Stop now 2 min into its wrap-up turn, before the key's receipt",
+      "state": "working",
+      "line": "stopping_now",
+      "cause": null,
+      "action": null
+    },
+    {
+      "cell": "Engine: its text queued behind a turn that runs 5 min",
+      "state": "stopping",
+      "line": "stopping_wrap_up",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Engine: Stop now 1 s after that turn ended, before the key's receipt",
+      "state": "working",
+      "line": "stopping_now",
+      "cause": null,
+      "action": null
+    },
+    {
+      "cell": "Claude Code tab: one claim lost, at the poll after it expired",
+      "state": "stopping",
+      "line": "stop_wrap_up_unfinished",
+      "cause": "not_typed",
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: one claim lost, the next one typed",
+      "state": "stopping",
+      "line": "stopping_wrap_up",
+      "cause": null,
+      "action": "stop_now"
+    },
+    {
+      "cell": "Claude Code tab: one claim lost, typed and its turn ended",
+      "state": "stopped",
+      "line": "stopped_no_note",
+      "cause": null,
+      "action": "resume"
+    },
+    {
+      "cell": "Claude Code tab: Stop on an idle agent",
+      "state": "stopped",
+      "line": "stopped",
+      "cause": null,
+      "action": "resume"
+    }
+  ]
+}

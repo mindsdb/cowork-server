@@ -3,6 +3,7 @@
 import contextlib
 import logging
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -23,7 +24,9 @@ from cowork.db.migration_backup import (
     failure_reason,
     remove_leftover_backup,
 )
+from cowork.db.migration_scripts import migration_script
 from cowork.db.model_built_store import MODEL_BUILT_STORE_ATTRIBUTE
+from cowork.factory.foreign_keys import ForeignKeyCheckFailed
 from cowork.db.session import sqlite_database_file
 from cowork.services.shared_resources import advisory_lock_key
 
@@ -222,13 +225,13 @@ def _assert_db_not_ahead(config: Config, connection: sa.Connection) -> None:
     this is a no-op there and on any in-sync or behind database.
     """
     context = MigrationContext.configure(connection)
-    _refuse_unknown_heads(
+    refuse_unknown_heads(
         script=ScriptDirectory.from_config(config),
         current_heads=frozenset(context.get_current_heads()),
     )
 
 
-def _refuse_unknown_heads(*, script: ScriptDirectory, current_heads: frozenset[str]) -> None:
+def refuse_unknown_heads(*, script: ScriptDirectory, current_heads: frozenset[str]) -> None:
     """Raise DatabaseSchemaAheadError when *current_heads* names a revision
     *script* does not ship."""
     known_revisions = {script_rev.revision for script_rev in script.walk_revisions()}
@@ -315,8 +318,18 @@ class _SqliteFileState(NamedTuple):
     heads: frozenset[str]
 
 
-def run_schema_migrations(engine: Engine, db_uri: str, *, upgrade_unstamped_store: bool = False) -> None:
+def run_schema_migrations(
+    engine: Engine,
+    db_uri: str,
+    *,
+    before_commit: Callable[[sa.Connection], None] | None = None,
+    upgrade_unstamped_store: bool = False,
+) -> None:
     """Run schema migrations, baselining pre-Alembic local databases.
+
+    *before_commit*, when given, runs on the migration's connection just
+    before its transaction commits, also when nothing was applied. It raising
+    rolls the whole migration back.
 
     A database this build can't open stops the run after its refusal line
     is printed on stderr (cowork.db.data_store_refusal.print_refusal). One
@@ -346,37 +359,56 @@ def run_schema_migrations(engine: Engine, db_uri: str, *, upgrade_unstamped_stor
     that same connection to the app afterwards.
     """
     try:
-        _migrate(engine=engine, db_uri=db_uri, upgrade_unstamped_store=upgrade_unstamped_store)
+        _migrate(
+            engine=engine, db_uri=db_uri, before_commit=before_commit, upgrade_unstamped_store=upgrade_unstamped_store,
+        )
     except DataStoreRefusedError as refused:
         print_refusal(refusal=refused.refusal)
         raise
 
 
-def _migrate(*, engine: Engine, db_uri: str, upgrade_unstamped_store: bool) -> None:
+def _migrate(
+    *,
+    engine: Engine,
+    db_uri: str,
+    before_commit: Callable[[sa.Connection], None] | None,
+    upgrade_unstamped_store: bool,
+) -> None:
     config = _alembic_config(db_uri)
     database_file = _migrated_sqlite_file(db_uri=db_uri)
     if database_file is not None:
         _migrate_sqlite_file(
-            config=config, database_file=database_file, upgrade_unstamped_store=upgrade_unstamped_store
+            config=config, database_file=database_file, before_commit=before_commit,
+            upgrade_unstamped_store=upgrade_unstamped_store,
         )
         return
     if make_url(db_uri).get_backend_name() == "sqlite":
         with engine.connect() as connection:
             with foreign_keys_off(connection.connection.driver_connection), connection.begin():
                 _upgrade_on(
-                    config=config, connection=connection, upgrade_unstamped_store=upgrade_unstamped_store
+                    config=config, connection=connection, before_commit=before_commit,
+                    upgrade_unstamped_store=upgrade_unstamped_store,
                 )
         return
     with engine.begin() as connection:
         if connection.dialect.name == "postgresql":
             connection.exec_driver_sql("SET LOCAL statement_timeout = 0")
             connection.exec_driver_sql("SET LOCAL idle_in_transaction_session_timeout = 0")
-        _upgrade_on(config=config, connection=connection, upgrade_unstamped_store=upgrade_unstamped_store)
+        _upgrade_on(
+            config=config, connection=connection, before_commit=before_commit,
+            upgrade_unstamped_store=upgrade_unstamped_store,
+        )
 
 
-def _upgrade_on(*, config: Config, connection: sa.Connection, upgrade_unstamped_store: bool) -> None:
+def _upgrade_on(
+    *,
+    config: Config,
+    connection: sa.Connection,
+    before_commit: Callable[[sa.Connection], None] | None,
+    upgrade_unstamped_store: bool,
+) -> None:
     """Refuse an unstamped store, then stamp, guard, upgrade and rekey on
-    *connection*, in the transaction its caller holds."""
+    *connection*, in the transaction its caller holds, then run *before_commit* on it."""
     config.attributes["connection"] = connection
     config.attributes[MODEL_BUILT_STORE_ATTRIBUTE] = _refuse_unstamped_schema(
         connection, upgrade_unstamped_store=upgrade_unstamped_store
@@ -385,6 +417,8 @@ def _upgrade_on(*, config: Config, connection: sa.Connection, upgrade_unstamped_
     _assert_db_not_ahead(config, connection)
     command.upgrade(config, "head")
     _rekey_stray_legacy_attachment_rows(connection)
+    if before_commit is not None:
+        before_commit(connection)
 
 
 def _migrated_sqlite_file(*, db_uri: str) -> Path | None:
@@ -396,7 +430,13 @@ def _migrated_sqlite_file(*, db_uri: str) -> Path | None:
     return sqlite_database_file(db_uri=db_uri)
 
 
-def _migrate_sqlite_file(*, config: Config, database_file: Path, upgrade_unstamped_store: bool) -> None:
+def _migrate_sqlite_file(
+    *,
+    config: Config,
+    database_file: Path,
+    before_commit: Callable[[sa.Connection], None] | None,
+    upgrade_unstamped_store: bool,
+) -> None:
     """Migrate a SQLite file in one transaction, backing it up first when a
     migration is pending.
 
@@ -423,8 +463,8 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path, upgrade_unstamp
     connection = sqlite3.connect(database_file, autocommit=True)
     try:
         state = _read_sqlite_file_state(connection=connection)
-        script = ScriptDirectory.from_config(config)
-        _refuse_unknown_heads(script=script, current_heads=state.heads)
+        script = migration_script(config)
+        refuse_unknown_heads(script=script, current_heads=state.heads)
         config.attributes[MODEL_BUILT_STORE_ATTRIBUTE] = _refuse_unstamped_store(
             tables=state.tables, upgrade_unstamped_store=upgrade_unstamped_store
         )
@@ -447,7 +487,11 @@ def _migrate_sqlite_file(*, config: Config, database_file: Path, upgrade_unstamp
         apply_connection_rules(connection, rules=MIGRATION_RULES)
         connection.autocommit = False
         try:
-            _upgrade_in_one_transaction(config=config, connection=connection)
+            _upgrade_in_one_transaction(config=config, connection=connection, before_commit=before_commit)
+        except ForeignKeyCheckFailed:
+            # The start's foreign key check names itself: it isn't a migration that failed, and the
+            # person's fix is the row it names, not setting the store aside.
+            raise
         except Exception as error:
             logger.error(
                 "The database's migration failed and rolled back",
@@ -498,7 +542,12 @@ def _read_sqlite_file_state(*, connection: sqlite3.Connection) -> _SqliteFileSta
     return _SqliteFileState(tables=tables, heads=heads)
 
 
-def _upgrade_in_one_transaction(*, config: Config, connection: sqlite3.Connection) -> None:
+def _upgrade_in_one_transaction(
+    *,
+    config: Config,
+    connection: sqlite3.Connection,
+    before_commit: Callable[[sa.Connection], None] | None,
+) -> None:
     """Stamp, upgrade and rekey inside the transaction *connection* holds, then
     commit, or roll back and raise the first error.
 
@@ -523,6 +572,8 @@ def _upgrade_in_one_transaction(*, config: Config, connection: sqlite3.Connectio
                 _stamp_existing_schema(config, migration)
                 command.upgrade(config, "head")
                 _rekey_stray_legacy_attachment_rows(migration)
+                if before_commit is not None:
+                    before_commit(migration)
                 migration.commit()
             except BaseException:
                 # SQLite rolls back by itself after an I/O error, and a second
