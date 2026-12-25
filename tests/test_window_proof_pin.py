@@ -318,9 +318,6 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/runtime-credential/computer", ("DELETE",)): (
         "drop the Mac's computer bridge the desktop app registered, so the widget's turns lose the computer tool"
     ),
-    ("/api/v1/voice/consult/outcome", ("POST",)): (
-        "turn a voice fix into a lesson in the person's memory, which later voice prompts read"
-    ),
     ("/api/v1/ws/tickets", ("POST",)): (
         "mint the single-use ticket that opens the realtime WebSocket as this window's user"
     ),
@@ -722,12 +719,15 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Voice.
     ("/api/v1/voice/session", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/operate", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/extract", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/v2/{job}", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/v2/plan", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/v2/confirm", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/next", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
+    # Earlier apps' voice computer control: a fixed 410.
+    ("/api/v1/voice/consult", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/consult/outcome", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/extract", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/v2/{job}", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/decide", ("POST",)): CHANGES_NOTHING,
 }
 
 

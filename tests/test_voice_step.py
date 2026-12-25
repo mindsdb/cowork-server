@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from cowork.services import tool_router, voice_step
+from cowork.services import voice_step
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2/fixtures/step_macros.json"
 CONTRACT_SHA = "b5c81da6482565212bdfb676ead0ed611acf3cc5d8948fe1ec9a118e89440015"
@@ -128,29 +128,12 @@ def test_letters_said_one_by_one_are_one_word():
     assert voice_step.spelled_word("I want a coffee") is None
 
 
-def test_every_rule_pick_is_a_contract_macro():
-    for say, context, *_ in ROWS:
-        got = voice_step.pick_rules(say, context)
-        assert got.macro in _macros(), say
-    assert {t["function"]["name"] for t in voice_step.model_tools()} == _macros()
-
-
 def test_the_rules_are_linear():
     for text in ["click " + "a " * 3000, "M " * 1500, "in " * 2000 + "Slack", "search for " + "x" * 5000,
                  "scroll until you see " + "the " * 2000, "open my DM with " + "a" * 5000]:
         started = time.monotonic()
         voice_step.pick_rules(text, SLACK)
         assert time.monotonic() - started < 1.0, text[:40]
-
-
-def test_a_model_name_takes_the_screens_spelling_only_when_it_is_that_name():
-    screen = {"screen_names": ["Quarterly Report – draft", "Notes"], "apps": ["Finder"]}
-    longer = voice_step.Pick("click", {"label": "report"})
-    voice_step._on_screen_names(longer, screen)
-    assert longer.params["label"] == "report"  # never a longer name that only contains it
-    same = voice_step.Pick("click", {"label": "NOTES"})
-    voice_step._on_screen_names(same, screen)
-    assert same.params["label"] == "Notes"
 
 
 WINDOWS = [{"app": "Chrome", "title": "Invoices – Acme Billing"}, {"app": "Ledger", "title": "budget_2026"},
@@ -376,23 +359,6 @@ def test_a_page_position_is_a_scroll_never_a_name_from_page_text():
     got = voice_step.pick_rules("go to the top", ctx)
     assert (got.macro, got.params) == ("scroll", {"dir": "up", "amount": "top", "area": "page"})
     assert voice_step.pick_rules("go to the bottom of the page", ctx).params["amount"] == "bottom"
-
-
-@pytest.mark.parametrize("say", ["can you get the thing from earlier back on screen", "zoom in twice", "open the DM with Kenzie",
-                                 "hide the trials in the chart", "abre el tercer resultado", "that's not right",
-                                 "click the thing under the pointer"])
-def test_the_model_tools_fit_the_router(say):
-    """The contract has more macros than the router asks about: the model gets every meta macro it needs and a
-    shortlist led by the rules' guess, and the router compiles it (a longer list raised ToolSchemaError)."""
-    guess = voice_step.pick_rules(say, {"front_app": "Finder"})
-    tools = voice_step.model_tools(say, guess)
-    assert len(tools) <= tool_router.MAX_TOOLS
-    names = [t["function"]["name"] for t in tools]
-    assert {"ask", "anton", "yes", "correct"} <= set(names)
-    assert tool_router.NO_TOOL not in names
-    if guess is not None and guess.macro in voice_step.contract()["macros"] and guess.macro != tool_router.NO_TOOL:
-        assert names[0] == guess.macro
-    tool_router.compile_tools(tools, model="jev")
 
 
 def test_a_correction_mid_sentence_keeps_what_was_meant():
@@ -638,13 +604,6 @@ def test_a_compose_pick_names_who_its_for_and_what_it_is():
 def test_dictation_stays_as_said(say, text):
     got = voice_step.pick_rules(say, DM)
     assert got.macro == "type_text" and got.params["text"] == text and "compose" not in got.params
-
-
-def test_send_with_words_is_their_words_and_compose_is_never_offered_to_the_decisions_model():
-    got = voice_step.pick_rules("send ok sounds good", DM)
-    assert got.macro == "confirm" and got.params["text"] == "ok sounds good"
-    for tool in voice_step.model_tools():
-        assert "compose" not in tool["function"]["parameters"]["properties"]
 
 
 SIDEBAR = {"front_app": "Slack", "front_window": "acme-team - Slack", "apps": ["Slack"],
