@@ -191,7 +191,13 @@ _WANTS = {
 #: Keys the decisions model picks among (the planning model may write any combo).
 KEYS = ("return", "escape", "tab", "shift+tab", "space", "delete", "up", "down", "left", "right", "page_up",
         "page_down", "home", "end", "cmd+a", "cmd+c", "cmd+v", "cmd+x", "cmd+z", "cmd+shift+z", "cmd+f", "cmd+k",
-        "cmd+l", "cmd+n", "cmd+t", "cmd+w", "cmd+s", "cmd+return", "cmd+[", "cmd+]", "cmd+shift+t", "cmd+,")
+        "cmd+l", "cmd+n", "cmd+t", "cmd+w", "cmd+s", "cmd+return", "cmd+[", "cmd+]", "cmd+shift+t", "cmd+,",
+        # A tab by number, or the next or previous tab, in a tabbed app (a terminal, an editor, a browser).
+        *(f"cmd+{n}" for n in range(1, 10)), "cmd+shift+[", "cmd+shift+]")
+#: The rule for a tab that isn't in the map, in both deciders' prompts.
+TAB_RULE = ("To go to a tab by number in a tabbed app (a terminal, an editor) when the tab isn't in the map: key "
+            "cmd+<n> (cmd+1 to cmd+9; the last tab is often cmd+9), cmd+shift+] or cmd+shift+[ for the next or "
+            "previous tab, or the Window menu.")
 _STOP = frozenset({"the", "a", "an", "to", "of", "on", "in", "into", "and", "for", "my", "me", "please", "can", "you",
                    "it", "that", "this", "go", "open", "click", "with", "at", "up", "el", "la", "los", "las", "de", "en",
                    "mi", "por", "favor", "que", "un", "una", "is", "are", "be", "then", "there", "now"})
@@ -223,7 +229,8 @@ Call exactly ONE tool. Rules:
   highlighted or selected is not an open channel.
 - ask when two things fit and the words don't tell them apart, naming them. fail, with why, when it can't be done.
 - Never send, post, delete or pay, and never press Return in a terminal, without the person's yes: propose the
-  call and it is asked first."""
+  call and it is asked first.
+- """ + TAB_RULE
 
 FILL_SYSTEM = ("Write only the missing words for the tool call the decider chose, from the goal, the corrections and "
                "the map: the exact words for the field (never the goal's instruction), the value, the address or the "
@@ -1336,6 +1343,7 @@ Call exactly one tool: the next step.
 - To open, go to or pick something the person named (a channel, a row, a tab, a button), press that element. Prefer it
   to menus and keys.
 - When it isn't in the map or the screenshot, scroll the list or area it would be in to reveal it, then press it.
+- """ + TAB_RULE + """
 - Call done only when a result shows the goal is met, naming that evidence.
 - To keep a fact you found for later steps, call note. When the goal asks for something to tell the person, call answer
   with it, from what you read or noted only.

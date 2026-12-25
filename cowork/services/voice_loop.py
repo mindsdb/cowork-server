@@ -81,7 +81,8 @@ Reply with ONE next step by calling one tool. Rules:
 - ask when the goal is ambiguous (two elements fit and the words don't tell them apart), and name the choices.
 - fail when the goal can't be done here, with why.
 - Never press send, post, delete or pay, and never press Return in a terminal, without the person's yes: propose
-  that step and it is asked first."""
+  that step and it is asked first.
+- """ + voice_computer.TAB_RULE
 
 _TARGET_ID = {"type": "string", "description": "The element's id, exactly as the state lists it."}
 _EXPECT = {"type": "string", "description": "The observable change that proves the step worked."}

@@ -1219,3 +1219,18 @@ async def test_one_deadline_bounds_the_whole_round_and_every_later_call_gets_wha
     assert vc.left(6.0) == 6.0  # outside a round: the call's own timeout
     with vc.round_deadline(0.0):
         assert vc.left(6.0) == 0.01
+
+
+def test_a_tab_by_number_or_next_and_previous_is_a_key_both_deciders_know():
+    """A tabbed app's Nth tab that isn't in the map (the smoke test's "second-to-last tab in Terminal"): the keys are
+    in the key tool's enum and both prompts say how to use them; none of them is a send or delete shortcut."""
+    for keys in (*(f"cmd+{n}" for n in range(1, 10)), "cmd+shift+[", "cmd+shift+]"):
+        assert keys in vc.KEYS
+        call = {"tool": "key", "args": {"keys": keys}}
+        assert vc.guarded(call, vc.Map.of(slack()), []) == (call, "")
+    from cowork.services import voice_loop
+
+    assert vc.TAB_RULE in vc.SYSTEM and vc.TAB_RULE in vc.SIMPLE_SYSTEM and vc.TAB_RULE in voice_loop.SYSTEM
+    key_tool = next(t for t in vc.build_tools(vc.Map.of(slack()), "go to the second-to-last tab", [], [],
+                                              choices=vc.PLAN_CHOICES).tools if t["function"]["name"] == "key")
+    assert "cmd+9" in key_tool["function"]["parameters"]["properties"]["keys"]["enum"]
