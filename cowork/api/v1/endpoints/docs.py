@@ -519,7 +519,7 @@ async def doc_clipboard(
 
 # ---------------------------------------------------------------- history
 #
-# The owner's alone, like writing: a version can hold what was later taken out.
+# The owner's alone, an editor's not: a version can hold what was later taken out.
 
 
 @router.get("/{project_ref}/{artifact_id}/history")

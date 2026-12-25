@@ -135,7 +135,7 @@ Every write lands at once, like a Google Doc's: there is no save step and no ver
 
 ## HTTP API
 
-Everything is under `/api/v1/docs` and addressed like the artifact workspace routes. Reads need review access; writes need `artifact.manage` and ownership.
+Everything is under `/api/v1/docs` and addressed like the artifact workspace routes. Reads need review access. Edits and images need `artifact.manage` and the doc to be yours or shared with you as an editor.
 
 | Method | Path | What |
 | --- | --- | --- |
@@ -180,7 +180,7 @@ Sharing a doc publishes its page (`doc.html`) through the normal publish flow an
 
 ## Version history
 
-The editor's clock button lists the doc's versions, newest first and the doc as it is now on top, and restores one. All three routes are the owner's alone, like writing, because a version can hold what was later taken out:
+The editor's clock button lists the doc's versions, newest first and the doc as it is now on top, and restores one. All three routes are the owner's alone, an editor's not, because a version can hold what was later taken out:
 
 - `GET /{project}/{artifact}/history?limit=30` returns `current` and `versions`, each with `rev`, `at` (the session's last write), `by` (`agent` or `user`), `summary` and, for a restore, `restoredFrom` (`{rev, at}`).
 - `GET /{project}/{artifact}/history/{rev}` returns that version's doc, for the read-only preview.

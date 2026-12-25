@@ -394,12 +394,13 @@ class _ViewerAnswer(BaseModel):
 
 def viewer_role(
     *,
-    artifact_id: str,
+    key: str,
     scope: TenantScope,
     settings: TurnQueueSettings | None = None,
     client: httpx.Client | None = None,
 ) -> ShareRole | None:
-    """What the artifact's rule lets ``scope``'s person do, by any way it is
+    """What the rule under ``key``, the artifact's id at MindsHub
+    (existing_authorization_key), lets ``scope``'s person do, by any way it is
     shared with them: by name, through a team or with everyone. None when it
     isn't shared with them. Needs no bearer: MindsHub reads their teams
     itself. ArtifactAccessUnavailable when it couldn't tell."""
@@ -411,8 +412,7 @@ def viewer_role(
         response = _post_internal(
             "check/",
             _ViewerCheck(
-                artifact_id=artifact_key(artifact_id), viewer_sub=str(scope.user_id), include_role=True,
-                activity_check=True,
+                artifact_id=key, viewer_sub=str(scope.user_id), include_role=True, activity_check=True,
             ),
             settings=settings,
             client=client,

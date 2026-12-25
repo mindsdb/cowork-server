@@ -17,6 +17,7 @@ from cowork.docs.changelog import get_changelog
 from cowork.models.project import Project
 from cowork.services import product_permissions
 from cowork.services.artifact_access import ArtifactAccessUnavailable, viewer_role
+from cowork.services.artifact_authorization_identity import existing_authorization_key
 from cowork.services.artifact_permissions import artifact_capabilities
 from cowork.services.product_permissions import permission_unavailable
 from cowork.services.project_access import edits_project
@@ -28,7 +29,12 @@ def has_editor_role(scope: TenantScope, artifact_id: str) -> bool:
     ArtifactAccessUnavailable when it can't tell."""
     if not scope.org_mode or get_changelog() is None:
         return False
-    return viewer_role(artifact_id=artifact_id, scope=scope) is ShareRole.EDITOR
+    try:
+        # The sharing is kept under the id MindsHub gave the doc when it was first published.
+        key = existing_authorization_key(artifact_id, scope)
+    except ArtifactAccessUnavailable:
+        return False  # MindsHub hasn't given it one yet, so it is shared with nobody
+    return key is not None and viewer_role(key=key, scope=scope) is ShareRole.EDITOR
 
 
 async def may_edit(scope: TenantScope, source, folder: Path, artifact_id: str) -> bool:

@@ -81,8 +81,8 @@ class ArtifactAccessRequest(CamelRequest):
     stored, and the publish takes it on its own. ``roles`` (MindsHub mode, a
     restricted save by its owner only) gives each principal of the audience
     its role by principal key (``user:<id>``, ``team:<id>``,
-    ``email:<address>``, ``org``): ``viewer`` or ``commenter``, and
-    ``commenter`` for one it leaves out; None keeps the roles the rule holds
+    ``email:<address>``, ``org``): ``viewer`` or ``commenter``, on a doc
+    ``editor`` too, and ``commenter`` for one it leaves out; None keeps the roles the rule holds
     (cowork.services.sharing_contract.checked_roles). A website (MindsHub mode only)
     carries ``mode`` alone; ``confirmed_by_owner`` is not a field here, so a
     client or an entry that carries it changes nothing.
