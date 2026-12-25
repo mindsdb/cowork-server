@@ -12,7 +12,9 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from cowork.coding.integrations import DeveloperConnectionUnusable, DeveloperIntegrationService
+from cowork.coding.integrations import (
+    DeveloperConnectionUnusable, DeveloperIntegrationService, DeveloperRequestRefused,
+)
 from cowork.coding.project_models import CodeProject
 from cowork.coding.work_discovery import ProjectSourceOutOfScope, linear_issue_link
 from cowork.coding.workspace import WorkspaceError
@@ -159,7 +161,11 @@ class LinearConnectionUnusable(LinearRefusal):
     """The Project's Linear account is gone from Cowork or needs reconnecting."""
 
 
-class LinearMutationRejected(LinearRefusal):
+class LinearRequestRefused(LinearRefusal):
+    """Linear answered this one request and refused it, so the account and the connection work."""
+
+
+class LinearMutationRejected(LinearRequestRefused):
     """Linear explicitly returned success=false, so this attempt cannot have landed."""
 
 
@@ -189,6 +195,8 @@ class LinearProvider:
             raise LinearRefusal("out_of_scope") from None
         except DeveloperConnectionUnusable:
             raise LinearConnectionUnusable(LINEAR_CONNECTION_UNUSABLE) from None
+        except DeveloperRequestRefused as exc:
+            raise LinearRequestRefused(f"linear_failed: {exc}") from None
         except (WorkspaceError, ValueError) as exc:
             raise LinearRefusal(f"linear_failed: {exc}") from None
 

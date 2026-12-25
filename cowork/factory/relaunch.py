@@ -112,6 +112,7 @@ from cowork.factory.contract import (
     WorktreeResource,
 )
 from cowork.factory.coordinator import coordinator_project
+from cowork.factory.deleted_projects import stored_projects
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import codex_asks_first, go_asked_first, launch_go, recorded_pick
@@ -423,6 +424,7 @@ def restorable_tabs(*, db_uri: str, owner: str, include_stopped: bool = False) -
     """
     listed: list[RestorableTab] = []
     with read_transaction(db_uri=db_uri) as db:
+        projects = stored_projects(session=db)
         for launch in open_hosted_launches_in_transaction(session=db, user_id=owner, harnesses=HOSTED_HARNESSES):
             if db.get(FactoryLaunchCancellation, launch.session_id) is not None:
                 continue
@@ -442,6 +444,9 @@ def restorable_tabs(*, db_uri: str, owner: str, include_stopped: bool = False) -
             if owed is not None and owed.due_at is not None:
                 # Its work item's close ends it (``work_item_close_ends``), so a quit before the end brings it
                 # back no more. One the user kept running comes back as any other.
+                continue
+            if newest.data.flow_agent == "coordinator" and projects.deleted(launch.project_id):
+                # The Stop batch asks for its end (``stop_commands.StopBatch.ending_coordinators``).
                 continue
             inspect_only = include_stopped and projection.state == "stopped"
             if _refusal(intent="resume" if inspect_only else "restore", newest=newest) is not None:
@@ -580,6 +585,10 @@ def _relaunch_in_transaction(
     closed_followup = (reopen_send_id is not None
                        and closed_writer_followup(session=session, launch=launch, projection=newest.projection))
     refusal = _refusal(intent=request.intent, newest=newest, closed_followup=closed_followup)
+    if (refusal is None and request.intent != "restore" and newest.data.flow_agent == "coordinator"
+            and stored_projects(session=session).deleted(launch.project_id)):
+        # Its end is owed. A restore desktop main asked for before the delete still answers, and the end follows it.
+        refusal = _REFUSED_INTENT[request.intent]
     if refusal is not None:
         raise RelaunchRefused(status_code=409, detail=refusal)
     tab, projection = newest.tab, newest.projection

@@ -41,19 +41,19 @@ class GitHubConnectionMissing(FactoryConnectorRefusal):
 LINEAR_CONNECTION_MISSING = (
     "linear_connection_missing: This project has no Linear connection. "
     "Tell the user to connect Linear in Connect Apps and Data if needed, "
-    "then select the account and set the Linear team key in Project settings, under Connections. "
+    "then select the account and set the Linear team key on the project's page in Cowork, under Connections. "
     "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."
 )
 # The code stays out_of_scope, which a Project without a team has always answered.
 LINEAR_TEAM_MISSING = (
     "out_of_scope: This project's Linear connection has no team key. "
-    "Tell the user to set the Linear team key in Project settings, under Connections. "
+    "Tell the user to set the Linear team key on the project's page in Cowork, under Connections. "
     "Wait for the user to finish project setup before trying Linear again."
 )
 LINEAR_CONNECTION_UNUSABLE = (
     "linear_connection_unusable: This project's Linear account is gone from Cowork or needs reconnecting. "
     "Tell the user to reconnect Linear in Connect Apps and Data, "
-    "or to select another account in Project settings, under Connections. "
+    "or to select another account on the project's page in Cowork, under Connections. "
     "Wait for the user to finish project setup before trying Linear again."
 )
 
