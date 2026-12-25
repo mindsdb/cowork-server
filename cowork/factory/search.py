@@ -8,10 +8,12 @@ from sqlalchemy import CTE, and_, case, func, or_, select, tuple_
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session
 
-from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
+from cowork.factory.cloud import FactoryCaller
 from cowork.factory.contract import LaunchMode
+from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.findings_document import findings_page_id, latest_contributors
 from cowork.factory.library import page_writer_name, project_labels
 from cowork.factory.library_contracts import IMAGE_KIND, PageKind
@@ -78,6 +80,8 @@ class AgentHit(_Hit):
 class PageHit(_Hit):
     type: Literal["page"] = "page"
     kind: PageKind
+    #: An image's path relative to its Library folder, so the window can tell identical file names apart.
+    path: str | None = Field(default=None, exclude_if=lambda value: value is None)
     writer: FlowAgent | None
     writer_name: str | None = None
     writer_is_user: bool = False
@@ -226,6 +230,7 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
     last_signal = projection["last_signal_at"].as_string().desc()
     if on_postgresql(session):
         last_signal = last_signal.nulls_last()
+    hidden = [row.session_id for row in deleted_project_coordinators(session=session, owner=owner)]
     query = select(
         agent.session_id.label("id"), agent.project_id, name.label("title"), _items.title.label("work_item_title"),
         projection["harness"].as_string().label("harness"), projection["state"].as_string().label("state"),
@@ -233,7 +238,7 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
         projection[("pick", "model")].as_string().label("model"), projection[("pick", "effort")].as_string().label("effort"),
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=agent.project_id, item_id=projection["work_item_id"].as_string(), include_membership=True,
-    ))).where(agent.user_id == owner, or_(
+    ))).where(agent.user_id == owner, agent.session_id.not_in(hidden), or_(
         contains(session=session, field=name, needle=needle),
         contains(session=session, field=_items.title, needle=needle),
         _id_match(item_id=_items.id, needle=needle),
@@ -253,6 +258,7 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     ).exists()
     query = select(
         page.c.page_id.label("id"), page.c.project_id, page.c.work_item_id, page.c.title, page.c.kind,
+        case((page.c.kind == IMAGE_KIND, page.c.path)).label("path"),
         page.c.writer_flow_agent.label("writer"),
         page_writer_name().label("writer_name"), ((page.c.kind == "source") & user_authored).label("writer_is_user"),
         _items.title.label("work_item_title"), _items.line_key, _items.notes_page_id,
@@ -305,7 +311,7 @@ def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
     return [MessageHit.model_validate(row) for row in session.execute(query).mappings()]
 
 
-router = APIRouter(dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))])
+router = APIRouter(dependencies=[Depends(require(FactoryCaller)), Depends(require(WindowProof))])
 
 
 @router.get(FACTORY_SEARCH_PATH.removeprefix("/api/v1/search"), response_model=FactorySearchResponse)

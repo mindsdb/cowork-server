@@ -34,6 +34,7 @@ from cowork.db.scoped import (
     get_tenant_scope,
     scope_from_principal,
 )
+from cowork.factory.cloud import FactoryCaller
 from cowork.factory.contract import FACTORY_TRAY_ANTON_RESPONSE_PATH, FACTORY_TRAY_ATTEMPT_HEADER
 from cowork.factory.input_contracts import TrayInput
 from cowork.handlers.addon_route import (
@@ -290,7 +291,7 @@ async def responses(
 
 
 @router.get(FACTORY_TRAY_ANTON_RESPONSE_PATH.removeprefix("/api/v1/responses"),
-            dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
+            dependencies=[Depends(require(FactoryCaller)), Depends(require(WindowProof))])
 async def factory_tray_ready(send_id: str, request: Request, scope: TenantScopeDep):
     from cowork.common.settings.app_settings import get_app_settings
     from cowork.factory.start_routes import start_owner
@@ -312,7 +313,7 @@ async def factory_tray_ready(send_id: str, request: Request, scope: TenantScopeD
 
 
 @router.post(FACTORY_TRAY_ANTON_RESPONSE_PATH.removeprefix("/api/v1/responses"),
-             dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
+             dependencies=[Depends(require(FactoryCaller)), Depends(require(WindowProof))])
 async def factory_tray_response(responses_request: ResponsesRequest, request: Request,
                                 principal: Principal | None = Depends(get_principal)):
     """Submit the explicit Library handoff through the private conversation's ordinary turn machinery."""

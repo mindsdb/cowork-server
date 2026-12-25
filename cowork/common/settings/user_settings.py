@@ -1998,6 +1998,13 @@ def use_settings_scope(scope: "TenantScope"):
         _current_scope.reset(token)
 
 
+def bind_settings_scope(scope: "TenantScope") -> None:
+    """``use_settings_scope`` for the rest of the request, from a coroutine
+    dependency: the route runs in its context, and so do the threads the route
+    starts with ``asyncio.to_thread``. No other request shares that context."""
+    _current_scope.set(scope)
+
+
 def current_settings_scope() -> "TenantScope | None":
     """The ambient tenant scope bound by use_settings_scope (None outside a
     bound request/turn) — for org-keying non-settings resources on the same

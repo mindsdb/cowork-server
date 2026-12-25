@@ -193,7 +193,7 @@ def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjec
     if row.stop_attempt is not None:
         if (event.data.get("interrupt_pending") is True and row.stop_attempt.id == attempt_id
                 and row.stop_attempt.phase in {"pending_ask", "pending_tool"}):
-            return _phase(row=row, attempt=row.stop_attempt, phase="ready", event=event)
+            return _phase(row=row.for_stop(how="now", at=event.at), attempt=row.stop_attempt, phase="ready", event=event)
         return row
     if row.state not in {"working", "idle", "waiting_outside", "needs_you", "limit_reached", "stopping"}:
         return row
@@ -205,6 +205,7 @@ def _request(*, row: SessionProjection, event: FactoryEventRow) -> SessionProjec
             harness_session_id=row.harness_session_id, requested_at=event.at, deferred=True,
         )
         return session_wrap_up.request(row=row, event=event, attempt=attempt)
+    row = row.for_stop(how="now", at=event.at)
     phase = _stop_now_phase(row=row)
     attempt = StopAttempt(
         id=attempt_id, phase=phase, turn_index=row.stop_turn_index, harness_session_id=row.harness_session_id,
@@ -267,7 +268,15 @@ def _feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAt
     if attempt.phase in {"claimed", "authorized"}:
         # Desktop main reports a gap in these phases only when it wrote no key.
         waiting = _not_sent(row=row, attempt=attempt, event=event)
-        return waiting if waiting is not None else forget_stop(row, attempt, line=line)
+        if waiting is not None:
+            return waiting
+        if row.released_asks and row.stop_attempt == attempt and row.state == "working":
+            # No key went out. A question can still hold the current turn, unless it settled during dispatch.
+            row = row.model_copy(update={
+                "state": "needs_you", "state_since": event.at,
+                "blocking_asks": {**row.blocking_asks, **row.released_asks}, "released_asks": {},
+            })
+        return forget_stop(row, attempt, line=line)
     if attempt.phase in _DELIVERED:
         if attempt.held_end_seq is not None and not (attempt.phase == "force_authorized" and attempt.confirmation_seq):
             return forget_stop(row, attempt)

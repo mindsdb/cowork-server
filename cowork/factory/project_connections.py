@@ -14,6 +14,7 @@ from cowork.coding.project_models import (
     selected_linear_connection,
 )
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory.caller import caller_scope
 from cowork.factory.connector_reads import project_github_repository
 from cowork.factory.models import FactoryProjectLinearTeam
 from cowork.factory.notifier import notifier_for
@@ -71,7 +72,7 @@ def connector_read_scope(
 
 def connector_read_scope_in_session(*, session: Session, project_id: str) -> tuple[CodeProject, str | None]:
     """Read the Project bindings in the caller's transaction."""
-    scoped = ScopedSession(session, LOCAL_SCOPE)
+    scoped = ScopedSession(session, caller_scope())
     project = ProjectService(scoped).get_project(UUID(project_id))
     team = session.get(FactoryProjectLinearTeam, project.id)
     code = ProjectRepositoryService(scoped).code_project_for(project)

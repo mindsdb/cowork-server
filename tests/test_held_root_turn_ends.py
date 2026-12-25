@@ -374,6 +374,11 @@ def test_a_continued_sides_failed_hold_is_logged_and_the_continue_goes_on(
     carried folder's time is still written, as the project files PUT's is
     after a failed hold."""
     held_roots()
+    # The server's privacy filters name the database error (error_type) on its handlers; caplog's gets them too, so
+    # the record doesn't depend on which handlers an earlier test in this worker left on the root logger.
+    from cowork.common.logger import _add_privacy_filters
+
+    _add_privacy_filters(target=caplog.handler)
 
     # error_type comes from the production handler's database filter; the test's own handler carries it, so a root
     # console an earlier test replaced can't drop it.

@@ -1,4 +1,4 @@
-"""A Git remote over HTTPS on 127.0.0.1 that refuses every request, with a 401 unless a test gives another refusal,
+"""A Git remote over HTTPS on 127.0.0.1 that by default refuses every request, with a 401 unless a test gives another refusal,
 or redirects it, and records the path of each request that reached it.
 
 Its certificate is self-signed, so Git reaches it only with ``GIT_SSL_NO_VERIFY`` set. Every TLS library Git uses
@@ -48,10 +48,11 @@ class Refusal:
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, *, seen: list[str], redirect: bool, refusal: Refusal) -> None:
+    def __init__(self, *, seen: list[str], redirect: bool, refusal: Refusal, allow_discovery: bool) -> None:
         self.seen = seen
         self.refusal = refusal
         self.redirect = redirect
+        self.allow_discovery = allow_discovery
         super().__init__(("127.0.0.1", 0), _Handler)
 
     def server_bind(self) -> None:
@@ -69,6 +70,11 @@ class _Handler(BaseHTTPRequestHandler):
         if self.server.redirect and not self.path.startswith("/moved/"):
             self.send_response(302)
             self.send_header("Location", f"/moved{self.path}")
+        elif self.server.allow_discovery and self.path.endswith("/info/refs?service=git-upload-pack"):
+            # Advertise an empty repository over smart HTTP. Only receive-pack should fail in push refusal tests.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-git-upload-pack-advertisement")
+            body = b"001e# service=git-upload-pack\n00000000"
         else:
             self.send_response(self.server.refusal.status)
             if self.server.refusal.status == 401:
@@ -115,12 +121,12 @@ def _certificate(folder: Path) -> ssl.SSLContext:
 
 @contextmanager
 def git_https_remote(
-    *, folder: Path, redirect: bool = False, refusal: Refusal = Refusal(status=401),
+    *, folder: Path, redirect: bool = False, refusal: Refusal = Refusal(status=401), allow_discovery: bool = False,
 ) -> Iterator[GitHttpsRemote]:
     """Serve the remote until the block ends. With ``redirect``, each request outside ``/moved/`` gets a 302 to the
-    same path under ``/moved/``, and each request there gets ``refusal``."""
+    same path under ``/moved/``. With ``allow_discovery``, Git may list heads before the refused push."""
     seen: list[str] = []
-    server = _Server(seen=seen, redirect=redirect, refusal=refusal)
+    server = _Server(seen=seen, redirect=redirect, refusal=refusal, allow_discovery=allow_discovery)
     server.socket = _certificate(folder).wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

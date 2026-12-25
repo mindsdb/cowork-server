@@ -13,6 +13,11 @@ than "open" and "closed":
 ``DesktopOnly``              refused in org mode (``require_local_tenancy``)
 ``LoopbackDesktopOnly``      the caller's network position (``require_local``),
                              and refused in org mode
+``FactoryCaller``            the caller's network position on the desktop, and in
+                             org mode a verified ``Principal`` whose organization
+                             the Factory serves, on a route it opens by name;
+                             any other org-mode call answers 404
+                             (cowork/factory/cloud.py)
 ``SingleUserOnly``           refused wherever a scope can be one of many people
                              (``require_single_user``)
 ``PlatformSignature``        the calling platform's HMAC over the body

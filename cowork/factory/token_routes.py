@@ -11,10 +11,11 @@ from sqlmodel import col, select
 
 from cowork import app_secret, capability_tokens
 from cowork.api.v1.endpoints.guards import require_single_user
-from cowork.api.v1.permissions import LoopbackDesktopOnly, WindowProof, require
+from cowork.api.v1.permissions import WindowProof, require
 from cowork.capability_tokens import CapabilityPurpose, HashConflict, LaunchClosed, SessionScope
 from cowork.coding import anthropic_access
 from cowork.common.settings.runtime_credential import missing_minds_key_message
+from cowork.factory.cloud import FactoryCaller
 from cowork.factory.contract import HOSTED_HARNESSES, LAUNCH_SEQ_HEADER
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.session_launches import LaunchSequenceError, launch_for_sequence, launch_scope
@@ -65,7 +66,7 @@ class _RegistrationRoute(APIRoute):
 
 
 router = APIRouter(route_class=_RegistrationRoute, dependencies=[
-    Depends(require(LoopbackDesktopOnly)), Depends(require_single_user),
+    Depends(require(FactoryCaller)), Depends(require_single_user),
 ])
 
 

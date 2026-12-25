@@ -539,6 +539,15 @@ deployment:
       value: '{{ $.Values.customMcpTurnsEnabled }}'
     - name: COWORK_WS_ENABLED
       value: '{{ $.Values.websocketEnabled }}'
+    # The ids of the organizations the Factory is offered to, comma-separated.
+    # From a Secret because this repository is public, and none without the key.
+    # README.md, "Required cluster secrets", says how to set and undo it.
+    - name: COWORK_FACTORY_CLOUD_ORG_IDS
+      valueFrom:
+        secretKeyRef:
+          name: mindsdb-secrets
+          key: COWORK_FACTORY_CLOUD_ORG_IDS
+          optional: true
     - name: COWORK_TURN_DATASOURCE_PRODUCER_KEY_ID
       valueFrom:
         secretKeyRef:

@@ -34,6 +34,7 @@ from cowork.factory.library_linear_markdown import (
 )
 from cowork.factory.library_links import relative_file_path
 from cowork.factory.linear_documents import DocumentProvider
+from cowork.factory.linear_provider import LinearRequestRefused
 
 #: The image files a Linear document shows, by Library path. ``None`` is an image Linear shows by its name alone.
 ShownImages = dict[str, str | None]
@@ -587,13 +588,17 @@ class _SignedUpload(BaseModel):
 
 def upload_image(*, provider: DocumentProvider, path: str, media_type: str, data: bytes) -> str:
     """Request a private asset through the pinned connector, then PUT using only the storage headers."""
-    reply = provider._mutate(
-        """mutation FactoryLibraryImage($type: String!, $name: String!, $size: Int!) {
-             fileUpload(contentType: $type, filename: $name, size: $size) {
-               success uploadFile { uploadUrl assetUrl headers { key value } }
-             }
-           }""", "fileUpload", type=media_type, name=posixpath.basename(path), size=len(data),
-    )
+    try:
+        reply = provider._mutate(
+            """mutation FactoryLibraryImage($type: String!, $name: String!, $size: Int!) {
+                 fileUpload(contentType: $type, filename: $name, size: $size) {
+                   success uploadFile { uploadUrl assetUrl headers { key value } }
+                 }
+               }""", "fileUpload", type=media_type, name=posixpath.basename(path), size=len(data),
+        )
+    except LinearRequestRefused as error:
+        # With no answer, or without the account, the other images and the text can't go either.
+        raise ImageRefusal("image_upload_failed", image=path) from error
     try:
         signed = _SignedUpload.model_validate(reply.get("uploadFile"))
         url = urlsplit(signed.uploadUrl)

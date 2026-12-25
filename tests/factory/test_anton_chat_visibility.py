@@ -2,20 +2,23 @@
 start line."""
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
 from sqlmodel import SQLModel
 
 from cowork import app_secret
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.units import unit_session
-from cowork.factory import anton_events
+from cowork.factory import anton_events, anton_launch
 from cowork.factory.models import AskRow, FactorySessionRecordRow
 from cowork.factory.records_delete import delete_session_records
 from cowork.factory.session_end import end_session
 from cowork.factory.write_path import write_transaction
+from cowork.handlers import responses
 from cowork.models.conversation import Conversation
 from cowork.services.conversations import ConversationService
 from tests._launch_handoff import PROOF
@@ -180,3 +183,17 @@ def test_an_ordinary_chat_and_another_store_name_no_start_line(anton_chat, facto
         for registered in (None, "sqlite:///another-factory.db"):
             monkeypatch.setattr(anton_events, "registered_anton_store", lambda: registered)
             assert _start_lines(service.get_messages(chat)) == [None]
+
+
+def test_a_store_whose_address_has_a_password_still_owns_its_agents_turns(monkeypatch):
+    """``str()`` of an engine's address hides the password, so it never equals the address the store registered."""
+    address = "postgresql://cowork:a-password@database/cowork"
+    reached = []
+    session = SimpleNamespace(get_bind=lambda: sa.create_engine(address), reach_factory_rows=lambda: reached.append(True))
+    monkeypatch.setattr(anton_events, "registered_anton_store", lambda: address)
+    monkeypatch.setattr(anton_launch, "requires_anton_turn", lambda **_: True)
+    monkeypatch.setattr(responses, "unsafe_unscoped_session", lambda scoped: scoped)
+
+    assert responses._factory_anton_turn(session, uuid4(), None)
+    # The policies hide the Factory's rows from cowork's own session until it asks for them.
+    assert reached == [True]

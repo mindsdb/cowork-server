@@ -691,9 +691,7 @@ class ConversationService:
     def check_project_move(self, conversation: Conversation, destination: UUID) -> None:
         if conversation.project_id == destination:
             return
-        from cowork.factory.anton_events import registered_anton_store
-
-        if registered_anton_store() != str(self.session.get_bind().url):
+        if not self._holds_factory_chats():
             return
         from cowork.factory.models import FactorySessionRecordRow, FactorySessionRow
         from cowork.factory.session_state import SessionProjection
@@ -1406,11 +1404,14 @@ class ConversationService:
 
     def _holds_factory_chats(self) -> bool:
         """Whether this session reads the desktop's own Factory store, which keeps its Anton agents' chats
-        beside the ordinary ones."""
+        beside the ordinary ones. The open transaction may then read the Factory's rows."""
         from cowork.factory.anton_events import registered_anton_store
         from cowork.factory.dialect import bound_db_uri
 
-        return registered_anton_store() == bound_db_uri(self.session.get_bind())
+        if registered_anton_store() != bound_db_uri(self.session.get_bind()):
+            return False
+        self.session.reach_factory_rows()
+        return True
 
     def _start_line(self, conversation_id: UUID) -> StartLine | None:
         """The start line a Factory Anton agent's chat opened with, or None for any other chat. The chat's first

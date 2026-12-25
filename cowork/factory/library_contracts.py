@@ -500,6 +500,21 @@ class Anchor(BaseModel):
     block_id: None = None
 
 
+#: A page with no row to show, such as one never sent to Linear, has no state here, so ``local`` isn't one.
+PageLinearState = Literal["needs_consent", "stopped", "pending", "synced", "conflict", "unavailable"]
+
+
+class PageLinearSync(BaseModel):
+    """A listed page's sync with Linear, as its stored row tells it. The list leaves out a field nobody set, so each
+    one is required here."""
+
+    state: PageLinearState
+    last_synced_at: AwareDatetime | None
+    error: str | None
+    #: The image ``error`` names, by its Library path or by the address the page writes.
+    error_image: str | None
+
+
 class PageListItem(LibraryPage):
     # The work item owns the upload destination of its shared findings document.
     is_findings_document: bool = False
@@ -511,6 +526,9 @@ class PageListItem(LibraryPage):
     #: The list and detail distinguish an absent file from a refused link.
     file_missing: bool = False
     file_link: bool = False
+    #: The page's sync with Linear, read from the store alone, so it can still say synced when the project's connection
+    #: has just changed. None for a page never linked and for an archived page.
+    linear_sync: PageLinearSync | None = None
     #: For an archived page: whether Delete for good leaves a file at its
     #: path, so the Delete dialog says the file stays. True for a page whose
     #: file is the person's (``file_origin`` ``folder``), a page no Library
@@ -591,6 +609,8 @@ class PageDetail(PageListItem):
     version: int
     body_markdown: str
     file_state: PageFileState = "ok"
+    # Only on a regular image file. The viewer can reuse a preview while this value stays the same.
+    image_revision: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PageVersionDetail(PageVersion):

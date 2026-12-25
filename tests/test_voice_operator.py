@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from types import SimpleNamespace
+import re
 from datetime import datetime, timezone
 
 import httpx
@@ -56,7 +59,7 @@ def inference(monkeypatch):
     seen: list[httpx.Request] = []
 
     class Fake:
-        answer = httpx.Response(200, json={"choices": [{"message": {"content": "Done."}}]})
+        answer = httpx.Response(200, json={"choices": [{"message": {"content": "Which one do you mean?"}}]})
         answers: list[httpx.Response] = []
 
         # Seconds each answer takes, so Jev can answer first.
@@ -92,7 +95,7 @@ async def test_asks_the_model_as_the_caller_with_the_snapshot_and_the_fixed_tool
     answered = await _operate({"messages": [{"role": "user", "content": "Make a project called Sales."}], "snapshot": "Projects: general"})
 
     assert answered.status_code == 200, answered.text
-    assert answered.json() == {"content": "Done.", "tool_calls": []}
+    assert answered.json() == {"content": "Which one do you mean?", "tool_calls": []}
     [request] = inference.seen
     assert str(request.url) == "https://api-pr-cowork-1.dev.mindshub.ai/v1/chat/completions"
     assert request.headers["Authorization"] == BEARER
@@ -818,7 +821,7 @@ async def test_an_unsure_pick_or_none_is_the_llms(inference, decisions_model, an
 
     answered = await _ask("Find churn")
 
-    assert answered.json() == {"content": "Done.", "tool_calls": []}
+    assert answered.json() == {"content": "Which one do you mean?", "tool_calls": []}
     assert answered.headers["X-Operator-Route"] == "llm"
     assert len(decisions_model.seen) == 1 and len(inference.seen) == 1
 
@@ -986,10 +989,10 @@ def _tool_names(request: httpx.Request) -> list[str]:
 def test_the_desktop_tools_as_the_model_sees_them():
     by_name = {t["function"]["name"]: t["function"] for t in operator.DESKTOP_TOOLS}
     assert by_name["open_app"]["description"] == (
-        "Open an installed app on the person's computer by its name, e.g. Zoom, Slack, Calendar. Also for "
-        "\"bring up my terminal\", \"go to my browser\" (name \"browser\": the one they use): its window they "
-        "used last comes to the front, from any desktop, and stays there for what they say next. Answer in a few "
-        "words (\"Terminal's up.\"), never by reading it."
+        "Open an installed app on the person's computer by the name they said (<app name>). Also for "
+        "\"bring up my <app>\", \"go to my browser\" (name \"browser\": the one they use): its window they "
+        "used last comes to the front, from any desktop, and stays there for what they say next. Never an app they "
+        "didn't name or ask for. Answer in a few words (\"<App>'s up.\"), never by reading it."
     )
     assert by_name["open_app"]["parameters"]["properties"] == {"name": {"type": "string"}}
     assert by_name["open_app"]["parameters"]["required"] == ["name"]
@@ -1011,6 +1014,7 @@ def test_the_desktop_tools_as_the_model_sees_them():
     }
     assert [t["function"]["name"] for t in operator.DESKTOP_TOOLS] == [
         "open_app", "call_contact", "show_cowork", "operate_computer", "look_at_screen",
+        "widget_show", "widget_close", "widget_minimize", "widget_restore", "widget_move", "widget_change", "widget_set",
     ]
     assert set(by_name["look_at_screen"]["parameters"]["properties"]) == {"display", "app"}
     assert by_name["look_at_screen"]["parameters"]["required"] == []
@@ -1243,7 +1247,8 @@ def test_look_at_screen_is_offered_only_while_the_mac_can_be_operated():
     assert tool["description"] == (
         "Look at a window on the person's screen as a picture: by default the frontmost window that isn't Cowork on "
         "the display they're working on. Pass display (its id from <computer_screen>) or app (an app's name; 'Cowork' "
-        "for Cowork's own window) to look elsewhere."
+        "for Cowork's own window) to look elsewhere. Only to see or describe: a request to change the screen (open, "
+        "switch, go to, click, type, send) is operate_computer, never this."
     )
     props = tool["parameters"]["properties"]
     assert (props["display"]["type"], props["app"]["type"]) == ("integer", "string")
@@ -2204,6 +2209,7 @@ async def test_a_tier_takes_antons_tools_only_on_the_desktop_with_v2_on(inferenc
         {"task_id": "new", "request": "what does this page say"})}}
     inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [ask]}}]})
     body = {"messages": [{"role": "user", "content": "what does this page say"}]}
+    monkeypatch.setattr(computer, "on_desktop", lambda: False)  # the web app (org tenancy), v2 on by default
     web = await _operate(body)
     off_desktop = await _operate({**body, "tier": "think"})
     sent = [_json.loads(r.content) for r in inference.seen]
@@ -2217,3 +2223,582 @@ async def test_a_tier_takes_antons_tools_only_on_the_desktop_with_v2_on(inferenc
     assert thought.json()["tool_calls"] == []
     agent = await _operate({**body, "tier": "agent"})
     assert _json.loads(inference.seen[-1].content) == sent[0] and agent.json() == web.json()
+
+
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("computer", [False, True])
+@pytest.mark.parametrize("widgets", [False, True])
+@pytest.mark.parametrize("tier", [None, "agent", "act", "think"])
+def test_the_decision_tools_always_compile_with_the_router(v2, computer, widgets, tier):
+    """Every desktop round's tool list fits the decisions model's question (a longer one raised ToolSchemaError and
+    the decide call was skipped), with no reserved name, and stopping, hanging up and the computer always in it."""
+    from cowork.services import tool_router
+
+    client = ["open_app", "call_contact", "show_cowork", *(sorted(operator.SCREEN_WIDGET_TOOLS) if widgets else [])]
+    caps = operator.usable_capabilities(client, jev=v2, computer=computer)
+    tools = operator.decision_tools(caps, operator.hidden_for(tier), "open the launch channel in Slack")
+    names = [t["function"]["name"] for t in tools]
+    assert len(tools) <= tool_router.MAX_TOOLS and tool_router.NO_TOOL not in names
+    assert {"hang_up", "stop_task", "open_app"} <= set(names)
+    if v2 and computer:
+        assert "operate_computer" in names
+    tool_router.compile_tools(tools, model="jev")
+
+
+def test_the_widest_desktop_round_is_cut_to_the_router_limit_by_the_request():
+    from cowork.services import tool_router
+
+    caps = operator.usable_capabilities(["open_app", "call_contact", "show_cowork", *operator.SCREEN_WIDGET_TOOLS],
+                                        jev=True, computer=True)
+    assert len(operator.offered_tools(caps)) > tool_router.MAX_TOOLS  # what the LLM round gets stays whole
+    names = [t["function"]["name"] for t in operator.decision_tools(caps, request="move the slider in the widget to 40")]
+    assert len(names) == tool_router.MAX_TOOLS and "widget_set" in names
+
+
+@pytest.mark.parametrize("goal, inputs, app, want", [
+    ("Go to the Slack channel", {"channel": "Garden Club"}, "Slack", "Go to the Garden Club channel in Slack"),
+    ("Open the conversation", {"contact": "Rowan Example"}, "Slack", "Open the Rowan Example conversation in Slack"),
+    ("Go to the file in Finder", {"file": "notes-2026.txt"}, "", "Go to the notes-2026.txt file in Finder"),
+    ("Go to the Garden Club channel in Slack", {"channel": "Garden Club"}, "Slack", "Go to the Garden Club channel in Slack"),
+    ("Start a call with Rowan", {"contact": "Rowan"}, "Zoom", "Start a call with Rowan"),
+    ("Go to the channel", {}, "Slack", "Go to the channel"),
+])
+def test_operate_computers_goal_names_its_target(goal, inputs, app, want):
+    assert operator.named_goal(goal, inputs, app) == want
+
+
+def test_a_decided_or_llm_goal_takes_the_name_from_inputs():
+    answer = {"content": "", "tool_calls": [{"id": "c1", "name": "operate_computer", "arguments": {
+        "goal": "Go to the Slack channel", "app": "Slack", "inputs": {"channel": "Garden Club"}}}]}
+    assert operator.named_goals(answer)["tool_calls"][0]["arguments"]["goal"] == "Go to the Garden Club channel in Slack"
+    [tool] = [t["function"] for t in operator.DESKTOP_TOOLS if t["function"]["name"] == "operate_computer"]
+    assert "never only its kind" in tool["description"]
+
+
+def test_guidance_for_the_voice_model_is_never_said():
+    line, guide = operator.line_and_guidance("Slack's up. Say only that, in a few words, then wait for what they say next.")
+    assert (line, guide) == ("Slack's up.", "Say only that, in a few words, then wait for what they say next.")
+    assert operator.line_and_guidance('{"line": "The chart is back.", "guidance": "Keep it short."}') == (
+        "The chart is back.", "Keep it short.")
+    assert operator.spoken({"content": "Opened it. Say only that.", "tool_calls": []})["content"] == "Opened it."
+    for said in ("Say hi to Rowan for me.", "Could you say that again?", "Say that again? I missed it."):
+        assert operator.spoken({"content": said, "tool_calls": []})["content"] == said
+
+
+def _looked_for(request, app="Google Chrome"):
+    return {
+        "messages": [
+            {"role": "user", "content": request},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "l1", "type": "function", "function": {"name": "look_at_screen", "arguments": json.dumps({"app": app})}},
+            ]},
+            {"role": "tool", "tool_call_id": "l1", "content": PARTS},
+        ],
+        "capabilities": ["look_at_screen"], "screen": SCREEN,
+    }
+
+
+async def test_a_look_that_finds_what_to_click_runs_the_step_with_the_label_seen(
+        monkeypatch, inference, decisions_model, mac, no_server_work):
+    from cowork.services import voice_screen
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        return voice_screen.VisionAnswer(spoken="Acme Standup is at 11:30 today.", target="Acme Standup, 11:30am", model="vision")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    answered = await _operate(_looked_for("There is a meeting called Acme Standup. Click on it"))
+    assert answered.status_code == 200, answered.text
+    body = answered.json()
+    assert body["content"] == ""
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer"
+    assert call["arguments"] == {"goal": "Click Acme Standup, 11:30am", "app": "Google Chrome"}
+    assert answered.headers["X-Operator-Route"] == "look" and inference.seen == []
+
+    # A question about the screen keeps its words, without a TARGET step.
+    answered = await _operate(_looked_for("What's on my calendar today?"))
+    assert answered.json()["content"] == "Acme Standup is at 11:30 today." and answered.json()["tool_calls"] == []
+
+
+def test_a_look_answer_never_says_the_computer_cant_click():
+    from cowork.services import voice_screen
+
+    spoken, detail, target = voice_screen.vision_parts(
+        "I can't click for you, but there are two Acme Standup events at 11:30 AM.\nTARGET: Acme Standup, Tuesday")
+    assert spoken == "There are two Acme Standup events at 11:30 AM." and target == "Acme Standup, Tuesday" and detail == ""
+    assert voice_screen.without_cant_act("I'm unable to click on things. It's in the top row.") == "It's in the top row."
+    assert voice_screen.without_cant_act("The Send button is greyed out.") == "The Send button is greyed out."
+    assert "never say it can't" in voice_screen.VISION_SYSTEM and "TARGET:" in voice_screen.VISION_SYSTEM
+    assert "never say you can't" in operator.screen_rules()
+
+
+async def test_the_operator_never_says_it_cant_click_while_it_can(inference, decisions_model, mac, no_server_work):
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {
+        "content": "I can't click for you, but the Acme Standup event is at 11:30."}}]})
+    body = (await _operate({"messages": [{"role": "user", "content": "where is the standup?"}], "snapshot": HOME,
+                            "capabilities": ["look_at_screen"], "screen": SCREEN})).json()
+    assert body["content"] == "The Acme Standup event is at 11:30."
+
+
+def test_a_decided_open_app_nothing_said_points_at_is_dropped():
+    desk = ["Google Chrome", "Terminal", "TextEdit"]
+    decided = {"content": "Let me open Terminal.", "tool_calls": [{"id": "d", "name": "open_app", "arguments": {"name": "Terminal"}}]}
+    assert operator.grounded_apps(decided, "Hey, can you go to Chrome", desk)["tool_calls"] == []
+    ok = {"content": "", "tool_calls": [{"id": "d", "name": "open_app", "arguments": {"name": "Google Chrome"}}]}
+    assert operator.grounded_apps(ok, "Hey, can you go to Chrome", desk) == ok
+    browser = {"content": "", "tool_calls": [{"id": "d", "name": "open_app", "arguments": {"name": "browser"}}]}
+    assert operator.grounded_apps(browser, "go to my browser", desk) == browser
+    # No example app in the tools' words for the decisions model to echo.
+    for tool in operator.DESKTOP_TOOLS:
+        assert not re.search(r"\b(?:Terminal|TextEdit)\b", json.dumps(tool)), tool["function"]["name"]
+
+
+def test_the_last_said_address_corrects_the_goal():
+    said = "There, can you open a new tab, and go to mail dot calendar dot com? Mail dot gmail dot com"
+    answer = {"content": "", "tool_calls": [{"name": "operate_computer", "arguments": {
+        "goal": "Open a new tab and go to mail.calendar.com", "app": "Google Chrome"}}]}
+    assert operator.said_address_goals(answer, said)["tool_calls"][0]["arguments"]["goal"] == "Open a new tab and go to mail.google.com"
+    # One address, or two said as two steps, stays as said.
+    assert operator.said_address_goals(answer, "go to mail dot calendar dot com") == answer
+    two = "open example dot com and then acme dot org"
+    first = {"content": "", "tool_calls": [{"name": "operate_computer", "arguments": {"goal": "Open example.com"}}]}
+    assert operator.said_address_goals(first, two) == first
+
+
+def test_two_domains_said_one_after_the_other_are_never_glued_into_one_host():
+    answer = {"content": "", "tool_calls": [{"name": "operate_computer", "arguments": {
+        "goal": "Open a new tab and go to mail.calendar.mail.google.com", "app": "Google Chrome"}}]}
+    fixed = operator.said_address_goals(answer, "go to mail dot calendar mail dot google.com")
+    assert fixed["tool_calls"][0]["arguments"]["goal"] == "Open a new tab and go to mail.google.com"
+
+
+async def test_a_look_that_promises_to_open_something_opens_it_or_never_says_it_will(
+        monkeypatch, inference, decisions_model, mac, no_server_work):
+    from cowork.services import voice_screen
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        return voice_screen.VisionAnswer(
+            spoken="Sure, I'll open Add channels, just under acme-support in your sidebar, and you can pick the option.",
+            model="vision")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    looked = _looked_for("Now, create a new channel. It's right here, look", app="Slack")
+    looked["messages"].insert(1, {"role": "user", "content": "This one"})
+    body = (await _operate(looked)).json()
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer" and call["arguments"] == {"goal": "Click Add channels", "app": "Slack"}
+    # Asked nothing to do: what was seen, never "I'll …".
+    body = (await _operate(_looked_for("What's in my sidebar?", app="Slack"))).json()
+    assert body["tool_calls"] == [] and "I'll" not in body["content"]
+
+
+def test_a_look_answers_promise_is_read_and_dropped():
+    assert operator.promised_target("Sure, I'll open Add channels, just under acme-support.") == "Add channels"
+    assert operator.promised_target("Let me click \"Join\" for you.") == "Join"
+    assert operator.promised_target("Add channels is under acme-support.") == ""
+    assert operator.without_promise("It's in your sidebar. I'll open it now.") == "It's in your sidebar."
+    assert "never say you will" in __import__("cowork.services.voice_screen", fromlist=["x"]).VISION_SYSTEM
+
+
+def _said(*turns):
+    out = []
+    for role, text in turns:
+        out.append(operator.OperatorMessage(role=role, content=text))
+    return out
+
+
+def test_a_denied_claim_tries_the_request_again_never_looks_and_asks():
+    offered = frozenset({operator.OPERATE_COMPUTER, operator.LOOK_AT_SCREEN})
+    history = _said(("user", "In Slack, find the channel"), ("user", "acme hub daily stats"),
+                    ("assistant", "Slack is up. I'm showing the acme hub daily stats channel."), ("user", "No, you're not"))
+    got = operator.denied_retry(history, ["Slack"], offered)
+    [call] = got["tool_calls"]
+    assert call["name"] == operator.OPERATE_COMPUTER
+    assert call["arguments"] == {"goal": "In Slack, find the channel acme hub daily stats", "app": "Slack"}
+    for denial in ("it's not open", "nothing happened", "no, that's not it", "No, no está"):
+        assert operator.denied_retry([*history[:-1], operator.OperatorMessage(role="user", content=denial)],
+                                     ["Slack"], offered) is not None, denial
+    # Not a denial, nothing asked before, or no way to act: the round goes on as before.
+    assert operator.denied_retry([*history[:-1], operator.OperatorMessage(role="user", content="no, open general")],
+                                 ["Slack"], offered) is None
+    assert operator.denied_retry(_said(("assistant", "Hi, I'm here."), ("user", "No, you're not")), ["Slack"], offered) is None
+    assert operator.denied_retry(history, ["Slack"], frozenset({operator.LOOK_AT_SCREEN})) is None
+
+
+def test_heard_lines_are_user_messages_the_denial_retry_reads():
+    heard = [operator.OperatorMessage(role="user", name="heard", content="In Slack, find the channel"),
+             operator.OperatorMessage(role="user", name="heard", content="acme hub daily stats"),
+             operator.OperatorMessage(role="assistant", name="spoken", content="I'm showing the acme hub daily stats channel."),
+             operator.OperatorMessage(role="user", name="heard", content="No, you're not")]
+    got = operator.denied_retry(heard, ["Slack"], frozenset({operator.OPERATE_COMPUTER}))
+    assert got["tool_calls"][0]["arguments"]["goal"] == "In Slack, find the channel acme hub daily stats"
+
+
+
+async def test_a_look_for_a_place_still_owed_opens_it(monkeypatch, inference, decisions_model, mac, no_server_work):
+    from cowork.services import voice_screen
+
+    asked = []
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        asked.append(question)
+        return voice_screen.VisionAnswer(
+            spoken="Yes, I see it: acmehub_daily_stats is in your sidebar, four below inbound-inquiries.", model="vision")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    looked = _looked_for("It's right there, close to inbound inquiries. It's called Acme Hub Daily Stats", app="Slack")
+    looked["messages"][:0] = [
+        {"role": "user", "content": "Can you open the channel Acme Hub Daily Stats"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "o1", "type": "function", "function": {
+            "name": "operate_computer", "arguments": json.dumps({"goal": "Open the Acme Hub Daily Stats channel", "app": "Slack"})}}]},
+        {"role": "tool", "tool_call_id": "o1", "content": "It shows inbound-inquiries, not acmehub_daily_stats."},
+        {"role": "assistant", "content": "It's still showing inbound-inquiries."},
+    ]
+    body = (await _operate(looked)).json()
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer" and call["arguments"] == {"goal": "Open acmehub_daily_stats", "app": "Slack"}
+    assert "Open the Acme Hub Daily Stats channel" in asked[0]
+
+
+def test_the_name_a_look_read_is_the_owed_places_by_the_shared_rule():
+    assert operator.seen_name("I see acme.hub.daily.stats in the sidebar.", "Open the Acme Hub Daily Stats channel") == \
+        "acme.hub.daily.stats"
+    assert operator.seen_name("I see #general in the sidebar.", "Open the Acme Hub Daily Stats channel") == ""
+
+
+def _history(*turns):
+    """A call's history from (role, text) lines and ("call", id, goal, app) / ("result", id, text) steps."""
+    out = []
+    for t in turns:
+        if t[0] == "call":
+            out.append(operator.OperatorMessage.model_validate({"role": "assistant", "content": "", "tool_calls": [
+                {"id": t[1], "type": "function", "function": {"name": operator.OPERATE_COMPUTER,
+                                                              "arguments": json.dumps({"goal": t[2], "app": t[3]})}}]}))
+        elif t[0] == "result":
+            out.append(operator.OperatorMessage(role="tool", tool_call_id=t[1], content=t[2]))
+        else:
+            out.append(operator.OperatorMessage(role=t[0], content=t[1]))
+    return out
+
+
+#: The call where the operator went back to an old channel request after a browse that worked (made-up names).
+_MOVED_ON = (
+    ("user", "Can you open the channel that says Acme Hub Daily Stats"),
+    ("call", "o1", "Open the Slack channel named Acme Hub Daily Stats", "Slack"),
+    ("result", "o1", "It shows inbound-inquiries, not acmehub_daily_stats. Say that in a few words."),
+    ("assistant", "It's still showing inbound-inquiries."),
+    ("user", "Can you scroll down just a little bit"),
+    ("call", "o2", "Scroll down a little in the Acme Hub Daily Stats channel", "Slack"),
+    ("result", "o2", "Now showing Turns to 82. Say that in a few words."),
+    ("assistant", "Now showing Turns to 82."),
+    ("user", "Okay, now, can you go to Chrome, and in Chrome open a new tab"),
+    ("call", "o3", "Open a new tab in Google Chrome", "Google Chrome"),
+    ("result", "o3", "New tab. Say that in a few words."),
+    ("assistant", "New tab."),
+    ("user", "Now go to mail.example.com"),
+    ("call", "o4", "Go to mail.example.com", "Google Chrome"),
+    ("result", "o4", "Opened mail.example.com. Say that in a few words."),
+)
+
+
+def test_a_done_task_for_the_current_request_starts_no_old_one():
+    history = _history(*_MOVED_ON)
+    replay = {"content": "", "tool_calls": [{"id": "x1", "name": operator.OPERATE_COMPUTER, "arguments": {
+        "goal": "Go to the acmehub_daily_stats channel", "app": "Slack"}}]}
+    assert operator.done_stays_done(replay, history)["tool_calls"] == []
+    looked = {"content": "", "tool_calls": [{"id": "x2", "name": operator.LOOK_AT_SCREEN, "arguments": {"app": "Slack"}}]}
+    assert operator.done_stays_done(looked, history)["tool_calls"] == []
+    words = {"content": "Opened mail.example.com.", "tool_calls": []}
+    assert operator.done_stays_done(words, history) == words
+    # A request with more than one part goes on to its next part; a task that didn't get there may be tried again.
+    compound = _history(("user", "Go to Chrome and then open a new tab"), ("call", "c1", "Go to Chrome", "Google Chrome"),
+                        ("result", "c1", "Google Chrome is up. Say that in a few words."))
+    nxt = {"content": "", "tool_calls": [{"id": "x3", "name": operator.OPERATE_COMPUTER, "arguments": {"goal": "Open a new tab"}}]}
+    assert operator.done_stays_done(nxt, compound) == nxt
+    stuck = _history(("user", "Open the Acme Hub Daily Stats channel"), ("call", "s1", "Open it", "Slack"),
+                     ("result", "s1", "It shows inbound-inquiries, not acmehub_daily_stats. Say that in a few words."))
+    assert operator.done_stays_done(replay, stuck) == replay
+
+
+def test_an_older_request_is_closed_once_the_person_moves_on():
+    history = _history(*_MOVED_ON[:4], ("user", "Okay, now go to mail.example.com"))
+    # The channel request was owed only until the person asked something new.
+    assert operator.pending_goal(history) == "Open the Slack channel named Acme Hub Daily Stats"
+    assert operator.pending_goal(_history(*_MOVED_ON[:8], ("user", "Now go to mail.example.com"))) == ""
+    # A denial retries only the most recent request, never an older one.
+    offered = frozenset({operator.OPERATE_COMPUTER})
+    denied = _history(("user", "Open the Acme Hub Daily Stats channel"), ("assistant", "It's open."),
+                      ("user", "Now go to mail.example.com"), ("assistant", "Opened mail.example.com."), ("user", "No, you didn't"))
+    assert operator.denied_retry(denied, ["Slack"], offered)["tool_calls"][0]["arguments"]["goal"] == "Now go to mail.example.com"
+    again = _history(("user", "Open the Acme Hub Daily Stats channel"), ("assistant", "It's open."), ("user", "Try again"))
+    assert operator.denied_retry(again, ["Slack"], offered)["tool_calls"][0]["arguments"]["goal"] == \
+        "Open the Acme Hub Daily Stats channel"
+
+
+def test_a_look_never_opens_a_row_that_doesnt_hold_the_word_said():
+    offered = frozenset({operator.OPERATE_COMPUTER})
+    asked = _history(("user", "Nice. Can you open that first email about Northwind"))
+    assert operator.looked_target_call(asked, "Notice of upcoming debit to your account", offered) is None
+    call = operator.looked_target_call(asked, "Welcome to Northwind - your card is on the way", offered)
+    assert call["tool_calls"][0]["arguments"]["goal"] == "Open Welcome to Northwind - your card is on the way"
+    assert operator.looked_target_call(_history(("user", "open the newsletter")), "Weekly digest", offered) is not None
+
+
+_DOCK_CAPS = frozenset({"widget_show", "widget_close", "widget_minimize", "widget_restore", "widget_move", "widget_change"})
+
+
+@pytest.mark.parametrize(("say", "tool"), [
+    ("yeah minimize the widget", "widget_minimize"), ("hide the chart", "widget_minimize"),
+    ("put the widget away", "widget_minimize"), ("shrink the Acme revenue chart", "widget_minimize"),
+    ("dock the widget", "widget_minimize"), ("send the widget to the corner", "widget_minimize"),
+    ("minimiza el widget", "widget_minimize"), ("esconde el gráfico", "widget_minimize"), ("oculta el panel", "widget_minimize"),
+    ("close the widget", "widget_close"), ("get rid of the chart", "widget_close"), ("dismiss the widget", "widget_close"),
+    ("cierra el widget", "widget_close"),
+    ("bring back the chart", "widget_restore"), ("restore the widget", "widget_restore"),
+    ("open the minimized widget", "widget_restore"), ("restaura el widget", "widget_restore"),
+    ("trae de vuelta el gráfico", "widget_restore"),
+])
+def test_minimize_close_and_restore_wording_by_rule(say, tool):
+    got = operator.widget_call(say, _DOCK_CAPS, [], ["Northwind signups", "Acme revenue by month"])
+    assert got["tool_calls"][0]["name"] == tool, say
+    docked = [{"title": "Northwind signups", "status": "ready"}, {"title": "Acme revenue by month", "status": "updating"}]
+    assert operator.widget_call(say, _DOCK_CAPS, [], docked)["tool_calls"][0]["name"] == tool, say
+
+
+def test_a_restore_matches_the_minimized_title_by_the_shared_name_rule():
+    docked = ["Northwind signups", "Acme revenue by month"]
+    call = operator.widget_call("bring back the Acme revenue chart", _DOCK_CAPS, [], docked)["tool_calls"][0]
+    assert call["arguments"] == {"title": "Acme revenue by month"}
+    call = operator.widget_call("reopen the northwind-signups widget", _DOCK_CAPS, [], docked)["tool_calls"][0]
+    assert (call["name"], call["arguments"]) == ("widget_restore", {"title": "Northwind signups"})
+    # No title: the one minimized last. Nothing minimized: showing it again, as before.
+    assert operator.widget_call("restore the widget", _DOCK_CAPS, [], docked)["tool_calls"][0]["arguments"] == {
+        "title": "Acme revenue by month"}
+    assert operator.widget_call("bring back the chart", _DOCK_CAPS, [], [])["tool_calls"][0]["name"] == "widget_show"
+
+
+def test_a_client_without_the_dock_never_gets_a_close_for_minimize():
+    old = frozenset({"widget_show", "widget_close", "widget_move", "widget_change"})
+    assert operator.widget_call("minimize the widget", old) is None
+    assert operator.widget_call("hide the widget", old) is None
+    assert operator.widget_call("restore the widget", old, [], ["Acme revenue by month"])["tool_calls"][0]["name"] == "widget_show"
+    by_name = {t["function"]["name"]: t["function"] for t in operator.DESKTOP_TOOLS}
+    assert "never this" in by_name["widget_close"]["description"]
+    assert "Never widget_close" in by_name["widget_minimize"]["description"]
+
+
+def test_the_voice_sees_the_minimized_widgets():
+    from cowork.services import voice_screen
+
+    screen = voice_screen.ScreenContext.model_validate({"app": "Slack", "widgets_minimized": [
+        {"title": "Northwind signups", "status": "ready"}, {"title": "Acme revenue by month", "status": "compiling"},
+        "Acme revenue by month", 7, {"status": "ready"}]})
+    assert screen.widgets_minimized == ["Northwind signups", "Acme revenue by month"]
+    block = voice_screen.computer_screen_block(screen)
+    assert 'Minimized widgets (in the dock, newest last; widget_restore brings one back): "Northwind signups", ' \
+        '"Acme revenue by month"' in block
+
+
+def test_a_typing_goal_comes_from_inputs_text_never_the_goal():
+    llm = {"content": "", "tool_calls": [{"id": "m0", "name": operator.OPERATE_COMPUTER, "arguments": {
+        "goal": "Type \u201cship it\u201d into the currently open terminal prompt and submit it.", "app": "Terminal",
+        "inputs": {"text": "ship it"}, "submit": True}}]}
+    [call] = operator.typed_goal(llm)["tool_calls"]
+    assert call["arguments"]["goal"] == 'Type "ship it" and press Enter'
+    assert call["arguments"]["inputs"] == {"text": "ship it"} and call["arguments"]["app"] == "Terminal"
+    no_submit = {**llm["tool_calls"][0], "arguments": {**llm["tool_calls"][0]["arguments"], "submit": False}}
+    assert operator.typed_goal({"tool_calls": [no_submit]})["tool_calls"][0]["arguments"]["goal"] == 'Type "ship it"'
+    # Not a typing goal, or no text: as it was.
+    other = {"tool_calls": [{"id": "m1", "name": operator.OPERATE_COMPUTER, "arguments": {
+        "goal": "Go to the Acme channel", "inputs": {"channel": "Acme"}}}]}
+    assert operator.typed_goal(other) == other
+    by_name = {t["function"]["name"]: t["function"] for t in operator.TOOLS + operator.DESKTOP_TOOLS}
+    assert "submit" in by_name["operate_computer"]["parameters"]["properties"]
+    assert "never where typed words come from" in by_name["operate_computer"]["parameters"]["properties"]["inputs"]["description"]
+
+
+SLACK_UP = {"app": "Slack", "window_title": "all-team_general - Acme - Slack", "running": ["Slack", "Google Chrome"]}
+
+
+async def test_an_app_the_quick_move_already_brought_up_is_said_without_a_look(inference, mac, no_server_work):
+    # 11:08: "go to Slack" was moved locally in 142 ms, then the round looked at Slack to say so.
+    for said in ("Hey, can you go to Slack", "bring slack to the front please", "Can you go to my Slack window please"):
+        answered = await _operate({"messages": [{"role": "user", "content": said}],
+                                   "capabilities": ["look_at_screen", "open_app"], "screen": SLACK_UP})
+        assert answered.status_code == 200, answered.text
+        assert answered.json() == {"content": "Slack's up.", "tool_calls": []}
+    assert inference.seen == []  # no model, no look
+    # Anything more than bringing it up, another app, or another window still goes to the round.
+    for said, screen in (("what's on Slack", SLACK_UP), ("go to Chrome", SLACK_UP),
+                         ("switch to the other slack window", SLACK_UP), ("go to Slack", {**SLACK_UP, "app": "Google Chrome"})):
+        await _operate({"messages": [{"role": "user", "content": said}], "capabilities": ["look_at_screen", "open_app"],
+                        "screen": screen})
+    assert len(inference.seen) >= 4
+
+
+
+async def test_only_desktop_v2_rounds_read_the_persons_connectors_and_turn_tiers_on(monkeypatch):
+    """A round without the client's tier or cowork context (a released build) never waits on the connectors or
+    gets the tiers; a current desktop client's round, with either, gets both."""
+    from cowork.api.v1.endpoints import voice as endpoint
+    from cowork.services import computer
+
+    seen, read = [], []
+
+    async def run_round(*args, **kwargs):
+        seen.append(kwargs)
+        return SimpleNamespace(answer={"content": "", "tool_calls": []}, model="m", ms=1, route="llm")
+
+    async def connectors(scope, request, sent=None):
+        read.append(sent)
+        return {"connected": [{"id": "gmail", "label": "Gmail", "kind": "communication"}]}
+    monkeypatch.setattr(operator, "run_round", run_round)
+    monkeypatch.setattr(endpoint, "_voice_connectors", connectors)
+    monkeypatch.setattr(computer, "on_desktop", lambda: True)
+    msgs = [{"role": "user", "content": "connect Gmail"}]
+    assert (await _operate({"messages": msgs})).status_code == 200
+    assert not read and seen[-1]["connectors"] is None and "tiers" not in seen[-1]
+    await _operate({"messages": msgs, "tier": "act"})
+    assert read == [None] and seen[-1]["connectors"]["connected"][0]["label"] == "Gmail" and seen[-1]["tiers"] is True
+    await _operate({"messages": msgs, "cowork": {"connectors": [{"name": "Warehouse", "kind": "postgres", "connected": True}]}})
+    assert read[-1]["connectors"][0]["kind"] == "postgres" and seen[-1]["tiers"] is True
+    monkeypatch.setattr(computer, "on_desktop", lambda: False)  # the cloud's web voice sends cowork too: no tiers
+    await _operate({"messages": msgs, "cowork": {"connectors": []}})
+    assert "tiers" not in seen[-1]
+
+
+async def test_connectors_carry_their_own_name_and_whether_they_need_reconnecting(monkeypatch):
+    from cowork.api.v1.endpoints import voice as endpoint
+    from cowork.api.v1.endpoints.connectors import connections
+
+    endpoint._connectors_seen.clear()
+
+    async def listed(scope, request):
+        return [SimpleNamespace(engine="gmail", label="dana@example.com", status="needs_reconnect", name="dana@example.com"),
+                SimpleNamespace(engine="slack", label=None, status=None, name="acme")]
+    monkeypatch.setattr(connections, "list_connections", listed)
+    got = await endpoint._voice_connectors(SimpleNamespace(org_id="o", user_id="w"), SimpleNamespace(),
+                                           {"connectors": [{"name": "ola@example.com", "kind": "outlook", "connected": True}]})
+    assert "@" not in json.dumps(got)
+    assert got["connected"][0] == {"id": "gmail", "label": "Gmail", "kind": "communication", "reconnect": True}
+    line = operator.connectors_line(got)
+    assert "Gmail (communication, needs reconnecting)" in line and "Slack (communication)" in line
+    assert got["widgets"] is True
+    for off in ({"floating_widgets": False, "widgets": False}, {"widgets": False}):
+        endpoint._connectors_seen.clear()
+        assert (await endpoint._voice_connectors(SimpleNamespace(org_id="o", user_id="w"), SimpleNamespace(), off))[
+            "widgets"] is False
+
+
+# ── smoke test 24 Dec (anonymised): tabs, looks that claim actions, widget tools with none open ──
+
+
+async def test_a_look_reply_that_claims_it_chose_a_tab_never_speaks_and_the_change_goes_to_the_computer(
+        monkeypatch, inference, decisions_model, mac, no_server_work):
+    from cowork.services import voice_screen
+
+    async def answer_from_frame(scope, question, frame, right_now):
+        return voice_screen.VisionAnswer(
+            spoken="You're in Terminal now, and I took that as the second-to-last tab, the one beside the last.",
+            model="vision")
+
+    monkeypatch.setattr(voice_screen, "answer_from_frame", answer_from_frame)
+    body = (await _operate(_looked_for("Go to Terminal, open the tab second to last", app="Terminal"))).json()
+    [call] = body["tool_calls"]
+    assert call["name"] == "operate_computer" and call["arguments"]["goal"] == "Go to Terminal, open the tab second to last"
+    assert "took that" not in body["content"]
+    # A question whose reply is all claim says none of it: the round goes on without the look's words.
+    body = (await _operate(_looked_for("What tabs do I have in Terminal?", app="Terminal"))).json()
+    assert body["tool_calls"] == [] and "took that" not in body["content"], body
+    assert "never say you did" in voice_screen.VISION_SYSTEM
+
+
+def test_a_look_reply_keeps_only_what_it_describes():
+    from cowork.services import voice_screen
+
+    said = "There are four tabs. I took that as the third one. The last is a build log."
+    assert voice_screen.without_action_claims(said) == "There are four tabs. The last is a build log."
+    assert voice_screen.without_action_claims("The Send button is greyed out.") == "The Send button is greyed out."
+
+
+@pytest.mark.parametrize(("request_", "look_stays"), [
+    ("Go to Terminal, open the tab second to last", False), ("Can you switch tabs to the one second to last", False),
+    ("Can you click the Join button", False), ("What's on my screen?", True), ("What apps are open?", True),
+    ("Tell me what the open tab says", True),
+])
+async def test_a_look_picked_for_a_change_to_the_screen_goes_to_operate_computer(request_, look_stays):
+    look = {"content": "", "tool_calls": [{"id": "c1", "name": "look_at_screen", "arguments": {"app": "Terminal"}}]}
+    msgs = [operator.OperatorMessage(role="user", content=request_)]
+    got = operator.look_for_action(look, msgs, frozenset({"look_at_screen", "operate_computer"}))
+    assert (got is look) is look_stays
+    if not look_stays:
+        assert got["tool_calls"][0]["name"] == "operate_computer" and got["tool_calls"][0]["arguments"]["app"] == "Terminal"
+    assert operator.look_for_action(look, msgs, frozenset({"look_at_screen"})) is look  # nothing to act with
+
+
+def test_switching_tabs_is_never_a_widget_control_change():
+    offered = frozenset(operator.CAPABILITIES | {"operate_computer"})
+    for said in ("Can you switch tabs to the one second to last", "switch to the other window", "switch desktops"):
+        assert not operator.control_change(said, ["Terminal"]) and operator.widget_call(said, offered, ["Terminal"], []) is None
+    assert operator.control_change("turn the dark mode switch on", [])  # a switch control still is one
+    assert "second-to-last tab" in next(t["function"]["description"] for t in operator.DESKTOP_TOOLS
+                                        if t["function"]["name"] == "operate_computer")
+
+
+def test_widget_tools_are_offered_only_while_a_widget_is_open():
+    caps = ["open_app", "look_at_screen", "operate_computer", *sorted(operator.SCREEN_WIDGET_TOOLS)]
+    none_open = operator.without_closed_widget_tools(caps, {"widgets": []})
+    assert not set(none_open) & (operator.SCREEN_WIDGET_TOOLS - {operator.WIDGET_SHOW}) and operator.WIDGET_SHOW in none_open
+    # Unknown keeps every tool, as today: no cowork (released builds), no widgets key, or the older boolean either way.
+    for unknown in (None, {}, {"connectors": []}, {"widgets": True}, {"widgets": False}):
+        assert operator.without_closed_widget_tools(caps, unknown) == caps, unknown
+    # Floating widgets off: none of them, widget_show included, whatever widgets says.
+    for off in ({"floating_widgets": False, "widgets": False}, {"floating_widgets": False, "widgets": [{"title": "x"}]}):
+        assert not set(operator.without_closed_widget_tools(caps, off)) & operator.SCREEN_WIDGET_TOOLS
+    assert operator.without_closed_widget_tools(caps, {"floating_widgets": True, "widgets": True}) == caps  # list unread
+    # One open: all of them.
+    assert operator.without_closed_widget_tools(caps, {"widgets": [{"title": "Q3 chart"}]}) == caps
+
+
+async def test_the_operate_endpoint_drops_widget_tools_when_the_client_reports_none_open(monkeypatch):
+    from cowork.api.v1.endpoints import voice as endpoint
+
+    seen = []
+
+    async def run_round(*args, **kwargs):
+        seen.append(kwargs["capabilities"])
+        return SimpleNamespace(answer={"content": "", "tool_calls": []}, model="m", ms=1, route="llm")
+
+    async def connectors(scope, request, sent=None):
+        return None
+    monkeypatch.setattr(operator, "run_round", run_round)
+    monkeypatch.setattr(endpoint, "_voice_connectors", connectors)
+    caps = ["widget_change", "widget_close", "widget_show"]
+    await _operate({"messages": [{"role": "user", "content": "switch tabs"}], "capabilities": caps,
+                    "cowork": {"connectors": [], "widgets": []}})
+    assert "widget_change" not in seen[-1] and "widget_close" not in seen[-1] and "widget_show" in seen[-1]
+    for unknown in ({"connectors": [], "widgets": True}, {"connectors": [], "widgets": False}, {"connectors": []}, None):
+        await _operate({"messages": [{"role": "user", "content": "switch tabs"}], "capabilities": caps,
+                        **({"cowork": unknown} if unknown is not None else {})})
+        assert seen[-1] == caps, unknown
+    await _operate({"messages": [{"role": "user", "content": "make it red"}], "capabilities": caps,
+                    "cowork": {"connectors": [], "widgets": [{"title": "Q3 chart"}]}})
+    assert seen[-1] == caps
+
+
+async def test_a_look_answers_within_its_one_bound_even_when_the_model_is_slow_to_open(monkeypatch):
+    """The look stays well under /voice/next's 15 s round: opening the person's model is cut at VISION_OPEN_TIMEOUT_S,
+    and the answer gets only what is left of VISION_TIMEOUT_S."""
+    import asyncio
+
+    from cowork.services import quick_edit, voice_screen
+
+    async def slow_open(scope):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(quick_edit, "resolve_backend", slow_open)
+    monkeypatch.setattr(voice_screen, "VISION_OPEN_TIMEOUT_S", 0.1)
+    started = time.monotonic()
+    seen = await voice_screen.answer_from_frame(None, "what is this?", PICTURE, "")
+    assert seen.error == "timeout" and time.monotonic() - started < 1.0
+    assert voice_screen.VISION_OPEN_TIMEOUT_S < voice_screen.VISION_TIMEOUT_S < 15

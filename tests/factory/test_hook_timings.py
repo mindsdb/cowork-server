@@ -19,6 +19,7 @@ from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH
 from cowork.factory.hook_timings import HookTimingWriter
 from cowork.factory.hooks import HookTiming
 from cowork.factory.models import FactoryHookTimingRow
+from cowork.factory.organization_schema import ORGANIZATION_COLUMN
 from cowork.factory.usage_summary import (
     SummaryVersions,
     UsageSummary,
@@ -139,7 +140,8 @@ async def test_a_handled_hook_is_answered_before_its_row_is_written(factory_home
     # SQLAlchemy's inspector reads the table's columns on either database, where PRAGMA table_info is SQLite's own.
     with read_transaction(db_uri=factory_home.db_uri) as session:
         columns = {column["name"] for column in inspect(session.connection()).get_columns("factory_hook_timings")}
-    assert columns == {"id", "received_at", "user_id", "harness", "kind", "handling_ms"}
+    # Only PostgreSQL's rows name their organization.
+    assert columns - {ORGANIZATION_COLUMN} == {"id", "received_at", "user_id", "harness", "kind", "handling_ms"}
     assert not any("private words" in str(row) for row in factory_home.rows(sql="SELECT * FROM factory_hook_timings"))
 
 

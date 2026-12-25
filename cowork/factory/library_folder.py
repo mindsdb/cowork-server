@@ -74,6 +74,7 @@ from cowork.factory.library import (
     LibraryError,
     LibraryFolder,
     PageLocationError,
+    _file_states,
     _is_text,
     _missing_folders,
     _own_folder,
@@ -86,9 +87,11 @@ from cowork.factory.library import (
     copy_pages_into_folder_in_transaction,
     folder_page_location,
     hand_over_project_page_in_transaction,
+    library_roots,
     linked_pasted_images,
     list_folder_file_in_transaction,
     made_by_a_listing,
+    store_file_stamp,
     store_library_folder,
     untouched_project_page,
 )
@@ -545,6 +548,10 @@ class FolderFile:
     #: listed from the file keeps it, so the watcher's first look reads nothing.
     stamp: FileStamp
 
+    @classmethod
+    def from_stat(cls, *, path: str, info: os.stat_result) -> "FolderFile":
+        return cls(path=path, changed_at=_file_time(ns=info.st_mtime_ns), stamp=FileStamp.from_stat(info=info))
+
 
 @dataclass
 class FolderWalk:
@@ -552,7 +559,7 @@ class FolderWalk:
 
     #: The Markdown files a page may hold (``folder_page_location``), sorted by path.
     files: list[FolderFile] = field(default_factory=list)
-    #: The image files a page may hold (``names_image_file``), sorted by path. They count toward no Markdown
+    #: The image files a page may hold (``names_image_file``), in scan order. They count toward no Markdown
     #: number here, since a Save hands over, copies and refuses by its Markdown files alone.
     images: list[FolderFile] = field(default_factory=list)
     #: Every image file found, the ones past ``LIBRARY_FOLDER_IMAGE_LIMIT`` included.
@@ -969,9 +976,7 @@ class _Walker:
         except OSError:
             found.skipped.append(_skipped(path=path, reason="unreadable"))
             return True
-        (found.images if image else found.files).append(FolderFile(
-            path=path, changed_at=_file_time(ns=info.st_mtime_ns), stamp=FileStamp.from_stat(info=info),
-        ))
+        (found.images if image else found.files).append(FolderFile.from_stat(path=path, info=info))
         return True
 
 
@@ -1025,10 +1030,10 @@ def walk_library_folder(
     ``LIBRARY_FOLDER_WALK_ENTRY_LIMIT`` entries
     (``FolderWalk.over_limit``). It counts a file under a name a
     page can't hold, or whose modification time it can't read, among
-    ``skipped``. Images count on their own: past
-    ``LIBRARY_FOLDER_IMAGE_LIMIT`` the walk takes no more of them and goes
-    on for Markdown files (``FolderWalk.images_over_limit``). Which images
-    it takes then follows the order each folder's scan answers. A set
+    ``skipped``. The walk takes image stamps in scan order up to
+    ``LIBRARY_FOLDER_IMAGE_LIMIT``, then keeps only the later images' paths
+    (``FolderWalk.images_over_limit``) and goes on for Markdown files.
+    ``_new_files`` decides which new images fit. A set
     ``stop`` ends the walk at its next entry or
     folder (``FolderWalk.stopped``). ``found`` is an empty record the walk
     fills as it goes, so a run's GET can count the files found so far.
@@ -1055,7 +1060,6 @@ def walk_library_folder(
             raise
         raise refusal from error
     walker.found.files.sort(key=lambda file: file.path)
-    walker.found.images.sort(key=lambda file: file.path)
     return walker.found
 
 
@@ -1886,8 +1890,12 @@ def save_library_folder(
     if saved is not None:
         drop_run(db_uri=db_uri, project_id=str(project_id), run=run)
         return saved.model_copy(update={"run": library_folder_run(db_uri=db_uri, project_id=str(project_id))})
-    # The walk's files, until the listing learns which of them are new, so the answer already reads as a listing.
-    run.count.total = len(run.walk.files) + len(run.walk.images)
+    if run.walk_again:
+        # The copy changed what the walk would find. Keep reporting finding, with no total, until the new walk ends.
+        run.walk = FolderWalk()
+    else:
+        # The walk's files, until the listing learns which of them are new, so the answer already reads as a listing.
+        run.count.total = len(run.walk.files) + len(run.walk.images)
     run.thread = threading.Thread(
         target=_list_after_save, name="library-folder-save", daemon=True,
         kwargs={"db_uri": db_uri, "project_id": project_id, "owner_user_id": owner_user_id, "run": run},
@@ -2002,11 +2010,9 @@ def _list_after_save(*, db_uri: str, project_id: UUID, owner_user_id: str, run: 
         # the copy wrote only the project's own pages, which the listing never lists
         # again, and a file added since the walk lists at the next listing. A pasted
         # image lists now, and a new walk finds it by the folder's ignore files.
-        walk: FolderWalk | None = run.walk
-        if run.walk_again:
-            run.walk, walk = FolderWalk(), None
         listed = list_library_folder(
-            db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id, stop=run.stop, walk=walk, run=run,
+            db_uri=db_uri, project_id=project_id, owner_user_id=owner_user_id, stop=run.stop,
+            walk=None if run.walk_again else run.walk, run=run,
         )
         if run.count.stopped:
             # The sidecar's shutdown stopped the listing; its start listing lists the rest.
@@ -2085,6 +2091,8 @@ class _Known(NamedTuple):
     #: the volume opens under a spelling the folder's rule keys apart
     #: (``_one_file``).
     project_paths: dict[str, list[str]]
+    #: All the project's image pages, including missing and archived ones. A delete's unlisted path holds no page.
+    images: int
 
 
 #: SQLite's default bound on the parameters of one statement is 32,766; a
@@ -2112,14 +2120,20 @@ def _created_key(*, path: str) -> str | None:
 
 def _known(*, session: Session, project_id: UUID, walk: FolderWalk) -> _Known:
     project = str(project_id)
-    stored = [
-        *session.exec(select(LibraryPageRow.path_key, LibraryPageRow.path).where(LibraryPageRow.project_id == project)),
-        *session.exec(select(LibraryUnlistedFile.path_key, LibraryUnlistedFile.path).where(
-            LibraryUnlistedFile.project_id == project,
-        )),
-    ]
+    project_keys: set[str] = set()
     project_paths: dict[str, list[str]] = {}
-    for _, path in stored:
+    images = 0
+    for key, path, kind in session.exec(select(
+        LibraryPageRow.path_key, LibraryPageRow.path, LibraryPageRow.kind,
+    ).where(LibraryPageRow.project_id == project)):
+        project_keys.add(key)
+        project_paths.setdefault(path_key(path=path), []).append(path)
+        if kind == IMAGE_KIND:
+            images += 1
+    for key, path in session.exec(select(LibraryUnlistedFile.path_key, LibraryUnlistedFile.path).where(
+        LibraryUnlistedFile.project_id == project,
+    )):
+        project_keys.add(key)
         project_paths.setdefault(path_key(path=path), []).append(path)
     created = [key for key in (_created_key(path=file.path) for file in walk.files) if key is not None]
     created_keys: set[str] = set()
@@ -2127,7 +2141,7 @@ def _known(*, session: Session, project_id: UUID, walk: FolderWalk) -> _Known:
         created_keys.update(session.exec(
             select(LibraryPageRow.path_key).where(col(LibraryPageRow.path_key).in_(chunk))
         ))
-    return _Known(project_keys={key for key, _ in stored}, created_keys=created_keys, project_paths=project_paths)
+    return _Known(project_keys=project_keys, created_keys=created_keys, project_paths=project_paths, images=images)
 
 
 def _entry(*, folder: Path, path: str) -> os.stat_result | None:
@@ -2197,20 +2211,35 @@ class _NewFiles(NamedTuple):
 
 def _new_files(*, folder: Path, walk: FolderWalk, known: _Known, names: NameFolding) -> _NewFiles:
     """The walk's files a listing adds pages for, and the images it leaves
-    out for ``LIBRARY_FOLDER_IMAGE_LIMIT``. The walk picks the images under
-    the limit in the scan's order, so a new file can push one that has a page
-    past it. That one keeps its page and its place: it isn't left out, and
-    one new image fewer lists for it, so the listed images never pass the
-    limit."""
-    def new(path: str) -> bool:
+    out for ``LIBRARY_FOLDER_IMAGE_LIMIT``. Every retained image keeps its
+    place, even if the walk didn't see it. A file a delete left unlisted
+    takes no place. If the walk stamped such a file among its first images,
+    there may be room for a later one whose name alone the walk kept. Take
+    its stamp now, through the same pinned lookup as ``_one_file``."""
+    def new(*, path: str) -> bool:
         return _is_new(folder=folder, path=path, known=known, names=names)
 
-    images = [file for file in walk.images if new(file.path)]
-    left_out = [path for path in walk.images_over_limit if new(path)]
-    room = max(0, len(images) - (len(walk.images_over_limit) - len(left_out)))
+    room = max(0, LIBRARY_FOLDER_IMAGE_LIMIT - known.images)
+    images = [file for file in walk.images if new(path=file.path)]
+    left_out = [file.path for file in images[room:]]
+    images = images[:room]
+    for path in walk.images_over_limit:
+        if not new(path=path):
+            continue
+        if len(images) == room:
+            left_out.append(path)
+            continue
+        if not _listable_name(name=path.rsplit("/", 1)[-1]):
+            walk.skipped.append(_skipped(path=path, reason="name"))
+            continue
+        info = _entry(folder=folder, path=path)
+        if info is None or is_link(info=info) or not stat.S_ISREG(info.st_mode):
+            walk.skipped.append(_skipped(path=path, reason="unreadable"))
+            continue
+        images.append(FolderFile.from_stat(path=path, info=info))
     return _NewFiles(
-        files=[*(file for file in walk.files if new(file.path)), *images[:room]],
-        images_left_out=[*(file.path for file in images[room:]), *left_out],
+        files=[*(file for file in walk.files if new(path=file.path)), *images],
+        images_left_out=left_out,
     )
 
 
@@ -2331,6 +2360,46 @@ def _still_saved(*, session: Session, project_id: UUID, saved: _FolderRow) -> Fa
     return row
 
 
+def _refresh_image_dates(
+    *, db_uri: str, project_id: UUID, saved: _FolderRow, walk: FolderWalk, stop: threading.Event | None,
+) -> None:
+    """Look also updates dates in folders whose watch stopped. Use the walk
+    to skip unchanged dates. A known image past the walk's limit has no
+    stamp there, so check it too. Recheck candidates under the writer so
+    an older walk can't overwrite a newer watcher update."""
+    if not walk.image_files:
+        return
+    modified = {file.path: file.stamp.modified for file in walk.images}
+    # A case-only rename can leave the page under another spelling even
+    # outside NameFolding's alphabet. Fold only to choose paths to recheck.
+    folded = {path_key(path=path) for path in modified}
+    folded.update(path_key(path=path) for path in walk.images_over_limit)
+    active = (
+        LibraryPageRow.project_id == str(project_id), LibraryPageRow.kind == IMAGE_KIND,
+        LibraryPageRow.file_origin == "folder", col(LibraryPageRow.trashed_at).is_(None),
+    )
+    with read_transaction(db_uri=db_uri) as session:
+        rows = session.exec(select(
+            LibraryPageRow.page_id, LibraryPageRow.path, LibraryPageRow.file_mtime_ns,
+        ).where(*active))
+        changed = [
+            page_id for page_id, path, last in rows
+            if (modified[path] != last if path in modified else path_key(path=path) in folded)
+        ]
+    for ids in _chunks(changed, LISTING_BATCH_PAGES):
+        if stop is not None and stop.is_set():
+            return
+        with write_transaction(db_uri=db_uri) as session:
+            if _still_saved(session=session, project_id=project_id, saved=saved) is None:
+                return
+            pages = session.exec(select(LibraryPageRow).where(*active, col(LibraryPageRow.page_id).in_(ids))).all()
+            stamps: dict[str, FileStamp] = {}
+            states = _file_states(roots=library_roots(session=session, db_uri=db_uri), pages=pages, stamps=stamps)
+            for page in pages:
+                if page.page_id not in states and (stamp := stamps.get(page.page_id)) is not None:
+                    store_file_stamp(session=session, page=page, stamp=stamp)
+
+
 def _ignored_page_ids(*, db_uri: str, project_id: UUID, walk: FolderWalk, names: NameFolding) -> list[str]:
     """The id of each listed page of the project (``LISTED_FILE_KINDS``), not
     archived, whose path is a file the walk found the folder's ignore files
@@ -2394,11 +2463,12 @@ def _remove_ignored_listed_pages(
 ) -> int:
     """Delete each page a listing made from a file that the folder's ignore
     files now name, while the page holds nothing of Cowork's own
-    (``_listed_only``), and answer how many went. Each goes by Delete's
-    own path for a page whose file is the person's (``delete_page``),
-    which leaves the file byte for byte, and records no unlisted file, so
-    a file that stops being ignored is a new file to the next listing. Any
-    other page stays: one the person or an agent saved, one with a note, a
+    (``_listed_only``), and answer how many went. An image loses only its
+    row. A note goes by Delete's own path for a page whose file is the
+    person's (``delete_page``). Both leave the file byte for byte and
+    record no unlisted file, so a file that stops being ignored is a new
+    file to the next listing. Every other page stays, including one the
+    person or an agent saved, one with a note, a
     send, a comment or an open ask, a project note (README, Context, State
     or Log) and an archived page, which waits for the person's Restore or
     Delete for good. The pages are read again in each write, a batch of at
@@ -2417,6 +2487,12 @@ def _remove_ignored_listed_pages(
             if _still_saved(session=session, project_id=project_id, saved=saved) is None:
                 break
             for page in _listed_only(session=session, page_ids=chunk):
+                if page.kind == IMAGE_KIND and page.head_version == 0 and page.pending_version is None:
+                    # An image page never publishes a version. There is no staged write to recover, so don't
+                    # scan and sync the same folder once for each image in it (library_purge._remove_page_file).
+                    session.delete(page)
+                    removed += 1
+                    continue
                 try:
                     with session.begin_nested():
                         delete_page(session=session, page=page, marked=None, record_unlisted=False)
@@ -2465,7 +2541,7 @@ def list_library_folder(
     whose GET reports the listing: the walk fills its ``walk`` and the
     listing its ``count`` as they go.
 
-    Every listing whose walk ends, one over a limit too, then deletes each
+    Every listing whose walk ends, one over a limit too, first deletes each
     page a listing made from a file that the folder's ignore files now
     name, while nothing of Cowork's own is on it, and leaves the file where
     it is (``_remove_ignored_listed_pages``). The watcher's targets are
@@ -2504,8 +2580,15 @@ def list_library_folder(
         walk = walk_library_folder(folder=saved.folder, stop=stop, found=None if run is None else run.walk)
     count = _ListingCount() if run is None else run.count
     count.stopped = walk.stopped
+    # Capacity includes every image page the project keeps. Free only the places the ignore rules actually removed.
+    removed = 0 if walk.stopped else _remove_ignored_listed_pages(
+        db_uri=db_uri, project_id=project_id, saved=saved, walk=walk, stop=stop,
+    )
     images_left_out: list[str] = []
     if not walk.stopped and walk.over_limit is None:
+        # Start has its own metadata check (capture_outside_edits). Save has no previous listing.
+        if run is None or run.kind == "look":
+            _refresh_image_dates(db_uri=db_uri, project_id=project_id, saved=saved, walk=walk, stop=stop)
         with read_transaction(db_uri=db_uri) as session:
             known = _known(session=session, project_id=project_id, walk=walk)
         new_files, images_left_out = _new_files(folder=saved.folder, walk=walk, known=known, names=saved.names)
@@ -2520,9 +2603,6 @@ def list_library_folder(
                     break
                 _list_batch(session=session, row=row, batch=batch, at=datetime.now(UTC), count=count)
             count.committed = count.listed
-    removed = 0 if walk.stopped else _remove_ignored_listed_pages(
-        db_uri=db_uri, project_id=project_id, saved=saved, walk=walk, stop=stop,
-    )
     if not walk.stopped:
         at = datetime.now(UTC)
         with write_transaction(db_uri=db_uri) as session:

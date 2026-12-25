@@ -42,7 +42,7 @@ from cowork.factory.claude_transcript import (
 )
 from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS, PermissionModeFlag
 from cowork.factory.dialect import json_seq
-from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr, hook_refusal
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
 from cowork.factory.go_records import GoPick, launch_go, recorded_pick
 from cowork.factory.hook_inputs import (
@@ -1062,12 +1062,12 @@ def _observe_hook(
             draft_pr = hook_draft_pr(fields=payload.tool_input, agent=scope.flow_agent)
             if draft_pr is not None:
                 summary = ask_summary(draft=draft_pr)
-            # Input the card can't show leaves draft_pr None. Where the Inbox answers, hook_refusal denies input
-            # whose fields don't fit the tool, naming them; elsewhere prepare_opening keeps that ask in the tab.
             actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))
-            refused = hook_refusal(session_id=session_id, scope=scope, fields=payload.tool_input) if actionable else None
-            if refused is not None:
-                changes.settled = SettledHook(answer=refused)
+            if hook.draft_check is None:
+                return
+            if hook.draft_check.refused is not None and (actionable or draft_pr is not None):
+                if actionable:
+                    changes.settled = SettledHook(answer=hook.draft_check.refused)
                 return
         else:
             grant = permission_grant(payload)
@@ -1156,6 +1156,8 @@ def _observe_hook(
         input=_input_key(payload) if isinstance(payload, PermissionRequest) else None, origin=origin, tool=tool,
         terminal_reason=terminal_reason, agent=payload.agent_id is not None, agent_id=id_digest(payload.agent_id),
     )
+    if draft_pr is not None and hook.draft_check is not None:
+        mark = mark.model_copy(update={"draft_revision": hook.draft_check.revision})
     if placeholder is not None:
         if placeholder.hook_match is not None:
             # Preserve any identifying information that only the notification supplied.

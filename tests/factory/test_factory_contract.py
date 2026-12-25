@@ -671,7 +671,10 @@ def test_the_next_agent_route_and_bodies():
     so a refusal without one carries no ``ask_id`` key."""
     from fastapi.routing import APIRoute
 
-    from cowork.factory.handoff_answers import NextAgentAnswer, NextAgentRefusal, NextAgentRefused, NextAgentRequest
+    from cowork.factory.handoff_answers import (
+        DeniedDraftPrRequest, NextAgentAnswer, NextAgentRefusal, NextAgentRefused, NextAgentRequest,
+    )
+    from cowork.factory.schemas import DeniedDraftPr, SnapshotWorkItem, factory_api_markers
     from cowork.server import create_app
 
     assert contract.WORK_ITEM_NEXT_AGENT_PATH == "/api/v1/factory/work-items/{work_item_id}/next-agent"
@@ -690,7 +693,12 @@ def test_the_next_agent_route_and_bodies():
         for method in route.methods
     }
     assert (contract.WORK_ITEM_NEXT_AGENT_PATH, "POST") in served
-    assert list(NextAgentRequest.model_fields) == ["flow_agent"]
+    assert list(NextAgentRequest.model_fields) == ["flow_agent", "denied_draft_pr"]
+    assert NextAgentRequest(flow_agent="review").denied_draft_pr is None
+    assert list(DeniedDraftPrRequest.model_fields) == ["ask_id", "opened_seq", "note"]
+    assert list(DeniedDraftPr.model_fields) == ["session_id", "ask_id", "opened_seq"]
+    assert SnapshotWorkItem.model_fields["denied_draft_pr"].default is None
+    assert "draft-pr-checks" in factory_api_markers()
     assert list(NextAgentAnswer.model_fields) == ["ask_id"]
     assert list(NextAgentRefusal.model_fields) == ["error", "ask_id"]
     assert NextAgentRefusal(error="not_open").model_dump(mode="json") == {"error": "not_open"}

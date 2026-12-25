@@ -14,14 +14,21 @@ older ``cowork.db`` back by hand, so a counter could repeat an epoch an
 earlier start already served. The epoch is read from the clock instead, in
 Unix milliseconds, and is never less than the stored one plus one. The
 factory lineage's revision seeds it the same way.
+
+On PostgreSQL each organization has a stream of its own, with its own epoch
+and its own ``seq`` from 1. ``writable_stream`` makes its row at the
+organization's first write.
 """
 
 import logging
 import time
 from datetime import UTC, datetime
 
+from sqlmodel import Session
+
 from cowork.db.session import sqlite_database_file
 from cowork.factory.contract import RESTORE_MARKER_SUFFIX
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.models import STREAM_ROW_ID, FactoryStreamState
 from cowork.factory.write_path import write_transaction
 
@@ -31,6 +38,20 @@ logger = logging.getLogger(__name__)
 def next_epoch(*, stored: int) -> int:
     """An epoch above ``stored`` that no earlier start served."""
     return max(stored + 1, time.time_ns() // 1_000_000)
+
+
+def writable_stream(*, session: Session) -> FactoryStreamState:
+    """The stream's row in a write transaction. The Factory's writers run one
+    at a time, so two first writes of one organization can't both make it."""
+    stream = session.get(FactoryStreamState, STREAM_ROW_ID)
+    if stream is not None:
+        return stream
+    if not on_postgresql(session):
+        raise RuntimeError("factory_stream has no row: the factory lineage hasn't run on this database")
+    stream = FactoryStreamState(id=STREAM_ROW_ID, epoch=next_epoch(stored=0), last_seq=0, epoch_set_at=datetime.now(UTC))
+    session.add(stream)
+    session.flush()
+    return stream
 
 
 def settle_stream_epoch(*, db_uri: str) -> None:
@@ -48,9 +69,7 @@ def settle_stream_epoch(*, db_uri: str) -> None:
     if not marker.exists():
         return
     with write_transaction(db_uri=db_uri) as session:
-        stream = session.get(FactoryStreamState, STREAM_ROW_ID)
-        if stream is None:
-            raise RuntimeError("factory_stream has no row: the factory lineage hasn't run on this database")
+        stream = writable_stream(session=session)
         stream.epoch = next_epoch(stored=stream.epoch)
         stream.epoch_set_at = datetime.now(UTC)
         session.add(stream)

@@ -1037,6 +1037,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/connectors/custom", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/custom-connections/{connection_id}", ("DELETE",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/connections/custom_mcp/check-url", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/connectors/connections/tool-context", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/connectors/datasources/", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/datasources/{connection_id}", ("PATCH",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/datasources/{connection_id}", ("DELETE",)): ORG_TENANCY_ONLY,
@@ -1080,6 +1081,11 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/extract", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/v2/{job}", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/v2/confirm", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/step", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/next", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/resolve", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/vision", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
 }
 

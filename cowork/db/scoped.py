@@ -543,6 +543,16 @@ class ScopedSession:
         """Check an optional model's table on the connection this unit already holds."""
         return inspect(self._session.connection()).has_table(model.__tablename__)
 
+    def reach_factory_rows(self) -> None:
+        """Let this unit's open transaction read and write its organization's
+        rows in the Factory's tables. PostgreSQL's policies hide them
+        otherwise, so call it before each such read: one that finds nothing
+        looks the same as one that may not see. It lasts until the
+        transaction ends. Nothing happens on SQLite."""
+        from cowork.factory import write_path
+
+        write_path.work_for_organization(session=self._session, org_id=self.scope.org_id)
+
     def get_bind(self) -> Any:
         """Return the scoped session's engine for server-owned coordination.
 

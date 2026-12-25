@@ -574,6 +574,69 @@ def test_an_image_whose_name_windows_refuses_opens_where_the_volume_holds_it(lis
 # --- A change on disk -------------------------------------------------------------
 
 
+def test_the_image_revision_follows_a_same_size_replacement_that_keeps_the_date(
+    listed, folder_api, notes, monkeypatch,  # noqa: F811
+):
+    page_id = listed({"shot.png": PNG})["shot.png"]
+    path = notes / "shot.png"
+    original = path.stat()
+    before = folder_api.get(_url(page_id)).json()
+    assert before["image_revision"]
+    assert folder_api.get(_url(page_id)).json()["image_revision"] == before["image_revision"]
+
+    replacement = notes / "replacement"
+    replacement.write_bytes(PNG[:-1] + bytes([PNG[-1] ^ 1]))
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    replacement.replace(path)
+    opened = _opened_images(monkeypatch)
+    after = folder_api.get(_url(page_id)).json()
+    assert after["updated_at"] == before["updated_at"]
+    assert after["image_revision"] != before["image_revision"]
+    assert after["version"] == 0
+    path.unlink()
+    missing = folder_api.get(_url(page_id)).json()
+    assert missing["file_state"] == "missing"
+    assert "image_revision" not in missing
+    assert opened == []
+
+
+def test_open_and_look_refresh_image_dates_without_a_watcher(
+    listed, factory_home, factory_work_item_project, folder_api, notes, monkeypatch,  # noqa: F811
+):
+    """No watcher notification arrives. Open gets a live date and Look also updates the stored sort key."""
+    page_id = listed({"shot.png": PNG})["shot.png"]
+    db_uri = factory_home.db_uri
+    file = notes / "shot.png"
+    prior = _page(db_uri=db_uri, page_id=page_id).updated_at.replace(microsecond=0)
+    opened = _opened_images(monkeypatch)
+    for at in (prior + timedelta(days=1), prior - timedelta(days=1)):
+        _dated(file, at)
+        detail = folder_api.get(_url(page_id)).json()
+        assert datetime.fromisoformat(detail["updated_at"]) == at
+        assert _look(folder_api, project_id=factory_work_item_project).json()["listed"] == 0
+        page = _page(db_uri=db_uri, page_id=page_id)
+        assert page.updated_at == at
+        assert library.stored_file_stamp(page=page) == _stamp(file)
+        assert folder_api.get(_url(page_id)).json()["image_revision"] == detail["image_revision"]
+    assert opened == []
+    assert _count(factory_home, "page_versions") == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a second hard link on case-sensitive volumes")
+def test_look_refreshes_an_image_after_a_case_only_rename(
+    listed, factory_home, factory_work_item_project, folder_api, notes,  # noqa: F811
+):
+    page_id = listed({"Čas.png": PNG})["Čas.png"]
+    db_uri = factory_home.db_uri
+    at = _page(db_uri=db_uri, page_id=page_id).updated_at.replace(microsecond=0) + timedelta(days=1)
+    os.rename(notes / "Čas.png", notes / "čas.png")
+    if not os.path.lexists(notes / "Čas.png"):
+        os.link(notes / "čas.png", notes / "Čas.png")
+    _dated(notes / "čas.png", at)
+    assert _look(folder_api, project_id=factory_work_item_project).json()["listed"] == 0
+    assert _page(db_uri=db_uri, page_id=page_id).updated_at == at
+
+
 @pytest.mark.sqlite_only
 def test_the_watcher_dates_a_replaced_image_marks_a_deleted_one_missing_and_reads_neither(
     watched_home, factory_work_item_project, tmp_path, monkeypatch,

@@ -29,6 +29,9 @@ def _pending(store, index):
 
 @contextmanager
 def _trace_writer(engine):
+    # On PostgreSQL a session's engine is a copy that carries its organization, and a listener on a copy hears no
+    # other session's statements. One on the engine it was copied from hears them all.
+    engine = getattr(engine, "_proxied", engine)
     statements = []
 
     def trace(_connection, _cursor, sql, parameters, _context, _many):
@@ -172,4 +175,4 @@ def test_a_late_observation_does_bounded_work_and_preserves_the_deadline_order(f
                           "WHERE session_id=?", parameters=(session_id,)) == [
             (outstanding + 1, outstanding, (outstanding + 1) * 1000),
         ]
-    assert counts[0] == counts[1]
+    assert counts[0] == counts[1] > 0
