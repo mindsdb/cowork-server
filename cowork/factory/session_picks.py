@@ -1,11 +1,13 @@
 """A running hosted Claude Code agent's model and effort picks, which its
-composer saves for the agent's next resume (``SESSION_PICKS_PATH``).
+info line and its composer save (``SESSION_PICKS_PATH``).
 
 A pick reaches the agent only when desktop main next starts its process again
 (``cowork.factory.relaunch``), as ``--model`` and ``--effort``, with Ultracode
 beside the effort. Cowork never types ``/model`` or ``/effort`` into the
 agent's terminal and never sets ``CLAUDE_CODE_EFFORT_LEVEL``, so the running
-process keeps its own model and level until then.
+process keeps its own model and level until then. The window asks for that
+start once the agent is at rest (``agent_rest.picks_restart_due``), or at once
+on Restart now.
 
 The composer sends its whole pick. A null model keeps the agent's model, and a
 null effort is Default effort, which the resume passes as no ``--effort``.

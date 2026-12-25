@@ -564,14 +564,30 @@ async def test_a_pick_before_a_launchs_first_stop_survives_a_users_effort_typed_
     assert answer.resume_effort == "max"
 
 
-async def test_a_users_effort_after_a_launch_pick_moves_no_row(store):
-    """Only a composer pick the Stop clears moves the row: a ``/effort`` after the go's own pick clears the resume
-    effort as before and stores nothing."""
+async def test_a_users_effort_after_a_launch_pick_moves_the_row(store):
+    """A ``/effort`` after the go's own pick clears the resume effort, and the row shows the level the agent runs at."""
     agent = launched(store)
     stop(agent, "low")
     assert tab_of(store, agent).resume_effort is None
-    assert sidecar_effort_changes(store, agent.session_id) == []
-    assert row_pick(store, agent.session_id) == (OPUS, "high", False)
+    assert sidecar_effort_changes(store, agent.session_id) == [
+        {"from_effort": "high", "to_effort": "low", "ultracode": False},
+    ]
+    assert row_pick(store, agent.session_id) == (OPUS, "low", False)
+
+
+async def test_a_users_effort_on_a_default_effort_agent_moves_the_row(store):
+    """The first Stop says the level Default effort runs at and moves nothing. A later Stop at another level is a
+    ``/effort``, but one of a turn at a level of its own is not."""
+    agent = launched(store, pick=PLAIN.model_copy(update={"effort": None}), resume_effort=None)
+    stop(agent, "high")
+    turn(capability=agent.capability, conversation=agent.conversation, effort={"level": "xhigh"},
+         prompt="ultrathink: why does the retry loop stall?")
+    assert row_pick(store, agent.session_id) == (OPUS, None, False)
+    stop(agent, "medium")
+    assert row_pick(store, agent.session_id) == (OPUS, "medium", False)
+    assert tab_of(store, agent).resume_effort is None
+    stop(agent, "medium")
+    assert len(sidecar_effort_changes(store, agent.session_id)) == 1
 
 
 async def test_a_turn_at_a_level_of_its_own_says_nothing_of_the_level_at_the_pick(store):

@@ -1029,9 +1029,9 @@ SESSION_EVENTS_MAX_LIMIT = 500
 #: src/shared/factory-contract.ts.
 SESSION_EVENT_KINDS = ("turn.started", "turn.ended", "tool.used", "compacted", "conversation.started")
 
-#: Where a hosted Claude Code agent's composer saves its model and effort
+#: Where the window saves a hosted Claude Code agent's model and effort
 #: picks, as ``cowork.factory.schemas.SessionPicksWrite``, for the agent
-#: to take at its next resume as ``--model`` and ``--effort``, with Ultracode
+#: to take when its process next starts, as ``--model`` and ``--effort``, with Ultracode
 #: beside the effort. The composer sends its whole pick: a null ``model``
 #: keeps the agent's model, and a null ``effort`` picks Default effort, which
 #: passes no ``--effort``. A ``PUT`` answers the saved picks
@@ -2641,10 +2641,14 @@ class RelaunchRequest(BaseModel):
     #: Stopped until a turn starts. Only a ``resume`` carries it. One that types nothing, as entering Factory's for
     #: the coordinator and the Terminal's Resume, leaves it out and brings the agent back at its prompt.
     prompt_follows: bool = Field(default=False, strict=True)
+    #: Desktop main ended the agent's running process to start it again on the picks the window saved, at the turn's end
+    #: or on Restart now. A turn that end cut leaves the agent offering Continue, since nothing types a prompt after it.
+    #: Only with intent ``resume``. Mirrored in cowork's src/shared/factory-contract.ts.
+    for_picks: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def _only_a_resume_is_followed_by_its_prompt(self) -> Self:
-        if self.prompt_follows and self.intent != "resume":
+        if (self.prompt_follows or self.for_picks) and self.intent != "resume":
             raise ValueError("only a resume is followed by its prompt")
         return self
 
@@ -2839,6 +2843,10 @@ class ClaudeRelaunchAnswer(RelaunchAnswerFields):
     permission_pick: PermissionModeFlag | None
     #: The last mode a hook reported; None when it is not a ``--permission-mode`` value.
     permission_mode: PermissionModeFlag | None
+    #: ``permission_pick`` holds whatever mode the conversation's transcript names last: an approval of the agent's
+    #: plan took it out of the auto mode its go picked, and the transcript may still name that mode. Left out when
+    #: false, and the mode the user last switched to then wins over the pick.
+    permission_pick_holds: bool = Field(default=False, exclude_if=lambda value: not value)
     #: Set when this start carries out a held approval of the agent's plan: the process starts in its
     #: ``permission_mode``, whatever the two fields above say, and the window types its ``line``, then its
     #: ``note``, once the process is ready. The go belongs to the plan ask, so every relaunch that resumes the

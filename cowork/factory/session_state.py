@@ -14,7 +14,7 @@ from datetime import datetime
 from typing import Literal, get_args
 
 from pydantic import (
-    AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError, computed_field, model_validator,
+    AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, NonNegativeInt, ValidationError, computed_field, model_validator,
 )
 
 from cowork.factory.ask_records import opened_ahead
@@ -208,6 +208,11 @@ class SessionRow(BaseModel):
     permission_mode: str | None = None
     #: When the latest launch began: the Agents list shows how long a coordinator has been open.
     launched_at: AwareDatetime | None = None
+    #: Claude Code only: the picks the agent's process still runs on while ``pick`` holds one that the window saved
+    #: since its launch (``session_picks``), which the process takes when it next starts. A ``/model`` or ``/effort``
+    #: typed in the Terminal moves both. Left out when the process runs on ``pick``.
+    #: Mirrored in cowork's ``InboxAgent`` (src/renderer/cowork/factory/inbox/inboxModel.ts).
+    runs_on: HarnessPick | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The seq of the latest launch, which a relaunch names in
     #: ``X-Cowork-Launch-Seq`` when desktop main holds no tab of the agent,
     #: as after a restart.
@@ -496,7 +501,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
     fields = ("name", "flow_agent", "stage_steps", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step",
-              "prompt_follows")
+              "prompt_follows", "for_picks")
     launch_fields = {key: event.data[key] for key in fields if key in event.data}
     if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
         launch_fields["name"] = event.session_id
@@ -540,6 +545,9 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
             # The confirmed Resume of an Interrupted agent keeps offering Continue until its prompt's turn starts.
             interrupted_step_at = interrupted_step_at or previous.state_since
             offers_continue = True
+        elif launch.for_picks and previous.interrupted_on_restore:
+            # Restart now cut the turn, and types nothing, so the agent comes back offering Continue.
+            interrupted_step_at = interrupted_step_at or event.at
     # The new process waits on the same usage limit until its reset, so the
     # relaunch keeps the limit and its reset time unless that time has passed.
     limit = previous.line_args if resumed and previous is not None and previous.state == "limit_reached" else None
@@ -585,6 +593,13 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         kept_branch_owners=previous.kept_branch_owners if previous else [],
         trust_step=launch.trust_step,
     )
+
+
+def _runs_on(row: SessionProjection, *, changes: dict[str, JsonValue], saved: bool) -> HarnessPick:
+    """The picks the agent's process runs on after ``changes``. A pick the window ``saved`` for a Claude Code agent
+    leaves them as they were, and every other change is one the process itself took."""
+    running = row.runs_on or row.pick
+    return running if saved else HarnessPick.model_validate({**running.model_dump(), **changes})
 
 
 def without_deleted_turns(row: SessionProjection, *, at: datetime) -> SessionProjection:
@@ -1200,9 +1215,12 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
                 changes["ultracode"] = data["ultracode"]
             try:
                 pick = HarnessPick.model_validate({**row.pick.model_dump(), **changes})
+                runs_on = _runs_on(row, changes=changes, saved=claude and source == "window")
             except ValidationError:
                 return row
-            row = _activity(row.model_copy(update={"pick": pick}), event)
+            row = _activity(row.model_copy(update={
+                "pick": pick, "runs_on": None if runs_on == pick else runs_on,
+            }), event)
     if kind == "permission_mode.changed" and source == harness_source:
         mode = data.get("to_permission_mode")
         if not isinstance(mode, str) or not _PERMISSION_MODE.fullmatch(mode):

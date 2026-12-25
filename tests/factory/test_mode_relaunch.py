@@ -139,6 +139,23 @@ async def test_a_writer_that_kept_auto_mode_comes_back_in_auto_mode(api, body, f
         assert await relaunched(client, writer) == ("auto", False, False)
 
 
+@pytest.mark.parametrize(("item_mode", "holds"), [("manual", True), ("auto", False)])
+async def test_the_pick_holds_over_the_transcripts_mode_only_once_an_approval_left_auto_mode(
+    api, body, factory_home, parser_checkout, item_mode, holds,  # noqa: F811
+):
+    """Desktop main brings an agent back in the mode its transcript names last, as after the user's Shift+Tab. An
+    approval that took the writer out of auto mode says its pick holds instead, since the transcript can still name
+    auto. Any other relaunch leaves the field out."""
+    conversation = str(uuid4())
+    async with api as client:
+        writer = await auto_claude_writer(client, body, factory_home, conversation=conversation)
+        switch(writer, item_mode)
+        claude_plan(writer, conversation=conversation, approved="user" if holds else "auto")
+        response = await relaunch(client=client, session_id=writer.session_id, intent="restore", seq=writer.seq)
+        assert response.status_code == 200, response.text
+        assert response.json().get("permission_pick_holds") == (True if holds else None)
+
+
 async def test_a_start_work_agent_whose_approval_left_auto_mode_comes_back_in_default(store, monkeypatch):  # noqa: F811
     """Start work writes no code, so the user's approval of its plan adds no rule. When the approval sends it on in
     ``default``, here after a switch to Manual while the card was open, the tab still records it

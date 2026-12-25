@@ -1341,7 +1341,7 @@ def test_the_relaunch_bodies():
     assert list(contract.RestorableTabs.model_fields) == ["tabs"]
     assert list(contract.RelaunchRequest.model_fields) == [
         "intent", "skill_paging", "launch_mode", "harness_version", "telemetry", "shell_effort_override",
-        "first_run_setup", "prompt_follows",
+        "first_run_setup", "prompt_follows", "for_picks",
     ]
     # Only Claude needs a billing path and the project owning its config.
     fields = sorted([
@@ -1357,7 +1357,7 @@ def test_the_relaunch_bodies():
     # records lasting folder trust by repository, and only its start line has a without-plugin form.
     claude_only = [
         "launch_mode", "project_id", "claude_config_dir", "held_plan_go", "start_line_without_plugin",
-        "worktree_resources",
+        "worktree_resources", "permission_pick_holds",
     ]
     for model in (contract.ClaudeRelaunchAnswer, contract.CodexRelaunchAnswer):
         extra = claude_only if model is contract.ClaudeRelaunchAnswer else []
