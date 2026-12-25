@@ -1,7 +1,7 @@
-"""Both ways for a Start's sources: what each Start text made at 989f2786c, beside what the head makes
+"""Both ways for a Start's sources: what each Start text made at 29a0a305f, beside what the head makes
 (both_ways_source_titles.py).
 
-The base column comes from ``FIXTURE``, which the same module captured in an export of 989f2786c, the factory-m0
+The base column comes from ``FIXTURE``, which the same module captured in an export of 29a0a305f, the factory-m0
 commit the branch started from. There only a pasted link makes a source, and every title comes from the text. The bar:
 
 - Must link: each ticket, issue and PR a person would say the text is about, except the forms in ``STILL_UNLINKED``.
@@ -26,7 +26,7 @@ from tests.factory.both_ways_source_titles import (  # noqa: F401 - api and body
 )
 from tests.factory.start_providers import connect_project
 
-BASE_COMMIT = "989f2786c04f32b30dab7da346c17e3478daebb8"
+BASE_COMMIT = "29a0a305f967cbbd959206348d17bc46922a5360"
 FIXTURE = Path(__file__).parent / "fixtures" / f"source_titles_both_ways_{BASE_COMMIT[:9]}.json"
 BASE = CellOutcomes.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 
