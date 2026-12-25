@@ -107,6 +107,7 @@ from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from cowork.services.artifact_adopt import adopt_before_turn, adopt_staged_artifacts
 from cowork.services.artifact_writable import writable_artifacts_for_turn
 from cowork.docs.remote import RemoteDocTools, start_remote_doc_tools, with_docs_skill
+from cowork.turnqueue.recall_tools import RemoteRecallTool, start_remote_recall_tool
 from cowork.turnqueue.schedule_tools import RemoteScheduleTools, start_remote_schedule_tools
 from cowork.turnqueue.share_tools import RemoteShareTools, start_remote_share_tools
 from cowork.docs.tools import DOC_WRITE_TOOL_NAMES
@@ -1146,15 +1147,6 @@ class ResponsesHandler:
             trace_metadata["ui_locale"] = self.ui_locale
         original_content = self._extract_original_content(request)
         self.origin = request.origin
-        # A voice call's hand-off to Anton asks for the computer as the
-        # floating widget's turns do (voice_anton_computer), only while the
-        # person's computer control is on and usable; every check below then
-        # treats it as a `computer: true` turn.
-        if request.origin == "voice" and not request.computer:
-            from cowork.services.computer import voice_handoff_computer
-
-            if await voice_handoff_computer(self.scope):
-                request = request.model_copy(update={"computer": True})
         disabled = (
             [dc.model_dump() for dc in request.disabled_connections]
             if request.disabled_connections else None
@@ -3403,6 +3395,7 @@ class ResponsesHandler:
         doc_tools: RemoteDocTools | None = None
         schedule_tools: RemoteScheduleTools | None = None
         share_tools: RemoteShareTools | None = None
+        recall_tool: RemoteRecallTool | None = None
 
         def close_card_tools() -> None:
             # An open confirmation card stops waiting: nothing unconfirmed is saved.
@@ -3839,7 +3832,7 @@ class ResponsesHandler:
                 await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
 
         async def replies_as_stream_events():
-            nonlocal turn_artifacts, doc_tools, schedule_tools, share_tools
+            nonlocal turn_artifacts, doc_tools, schedule_tools, share_tools, recall_tool
             from anton.core.llm.provider import StreamTaskProgress, StreamTextDelta
             from cowork.harnesses.anton_harness.stream_formatter import ArtifactCreated
             from cowork.services.task_objects import (
@@ -4010,10 +4003,15 @@ class ResponsesHandler:
                         principal=self.principal,
                         bearer_token=getattr(self, "mindshub_bearer", "") or "",
                     )
+            # Only once the conversation has a summary: before that the whole
+            # history is replayed and there is nothing archived to search.
+            if seed.seed_info and seed.seed_info["synthetic_prefix_len"] > 0:
+                recall_tool = start_remote_recall_tool(scope=scope, correlation_id=corr, conversation_id=conv_id)
             host_tools = [
                 *(doc_tools.specs if doc_tools is not None else ()),
                 *(schedule_tools.specs if schedule_tools is not None else ()),
                 *(share_tools.specs if share_tools is not None else ()),
+                *(recall_tool.specs if recall_tool is not None else ()),
             ]
             # A pod left without its doc tools gets what a turn without docs gets:
             # the typed text, without the doc blocks that tell it to call them.
@@ -4069,8 +4067,9 @@ class ResponsesHandler:
                 # viewer (ENG-4227); the producer sends it only with
                 # interactive, whose stdin the answer comes back on.
                 preview_checks=self.interactive and self.schedule_id is None,
-                # The tools this server runs for the pod: docs (cowork/docs/remote.py)
-                # and scheduled tasks (cowork/turnqueue/schedule_tools.py).
+                # The tools this server runs for the pod: docs (cowork/docs/remote.py),
+                # scheduled tasks (cowork/turnqueue/schedule_tools.py) and the
+                # compacted history's search (cowork/turnqueue/recall_tools.py).
                 host_tools=host_tools or None,
                 # The turn user's own artifacts (artifact_writable).
                 writable_artifacts=writable_artifacts,
@@ -4130,6 +4129,8 @@ class ResponsesHandler:
                             schedule_tools.runner.start(data)
                         elif share_tools is not None and data.get("tool") in share_tools.names:
                             share_tools.runner.start(data)
+                        elif recall_tool is not None and data.get("tool") in recall_tool.names:
+                            recall_tool.runner.start(data)
                         elif doc_tools is not None:
                             # The turn end records nothing for a workspace that is not
                             # persistent, so a write would go unclaimed: refuse it at once
@@ -4449,6 +4450,8 @@ class ResponsesHandler:
                 # Whichever way the turn ended, nothing more goes to its pod.
                 doc_tools.runner.close()
             close_card_tools()
+            if recall_tool is not None:
+                recall_tool.runner.close()
             await _seal_unterminated_buffer(
                 buffer, lifecycle, conv_id, request_id=corr
             )

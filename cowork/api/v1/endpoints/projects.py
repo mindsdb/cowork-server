@@ -515,7 +515,7 @@ def _create_project(
     return _project_response(project, access)
 
 
-@router.patch("/{project_id}", response_model=ProjectResponse)
+@router.patch("/{project_id}", response_model=ProjectResponse, dependencies=[Depends(require(WindowProof))])
 async def update_project(
     project_id: UUID,
     body: ProjectUpdateRequest,
@@ -789,7 +789,7 @@ def _update_project(
     return _project_response(updated, access)
 
 
-@router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 async def delete_project(
     project_id: UUID,
     scope: TenantScopeDep,

@@ -567,7 +567,7 @@ def _count_hops(monkeypatch, *modules) -> list[str]:
 
 
 async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_once(
-    owners_legacy_artifact, monkeypatch, caplog,
+    owners_legacy_artifact, monkeypatch, caplog, owned_logger,
 ):
     """The project row, the conversations the caller owns and the location
     row in one database unit, then the row's folder or the roots, the owner
@@ -590,7 +590,9 @@ async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_on
             raise DatabaseBusy("no database connection freed within POOL_TIMEOUT")
         return await counted_run_db(fn, scope=scope)
 
-    with monkeypatch.context() as busy, caplog.at_level(logging.WARNING, logger=artifact_scope.logger.name):
+    # error_type comes from a filter on the app's handler, and a migration test replaces the root's.
+    owned_logger(artifact_scope.logger.name, level=logging.WARNING)
+    with monkeypatch.context() as busy:
         busy.setattr(artifact_scope, "run_db", busy_record)
         assert (await _review(row, org_id=ORG_A, user_id=USER_A)).is_own is True
     assert hops == ["run_db", "run_efs", "record"]

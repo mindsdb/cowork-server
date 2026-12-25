@@ -20,6 +20,9 @@ from cowork.schemas.connectors import (
     DirectSaveRequest,
     DirectSaveResponse,
     PatchPickedFilesBody,
+    TOOL_CONTEXT_DESCRIPTION_CHARS,
+    ToolContextRequest,
+    ToolContextResponse,
 )
 from cowork.services.connectors import app_held, slack_rest
 from cowork.services.connectors.catalog import ConnectorCatalog
@@ -143,6 +146,63 @@ async def _org_custom_mcp_connections(request: Request) -> list[ConnectionSummar
             status="needs_reconnect" if item.get("status") == "needs_reconnect" else None,
         ))
     return rows
+
+
+def _anton_tool_context():
+    """anton's MCP tool-context helper, or ``None`` when the installed anton
+    predates it, so an older anton shows no sizes instead of failing."""
+    try:
+        # Optional: only anton releases with the helper have this module.
+        from anton.core.mcp.tool_context import describe_mcp_tool_context_async
+    except ImportError:
+        return None
+    return describe_mcp_tool_context_async
+
+
+def _display_description(text: str) -> str:
+    """The display copy of a tool description: a text over
+    TOOL_CONTEXT_DESCRIPTION_CHARS is cut there and ends with an ellipsis, so
+    the panel never shows a cut description as complete."""
+    if len(text) <= TOOL_CONTEXT_DESCRIPTION_CHARS:
+        return text
+    return text[:TOOL_CONTEXT_DESCRIPTION_CHARS] + "…"
+
+
+# AuthenticatedInOrgMode, and the app secret where the server holds one: the
+# route opens a live session to each MCP server with its stored token, which
+# other code on the desktop must not trigger (as the custom MCP routes).
+@router.post(
+    "/tool-context",
+    response_model=ToolContextResponse,
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require_app_secret)],
+)
+async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep):
+    """The MCP tools each of the caller's connections would send with a
+    message, with estimated sizes, leaving out the chat's turned-off ones.
+
+    Input: the chat's turned-off connections (at most
+    MAX_TOOL_CONTEXT_DISABLED). Output: one entry per MCP connection, in turn
+    order, with tool names as the turn registers them. Opens and closes one
+    MCP session per connection. Org mode, whose turns run in a pod, and an
+    anton without the helper answer an empty list.
+    """
+    describe = _anton_tool_context()
+    if scope.org_mode or describe is None:
+        return ToolContextResponse(connections=[])
+    hidden = frozenset((item.engine, item.name) for item in body.disabled_connections)
+
+    def _read() -> tuple[object, list[dict]]:
+        """The scope's turn vault without the hidden connections, and its
+        connection list; runs on the file store's threads (run_efs)."""
+        vault = app_held.scoped_turn_vault(scope, hidden)
+        return vault, vault.list_connections()
+
+    vault, connections = await run_efs(_read, scope=scope)
+    rows = await describe(vault, connections)
+    for row in rows:
+        for tool in row["tools"]:
+            tool["description"] = _display_description(tool["description"])
+    return ToolContextResponse(connections=rows)
 
 
 # Non-secret fields surfaced from auth's connection-detail response —
@@ -482,7 +542,7 @@ _ORG_PICKED_FILE_REMOVAL_ENGINES = frozenset({"notion"})
 # stick for them yet (auth has no route for them).
 @router.delete(
     "/{engine}/{name}/picked-files/{file_id}",
-    dependencies=[Depends(require(AuthenticatedInOrgMode))],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def delete_picked_file(
     engine: str, name: str, file_id: str, project: str, scope: ScopeDep, request: Request = None,

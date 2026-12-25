@@ -26,6 +26,9 @@ than "open" and "closed":
                              ``X-Cowork-Window-Proof``, beside a route's own
                              class; a no-op without a hand-off. Pinned route
                              by route in tests/test_window_proof_pin.py.
+``WebSocketTicket``          a single-use ticket from POST /api/v1/ws/tickets, on
+                             the realtime WebSocket only; accepts, then refuses
+                             with close code 4403
 ===========================  =====================================================
 
 An earlier draft had one open marker covering all five non-identity cases, and
@@ -63,15 +66,21 @@ FastAPI's own per-request dependency cache collapse repeats.
 from __future__ import annotations
 
 import inspect
+import logging
 from functools import cache
 from typing import Protocol
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Query, Request, WebSocket, WebSocketException, status
 
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import require_local, require_local_tenancy, require_single_user
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.principal import Principal, can_manage_org, get_principal
+from cowork.realtime.availability import websocket_available
+from cowork.realtime.origins import origin_allowed
+from cowork.realtime.tickets import TicketClaims, TicketStoreUnavailable, get_ticket_store
+
+_log = logging.getLogger(__name__)
 
 
 class Permission(Protocol):
@@ -384,6 +393,11 @@ class WindowProof:
     method other than GET and doesn't declare this says why there, in
     WRITES_WITHOUT_THE_PROOF, or is open by design.
 
+    A route that creates, changes, deletes or stops the person's own work
+    declares it too. These routes were exempt while agent code on this
+    computer was the only bearer-only caller considered; a page in a desktop
+    preview frame is the caller they now keep out.
+
     The check runs only while the server holds a launch hand-off
     (``app_secret.held_handoff()``), which only ``cowork-server`` started with
     ``COWORK_APP_SECRET_STDIN=2`` reads (``cowork.cli.main``). A server started
@@ -425,6 +439,56 @@ class WindowProof:
                 status_code=status.HTTP_403_FORBIDDEN, detail=reason, headers={"X-Cowork-Reason": reason}
             )
         return None
+
+
+class WebSocketTicket:
+    """A single-use ticket from ``POST /api/v1/ws/tickets``, on the realtime
+    WebSocket.
+
+    Unlike every other class here, ``check`` accepts the connection before it
+    checks anything. A refusal before ``accept()`` reaches the browser as an
+    anonymous network failure (close 1006), so the client could not tell
+    "stop" from "try again"; after ``accept()`` close code 4403 says stop. A
+    refusal is still an exception, so a route cannot let a refused connection
+    through by forgetting to look at a result. The route that declares this
+    class must not call ``accept()`` itself.
+
+    The ticket is the only identity here. The cloud ingress lets this path
+    through without auth-url, so identity headers on the handshake can come
+    from anyone and are never read.
+    """
+
+    async def check(self, websocket: WebSocket, ticket: str | None = Query(None)) -> TicketClaims:
+        await websocket.accept()
+        if not websocket_available():
+            raise _refuse("websocket_off")
+        if not origin_allowed(websocket.headers.get("origin"), websocket.headers.get("host")):
+            # Both are public; they show which hop changed Host or Origin.
+            raise _refuse(
+                "origin_not_allowed",
+                origin=(websocket.headers.get("origin") or "")[:200],
+                host=(websocket.headers.get("host") or "")[:200],
+            )
+        if not ticket:
+            raise _refuse("ticket_missing")
+        try:
+            claims = await get_ticket_store().take(ticket)
+        except TicketStoreUnavailable:
+            _log.warning(
+                "realtime ticket store unavailable",
+                extra={"event": "ws_refused", "reason": "ticket_store_unavailable"},
+            )
+            raise WebSocketException(code=status.WS_1011_INTERNAL_ERROR, reason="ticket_store_unavailable") from None
+        if claims is None:
+            raise _refuse("ticket_unknown")
+        return claims
+
+
+def _refuse(reason: str, **fields: str) -> WebSocketException:
+    # request_logging does not see websocket scopes, and the route body does not run.
+    # WARNING: every deployment runs LOG_LEVEL=WARNING.
+    _log.warning("realtime connection refused", extra={"event": "ws_refused", "reason": reason, **fields})
+    return WebSocketException(code=4403, reason=reason)
 
 
 @cache

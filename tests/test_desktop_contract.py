@@ -116,10 +116,20 @@ def _spawn_like_desktop(
     # we poll /health, so chatty startup logging could fill the pipe buffer
     # and block the child. The file doubles as failure diagnostics.
     log_path = tmp_path / "server.log"
+    # A working folder of its own: cowork.cli.main loads the .env file
+    # find_dotenv finds walking up from it, and settings read its .env, so a
+    # file in the checkout, or in a folder above the test's, would otherwise
+    # join the test. PYTHONPATH keeps the import on this checkout's cowork.
+    # The empty .env stops find_dotenv's walk up at the working folder.
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    (work / ".env").touch(exist_ok=True)
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     with open(log_path, "wb") as log_file:
         proc = subprocess.Popen(
             [sys.executable, "-c", "from cowork.cli import main; main()"],
             env=env,
+            cwd=work,
             # Without a hand-off, stdin is the null device, as for a server
             # started by a supervisor.
             stdin=subprocess.PIPE if handoff_line is not None else subprocess.DEVNULL,
@@ -281,6 +291,15 @@ def test_desktop_spawn_with_the_launch_hand_off(tmp_path):
         payload = _wait_for_health(proc, port, log_path)
         assert payload["app_secret_protocol"] == 2
         assert "stdin-watch" in payload["capabilities"]
+
+        # A desktop launch with the hand-off also runs the preview listener on
+        # its own port; an unknown path there is a 404 under the strict CSP.
+        preview_port = payload["preview_port"]
+        assert isinstance(preview_port, int) and preview_port != port
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            nothing = client.get(f"http://127.0.0.1:{preview_port}/nothing", headers={"Sec-Fetch-Site": "none"})
+        assert nothing.status_code == 404
+        assert nothing.headers["content-security-policy"] == "sandbox"
 
         # The proof names the process that answered, which is the one the
         # desktop spawned, so the desktop can require that it alone listens.

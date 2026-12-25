@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from cowork.coding.contracts import PermissionMode
 from cowork.coding.workspace import WorkspaceManager, _shared_scratch
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows sandbox accounts and access lists")
@@ -124,3 +125,79 @@ def test_only_a_sandboxed_read_needs_its_index_outside_tempfile(
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
         assert not manager.git._filter_settings(repo)[1]
         assert staged_diff(manager, repo, Path(private)).returncode == 0
+
+
+def test_a_sandboxed_commit_respects_custom_global_ignore_rules(
+    manager: WorkspaceManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = repository(manager.root.parent / "global-ignore")
+    config = manager.root.parent / "custom-config"
+    (config / "git").mkdir(parents=True)
+    (config / "git/ignore").write_text("cowork-ignore-me.txt\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    (repo / "cowork-ignore-me.txt").write_text("ignored", encoding="utf-8")
+    (repo / "added.txt").write_text("included", encoding="utf-8")
+
+    manager.commit(str(repo), "Change", manager.check_policy("commit", PermissionMode.workspace, False))
+
+    names = subprocess.check_output(["git", "ls-tree", "--name-only", "HEAD"], cwd=repo, text=True)
+    assert names.splitlines() == ["README.md", "added.txt"]
+
+
+def test_a_sandboxed_commit_records_what_the_sandbox_staged(manager: WorkspaceManager) -> None:
+    # Staging runs in the sandbox and writes Git objects the app copies in
+    # afterwards. Git marks them read-only, which Windows refuses to delete.
+    repo = repository(manager.root.parent / "commit")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    (repo / "added.txt").write_text("new\n", encoding="utf-8")
+
+    manager.commit(str(repo), "Change", manager.check_policy("commit", PermissionMode.workspace, False))
+
+    def output(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
+
+    assert output("show", "HEAD:README.md") == "changed\n"
+    assert output("show", "HEAD:added.txt") == "new\n"
+    assert output("status", "--porcelain") == ""
+    output("fsck", "--no-dangling")
+    assert list(manager.scratch_root.iterdir()) == []
+
+
+def test_a_hook_may_stash_but_not_move_a_branch(manager: WorkspaceManager) -> None:
+    # Stash-backed formatters such as lint-staged create refs/stash. The
+    # sandbox cannot grant that file before it exists, so the refs folder is
+    # writable while the branches already in it stay read-only.
+    repo = repository(manager.root.parent / "stash")
+    git(repo, "branch", "protected")
+    git(repo, "commit", "--allow-empty", "-m", "second")
+
+    def revision(ref: str) -> str:
+        return subprocess.check_output(["git", "rev-parse", ref], cwd=repo, text=True).strip()
+
+    original = revision("refs/heads/protected")
+    assert original != revision("HEAD")
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.write_text(
+        "#!/bin/sh\n"
+        # lint-staged's backup: create a stash, store it, drop it at the end.
+        "backup=$(git stash create) && [ -n \"$backup\" ] || exit 1\n"
+        "git stash store --quiet --message 'lint-staged automatic backup' \"$backup\" || exit 1\n"
+        "git stash drop --quiet || exit 1\n"
+        "git update-ref refs/heads/protected HEAD 2>/dev/null\n"
+        "git update-ref refs/heads/moved HEAD 2>/dev/null\n"
+        "exit 0\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+
+    manager.commit(str(repo), "Change", manager.check_policy("commit", PermissionMode.workspace, False))
+
+    def output(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
+
+    assert output("log", "-1", "--format=%s") == "Change\n"
+    assert revision("refs/heads/protected") == original
+    assert not (repo / ".git" / "refs" / "heads" / "moved").exists()
+    assert output("status", "--porcelain") == ""

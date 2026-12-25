@@ -93,6 +93,10 @@ jobs:
           --group 'unit-tests / unit-test-shards-5' --group 'unit-tests / unit-test-shards-6'
           --group 'unit-tests / unit-test-shards-7' --group 'unit-tests / unit-test-shards-8'
           --group 'unit-tests / unit-tests'
+          --group 'unit-tests / launch-tests-desktop (windows-latest)'
+          --runner 'unit-tests / launch-tests-desktop (windows-latest)=windows-latest'
+          --group 'unit-tests / launch-tests-desktop (macos-latest)'
+          --runner 'unit-tests / launch-tests-desktop (macos-latest)=macos-latest'
           --group 'unit-tests / export-tests-desktop (windows-latest)'
           --runner 'unit-tests / export-tests-desktop (windows-latest)=windows-latest'
           --group 'unit-tests / export-tests-desktop (macos-latest)'
@@ -135,8 +139,10 @@ jobs:
     uses: ./.github/workflows/wheels-available.yml
 
   codeql:
+    # Not on a PR into factory-m0. Code merged there is scanned on that branch's own
+    # PR into staging, which runs only while the two branches merge cleanly.
     needs: ordinary-evidence
-    if: ${{ !cancelled() && needs.ordinary-evidence.outputs.ordinary != 'true' && needs.ordinary-evidence.outputs.superseded != 'true' }}
+    if: ${{ !cancelled() && github.base_ref != 'factory-m0' && needs.ordinary-evidence.outputs.ordinary != 'true' && needs.ordinary-evidence.outputs.superseded != 'true' }}
     concurrency:
       group: pr-codeql-${{ github.event.number }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && format('label-{0}', github.event.pull_request.head.sha) || 'revision' }}
       cancel-in-progress: ${{ github.event.action != 'labeled' && github.event.action != 'unlabeled' }}
@@ -197,8 +203,9 @@ jobs:
   stop-label-checks:
     # A label run's checks share one group per head and never cancel each other.
     # A push enters the previous head's groups and cancels the label-run checks
-    # that still test it.
-    if: github.event.action == 'synchronize'
+    # that still test it. A PR with no label has none to cancel, unless its last
+    # label was removed on that head; those checks then finish by themselves.
+    if: github.event.action == 'synchronize' && github.event.pull_request.labels[0] != null
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -258,7 +265,10 @@ jobs:
             printf 'The current PR revision passed [PR tests](%s).\n' "$ORDINARY_URL" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          [[ "$UNITS" == success && "$WHEELS" == success && "$CODEQL" == success && "$LINT" == success ]] || fail
+          [[ "$UNITS" == success && "$WHEELS" == success && "$LINT" == success ]] || fail
+          expected_codeql=success
+          if [[ "$BASE" == factory-m0 ]]; then expected_codeql=skipped; fi
+          [[ "$CODEQL" == "$expected_codeql" ]] || fail
           expected_lock=skipped
           if [[ "$BASE" == main ]]; then expected_lock=success; fi
           [[ "$FINAL_LOCK" == "$expected_lock" ]] || fail
@@ -277,11 +287,17 @@ jobs:
     # No lock here: a lock on this caller would hold the whole called workflow.
     # In build-deploy.yml, a new revision cancels a superseded build and scan, and
     # each deploy queues for its own lock and rechecks the PR before it writes.
+    # A push builds on every PR except one into factory-m0, where it builds only while
+    # a deploy label is on. Another PR's preview can use the image through a `Deploys:`
+    # line, so a PR into factory-m0 that such a line names needs its own `deploy`.
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref != 'staging' && github.head_ref != 'main' &&
-      (github.event.action == 'opened' || github.event.action == 'reopened' ||
-       github.event.action == 'synchronize' || (github.event.action == 'labeled' &&
+      ((github.event.action == 'opened' || github.event.action == 'reopened' ||
+        github.event.action == 'synchronize') &&
+       (github.base_ref != 'factory-m0' ||
+        contains(github.event.pull_request.labels.*.name, 'deploy') || contains(github.event.pull_request.labels.*.name, 'deploy-to-dev')) ||
+       (github.event.action == 'labeled' &&
        (github.event.label.name == 'deploy' || github.event.label.name == 'deploy-to-dev' || github.event.label.name == 'redeploy' && contains(github.event.pull_request.labels.*.name, 'deploy'))) ||
        ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
         (startsWith(github.event.label.name, 'argocd-envs:') || startsWith(github.event.label.name, 'customer:')) &&
@@ -353,8 +369,10 @@ jobs:
     #
     # The rendering is shared so every repo's comment looks the same; the host
     # pattern stays here, because mindsdb/github-actions is public.
+    # pr-env-status also runs after a skipped build-deploy, and an implicit
+    # success() would then skip this comment.
     needs: pr-env-status
-    if: needs.pr-env-status.outputs.status != ''
+    if: ${{ !cancelled() && needs.pr-env-status.result == 'success' && needs.pr-env-status.outputs.status != '' }}
     permissions:
       contents: read
       pull-requests: write

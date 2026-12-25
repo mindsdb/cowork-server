@@ -1,7 +1,6 @@
-"""Anton's `desktop` tool, the server's half (ENG-5836), behind ``voice_anton_desktop_tool``.
+"""Anton's `desktop` tool, the server's half (ENG-5836).
 
-A turn that asked for the computer (the floating widget's, or a voice call's
-hand-off, ``voice_anton_computer``) gets this tool instead of anton's own
+A turn that asked for the computer (the floating widget's) gets this tool instead of anton's own
 `computer` tool: one driver. Anton asks; the voice call on the desktop app
 answers, with its own queue, store and rules:
 
@@ -53,7 +52,6 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.runtime_credential import LocalComputerBridge, get_computer_bridge
 
 logger = logging.getLogger(__name__)
@@ -86,8 +84,17 @@ class BadRequest(ValueError):
     """A tool input this tool can't send."""
 
 
-def enabled() -> bool:
-    return bool(get_app_settings().voice_anton_desktop_tool)
+#: The key an app sets true in its bridge hand-over's permissions when it answers Anton's desktop tool
+#: (/voice/anton): a permissions key, since every server takes any there and a new field would be refused by an older one.
+BRIDGE_FEATURE = "voice_anton"
+
+
+def bridge_serves() -> bool:
+    """Whether the registered bridge answers Anton's desktop tool: an app that doesn't keeps the `computer` tool."""
+    from cowork.common.settings.runtime_credential import get_computer_bridge
+
+    bridge = get_computer_bridge()
+    return bridge is not None and bridge.permissions.get(BRIDGE_FEATURE) is True
 
 
 #: The server's own words for the errors it answers itself.
@@ -422,6 +429,6 @@ def stop(
 
 
 __all__ = [
-    "ACTING", "BadRequest", "ERROR_CODES", "OPS", "TOOL_NAME", "build_request", "current_epoch", "enabled",
+    "ACTING", "BadRequest", "ERROR_CODES", "OPS", "TOOL_NAME", "build_request", "current_epoch",
     "error", "group_id", "normalize_reply", "owner_of", "pending_ids", "post_to_bridge", "reset", "send", "stop", "unavailable",
 ]

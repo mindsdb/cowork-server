@@ -232,6 +232,12 @@ ALLOWLIST = (
         "shell-free commit hook inside the task's Codex sandbox, refused by _org_mode()",
     ),
     (
+        "coding/windows_setup.py",
+        "<module>",
+        "subprocess",
+        "import for its timeout error only; setup runs through check_sandbox.run_sandboxed, refused by _org_mode()",
+    ),
+    (
         "coding/workspace.py",
         "<module>",
         "subprocess",
@@ -305,6 +311,18 @@ ALLOWLIST = (
         "a conversion: a fixed command that runs cowork's own "
         "cowork.services.export_child module, never a name or path from input or "
         "an agent's file",
+    ),
+    (
+        "services/desktop_page_checker.py",
+        "<module>",
+        "subprocess",
+        "import backing the desktop page check below",
+    ),
+    (
+        "services/desktop_page_checker.py",
+        "DesktopPageChecker._run",
+        "subprocess.run",
+        "loads one artifact page in the desktop app's own browser; refused by _org_mode()",
     ),
     (
         "common/chat_session.py",

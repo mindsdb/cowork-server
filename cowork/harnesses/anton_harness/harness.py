@@ -14,6 +14,8 @@ from uuid import UUID
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
+from cowork.page_checker import page_checker_kwargs
+from cowork.preview_policy import preview_policy_kwargs
 from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import (
     build_cell_sandbox,
@@ -2219,8 +2221,8 @@ class AntonHarness:
         # sent with `computer: true` (ENG-5748): anton registers its
         # `computer` tool only then. Dropped, with its prompt note, by an
         # anton without the field.
-        # With voice_anton_desktop_tool on, such a turn gets the `desktop`
-        # tool instead (ENG-5836): one driver, so no `computer` tool beside it.
+        # Such a turn gets the `desktop` tool instead where the app's bridge
+        # serves it (ENG-5836): one driver, so no `computer` tool beside it.
         if await _desktop_tool_offered(user, channel_context=channel_context, interactive=interactive, zdr=zdr):
             from .desktop_tools import build_desktop_tool
             from cowork.services.voice_desktop import owner_of
@@ -2243,7 +2245,7 @@ class AntonHarness:
             "You can perform operations on these files via the scratchpad. "
             + _project_file_actions_rule(anton_settings.act_first)
             + _file_access_rules(folder_paths, sandboxed=sandboxed)
-            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output stops at 10,000 characters. Use the scratchpad for everything else you do with files. "
+            + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output over 12,000 characters is cut in the middle. Use the scratchpad for everything else you do with files. "
             f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
             # Each turn's scratchpad processes are killed when the turn ends
             # (close_session_scratchpads), with their whole process group.
@@ -2305,8 +2307,6 @@ class AntonHarness:
         turn_scratch_dir: Path | None = None
         if LocalDataVault is not None:
             from cowork.services.connectors import app_held
-            from cowork.services.connectors.layered_vault import FilteredDataVault
-            from cowork.services.connectors.persist import own_vault_root, turn_vault_for_scope
 
             # The asker's own connections, with the operator's managed ones
             # over them and the ones others share with the asker after them,
@@ -2315,16 +2315,9 @@ class AntonHarness:
             # partitioned deployment is refused here rather than handed the
             # base vault. A connection the agent saves through it lands in
             # the asker's own vault, stamped with its creator.
-            source_vault = turn_vault_for_scope(current_settings_scope())
-            if disabled_connections:
-                data_vault = FilteredDataVault(
-                    source=source_vault,
-                    hidden=frozenset((d["engine"], d["name"]) for d in disabled_connections),
-                )
-            else:
-                data_vault = source_vault
-            data_vault = app_held.turn_vault(
-                data_vault, source_vault=source_vault, root=own_vault_root(current_settings_scope())
+            data_vault = app_held.scoped_turn_vault(
+                current_settings_scope(),
+                frozenset((d["engine"], d["name"]) for d in disabled_connections or ()),
             )
             # anton builds the cell's DS_* environment one connection at a
             # time and leaves out one that fails, so a sealed connection that
@@ -2682,6 +2675,12 @@ class AntonHarness:
                 # styles. Dropped by an anton without the field, whose pages
                 # then follow only the Brand guidelines skill the agent reads.
                 **supported_kwargs(ChatSessionConfig, brand=brand),
+                # The hosts the turn's pages may load from. Dropped by an anton
+                # without the field, which then builds pages to its own default.
+                **preview_policy_kwargs(ChatSessionConfig),
+                # The desktop app's browser, which loads the pages anton checks. Dropped
+                # by an anton without the field, which starts that browser itself.
+                **page_checker_kwargs(ChatSessionConfig),
                 # The artifact editor's "does it run in the open preview?"
                 # check (ENG-4207). Dropped by an anton without the field,
                 # whose editor then has no preview check at all.
@@ -2825,17 +2824,19 @@ async def _computer_config(
 async def _desktop_tool_offered(
     user, *, channel_context: ChannelContext | None, interactive: bool, zdr: ZdrState | None = None,
 ) -> bool:
-    """Whether an in-process turn gets the `desktop` tool (ENG-5836):
-    ``voice_anton_desktop_tool`` on, a turn someone watches in the app (no
-    channel turn), and the computer usable by the same check as the
+    """Whether an in-process turn gets the `desktop` tool (ENG-5836): a
+    turn someone watches in the app (no channel turn), an app whose bridge
+    serves the tool, and the computer usable by the same check as the
     `computer` tool's (computer_reason), minus anton having that tool: so
     only a turn that asked for the computer, since every other runs with
     computer_control_enabled off."""
     from cowork.services import voice_desktop
     from cowork.services.computer import computer_reason
 
-    if not voice_desktop.enabled() or channel_context is not None or not interactive:
+    if channel_context is not None or not interactive:
         return False
+    if not voice_desktop.bridge_serves():
+        return False  # an app without the desktop tool's bridge keeps the `computer` tool
 
     async def read_zdr() -> ZdrState:
         return zdr if zdr is not None else await _turn_zdr_state(user)

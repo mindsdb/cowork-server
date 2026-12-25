@@ -75,6 +75,7 @@ class EngineSessionConfig:
     mcp_servers: tuple[EngineMcpServer, ...] = ()
     # The connected worker keeps its identity and run credentials beside its coding tree.
     worker_storage_root: str | None = None
+    windows_local: bool = False
 
 
 @dataclass(frozen=True)
