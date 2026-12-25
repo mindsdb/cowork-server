@@ -1445,6 +1445,8 @@ STEP_DONE = Tool(
         "them, so Build and every later agent get folders there too. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
+        "With its Sign-off, Review also sends open_high_findings, how many high findings from the vulnerability pass are "
+        "still open, zero included: in Auto, Cowork signs off only at zero, and otherwise the person answers. "
         "Review and PR Review must also send findings with raised, confirmed and refuted counts, including zeros. "
         "For an Anton review that ends in chat, send findings alone to save the final counts. The person ends the agent. "
         "Only the user's Start can launch the proposed agent. "
@@ -1728,7 +1730,7 @@ _LINEAR_REFUSALS = (
     " it and call again. Text that Cowork would hide as a credential is refused this way, because the card must show"
     " the whole change. Returns out_of_scope when the issue isn't in the Project's Linear team or the Project has no"
     " team, and connection_ambiguous when the Project selects more than one Linear connection: tell the person, since"
-    " both need a change in Project settings."
+    " both are changed on the project's page in Cowork, under Connections."
 )
 #: Each call changes an outside system, so neither tool declares destructiveHint or openWorldHint false.
 LINEAR_WRITES = (
@@ -1845,9 +1847,11 @@ PR_CREATE_DRAFT = Tool(
     name=DRAFT_PR_TOOL,
     description=(
         "Push the work item's branch to one of its repositories and open its draft PR, or return the draft or open"
-        " PR already on the branch. Its fields are repo, head (the work item's branch), base, title, body and, when"
-        " another of the work item's PRs must merge first, merge_after. That PR keeps its own title and body: the"
-        " result then holds existing true and a note that says so, which you tell the user. Build calls it once per repository after Sign off; Debug after"
+        " PR already on the branch. An existing PR keeps its title and body. Tell the user when the result says"
+        " existing true. Send repo, head (the work item's branch), base, title, body and, when another of the work"
+        " item's PRs must merge first, merge_after. Include test_result for this repository's changes. Set status"
+        " to passed, failed (include failed_count) or not_run. If the result is unknown, omit test_result. The"
+        " card shows your report before approval. Build calls it once per repository after Sign off; Debug after"
         " its Fix step and Sign off; Review at Push fixes, after its fix plan is approved, to push its fixes to the open"
         " PR or open one where none exists. The user sees the repository, head, base, title and full body, with any"
         " Depends-On lines Cowork adds, in Cowork and answers Allow once or Deny; nothing reaches GitHub before the"

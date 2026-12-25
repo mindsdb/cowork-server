@@ -7,7 +7,7 @@ from anton.core.tools.skill_format import parse_skill_dir
 
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.starter_skills import (
-    AGENT_SKILLS, FACTORY_SKILL_SLUGS, review_facts_instruction, starter_skill_names,
+    AGENT_SKILLS, FACTORY_SKILL_SLUGS, SHARED_REVIEW_SKILL, review_facts_instruction, starter_skill_names,
 )
 from cowork.services.skills import BUILTIN_SKILL_SLUGS, BUILTIN_SKILLS_DIR
 
@@ -163,6 +163,13 @@ def test_an_agent_that_opens_a_pr_writes_its_title_and_body_in_the_pr_shape(name
     assert "narrat" in sentence and "the diff" in sentence or "no diff narration" in sentence
 
 
+@pytest.mark.parametrize("name", ("find-and-fix", "kickoff-ticket", "review-own-pr"))
+def test_draft_pr_callers_report_tests_for_each_repository_when_known(name):
+    in_order(prose(name), "pr_create_draft", "test_result", "this repository's final changes", "status", "passed",
+             "not_run", "failed", "only for failed", "positive integer", "failed_count",
+             "omit test_result if the outcome or the required count is unknown")
+
+
 def test_fix_my_pr_leaves_the_persons_title_and_body_alone():
     in_order(prose("pr-fix"), "never opens a second one", "the pr keeps its own title and body")
 
@@ -173,6 +180,40 @@ def test_the_pr_shape_starts_with_the_ticket_and_ends_with_a_line_per_criterion(
              "the ticket's link alone on the body's first line", "user story", "why this matters", "what should happen",
              "test plan", "one line per acceptance criterion",
              "leave out machine names, commits, times and raw test output", "in a public repository")
+
+
+def test_the_ticket_shape_holds_plans_sections_in_plans_order():
+    text = packaged("work-item-format").instructions
+    ticket = text[:text.index("## A PR")]
+    sections = [name for name in re.findall(r"^\d+\. \*\*(.+?)[:.]?\*\*", ticket, re.M)]
+    assert [name for name in sections if name in TICKET_SECTIONS] == list(TICKET_SECTIONS), sections
+
+
+def test_the_shared_review_runs_a_vulnerability_pass_over_the_diff():
+    body = prose("cowork-review")
+    section = body[body.index("## vulnerability pass"):]
+    in_order(section, "even when nothing mentions security", "build runs it before its sign-off",
+             "again on its own repairs before it pushes them", "removed lines as closely as the added ones",
+             "each commit's own diff with git log -p <base>..head", "a later commit removed is still in the branch",
+             "access:", "input:", "secrets:", "exposure:", "weakened guard:",
+             "only when you can show all four parts", "entry point", "attacker controls", "path from there to the harm",
+             "missing guard", "look outside the diff", "where it is mounted", "not settled",
+             "never copy its value", "it must be rotated", "these are not findings", "makes public on purpose",
+             "a claim to check against the diff", "is never an approval")
+
+
+@pytest.mark.parametrize("name", ("kickoff-ticket", "review-own-pr"))
+def test_build_and_review_load_the_shared_review_by_its_name(name):
+    # Cowork puts a required skill in the agent's folder and loads none of them, so the step names it, as the frame does.
+    assert "cowork-review" in packaged(name).metadata["cowork.requires"]
+    assert re.search(r"load (and use|the) cowork-review", prose(name))
+    assert SHARED_REVIEW_SKILL == "cowork-review"
+
+
+def test_review_folds_the_passs_findings_into_its_fix_plan_and_reports_what_stays_open():
+    in_order(prose("review-own-pr"), "2. fix plan.", "load the cowork-review skill first", "its vulnerability pass included",
+             "repair of each high and medium finding", "sign-off", "send open_high_findings",
+             "name each one first in the summary")
 
 
 @pytest.mark.parametrize(("request_kind", "outcomes"), [
@@ -394,8 +435,8 @@ def test_debug_compares_fixes_only_when_the_person_asked():
 
 
 #: The ticket's sections, as headings in the design's order, which Plan's draft holds and the tracker gets.
-TICKET_SECTIONS = ("Story", "Why this matters", "What happens today", "Scope", "Acceptance criteria", "How to test",
-                   "Definition of done", "Links")
+TICKET_SECTIONS = ("Story", "Why this matters", "What happens today", "Scope", "Security",
+                   "Acceptance criteria", "How to test", "Definition of done", "Links")
 
 
 def test_start_work_drafts_the_whole_ticket_within_its_bound():
@@ -403,11 +444,13 @@ def test_start_work_drafts_the_whole_ticket_within_its_bound():
     headings = ", ".join(TICKET_SECTIONS).lower()
     in_order(body, f"the whole ticket, not a short note, under these headings in this order: {headings}.",
              "story names the goal and who it is for", "what happens today also says what should happen",
-             "what is in scope and out of scope", "acceptance criteria are checks the work must pass",
+             "what is in scope and out of scope", "security says briefly what the change exposes or stops guarding, to whom, "
+             "and what in the code guards it", "with no guard, say so", "with nothing new exposed, say only that",
+             "acceptance criteria are checks the work must pass",
              "how to test says how to run them", "links lists the sources and any existing ticket",
              "text that goes to the tracker", "text the next agents work from", "keep hand-off remarks out of it",
              "under 65,536 characters")
-    # The step names the eight sections once, so no older list of what the ticket holds stays beside them.
+    # The step names the nine sections once, so no older list of what the ticket holds stays beside them.
     assert "the goal and who it is for, why it matters" not in body
 
 
@@ -709,6 +752,12 @@ def test_review_reads_threads_at_fix_plan_and_leaves_public_actions_to_the_perso
              "sign-off", "after sign off", "already resolved", "already posted", "target and exact reply",
              "reaches other people ask", "prompts for this exact action", "person's approval", "auto sign-off leaves the draft pending",
              "unanswered ask", "missing tool", "keep the draft", "copy message")
+
+
+def test_review_can_start_and_finish_with_only_local_changes():
+    in_order(prose("review-own-pr"), "preceding agent's worktree", "without a pr", "review the local changes",
+             "configured base", "skip the thread checks", "fix plan", "ask for reviews",
+             "skip this step if there are no linked prs")
 
 
 def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_the_existing_pr():

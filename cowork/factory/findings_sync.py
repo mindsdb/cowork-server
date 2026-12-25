@@ -2,7 +2,7 @@
 
 import logging
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -11,6 +11,7 @@ from hashlib import sha256
 from typing import NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import httpx
 from markdown_it import MarkdownIt
 from sqlalchemy import func
 from sqlmodel import Session, col, select
@@ -39,6 +40,7 @@ from cowork.factory.library_linear_images import (
     with_stored_images,
 )
 from cowork.factory.library_linear_markdown import ImageRefusal, inline_references
+from cowork.factory.library_linear_state import Ticket, failed_image, findings_row, sync_name
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentBody, DocumentIdentity, DocumentProvider
 from cowork.factory.linear_library_provider import LibraryDocumentProvider, TargetKind
@@ -93,6 +95,11 @@ def enabled_row(db: Session, page_id: str) -> FindingsSyncRow | None:
     return db.exec(select(FindingsSyncRow).where(
         FindingsSyncRow.page_id == page_id, col(FindingsSyncRow.enabled).is_(True),
     )).one_or_none()
+
+
+def page_rows(db: Session, page_id: str) -> Sequence[FindingsSyncRow]:
+    """The page's running sync and each one that ended, one for every destination it ever had."""
+    return db.exec(select(FindingsSyncRow).where(FindingsSyncRow.page_id == page_id)).all()
 
 
 def _version(db: Session, page_id: str, version: int) -> str:
@@ -201,7 +208,7 @@ def sync_state(target: Target, scope: Scope, row: FindingsSyncRow | None) -> Syn
         return state
     if isinstance(state, LibrarySyncState):
         state.destination = PageSyncTarget.model_validate(row.destination)
-        state.error_image = row.error_image if row.last_error else None
+        state.error_image = failed_image(row)
         # Only ``_offer_images`` stores the offer before the version it was made from.
         state.conflict_images = row.conflict_version is not None and (row.conflict_base_version or 0) > row.conflict_version
     state.common_version = row.common_version
@@ -209,16 +216,7 @@ def sync_state(target: Target, scope: Scope, row: FindingsSyncRow | None) -> Syn
     state.document_url = row.document_url
     state.last_synced_at = row.last_synced_at
     state.error = row.last_error
-    if not row.enabled:
-        state.state = "stopped"
-    elif row.last_error:
-        state.state = "unavailable"
-    elif row.conflict_version is not None:
-        state.state = "conflict"
-    elif row.common_version == scope.page.head_version and row.pending_version is None:
-        state.state = "synced"
-    else:
-        state.state = "pending"
+    state.state = sync_name(row, head_version=scope.page.head_version)
     return state
 
 
@@ -235,14 +233,14 @@ def status(*, db_uri: str, owner_user_id: str, work_item_id: str) -> SyncState:
                 return sync_state(target, check_target(db, target), db.get(FindingsSyncRow, (page_id, target.issue_id)))
     except LinearRefusal as error:
         with read_transaction(db_uri=db_uri) as db:
-            row = enabled_row(db, page_id)
-            if row is not None:
-                prior = SyncTarget.model_validate(row.destination)
-                current = _scope(db, owner_user_id, work_item_id)
-                if (prior.project_id == current.page.project_id and current.source is not None
-                        and prior.ticket_url == current.source.url):
-                    state = sync_state(prior, current, row)
-                    state.state, state.error = "unavailable", sync_error_code(error)
+            current = _scope(db, owner_user_id, work_item_id)
+            if current.source is not None:
+                ticket = Ticket(project_id=current.page.project_id, url=current.source.url)
+                row = findings_row(filter(ticket.is_destination_of, page_rows(db, page_id)))
+                if row is not None:
+                    state = sync_state(SyncTarget.model_validate(row.destination), current, row)
+                    if row.enabled:
+                        state.state, state.error = "unavailable", sync_error_code(error)
                     return state
         return SyncState(page_id=page_id, state="unavailable", error=sync_error_code(error))
 
@@ -417,7 +415,19 @@ def _confirmed(row: FindingsSyncRow, *, version: int, remote: DocumentBody) -> N
     row.document_url = remote.url
     row.last_synced_at = datetime.now(UTC)
     row.pending_version = None
-    row.last_error = None
+    # An upload's pass can still reach an image that Linear refuses, so ``run_sync`` clears its error at the end. Until
+    # then the Library list would read the page as synced.
+    if "kind" not in row.destination:
+        row.last_error = None
+
+
+def _settle_error(db_uri: str, target: Target, *, synced_before: datetime | None) -> None:
+    """Clear an upload's error after a pass that confirmed the page and met no problem."""
+    with write_transaction(db_uri=db_uri) as db:
+        row = enabled_row(db, target.page_id)
+        if row is not None and row.issue_id == target.id and row.last_synced_at != synced_before:
+            row.last_error = None
+            db.add(row)
 
 
 _LINEAR_FILES = "https://uploads.linear.app/"
@@ -737,27 +747,37 @@ def _missing_findings_document(db_uri: str, target: SyncTarget, provider: Docume
     return _DocumentRead(selected, remote)
 
 
-def _card_state(row: FindingsSyncRow | None) -> tuple[int | None, int | None, int | None, str | None, str | None] | None:
+class _CardState(NamedTuple):
+    common_version: int | None
+    pending_version: int | None
+    conflict_version: int | None
+    document_url: str | None
+    last_error: str | None
+    error_image: str | None
+
+
+def _card_state(row: FindingsSyncRow | None) -> _CardState | None:
     # A successful read also updates last_synced_at. Ignore that timestamp so refreshing
     # the card in response to an event cannot turn into a loop of reads and events.
     if row is None:
         return None
-    return row.common_version, row.pending_version, row.conflict_version, row.document_url, row.last_error
+    return _CardState(row.common_version, row.pending_version, row.conflict_version, row.document_url, row.last_error,
+                      row.error_image)
 
 
 def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
              stopping: Callable[[], bool] = lambda: False) -> bool:
     """Bring both copies in step. True when a replaced image still has to go, since a teammate edited meanwhile."""
-    before = None
-    reserved_version = None
+    before = earlier_error = reserved_version = None
+    failed = False
     try:
         with read_transaction(db_uri=db_uri) as db:
             scope, row = granted(db, target)
-            doc_id = row.document_id
+            doc_id, earlier_error = row.document_id, row.last_error
             unconfirmed = row.common_version is None
             pending_version = row.pending_version
             before = scope.page.head_version
-            card = _card_state(row)
+            card, synced_before = _card_state(row), row.last_synced_at
             pending_update = None
             if isinstance(target, SyncTarget) and row.common_version is not None and row.pending_version is not None:
                 pending_update = (row.common_version, row.pending_version, row.remote_digest,
@@ -833,6 +853,9 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
                 if scope.page.head_version != push.version and (
                         isinstance(target, SyncTarget) or row.pending_version != push.version):
                     return False
+                if remote is not None and not body:
+                    # Linear ignores an empty content string on update. Refuse before the version counts as sent.
+                    raise LinearRefusal("empty_document")
                 # Retry a missing findings document with the current text at the same ID. A
                 # previous unanswered create may be hidden. Keep its version until proof
                 # of the new create, even if this retry receives an explicit rejection.
@@ -859,14 +882,21 @@ def run_sync(db_uri: str, target: Target, provider: DocumentProvider, *,
             if projection is not None and projection.problem is not None:
                 raise projection.problem
     except (LinearRefusal, library.LibraryError) as error:
+        failed = True
         rejected = isinstance(error, (LinearMutationRejected, LinearConnectionUnusable))
-        _remember_error(db_uri, target, error, rejected_version=reserved_version if rejected else None)
+        _remember_error(db_uri, target, error, earlier=earlier_error,
+                        rejected_version=reserved_version if rejected else None)
     finally:
+        if not failed and earlier_error is not None and isinstance(target, PageSyncTarget):
+            _settle_error(db_uri, target, synced_before=synced_before)
         library.publish_pending_page(db_uri=db_uri, page_id=target.page_id)
         with read_transaction(db_uri=db_uri) as db:
             page = db.get(LibraryPageRow, target.page_id)
             changed = before is not None and page is not None and page.head_version != before
-            if before is not None and isinstance(target, SyncTarget) and not changed:
+            # A replaced image goes out under the version already in step, and a list read meanwhile shows it pending.
+            if reserved_version is not None and card.pending_version is None and card.last_error is None:
+                changed = True
+            if before is not None and not changed:
                 changed = card != _card_state(enabled_row(db, target.page_id))
         if changed:
             notifier_for(db_uri=db_uri).publish_state_change()
@@ -879,23 +909,42 @@ def _shows_other_images(db_uri: str, target: PageSyncTarget, projection: Project
         return projection.images != (row.sent_images or {})
 
 
-def _remember_error(db_uri: str, target: Target, error: Exception, *, rejected_version: int | None = None) -> bool:
-    """Return whether the card changed, including failures before the first document read."""
+def _failure_class(error: BaseException) -> str:
+    """The HTTP client's own error behind a refusal, such as ReadTimeout, or else the first cause."""
+    while not isinstance(error, httpx.HTTPError):
+        cause = error.__cause__ or error.__context__
+        if cause is None:
+            break
+        error = cause
+    return type(error).__name__
+
+
+def _remember_error(db_uri: str, target: Target, error: Exception, *, earlier: str | None,
+                    rejected_version: int | None = None) -> bool:
+    """Keep the failure for the page's line, and return whether the card changed, including failures before the first
+    document read. ``earlier`` is the failure of the pass before, which this one may have cleared on its way."""
+    code = sync_error_code(error)
     changed = False
     with write_transaction(db_uri=db_uri) as db:
         row = enabled_row(db, target.page_id)
         if row and is_approved(row, target):
-            previous = row.last_error
+            if code != earlier:
+                # Once, not on every retry. Linear's own text stays out, since it can quote the document.
+                logger.warning("Linear sync failed", extra={
+                    "event": "factory_linear_sync_failed", "page_id": target.page_id, "reason": code,
+                    "error_class": _failure_class(error),
+                })
+            previous = row.last_error, row.error_image
             if isinstance(target, SyncTarget) and rejected_version is not None and row.pending_version == rejected_version:
                 # A refused write is no evidence of shared history. Keep the document ID.
                 row.pending_version = None
-            row.last_error = sync_error_code(error)
+            row.last_error = code
             row.error_image = error.image if isinstance(error, ImageRefusal) else None
             if row.last_error == "preview_changed" or (
                     row.last_error == "destination_changed" and isinstance(target, SyncTarget)):
                 row.enabled = False
             db.add(row)
-            changed = previous != row.last_error or not row.enabled
+            changed = previous != (row.last_error, row.error_image) or not row.enabled
     return changed
 
 
@@ -908,6 +957,7 @@ def reconcile_page(*, db_uri: str, owner_user_id: str, page_id: str,
             return False
         target = (PageSyncTarget.model_validate(row.destination) if "kind" in row.destination
                   else SyncTarget.model_validate(row.destination))
+        earlier_error = row.last_error
     lock = (library_linear_lock(page_id=target.page_id) if isinstance(target, PageSyncTarget)
             else linear_write_lock(work_item_id=target.work_item_id, target="findings"))
     with lock:
@@ -917,7 +967,7 @@ def reconcile_page(*, db_uri: str, owner_user_id: str, page_id: str,
             with current_destination(db_uri=db_uri, target=target) as provider:
                 return run_sync(db_uri, target, provider, stopping=stopping)
         except (LinearRefusal, library.LibraryError, WorkItemNotFound) as error:
-            if _remember_error(db_uri, target, error) and isinstance(target, SyncTarget):
+            if _remember_error(db_uri, target, error, earlier=earlier_error):
                 notifier_for(db_uri=db_uri).publish_state_change()
         except SyncStopped:
             pass
@@ -1186,8 +1236,7 @@ def settle_conflict(*, db_uri: str, target: Target, provider: DocumentProvider, 
         row.conflict_version = None
         row.conflict_base_version = None
         db.add(row)
-    if isinstance(target, SyncTarget):
-        notifier_for(db_uri=db_uri).publish_state_change()
+    notifier_for(db_uri=db_uri).publish_state_change()
     if apply:
         run_sync(db_uri, target, provider)
     with read_transaction(db_uri=db_uri) as db:

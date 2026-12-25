@@ -178,11 +178,11 @@ def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_f
     ((), None, "ENG-4",
      "linear_connection_missing: This project has no Linear connection. "
      "Tell the user to connect Linear in Connect Apps and Data if needed, "
-     "then select the account and set the Linear team key in Project settings, under Connections. "
+     "then select the account and set the Linear team key on the project's page in Cowork, under Connections. "
      "Wait for the user to finish project setup before trying Linear again. Use only the project's Linear connection."),
     (("tracker",), None, "ENG-4",
      "out_of_scope: This project's Linear connection has no team key. "
-     "Tell the user to set the Linear team key in Project settings, under Connections. "
+     "Tell the user to set the Linear team key on the project's page in Cowork, under Connections. "
      "Wait for the user to finish project setup before trying Linear again."),
     (("tracker",), None, "NOT A TEAM-4", LINEAR_TEAM_MISSING),
     (("tracker", "other"), None, "ENG-4", "connection_ambiguous"),

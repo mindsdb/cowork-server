@@ -106,8 +106,8 @@ class DeveloperAccessRefused(WorkspaceError):
 
 
 class DeveloperRequestRefused(WorkspaceError):
-    """The connected developer tool read the request and refused it with HTTP 422. ``response`` holds the body that
-    says why, for a caller that knows the provider's error shape."""
+    """The connected developer tool read the request and refused it, with HTTP 422 or with a GraphQL error. ``response``
+    holds the body that says why, for a caller that knows the provider's error shape."""
 
     def __init__(self, message: str, *, response: httpx.Response) -> None:
         super().__init__(message)
@@ -916,7 +916,8 @@ class DeveloperIntegrationService:
                 # Linear writes its readable reason beside a generic message such as "Argument Validation Error".
                 readable = extensions.get("userPresentableMessage") if isinstance(extensions, dict) else None
                 message = next((text for text in (readable, error.get("message")) if isinstance(text, str) and text), None)
-                raise WorkspaceError(message or "Linear refused the operation")
+                refused = DeveloperAccessRefused if response.status_code in {401, 403} else DeveloperRequestRefused
+                raise refused(message or "Linear refused the operation", response=response)
         if response.status_code in {401, 403}:
             raise DeveloperAccessRefused(
                 "This connection has expired or lacks permission for that resource", response=response,

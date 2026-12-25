@@ -84,8 +84,8 @@ ANTON_STEP_DONE_RUNS: list[tuple[FlowAgent, WorkKind | None]] = [
 ]
 STOP_LINE = re.compile(r"^- (?P<name>.+?) \((?P<step>[a-z_]+)\): ")
 #: How Build and Debug after Sign off, and Review at Push fixes, push when the sidecar serves them pr_create_draft.
-DRAFT_PR_CALL = ("call `pr_create_draft` once per changed repository and wait for each answer; never push with git or "
-                 "gh unless its refusal says you may.")
+DRAFT_PR_CALL = ("call `pr_create_draft` once per changed repository with its test_result if known. "
+                 "Await each answer. Never push with git or gh unless its refusal says you may.")
 
 
 def work_item(*, kind: WorkKind | None, title: str = TITLE) -> WorkItem:
@@ -114,10 +114,11 @@ def test_identity_line_names_the_agent_item_and_job_skill(flow_agent, kind, kind
     frame = agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness)
 
     slug = AGENT_SKILLS[flow_agent]
-    skill = f"cowork-factory:{slug}" if harness == "claude_code" else slug
+    prefix = "cowork-factory:" if harness == "claude_code" else ""
+    review = f" Load {prefix}cowork-review with it." if flow_agent in ("build", "review") else ""
     assert frame.splitlines()[0] == (
         f"You are the {FLOW_AGENT_LABELS[flow_agent]} agent on work item 3f9a1c2e ({kind_text}), \"{TITLE}\". "
-        f"Your job skill is {skill}."
+        f"Your job skill is {prefix}{slug}.{review}"
     )
     # The item's full id, which work_item_get takes, comes once, on the line that says what to read.
     assert frame.count(ITEM_ID) == 1
@@ -734,8 +735,7 @@ def test_a_writer_offered_a_draft_pr_reads_its_sign_off_first_whatever_starts_it
     line = line_starting(agent_frame(item=work_item(kind=kind), flow_agent=flow_agent, harness=harness), "To hand off:")
     assert line.startswith(
         "To hand off: On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next "
-        "turn, read sign_off with `work_item_get` first. Only after Sign off, call `pr_create_draft` once per changed "
-        "repository and wait for each answer; never push with git or gh unless its refusal says you may. Then "
+        f"turn, read sign_off with `work_item_get` first. Only after Sign off, {DRAFT_PR_CALL} Then "
     )
     assert line.startswith(f"To hand off: {AFTER_DRAFT_PR_SIGN_OFF_TEXT}")
 
@@ -749,3 +749,16 @@ def test_only_claude_codes_frame_tells_the_agent_to_run_reads_in_their_own_call(
         assert (CLAUDE_CODE_READS_APART in frame) == (harness == "claude_code"), (agent, harness)
     part = agent_frame(item=work_item(kind="feature"), flow_agent="build", harness=harness, part_label="api")
     assert (CLAUDE_CODE_READS_APART in part) == (harness == "claude_code")
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize("flow_agent", ["start_work", "build", "debug", "review", "pr_review", "answer"])
+def test_only_builds_and_reviews_frames_load_the_shared_review(flow_agent, harness):
+    kind = {"debug": "debug", "pr_review": "pr_review", "answer": "general"}.get(flow_agent, "feature")
+    item = work_item(kind=kind)
+    prefix = "cowork-factory:" if harness == "claude_code" else ""
+    line = f"Load {prefix}cowork-review with it."
+    assert (line in agent_frame(item=item, flow_agent=flow_agent, harness=harness)) == (flow_agent in ("build", "review"))
+    # With no skill in reach, or a person's own skill under another name, the frame names no shared review.
+    for reach in ({"skill_available": False}, {"skill_slug": "my-review"}):
+        assert "cowork-review" not in agent_frame(item=item, flow_agent=flow_agent, harness=harness, **reach)

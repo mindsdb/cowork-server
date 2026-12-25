@@ -6,12 +6,13 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
+import os
 from abc import abstractmethod
 from collections import Counter
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Literal, NamedTuple
 from urllib.parse import urlsplit
@@ -30,9 +31,12 @@ from cowork.factory.ask_broker import (
     get_ask_broker, prompt_gone_in_transaction, record_opening_in_transaction,
 )
 from cowork.factory.ask_records import Ask, AskKind, AskQuestion, DraftPr, Grant, HookMatch, TerminalReason
-from cowork.factory.claude_agent_view import open_agent_list_ask_in_transaction
+from cowork.factory.claude_agent_view import (
+    AskDialog, ScreenSeen, call_files, call_waits_since, hook_ask_shows, hooks_hold_answers, label_can_be,
+    moved_past_dialog, note_transcript, open_agent_list_ask_in_transaction, screen_seen,
+)
 from cowork.factory.claude_hook_decisions import (
-    QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text, question_decision,
+    DIALOG_TOOLS, QUESTION_TOOL, GoMode, HookAnswer, StopAnswer, ask_questions, plan_decision, plan_text, question_decision,
     question_display, question_fits, restart_stop,
 )
 from cowork.factory.claude_permission_choices import OfferedChoice, hook_decision, offered_choices
@@ -40,9 +44,11 @@ from cowork.factory.claude_permission_grants import permission_grant
 from cowork.factory.claude_transcript import (
     TranscriptCalls, TranscriptUnreadable, read_transcript_calls, subagent_transcript, transcript_conversation,
 )
-from cowork.factory.contract import CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS, PermissionModeFlag
+from cowork.factory.contract import (
+    CLAUDE_CODE_INBOX_ANSWERS_VERSION, DIALOG_PROMPT_GRACE_SECONDS, AgentViewScreen, PermissionModeFlag, parse_release,
+)
 from cowork.factory.dialect import json_seq
-from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr, hook_refusal
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, ask_summary, hook_draft_pr
 from cowork.factory.draft_prs import hook_decision as draft_pr_hook_decision
 from cowork.factory.go_records import GoPick, launch_go, recorded_pick
 from cowork.factory.hook_inputs import (
@@ -50,6 +56,7 @@ from cowork.factory.hook_inputs import (
     SessionEnd, Stop, StopFailure, SubagentStop, ToolHook, UserPromptSubmit, tool_key,
 )
 from cowork.factory.models import AskRow, ClaudeHookReceipt, FactoryEventRow, FactoryHostedTab
+from cowork.factory.library_contracts import one_line_summary
 from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHookWait, shows_linear_prompt
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
@@ -66,7 +73,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
 _ELICITATION_NOTICES = {"elicitation_dialog", "elicitation_url_dialog"}
 # A teammate that runs in its own pane opens its permission dialog in the
 # lead's tab with this notification. No PermissionRequest of the tab's own
@@ -80,6 +86,15 @@ _ELICITATION_ORIGINS = {"Elicitation", *_ELICITATION_NOTICES}
 _IDLE_NOTICE = "idle_prompt"
 _PROMPT_GRACE = timedelta(seconds=DIALOG_PROMPT_GRACE_SECONDS)
 _PERMISSION_FLAG = TypeAdapter(PermissionModeFlag)
+# How long before Claude Code's ``permission_prompt`` reminder its dialog surely shows: Claude Code 2.1.355 sends the
+# reminder about 6 s after the dialog opens (fixtures/claude_2_1_355), so a screen reading a poll took within this
+# time before the reminder's shim started is of the reminder's dialog.
+_REMINDED_DIALOG_READ = timedelta(seconds=5)
+# How long after the first read that follows a view over a dialog (``ScreenSeen.uncovered_at``) the reminder Claude Code
+# plausibly sends again for that dialog can come: the dialog drew again by that read, and Claude Code 2.1.355 sends a
+# dialog's reminder 6.0 s after it draws (6.0 +/- 0.01 s in fixtures/claude_2_1_355), with half a second for the read's
+# own lag. A reminder after it is of a dialog that drew after that read.
+_RESENT_REMINDER_WITHIN = timedelta(seconds=6.5)
 
 
 class ClaudePermissions:
@@ -114,10 +129,23 @@ class ClaudePermissions:
         scope = hook.capability.scope
         # The coordinator joins no work item, and its dialogs open asks as any agent's do, with no work item.
         if (scope is None or scope.db_uri != self.db_uri or scope.launch_seq != launch.seq
-                or not (scope.work_item_id or scope.flow_agent == "coordinator")
                 or (launch.user_id, launch.project_id, launch.harness, launch.work_item_id) != (
                     scope.user_id, scope.project_id, scope.harness, scope.work_item_id)):
+            reason = "scope_mismatch"
+        elif not (scope.work_item_id or scope.flow_agent == "coordinator"):
+            reason = "no_work_item"
+        else:
+            reason = None
+        if reason is not None:
+            if opens_dialog(hook.payload):
+                logger.warning("A Claude Code dialog opened no ask", extra={
+                    "event": "claude_dialog_dropped", "session_id": hook.capability.session_id,
+                    "hook_event_name": hook.payload.hook_event_name, "reason": reason,
+                })
             return
+        if hook.payload.agent_id is None:
+            note_transcript(db_uri=self.db_uri, session_id=hook.capability.session_id, launch_seq=launch.seq,
+                            path=hook.payload.transcript_path)
         if not _changes_asks(hook.payload):
             with self._lock:
                 if (launch.seq, hook.payload.session_id) not in self._sent:
@@ -157,10 +185,12 @@ def inbox_answers(harness_version: str | None) -> bool:
     return release is not None and floor is not None and release >= floor
 
 
-def parse_release(version: str | None) -> tuple[int, int, int] | None:
-    """A bare release's numbers, such as ``(2, 1, 337)`` for "2.1.337", or None for any other reading."""
-    parts = _RELEASE.fullmatch(version or "")
-    return None if parts is None else (int(parts[1]), int(parts[2]), int(parts[3]))
+def opens_dialog(payload: ClaudeHook) -> bool:
+    """Whether the hook reports a dialog that opens an ask: a PermissionRequest, an Elicitation, or Claude Code's
+    reminder of a dialog on screen."""
+    if isinstance(payload, Notification):
+        return payload.notification_type in _DIALOG_NOTIFICATIONS
+    return isinstance(payload, (PermissionRequest, Elicitation))
 
 
 def _changes_asks(payload: ClaudeHook) -> bool:
@@ -473,29 +503,57 @@ def _response_target(rows: list[AskRow], payload: Notification) -> AskRow | None
     return forms[0] if len(forms) == 1 else None
 
 
-def _placeholder(rows: list[AskRow], payload: PermissionRequest | Elicitation) -> AskRow | None:
+def _placeholder(rows: list[AskRow], payload: PermissionRequest | Elicitation, screen: ScreenSeen | None) -> AskRow | None:
+    """The card Claude Code's reminder opened for the hook's dialog, which the hook's ask takes over. A reminder card
+    the tab's screen shows to be another dialog (``_screen_rules_out``) stays as it is."""
     origins = _ELICITATION_NOTICES if isinstance(payload, Elicitation) else {"permission_prompt"}
-    candidates = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
+    candidates = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)
+                  and not _screen_rules_out(card=row, payload=payload, screen=screen)]
     return candidates[0] if len(candidates) == 1 else None
+
+
+def _screen_rules_out(*, card: AskRow, payload: PermissionRequest | Elicitation, screen: ScreenSeen | None) -> bool:
+    """Whether the newest reading a poll took of the tab's screen once ``card`` opened names a tool the hook's dialog
+    clearly can't be (``AskDialog.ruled_out``), so the card stands for another dialog than the hook's, as for the
+    writer's dialog that a subagent's request waits behind. Only a reading taken once the card opened speaks for it
+    (``ScreenSeen.since``)."""
+    return screen is not None and _hook_dialog(payload).ruled_out(screen.since(card.opened_at))
 
 
 def _agent_list_card(
     *, db: Session, session_id: str, payload: ClaudeHook, began: datetime, changes: PermissionChanges,
+    screen: ScreenSeen | None,
 ) -> AskRow | None:
     """The agent list's open card that this hook's ask takes over, when the list showed the hook's wait first.
 
     A PermissionRequest or an Elicitation fires as its dialog opens, so the list's card for that dialog opened
-    after the hook's shim started (``began``). A card that opened before then showed an earlier wait that no hook
-    reported, such as a sandbox network prompt, and Claude Code has moved on from it. That card closes as
-    answered in the Terminal, and the hook opens its own ask, whose transcript match and wait count from its own
-    opening. A notification reminds the user of a dialog about 6 s after it opens, so the list's card for that
-    dialog can come first."""
+    after the hook's shim started (``began``), or the hook's shim started late. A card that opened before then takes
+    the hook over too while the tab's screen showed a dialog the hook's can be since the card opened
+    (``ScreenSeen.shows``), as when the screen opened the card before a slow shim started. Any other card that opened
+    before then showed an earlier wait that no hook reported, such as a sandbox network prompt, and Claude Code has
+    moved on from it. That card closes as answered in the Terminal, and the hook opens its own ask, whose transcript
+    match and wait count from its own opening. A notification reminds the user of a dialog about 6 s after it
+    opens, so the list's card for that dialog can come first. A card the tab's screen shows to be another dialog
+    (``_screen_rules_out``) stays open for that dialog, and the hook opens its own ask."""
     card = open_agent_list_ask_in_transaction(db=db, session_id=session_id)
-    if card is None or not isinstance(payload, (PermissionRequest, Elicitation)) or card.opened_at > began:
+    if card is None or not isinstance(payload, (PermissionRequest, Elicitation)):
+        return card
+    if _screen_rules_out(card=card, payload=payload, screen=screen):
+        return None
+    if card.opened_at > began:
+        return card
+    if screen is not None and screen.shows(_hook_dialog(payload), since=card.opened_at):
         return card
     finish_in_transaction(session=db, row=card, state="answered_in_tab", source="hook", at=began)
     changes.closed.append(card.ask_id)
     return None
+
+
+def _hook_dialog(payload: PermissionRequest | Elicitation) -> AskDialog:
+    """The dialog the hook reports, as the tab's screen can show it (``AskDialog``)."""
+    if isinstance(payload, Elicitation):
+        return AskDialog(tool=None, unreadable=True)
+    return AskDialog(tool=payload.tool_name, unreadable=payload.tool_name in DIALOG_TOOLS)
 
 
 def _close_earlier_plans(*, db: Session, rows: list[AskRow], at: datetime) -> list[str]:
@@ -919,20 +977,177 @@ def _settle(db: Session, rows: list[AskRow], hook: ReceivedHook, changes: Permis
     return closed
 
 
-def _remind_sent_allow(*, rows: list[AskRow], payload: Notification, began: datetime, at: datetime) -> None:
-    """Record on a sent allow that Claude Code reminded the user of its prompt after the allow, at ``at``.
+def _remind_sent_allow(*, rows: list[AskRow], payload: Notification, began: datetime, at: datetime) -> bool:
+    """Record on a sent allow that Claude Code reminded the user of its prompt after the allow, at ``at``. Returns
+    whether it did.
 
     The reminder names no tool, so it counts only when the allow's prompt is the one it can mean: the writer's own,
     of the same prompt, and the conversation's only open ask, since a subagent's or a teammate's dialog, a parallel
     prompt or an unanswered request would each be on screen too. A reminder whose shim started before the send says
-    nothing of the prompt after it."""
+    nothing of the prompt after it, and one after the allowed tool reported is of another dialog."""
     if payload.notification_type != "permission_prompt" or payload.agent_id is not None or len(rows) != 1:
-        return
+        return False
     row, = rows
     if (row.kind != "permission" or _sent_behavior(row) != "allow" or row.sent_at is None or began < row.sent_at
-            or not _writers_own(row) or not _dialog_match(row, payload)):
-        return
+            or not _writers_own(row) or not _dialog_match(row, payload)
+            or HookMatch.model_validate(row.hook_match).reported_tool_id is not None):
+        return False
     row.hook_match = HookMatch.model_validate(row.hook_match).model_copy(update={"reminded_at": at}).model_dump(mode="json")
+    return True
+
+
+def _of_new_dialog(*, db: Session, cards: list[AskRow], payload: Notification, began: datetime,
+                   screen: ScreenSeen | None, launch_seq: int) -> bool:
+    """Whether a ``permission_prompt`` reminder whose shim started at ``began`` is of a new dialog, though it found
+    ``cards`` open for the dialog it can be. Claude Code sends one such reminder per dialog, about 6 s after the dialog
+    opens (fixtures/claude_2_1_355), so a card that a reminder already opened or took over
+    (``HookMatch.reminder_began``) stood for an earlier dialog when the new reminder names another agent than the
+    card's: Claude Code shows one dialog at a time and reminds only of the one on screen. A named agent alone is no
+    proof, though, since a later release may send a dialog's reminder again under another id: while the screen held
+    the one dialog unbroken since the card's reminder (``ScreenSeen.holds_since``), the reminder joins the card when
+    the named agent's own file shows it waiting on no call of a tool the screen's label allows (``_agent_call_waits``)
+    and nothing says the card's dialog went. A file that says nothing, as one that can't be read, parts the dialogs.
+    No reminder recorded on Claude Code 2.1.355 names an agent (r04, r05, r06, r09 and m3), so that rule waits for a
+    release whose reminders carry ``agent_id``, and no recording queues two dialogs with two reminders to back it. A
+    card of the same agent stood for an earlier dialog once something says that dialog went since its reminder (``_dialog_went``). Those
+    cards close as answered in the Terminal. The agent list's card and a hook's ask have had no reminder yet, so a
+    reminder takes them over or counts as theirs. A reminder whose shim started no later than the card's own reminder
+    is that reminder relayed again. With nothing that says the card's dialog went, the reminder joins the card: no
+    recorded reminder of Claude Code 2.1.355 carries an ``agent_id``, a teammate's included (r09, m3), so a reminder
+    that names no agent can be the card's agent's."""
+    if not cards:
+        return False
+    for card in cards:
+        mark = HookMatch.model_validate(card.hook_match)
+        if mark.origin != "permission_prompt" or mark.reminder_began is None or began <= mark.reminder_began:
+            return False
+        if payload.agent_id is not None and not _owners(card, payload):
+            # The reminder names its agent, and the card's dialog is another agent's or the writer's. While the screen
+            # holds one dialog all along since the card's reminder, the reminder is that dialog's sent again when the
+            # named agent's own file shows it waiting on no call of its own, and nothing says the card's dialog went.
+            if (screen is not None and screen.holds_since(mark.reminder_began)
+                    and _agent_call_waits(payload, label=_label_of(screen.held)) is False
+                    and not _dialog_went(db=db, card=card, since=mark.reminder_began, began=began, screen=screen,
+                                         launch_seq=launch_seq, transcript=payload.transcript_path)):
+                return False
+            continue
+        if not _owners(card, payload) or not _dialog_went(db=db, card=card, since=mark.reminder_began, began=began,
+                                                          screen=screen, launch_seq=launch_seq,
+                                                          transcript=payload.transcript_path):
+            return False
+    return True
+
+
+def _label_of(reading: AgentViewScreen | None) -> str | None:
+    """The tool label of a permission reading; None for any other reading."""
+    return reading.tool if reading is not None and reading.dialog == "permission" else None
+
+
+def _agent_call_waits(payload: Notification, *, label: str | None) -> bool | None:
+    """Whether the file of the subagent a reminder names (``subagent_transcript``) holds a call with no result of a
+    tool the screen's label allows (``label_can_be``), so that agent waits on a dialog of its own. Claude Code writes
+    each subagent's call to its own file in the conversation's subagents folder before it asks about it, and its result
+    once the call ran, so with that folder there and no file for the agent, the agent made no call. None when the file
+    says nothing: the id isn't a plain name, the file can't be read now, or no subagents folder is there, as when a
+    release keeps the files elsewhere."""
+    path = subagent_transcript(payload.transcript_path, payload.agent_id) if (
+        payload.transcript_path is not None and payload.agent_id is not None) else None
+    if path is None:
+        return None
+    try:
+        calls = read_transcript_calls(path, subagent=True)
+    except TranscriptUnreadable:
+        return None
+    if calls is None:
+        return False if Path(path).parent.is_dir() and not os.path.lexists(path) else None
+    return any(use_id not in calls.results and (label is None or label_can_be(label, use.name))
+               for use_id, use in calls.uses.items())
+
+
+def _dialog_went(*, db: Session, card: AskRow, since: datetime, began: datetime, screen: ScreenSeen | None,
+                 launch_seq: int, transcript: str | None) -> bool:
+    """Whether something says the dialog of a reminder's card, whose reminder's shim started at ``since``, went since
+    then, or since the card last opened when the screen's readings opened it again (``_Step._reopen_cleared``), since
+    the readings of no dialog before then were a view over its dialog: a poll read the screen and found no dialog while
+    no row said the agent waits (``ScreenSeen.unwaited_cleared_at``), read another dialog, or saw the row move on from
+    the wait (``ScreenSeen.parted_at``), or a turn end or a tool report from the dialog's agent says the agent moved
+    past it (``claude_agent_view.moved_past_dialog``). A read of no dialog under a waiting row is a view over the
+    dialog, since the agent still waits on one.
+
+    A row that waits for nothing while a reminder's card is open is upstream's sign that the Terminal answered the
+    dialog (``_Step._reminded_dialog_gone``), so after one a reminder of the same tool and agent is of the next dialog
+    (``ScreenSeen.unwaited_at``), unless a view may have covered the dialog since (``ScreenSeen.covered_at``). Claude
+    Code plausibly sends a dialog's reminder again once it draws the dialog after a view, and a row that lags says the
+    agent waits for nothing all the while. The dialog drew again by the first read after the covered reads
+    (``ScreenSeen.uncovered_at``), so the re-send's reminder, whose shim starts at ``began``, comes within
+    ``_RESENT_REMINDER_WITHIN`` of that read, and a row that waits for nothing still says nothing of the dialog then,
+    unless the file of the agent whose dialog the screen reads holds a call of the label's tool that has no result yet,
+    made after the view's last covered poll and at least ``_REMINDED_DIALOG_READ`` before the reminder
+    (``claude_agent_view.call_waits_since``): that call waits on a dialog that opened after the view and showed for the
+    reminder's 6 s, so the reminder is the next dialog's, and the row that waits for nothing says the view's dialog
+    went. The screen's header picks the file (``claude_agent_view.call_files``): the writer's session file for a header
+    that showed with no name, the subagents' own files for one that names an agent, and both for a header off the
+    screen or cut. So a background subagent's command that still runs parts nothing from the writer's dialog, and a
+    call made in the seconds before the reminder is no dialog it reminds of. A reminder that comes later is of a dialog
+    that drew after that read, so a row that waits for nothing after the read says the dialog went, as with no view at
+    all, and the next dialog's reminder parts. Readings of no dialog before a
+    poll that read the writer's dialog shown again (``ScreenSeen.reshown_at``) were a view over it, so only readings of
+    no dialog after it count. A failed read, an unknown screen and a lost one say nothing, so a missed read never parts
+    one dialog in two. Two dialogs of the same tool and agent back to back, with no poll in the gap
+    between them, no row and no tool report, read as one, so the second one's reminder joins the first one's card,
+    which then stands for both. ``transcript`` is the writer's session file the reminder names."""
+    opened = db.get(FactoryEventRow, card.opened_seq)
+    if opened is not None and opened.at > since:
+        since = opened.at
+    if screen is not None:
+        signals = [screen.parted_at]
+        if screen.reshown_at is None or (screen.unwaited_cleared_at is not None
+                                         and screen.unwaited_cleared_at > screen.reshown_at):
+            signals.append(screen.unwaited_cleared_at)
+        covered = screen.covered_at is not None and screen.covered_at >= since
+        # A reminder past the window after the read that followed the view is of a dialog that drew after that read, so
+        # a row that waits for nothing after that read says the view's dialog went.
+        drawn_after_view = (screen.uncovered_at is not None and began > screen.uncovered_at + _RESENT_REMINDER_WITHIN
+                            and screen.unwaited_at is not None and screen.unwaited_at > screen.uncovered_at)
+        if not covered or drawn_after_view:
+            signals.append(screen.unwaited_at)
+        elif (screen.unwaited_at is not None and screen.unwaited_at >= since and screen.covered_at is not None
+              and call_waits_since(transcript, since=screen.covered_at, until=began - _REMINDED_DIALOG_READ,
+                                   label=_label_of(screen.last_drawn), files=call_files(screen.last_drawn))):
+            # Inside the window, a call that waits and that the dialog's agent made after the view's last covered poll,
+            # and before the reminder's dialog surely showed, is of a dialog that opened after the view, so the
+            # reminder is that dialog's, not the view's dialog's sent again.
+            signals.append(screen.unwaited_at)
+        if any(at is not None and at >= since for at in signals):
+            return True
+    reading = (screen.held or screen.latest or screen.went) if screen is not None else None
+    return moved_past_dialog(db, session_id=card.session_id, launch_seq=launch_seq, after=since, reading=reading,
+                             agent=HookMatch.model_validate(card.hook_match).agent, transcript=transcript)
+
+
+def _reminded_summary(*, screen: ScreenSeen | None, began: datetime) -> str:
+    """The summary of a card a new dialog's reminder opens: "Permission", with the tool the tab's screen names when a
+    poll read the screen within ``_REMINDED_DIALOG_READ`` before the reminder's shim started (``began``), once the
+    reminder's dialog showed."""
+    reading = screen.since(began - _REMINDED_DIALOG_READ) if screen is not None else None
+    tool = reading.tool if reading is not None and reading.dialog == "permission" else None
+    return (one_line_summary(text=f"Permission: {tool}") if tool else None) or "Permission"
+
+
+def _reminds_of(*, row: AskRow, payload: Notification, began: datetime, screen: ScreenSeen | None,
+                holds_answers: bool) -> bool:
+    """Whether a reminder whose shim started at ``began`` can be of ``row``'s dialog, which still showed then
+    (``claude_agent_view.hook_ask_shows``). Claude Code takes a hook's answer once the hook's response reaches it and
+    closes the dialog, so an answer sent well before the reminder fired left no dialog to remind of, unless the
+    launch's release lets another hook hold the answer (``holds_answers``) and the tab's screen still shows the
+    dialog. A reminder that names an agent is of that agent's dialog, so it can't be another agent's answered one. A
+    dialog whose tool the screen's label clearly is not (``AskDialog.ruled_out``) waits behind the one on screen,
+    which the reminder is of. Only a reading a poll took once the ask opened speaks for it (``ScreenSeen.since``)."""
+    if row.sent_at is not None and payload.agent_id is not None and not _owners(row, payload):
+        return False
+    if screen is not None and AskDialog.of(row).ruled_out(screen.since(row.opened_at)):
+        return False
+    return hook_ask_shows(row, at=began, held_on=screen if holds_answers else None)
 
 
 def _requires_user_interaction(payload: PermissionRequest) -> bool:
@@ -1044,9 +1259,10 @@ def _observe_hook(
             if not dialog_answers:
                 # Older or unbound hooks defer to the tab. A native allow only lets the call reach its tool.
                 return
-            placeholder = _placeholder(rows, payload) or _agent_list_card(
+            screen = screen_seen(db_uri=scope.db_uri, session_id=session_id, launch_seq=scope.launch_seq)
+            placeholder = _placeholder(rows, payload, screen) or _agent_list_card(
                 db=db, session_id=session_id, payload=payload, began=hook.relay_started_at() or hook.received_at,
-                changes=changes,
+                changes=changes, screen=screen,
             )
             if placeholder is not None:
                 finish_in_transaction(session=db, row=placeholder, state="withdrawn", source="sidecar",
@@ -1062,12 +1278,12 @@ def _observe_hook(
             draft_pr = hook_draft_pr(fields=payload.tool_input, agent=scope.flow_agent)
             if draft_pr is not None:
                 summary = ask_summary(draft=draft_pr)
-            # Input the card can't show leaves draft_pr None. Where the Inbox answers, hook_refusal denies input
-            # whose fields don't fit the tool, naming them; elsewhere prepare_opening keeps that ask in the tab.
             actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))
-            refused = hook_refusal(session_id=session_id, scope=scope, fields=payload.tool_input) if actionable else None
-            if refused is not None:
-                changes.settled = SettledHook(answer=refused)
+            if hook.draft_check is None:
+                return
+            if hook.draft_check.refused is not None and (actionable or draft_pr is not None):
+                if actionable:
+                    changes.settled = SettledHook(answer=hook.draft_check.refused)
                 return
         else:
             grant = permission_grant(payload)
@@ -1091,7 +1307,15 @@ def _observe_hook(
             origins = {_WORKER_NOTICE}
         else:
             origins = {"permission_prompt", "PermissionRequest"}
-        matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)]
+        began = hook.relay_started_at() or hook.received_at
+        holds_answers = hooks_hold_answers(launch.data.get("harness_version"))
+        # It comes only while a dialog shows, so after an Inbox allow that another hook can hold it says the allow's
+        # prompt still shows, when nothing else can. A release that applies the allow at once shows a new dialog.
+        if holds_answers and _remind_sent_allow(rows=rows, payload=payload, began=began, at=hook.received_at):
+            return
+        screen = screen_seen(db_uri=scope.db_uri, session_id=session_id, launch_seq=scope.launch_seq)
+        matching = [row for row in rows if row.hook_match["origin"] in origins and _dialog_match(row, payload)
+                    and _reminds_of(row=row, payload=payload, began=began, screen=screen, holds_answers=holds_answers)]
         if not matching and origin == "permission_prompt" and payload.agent_id is None:
             # Claude can send a reminder while its Linear hook waits. The Linear card is already the prompt.
             if shows_linear_prompt(db=db, db_uri=scope.db_uri, session_id=session_id):
@@ -1103,19 +1327,29 @@ def _observe_hook(
             matching = [
                 row for row in rows if row.hook_match["origin"] in ("PermissionRequest", _WORKER_NOTICE)
                 and not _writers_own(row)
+                and _reminds_of(row=row, payload=payload, began=began, screen=screen, holds_answers=holds_answers)
             ]
-        if matching:
+        new_dialog = origin == "permission_prompt" and _of_new_dialog(
+            db=db, cards=matching, payload=payload, began=began, screen=screen, launch_seq=scope.launch_seq,
+        )
+        if matching and not new_dialog:
             # Claude Code reminds the user of the dialog on screen about 6 s
             # after it opens, so a notification that finds a dialog's card open
             # is that dialog's reminder, as desktop main reads it, and changes
-            # no card: the dialog's own hooks close it. It comes only while a
-            # dialog shows, so after an Inbox allow it says the allow's prompt
-            # still shows, when nothing else can (``_remind_sent_allow``).
-            _remind_sent_allow(rows=rows, payload=payload, began=hook.relay_started_at() or hook.received_at,
-                               at=hook.received_at)
+            # no card: the dialog's own hooks close it. A card whose answer
+            # Claude Code took before the reminder fired has no dialog left
+            # (``_reminds_of``), so the reminder is of one no hook reported,
+            # which gets its own card.
             return
+        if new_dialog:
+            # The cards' dialog got its one reminder already, so the Terminal answered it before this new dialog
+            # opened, though the screen may not have shown the change (``_of_new_dialog``).
+            for card in matching:
+                finish_in_transaction(session=db, row=card, state="answered_in_tab", source="hook", at=began)
+                changes.closed.append(card.ask_id)
         kind = "question" if origin in _ELICITATION_NOTICES else "permission"
-        summary = "Permission" if kind == "permission" else "MCP"
+        summary = _reminded_summary(screen=screen, began=began) if new_dialog else (
+            "Permission" if kind == "permission" else "MCP")
     elif isinstance(payload, (PostToolUse, PostToolUseFailure)) and unresolved_notice:
         origin, summary = "permission_prompt", "Permission"
         if any(row.hook_match["origin"] == origin and _dialog_match(row, payload) for row in rows):
@@ -1129,9 +1363,12 @@ def _observe_hook(
     if kind == "plan_review" and payload.agent_id is None:
         estimate_text = plan_estimate_text(session=db, session_id=session_id, scope=scope)
         changes.closed += _close_earlier_plans(db=db, rows=rows, at=began)
-    placeholder = _placeholder(rows, payload) if isinstance(payload, (PermissionRequest, Elicitation)) else None
+    screen = screen_seen(db_uri=scope.db_uri, session_id=session_id, launch_seq=scope.launch_seq)
+    placeholder = _placeholder(rows, payload, screen) if isinstance(payload, (PermissionRequest, Elicitation)) else None
     if placeholder is None:
-        placeholder = _agent_list_card(db=db, session_id=session_id, payload=payload, began=began, changes=changes)
+        placeholder = _agent_list_card(
+            db=db, session_id=session_id, payload=payload, began=began, changes=changes, screen=screen,
+        )
     ask = Ask(
         ask_id=placeholder.ask_id if placeholder else str(uuid4()), kind=kind, summary=summary, grant=grant, session_id=session_id,
         work_item_id=scope.work_item_id, harness=scope.harness, opened_at=hook.received_at, draft_pr=draft_pr,
@@ -1155,7 +1392,10 @@ def _observe_hook(
         form=id_digest(getattr(payload, "elicitation_id", None)),
         input=_input_key(payload) if isinstance(payload, PermissionRequest) else None, origin=origin, tool=tool,
         terminal_reason=terminal_reason, agent=payload.agent_id is not None, agent_id=id_digest(payload.agent_id),
+        reminder_began=began if isinstance(payload, Notification) and origin == "permission_prompt" else None,
     )
+    if draft_pr is not None and hook.draft_check is not None:
+        mark = mark.model_copy(update={"draft_revision": hook.draft_check.revision})
     if placeholder is not None:
         if placeholder.hook_match is not None:
             # Preserve any identifying information that only the notification supplied.
@@ -1166,10 +1406,13 @@ def _observe_hook(
                 "permission_notice": first.origin == "permission_prompt",
             })
         prepared = prepare_opening(ask=ask, tool_name=tool)
+        # A reminder names no tool, so the list's card keeps the tool the screen named.
+        named = (isinstance(payload, Notification) and placeholder.source == "agent_view"
+                 and placeholder.kind == prepared.kind)
         # An agent list's card becomes this hook's card, which later hooks settle.
         placeholder.source = "hook"
         placeholder.kind = prepared.kind
-        placeholder.summary = prepared.summary
+        placeholder.summary = placeholder.summary if named else prepared.summary
         placeholder.grant = prepared.grant.model_dump(mode="json") if prepared.grant else None
         placeholder.draft_pr = prepared.draft_pr.model_dump(mode="json") if prepared.draft_pr else None
         placeholder.questions = [question.model_dump(mode="json") for question in prepared.questions]

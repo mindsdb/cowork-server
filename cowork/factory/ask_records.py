@@ -351,6 +351,9 @@ class Handoff(BaseModel):
     report_written: bool
     redo_of: str | None = None
     report_digest: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: How many high findings Review reported open with its sign-off (``handoffs.StepDoneInput.open_high_findings``).
+    #: Auto signs off Review only at zero (``auto_mode._sign_off``).
+    open_high_findings: int | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The picks the agent suggested for the next agent with this sign-off, kept until the person's Sign off opens
     #: that agent's ask on them (``cowork.factory.handoffs``). None with no suggestion, and while "Suggest each
     #: agent's picks" is off.
@@ -495,6 +498,25 @@ class DraftPrFailure(BaseModel):
     reason: str
 
 
+class DraftPrTestsWithoutFailures(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["passed", "not_run"]
+
+
+class DraftPrFailedTests(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    status: Literal["failed"]
+    #: The window reads the count as a JavaScript safe integer.
+    failed_count: int = Field(gt=0, le=2**53 - 1)
+
+
+#: The requesting agent's test report for this repository. Mirrored as DraftPrTestResult in cowork's
+#: src/shared/factory-contract.ts.
+DraftPrTestResult = Annotated[DraftPrTestsWithoutFailures | DraftPrFailedTests, Field(discriminator="status")]
+
+
 class DraftPr(BaseModel):
     """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
     whose title is ``title`` and whose body is ``body`` followed by ``published_body_tail``. When the branch already
@@ -509,6 +531,8 @@ class DraftPr(BaseModel):
     body: str
     merge_after: list[str] = Field(default_factory=list)
     agent: DraftPrAgent
+    #: An omitted report leaves the outcome unknown, including on asks saved before agents could report tests.
+    test_result: DraftPrTestResult | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The ``Depends-On:`` lines Cowork writes after the caller's body, with a blank line before them when the body
     #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
     #: hook, which opens its ask before the call, never holds any. Left off when empty.
@@ -713,6 +737,10 @@ class HookMatch(BaseModel):
     #: this ask was the conversation's only open one. Claude Code sends that reminder only while a prompt still shows,
     #: so the agent list reads the prompt as this one's despite the reminder's hook (``claude_agent_view``).
     reminded_at: AwareDatetime | None = None
+    #: When the shim of the Claude Code ``permission_prompt`` reminder that opened this card, or took over the agent
+    #: list's card, started. Claude Code sends one such reminder per dialog, so a later one is of a new dialog
+    #: (``cowork.factory.claude_permission_asks._of_new_dialog``).
+    reminder_began: AwareDatetime | None = None
     #: A generic permission notification opened this card before a detailed
     #: report took it over (``cowork.factory.claude_permission_asks``).
     permission_notice: bool = False

@@ -10,14 +10,14 @@ from cowork.factory import findings_sync as sync
 from cowork.factory import library, library_linear
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.findings_sync_worker import due_pages
-from cowork.factory.library_contracts import SourcePageCreate, SourceText
+from cowork.factory.library_contracts import NameFolding, PageLinearSync, SourcePageCreate, SourceText
 from cowork.factory.library_files import store_pasted_image
 from cowork.factory.library_intake import create_source_page
 from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentBody
 from cowork.factory.linear_library_provider import LibraryLinearIdentity, LibraryLinearTarget
-from cowork.factory.models import FactoryProjectLinearTeam
-from cowork.factory.write_path import write_transaction
+from cowork.factory.models import FactoryProjectLinearTeam, FindingsSyncRow
+from cowork.factory.write_path import _engines_for, read_transaction, write_transaction
 from cowork.models.project import Project
 from tests._launch_handoff import PROOF
 
@@ -137,6 +137,22 @@ def _link(world, *, text=None, kind="issue"):
     state = _sync(world)
     assert state.state == "synced", state
     return state
+
+
+def _shown(world):
+    """The page's sync in the Library list, once the page read and the page's own status are seen to agree with it."""
+    uri, page, _ = world
+    item, = (item for item in library.list_pages(db_uri=uri, owner_user_id="owner") if item.page_id == page)
+    assert library.get_page(db_uri=uri, owner_user_id="owner", page_id=page).linear_sync == item.linear_sync
+    state = library_linear.status(**_args(world))
+    assert (item.linear_sync.model_dump() if item.linear_sync else None) == (
+        None if state.state == "local" else state.model_dump(include=set(PageLinearSync.model_fields)))
+    return item.linear_sync
+
+
+def _row(world, *, ref):
+    with read_transaction(db_uri=world[0]) as db:
+        return db.get(FindingsSyncRow, (world[1], ref))
 
 
 def _resolve(world, state, action):
@@ -623,6 +639,87 @@ def test_one_failed_upload_leaves_the_text_and_goes_on_a_retry(page_world, facto
     assert provider.updates[-1] == f"New text ![Chart](<{ASSET}1>)"
 
 
+def test_a_conflict_stays_in_the_state_when_the_project_loses_its_connection(page_world, factory_work_item_project):
+    uri, page, provider = page_world
+    _link(page_world)
+    (doc,) = provider.documents
+    _save(db_uri=uri, page_id=page, text="Mine")
+    provider.documents[doc] = "Theirs"
+    conflict = _sync(page_world)
+    assert conflict.state == "conflict"
+    with write_transaction(db_uri=uri) as db:
+        db.get(Project, UUID(factory_work_item_project)).code_connections = []
+    broken = library_linear.status(**_args(page_world))
+    assert (broken.state, broken.error) == ("unavailable", "linear_connection_missing")
+    kept = {"conflict_version", "common_version", "last_synced_at", "document_url", "destination"}
+    assert broken.model_dump(include=kept) == conflict.model_dump(include=kept)
+
+
+def test_a_cleared_page_that_never_went_keeps_the_images_of_a_teammates_edit(page_world):
+    uri, page, provider = page_world
+    text = "Some text\n\n![x](https://o.example/a.png)\n\nEnd"
+    _link(page_world, text=text)
+    (doc,) = provider.documents
+    _save(db_uri=uri, page_id=page, text="")
+    assert _sync(page_world).error == "empty_document"
+    assert not provider.updates
+    provider.documents[doc] = provider.documents[doc].replace("End", "End, theirs")
+    assert _resolve(page_world, _sync(page_world), "discard").state == "synced"
+    assert _body(page_world) == text.replace("End", "End, theirs")
+
+
+def test_text_typed_while_an_emptied_page_syncs_is_not_refused_as_empty(page_world, monkeypatch):
+    uri, page, provider = page_world
+    _link(page_world)
+    _save(db_uri=uri, page_id=page, text="")
+    read, reads = provider.read_document, []
+
+    def typed(**document):
+        reads.append(document)
+        if len(reads) == 2:
+            # The sync has chosen the empty version, and reads Linear once more before it sends.
+            _save(db_uri=uri, page_id=page, text="Typed again")
+        return read(**document)
+
+    monkeypatch.setattr(provider, "read_document", typed)
+    assert (state := _sync(page_world)).state == "pending" and state.error is None
+    assert _sync(page_world).state == "synced"
+    assert list(provider.documents.values()) == ["Typed again"]
+
+
+def test_an_image_that_stays_missing_is_logged_once(page_world, factory_home, uploads, caplog):
+    from tests.factory.test_library_pasted_images import PNG
+
+    uri, page, provider = page_world
+    image, file = _picture(page_world, factory_home, PNG)
+    _link(page_world)
+    file.unlink()
+    _save(db_uri=uri, page_id=page, text=f"New text ![Chart]({image.link})")
+    for _ in range(3):
+        assert _sync(page_world).error == "image_unavailable"
+    assert len([r for r in caplog.records if getattr(r, "event", None) == "factory_linear_sync_failed"]) == 1
+
+
+def test_a_failed_sync_logs_its_cause_once_and_none_of_linears_text(page_world, monkeypatch, caplog):
+    import httpx
+
+    uri, page, provider = page_world
+    _link(page_world)
+
+    def read(**_):
+        try:
+            raise httpx.ReadTimeout("no answer about Starting notes")
+        except httpx.ReadTimeout:
+            raise LinearRefusal("linear_failed: no answer about Starting notes") from None
+
+    monkeypatch.setattr(provider, "read_document", read)
+    for _ in range(2):
+        assert _sync(page_world).error == "linear_failed"
+    (record,) = [r for r in caplog.records if getattr(r, "event", None) == "factory_linear_sync_failed"]
+    assert (record.page_id, record.reason, record.error_class) == (page, "linear_failed", "ReadTimeout")
+    assert "Starting notes" not in str(record.__dict__)
+
+
 def test_an_external_image_survives_every_edit_in_linear(page_world):
     provider = page_world[2]
     text = "Intro\n\n![](https://o.example/a.png)\n\n![b](https://o.example/b.png) ![b](https://o.example/c.png)"
@@ -687,8 +784,10 @@ def test_a_stopped_page_can_move_and_come_back(page_world):
     (first,) = provider.documents
     with pytest.raises(LinearRefusal, match="already_linked"):
         _approve(page_world, kind="project")
-    assert library_linear.stop(**_args(page_world)).state == "local"
-    assert library_linear.status(**_args(page_world)).state == "local"
+    stopped = library_linear.stop(**_args(page_world))
+    assert (stopped.state, stopped.destination.ref) == ("stopped", provider.issue)
+    assert stopped.document_url.endswith(first) and stopped.last_synced_at is not None
+    assert library_linear.status(**_args(page_world)) == stopped
     _save(db_uri=uri, page_id=page, text="Common\n\nMine.")
     assert not due_pages(db_uri=uri, owner="owner", recover=True)
     _link(page_world, kind="project")
@@ -703,6 +802,411 @@ def test_a_stopped_page_can_move_and_come_back(page_world):
     assert state.state == "conflict" and len(provider.creates) == 2
     assert _resolve(page_world, state, "apply").state == "synced"
     assert provider.documents[first] == _body(page_world) == "Theirs.\n\nCommon\n\nMine."
+
+
+def test_a_page_stopped_before_anything_was_reserved_is_local(page_world):
+    _approve(page_world)
+    assert library_linear.stop(**_args(page_world)).state == "local"
+    assert _shown(page_world) is None
+
+
+def test_a_stop_while_linear_creates_the_document_keeps_it_for_the_next_approval(page_world):
+    provider = page_world[2]
+    create = provider.create_document
+
+    def stopped(**document):
+        library_linear.stop(**_args(page_world))
+        return create(**document)
+
+    provider.create_document = stopped
+    _approve(page_world)
+    state = _sync(page_world)
+    assert (state.state, state.destination.ref, state.document_url) == ("stopped", provider.issue, None)
+    assert _shown(page_world).state == "stopped"
+    (doc,) = provider.documents
+    _approve(page_world)
+    state = _sync(page_world)
+    assert state.state == "synced" and state.document_url.endswith(doc)
+    assert len(provider.creates) == 1
+
+
+def test_a_stop_after_two_unanswered_approvals_still_names_the_ticket(page_world):
+    """Linear can still show the document that no request got an answer about."""
+    provider = page_world[2]
+
+    def unanswered(**_):
+        raise LinearRefusal("unavailable")
+
+    provider.create_document = unanswered
+    _approve(page_world)
+    _sync(page_world)
+    library_linear.stop(**_args(page_world))
+    _approve(page_world)
+    state = library_linear.stop(**_args(page_world))
+    assert (state.state, state.destination.ref) == ("stopped", provider.issue)
+    assert _shown(page_world).state == "stopped"
+
+
+def test_a_stopped_page_without_its_approval_record_can_sync_again(page_world):
+    """A rollback of the upload's migration and a new upgrade leave such a row."""
+    provider = page_world[2]
+    create = provider.create_document
+
+    def stopped(**document):
+        library_linear.stop(**_args(page_world))
+        return create(**document)
+
+    provider.create_document = stopped
+    _approve(page_world)
+    _sync(page_world)
+    provider.create_document = create
+    with write_transaction(db_uri=page_world[0]) as db:
+        row = db.get(FindingsSyncRow, (page_world[1], provider.issue))
+        row.first_upload = None
+        db.add(row)
+    assert _shown(page_world).state == "stopped"
+    _approve(page_world)
+    assert _sync(page_world).state == "synced"
+    assert len(provider.creates) == 1
+
+
+def test_a_stopped_page_names_the_destination_approved_last(page_world):
+    provider = page_world[2]
+    first = _link(page_world)
+    library_linear.stop(**_args(page_world))
+    second = _link(page_world, kind="project")
+    assert library_linear.stop(**_args(page_world)).document_url == second.document_url
+    # The ticket synced before the project did. Its new approval ends before a pass, so only the approval is later.
+    _approve(page_world)
+    stopped = library_linear.stop(**_args(page_world))
+    assert (stopped.destination.ref, stopped.document_url) == (provider.issue, first.document_url)
+    assert stopped.last_synced_at < second.last_synced_at
+    assert library_linear.status(**_args(page_world)) == stopped
+    assert _shown(page_world).last_synced_at == stopped.last_synced_at
+
+
+@pytest.mark.parametrize(("old", "last"), [
+    (["issue"], "project"),
+    (["issue", "project"], "issue"),
+    (["project"], "issue"),
+])
+def test_an_approval_stored_without_its_time_counts_as_the_oldest(page_world, old, last):
+    from datetime import UTC, datetime, timedelta
+
+    provider = page_world[2]
+    for kind in ("issue", "project"):
+        _link(page_world, kind=kind)
+        library_linear.stop(**_args(page_world))
+    with write_transaction(db_uri=page_world[0]) as db:
+        for kind in old:
+            row = db.get(FindingsSyncRow, (page_world[1], getattr(provider, kind)))
+            row.first_upload = {key: value for key, value in row.first_upload.items() if key != "approved_at"}
+            # The ticket synced last, and the project's first sync has no answer yet.
+            row.last_synced_at = datetime.now(UTC) + timedelta(days=1) if kind == "issue" else None
+    assert library_linear.status(**_args(page_world)).destination.ref == getattr(provider, last)
+    _shown(page_world)
+
+
+def test_a_refused_approval_comes_before_a_stopped_sync(page_world):
+    uri, page, provider = page_world
+    linked = _link(page_world)
+    library_linear.stop(**_args(page_world))
+    _approve(page_world, kind="project")
+    _save(db_uri=uri, page_id=page, text="Changed after the click")
+    state = _sync(page_world)
+    assert (state.state, state.error, state.destination.ref) == ("needs_consent", "preview_changed", provider.project)
+    assert _shown(page_world).error == "preview_changed"
+    # Ending the refused approval leaves the older sync, which did reach Linear.
+    assert library_linear.stop(**_args(page_world)).document_url == linked.document_url
+
+
+def test_a_findings_documents_old_row_says_nothing_about_an_ordinary_page(page_world):
+    uri, page, provider = page_world
+    with write_transaction(db_uri=uri) as db:
+        db.add(FindingsSyncRow(page_id=page, issue_id=provider.issue, document_id=str(uuid4()),
+                               destination={"ticket": "ENG-1"}, document_url="https://linear.app/example/doc/findings"))
+    assert library_linear.status(**_args(page_world)).state == "local" and _shown(page_world) is None
+
+
+def _pending(world, home):
+    _approve(world)
+
+
+def _synced(world, home):
+    _link(world)
+
+
+def _stopped(world, home):
+    _link(world)
+    library_linear.stop(**_args(world))
+
+
+def _refused(world, home):
+    _approve(world)
+    _save(db_uri=world[0], page_id=world[1], text="Changed after the click")
+    _sync(world)
+
+
+def _conflicting(world, home):
+    _link(world, text="Common")
+    (doc,) = world[2].documents
+    world[2].documents[doc] = "Theirs"
+    _save(db_uri=world[0], page_id=world[1], text="Mine")
+    _sync(world)
+
+
+def _missing_image(world, home):
+    from tests.factory.test_library_pasted_images import PNG
+
+    image, file = _picture(world, home, PNG)
+    _link(world, text=f"![Chart]({image.link})")
+    file.unlink()
+    _save(db_uri=world[0], page_id=world[1], text=f"New ![Chart]({image.link})")
+    _sync(world)
+
+
+@pytest.mark.usefixtures("handoff_held", "uploads")
+@pytest.mark.parametrize(("reach", "state", "error"), [
+    (_pending, "pending", None), (_synced, "synced", None), (_stopped, "stopped", None),
+    (_refused, "needs_consent", "preview_changed"), (_conflicting, "conflict", None),
+    (_missing_image, "unavailable", "image_unavailable"),
+])
+def test_the_list_shows_each_state_without_a_provider_or_a_connection(
+    page_world, factory_home, library_api, monkeypatch, reach, state, error,
+):
+    from cowork.factory import linear_writes
+    from cowork.factory.schemas import factory_api_markers
+
+    uri, page, _ = page_world
+
+    def row():
+        rows = library_api.get("/api/v1/factory/library/pages").json()["pages"]
+        return next(row for row in rows if row["page_id"] == page)
+
+    # The list route leaves out a field nobody set, so a page never linked has to say null.
+    assert row()["linear_sync"] is None
+    reach(page_world, factory_home)
+    shown = _shown(page_world)
+    assert (shown.state, shown.error) == (state, error)
+    assert (shown.error_image is not None) == (state == "unavailable")
+    assert (shown.last_synced_at is not None) == (state in ("synced", "stopped", "conflict", "unavailable"))
+
+    def opened(*args, **kwargs):
+        raise AssertionError("the list opened a connection")
+
+    for module, name in ((sync, "_connection"), (linear_writes, "_connection"), (sync, "LibraryDocumentProvider"),
+                         (sync, "DocumentProvider"), (sync, "check_target")):
+        monkeypatch.setattr(module, name, opened)
+    assert row()["linear_sync"] == shown.model_dump(mode="json")
+    assert set(row()["linear_sync"]) == {"state", "last_synced_at", "error", "error_image"}
+    library.trash_page(db_uri=uri, owner_user_id="owner", page_id=page)
+    archived, = library.list_pages(db_uri=uri, owner_user_id="owner", include_trashed=True)
+    assert archived.trashed_at is not None and archived.linear_sync is None
+    assert "library-linear-sync-state" in factory_api_markers()
+
+
+def test_a_folder_level_shows_the_sync_as_the_list_does(page_world, factory_work_item_project, tmp_path):
+    from cowork.factory.library_folder import list_project_library_folder
+    from cowork.factory.library_folder_tree import read_folder_level
+    from tests.factory.conftest import _set_folder
+
+    uri, _, provider = page_world
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "report.md").write_text("# Report\n")
+    _set_folder(db_uri=uri, project_id=factory_work_item_project, folder=notes)
+    list_project_library_folder(db_uri=uri, project_id=UUID(factory_work_item_project), owner_user_id="owner")
+
+    def level():
+        page, = read_folder_level(db_uri=uri, owner_user_id="owner", project_id=factory_work_item_project, level="",
+                                  limit=10, after=None).pages
+        return page
+
+    assert level().linear_sync is None
+    world = uri, level().page_id, provider
+    _link(world)
+    assert level().linear_sync == _shown(world) and level().linear_sync.state == "synced"
+    library_linear.stop(**_args(world))
+    assert level().linear_sync == _shown(world) and level().linear_sync.state == "stopped"
+
+
+def test_a_list_of_many_pages_names_few_pages_in_each_query(page_world, factory_work_item_project):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import event
+
+    uri = page_world[0]
+    with write_transaction(db_uri=uri) as db:
+        pages = []
+        for index in range(1_100):
+            page = library._new_page(
+                owner_user_id="owner", project_id=factory_work_item_project, work_item_id=None, title=f"Note {index}",
+                kind="source", at=datetime.now(UTC) - timedelta(minutes=index), path=f"{index}.md", file_origin="folder",
+                names=NameFolding(),
+            )
+            page.head_version = 1
+            pages.append(page)
+        db.add_all(pages)
+        db.flush()
+        linked = {pages[index].page_id for index in (0, 600, 1_099)}
+        db.add_all(FindingsSyncRow(page_id=page_id, issue_id="issue", document_id=str(uuid4()), enabled=True,
+                                   destination={"kind": "issue"}, common_version=1) for page_id in linked)
+    named = []
+
+    def record(connection, cursor, statement, parameters, context, executemany):
+        if "factory_findings_sync" in statement:
+            named.append(len(parameters))
+
+    readers = _engines_for(db_uri=uri).readers
+    event.listen(readers, "before_cursor_execute", record)
+    try:
+        items = library.list_pages(db_uri=uri, owner_user_id="owner")
+    finally:
+        event.remove(readers, "before_cursor_execute", record)
+    assert named == [500, 500, 101]
+    assert {item.page_id for item in items if item.linear_sync is not None} == linked
+    assert {item.linear_sync.state for item in items if item.linear_sync is not None} == {"synced"}
+
+
+@pytest.fixture
+def published(page_world, monkeypatch):
+    """The sync an open list reads at the moment of each event, which finds only what is committed."""
+    uri, page, _ = page_world
+    shown = []
+
+    def publish():
+        item, = (item for item in library.list_pages(db_uri=uri, owner_user_id="owner") if item.page_id == page)
+        shown.append(item.linear_sync)
+
+    monkeypatch.setattr(sync.notifier_for(db_uri=uri), "publish_state_change", publish)
+
+    def take():
+        taken = [linked and (linked.state, linked.error) for linked in shown]
+        shown.clear()
+        return taken
+
+    return take
+
+
+def test_each_change_of_the_sync_wakes_the_list_once_it_is_committed(page_world, factory_work_item_project, published):
+    uri, page, provider = page_world
+    _approve(page_world)
+    assert published() == [("pending", None)]
+    # The page is already approved for this ticket, so nothing changes.
+    _approve(page_world)
+    assert published() == []
+    _sync(page_world)
+    assert published() == [("synced", None)]
+    _sync(page_world)
+    assert published() == []
+
+    with write_transaction(db_uri=uri) as db:
+        db.get(Project, UUID(factory_work_item_project)).code_connections = []
+    _sync(page_world)
+    (failure,) = published()
+    assert failure[0] == "unavailable"
+    _sync(page_world)
+    assert published() == []
+
+    library_linear.stop(**_args(page_world))
+    assert published() == [("stopped", None)]
+    library_linear.stop(**_args(page_world))
+    assert published() == []
+
+
+@pytest.mark.parametrize("action", ["apply", "discard"])
+def test_settling_a_conflict_wakes_the_list(page_world, factory_home, published, action):
+    _conflicting(page_world, factory_home)
+    assert published()[-1] == ("conflict", None)
+    _resolve(page_world, library_linear.status(**_args(page_world)), action)
+    # An applied edit still has to reach Linear when the conflict ends.
+    assert published() == ([("pending", None), ("synced", None)] if action == "apply" else [("synced", None)])
+
+
+def test_a_list_read_during_a_pass_never_calls_a_failing_page_synced(page_world, published):
+    uri, page, provider = page_world
+    _link(page_world)
+    _save(db_uri=uri, page_id=page, text="![x](http://o.example/a.png)")
+    assert _sync(page_world).error == "unsupported_image"
+    read, seen = provider.read_document, []
+
+    def reading(**document):
+        seen.append(_shown(page_world).state)
+        return read(**document)
+
+    provider.read_document = reading
+    published()
+    _sync(page_world)
+    assert len(seen) > 1 and set(seen) == {"unavailable"}
+    assert published() == []
+    _save(db_uri=uri, page_id=page, text="No image")
+    assert _sync(page_world).state == "synced"
+    assert published()[-1] == ("synced", None)
+
+
+def test_a_replaced_image_wakes_a_list_that_read_it_as_pending(page_world, factory_home, uploads, published):
+    from tests.factory.test_library_pasted_images import OTHER_PNG, PNG
+
+    provider = page_world[2]
+    image, file = _picture(page_world, factory_home, PNG)
+    _link(page_world, text=f"![Chart]({image.link})")
+    published()
+    update, seen = provider.update_document, []
+
+    def updating(**document):
+        seen.append(_shown(page_world).state)
+        return update(**document)
+
+    provider.update_document = updating
+    file.write_bytes(OTHER_PNG)
+    _sync(page_world)
+    assert seen == ["pending"]
+    assert published() == [("synced", None)]
+    _sync(page_world)
+    assert published() == []
+
+
+def test_a_second_missing_image_wakes_the_list_and_the_same_one_does_not(page_world, factory_home, uploads, published):
+    from tests.factory.test_library_pasted_images import OTHER_PNG, PNG
+
+    uri, page, _ = page_world
+    first, first_file = _picture(page_world, factory_home, PNG)
+    second, second_file = _picture(page_world, factory_home, OTHER_PNG)
+    _link(page_world)
+    for file in (first_file, second_file):
+        file.unlink()
+    _save(db_uri=uri, page_id=page, text=f"![One]({first.link})\n\n![Two]({second.link})")
+    _sync(page_world)
+    assert _shown(page_world).error_image == first.path
+    published()
+    _sync(page_world)
+    assert published() == []
+    first_file.write_bytes(PNG)
+    _sync(page_world)
+    assert published() == [("unavailable", "image_unavailable")]
+    assert _shown(page_world).error_image == second.path
+
+
+def test_a_failure_counts_as_new_when_it_names_another_image(page_world):
+    from cowork.factory.library_linear_markdown import ImageRefusal
+
+    target = _link(page_world).destination
+
+    def failed(image):
+        return sync._remember_error(page_world[0], target, ImageRefusal("image_unavailable", image=image), earlier=None)
+
+    assert [failed("one.png"), failed("one.png"), failed("two.png")] == [True, False, True]
+
+
+def test_an_approval_keeps_its_time_after_the_page_lands(page_world):
+    from cowork.factory.library_linear_contracts import ApprovedUpload
+
+    provider = page_world[2]
+    _approve(page_world)
+    approved = _row(page_world, ref=provider.issue).first_upload
+    assert _sync(page_world).state == "synced"
+    assert _row(page_world, ref=provider.issue).first_upload == approved
+    assert ApprovedUpload.model_validate(approved).approved_at.utcoffset() is not None
 
 
 def test_a_deleted_document_is_replaced_after_a_stop(page_world, factory_home, uploads):

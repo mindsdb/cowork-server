@@ -1,0 +1,562 @@
+{
+ "version": "resolver-eval.1",
+ "description": "Command -> what to bring up (voice_computer.resolve), over scripted computer-map.1 maps with made-up names: the shapes of the step fixtures and of the owner's calls on 2026-12-23 (go to Slack, the backend terminal tab, a channel window). expect: target keys that must match, calls the GO-TO tools in order, ask (no target, two or more alternatives) or none (no target, no alternatives).",
+ "maps": {
+  "desk": {
+   "version": "computer-map.1",
+   "today": "2026-12-23",
+   "displays": [
+    {
+     "id": "D1",
+     "frame": [
+      0,
+      0,
+      1512,
+      982
+     ],
+     "main": true,
+     "desktops": [
+      {
+       "id": "S1",
+       "index": 1,
+       "current": true
+      },
+      {
+       "id": "S2",
+       "index": 2,
+       "current": false
+      }
+     ]
+    }
+   ],
+   "apps": [
+    {
+     "ref": "A1",
+     "name": "Slack",
+     "running": true,
+     "front": true,
+     "description": "team chat",
+     "windows": [
+      {
+       "ref": "W1",
+       "title": "acmehub-daily - Acme - Slack",
+       "desktop": "S1",
+       "focused": true
+      }
+     ]
+    },
+    {
+     "ref": "A2",
+     "name": "Google Chrome",
+     "running": true,
+     "description": "web browser",
+     "windows": [
+      {
+       "ref": "W2",
+       "title": "Q3 Plan - Google Docs",
+       "desktop": "S1"
+      },
+      {
+       "ref": "W3",
+       "title": "Invoices – Acme Billing",
+       "desktop": "S1"
+      },
+      {
+       "ref": "W4",
+       "title": "Pebble Dashboard",
+       "desktop": "S1",
+       "minimized": true
+      }
+     ]
+    },
+    {
+     "ref": "A3",
+     "name": "Terminal",
+     "running": true,
+     "description": "command line",
+     "windows": [
+      {
+       "ref": "W5",
+       "title": "pebble-backend — claude",
+       "desktop": "S2"
+      }
+     ]
+    },
+    {
+     "ref": "A4",
+     "name": "Finder",
+     "running": true,
+     "description": "files",
+     "windows": [
+      {
+       "ref": "W6",
+       "title": "Downloads",
+       "desktop": "S1"
+      }
+     ]
+    },
+    {
+     "ref": "A5",
+     "name": "Numbers",
+     "running": true,
+     "description": "spreadsheets",
+     "windows": [
+      {
+       "ref": "W7",
+       "title": "budget_2026",
+       "desktop": "S1"
+      },
+      {
+       "ref": "W8",
+       "title": "headcount_plan",
+       "desktop": "S1"
+      }
+     ]
+    }
+   ],
+   "installed": [
+    "Notes",
+    "Calendar",
+    "Zoom Example"
+   ],
+   "focus": {
+    "app": "A1",
+    "window": "W1"
+   },
+   "window": {
+    "ref": "W1",
+    "structure": [
+     {
+      "ref": "S10",
+      "kind": "sidebar",
+      "label": "Channels",
+      "name": "sidebar"
+     },
+     {
+      "ref": "S11",
+      "kind": "tab",
+      "label": "Home",
+      "selected": true
+     },
+     {
+      "ref": "S12",
+      "kind": "tab",
+      "label": "DMs"
+     },
+     {
+      "ref": "S13",
+      "kind": "tab",
+      "label": "Activity"
+     },
+     {
+      "ref": "S14",
+      "kind": "section",
+      "label": "Threads"
+     }
+    ],
+    "menus": [],
+    "elements": []
+   }
+  },
+  "browser": {
+   "version": "computer-map.1",
+   "today": "2026-12-23",
+   "displays": [
+    {
+     "id": "D1",
+     "frame": [
+      0,
+      0,
+      1512,
+      982
+     ],
+     "main": true,
+     "desktops": [
+      {
+       "id": "S1",
+       "index": 1,
+       "current": true
+      }
+     ]
+    }
+   ],
+   "apps": [
+    {
+     "ref": "A2",
+     "name": "Google Chrome",
+     "running": true,
+     "front": true,
+     "windows": [
+      {
+       "ref": "W9",
+       "title": "Inbox - Mail",
+       "desktop": "S1",
+       "focused": true
+      }
+     ]
+    },
+    {
+     "ref": "A1",
+     "name": "Slack",
+     "running": true,
+     "windows": [
+      {
+       "ref": "W1",
+       "title": "general - Acme - Slack",
+       "desktop": "S1"
+      }
+     ]
+    }
+   ],
+   "installed": [],
+   "focus": {
+    "app": "A2",
+    "window": "W9"
+   },
+   "window": {
+    "ref": "W9",
+    "structure": [
+     {
+      "ref": "S20",
+      "kind": "tab",
+      "label": "Inbox - Mail",
+      "selected": true
+     },
+     {
+      "ref": "S21",
+      "kind": "tab",
+      "label": "Pebble Dashboard"
+     },
+     {
+      "ref": "S22",
+      "kind": "tab",
+      "label": "Flights to Lisbon"
+     }
+    ],
+    "menus": [],
+    "elements": []
+   }
+  }
+ },
+ "cases": [
+  {
+   "id": "R01",
+   "map": "desk",
+   "command": "go to Slack",
+   "expect": {
+    "app": "Slack",
+    "window": "W1",
+    "calls": []
+   }
+  },
+  {
+   "id": "R02",
+   "map": "desk",
+   "command": "can you go to my Slack window please",
+   "expect": {
+    "app": "Slack",
+    "window": "W1"
+   }
+  },
+  {
+   "id": "R03",
+   "map": "desk",
+   "command": "switch to the terminal",
+   "expect": {
+    "app": "Terminal",
+    "window": "W5",
+    "calls": [
+     "desktop.switch",
+     "window.focus"
+    ]
+   }
+  },
+  {
+   "id": "R04",
+   "map": "desk",
+   "command": "bring up the invoices",
+   "expect": {
+    "app": "Google Chrome",
+    "window": "W3",
+    "calls": [
+     "window.focus"
+    ]
+   }
+  },
+  {
+   "id": "R05",
+   "map": "desk",
+   "command": "show me the pebble dashboard",
+   "expect": {
+    "app": "Google Chrome",
+    "window": "W4",
+    "calls": [
+     "window.restore",
+     "window.focus"
+    ]
+   }
+  },
+  {
+   "id": "R06",
+   "map": "desk",
+   "command": "open the budget spreadsheet",
+   "expect": {
+    "app": "Numbers",
+    "window": "W7"
+   }
+  },
+  {
+   "id": "R07",
+   "map": "desk",
+   "command": "open the spreadsheet",
+   "expect": {
+    "ask": true
+   }
+  },
+  {
+   "id": "R08",
+   "map": "desk",
+   "command": "open Notes",
+   "expect": {
+    "app": "Notes",
+    "calls": [
+     "app.open"
+    ]
+   }
+  },
+  {
+   "id": "R09",
+   "map": "desk",
+   "command": "go to Chrome",
+   "expect": {
+    "app": "Google Chrome",
+    "calls": [
+     "app.open"
+    ]
+   }
+  },
+  {
+   "id": "R10",
+   "map": "desk",
+   "command": "go to the DMs tab",
+   "expect": {
+    "app": "Slack",
+    "window": "W1",
+    "tab": "S12",
+    "calls": [
+     "tab.select"
+    ]
+   }
+  },
+  {
+   "id": "R11",
+   "map": "desk",
+   "command": "open the threads section",
+   "expect": {
+    "app": "Slack",
+    "section": "S14",
+    "calls": [
+     "section.open"
+    ]
+   }
+  },
+  {
+   "id": "R12",
+   "map": "desk",
+   "command": "the Q3 plan doc",
+   "expect": {
+    "app": "Google Chrome",
+    "window": "W2"
+   }
+  },
+  {
+   "id": "R13",
+   "map": "desk",
+   "command": "abre Slack",
+   "expect": {
+    "app": "Slack"
+   }
+  },
+  {
+   "id": "R14",
+   "map": "desk",
+   "command": "ve a la terminal",
+   "expect": {
+    "app": "Terminal",
+    "window": "W5"
+   }
+  },
+  {
+   "id": "R15",
+   "map": "desk",
+   "command": "go to zoom",
+   "expect": {
+    "app": "Zoom Example",
+    "calls": [
+     "app.open"
+    ]
+   }
+  },
+  {
+   "id": "R16",
+   "map": "desk",
+   "command": "open the downloads folder",
+   "expect": {
+    "app": "Finder",
+    "window": "W6"
+   }
+  },
+  {
+   "id": "R17",
+   "map": "browser",
+   "command": "flights to lisbon",
+   "expect": {
+    "app": "Google Chrome",
+    "tab": "S22",
+    "calls": [
+     "tab.select"
+    ]
+   }
+  },
+  {
+   "id": "R18",
+   "map": "browser",
+   "command": "go to the pebble dashboard tab",
+   "expect": {
+    "app": "Google Chrome",
+    "tab": "S21"
+   }
+  },
+  {
+   "id": "R19",
+   "map": "desk",
+   "command": "headcount plan",
+   "expect": {
+    "app": "Numbers",
+    "window": "W8"
+   }
+  },
+  {
+   "id": "R20",
+   "map": "desk",
+   "command": "go to the acmehub channel window",
+   "expect": {
+    "app": "Slack",
+    "window": "W1"
+   }
+  },
+  {
+   "id": "R21",
+   "map": "desk",
+   "command": "open the calendar",
+   "expect": {
+    "app": "Calendar",
+    "calls": [
+     "app.open"
+    ]
+   }
+  },
+  {
+   "id": "R22",
+   "map": "desk",
+   "command": "go to finder",
+   "expect": {
+    "app": "Finder",
+    "window": "W6"
+   }
+  },
+  {
+   "id": "R23",
+   "map": "desk",
+   "command": "go to the channels sidebar",
+   "expect": {
+    "app": "Slack",
+    "pane": "S10",
+    "calls": [
+     "pane.focus"
+    ]
+   }
+  },
+  {
+   "id": "R24",
+   "map": "desk",
+   "command": "go to the activity tab",
+   "expect": {
+    "tab": "S13"
+   }
+  },
+  {
+   "id": "R25",
+   "map": "desk",
+   "command": "open excel",
+   "expect": {
+    "none": true
+   }
+  },
+  {
+   "id": "R26",
+   "map": "desk",
+   "command": "go to the backend terminal",
+   "expect": {
+    "app": "Terminal",
+    "window": "W5"
+   }
+  },
+  {
+   "id": "R27",
+   "map": "desk",
+   "command": "open the billing page in chrome",
+   "expect": {
+    "app": "Google Chrome",
+    "window": "W3"
+   }
+  },
+  {
+   "id": "R28",
+   "map": "desk",
+   "command": "go to slack and open the DMs tab",
+   "expect": {
+    "app": "Slack",
+    "tab": "S12"
+   }
+  },
+  {
+   "id": "R29",
+   "map": "desk",
+   "command": "go to the pebble backend tab",
+   "expect": {
+    "app": "Terminal",
+    "window": "W5"
+   }
+  },
+  {
+   "id": "R30",
+   "map": "browser",
+   "command": "switch to Slack",
+   "expect": {
+    "app": "Slack",
+    "window": "W1",
+    "calls": [
+     "window.focus"
+    ]
+   }
+  },
+  {
+   "id": "R31",
+   "map": "browser",
+   "command": "go back to the inbox tab",
+   "expect": {
+    "tab": "S20",
+    "calls": []
+   }
+  },
+  {
+   "id": "R32",
+   "map": "desk",
+   "command": "pull up the pebble thing",
+   "expect": {
+    "ask": true
+   }
+  }
+ ]
+}

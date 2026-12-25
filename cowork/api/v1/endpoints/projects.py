@@ -828,9 +828,26 @@ async def delete_project(
                     partial(_give_back_before_delete, project_id=project_id, principal=principal), scope=scope
                 )
             await _take_down_published_pages(scope, project_id=project_id, principal=principal)
-            return await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
+            await run_efs_unit(partial(_delete_project, project_id=project_id, principal=principal), scope=scope)
     except StateConflict as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    _publish_deleted_coordinator()
+
+
+def _publish_deleted_coordinator() -> None:
+    """Have the desktop read its agents again: the deleted project's coordinator is off its Agents list, and the Stop
+    batch owes its end (``cowork.factory.deleted_projects``). The project is gone by now, so a failure here leaves the
+    delete as it was, and the desktop finds both at its next read."""
+    from cowork.dev_setup import local_factory_store
+    from cowork.factory.notifier import notifier_for
+
+    try:
+        db_uri = local_factory_store()
+        if db_uri is not None:
+            notifier_for(db_uri=db_uri).publish_state_change()
+    except Exception as error:  # noqa: BLE001 - the delete has committed.
+        logger.warning("Could not publish a project's delete to the Factory windows",
+                       extra={"error_type": type(error).__name__})
 
 
 ORG_GENERAL_IMMUTABLE = "The General project is immutable"

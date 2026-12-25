@@ -75,6 +75,7 @@ from cowork.factory.findings_document import contributed_lines, findings_page_id
 from cowork.factory.findings_section import (
     _visible_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
 )
+from cowork.factory.library_linear_state import Ticket, page_syncs
 from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
@@ -3010,19 +3011,22 @@ def _list_items(
     projects = project_labels(session=session, project_ids={page.project_id for page in pages})
     item_ids = {page.work_item_id for page in pages if page.work_item_id is not None}
     items = {}
-    canonical_ids = set()
+    findings: dict[str, Ticket | None] = {}
     if item_ids:
         query = select(FactoryWorkItemRow.id, FactoryWorkItemRow.title, FactoryWorkItemRow.project_id,
-                       FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id)
+                       FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id, FactoryWorkItemRow.sources)
         work_items = session.exec(query.where(FactoryWorkItemRow.owner_user_id == owner_user_id, col(FactoryWorkItemRow.id).in_(item_ids)))
-        for work_item_id, title, project_id, line_key, note_id in work_items:
+        for work_item_id, title, project_id, line_key, note_id, sources in work_items:
             items[project_id, work_item_id] = title
-            canonical_ids.add(findings_page_id(work_item_id, line_key=line_key, notes_page_id=note_id))
-    contributors = latest_contributors(session=session, page_ids=[p.page_id for p in pages if p.page_id in canonical_ids])
+            url = next((link["url"] for link in sources if link["provider"] == "linear"), None)
+            findings[findings_page_id(work_item_id, line_key=line_key, notes_page_id=note_id)] = (
+                Ticket(project_id=project_id, url=url) if url is not None else None)
+    contributors = latest_contributors(session=session, page_ids=[p.page_id for p in pages if p.page_id in findings])
+    linear_syncs = page_syncs(session=session, pages=pages, findings=findings)
     results = []
     for page, writer_name, answered_at in rows:
         title = items.get((page.project_id, page.work_item_id))
-        extra = {"is_findings_document": True} if page.page_id in canonical_ids else {}
+        extra = {"is_findings_document": True} if page.page_id in findings else {}
         if include_note_body and page.kind == "note":
             extra["body_markdown"] = _markdown(body=_head_body(session=session, page=page))
         summary = LibraryPage.model_validate(page)
@@ -3036,7 +3040,9 @@ def _list_items(
             project_name=projects.get(page.project_id), writer_name=writer_name,
             answered_at=answered_at if summary.asked is not None else None,
             file_missing=file_states.get(page.page_id) == "missing" and page.pending_version is None,
-            file_link=file_states.get(page.page_id) == "link", delete_keeps_file=page.page_id in keeps_file, **extra,
+            file_link=file_states.get(page.page_id) == "link", delete_keeps_file=page.page_id in keeps_file,
+            # The list route leaves out a field nobody set, and the window reads null as not linked.
+            linear_sync=linear_syncs.get(page.page_id), **extra,
         ))
     return results
 
