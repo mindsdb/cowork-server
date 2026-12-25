@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from cowork.common.logger import get_logger
 from cowork.common.settings.user_settings import use_settings_scope
+from cowork.models.artifact_owner_choice import AccessMode
 from cowork.services import agent_share
 from cowork.services.agent_share import CurrentAccess, SharePlan, ShareRefused
 from cowork.turnqueue.host_cards import CardOption, ask_card
@@ -140,7 +141,8 @@ class WebShareBackend:
                 raise ShareRefused("only the artifact's owner can share it.") from exc
             raise ShareRefused(_refusal(exc)) from exc
         title = str(getattr(metadata, "title", None) or getattr(metadata, "name", None) or artifact)
-        if not state.report_id:
+        # A first publish still being built has no link yet, but it already has an audience to keep.
+        if not state.report_id and state.access_mode is AccessMode.PUBLIC:
             return CurrentAccess(title=title, mode=None)
         try:
             url = (await run_efs(partial(published_state, str(folder), scope=self.scope), scope=self.scope)).get("url", "")
