@@ -7,6 +7,7 @@ import inspect
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
@@ -16,7 +17,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from cowork.build_info import account_kwargs, supported_kwargs, surface_kwarg
 from cowork.page_checker import page_checker_kwargs
 from cowork.preview_policy import preview_policy_kwargs
-from cowork.desktop_sandbox import build_seatbelt_sandbox
+from cowork.desktop_sandbox import build_seatbelt_sandbox, desktop_sandbox_on
 from cowork.code_sandbox import (
     build_cell_sandbox,
     code_sandbox_on,
@@ -1321,18 +1322,108 @@ def _file_access_rules(folder_paths: list[str], *, sandboxed: bool) -> str:
     )
 
 
-def _working_folders_context(paths: list[str]) -> str:
-    """Prompt fragment granting the agent the chat's working folders, or "" for none."""
+# What the desktop sandbox lets the agent's code reach, by platform
+# (cowork/desktop_sandbox.py; anton's SeatbeltSandbox and AppContainerSandbox).
+#: Another project made from a folder of the person's own lies outside
+#: Cowork's folders, so a Mac sandbox reads it like any other file. The
+#: chat's own project may be one too; it is written as usual.
+_ADOPTED_PROJECTS = (
+    "Another Cowork project the person made from a folder of their own is not in Cowork's folders: your code can "
+    "read it but not write in it."
+)
+
+_DESKTOP_SANDBOX_REACH = {
+    "darwin": (
+        "It refuses reading Cowork's own folders, other Cowork projects kept there included, the login keychain "
+        "and `~/.anton`, and it refuses writing anywhere outside this project. "
+        f"{_ADOPTED_PROJECTS}"
+    ),
+    "win32": (
+        "It lets your code read only this project, the conversation's attachments and skills, "
+        "and write only in this project. Cowork's own folders and `~/.anton` hold Cowork's private data."
+    ),
+}
+
+# How working folders read under the desktop sandbox: neither platform grants
+# them, so a Mac reads them like any other file and Windows not at all.
+_WORKING_FOLDERS_ACCESS = {
+    None: "\nYou may read and write files in them through the scratchpad, using these absolute paths.",
+    "darwin": (
+        "\nYou may read files in them through the scratchpad, using these absolute paths. Cowork's sandbox "
+        "refuses your code writing in them: save new or changed files in the project and tell the user where."
+    ),
+    "win32": (
+        "\nCowork's sandbox refuses your code reading or writing them on this computer: ask the user to attach "
+        "the files you need from them."
+    ),
+}
+
+
+def _desktop_sandbox_platform() -> str | None:
+    """The platform whose desktop sandbox runs this server's agent code, or None with it off."""
+    return sys.platform if desktop_sandbox_on() else None
+
+
+def _desktop_sandbox_rule(platform: str | None) -> str:
+    """The prompt sentences on what the desktop sandbox refuses and how to explain it, or "".
+
+    ``platform`` is ``_desktop_sandbox_platform()``. The ban on
+    privacy-settings advice covers only what the sandbox refuses, so a real
+    system block can still be named as one.
+    """
+    reach = _DESKTOP_SANDBOX_REACH.get(platform or "")
+    if reach is None:
+        return ""
+    other_reads = (
+        "Any other refused read outside Cowork's own folders and `~/.anton` is a file outside what this chat can "
+        "reach: they can attach it to this chat. "
+        if platform == "win32"
+        else ""
+    )
+    return (
+        f"Your code runs in Cowork's sandbox on this computer. {reach} "
+        "A refusal usually comes with a `Cowork sandbox:` note in the scratchpad result: pass its advice on. "
+        "When the sandbox refuses one of those files, with or without a note, tell the user Cowork blocked it "
+        "and name the file; never use the word \"sandbox\" with them. "
+        "Never send them to system privacy settings for it. "
+        "A file the note calls private Cowork data is private: say so, and never ask them to attach or send it. "
+        "For a file in another Cowork project, suggest first moving this chat to that project with "
+        "\"Move to project\u2026\", which keeps the chat's history, second, starting a new chat in that project. "
+        "When the note can't tell another Cowork project from private data, give that same advice for the "
+        "project case and say that otherwise the file is private; never ask them to attach it. "
+        f"{other_reads}"
+        "For a refused write: save the file in this project instead and tell them where, unless the note says the "
+        "place is in another Cowork project. "
+        "A failed read is a real system block only when a note says that read comes from the operating system, "
+        "or when the sandbox allows reading that file: then say so, and you may name the privacy setting that "
+        "fixes it. A refused write is never fixed by a privacy setting. "
+    )
+
+
+def _working_folders_context(paths: list[str], *, platform: str | None = None) -> str:
+    """Prompt fragment granting the agent the chat's working folders, or "" for none.
+
+    ``platform`` is ``_desktop_sandbox_platform()``: under the desktop sandbox
+    working folders are not granted, so the access sentence says what is
+    refused.
+    """
     if not paths:
         return ""
-    listed = "\n".join(f"  - {path}" for path in paths)
-    return (
+    context = (
         " The user has also added these working folders to THIS conversation:\n"
-        + listed
-        + "\nYou may read and write files in them through the scratchpad, using these absolute paths."
-        " Before you change, move or delete any file in a working folder, ask the user for permission first."
-        " Keep creating artifacts in the project as usual."
-        " Leave any .anton/ directory inside a working folder alone."
+        + "\n".join(f"  - {path}" for path in paths)
+        + _WORKING_FOLDERS_ACCESS.get(platform, _WORKING_FOLDERS_ACCESS[None])
+    )
+    if platform not in ("darwin", "win32"):
+        context += " Before you change, move or delete any file in a working folder, ask the user for permission first."
+    context += " Keep creating artifacts in the project as usual. Leave any .anton/ directory inside a working folder alone."
+    if platform == "win32":
+        return context + (
+            " When the user names a file without saying which folder, search the project before saying it is"
+            " missing; for a file in a working folder, ask them to attach it."
+            " Never answer about a different file instead."
+        )
+    return context + (
         " To find or read a file in a working folder, list, search and read it in the scratchpad;"
         " do not use read_text_file or select_path for it, because they cannot open working-folder files."
         " When the user names a file without saying which folder, search the project and every working folder"
@@ -2217,6 +2308,7 @@ class AntonHarness:
             user, channel_context=channel_context,
             conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
+        desktop_platform = _desktop_sandbox_platform()
         # The desktop app's computer bridge, for a turn the floating widget
         # sent with `computer: true` (ENG-5748): anton registers its
         # `computer` tool only then. Dropped, with its prompt note, by an
@@ -2245,6 +2337,7 @@ class AntonHarness:
             "You can perform operations on these files via the scratchpad. "
             + _project_file_actions_rule(anton_settings.act_first)
             + _file_access_rules(folder_paths, sandboxed=sandboxed)
+            + _desktop_sandbox_rule(desktop_platform)
             + "Read text files with `read_text_file` (`end_line=-1` returns the whole file), several in one step. Read in the scratchpad only data that goes straight into scratchpad code or a file that needs special parsing: printed scratchpad output over 12,000 characters is cut in the middle. Use the scratchpad for everything else you do with files. "
             f"Your scratchpad's working directory is {str(base)} — bare relative paths like `open('data.csv')` resolve from the project root."
             # Each turn's scratchpad processes are killed when the turn ends
@@ -2262,7 +2355,7 @@ class AntonHarness:
                 else ""
             )
             + attachment_context
-            + _working_folders_context(folder_paths)
+            + _working_folders_context(folder_paths, platform=desktop_platform)
         )
         output_context = (
             # Artifacts live under `<base>/.anton/artifacts/<slug>/`, one
