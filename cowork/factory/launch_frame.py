@@ -59,8 +59,8 @@ FINDINGS_BEFORE_FACTS = (
 #: How an agent that the sidecar serves ``pr_create_draft`` pushes, whatever its skill says. A team skill may say
 #: ``gh pr create``, and an agent with full access would then push with no ask. The tool's own refusal lets a tab's
 #: agent push when the Project's GitHub connection is missing or can't write (``draft_pr_access.own_git_line``).
-DRAFT_PR_CALL = (f"call `{DRAFT_PR_TOOL}` once per changed repository and wait for each answer; never push with git "
-                 "or gh unless its refusal says you may.")
+DRAFT_PR_CALL = (f"call `{DRAFT_PR_TOOL}` once per changed repository with its test_result if known. "
+                 "Await each answer. Never push with git or gh unless its refusal says you may.")
 
 
 @dataclass(frozen=True)

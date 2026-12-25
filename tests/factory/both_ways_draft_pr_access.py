@@ -83,9 +83,14 @@ def _refusing_remote(refusal: Refusal, *, path: str = "acme/alpha.git",
     async def run(world: World, harness: str, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         monkeypatch.setenv("GIT_SSL_NO_VERIFY", "1")
         before(world)
-        with TemporaryDirectory() as folder, git_https_remote(folder=Path(folder) / "remote", refusal=refusal) as github:
+        with TemporaryDirectory() as folder, git_https_remote(
+            folder=Path(folder) / "remote", refusal=refusal, allow_discovery=True,
+        ) as github:
             world.github.push_urls["alpha"] = f"{github.origin}/{path}"
-            return [await _ask_and_call(world, harness)]
+            result = await _ask_and_call(world, harness)
+            if world.github.pushes:
+                assert f"/{path}/info/refs?service=git-receive-pack" in github.seen
+            return [result]
     return run
 
 

@@ -416,6 +416,8 @@ def store_hook_with_permissions(
     origin = hook.feedback_origin or feedback_origin(hook)
     line = feedback_candidate(hook)
     changes = PermissionChanges()
+    # The receiver supplies this before queuing. Direct adapter callers also check before taking the writer.
+    hook = hook.check_draft()
     with writer_lock(db_uri=scope.db_uri):
         with write_transaction(db_uri=scope.db_uri) as db:
             if line is not None:

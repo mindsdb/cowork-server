@@ -96,7 +96,7 @@ TOOL_FIELDS = {
     "repository_add": {"repository", "reason"},
 }
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
-DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after"}}
+DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after", "test_result"}}
 #: What the default caller, a Build agent, sees.
 CREATE_FIELDS = {"linear_issue_create": {"parent", "part_label", "title", "description"}}
 BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | CREATE_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
@@ -215,6 +215,7 @@ async def test_handshake_and_typed_tool(caller):
             assert tools[name]["annotations"] == {"readOnlyHint": True}
         assert set(tools[name]["inputSchema"]["properties"]) == fields
         assert tools[name]["inputSchema"]["additionalProperties"] is False
+    assert set(tools["pr_create_draft"]["inputSchema"]["required"]) == {"repo", "head", "base", "title", "body"}
     # session_close's open_asks are the asks End withdraws, as End agent's confirm names them.
     assert "open_asks, which lists the asks End withdraws" in tools["session_close"]["description"]
     write_input = tools["library_write"]["inputSchema"]
