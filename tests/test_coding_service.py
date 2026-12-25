@@ -1439,7 +1439,7 @@ def test_interrupted_local_task_resumes_on_a_follow_up_run(tmp_path: Path) -> No
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # the same 10 s budget as the shared helpers: a loaded runner can take over a second
     service.prepare_shutdown()
     engine.release_events.set()
     wait_for_status(service, created.id, SessionStatus.interrupted)
@@ -2714,7 +2714,7 @@ def _task_with_a_running_turn(tmp_path: Path, engine: FakeEngine, mode: Permissi
         SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn", permission_mode=mode),
         CREDS, "fake", "fake-model",
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # a loaded runner with coverage can take over a second to start the turn
     return service, created
 
 
