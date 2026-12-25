@@ -2,8 +2,9 @@
 Dockerfile's CMD (tests/test_realtime_limits.py keeps the two equal)."""
 from __future__ import annotations
 
-# The sans-I/O implementation: uvicorn's "websockets" one is built on websockets.legacy.
-WS_IMPLEMENTATION = "websockets-sansio"
+# uvicorn's sans-I/O implementation (its "websockets" one is built on websockets.legacy),
+# waiting for slow readers.
+WS_IMPLEMENTATION = "cowork.realtime.protocol:RealtimeProtocol"
 # Well under the shortest idle limit on the cloud path (Cloudflare, about 100 s).
 WS_PING_INTERVAL_S = 20.0
 WS_PING_TIMEOUT_S = 20.0
