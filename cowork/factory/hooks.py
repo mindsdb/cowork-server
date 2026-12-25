@@ -258,6 +258,10 @@ class HookReceiver:
                 if item.committed.done():
                     logger.exception("Could not settle an admitted hook")
                 else:
+                    logger.exception("Could not store a hook", extra={
+                        "event": "operation_failed", "operation": "store_hook",
+                        "session_id": item.hook.capability.session_id,
+                    })
                     item.committed.set_exception(HookStorageUnavailable())
             else:
                 if not item.committed.done():

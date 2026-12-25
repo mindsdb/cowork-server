@@ -737,6 +737,10 @@ class HookMatch(BaseModel):
     #: this ask was the conversation's only open one. Claude Code sends that reminder only while a prompt still shows,
     #: so the agent list reads the prompt as this one's despite the reminder's hook (``claude_agent_view``).
     reminded_at: AwareDatetime | None = None
+    #: When the shim of the Claude Code ``permission_prompt`` reminder that opened this card, or took over the agent
+    #: list's card, started. Claude Code sends one such reminder per dialog, so a later one is of a new dialog
+    #: (``cowork.factory.claude_permission_asks._of_new_dialog``).
+    reminder_began: AwareDatetime | None = None
     #: A generic permission notification opened this card before a detailed
     #: report took it over (``cowork.factory.claude_permission_asks``).
     permission_notice: bool = False

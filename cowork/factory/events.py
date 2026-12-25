@@ -409,6 +409,10 @@ class ToolUsedData(EventData):
     #: A subagent's or a teammate's tool step, whose hook names its agent. It
     #: folds no queued prompt into the writer's turn (``tray_turns``).
     from_agent: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: The ``agent_type`` a subagent's or a teammate's hook names, as ``general-purpose`` or a teammate's name such as
+    #: ``worker3``, which Claude Code 2.1.355 draws in the header of that agent's permission dialog
+    #: (``claude_agent_view.moved_past_dialog``); None for the writer's own step and for a hook that names none.
+    agent_type: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Adapter-selected counter source when Claude Code cannot correlate both observations.
     measurement_source: Literal["hook", "otel"] | None = None
     success: bool
