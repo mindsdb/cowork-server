@@ -24,11 +24,13 @@ from cowork.common.logger import log_context
 from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, dir_open, opened_subdir_nofollow, read_bounded
 from cowork.common.settings.user_settings import use_settings_scope
 from cowork.db.units import DatabaseBusy, run_efs, unit_session
+from cowork.docs.access import has_editor_role
 from cowork.docs.images import MAX_IMAGE_BYTES
 from cowork.docs.model import DocError
 from cowork.docs.prompt import DOC_SKILL_LABEL, DOC_SKILL_MD
 from cowork.docs.store import doc_lock, doc_subfolder, read_metadata
 from cowork.docs.tools import TOO_BIG_TEXT, DocToolContext, remote_doc_tool_specs, run_doc_tool
+from cowork.services.artifact_access import ArtifactAccessUnavailable
 from cowork.services.artifact_identity import _write_metadata
 from cowork.services.artifact_ownership import artifact_root_for_base, record_artifact_owner
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills
@@ -74,17 +76,17 @@ def pod_image_reader(files: AgentFiles | None) -> Callable[[str], bytes]:
 
 
 NOT_OWNER_MESSAGE = (
-    "only the doc's owner can edit it, as in the editor. read_doc and list_docs still work; "
+    "only the doc's owner and editors can edit it, as in the app. read_doc and list_docs still work; "
     "say in chat what you would change."
 )
 BUSY_MESSAGE = "the server is busy and nothing was changed; call edit_doc again in a moment."
 
 
 def owner_check(*, scope: TenantScope, project_id: str | None, artifacts_base: Path) -> Callable[[Path], None] | None:
-    """The edit check the docs API makes (_resolve(write=True), the check
-    require_artifact_owner makes): in org mode one project's artifacts tree is
-    shared by every member, and only a doc's owner may edit it, through the
-    editor or through their agent. None outside org mode."""
+    """The edit check the docs API makes (cowork.docs.access.may_edit): in org
+    mode one project's artifacts tree is shared by every member, and only a
+    doc's owner and editors may edit it, in the app or through their agent.
+    None outside org mode."""
     if not getattr(scope, "org_mode", False):
         return None
 
@@ -95,9 +97,13 @@ def owner_check(*, scope: TenantScope, project_id: str | None, artifacts_base: P
                 with unit_session(scope=scope) as session:
                     source = artifact_root_for_base(session, project_id, artifacts_base)
                     may_edit = source is not None and artifact_capabilities(session, source, folder.name)["canEdit"]
+                if source is not None and not may_edit:
+                    with doc_subfolder(folder) as pinned:
+                        artifact_id = read_metadata(pinned).id
+                    may_edit = has_editor_role(scope, artifact_id)
             except ValueError:
                 may_edit = False
-            except DatabaseBusy:
+            except (DatabaseBusy, ArtifactAccessUnavailable):
                 # Nothing was written yet, so say so rather than "check its effect".
                 raise DocError("busy", BUSY_MESSAGE) from None
         if not may_edit:

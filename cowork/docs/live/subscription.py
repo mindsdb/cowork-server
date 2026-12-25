@@ -29,8 +29,9 @@ from .watch import live_doc
 
 logger = logging.getLogger(__name__)
 
-# How long the rights the token carries are taken as they were; the editor asks again before.
-SUBSCRIPTION_S = 300.0
+# How long the rights the token carries are taken as they were: whoever loses them edits and
+# reads no longer than this. The editor asks again a minute before the end.
+SUBSCRIPTION_S = 120.0
 # An editor further behind than this reads the doc instead: that is no longer than the way there.
 MAX_CATCH_UP_BYTES = 512 * 1024
 BUSY_RETRY_S = 1.0

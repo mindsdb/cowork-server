@@ -242,6 +242,8 @@ class ArtifactAccessView(CamelResponse):
     artifact_key: str = ""
     # The live page's id, for the client's sharing analytics; "" without one.
     report_id: str = ""
+    # Whether the Share dialog offers ``editor``. GET .../access alone tells.
+    editor_offered: bool = False
 
     @classmethod
     def audience_unknown(cls, *, artifact_key: str, report_id: str = "") -> ArtifactAccessView:

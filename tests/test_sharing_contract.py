@@ -179,7 +179,7 @@ def test_a_save_gives_each_principal_its_role_and_the_default_to_the_rest():
     ("kind", "sent", "refusal"),
     [
         # A role the kind doesn't give.
-        ("artifact", {f"user:{BOB_ID}": "editor"}, "roles are viewer, commenter"),
+        ("artifact", {f"user:{BOB_ID}": "owner"}, "roles are viewer, commenter, editor"),
         ("project", {f"user:{BOB_ID}": "commenter"}, "roles are viewer, editor"),
         ("skill", {f"user:{BOB_ID}": "owner"}, "roles are viewer, editor"),
         ("skill", {f"user:{BOB_ID}": None}, "roles are viewer, editor"),

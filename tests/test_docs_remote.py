@@ -57,7 +57,8 @@ def _tools(project, scope, conversation_id, creator, redis, correlation_id="corr
     )
 
 
-async def test_a_members_agent_cannot_edit_another_members_doc_but_reads_and_lists_it(tmp_path):
+async def test_a_members_agent_cannot_edit_another_members_doc_but_reads_and_lists_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(remote_mod, "has_editor_role", lambda scope, artifact_id: False)
     alice, bob = str(uuid4()), str(uuid4())
     project = make_project(tmp_path, str(uuid4()))
     source = project_root(project)

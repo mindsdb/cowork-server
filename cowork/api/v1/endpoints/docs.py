@@ -2,8 +2,8 @@
 
 A doc is addressed like every other artifact workspace route: the project
 (``projectId`` or ``local``) and the artifact's UUID. Reading needs review
-access; every write needs ``artifact.manage`` and ownership, exactly as a
-source edit through the artifact workspace does.
+access; an edit needs ``artifact.manage`` and the doc to be the person's own or
+shared with them as an editor (``cowork.docs.access``). Its history is the owner's.
 
 Writes from the editor and from the agent's tools go to the doc's writer
 (``cowork.docs.writer``), so the person typing and the agent writing are
@@ -34,6 +34,7 @@ from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, requi
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession, TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_db, run_efs
 from cowork.docs import live, republish
+from cowork.docs.access import may_edit, may_run_agent
 from cowork.docs.export import CONVERTED_FORMATS, MEDIA_TYPES, clipboard, export_bytes, export_filename, offered_formats
 from cowork.services.artifact_export import ExportRefusal, ExportRefused, export_slot, org_export_refused
 from cowork.services.artifact_identity import opened_artifact_folder
@@ -57,6 +58,7 @@ from cowork.services.artifact_permissions import artifact_capabilities, current_
 from cowork.services.artifact_roots import plan_project_roots, readable_sources
 from cowork.services.artifacts import card_for_folder, origin_conversation_id
 from cowork.services.conversations import ConversationService
+from cowork.services import product_permissions
 from cowork.services.product_permissions import require_product_permission
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,14 @@ async def _resolve(scope: TenantScope, project_ref: str, artifact_id: str, *, wr
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the doc's owner can edit it")
         await run_db(lambda unit: require_artifact_owner(unit, source, folder.name), scope=scope)
     return source, folder, metadata, is_own
+
+
+async def _resolve_to_edit(scope: TenantScope, project_ref: str, artifact_id: str):
+    """(source, folder) of a doc the caller may edit, as its owner or as an editor of it."""
+    source, folder, _metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    if not is_own or not await may_edit(scope, source, folder, artifact_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the doc's owner and editors can edit it")
+    return source, folder
 
 
 def _project_id(source) -> str | None:
@@ -315,7 +325,7 @@ async def edit_doc(
     """Apply the person's ops. Answers the doc and ``undo``; to a numbered edit, what was
     applied since the doc it was made on instead, itself included (``_changes``)."""
     await require_product_permission(scope, "artifact.manage")
-    source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
+    source, folder = await _resolve_to_edit(scope, project_ref, artifact_id)
     base = body.base()
     try:
         written = await submit(folder, Edit(
@@ -346,27 +356,29 @@ async def doc_changes(
         told = await _changes(folder, State(rev, hash), scope, clientId)
     except DocError as err:
         raise _doc_error(err) from err
-    capabilities = await current_capabilities(
-        scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
-    return {**told, "canEdit": capabilities["canEdit"]}
+    capabilities = await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope)
+    if not capabilities["canEdit"]:
+        return told  # an editor's right was told by /live, and each edit checks it
+    return {**told, "canEdit": (await current_capabilities(scope, capabilities))["canEdit"]}
 
 
 @router.post("/{project_ref}/{artifact_id}/live", dependencies=[Depends(require(WindowProof))])
 async def join_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantScope = Depends(get_tenant_scope)):
     """Whether this doc is edited together here and, if so, a one-time token that opens it on
     the caller's realtime connection (``cowork.docs.live``)."""
-    source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    source, folder, _metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
     if not live.available():
         return {"coedit": False}
-    capabilities = await current_capabilities(
-        scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
+    can_edit = (is_own and await may_edit(scope, source, folder, artifact_id)
+                and await product_permissions.has_product_permission(scope, "artifact.manage"))
     claims = LiveClaims(user_id=scope.user_id, org_id=scope.org_id, artifact_id=artifact_id,
-                        project_id=_project_id(source), folder=str(folder), can_edit=capabilities["canEdit"])
+                        project_id=_project_id(source), folder=str(folder), can_edit=can_edit)
     try:
         token = await get_token_store().put(claims, ttl_s=TOKEN_TTL_S)
     except TicketStoreUnavailable:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="ticket_store_unavailable") from None
-    return JSONResponse({"coedit": True, "canEdit": claims.can_edit, "token": token}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"coedit": True, "canEdit": can_edit, "canAskAgent": can_edit and await may_run_agent(scope, source),
+                         "token": token}, headers={"Cache-Control": "no-store"})
 
 
 async def _body_within(request: Request, limit: int) -> bytes:
@@ -388,7 +400,7 @@ async def add_doc_image(
     The editor then puts it in the doc with an ordinary edit.
     """
     await require_product_permission(scope, "artifact.manage")
-    _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
+    _source, folder = await _resolve_to_edit(scope, project_ref, artifact_id)
     data = await _body_within(request, MAX_IMAGE_BYTES)
     try:
         src = await run_efs(partial(store_image, folder, data), scope=scope)
