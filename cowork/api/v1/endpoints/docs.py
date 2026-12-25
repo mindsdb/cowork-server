@@ -40,14 +40,14 @@ from cowork.services.artifact_identity import opened_artifact_folder
 from cowork.services.render_pdf_client import RenderPdfFailed
 from cowork.docs import applied
 from cowork.docs.applied import without_applied
-from cowork.docs.changelog import Batch, State, get_changelog
+from cowork.docs.changelog import State, get_changelog
 from cowork.docs.history import LIST_LIMIT, LIST_MAX, list_versions, read_version, restore_change
 from cowork.docs.hub import NUDGE, conv_topic, doc_topic, hub
 from cowork.docs.images import MAX_IMAGE_BYTES, store_image
 from cowork.docs.model import MAX_BLOCKS_PER_TAB, DocError
 from cowork.docs.ops import MAX_OPS
-from cowork.docs.service import changes_since, create_doc, ops_change
-from cowork.docs.store import doc_file, is_doc_folder, load_doc, page_is_behind, read_doc
+from cowork.docs.service import changes_since, create_doc, last_seq, ops_change, shown_to
+from cowork.docs.store import doc_mtime, is_doc_folder, load_doc, page_is_behind, read_doc
 from cowork.docs.writer import Edit, page_behind, submit
 from cowork.models.conversation import Conversation
 from cowork.services.artifact_ownership import record_artifact_owner
@@ -266,25 +266,9 @@ async def get_doc(
         "card": card,
         "capabilities": capabilities,
         "originConversationId": origin_conversation_id(metadata),
-        **({"hash": state.hash, "lastSeq": _last_seq(doc, scope, clientId), "evictedRev": applied.evicted_rev(doc)}
+        **({"hash": state.hash, "lastSeq": last_seq(doc, [], scope.user_id, clientId), "evictedRev": applied.evicted_rev(doc)}
            if clientId else {}),
     }
-
-
-def _last_seq(doc: dict[str, Any], scope: TenantScope, client_id: str) -> int | None:
-    held = applied.last(doc, scope.user_id, client_id)
-    return held.seq if held is not None else None
-
-
-def _for_reader(batches: list[Batch], scope: TenantScope, client_id: str) -> list[Batch]:
-    """The log's batches as one client gets them: its own edits marked and numbered, and
-    nobody else's ids."""
-    def shown(edit: dict[str, Any]) -> dict[str, Any]:
-        rest = {k: v for k, v in edit.items() if k not in ("userId", "clientId", "seq")}
-        own = edit["clientId"] == client_id and edit["userId"] == scope.user_id
-        return {**rest, "own": True, "seq": edit["seq"]} if own else rest
-
-    return [{**batch, "edits": [shown(e) for e in batch["edits"]]} for batch in batches]
 
 
 async def _changes(folder: Path, base: State, scope: TenantScope, client_id: str) -> dict[str, Any]:
@@ -295,13 +279,9 @@ async def _changes(folder: Path, base: State, scope: TenantScope, client_id: str
     if log is None:
         return {"coedit": False, "reload": True}
     now = await run_efs(partial(changes_since, folder, base, log), scope=scope)
-    last_seq = _last_seq(now.doc, scope, client_id)
-    if now.batches is None:
-        return {"coedit": True, "lastSeq": last_seq, "reload": True}
-    batches = _for_reader(now.batches, scope, client_id)
-    # The log may already be past the doc read here.
-    own = [e["seq"] for b in batches for e in b["edits"] if e.get("own") and e["seq"] is not None]
-    return {"coedit": True, "lastSeq": max([*own, last_seq or 0]) or None, "batches": batches}
+    batches = shown_to(now.batches or [], scope.user_id, client_id)
+    return {"coedit": True, "lastSeq": last_seq(now.doc, batches, scope.user_id, client_id),
+            **({"reload": True} if now.batches is None else {"batches": batches})}
 
 
 class _OpsBody(BaseModel):
@@ -569,13 +549,6 @@ def _frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _mtime(folder: Path) -> int:
-    try:
-        return doc_file(folder).stat().st_mtime_ns
-    except OSError:
-        return 0
-
-
 def _latest_write(doc: dict[str, Any]) -> tuple[dict[str, list[str]], str]:
     """For a write the hub never announced: the blocks it touched, and who wrote them."""
     touched: dict[str, list[str]] = {}
@@ -616,7 +589,7 @@ async def _nudged(
     Neither moves ``last_rev`` or ``last_mtime``.
     """
     try:
-        mtime = await run_efs(partial(_mtime, folder), scope=scope)
+        mtime = await run_efs(partial(doc_mtime, folder), scope=scope)
         doc = await run_efs(partial(load_doc, folder), scope=scope)
     except (DocError, FilesystemBusy):
         return None, last_rev, last_mtime, pending_rev
@@ -653,7 +626,7 @@ def _sse(
     async def poll_mtime(last: int) -> int:
         # A busy file store skips one poll rather than ending the stream.
         try:
-            return await run_efs(partial(_mtime, initial), scope=scope)
+            return await run_efs(partial(doc_mtime, initial), scope=scope)
         except FilesystemBusy:
             return last
 

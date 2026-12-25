@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import doc_diff
-from .applied import without_applied
+from .applied import last, without_applied
 from .changelog import Batch, ChangeLog, LogUnavailable, State, chain
 from .hub import conv_topic, doc_topic, hub
 from .model import Doc, DocError
@@ -129,6 +129,25 @@ def changes_since(folder: Path, base: State, log: ChangeLog) -> Changes:
     return Changes(doc, state, None)
 
 
+def shown_to(batches: list[Batch], user_id: str | None, client_id: str) -> list[Batch]:
+    """The log's batches as one client gets them: its own edits marked and numbered, and
+    nobody else's ids."""
+    def shown(edit: dict[str, Any]) -> dict[str, Any]:
+        rest = {k: v for k, v in edit.items() if k not in ("userId", "clientId", "seq")}
+        own = edit["clientId"] == client_id and edit["userId"] == user_id
+        return {**rest, "own": True, "seq": edit["seq"]} if own else rest
+
+    return [{**batch, "edits": [shown(e) for e in batch["edits"]]} for batch in batches]
+
+
+def last_seq(doc: Doc, shown: list[Batch], user_id: str | None, client_id: str) -> int | None:
+    """The number of the client's newest edit that ``doc`` or ``shown`` holds: the log may
+    already be past the doc read with it."""
+    held = last(doc, user_id, client_id)
+    own = [e["seq"] for b in shown for e in b["edits"] if e.get("own") and e["seq"] is not None]
+    return max([*own, held.seq if held is not None else 0]) or None
+
+
 def apply(
     folder: Path,
     ops: list[dict[str, Any]],
@@ -183,5 +202,5 @@ def announce_in_chat(conversation_id: str, doc: Doc, *, by: str, created: bool =
         logger.warning("could not announce doc change for %s", doc["id"], exc_info=True)
 
 
-__all__ = ["Changes", "announce_doc", "announce_in_chat", "apply", "changes_since", "create_doc", "ops_change",
-           "refresh_page", "render_page"]
+__all__ = ["Changes", "announce_doc", "announce_in_chat", "apply", "changes_since", "create_doc", "last_seq",
+           "ops_change", "refresh_page", "render_page", "shown_to"]

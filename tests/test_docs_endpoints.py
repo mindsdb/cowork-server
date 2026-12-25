@@ -1059,7 +1059,7 @@ def test_a_read_older_than_the_nudge_keeps_both_marks(monkeypatch, tmp_path):
     from cowork.docs.service import create_doc
 
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 999)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 999)
     nudge = {"type": NUDGE, "rev": made.doc["rev"] + 1, "clientId": "tab-1"}
     result = asyncio.run(docs._nudged(made.folder, nudge, last_rev=0, last_mtime=7, pending_rev=-1,
                                       scope=LOCAL_SCOPE))
@@ -1090,7 +1090,7 @@ def test_after_a_lagging_read_the_mtime_poll_still_sends_the_write(monkeypatch, 
         stale, seen["stale"] = seen["stale"], None
         return stale if stale is not None else load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: seen["mtime"])
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: seen["mtime"])
     monkeypatch.setattr(docs, "load_doc", lagging_load)
 
     async def scenario():
@@ -1133,7 +1133,7 @@ def test_a_lagging_read_is_read_again_even_when_the_mtime_never_moves(monkeypatc
         doc, stale["doc"] = stale["doc"], None
         return doc if doc is not None else load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 1)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 1)
     monkeypatch.setattr(docs, "load_doc", lagging_load)
 
     async def scenario():
@@ -1171,7 +1171,7 @@ def test_an_event_without_a_doc_leaves_the_mtime_poll_to_send_a_write_nobody_ann
     topic = doc_topic(made.folder)
     lead = made.doc["tabs"][0]["blocks"][0]["id"]
     seen = {"mtime": 1}
-    monkeypatch.setattr(docs, "_mtime", lambda folder: seen["mtime"])
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: seen["mtime"])
 
     async def scenario():
         stream = docs._sse(_Open(), topic, initial=made.folder, scope=LOCAL_SCOPE).body_iterator
@@ -1211,7 +1211,7 @@ def test_a_nudged_rev_the_file_never_reaches_stops_the_rereads_after_a_few_polls
         loads.append(1)
         return load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 1)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 1)
     monkeypatch.setattr(docs, "load_doc", counting_load)
 
     async def scenario():

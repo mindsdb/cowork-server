@@ -373,3 +373,18 @@ def test_a_docs_topic_is_its_folder_never_an_id_its_files_claim(tmp_path):
     assert doc_topic(a.folder) != doc_topic(b.folder)
     # One folder, however it is spelled, is one topic.
     assert doc_topic(a.folder) == doc_topic(a.folder.parent / "." / a.folder.name)
+
+
+def test_a_doc_replaced_while_it_is_opened_is_read_again(tmp_path, monkeypatch):
+    folder = create_doc(tmp_path / "artifacts", title="Plan", markdown="one", by="user").folder
+    payload, real, writes = (folder / DOC_FILENAME).read_bytes(), store.dir_open, []
+
+    def replaced(d, name, flags, *args):
+        fd = real(d, name, flags, *args)
+        if name == DOC_FILENAME and len(writes) < 2:
+            writes.append(name)
+            store.write_child(folder, DOC_FILENAME, payload)
+        return fd
+
+    monkeypatch.setattr(store, "dir_open", replaced)
+    assert store.load_doc(folder)["title"] == "Plan" and len(writes) == 2
