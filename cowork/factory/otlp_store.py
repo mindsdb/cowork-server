@@ -207,7 +207,7 @@ def _managed(*, session: Session, session_id: str, launch_seq: int, observation:
     # Claude's event timestamps can tie. Its sequence orders changes within the launch.
     newer_sequence = statement.excluded.event_sequence > sa.func.coalesce(ClaudeManagedSettings.event_sequence, -1)
     accepted = statement.on_conflict_do_update(
-        index_elements=conflict_target(session, "session_id", "launch_seq"),
+        index_elements=conflict_target(session, ClaudeManagedSettings.__table__, "session_id", "launch_seq"),
         set_={key: statement.excluded[key] for key in (
             "at", "settings", "event_sequence", "settings_truncated", "receipt_order",
         )},
@@ -281,7 +281,7 @@ def ingest_logs(*, capability: CapabilityRecord, observations: list[Observation]
             # SQLite the repeat changes nothing.
             unique = list({item["digest"]: item for item in staged}.values())
             session.execute(statement.on_conflict_do_update(
-                index_elements=conflict_target(session, "session_id", "launch_seq", "digest"),
+                index_elements=conflict_target(session, table, "session_id", "launch_seq", "digest"),
                 set_={"replay_at": now}, where=sa.or_(table.c.replay_at.is_(None), table.c.replay_at > now),
             ), unique)
         else:

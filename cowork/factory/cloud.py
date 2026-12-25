@@ -10,15 +10,21 @@ it by name in ``CLOUD_ROUTES``. ``FactoryCaller`` guards every Factory route. In
 It then binds the caller for the rest of the request (``cowork.factory.caller``). ``serves_factory`` is the first
 and third of these, which ``GET /api/v1/capabilities`` reports.
 
+The gate runs once FastAPI has matched the route and parsed the body. So a wrong method (405), a trailing slash (307)
+and a body that isn't JSON (400 or 422) get FastAPI's own answer, the same for every organization. It shows that this
+build has the route, and nothing else.
+
 A route added to ``CLOUD_ROUTES`` must read cowork's own tables, such as ``projects``, under
 ``caller.caller_scope``, since the policies cover only the Factory's. It must keep its hands off the server's disk
-and its process-wide state, which every organization shares, and do its blocking work through ``run_factory_work``.
+and its process-wide state, which every organization shares, and do its blocking work through ``run_factory_read`` or
+``run_factory_write``.
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
+import time
 from collections.abc import Callable
 from uuid import UUID
 
@@ -34,11 +40,13 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import scope_from_principal
 from cowork.db.session import get_engine
 from cowork.db.units import DatabaseBusy, run_on_unit_threads
-from cowork.factory.caller import bind_caller, in_org_mode
+from cowork.factory.caller import bind_caller, caller_scope, in_org_mode
 from cowork.factory.dialect import is_postgresql_uri, sqlite_code
 from cowork.factory.models import FACTORY_METADATA
 from cowork.factory.organization_schema import SHARED_TABLES
+from cowork.factory.write_path import READER_POOL_SIZE
 from cowork.principal import Principal, get_principal
+from cowork.services.project_access import learn_teams
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +57,21 @@ CLOUD_ROUTES: frozenset[tuple[str, str]] = frozenset({
     ("DELETE", "/api/v1/factory/work-items/{work_item_id}"),
 })
 
-#: How many Factory requests one server process works on at a time in org mode. A write can wait on the store's one
-#: write lock, and the threads of cowork's other routes must not wait with it.
-CLOUD_REQUESTS_AT_ONCE = 4
+#: How many Factory reads, and how many Factory writes, one server process works on at a time in org mode. A write can
+#: wait on the store's one write lock, and neither the reads nor cowork's other routes must wait with it. A read takes
+#: one of the store's reader connections.
+CLOUD_READS_AT_ONCE = READER_POOL_SIZE
+CLOUD_WRITES_AT_ONCE = 4
 
-_REQUESTS: RunVar[anyio.CapacityLimiter] = RunVar("cowork_factory_cloud_requests")
+_READS: RunVar[anyio.CapacityLimiter] = RunVar("cowork_factory_cloud_reads")
+_WRITES: RunVar[anyio.CapacityLimiter] = RunVar("cowork_factory_cloud_writes")
 
-#: The databases whose fence was found active, and those whose inactive fence was logged.
-_fenced: set[str] = set()
+#: How long a good answer about the fence holds. An operator can change the role or a table while the server runs.
+FENCE_HOLDS_SECONDS = 60.0
+
+#: When each database's fence was last found active, on the monotonic clock, and the databases whose inactive fence was
+#: logged since.
+_fenced: dict[str, float] = {}
 _logged_unfenced: set[str] = set()
 
 
@@ -77,16 +92,21 @@ def unfenced_tables(*, db_uri: str) -> list[str]:
 
 
 async def fence_is_active(*, log: bool = True) -> bool:
-    """Whether the database holds every query on the Factory's tables to one organization. A database that does is
-    asked once in this process. One that doesn't is asked each time, and logged once, unless ``log`` is False: a
-    deployment that serves the Factory to nobody needs no fence."""
+    """Whether the database holds every query on the Factory's tables to one organization. A good answer holds for
+    ``FENCE_HOLDS_SECONDS``, and requests that arrive together without one each ask. A database whose fence isn't
+    active is asked each time, and logged once until it is, unless ``log`` is False: a deployment that serves the
+    Factory to nobody needs no fence."""
     db_uri = get_app_settings().database.uri
-    if db_uri in _fenced:
+    found_active = _fenced.get(db_uri)
+    if found_active is not None and time.monotonic() - found_active < FENCE_HOLDS_SECONDS:
         return True
+    asked = time.monotonic()
     unfenced = await run_on_unit_threads(lambda: unfenced_tables(db_uri=db_uri))
     if not unfenced:
-        _fenced.add(db_uri)
+        _fenced[db_uri] = asked
+        _logged_unfenced.discard(db_uri)
         return True
+    _fenced.pop(db_uri, None)
     if log and db_uri not in _logged_unfenced:
         _logged_unfenced.add(db_uri)
         logger.error(
@@ -106,8 +126,9 @@ class FactoryCaller:
     """The caller of a Factory route: this computer on the desktop, and in org mode a member of an organization the
     Factory serves, on a route ``CLOUD_ROUTES`` opens.
 
-    A refusal in org mode is the 404 an unknown path answers, so an organization the Factory doesn't serve sees no
-    Factory. Only a missing identity answers 401, as it does on every route.
+    A refusal in org mode is the 404 an unknown path answers, and the log alone says why (``factory_route_closed`` or
+    ``factory_not_served``). Only a missing identity answers 401, as it does on every route. The module's docstring
+    names the malformed requests FastAPI answers first.
 
     Declare it before a route's other checks. Every other Factory check, such as ``require_single_user``, assumes the
     desktop and answers 403 in org mode, which would tell the two apart.
@@ -124,38 +145,77 @@ class FactoryCaller:
         if principal is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
         route = getattr(request.scope.get("route"), "path", None)
-        if (request.method, route) not in CLOUD_ROUTES or not await serves_factory(principal=principal):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+        if (request.method, route) not in CLOUD_ROUTES:
+            raise _not_found(request=request, reason="factory_route_closed")
+        if not await serves_factory(principal=principal):
+            raise _not_found(request=request, reason="factory_not_served")
         bind_caller(scope_from_principal(principal))
 
 
-def _requests() -> anyio.CapacityLimiter:
+def _not_found(*, request: Request, reason: str) -> HTTPException:
+    """The answer of an unknown path, with ``reason`` for the request's log line alone."""
+    request.state._request_log_reason = reason
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
+
+
+async def learn_callers_teams() -> None:
+    """Read the caller's MindsHub teams now, in org mode. A route that looks a Project up awaits this first, so the
+    lookup never waits for MindsHub while it holds a request's place, a transaction or the store's write lock. The
+    answer is kept for a minute (``mindshub_client``), and without one the caller alone waits for it, up to MindsHub's
+    own timeout, even when no team shares the Project."""
+    if in_org_mode():
+        await learn_teams(caller_scope())
+
+
+def _limiter(places: RunVar[anyio.CapacityLimiter], *, at_once: int) -> anyio.CapacityLimiter:
     try:
-        return _REQUESTS.get()
+        return places.get()
     except LookupError:
-        limiter = anyio.CapacityLimiter(CLOUD_REQUESTS_AT_ONCE)
-        _REQUESTS.set(limiter)
+        limiter = anyio.CapacityLimiter(at_once)
+        places.set(limiter)
         return limiter
 
 
-async def run_factory_work[T](work: Callable[[], T]) -> T:
-    """Run a Factory route's blocking ``work`` on a worker thread.
+def request_limiters() -> dict[str, anyio.CapacityLimiter]:
+    """The limiters org mode's Factory requests queue on, by name, for this event loop (``units.loop_limiters``)."""
+    return {
+        "factory_reads": _limiter(_READS, at_once=CLOUD_READS_AT_ONCE),
+        "factory_writes": _limiter(_WRITES, at_once=CLOUD_WRITES_AT_ONCE),
+    }
 
-    On the desktop that is the thread a plain ``def`` route runs on. In org mode at most ``CLOUD_REQUESTS_AT_ONCE``
-    run, on threads of their own. A request that waits POOL_TIMEOUT for its turn, and one whose lock wait ran out,
-    raise ``DatabaseBusy``, which the server answers with 503 and Retry-After."""
+
+async def run_factory_read[T](work: Callable[[], T]) -> T:
+    """Run a Factory route's blocking ``work``, which takes no write lock, on a worker thread (``_run``)."""
+    return await _run(work, limiter="factory_reads")
+
+
+async def run_factory_write[T](work: Callable[[], T]) -> T:
+    """Run a Factory route's blocking ``work``, which writes to the store, on a worker thread (``_run``)."""
+    return await _run(work, limiter="factory_writes")
+
+
+async def _run[T](work: Callable[[], T], *, limiter: str) -> T:
+    """Run ``work`` on a worker thread.
+
+    On the desktop that is the thread a plain ``def`` route runs on. In org mode it takes a place on ``limiter``
+    (``request_limiters``) and runs on a thread cowork's other routes don't share. A request that waits POOL_TIMEOUT
+    for its place, one whose wait for a lock ran out (sqlstate 55P03), and one whose statement ran past
+    STATEMENT_TIMEOUT_MS (57014), raise ``DatabaseBusy``, which the server answers with 503 and Retry-After."""
     if not in_org_mode():
         return await run_in_threadpool(work)
-    requests = _requests()
+    places = request_limiters()[limiter]
     with anyio.move_on_after(get_app_settings().database.pool_timeout) as turn:
-        await requests.acquire()
+        await places.acquire()
     if turn.cancelled_caught:
-        raise DatabaseBusy("no Factory request finished within POOL_TIMEOUT")
+        raise DatabaseBusy(f"no place freed on {limiter} within POOL_TIMEOUT")
     try:
         return await run_on_unit_threads(work)
     except OperationalError as error:
         if sqlite_code(error) == sqlite3.SQLITE_BUSY:
-            raise DatabaseBusy("a Factory write waited too long for the store's lock") from error
+            sqlstate = getattr(error.orig, "sqlstate", None)
+            raise DatabaseBusy(
+                f"PostgreSQL ended a Factory statement that waited or ran too long, sqlstate={sqlstate}"
+            ) from error
         raise
     finally:
-        requests.release()
+        places.release()

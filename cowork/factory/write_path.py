@@ -41,8 +41,11 @@ advisory lock that every Factory writer of the database shares
 (``FACTORY_WRITE_LOCK_KEY``), so writes still run one at a time across pods,
 as SQLite's write lock runs them on one Mac. Its ``lock_timeout`` is SQLite's
 ``busy_timeout``, so a write that waits on its own request session's lock
-fails after that wait instead of hanging. Readers run ``REPEATABLE READ READ
-ONLY``: every query in a batch sees one snapshot, and a write fails at once.
+fails after that wait instead of hanging. The wait for the in-process lock is
+bounded by the same time there, since one organization's held-up write would
+otherwise hold the writes of all the others behind it. Readers run
+``REPEATABLE READ READ ONLY``: every query in a batch sees one snapshot, and a
+write fails at once.
 Postgres keeps its own files, so ``delete_transaction`` and
 ``checkpoint_truncate`` run no ``VACUUM`` or checkpoint there.
 
@@ -51,7 +54,8 @@ policies on the Factory's tables compare with each row's ``org_id``
 (``cowork.factory.organization_schema``). A helper reads it from the caller
 (``caller.organization_id``) before it takes a lock or a connection, and
 raises when there is none. Code that reads a Factory table on another session,
-such as cowork's project delete, calls ``work_for_organization`` on it first.
+such as cowork's project delete, calls ``work_for_organization`` on it first,
+which raises in org mode for a session with none.
 
 Usage::
 
@@ -76,6 +80,7 @@ from sqlmodel import Session
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.session import log_slow_statements, postgres_session_options
+from cowork.db.units import DatabaseBusy
 from cowork.factory import caller
 from cowork.factory.connection_rules import APP_RULES, BUSY_TIMEOUT_MS, install_connection_rules
 from cowork.factory.dialect import is_postgresql_uri, on_postgresql
@@ -143,6 +148,16 @@ class _FactoryEngines:
         """The caller's organization, which a transaction on PostgreSQL works for; None on SQLite."""
         return caller.organization_id() if self.postgresql else None
 
+    @contextmanager
+    def writing(self) -> Iterator[None]:
+        """Hold the process's one write lock. On PostgreSQL a wait past ``BUSY_TIMEOUT_MS`` raises ``DatabaseBusy``."""
+        if not self.write_lock.acquire(timeout=BUSY_TIMEOUT_MS / 1000 if self.postgresql else -1):
+            raise DatabaseBusy("a Factory write waited too long for this server's other Factory writes")
+        try:
+            yield
+        finally:
+            self.write_lock.release()
+
 
 def _session(*, engine: Engine, organization: str | None, expire_on_commit: bool = False) -> Session:
     """A session on ``engine`` whose every transaction works for ``organization``."""
@@ -168,9 +183,15 @@ def _set_organization(*, connection: Connection, organization: str) -> None:
 def work_for_organization(*, session: Session, org_id: str | None) -> None:
     """Let the open transaction of a session that isn't the Factory's read and
     write the Factory's rows of the organization ``org_id``. It does nothing on
-    SQLite, whose rows name no organization, nor for a caller with none."""
-    if org_id is not None and on_postgresql(session):
+    SQLite, whose rows name no organization. In org mode it raises for none,
+    since the policies would hide every row and a delete would leave the
+    Factory's rows behind and report success."""
+    if not on_postgresql(session):
+        return
+    if org_id is not None:
         _set_organization(connection=session.connection(), organization=org_id)
+    elif caller.in_org_mode():
+        raise caller.no_organization()
 
 
 def casefold(text: str) -> str:
@@ -264,7 +285,7 @@ def writer_lock(*, db_uri: str) -> Iterator[None]:
     commit. write_transaction can take the lock again on the launcher
     thread. The new task's runtime then reads the committed identity.
     """
-    with _engines_for(db_uri=db_uri).write_lock:
+    with _engines_for(db_uri=db_uri).writing():
         yield
 
 
@@ -289,7 +310,7 @@ def write_transaction(*, db_uri: str) -> Iterator[Session]:
     """
     engines = _engines_for(db_uri=db_uri)
     organization = engines.organization()
-    with engines.write_lock:
+    with engines.writing():
         with _session(engine=engines.writer, organization=organization) as session:
             with session.begin():
                 yield session
@@ -330,7 +351,9 @@ def delete_transaction(*, db_uri: str) -> Iterator[Session]:
     worker thread.
     """
     engines = _engines_for(db_uri=db_uri)
-    with engines.write_lock:
+    # With no organization it raises here, before it waits for the lock.
+    engines.organization()
+    with engines.writing():
         with write_transaction(db_uri=db_uri) as session:
             yield session
         if engines.postgresql:

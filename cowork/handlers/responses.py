@@ -693,10 +693,12 @@ def _conversation_for_harness(session: ScopedSession, *, conversation_id: UUID) 
 def _factory_anton_turn(session: ScopedSession, conversation_id: UUID, conversation: Conversation | None) -> bool:
     """Route a local Factory chat only while its agent still owns it. A missing one cannot be adopted."""
     from cowork.factory.anton_events import registered_anton_store
+    from cowork.factory.dialect import bound_db_uri
 
     store = registered_anton_store()
-    if store is None or store != str(session.get_bind().url):
+    if store is None or store != bound_db_uri(session.get_bind()):
         return False
+    session.reach_factory_rows()
     from cowork.factory.anton_launch import AntonTooOld, AntonWorkspaceUnavailable, requires_anton_turn
 
     try:

@@ -47,7 +47,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import TableValuedAlias
 
-from cowork.factory.organization_schema import ORGANIZATION_COLUMN
+from cowork.factory.organization_schema import ORGANIZATION_COLUMN, SHARED_TABLES
 
 POSTGRESQL = "postgresql"
 SQLITE = "sqlite"
@@ -164,11 +164,13 @@ def insert_for(bind: Session | Connection | sa.Engine, table: Any):
     return sqlite.insert(table)
 
 
-def conflict_target(bind: Session | Connection | sa.Engine, *columns: str) -> list[str]:
-    """The key ``columns`` of a table's rows, for ``on_conflict_do_update``. On
+def conflict_target(bind: Session | Connection | sa.Engine, table: sa.Table, *columns: str) -> list[str]:
+    """The key ``columns`` of ``table``'s rows, for ``on_conflict_do_update``. On
     PostgreSQL each key of a fenced table also holds the organization, which
-    the models don't declare (``organization_schema``)."""
-    return [ORGANIZATION_COLUMN, *columns] if on_postgresql(bind) else list(columns)
+    the models don't declare. A shared table's holds none
+    (``organization_schema``)."""
+    fenced = table.name not in SHARED_TABLES and on_postgresql(bind)
+    return [ORGANIZATION_COLUMN, *columns] if fenced else list(columns)
 
 
 def folded(bind: Session | Connection | sa.Engine, expression: ColumnElement) -> ColumnElement:

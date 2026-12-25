@@ -213,6 +213,16 @@ def test_each_invalid_capture_answers_422_and_writes_nothing(work_item_api, fact
     assert stream_position(db_uri=factory_home.db_uri) == position
 
 
+@pytest.mark.parametrize("origin", [r'{"url": "https://example.test/\ud800"}', r'{"session_id": "s\ud800"}'])
+def test_an_origin_the_store_cannot_hold_is_refused_and_makes_nothing(work_item_api, factory_home, origin):
+    client, item = work_item_api
+    before = _todo_rows(factory_home.db_uri)
+    body = f'{{"title": "t", "project_id": "{item.project_id}", "origin": {origin}}}'
+    refused = client.post(TODOS, headers={**PROVED, "Content-Type": "application/json"}, content=body.encode())
+
+    assert (refused.status_code, _todo_rows(factory_home.db_uri)) == (422, before)
+
+
 def test_an_origin_page_the_owner_cannot_read_answers_origin_page_unknown(work_item_api, factory_home):
     client, item = work_item_api
     foreign = create_work_item(db_uri=factory_home.db_uri, owner_user_id="another", project_id=item.project_id,

@@ -1,7 +1,7 @@
 """Who reaches each Factory route in org mode, asked of every route.
 
-Builds the app as ``create_app()`` builds it and calls every route whose path names the Factory, with an empty body
-and a placeholder for each path parameter. The database's fence is taken as active here
+Builds the app as ``create_app()`` builds it and calls every Factory route (``_factory_routes``), with an empty body and
+a placeholder for each path parameter. The database's fence is taken as active here
 (tests/factory/test_factory_cloud_organizations.py proves it on PostgreSQL). No endpoint runs: a call the gate lets
 through answers 418.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from uuid import UUID, uuid4
 
 import pytest
@@ -57,16 +58,22 @@ def org_mode(monkeypatch):
     monkeypatch.setenv("COWORK_IDENTITY_ENFORCE", "enforce")
     monkeypatch.setenv(SETTING, str(SERVED))
     monkeypatch.setattr(cloud, "unfenced_tables", lambda *, db_uri: [])
-    monkeypatch.setattr(cloud, "_fenced", set())
+    monkeypatch.setattr(cloud, "_fenced", {})
     monkeypatch.setattr(cloud, "_logged_unfenced", set())
     get_app_settings.cache_clear()
     yield monkeypatch
     get_app_settings.cache_clear()
 
 
+def _factory_routes(app) -> list:
+    """Every route that names the Factory in its path or is defined in the Factory's package."""
+    return [route for route in checked_routes(app)
+            if "factory" in route.path or route.endpoint.__module__.startswith("cowork.factory")]
+
+
 def _app(*, stop: bool = True):
     app = create_app()
-    routes = [route for route in checked_routes(app) if "factory" in route.path]
+    routes = _factory_routes(app)
     if stop:
         for route in routes:
             _stop_before_the_endpoint(route)
@@ -86,7 +93,7 @@ def _answers(client: TestClient, calls, headers) -> dict[tuple[str, str], tuple[
 
 def test_every_factory_route_declares_the_gate_before_any_other_check():
     _, calls = _app(stop=False)
-    routes = [route for route in checked_routes(create_app()) if "factory" in route.path]
+    routes = _factory_routes(create_app())
 
     assert len(calls) > 180
     # The search router asks who calls first, which the gate asks too.
@@ -125,6 +132,34 @@ def test_an_organization_the_setting_does_not_name_finds_no_factory(org_mode, se
     assert client.get(CAPABILITIES, headers=_headers(UNSERVED)).json() == {"factory_cloud": False}
 
 
+@pytest.mark.parametrize("organization", [SERVED, UNSERVED])
+def test_a_malformed_request_gets_fastapis_answer_whoever_sends_it(org_mode, organization):
+    """FastAPI matches the route and parses the body before the gate runs. So these show that this build has the
+    route, and the same to an organization the Factory serves as to any other."""
+    client, _ = _app()
+    todos, state = "/api/v1/factory/work-items/todos", "/api/v1/factory/state"
+
+    def status(method: str, path: str, **sent) -> int:
+        headers = {**_headers(organization), "Content-Type": "application/json"}
+        return client.request(method, path, headers=headers, follow_redirects=False, **sent).status_code
+
+    assert status("POST", todos, content=b"{") == 422
+    assert status("POST", todos, content=b"\xff\xfe\xfa") == 400
+    assert status("PUT", state) == 405
+    assert status("GET", f"{state}/") == 307
+    assert status("GET", "/api/v1/no-such-route/") == 404
+
+
+def test_only_the_log_says_why_the_gate_refused(org_mode, caplog):
+    client, _ = _app()
+    with caplog.at_level(logging.WARNING, logger="cowork.common.request_logging"):
+        client.get("/api/v1/factory/state", headers=_headers(UNSERVED))
+        client.get("/api/v1/factory/version", headers=_headers(SERVED))
+
+    refused = [record.reason for record in caplog.records if getattr(record, "event", None) == "request_refused"]
+    assert refused == ["factory_not_served", "factory_route_closed"]
+
+
 @pytest.mark.parametrize("enforce", ["enforce", "audit"])
 def test_a_caller_with_no_identity_is_told_only_that(org_mode, enforce):
     org_mode.setenv("COWORK_IDENTITY_ENFORCE", enforce)
@@ -145,8 +180,26 @@ def test_the_capability_says_what_the_gate_does(org_mode):
     assert (served.status_code, served.json()) == (200, {"factory_cloud": True})
     assert served.headers["cache-control"] == "no-store"
     assert client.get(CAPABILITIES, headers=_headers(UNSERVED)).json() == {"factory_cloud": False}
-    # A database that holds the fence is asked once, not on every request.
+    # A database that holds the fence isn't asked on every request.
     assert len(asked) == 1
+
+
+def test_a_fence_lost_while_the_server_runs_closes_the_factory_within_a_minute(org_mode):
+    """An operator can give the server's role BYPASSRLS, or change a table, with no restart."""
+    client, _ = _app()
+
+    def served() -> bool:
+        return client.get(CAPABILITIES, headers=_headers(SERVED)).json()["factory_cloud"]
+
+    assert served()
+    org_mode.setattr(cloud, "unfenced_tables", lambda *, db_uri: ["asks"])
+    assert served()
+    (db_uri,) = cloud._fenced
+    cloud._fenced[db_uri] = time.monotonic() - 61
+    assert not served()
+    # The refusal isn't kept, and the next good answer holds again.
+    org_mode.setattr(cloud, "unfenced_tables", lambda *, db_uri: [])
+    assert served() and list(cloud._fenced) == [db_uri]
 
 
 def test_a_database_that_does_not_hold_the_fence_closes_the_factory_and_says_so_once(org_mode, caplog):
@@ -196,8 +249,7 @@ def test_the_desktop_keeps_its_own_check(monkeypatch):
     monkeypatch.setenv(SETTING, str(SERVED))
     get_app_settings.cache_clear()
     app = create_app()
-    routes = [route for route in checked_routes(app) if "factory" in route.path]
-    for route in routes:
+    for route in _factory_routes(app):
         _stop_before_the_endpoint(route)
     here = TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
     elsewhere = TestClient(app, base_url="http://127.0.0.1", client=("203.0.113.7", 50000))

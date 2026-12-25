@@ -29,14 +29,13 @@ from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import SelectOfScalar
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import use_settings_scope
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession, TenantScope
 from cowork.db.units import run_db
 from cowork.factory.branch_hand_off import STALE_AFTER, free, free_stale, stop_recorded, write
 from cowork.factory.branch_volumes import (
     begin_delete, begin_stop, finish_delete, forget_holder, pod_ids, stale_hand_offs, update_delete_dates, volume_ref,
 )
-from cowork.factory.caller import in_org_mode
+from cowork.factory.caller import in_org_mode, working_as
 from cowork.factory.cloud import fence_is_active
 from cowork.factory.models import FactoryBranchVolume, FactoryWorkItemRow
 from cowork.factory.work_item_close_ends import pod_stop_due
@@ -160,7 +159,7 @@ def organizations_with_projects(session: ScopedSession) -> set[str]:
 
 
 def _working_for(organization: str) -> AbstractContextManager[None]:
-    return use_settings_scope(TenantScope(org_mode=True, org_id=organization))
+    return working_as(TenantScope(org_mode=True, org_id=organization))
 
 
 #: How many volumes a step finished, and how many failed.

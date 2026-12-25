@@ -175,15 +175,28 @@ def uncloned_repositories(
 
 
 def resolve_work_item_repositories(
-    *, session: Session, project_id: str, selection: list[RepositorySelection] | None,
+    *, session: Session, project_id: str, selection: list[RepositorySelection] | None, leave_out_unusable: bool = False,
 ) -> list[WorkItemRepository]:
     """The work item's records of the selected repositories, or of every repository Factory can branch in for no
-    selection. A repository needs no checkout here: a Start checks for one (``uncloned_repositories``)."""
+    selection. A repository needs no checkout here: a Start checks for one (``uncloned_repositories``).
+
+    One without a remote or a valid default branch refuses the whole item. With ``leave_out_unusable`` and no
+    selection it is left out instead. A to-do's Start keeps the repositories the to-do has, so one left out joins it
+    only when the person picks it, or when the to-do has none."""
     resources = project_repository_resources(session=session, project_id=project_id)
     if selection is None:
         # A new item takes every repository Factory can branch in. A checkout
         # with no remote stays a plain folder of the Project instead.
-        return [_snapshot(resource, None) for resource in resources.values() if not runs_as_folder(resource=resource)]
+        taken = []
+        for resource in resources.values():
+            if runs_as_folder(resource=resource):
+                continue
+            try:
+                taken.append(work_item_repository(resource=resource))
+            except WorkItemRepositoryError:
+                if not leave_out_unusable:
+                    raise
+        return taken
     selected = []
     seen = set()
     for entry in selection:

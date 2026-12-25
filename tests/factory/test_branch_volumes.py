@@ -14,10 +14,10 @@ import sqlalchemy as sa
 from pydantic import ValidationError
 from sqlmodel import Session
 
-from cowork.common.settings.user_settings import use_settings_scope
 from cowork.db.scoped import MissingTenantScopeError, TenantScope
 from cowork.factory import branch_volumes as volumes
 from cowork.factory import write_path
+from cowork.factory.caller import working_as
 from cowork.factory.models import FactoryBranchVolume, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import new_work_item_id
 from cowork.factory.work_items import WorkItemClosed, WorkItemNotFound
@@ -51,7 +51,7 @@ class Branch:
 
     @contextmanager
     def write(self) -> Iterator[Session]:
-        with use_settings_scope(TenantScope(org_mode=True, org_id=str(self.organization), user_id=str(ANA))):
+        with working_as(TenantScope(org_mode=True, org_id=str(self.organization), user_id=str(ANA))):
             with write_transaction(db_uri=self.cloud.db_uri) as session:
                 yield session
 
@@ -98,7 +98,7 @@ class Branch:
 
 
 @pytest.fixture
-def branch(factory_cloud, no_default_organization) -> Branch:
+def branch(factory_cloud) -> Branch:
     return Branch(cloud=factory_cloud)
 
 

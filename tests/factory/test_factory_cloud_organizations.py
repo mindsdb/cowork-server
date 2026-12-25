@@ -9,10 +9,13 @@ policy hides anything from.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
-from uuid import UUID
+from collections.abc import Iterator
+from contextlib import contextmanager
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -23,21 +26,26 @@ from sqlmodel import Session
 from cowork.coding.project_models import ProjectConnection
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import use_settings_scope
+from cowork.common.structured_logging import make_formatter
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, MissingTenantScopeError, ScopedSession, TenantScope
-from cowork.factory import cloud, todos, tray_turns, write_path
+from cowork.factory import caller, cloud, todos, tray_turns, write_path
 from cowork.factory.event_stream import read_stream_position
+from cowork.factory.library import check_page_file
 from cowork.factory.models import FactoryEventRow
-from cowork.factory.write_path import organization_of, read_transaction, write_transaction
+from cowork.factory.write_path import delete_transaction, organization_of, read_transaction, write_transaction
 from cowork.models.project import Project
 from cowork.models.project_access import ProjectAccess
 from cowork.models.project_repository import ProjectRepository
 from cowork.server import create_app
+from cowork.services import mindshub_teams, scratchpad_sessions
+from cowork.services.mindshub_teams import MindsHubTeam, MindsHubTeamListing
 from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import LibraryFolderOwners
+from cowork.streaming import recovery
 from tests.factory import postgres_databases
 
-pytestmark = [pytest.mark.postgres_service, pytest.mark.usefixtures("no_default_organization")]
+pytestmark = pytest.mark.postgres_service
 
 ACME, GLOBEX = UUID("0a000000-0000-4000-8000-00000000000a"), UUID("0b000000-0000-4000-8000-00000000000b")
 ANA, BEN, CAM = (UUID(f"0c000000-0000-4000-8000-00000000000{number}") for number in (1, 2, 3))
@@ -54,8 +62,9 @@ class Cloud:
 
     def project(
         self, *, organization: UUID, owner: UUID, name: str, viewers: tuple[UUID, ...] = (), editors: tuple[UUID, ...] = (),
+        team: str | None = None,
     ) -> str:
-        """``owner``'s private project with one repository, shared with ``viewers`` or ``editors``."""
+        """``owner``'s private project with one repository, shared with ``viewers``, ``editors`` or an editors' ``team``."""
         with Session(db_session.get_engine(self.db_uri)) as session:
             project = Project(name=name, path=f"/projects/{name}", org_id=str(organization), created_by=str(owner))
             session.add(project)
@@ -64,6 +73,7 @@ class Cloud:
                 project_id=project.id, org_id=str(organization), owner_user_id=str(owner),
                 allowed_user_ids=[str(person) for person in (*viewers, *editors)],
                 user_roles={**dict.fromkeys(map(str, viewers), "viewer"), **dict.fromkeys(map(str, editors), "editor")},
+                allowed_team_ids=[team] if team else [], team_roles={team: "editor"} if team else {},
             ))
             session.add(ProjectRepository(
                 project_id=project.id, org_id=str(organization), created_by=str(owner), resource_id="r1",
@@ -74,15 +84,17 @@ class Cloud:
             session.commit()
             return str(project.id)
 
-    def ask(self, method: str, path: str, *, organization: UUID, person: UUID, **body) -> httpx.Response:
+    def ask(self, method: str, path: str, *, organization: UUID, person: UUID, bearer: str = "", **body) -> httpx.Response:
         headers = {"X-User-Id": str(person), "X-Organization-Id": str(organization)}
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
         return self.client.request(method, path, headers=headers, **({"json": body} if body else {}))
 
     def capture(self, *, organization: UUID, person: UUID, project: str, title: str = "Fix the login", **fields):
         return self.ask("POST", TODOS, organization=organization, person=person, title=title, project_id=project, **fields)
 
-    def titles(self, *, organization: UUID, person: UUID) -> list[str]:
-        state = self.ask("GET", STATE, organization=organization, person=person)
+    def titles(self, *, organization: UUID, person: UUID, bearer: str = "") -> list[str]:
+        state = self.ask("GET", STATE, organization=organization, person=person, bearer=bearer)
         assert state.status_code == 200, state.text
         return [item["title"] for item in state.json()["work_items"]]
 
@@ -122,6 +134,17 @@ def factory_cloud(postgres_factory_template, monkeypatch, tmp_path):
 
 def _scope(organization: UUID, person: UUID = ANA) -> TenantScope:
     return TenantScope(org_mode=True, org_id=str(organization), user_id=str(person))
+
+
+@contextmanager
+def _calling(organization: UUID) -> Iterator[None]:
+    """Work for ``organization``'s Ana, as a request the gate let in does (``caller.bind_caller``)."""
+    with use_settings_scope(_scope(organization)):
+        token = caller._caller.set(_scope(organization))
+        try:
+            yield
+        finally:
+            caller._caller.reset(token)
 
 
 def test_the_server_connects_as_a_role_the_policies_hold(factory_cloud):
@@ -198,9 +221,16 @@ def test_a_to_do_is_made_listed_and_deleted_with_no_file_and_no_connector(factor
         scopes.append(scope)
         started(self, session, scope)
 
+    writes: list[str] = []
+
+    def counted(*, db_uri: str):
+        writes.append(db_uri)
+        return write_transaction(db_uri=db_uri)
+
     monkeypatch.setattr(todos, "ticket_source", no_lookup)
     acme = factory_cloud.project(organization=ACME, owner=ANA, name="acme")
     monkeypatch.setattr(ScopedSession, "__init__", record)
+    monkeypatch.setattr(todos, "write_transaction", counted)
     made = factory_cloud.capture(
         organization=ACME, person=ANA, project=acme, title="ENG-12 is slow", note="Look here.", ticket_refs=["ENG-12"],
     )
@@ -208,14 +238,116 @@ def test_a_to_do_is_made_listed_and_deleted_with_no_file_and_no_connector(factor
     assert factory_cloud.titles(organization=ACME, person=ANA) == ["ENG-12 is slow"]
     page_tables = ("library_pages", "page_versions", "page_blobs", "factory_work_items", "factory_work_item_repositories")
     assert set(factory_cloud.count(*page_tables).values()) == {1}
+    # No publish follows, so the note doesn't wait for one, and a check of its file reads no disk.
+    assert factory_cloud.everything("SELECT head_version, pending_version FROM library_pages") == [(1, None)]
+    with _calling(ACME):
+        assert check_page_file(db_uri=factory_cloud.db_uri, page_id=made.json()["notes_page_id"]) == "unchanged"
+        assert check_page_file(db_uri=factory_cloud.db_uri, page_id="pg_none") == "missing"
 
     path = f"/api/v1/factory/work-items/{made.json()['id']}"
     assert factory_cloud.ask("DELETE", path, organization=ACME, person=ANA).status_code == 204
     assert factory_cloud.titles(organization=ACME, person=ANA) == []
     assert set(factory_cloud.count(*page_tables).values()) == {0}
+    # One write for the capture and one for the delete, which has no file's move to record.
+    assert len(writes) == 2
     # Every read of cowork's own tables named the caller, and nothing reached the server's disk.
     assert scopes and set(scopes) == {_scope(ACME)}
     assert [found for found in (tmp_path / "home").rglob("*") if "library" in str(found).lower()] == []
+
+
+def test_a_repository_a_work_item_cannot_take_is_left_off_a_to_do(factory_cloud):
+    """Only the project's owner or an admin can give it a branch, and Ben is neither."""
+    acme = factory_cloud.project(organization=ACME, owner=ANA, name="acme", editors=(BEN,))
+    with Session(db_session.get_engine(factory_cloud.db_uri)) as session:
+        session.add(ProjectRepository(
+            project_id=UUID(acme), org_id=str(ACME), created_by=str(ANA), resource_id="r2", kind="repository", position=1,
+            location_key="github.com/acme/new",
+            resource={"kind": "repository", "id": "r2", "name": "new", "repository": "acme/new",
+                      "source_url": "https://github.com/acme/new.git"},
+        ))
+        session.commit()
+
+    made = factory_cloud.capture(organization=ACME, person=BEN, project=acme)
+
+    assert (made.status_code, [repository["repo"] for repository in made.json()["repositories"]]) == (201, ["acme/code"])
+
+
+class Teams:
+    """MindsHub's answer about the caller's teams, and what the database held while it was asked."""
+
+    def __init__(self, *, cloud_: Cloud) -> None:
+        self.cloud, self.listing, self.held = cloud_, MindsHubTeamListing(), []
+
+    async def fetch(self, *, bearer_token: str, org_id: str, user_id: str) -> MindsHubTeamListing:
+        self.held.append(self.cloud.everything(
+            "SELECT state FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%%'"
+            " UNION ALL SELECT locktype FROM pg_locks WHERE locktype = 'advisory'"
+            " AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+        ))
+        return self.listing
+
+
+@pytest.fixture
+def teams(factory_cloud, monkeypatch) -> Teams:
+    answers = Teams(cloud_=factory_cloud)
+    monkeypatch.setattr(mindshub_teams, "fetch_mindshub_teams", answers.fetch)
+    return answers
+
+
+def test_a_team_admits_its_people_and_mindshub_is_asked_before_any_transaction(factory_cloud, teams):
+    team = str(uuid4())
+    shared = factory_cloud.project(organization=ACME, owner=ANA, name="shared", team=team)
+    teams.listing = MindsHubTeamListing(teams=[MindsHubTeam(id=team)], reachable=True)
+
+    made = factory_cloud.capture(organization=ACME, person=BEN, project=shared, bearer="b")
+    assert made.status_code == 201, made.text
+    assert factory_cloud.titles(organization=ACME, person=BEN, bearer="b") == ["Fix the login"]
+    # Once for each request, with no transaction open and the store's write lock free.
+    assert teams.held == [[], []]
+
+    teams.listing = MindsHubTeamListing(reachable=True)
+    assert factory_cloud.capture(organization=ACME, person=BEN, project=shared, bearer="b").status_code == 404
+
+
+def test_while_mindshub_cannot_name_the_teams_a_capture_is_asked_again_later(factory_cloud, teams):
+    shared = factory_cloud.project(organization=ACME, owner=ANA, name="shared", team=str(uuid4()))
+    own = factory_cloud.project(organization=ACME, owner=BEN, name="own")
+
+    # The same answer for a project that isn't there, so it tells nobody that one is.
+    for project in (shared, str(uuid4())):
+        refused = factory_cloud.capture(organization=ACME, person=BEN, project=project, bearer="b")
+        assert (refused.status_code, refused.json()["detail"]["code"]) == (503, "mindshub_unreachable")
+        assert int(refused.headers["retry-after"]) > 0
+        # A caller with no credential to ask with gains nothing from a retry.
+        assert factory_cloud.capture(organization=ACME, person=BEN, project=project).status_code == 404
+    assert factory_cloud.capture(organization=ACME, person=BEN, project=own, bearer="b").status_code == 201
+    assert factory_cloud.capture(organization=ACME, person=BEN, project="no-id", bearer="b").status_code == 404
+
+
+@pytest.mark.parametrize(("team_role", "status"), [(None, 403), ("viewer", 403), ("editor", 503)])
+def test_a_viewer_waits_for_mindshub_only_when_a_team_could_make_them_an_editor(factory_cloud, teams, team_role, status):
+    shared = factory_cloud.project(organization=ACME, owner=ANA, name="shared", viewers=(BEN,))
+    if team_role:
+        team = uuid4()
+        factory_cloud.everything(
+            f"UPDATE project_access SET allowed_team_ids = '[\"{team}\"]', team_roles = '{{\"{team}\": \"{team_role}\"}}'")
+
+    assert factory_cloud.capture(organization=ACME, person=BEN, project=shared, bearer="b").status_code == status
+
+
+def test_an_editor_made_a_viewer_while_the_capture_waits_makes_nothing(factory_cloud, monkeypatch):
+    shared = factory_cloud.project(organization=ACME, owner=ANA, name="shared", editors=(BEN,))
+    origin_link = todos._origin_link
+
+    def then_share_again(**asked):
+        factory_cloud.everything(f"UPDATE project_access SET user_roles = '{{\"{BEN}\": \"viewer\"}}'")
+        return origin_link(**asked)
+
+    # The capture reads the origin after it checked the role, and before it takes the write lock.
+    monkeypatch.setattr(todos, "_origin_link", then_share_again)
+
+    assert factory_cloud.capture(organization=ACME, person=BEN, project=shared).status_code == 403
+    assert factory_cloud.count("factory_work_items", "library_pages") == {"factory_work_items": 0, "library_pages": 0}
 
 
 def test_a_query_outside_the_helpers_reads_nothing_and_writes_nothing(factory_cloud):
@@ -246,16 +378,35 @@ def test_a_query_outside_the_helpers_reads_nothing_and_writes_nothing(factory_cl
     assert factory_cloud.count("factory_work_items") == {"factory_work_items": 1}
 
 
-@pytest.mark.parametrize("transaction", [read_transaction, write_transaction])
-def test_a_helper_with_no_organization_raises_and_logs(factory_cloud, transaction, caplog):
-    with caplog.at_level(logging.ERROR), pytest.raises(MissingTenantScopeError):
-        with transaction(db_uri=factory_cloud.db_uri):
-            pytest.fail("the transaction opened")
-    with use_settings_scope(LOCAL_SCOPE), pytest.raises(MissingTenantScopeError):
-        with transaction(db_uri=factory_cloud.db_uri):
-            pytest.fail("the transaction opened")
+@pytest.mark.parametrize("transaction", [read_transaction, write_transaction, delete_transaction])
+def test_a_helper_with_no_organization_raises_and_logs_before_it_waits(factory_cloud, transaction, caplog):
+    release, held = threading.Event(), threading.Event()
 
-    assert "factory_organization_missing" in [getattr(record, "event", None) for record in caplog.records]
+    def hold() -> None:
+        with write_path.writer_lock(db_uri=factory_cloud.db_uri):
+            held.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(10)
+        # A chat's turn has a scope with an organization, and it isn't the gate's caller.
+        for scope in (None, LOCAL_SCOPE, _scope(ACME)):
+            caplog.clear()
+            with use_settings_scope(scope), pytest.raises(MissingTenantScopeError):
+                with transaction(db_uri=factory_cloud.db_uri):
+                    pytest.fail("the transaction opened")
+            assert "factory_organization_missing" in [getattr(record, "event", None) for record in caplog.records]
+    finally:
+        release.set()
+        holder.join()
+
+
+def test_a_session_of_coworks_with_no_organization_cannot_reach_the_factorys_rows(factory_cloud):
+    """The policies would hide every row, so a delete would leave them behind and report success."""
+    with Session(db_session.get_engine(factory_cloud.db_uri)) as session, pytest.raises(MissingTenantScopeError):
+        ScopedSession(session, LOCAL_SCOPE).reach_factory_rows()
 
 
 def test_a_foreign_key_and_a_cascade_stay_in_one_organization(factory_cloud):
@@ -263,7 +414,7 @@ def test_a_foreign_key_and_a_cascade_stay_in_one_organization(factory_cloud):
     made = factory_cloud.capture(organization=ACME, person=ANA, project=acme).json()
 
     with pytest.raises(sa.exc.IntegrityError, match="foreign key"):
-        with use_settings_scope(_scope(GLOBEX)), write_transaction(db_uri=factory_cloud.db_uri) as session:
+        with _calling(GLOBEX), write_transaction(db_uri=factory_cloud.db_uri) as session:
             session.connection().execute(sa.text(
                 "INSERT INTO factory_work_item_repositories (work_item_id, position, resource_id, repo, base_branch)"
                 " VALUES (:item, 5, 'r9', 'globex/code', 'main')"
@@ -275,20 +426,34 @@ def test_deleting_a_project_clears_its_factory_settings_and_no_other_organizatio
         ACME: factory_cloud.project(organization=ACME, owner=ANA, name="acme"),
         GLOBEX: factory_cloud.project(organization=GLOBEX, owner=ANA, name="globex"),
     }
-    # One table project_id has a foreign key in, and two the delete clears by hand.
+    # One table project_id has a foreign key in, and three the delete clears by hand.
     for organization, project in projects.items():
         factory_cloud.everything(f"""
             INSERT INTO factory_project_modes (org_id, project_id, mode) VALUES ('{organization}', '{project}', 'auto');
             INSERT INTO factory_memory_folders (org_id, owner_user_id, project_key, path)
                 VALUES ('{organization}', '{ANA}', '{project}', 'm');
             INSERT INTO library_unlisted_files (org_id, project_id, path_key, path, unlisted_at)
-                VALUES ('{organization}', '{project}', 'a.md', 'a.md', now())""")
+                VALUES ('{organization}', '{project}', 'a.md', 'a.md', now());
+            INSERT INTO factory_kind_of_work_picks (org_id, id, owner_user_id, project_id, work_kind, harness, mode, ultracode)
+                VALUES ('{organization}', 'pick', '{ANA}', '{project}', 'build', 'claude', 'auto', false)""")
 
     answer = factory_cloud.ask("DELETE", f"/api/v1/projects/{projects[ACME]}", organization=ACME, person=ANA)
 
     assert answer.status_code == 204, answer.text
-    for table in ("factory_project_modes", "factory_memory_folders", "library_unlisted_files"):
+    for table in ("factory_project_modes", "factory_memory_folders", "library_unlisted_files", "factory_kind_of_work_picks"):
         assert factory_cloud.everything(f"SELECT org_id::text FROM {table}") == [(str(GLOBEX),)], table
+
+
+def test_a_to_do_outlives_the_shared_project_it_was_made_in(factory_cloud):
+    shared = factory_cloud.project(organization=ACME, owner=ANA, name="shared", editors=(BEN,))
+    made = factory_cloud.capture(organization=ACME, person=BEN, project=shared, title="Ben's").json()
+
+    assert factory_cloud.ask("DELETE", f"/api/v1/projects/{shared}", organization=ACME, person=ANA).status_code == 204
+
+    assert factory_cloud.titles(organization=ACME, person=BEN) == ["Ben's"]
+    path = f"/api/v1/factory/work-items/{made['id']}"
+    assert factory_cloud.ask("DELETE", path, organization=ACME, person=BEN).status_code == 204
+    assert factory_cloud.count("factory_work_items", "library_pages") == {"factory_work_items": 0, "library_pages": 0}
 
 
 def test_changing_a_projects_linear_account_clears_its_own_team_and_no_other(factory_cloud):
@@ -330,12 +495,12 @@ def test_each_organization_counts_its_own_events(factory_cloud):
     """So a process-wide map keyed by a ``seq`` holds the organization too, as the kept replay of a launch does."""
     seqs = {}
     for organization, name in ((ACME, "acme"), (GLOBEX, "globex")):
-        with use_settings_scope(_scope(organization)), read_transaction(db_uri=factory_cloud.db_uri) as session:
+        with _calling(organization), read_transaction(db_uri=factory_cloud.db_uri) as session:
             # Before its first write an organization has no stream, and no stream's epoch is 0.
             assert read_stream_position(session=session) == (0, 0)
         project = factory_cloud.project(organization=organization, owner=ANA, name=name)
         assert factory_cloud.capture(organization=organization, person=ANA, project=project).status_code == 201
-        with use_settings_scope(_scope(organization)), read_transaction(db_uri=factory_cloud.db_uri) as session:
+        with _calling(organization), read_transaction(db_uri=factory_cloud.db_uri) as session:
             assert organization_of(session=session) == str(organization)
             position = read_stream_position(session=session)
             assert position.epoch > 0
@@ -352,13 +517,27 @@ def test_the_factorys_connections_keep_the_operators_limits(factory_cloud, monke
     monkeypatch.setattr(get_app_settings().database, "statement_timeout_ms", 4321)
 
     for transaction in (read_transaction, write_transaction):
-        with use_settings_scope(_scope(ACME)), transaction(db_uri=factory_cloud.db_uri) as session:
+        with _calling(ACME), transaction(db_uri=factory_cloud.db_uri) as session:
             assert session.connection().exec_driver_sql("SHOW statement_timeout").scalar_one() == "4321ms"
 
 
-def test_a_held_write_lock_stops_neither_the_rest_of_cowork_nor_the_server(factory_cloud, monkeypatch):
-    """Creates wait for the store's one write lock. They wait on the Factory's few threads, not on the ones every
-    other route shares, and give up with the 503 a busy database answers."""
+def test_the_server_starts_and_stops_with_no_factory_work_that_names_no_organization(factory_cloud, monkeypatch, caplog):
+    """What the desktop does for its Factory at the start, such as its price refresh, has no caller here."""
+    # The start's sweeps of turn buffers and scratchpads read the file store and no Factory table.
+    for sweep in ("seal_orphan_turns_in_history", "seal_orphan_buffers", "gc_old_buffers"):
+        monkeypatch.setattr(recovery, sweep, lambda *_, **__: None)
+    monkeypatch.setattr(scratchpad_sessions, "sweep_orphan_sessions", lambda *_: 0)
+    acme = factory_cloud.project(organization=ACME, owner=ANA, name="acme")
+    with caplog.at_level(logging.ERROR), factory_cloud.client:
+        assert factory_cloud.capture(organization=ACME, person=ANA, project=acme).status_code == 201
+        assert factory_cloud.titles(organization=ACME, person=ANA) == ["Fix the login"]
+
+    assert [record.getMessage() for record in caplog.records if "actory" in record.getMessage()] == []
+
+
+def test_a_held_write_lock_stops_neither_a_read_nor_the_rest_of_cowork_nor_the_server(factory_cloud, monkeypatch, caplog):
+    """Creates wait for the store's one write lock. They wait on the Factory's few threads for writes, not on the ones
+    its reads and every other route use, and give up with the 503 a busy database answers."""
     acme = factory_cloud.project(organization=ACME, owner=ANA, name="acme")
     assert factory_cloud.capture(organization=ACME, person=ANA, project=acme).status_code == 201
     monkeypatch.setattr(get_app_settings().database, "pool_timeout", 2)
@@ -372,7 +551,7 @@ def test_a_held_write_lock_stops_neither_the_rest_of_cowork_nor_the_server(facto
             release.wait(60)
         engine.dispose()
 
-    async def storm() -> tuple[list[httpx.Response], float]:
+    async def storm() -> tuple[list[httpx.Response], dict[str, float]]:
         transport = httpx.ASGITransport(app=factory_cloud.app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://cloud") as client:
             def ask(method: str, path: str, organization: UUID, **options):
@@ -382,23 +561,37 @@ def test_a_held_write_lock_stops_neither_the_rest_of_cowork_nor_the_server(facto
             creates = [asyncio.create_task(ask("POST", TODOS, ACME, json={"title": f"t{n}", "project_id": acme}))
                        for n in range(45)]
             await asyncio.sleep(0.5)
-            began = time.monotonic()
-            other = await ask("GET", "/api/v1/settings/", GLOBEX)
-            took = time.monotonic() - began
-            assert other.status_code == 200, other.text
+            took = {}
+            for path in ("/api/v1/settings/", STATE):
+                began = time.monotonic()
+                other = await ask("GET", path, GLOBEX)
+                took[path] = time.monotonic() - began
+                assert other.status_code == 200, other.text
             return await asyncio.gather(*creates), took
 
     holder = threading.Thread(target=hold)
     holder.start()
     try:
         assert held.wait(10)
+        began = time.monotonic()
         creates, took = asyncio.run(storm())
+        gave_up = time.monotonic() - began
     finally:
         release.set()
         holder.join()
 
     assert {response.status_code for response in creates} == {503}
     assert all(int(response.headers["retry-after"]) > 0 for response in creates)
-    assert took < 1.5
+    assert max(took.values()) < 1.5, took
+    # No create waits behind another one's wait: each has its place, then the lock, for a bounded time.
+    assert gave_up < 2 + 2 * write_path.BUSY_TIMEOUT_MS / 1000
+    # The hosted log keeps a record's fields and drops its message's arguments.
+    refusals = [json.loads(make_formatter().format(record)) for record in caplog.records
+                if getattr(record, "event", None) == "database_busy"]
+    assert {(line["route"], line["reason"]) for line in refusals} == {
+        (TODOS, "no place freed on factory_writes within POOL_TIMEOUT"),
+        (TODOS, "PostgreSQL ended a Factory statement that waited or ran too long, sqlstate=55P03"),
+        (TODOS, "a Factory write waited too long for this server's other Factory writes"),
+    }
     # Nothing a refused create started was kept, and the Factory answers again.
     assert factory_cloud.titles(organization=ACME, person=ANA) == ["Fix the login"]

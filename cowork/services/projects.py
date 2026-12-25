@@ -1293,7 +1293,6 @@ class ProjectService:
         if location_others is not None:
             from cowork.services.project_location import refuse_location
 
-            self.session.reach_factory_rows()
             refuse_location(session=unsafe_unscoped_session(self.session), folder=resolved, others=location_others)
         if (owner := self.library_folders.owner(path=resolved)) is not None:
             raise ValueError(library_folder_overlap(folder=resolved, project_name=owner))
@@ -1840,8 +1839,10 @@ class ProjectService:
             from cowork.factory.models import FactoryBranchVolume, KindOfWorkRow, MemoryFolderRow
 
             if self.session.has_table(KindOfWorkRow):
-                # Flush the deletion before reading overrides. A concurrent Factory
-                # settings write then either finishes first or sees a missing project.
+                # Flush the deletion before reading overrides. On SQLite a concurrent Factory
+                # settings write then either finishes first or sees a missing project, since
+                # the flush takes the one write lock. PostgreSQL orders the two by no such
+                # lock, so there a write that began first can leave its override behind.
                 self.session.flush()
                 overrides = self.session.select(KindOfWorkRow).where(KindOfWorkRow.project_id == str(project_id))
                 for override in self.session.exec(overrides).all():

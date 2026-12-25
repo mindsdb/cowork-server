@@ -1221,7 +1221,8 @@ class AppSettings(Settings):
             "Comma-separated ids of the organizations org mode serves the "
             "Factory to (cowork.factory.cloud). Default and blank: none, so "
             "every Factory route answers 404. An id that isn't a UUID fails "
-            "settings load. Ignored in local tenancy."
+            "settings load, in local tenancy too, where the setting has no "
+            "other effect."
         ),
     )
 

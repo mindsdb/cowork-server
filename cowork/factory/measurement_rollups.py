@@ -259,7 +259,7 @@ def attach_run_to_work_item(*, session: Session, session_id: str, item: FactoryW
                        *(slices.c[name] for name in (*dimensions, *slice_counts))).filter_by(**_scope("run", session_id))
     copied = insert_for(session, slices).from_select(["scope", "scope_id", "turn_index", *dimensions, *slice_counts], source)
     session.execute(copied.on_conflict_do_update(
-        index_elements=conflict_target(session, *slices.primary_key.columns.keys()),
+        index_elements=conflict_target(session, slices, *slices.primary_key.columns.keys()),
         set_={name: slices.c[name] + copied.excluded[name] for name in slice_counts},
     ))
     update_work_item_rollup(session=session, work_item_id=item.id, counts=counts, values=values)
@@ -371,7 +371,7 @@ def _accumulate_groups(session: Session, table, keys: list[dict], counters: dict
     """Use the dimension's composite primary key for the same upsert on every request."""
     statement = insert_for(session, table)
     statement = statement.on_conflict_do_update(
-        index_elements=conflict_target(session, *table.primary_key.columns.keys()),
+        index_elements=conflict_target(session, table, *table.primary_key.columns.keys()),
         set_={name: table.c[name] + statement.excluded[name] for name in counters},
     )
     session.execute(statement, [{**key, **counters} for key in keys])
@@ -440,7 +440,7 @@ def _record_model_use(session: Session, record: FactorySessionRecordRow, request
     )
     connection = session.connection()
     changed = inserted_rows(connection, observe.on_conflict_do_update(
-        index_elements=conflict_target(session, *pairs.primary_key.columns.keys()),
+        index_elements=conflict_target(session, pairs, *pairs.primary_key.columns.keys()),
         set_={"began_at": observe.excluded.began_at},
         where=observe.excluded.began_at < pairs.c.began_at,
     ))

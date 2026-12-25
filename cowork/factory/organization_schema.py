@@ -16,7 +16,11 @@ Each fenced table differs from its model in four ways:
   when one person works in two organizations;
 - ``org_id`` in each foreign key to another fenced table. PostgreSQL checks a
   foreign key without the policy too, so a row could otherwise name another
-  organization's parent, and that parent's delete would remove it;
+  organization's parent, and that parent's delete would remove it. The nine
+  keys to cowork's ``projects`` (``postgres_lineage.PROJECT_CASCADE_TABLES``)
+  hold no organization, and PostgreSQL accepts another organization's project
+  there. So a route that writes one of those rows first reads the project
+  under ``caller.caller_scope``;
 - row-level security, enabled and forced, with one policy (``fence_statements``).
   FORCE holds the tables' owner to the policy, and the application's role is
   their owner. A superuser and a role with BYPASSRLS skip every policy
@@ -64,7 +68,7 @@ def organization_metadata(metadata: sa.MetaData) -> sa.MetaData:
     derived = sa.MetaData()
     for table in metadata.sorted_tables:
         copy = table.to_metadata(derived)
-        _keep_each_index_on_its_dialect(source=table, copy=copy)
+        _drop_sqlites_indexes(source=table, copy=copy)
         if table.name not in SHARED_TABLES:
             _key_by_organization(table=copy, autoincrement=table.autoincrement_column)
         _write_constraints_in_one_order(copy)
@@ -84,12 +88,13 @@ def fence_statements(metadata: sa.MetaData) -> list[str]:
     return statements
 
 
-def _keep_each_index_on_its_dialect(*, source: sa.Table, copy: sa.Table) -> None:
-    """``Table.to_metadata`` drops an index's ``ddl_if``, which names the one dialect the index is made on. Two
-    indexes can share a name, one for each dialect, so each is found by its whole statement."""
-    conditions = {_statement(index): index._ddl_if for index in source.indexes}
-    for index in copy.indexes:
-        index._ddl_if = conditions[_statement(index)]
+def _drop_sqlites_indexes(*, source: sa.Table, copy: sa.Table) -> None:
+    """A model can declare two indexes of one name, one for each dialect (``ddl_if``). ``Table.to_metadata`` copies
+    both without that condition, and Alembic compares whichever of a name it meets last, so the copy keeps
+    PostgreSQL's alone. Each is found by its whole statement."""
+    sqlites = {_statement(index) for index in source.indexes if index._ddl_if and index._ddl_if.dialect == "sqlite"}
+    for index in [index for index in copy.indexes if _statement(index) in sqlites]:
+        copy.indexes.remove(index)
 
 
 def _write_constraints_in_one_order(table: sa.Table) -> None:
@@ -125,16 +130,20 @@ def _key_by_organization(*, table: sa.Table, autoincrement: sa.Column | None) ->
         table.c[autoincrement.name].autoincrement = True
     for constraint in list(table.constraints):
         if isinstance(constraint, sa.PrimaryKeyConstraint):
-            table.append_constraint(sa.PrimaryKeyConstraint(organization, *keyed_by, name=constraint.name))
+            table.append_constraint(sa.PrimaryKeyConstraint(organization, *keyed_by, **_options(constraint)))
         elif isinstance(constraint, sa.UniqueConstraint):
             table.constraints.remove(constraint)
-            table.append_constraint(sa.UniqueConstraint(organization, *constraint.columns, name=constraint.name))
+            table.append_constraint(sa.UniqueConstraint(organization, *constraint.columns, **_options(constraint)))
         elif isinstance(constraint, sa.ForeignKeyConstraint):
             _reference_by_organization(table=table, key=constraint)
     for index in [index for index in table.indexes if index.unique]:
         table.indexes.remove(index)
-        keyed = sa.Index(index.name, organization, *index.expressions, unique=True, **index.dialect_kwargs)
-        keyed._ddl_if = index._ddl_if
+        sa.Index(index.name, organization, *index.expressions, unique=True, **index.dialect_kwargs)
+
+
+def _options(key: sa.PrimaryKeyConstraint | sa.UniqueConstraint) -> dict[str, object]:
+    """What a key says besides its columns, such as ``deferrable`` and ``postgresql_nulls_not_distinct``."""
+    return {"name": key.name, "deferrable": key.deferrable, "initially": key.initially, **key.dialect_kwargs}
 
 
 def _reference_by_organization(*, table: sa.Table, key: sa.ForeignKeyConstraint) -> None:

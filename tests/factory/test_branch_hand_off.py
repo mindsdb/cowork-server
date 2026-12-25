@@ -15,13 +15,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlmodel import Session, select
 
-from cowork.common.settings.user_settings import use_settings_scope
 from cowork.db import session as db_session
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession, TenantScope
 from cowork.factory import branch_hand_off as moves
 from cowork.factory import branch_volume_tasks as tasks
 from cowork.factory import branch_volumes as volumes
 from cowork.factory.branch_worktrees import WorktreeHeld
+from cowork.factory.caller import working_as
 from cowork.factory.lifecycle_contracts import Confirmation
 from cowork.factory.models import (
     FactoryBranchVolume, FactoryEventRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow,
@@ -138,7 +138,7 @@ def agent_state(branch: Branch, agent: str, state: str, *, harness: str = "claud
 
 
 def scope(branch: Branch):
-    return use_settings_scope(TenantScope(org_mode=True, org_id=str(branch.organization), user_id=str(ANA)))
+    return working_as(TenantScope(org_mode=True, org_id=str(branch.organization), user_id=str(ANA)))
 
 
 async def start(branch: Branch, agent: str = BUILD, *, name: str = BRANCH, harness: str = "claude_code", **pod):
@@ -257,7 +257,7 @@ async def test_no_write_waits_for_a_job(branch, pods):
 
     async def write_elsewhere():
         def write():
-            with use_settings_scope(TenantScope(org_mode=True, org_id=str(GLOBEX))), write_transaction(db_uri=branch.cloud.db_uri):
+            with working_as(TenantScope(org_mode=True, org_id=str(GLOBEX))), write_transaction(db_uri=branch.cloud.db_uri):
                 wrote.append(True)
         await asyncio.wait_for(asyncio.to_thread(write), 3)
 
