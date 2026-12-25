@@ -873,7 +873,9 @@ StopReceiptOutcome = Literal[
     "authorized", "force_authorized", "dispatched", "forced", "no_row", "dialog",
     "unconfirmed", "awaiting_confirmation", "force_offered", "typed_not_sent",
 ]
-StopObservationOutcome = Literal[StopReceiptOutcome, "stopped"]
+#: ``process_settled``: desktop main is done with the process of a coordinator that already stopped
+#: (``StoppedData.ends_process``). It ended the process, found none to end, or kept one for the user's unsent text.
+StopObservationOutcome = Literal[StopReceiptOutcome, "stopped", "process_settled"]
 #: Why desktop main typed none of a Stop's wrap-up: ``draft``, the agent's box holds the user's own input. Only an
 #: ``unconfirmed`` receipt for a wrap-up carries it. Mirrored as STOP_OBSERVATION_REASONS in cowork's
 #: src/shared/factory-contract.ts.
@@ -882,7 +884,7 @@ StopReceiptReason = Literal["draft"]
 
 class StopUpdatedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
-    outcome: Literal["claimed", "force_claimed", "idle_observed"] | StopReceiptOutcome
+    outcome: Literal["claimed", "force_claimed", "idle_observed", "process_settled"] | StopReceiptOutcome
     reason: StopReceiptReason | None = None
 
 
@@ -899,6 +901,10 @@ class StoppedData(EventData):
     next_peer_message: bool = False
     #: A late confirmation closes the recorded turn while a newer one is running.
     preserve_current_turn: bool = False
+    #: Desktop main ends the agent's process next, and its row reads Stopped once that is done. The event writer sets
+    #: it as it stores the event, for a Claude Code coordinator whose process still runs
+    #: (``session_rows.project_session_event``).
+    ends_process: bool = False
 
 
 class StopRequested(_Envelope):

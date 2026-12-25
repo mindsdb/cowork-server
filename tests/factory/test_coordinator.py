@@ -42,7 +42,7 @@ from cowork.factory.work_item_contracts import WorkItemCreate, WorkKind
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
-from tests.factory.test_launch_go import BEARER, DESKTOP, HANDOFF, HARNESS_VERSION, OWNER, WINDOW, check
+from tests.factory.test_launch_go import BEARER, DESKTOP, HANDOFF, HARNESS_VERSION, OWNER, WINDOW, check, settle_processes
 from tests.factory.test_start_box import PICK, START
 
 
@@ -465,6 +465,7 @@ async def _stopped_coordinator(client, factory_home, project_id: str, *, payer: 
         append_event(db_uri=factory_home.db_uri, event=event)
     stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id})
     assert stopped.status_code == 200, stopped.text
+    await settle_processes(client=client, batch=stopped.json())
     return session_id
 
 

@@ -292,6 +292,15 @@ class HeldStop(BaseModel):
     line_args: LineArguments
 
 
+class EndingProcess(BaseModel):
+    """The stop after which desktop main ends a coordinator's process (``stop_commands.StoppedCoordinator``)."""
+
+    attempt_id: str
+    #: When the sidecar stored the stop, which can be long after the stop's own time: desktop main sends a receipt again
+    #: until the sidecar takes it.
+    since: AwareDatetime
+
+
 class SessionProjection(SessionRow):
     """Internal bookkeeping persisted with the public row for subsequent events."""
 
@@ -343,6 +352,10 @@ class SessionProjection(SessionRow):
     #: The row waits on a start prompt of a confirmed Resume, such as folder trust, and this is the stop it goes
     #: back to once the prompt is past or Cowork quits. Any other state change drops it.
     held_stop: HeldStop | None = None
+    #: The coordinator stopped, and desktop main hasn't said yet that it is done with its process. ``state`` is
+    #: ``stopped`` meanwhile, so a restore, a send and a second Stop read a Stopped agent, while the row the window
+    #: reads says that the agent is still ending (``session_rows._public_row``). Any other state clears it.
+    ending_process: EndingProcess | None = None
     conversation_had_turn: bool = False
     #: No turn runs while an ask holds the row in Needs you: the turn ended under the ask, as a sign-off's does,
     #: or the ask opened between turns. The ask's answer then leaves the row idle, not working.
@@ -447,6 +460,12 @@ class SessionProjection(SessionRow):
         if self.idle_under_ask:
             return _between_turns(row.model_copy(update={"idle_under_ask": False}), at)
         return _transition(row, "working", "working", at)
+
+    @property
+    def shown_state(self) -> SessionState:
+        """The state the window and other agents read. A stopped coordinator reads ``stopping`` while its process
+        still ends."""
+        return "stopping" if self.ending_process is not None else self.state
 
     @property
     def stop_turn_index(self) -> int | None:
@@ -1026,7 +1045,23 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
         reduced = apply_stop(current=row, reduced=reduced, event=event)
     if reduced.released_asks and (reduced.conversation_count != row.conversation_count or reduced.state == "done"):
         reduced = reduced.model_copy(update={"released_asks": {}})
-    return _past_the_deleted_turn(current=row, reduced=reduced)
+    return _ending_process(current=row, reduced=_past_the_deleted_turn(current=row, reduced=reduced), event=event)
+
+
+def _ending_process(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """Set ``ending_process`` at a stop whose process desktop main ends next, and clear it once desktop main is done
+    with that process or the agent is no longer Stopped, as when the user's own prompt started a turn first."""
+    data = event.data
+    if event.kind == "stopped" and data.get("ends_process") is True and reduced.state == "stopped" != current.state:
+        ending = EndingProcess(attempt_id=data["attempt_id"], since=event.received_at)
+        return reduced.model_copy(update={"ending_process": ending})
+    ending = reduced.ending_process
+    if ending is not None and (reduced.state != "stopped" or (
+        event.kind == "stop.updated" and event.source in {"window", "sidecar"}
+        and data.get("outcome") == "process_settled" and data.get("attempt_id") == ending.attempt_id
+    )):
+        return reduced.model_copy(update={"ending_process": None})
+    return reduced
 
 
 def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bool,
