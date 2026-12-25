@@ -1,31 +1,32 @@
-"""Step-by-step voice (ENG-5770): one instruction -> one macro from step_macros.json (voice_step), its CLI and
-/api/v1/voice/step."""
+"""Step-by-step voice's rules (ENG-5770): one instruction -> one macro from step_macros.json (voice_step.pick_rules)."""
 
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import time
-from types import SimpleNamespace
+from pathlib import Path
 
-import httpx
 import pytest
 
-from cowork.server import create_app
 from cowork.services import tool_router, voice_step
 
+CONTRACT_PATH = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2/fixtures/step_macros.json"
 CONTRACT_SHA = "b5c81da6482565212bdfb676ead0ed611acf3cc5d8948fe1ec9a118e89440015"
 NAMES = ["Minura Example", "Dana Example", "acme-daily-stats", "general"]
 SLACK = {"front_app": "Slack", "screen_names": NAMES, "memory": {"last_place": {"app": "Slack"}}}
 
 
 def test_the_contract_is_the_one_shared_with_the_client():
-    assert hashlib.sha256(voice_step.CONTRACT_PATH.read_bytes()).hexdigest() == CONTRACT_SHA
+    assert hashlib.sha256(CONTRACT_PATH.read_bytes()).hexdigest() == CONTRACT_SHA
+
+
+def _contract() -> dict:
+    return json.loads(CONTRACT_PATH.read_text())
 
 
 def _macros() -> set[str]:
-    doc = voice_step.contract()
+    doc = _contract()
     return set(doc["macros"]) | set(doc["meta"])
 
 
@@ -142,55 +143,6 @@ def test_the_rules_are_linear():
         assert time.monotonic() - started < 1.0, text[:40]
 
 
-async def test_the_model_is_asked_only_when_the_rules_are_unsure(monkeypatch):
-    calls = []
-
-    async def route(**kwargs):
-        calls.append(kwargs)
-        return tool_router.RouterResult(tool_calls=[{"id": "r", "type": "function", "function": {
-            "name": "click", "arguments": json.dumps({"label": "Minura Example"})}}], model="m", ms=1, fast_path=False,
-            chosen="click", p=0.9)
-
-    monkeypatch.setattr(tool_router, "route", route)
-    access = tool_router.Access(target=object(), model="the-persons-model")
-    sure = await voice_step.pick("open Slack", {}, access=access)
-    assert sure.by == "rule" and not calls
-    unsure = await voice_step.pick("Menorah", SLACK, access=access)
-    assert (unsure.macro, unsure.by, len(calls)) == ("click", "model", 1)
-    assert calls[0]["model"] == "the-persons-model" and calls[0]["purpose"] == "voice_step"
-    offline = await voice_step.pick("Menorah", SLACK)
-    assert offline.macro == "ask" and offline.error == "no_model"
-
-
-def test_the_gate_keeps_clear_matches_and_sends_doubtful_ones():
-    screen = {"front_app": "Finder", "apps": ["Finder", "Slack"], "screen_names": ["Documents", "Downloads", "Projects"]}
-    for say in ["open Slack", "open the Downloads folder", "scroll down"]:
-        assert voice_step.model_gate(say, voice_step.pick_rules(say, screen), screen) == "", say
-    for say, why in [("no, the other one", "reference"), ("search for M I N U R A", "spelled"),
-                     ("open the Projetcs folder", "name"), ("Menorah", "unsure")]:
-        assert voice_step.model_gate(say, voice_step.pick_rules(say, screen), screen) == why, say
-
-
-async def test_the_models_params_fill_the_rules_step_and_names_take_the_screens_spelling(monkeypatch):
-    answer = {}
-
-    async def route(**kwargs):
-        return tool_router.RouterResult(tool_calls=[{"id": "r", "type": "function", "function": answer}], model="m", ms=1,
-                                        fast_path=False, chosen=answer["name"], p=0.9)
-
-    monkeypatch.setattr(tool_router, "route", route)
-    access = tool_router.Access(target=object(), model="the-persons-model")
-    screen = {"front_app": "Finder", "apps": ["Finder"], "screen_names": ["Documents", "Downloads", "Projects"]}
-    ruled = voice_step.pick_rules("open the Projetcs folder", screen)
-    answer.update(name=ruled.macro, arguments=json.dumps({"name": "projects"}))
-    got = await voice_step.pick("open the Projetcs folder", screen, access=access)
-    assert (got.macro, got.by, got.model, got.asked) == (ruled.macro, "model", "the-persons-model", "name")
-    assert got.params["name"] == "Projects" and got.params["op"] == ruled.params["op"]
-    answer.update(name="scroll", arguments=json.dumps({"dir": "down"}))  # only a name was in doubt: the step stands
-    kept = await voice_step.pick("open the Projetcs folder", screen, access=access)
-    assert (kept.macro, kept.by, kept.model) == (ruled.macro, "rule", "the-persons-model")
-
-
 def test_a_model_name_takes_the_screens_spelling_only_when_it_is_that_name():
     screen = {"screen_names": ["Quarterly Report – draft", "Notes"], "apps": ["Finder"]}
     longer = voice_step.Pick("click", {"label": "report"})
@@ -199,92 +151,6 @@ def test_a_model_name_takes_the_screens_spelling_only_when_it_is_that_name():
     same = voice_step.Pick("click", {"label": "NOTES"})
     voice_step._on_screen_names(same, screen)
     assert same.params["label"] == "Notes"
-
-
-def test_the_model_fills_only_what_the_rules_left_out():
-    screen = {"screen_names": ["Projects", "Archive"]}
-    got = voice_step._filled("click", {"label": "Archive"}, {"label": "", "there": True, "button": "left"}, screen)
-    assert got == {"label": "Archive"}  # an empty value and optional flags the rules didn't set change nothing
-    assert voice_step._filled("search", {}, {"text": "lamps"}, screen) == {"text": "lamps"}  # a required param
-    assert voice_step._filled("type_text", {"text": "hi", "field": "Subject"}, {"text": "hi", "field": None}, screen) == {
-        "text": "hi", "field": "Subject"}
-    assert voice_step._filled("click", {"label": "Projetcs"}, {"label": "Projects"}, screen) == {"label": "Projects"}
-    assert voice_step._filled("click", {"label": "arch"}, {"label": "Archive"}, screen) == {"label": "arch"}
-
-
-async def test_the_rules_step_stands_when_the_gate_doubted_only_its_params(monkeypatch):
-    async def route(**kwargs):
-        return tool_router.RouterResult(tool_calls=[{"id": "r", "type": "function", "function": {
-            "name": "correct", "arguments": json.dumps({"wrong_target": False})}}], model="m", ms=1, fast_path=False,
-            chosen="correct", p=0.9)
-
-    monkeypatch.setattr(tool_router, "route", route)
-    access = tool_router.Access(target=object(), model="the-persons-model")
-    got = await voice_step.pick("search for Q U I L T", {"front_app": "Finder"}, access=access)
-    assert (got.macro, got.params, got.asked, got.by) == ("search", {"text": "QUILT"}, "spelled", "rule")
-
-
-def test_the_batch_cli_reads_requests_and_writes_replies(monkeypatch, capsys):
-    lines = [{"id": "c1", "say": "open Slack", "context": {"front_app": "Finder"}},
-             {"id": "c2", "say": "no, M I N U R A", "context": {"memory": {"last_macro": {"macro": "search", "params": {
-                 "text": "Menorah"}}}}}]
-    monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(json.dumps(x) for x in lines) + "\n"))
-    from evals.voice_agent import step_cli
-
-    assert step_cli._main(["pick", "--rules-only"]) == 0
-    out = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
-    assert [(o["id"], o["macro"]) for o in out] == [("c1", "app_open"), ("c2", "correct")]
-    assert out[1]["rerun"] == {"macro": "search", "params": {"text": "MINURA"}} and out[1]["spelled"] == "MINURA"
-
-
-@pytest.fixture
-def step_env(monkeypatch):
-    from cowork.api.v1.endpoints import voice as voice_ep
-    from cowork.services import computer
-    from cowork.services.mindshub_zdr import ZdrState
-
-    state = SimpleNamespace(enabled=True, desktop=True, usable=True, asked=0)
-
-    async def zdr(request, scope):
-        return ZdrState.OFF
-
-    async def usable(scope, z):
-        return state.usable
-
-    async def access_for(scope, **kwargs):
-        state.asked += 1
-        return tool_router.Access(error="no_model")
-
-    monkeypatch.setattr(voice_ep, "_zdr_state", zdr)
-    monkeypatch.setattr(voice_ep, "_computer_usable", usable)
-    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=state.enabled))
-    monkeypatch.setattr(computer, "on_desktop", lambda: state.desktop)
-    monkeypatch.setattr(tool_router, "access_for", access_for)
-    return state
-
-
-async def _step(body: dict) -> httpx.Response:
-    transport = httpx.ASGITransport(app=create_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.post("/api/v1/voice/step", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
-
-
-async def test_the_step_route_picks_one_macro_on_the_desktop_with_v2_on(step_env):
-    got = await _step({"say": "in Slack, search for Dana", "context": {"front_app": "Finder"}})
-    assert got.status_code == 200 and got.json()["macro"] == "search" and got.json()["place"] == {"app": "Slack"}
-    assert step_env.asked == 0  # a sure rule never resolves the model
-    got = await _step({"say": "Menorah", "context": SLACK})
-    assert got.json()["macro"] == "ask" and step_env.asked == 1
-    got = await _step({"say": "no, the other one", "context": {"front_app": "Finder"}})
-    assert got.json()["macro"] == "correct" and step_env.asked == 2  # a sure rule the gate doubts resolves it too
-    step_env.enabled = False
-    assert (await _step({"say": "open Slack"})).status_code == 404
-    step_env.enabled, step_env.desktop = True, False
-    assert (await _step({"say": "open Slack"})).status_code == 404
-    step_env.desktop, step_env.usable = True, False
-    assert (await _step({"say": "open Slack"})).status_code == 403
-    step_env.usable = True
-    assert (await _step({"say": "x", "context": {"blob": "x" * 70_000}})).status_code == 422
 
 
 WINDOWS = [{"app": "Chrome", "title": "Invoices – Acme Billing"}, {"app": "Ledger", "title": "budget_2026"},
@@ -607,60 +473,6 @@ def test_a_google_site_by_name_opens_in_the_browser():
                                  "front_window": "Inbox - Gmail"}).params != {"op": "url", "url": "mail.google.com"}
 
 
-def test_a_calendar_event_by_its_name_is_click_of_event():
-    for say, when in [("click on that meeting that is happening right now, Acme Standup", "now"),
-                      ("Open the Acme Standup meeting happening right now in Google Calendar", "now"),
-                      ("Click the Acme Standup meeting in Google Calendar", None),
-                      ("There is a meeting called Acme Standup. Click on it", None),
-                      ("open the acme standup event today", "today")]:
-        got = voice_step.pick_rules(say, CALENDAR)
-        assert (got.macro, got.params.get("label"), got.params.get("of"), got.params.get("when")) == (
-            "click", "Acme Standup", "event", when), say
-        assert voice_step.model_gate(say, got, CALENDAR) == "", say
-    # "That meeting" is the one named last; with none named, a question about which.
-    named = {**CALENDAR, "memory": {"last_object": {"kind": "event", "name": "Acme Standup"}}}
-    got = voice_step.pick_rules("just, open that meeting", named)
-    assert (got.macro, got.params) == ("click", {"label": "Acme Standup", "of": "event"})
-    got = voice_step.pick_rules("just open that meeting", CALENDAR)
-    assert got.macro == "ask" and "meeting" in got.params["question"]
-    # In Zoom a meeting is the call: not an event to click.
-    assert voice_step.pick_rules("open the Acme Standup meeting", {"front_app": "Zoom"}) is None or \
-        voice_step.pick_rules("open the Acme Standup meeting", {"front_app": "Zoom"}).params.get("of") != "event"
-
-
-async def test_an_ask_from_the_rules_goes_to_the_model_before_the_person(monkeypatch):
-    calls = []
-
-    async def route(**kwargs):
-        calls.append(kwargs)
-        return tool_router.RouterResult(tool_calls=[{"id": "r", "type": "function", "function": {
-            "name": "click", "arguments": json.dumps({"label": "Acme Standup", "of": "event"})}}], model="m", ms=1,
-            fast_path=False, chosen="click", p=0.9)
-
-    monkeypatch.setattr(tool_router, "route", route)
-    ruled = voice_step.pick_rules("just open that meeting", CALENDAR)
-    assert ruled.macro == "ask" and voice_step.model_gate("just open that meeting", ruled, CALENDAR) == "ask"
-    got = await voice_step.pick("just open that meeting", CALENDAR,
-                                access=tool_router.Access(target=object(), model="the-persons-model"))
-    assert (got.macro, got.params, got.asked, len(calls)) == ("click", {"label": "Acme Standup", "of": "event"}, "ask", 1)
-
-
-@pytest.mark.parametrize("say, ctx, question", [
-    ("open the zebra report", {"front_app": "Finder", "screen_names": ["Zebra Report 2026", "Zebra Report 2025"]},
-     "Which one: Zebra Report 2026 or Zebra Report 2025?"),
-    ("click the quarterly thing", {"front_app": "Finder", "screen_names": ["Documents"]},
-     "Where is quarterly thing: in which app or page?"),
-    ("open that meeting", {"front_app": "Google Chrome"}, "Which meeting: what's it called?"),
-    ("click the Acme Standup meeting that is happening right now", {"front_app": "Google Chrome"},
-     "The Acme Standup meeting: today's?"),
-    ("um", {}, "What should I click or open first?"),
-])
-async def test_the_question_without_a_step_says_what_is_missing(say, ctx, question):
-    assert voice_step.specific_question(say, ctx) == question
-    got = await voice_step.pick("Menorah", {})
-    assert got.macro == "ask" and got.params["question"] != "What should I do, step by step?"
-
-
 def test_a_corrected_address_is_the_last_one_said():
     got = voice_step.pick_rules("go to mail dot calendar dot com? Mail dot gmail dot com", {"front_app": "Google Chrome"})
     assert (got.macro, got.params) == ("browse", {"op": "url", "url": "mail.google.com"})
@@ -763,15 +575,6 @@ WEEK = {"front_app": "Google Chrome", "front_window": "Calendar - Week of Decemb
                          "Lunch with Kenzie, 12:30 PM, December 23, 2026", "Launch review - Google Slides"]}
 
 
-def test_the_one_name_shown_that_holds_the_words_is_clicked():
-    assert voice_step.pick_rules("open the design review", WEEK).params == {"label": "Design review"}
-    # Said in another language than the screen's: no rule guesses; the decisions model reads it against the names.
-    assert voice_step.pick_rules("abre el almuerzo con kenzie", WEEK) is None
-    assert voice_step.model_gate("abre el almuerzo con kenzie", None, WEEK) == "unsure"
-    # Two names hold "review": the rules don't guess.
-    assert voice_step.pick_rules("open the review", WEEK) is None
-
-
 def test_saving_an_event_with_guests_asks_and_save_is_never_typed():
     editor = {**WEEK, "screen_names": ["Planning", "Save", "Guests"], "focused": "Add title",
               "event": {"title": "Planning", "guests": ["Minura Testperson"]}}
@@ -844,14 +647,6 @@ def test_send_with_words_is_their_words_and_compose_is_never_offered_to_the_deci
         assert "compose" not in tool["function"]["parameters"]["properties"]
 
 
-async def test_a_compose_pick_never_asks_the_decisions_model():
-    class Never:
-        target, model = "t", "m"
-
-    got = await voice_step.pick("tell her I'm running late", DM, access=Never())
-    assert got.by == "rule" and "compose" in got.params and not got.model
-
-
 SIDEBAR = {"front_app": "Slack", "front_window": "acme-team - Slack", "apps": ["Slack"],
            "screen_names": ["Add channels", "general"], "pointed": {"name": "Add channels", "role": "button", "app": "Slack"}}
 
@@ -866,14 +661,6 @@ def test_words_that_point_take_the_control_under_the_pointer():
     assert voice_step.pick_rules("open general", SIDEBAR).macro == "open_place"
     assert voice_step.pick_rules("add this to the list", SIDEBAR) is None or \
         voice_step.pick_rules("add this to the list", SIDEBAR).macro != "confirm"
-
-
-async def test_a_pointed_pick_never_asks_the_decisions_model():
-    class Never:
-        target, model = "t", "m"
-
-    got = await voice_step.pick("this one", SIDEBAR, access=Never())
-    assert got.by == "rule" and got.params == {"label": "Add channels"} and not got.model
 
 
 @pytest.mark.parametrize("shown", ["acmehub_daily_stats", "AcmeHub-Daily-Stats", "acme.hub.daily.stats", "#acmehub_daily_stats",

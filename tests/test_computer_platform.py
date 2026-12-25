@@ -18,7 +18,13 @@ import pytest
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.runtime_credential import LocalComputerBridge
 from cowork.harnesses.anton_harness import harness
-from cowork.services import computer_platform, voice_apps, voice_consult, voice_operator, voice_tools
+from cowork.services import (
+    computer_platform,
+    voice_apps,
+    voice_consult,
+    voice_operator,
+    voice_tools,
+)
 
 CONTRACT = Path(__file__).parent / "fixtures" / "computer_contract"
 REGISTRATION = json.loads((CONTRACT / "runtime-credential.json").read_text())

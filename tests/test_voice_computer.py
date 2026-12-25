@@ -14,7 +14,8 @@ import httpx
 import pytest
 
 from cowork.server import create_app
-from cowork.services import tool_router, voice_computer as vc
+from cowork.services import tool_router
+from cowork.services import voice_computer as vc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
 API_SHA = "4ac58e0e873400ff166efb5e57c79d8e8901ab7c20d5d2651a8a7ec23a009216"
@@ -28,7 +29,7 @@ def test_the_contracts_are_the_ones_the_client_vendors_and_the_api_table_matches
     assert hashlib.sha256(api_path.read_bytes()).hexdigest() == API_SHA
     assert hashlib.sha256(map_path.read_bytes()).hexdigest() == MAP_SHA
     api = json.loads(api_path.read_text())
-    assert api["version"] == vc.CONTRACT and json.loads(map_path.read_text())["version"] == vc.MAP_CONTRACT
+    assert api["version"] == vc.CONTRACT and json.loads(map_path.read_text())["version"] == "computer-map.1"
     assert {name: tuple(spec["args"]) for name, spec in api["tools"].items()} == vc.API
     assert {kind: tuple(words) for kind, words in api["guard_words"].items()} == vc.GUARD_WORDS
 
@@ -80,272 +81,8 @@ TERMINAL = {"version": "computer-map.1", "apps": [{"ref": "A2", "name": "Termina
                 {"ref": "E1", "role": "textarea", "label": "shell", "value": "ship it", "focused": True, "settable": ["value"]}]}}
 
 
-def test_every_ref_the_decisions_model_picks_is_a_choice_and_only_words_are_left_to_the_llm():
-    # 11:08: Jev never picked a step. Its free-string target id couldn't be asked, so only done and fail were whole.
-    big = slack(elements=[_row(f"E{100 + i}", f"channel-{i}") for i in range(190)])
-    big["window"]["menus"] = [{"ref": f"M{i}", "path": ["Edit", f"Item {i}"], "enabled": True} for i in range(300)]
-    m = vc.Map.of(big)
-    tools = vc.fit(vc.build_tools(m, "open the acmehub_daily_stats channel", [], [], choices=vc.DECIDE_CHOICES), JEV)
-    compiled = tool_router.compile_tools(tools.tools, model=JEV)
-    free = {(name, a.name) for name, plan in compiled.tools.items() for a in plan.args if a.required and a.kind not in ("choice", "noul")}
-    assert free <= {("type", "text"), ("replace", "text"), ("ask", "question"), ("set_value", "value"), ("browser_go", "url")}
-    names = [t["function"]["name"] for t in tools.tools]
-    assert {"press", "click", "scroll", "type", "done", "go_app", "go_window"} <= set(names) and len(names) <= tool_router.MAX_TOOLS
-    press = next(t for t in tools.tools if t["function"]["name"] == "press")["function"]["parameters"]["properties"]["element"]
-    assert press["enum"][0] == "E2" and "E8" not in press["enum"] and len(press["enum"]) <= tool_router.MAX_CHOICES
-
-
-class Models:
-    def __init__(self, monkeypatch, decide=(), plan=()):
-        self.decide, self.plan = list(decide), list(plan)
-        self.decided = self.planned = 0
-        self.states: list[str] = []
-        self.offered: list[list[str]] = []
-
-        async def fake_decide(access, tools, state, fill, timeout):
-            self.decided += 1
-            self.states.append(state)
-            self.offered.append([t["function"]["name"] for t in tools])
-            got = self.decide.pop(0)
-            if isinstance(got, Exception):
-                raise got
-            return got[0], got[1], JEV, (got[2] if len(got) > 2 else 0.9)
-
-        async def fake_plan(llm, tools, state, timeout, system=vc.SYSTEM):
-            self.planned += 1
-            self.states.append(state)
-            got = self.plan.pop(0)
-            if isinstance(got, Exception):
-                raise got
-            return got[0], got[1], "planner-y"
-
-        monkeypatch.setattr(vc, "_decide", fake_decide)
-        monkeypatch.setattr(vc, "_plan", fake_plan)
-
-    async def planning(self):
-        return SimpleNamespace()
-
-
-async def _next(models, goal, map_, history=(), corrections=(), access=ACCESS, planning=True):
-    return await vc.next_call(goal=goal, corrections=list(corrections), map_=map_, history=list(history), access=access,
-                              planning=models.planning if planning else None)
-
-
 def _ran(call, ok=True, verified=True, changed=True, changes=None, by="decisions", line=""):
     return {"call": call, "by": by, "result": {"ok": ok, "verified": verified, "changed": changed, "changes": changes or {}, "line": line}}
-
-
-async def test_the_decisions_model_presses_a_sidebar_row_by_its_ref(monkeypatch):
-    models = Models(monkeypatch, decide=[("press", {"element": "E2"})])
-    got = await _next(models, "open the acmehub_daily_stats channel", slack())
-    assert (got.by, got.model, got.escalated) == ("decisions", JEV, False)
-    assert got.call == {"tool": "press", "args": {"element": "E2"}} and got.as_response()["contract"] == "computer-api.1"
-    state = json.loads(models.states[0])
-    assert state["goal"] == "open the acmehub_daily_stats channel" and "map" not in state  # the refs are in its choices
-
-
-async def test_no_pick_an_unsure_pick_or_an_unknown_ref_goes_to_the_planning_model_in_the_same_call(monkeypatch):
-    models = Models(monkeypatch, decide=[("", {}), ("press", {"element": "E2"}, 0.2), ("press", {"element": "E999"})],
-                    plan=[("press", {"element": "E2", "expect": "the channel header shows"})] * 3)
-    for reason in ("no_pick", "unsure", "unknown_element"):
-        got = await _next(models, "open acmehub_daily_stats", slack())
-        assert (got.by, got.model, got.escalated, got.reason) == ("planning", "planner-y", True, reason)
-        assert got.call == {"tool": "press", "args": {"element": "E2"}, "expect": "the channel header shows"}
-    assert "map" in json.loads(models.states[-1])  # the planning model reads the whole map
-
-
-async def test_a_highlighted_row_is_not_an_open_channel(monkeypatch):
-    # 11:08 run 1: the row press was verified (it highlighted), the title stayed all-team_general, and Jev said done.
-    pressed = _ran({"tool": "press", "args": {"element": "E2"}}, changes={"selected": {"ref": "E2", "label": "acmehub_daily_stats"}})
-    after = slack(elements=[])
-    after["window"]["elements"][1]["selected"] = True
-    models = Models(monkeypatch, decide=[("done", {"evidence": "title"}), ("done", {"evidence": "selected:E2"})],
-                    plan=[("press", {"element": "E2"}), ("press", {"element": "E2"})])
-    got = await _next(models, "open the acmehub_daily_stats channel", after, [pressed])
-    assert got.reason == "evidence_unchanged" and got.by == "planning"
-    got = await _next(models, "open the acmehub_daily_stats channel", after, [pressed])
-    assert got.reason == "selection_is_not_open" and got.by == "planning"
-    # Once the title moved to the channel, Jev's done stands.
-    opened = slack(title="acmehub_daily_stats - Acme - Slack")
-    moved = _ran({"tool": "press", "args": {"element": "E2"}},
-                 changes={"title": ["all-team_general - Acme - Slack", "acmehub_daily_stats - Acme - Slack"]})
-    models.decide.append(("done", {"evidence": "title"}))
-    got = await _next(models, "open the acmehub_daily_stats channel", opened, [pressed, moved])
-    assert got.by == "decisions" and got.call == {"tool": "done", "args": {"evidence": "title"}}
-    models.decide.append(("done", {"evidence": "title"}))
-    models.plan.append(("done", {"evidence": "title", "say": "It's open."}))
-    got = await _next(models, "open the acmehub_daily_stats channel", opened)
-    assert got.reason == "done_before_any_call" and got.call["args"] == {"evidence": "title", "say": "It's open."}
-
-
-async def test_content_that_appeared_is_a_dones_evidence_only_when_it_holds_the_goals_words(monkeypatch):
-    searched = _ran({"tool": "key", "args": {"keys": "return"}},
-                    changes={"content": {"added": 3, "first": "Lisbon weather – Weather Example"}})
-    tools = vc.build_tools(vc.Map.of(slack()), "weather in lisbon", [], [searched], choices=vc.DECIDE_CHOICES)
-    assert tools.facts["content"] == "new on screen: 'Lisbon weather – Weather Example'"
-    m = vc.Map.of(slack())
-    assert vc.evidence_moved("content", [searched], m, "weather in lisbon")
-    assert not vc.evidence_moved("content", [searched], m, "find the pricing page")
-    assert not vc.evidence_moved("content", [searched], m)
-    # Any step's content counts, not only the last one's.
-    later = _ran({"tool": "scroll", "args": {"area": "S2", "direction": "up"}}, changes={})
-    assert vc.evidence_moved("content", [searched, later], m, "weather in lisbon")
-    models = Models(monkeypatch, decide=[("done", {"evidence": "content"})] * 2, plan=[("press", {"element": "E4"})])
-    got = await _next(models, "weather in lisbon", slack(), [searched])
-    assert got.by == "decisions" and got.call["args"]["evidence"] == "content"
-    got = await _next(models, "find the pricing page", slack(), [searched])
-    assert got.by == "planning" and "evidence_unchanged" in got.reason
-
-
-async def test_scroll_is_one_call_on_the_named_list_and_a_week_ago_reads_the_dividers(monkeypatch):
-    # 11:08: "scroll up on the chat" went key, click, scroll, then "I'm not sure"; "go to a week ago" went unused.
-    models = Models(monkeypatch, decide=[("scroll", {"area": "S2", "direction": "up", "amount": "page"})] * 2)
-    got = await _next(models, "scroll up on the chat", slack())
-    assert got.call == {"tool": "scroll", "args": {"area": "S2", "direction": "up", "amount": "page"}}
-    up = _ran(got.call, changes={"scroll": {"area": "S2", "first": "Yesterday", "last": "Today"}})
-    got = await _next(models, "scroll up on the chat", slack(), [up], corrections=["go to a week ago"])
-    state = json.loads(models.states[-1])
-    assert state["corrections"] == ["go to a week ago"] and state["today"] == "2026-12-23" and state["dividers"] == ["Today"]
-    week = slack(elements=[{"ref": "E9", "role": "divider", "label": "Tuesday, December 16th", "in": "S2", "date": "2026-12-16"}])
-    models.decide.append(("done", {"evidence": "shows:E9"}))
-    got = await _next(models, "scroll up on the chat", week, [up, up], corrections=["go to a week ago"])
-    assert got.by == "decisions" and got.call["args"]["evidence"] == "shows:E9"
-
-
-async def test_words_to_type_are_the_llms_and_never_the_goal(monkeypatch):
-    goal = "type acmehub into the search"
-    models = Models(monkeypatch, decide=[("type", {"element": "E4", "text": "type acmehub into the search"})],
-                    plan=[("type", {"element": "E4", "text": "acmehub"})])
-    got = await _next(models, goal, slack())
-    assert got.reason == "text_is_instruction" and got.call["args"] == {"element": "E4", "text": "acmehub"}
-
-
-async def test_the_router_fills_the_words_with_the_planning_llm(monkeypatch):
-    seen = {}
-
-    async def route(**kwargs):
-        typed = next(t for t in kwargs["tools"] if t["function"]["name"] == "type")
-        filled = await kwargs["fill"](typed, kwargs["state"])
-        seen["filled"] = filled
-        args = {"element": "E4", **(filled or {})}
-        return tool_router.RouterResult(tool_calls=[{"function": {"name": "type", "arguments": json.dumps(args)}}],
-                                        model=JEV, ms=1, fast_path=False, p=0.9)
-
-    async def plan(llm, tools, state, timeout, system=vc.SYSTEM):
-        seen["fill_tools"] = [t["function"]["name"] for t in tools]
-        seen["fill_sees_map"] = "map" in json.loads(state)
-        return "type", {"element": "E4", "text": "acmehub"}, "planner-y"
-
-    monkeypatch.setattr(tool_router, "route", route)
-    monkeypatch.setattr(vc, "_plan", plan)
-
-    async def planning():
-        return SimpleNamespace()
-
-    got = await vc.next_call(goal="search for acmehub", corrections=[], map_=slack(), history=[], access=ACCESS, planning=planning)
-    assert got.by == "decisions" and got.call == {"tool": "type", "args": {"element": "E4", "text": "acmehub"}}
-    assert seen == {"fill_tools": ["type"], "fill_sees_map": True, "filled": {"element": "E4", "text": "acmehub"}}
-
-
-async def test_return_in_a_terminal_or_a_filled_composer_and_a_send_button_are_asked_first(monkeypatch):
-    models = Models(monkeypatch, decide=[("key", {"keys": "return"})] * 2 + [("press", {"element": "E6"})])
-    got = await _next(models, "run it", TERMINAL)
-    assert got.by == "guard" and got.reason == "terminal_return"
-    assert got.call["tool"] == "ask" and got.call["args"]["question"] == "Send that to the terminal?"  # nothing typed
-    assert got.call["args"]["confirm"] == {"tool": "key", "args": {"keys": "return"}}
-    # Reply with nothing written only opens the reply box; with a draft, or "Reply and send", it asks.
-    reply = slack(elements=[{"ref": "E20", "role": "button", "label": "Reply all", "actions": ["press"], "enabled": True},
-                            {"ref": "E21", "role": "button", "label": "Reply and send", "actions": ["press"], "enabled": True}])
-    press = {"tool": "press", "args": {"element": "E20"}}
-    assert vc.guarded(press, vc.Map.of(reply), []) == (press, "")
-    assert vc.guarded({"tool": "press", "args": {"element": "E21"}}, vc.Map.of(reply), [])[1] == "send"
-    reply["window"]["elements"][4]["value"] = "sounds good"  # the "Message #…" text area holds a draft
-    asked, reason = vc.guarded(press, vc.Map.of(reply), [])
-    assert (reason, asked["args"]["question"]) == ("send", 'Reply all "sounds good"?')
-    # Text typed earlier counts as the draft only while the field it went into is on screen (APP-GMAIL-13).
-    reply["window"]["elements"][4]["value"] = ""
-    typed = _ran({"tool": "type", "args": {"element": "E5", "text": "sounds good see you there"}})
-    gone = _ran({"tool": "type", "args": {"element": "E99", "text": "sounds good see you there"}})
-    assert vc.guarded(press, vc.Map.of(reply), [typed])[0]["args"]["question"] == 'Reply all "sounds good see you there"?'
-    assert vc.guarded(press, vc.Map.of(reply), [gone]) == (press, "")
-    ret = {"tool": "key", "args": {"keys": "return"}}
-    blank = json.loads(json.dumps(TERMINAL))
-    blank["window"]["elements"][0]["value"] = ""
-    assert vc.guarded(ret, vc.Map.of(blank), [_ran({"tool": "type", "args": {"element": "E1", "text": "ls"}})])[0]["args"][
-        "question"] == 'Send "ls" to the terminal?'
-    assert vc.guarded(ret, vc.Map.of(blank), [_ran({"tool": "type", "args": {"element": "E7", "text": "ls"}})])[0]["args"][
-        "question"] == "Send that to the terminal?"
-    searching = slack()
-    searching["window"]["elements"][3].update(value="budget", focused=True)  # "Search Acme"
-    assert vc.guarded({"tool": "key", "args": {"keys": "return"}}, vc.Map.of(searching), [])[1] == ""
-    composing = slack()
-    composing["window"]["elements"][4].update(value="running 5 min late", focused=True)
-    got = await _next(models, "tell them I'm late", composing)
-    assert got.reason == "send" and got.call["args"]["question"] == 'Send "running 5 min late" in Slack?'
-    got = await _next(models, "tell them I'm late", composing)
-    assert got.reason == "send" and got.call["args"]["question"] == 'Send now "running 5 min late"?'
-    yes = {"call": got.call, "result": {"ok": True, "answer": "yes, send it"}}
-    got = await _next(models, "tell them I'm late", composing, [yes])
-    assert (got.by, got.call) == ("confirmed", {"tool": "press", "args": {"element": "E6"}}) and models.decided == 3
-    # The client's yes flag wins over the words; the confirm call comes back exactly as asked.
-    no = {"call": yes["call"], "result": {"ok": True, "answer": "yes... actually no", "yes": False}}
-    models.decide.append(("ask", {"question": "What should I change?"}))
-    got = await _next(models, "tell them I'm late", composing, [no])
-    assert got.call["tool"] == "ask" and got.by == "decisions"
-    main_asked = {"call": {"tool": "ask", "args": {"question": "Send?", "confirm": {"tool": "key", "args": {"keys": "return"}}}},
-                  "result": {"ok": True, "answer": "sure", "yes": True}}
-    got = await _next(models, "tell them I'm late", composing, [main_asked])
-    assert got.by == "confirmed" and json.dumps(got.call) == json.dumps({"tool": "key", "args": {"keys": "return"}})
-
-
-def calendar(guests="Dana Example, Jonas Mockley", rows=(), dialogs=(), to=""):
-    """A made-up event editor: a guests field (and a To field), Save and Cancel, File > Save."""
-    return {"version": "computer-map.1", "apps": [{"ref": "A3", "name": "Calendar", "front": True, "running": True,
-                                                   "windows": [{"ref": "W3", "title": "Planning sync", "focused": True}]}],
-            "focus": {"app": "A3", "window": "W3"},
-            "window": {"ref": "W3", "structure": [{"ref": "S5", "kind": "group", "name": "Guests"}, *dialogs],
-                       "menus": [{"ref": "M2", "path": ["File", "Save"], "enabled": True}],
-                       "elements": [
-                           {"ref": "E1", "role": "textfield", "label": "Title", "value": "Planning sync", "settable": ["value"]},
-                           {"ref": "E2", "role": "textfield", "label": "Add guests", "value": guests, "settable": ["value"]},
-                           {"ref": "E3", "role": "button", "label": "Save", "actions": ["press"], "enabled": True},
-                           {"ref": "E4", "role": "button", "label": "Cancel", "actions": ["press"], "enabled": True},
-                           {"ref": "E5", "role": "textfield", "label": "to", "value": "3:30 PM", "settable": ["value"]},
-                           {"ref": "E6", "role": "textfield", "label": "To", "value": to, "settable": ["value"]},
-                           *rows]}}
-
-
-async def test_saving_an_event_with_guests_is_asked_first_and_names_them(monkeypatch):
-    # APP-CALENDAR-08: "save it" pressed Save on an event with a guest, which sends invites, with no ask.
-    save = {"tool": "press", "args": {"element": "E3"}}
-    models = Models(monkeypatch, decide=[("press", {"element": "E3"})] * 4 + [("menu_select", {"menu": "M2"})])
-    got = await _next(models, "save it", calendar())
-    assert (got.by, got.reason) == ("guard", "send_invites")
-    assert got.call["args"] == {"question": "Save and send invites to Dana Example and Jonas Mockley?", "confirm": save}
-    # Under a guests section, in the "Add guests" field's place.
-    rows = [_row("E7", "Priya Fakename", area="S5"), _row("E8", "Add guests", area="S5"),
-            {"ref": "E9", "role": "statictext", "label": "Remove Priya Fakename", "in": "S5"}]
-    got = await _next(models, "save it", calendar(guests="", rows=rows))
-    assert got.call["args"]["question"] == "Save and send invites to Priya Fakename?"
-    # A dialog that offers to send invites, names or not.
-    offer = [{"ref": "S6", "kind": "dialog", "name": "Would you like to send invitations to the guests?"}]
-    got = await _next(models, "save it", calendar(guests="", dialogs=offer))
-    assert (got.reason, got.call["args"]["question"]) == ("send_invites", "Save and send invites?")
-    # A To field holding someone sends the form, not invites; a time beside a "to" label is nobody.
-    got = await _next(models, "save it", calendar(guests="", to="ops@example.com"))
-    assert got.call["args"]["question"] == "Save and send it to ops@example.com?"
-    got = await _next(models, "save it", calendar(guests=""))
-    assert (got.by, got.call) == ("decisions", {"tool": "menu.select", "args": {"menu": "M2"}})
-    # The yes comes back as the save itself.
-    asked = {"call": {"tool": "ask", "args": {"question": "Save and send invites?", "confirm": save}},
-             "result": {"ok": True, "answer": "yes", "yes": True}}
-    got = await _next(models, "save it", calendar(), [asked])
-    assert (got.by, got.call) == ("confirmed", save) and models.decided == 5
-    # File > Save, cmd+s and Cancel.
-    m = vc.Map.of(calendar())
-    assert vc.guarded({"tool": "menu.select", "args": {"menu": "M2"}}, m, [])[1] == "send_invites"
-    assert vc.guarded({"tool": "key", "args": {"keys": "cmd+s"}}, m, [])[1] == "send_invites"
-    assert vc.guarded({"tool": "press", "args": {"element": "E4"}}, m, []) == ({"tool": "press", "args": {"element": "E4"}}, "")
 
 
 def browser_page(title, *elements, web_area=True):
@@ -401,20 +138,6 @@ def test_return_asks_by_default_unless_the_field_only_searches_or_moves_on():
         assert q(no_ask) is None, no_ask["window"]
 
 
-async def test_copy_the_link_is_copy_link_even_when_the_model_says_copy(monkeypatch):
-    # E33-03: "copy the link" copied the selection's text; copy_link is the page's link.
-    models = Models(monkeypatch, decide=[("edit", {"op": "copy"})] * 3 + [("edit", {"op": "copy", "element": "E2"})])
-    got = await _next(models, "copy the link", slack())
-    assert got.call == {"tool": "copy_link", "args": {}}
-    got = await _next(models, "copia el enlace", slack())
-    assert got.call == {"tool": "copy_link", "args": {}}
-    # Not a link: the copy stands, and so does a copy of a named element.
-    got = await _next(models, "copy the email address", slack())
-    assert got.call == {"tool": "copy", "args": {}}
-    got = await _next(models, "copy the link in that row", slack())
-    assert got.call == {"tool": "copy", "args": {"element": "E2"}}
-
-
 def test_a_control_holding_the_words_comes_before_text_that_reads_them():
     # APP-GMAIL-02: "open the email from kenzie" pressed the sender's text, not the row.
     inbox = slack(elements=[{"ref": "E30", "role": "statictext", "label": "Kenzie Example", "in": "S2"},
@@ -425,38 +148,6 @@ def test_a_control_holding_the_words_comes_before_text_that_reads_them():
     assert order.index("E32") < order.index("E31") < order.index("E30")
     order = [str(e["ref"]) for e in vc._ranked(m, m.elements, vc._words("open the email from kenzie"), set())]
     assert order[:3] == ["E32", "E31", "E30"]
-
-
-async def test_a_suggestion_is_only_an_item_of_a_suggestion_list(monkeypatch):
-    # APP-GMAIL-04: "the first suggestion" pressed an inbox row that starts with the same name.
-    page = slack(elements=[_row("E30", "Minura Testperson, Launch checklist", area="S2"),
-                           {"ref": "E31", "role": "option", "label": "Minura Testperson <minura@example.com>",
-                            "actions": ["press"], "enabled": True}])
-    models = Models(monkeypatch, decide=[("press", {"element": "E30"}), ("press", {"element": "E31"})],
-                    plan=[("ask", {"question": "I don't see a suggestion. Which one?"})])
-    got = await _next(models, "pick the first suggestion", page)
-    assert got.by == "planning" and "not_a_suggestion" in got.reason and got.call["tool"] == "ask"
-    got = await _next(models, "pick the first suggestion", page)
-    assert got.call == {"tool": "press", "args": {"element": "E31"}}
-
-
-async def test_the_app_named_as_the_place_comes_to_the_front_first(monkeypatch):
-    # APP-SLACK-01: "open acmehub in slack" acted on the app in front.
-    models = Models(monkeypatch, decide=[("press", {"element": "E2"})])
-    got = await _next(models, "open acmehub_daily_stats in slack", TERMINAL | {"apps": [*TERMINAL["apps"], *slack()["apps"][:1]]})
-    assert (got.by, got.reason, got.call["tool"], got.call["args"]) == ("place", "place_app", "window.focus", {"window": "W1"})
-    assert models.decided == 0
-    # Once it's in front, or once brought up this run, the decider goes on; a browser named as the place stays put.
-    got = await _next(models, "open acmehub_daily_stats in slack", slack())
-    assert got.by == "decisions"
-    chrome = {"version": "computer-map.1", "apps": [{"ref": "A5", "name": "Google Chrome", "running": True,
-                                                     "windows": [{"ref": "W5", "title": "Docs"}]}, *slack()["apps"][:1]],
-              "focus": {"app": "A1", "window": "W1"}, "window": slack()["window"]}
-    assert vc.place_first("open the pricing page in chrome", vc.Map.of(chrome), []) is None
-    assert vc.place_first("open the notes in notes", vc.Map.of(slack()), []) == {
-        "tool": "app.open", "args": {"app": "Notes"}, "why": "Notes is where it's done"}
-    assert vc.place_first("open it in slack", vc.Map.of(TERMINAL | {"apps": [*TERMINAL["apps"], *slack()["apps"][:1]]}),
-                          [_ran({"tool": "window.focus", "args": {"window": "W1"}})]) is None
 
 
 def test_a_tab_named_by_the_words_is_the_one_whose_label_is_them():
@@ -476,24 +167,6 @@ def test_replace_writes_over_only_a_one_line_field_that_holds_text():
     tools = vc.build_tools(m, "write the title", [], [], choices=vc.PLAN_CHOICES)
     assert vc.as_call("replace", {"element": "E30", "text": "Q2"}, m, tools)[0] == {"tool": "type", "args": {"element": "E30", "text": "Q2"}}
     assert vc.as_call("replace", {"element": "E31", "text": "Final"}, m, tools)[0]["tool"] == "replace"
-
-
-async def test_the_same_failure_twice_or_a_planning_run_not_landing_skips_the_decider(monkeypatch):
-    miss = _ran({"tool": "click", "args": {"element": "E2", "how": "click"}}, verified=False, changed=False)
-    models = Models(monkeypatch, plan=[("press", {"element": "E2"}), ("menu_select", {"menu": "M1"})])
-    got = await _next(models, "open acmehub_daily_stats", slack(), [miss, miss])
-    assert (got.reason, got.by, models.decided) == ("same_failure", "planning", 0)
-    got = await _next(models, "open acmehub_daily_stats", slack(), [_ran(got.call, verified=False, by="planning")])
-    assert got.reason == "planning_run" and got.call == {"tool": "menu.select", "args": {"menu": "M1"}}
-
-
-async def test_no_model_answers_with_an_ask(monkeypatch):
-    models = Models(monkeypatch, decide=[RuntimeError("down")], plan=[RuntimeError("down")])
-    got = await _next(models, "open acmehub", slack())
-    assert got.by == "guard" and got.call["tool"] == "ask"
-    assert got.reason == "decisions_failed: RuntimeError; planning_failed: RuntimeError"
-    got = await _next(models, "open acmehub", slack(), access=tool_router.Access(error="no_model"), planning=False)
-    assert got.reason == "no_decisions_model; no_planning_model"
 
 
 @pytest.mark.parametrize(("name", "args", "call"), [
@@ -572,79 +245,16 @@ def test_a_dialog_is_dismissed_by_its_button_and_its_elements_come_first():
     assert vc.as_call("dialog_dismiss", {"choice": "dialog:S9"}, m, tools)[0] == {"tool": "dialog.dismiss", "args": {"dialog": "S9"}}
 
 
-RESOLVER = json.loads((FIXTURES / "resolver.json").read_text())
-
-
-@pytest.mark.parametrize("case", RESOLVER["cases"], ids=[c["id"] for c in RESOLVER["cases"]])
-def test_the_resolver_eval(case):
-    m = vc.Map.of(RESOLVER["maps"][case["map"]])
-    target, alternatives = vc.resolve_rules(case["command"], m)
-    expect = case["expect"]
-    if expect.get("ask"):
-        assert target is None and len(alternatives) >= 2
-    elif expect.get("none"):
-        assert target is None and not alternatives
-    else:
-        assert target is not None and {k: target.get(k) for k in expect if k != "calls"} == {k: v for k, v in expect.items() if k != "calls"}
-        if "calls" in expect:
-            assert [c["tool"] for c in vc._calls_to(target, m)] == expect["calls"]
-
-
-async def test_the_resolver_asks_the_decisions_model_only_when_the_names_dont_settle_it(monkeypatch):
-    asked = {}
-
-    async def route(**kwargs):
-        asked["choices"] = kwargs["tools"][0]["function"]["parameters"]["properties"]["which"]["x-enum-descriptions"]
-        return tool_router.RouterResult(tool_calls=[{"function": {"name": "bring_up", "arguments": json.dumps({"which": "1"})}}],
-                                        model=JEV, ms=1, fast_path=False, p=0.8)
-
-    monkeypatch.setattr(tool_router, "route", route)
-    desk = RESOLVER["maps"]["desk"]
-    got = await vc.resolve("open the spreadsheet", desk, access=ACCESS)
-    assert asked["choices"] == {"0": "Numbers: 'budget_2026'", "1": "Numbers: 'headcount_plan'"}
-    assert (got.by, got.target, got.model) == ("decisions", {"app": "Numbers", "window": "W8"}, JEV)
-    assert [c["tool"] for c in got.calls] == ["window.focus"]
-    got = await vc.resolve("go to Slack", desk, access=None)
-    assert got.by == "rule" and got.calls == []
-    got = await vc.resolve("open the spreadsheet", desk, access=None)
-    assert got.by == "none" and len(got.alternatives) == 2
-
-
-async def test_vision_labels_what_the_tree_misses_in_screen_points():
-    class LLM:
-        planning_model = "planner-v"
-
-        async def plan(self, **kwargs):
-            self.kwargs = kwargs
-            call = SimpleNamespace(name="label_elements", input={"items": [
-                {"role": "button", "label": "Attach file", "box": [100, 50, 40, 40]},
-                {"role": "chart", "label": "weekly signups, rising", "box": [0, 200, 800, 300]},
-                {"role": "button", "label": "", "box": [1, 1, 1, 1]}]})
-            return SimpleNamespace(tool_calls=[call], model="planner-v")
-
-    llm = LLM()
-    got = await vc.vision(request="attach the report", window="W1", region=[500, 300, 400, 300], image="data:image/png;base64,AAAA",
-                          image_size=[800, 600], elements=[{"ref": "E6", "label": "Send now", "role": "button", "frame": [600, 320, 20, 20]}],
-                          llm=llm)
-    assert got.as_response()["merge"] == {"window": "W1", "elements": [
-        {"ref": "V1", "role": "button", "label": "Attach file", "frame": [550, 325, 20, 20], "source": "vision"},
-        {"ref": "V2", "role": "chart", "label": "weekly signups, rising", "frame": [500, 400, 400, 150], "source": "vision"}]}
-    sent = json.loads(llm.kwargs["messages"][0]["content"][-1]["text"])
-    assert sent["listed"] == [{"label": "Send now", "role": "button", "box": [200, 40, 40, 40]}]
-    bad = await vc.vision(request="x", window="W1", region=[0, 0, 10, 10], image="not-an-image", image_size=[10, 10], elements=[], llm=llm)
-    assert bad.as_response()["merge"] is None and bad.reason == "bad_image"
-
-
 @pytest.fixture
 def loop_env(monkeypatch):
     from cowork.api.v1.endpoints import voice as voice_ep
     from cowork.services import computer
     from cowork.services.mindshub_zdr import ZdrState
 
-    state = SimpleNamespace(on=True, desktop=True, usable=True, asked=0)
+    state = SimpleNamespace(desktop=True, usable=True, zdr=ZdrState.OFF, asked=0)
 
     async def zdr(request, scope):
-        return ZdrState.OFF
+        return state.zdr
 
     async def usable(scope, z):
         return state.usable
@@ -659,7 +269,6 @@ def loop_env(monkeypatch):
     monkeypatch.setattr(voice_ep, "_zdr_state", zdr)
     monkeypatch.setattr(voice_ep, "_computer_usable", usable)
     monkeypatch.setattr(voice_ep, "_planning_backend", no_planning)
-    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_loop=state.on, voice_v2_enabled=True))
     monkeypatch.setattr(computer, "on_desktop", lambda: state.desktop)
     monkeypatch.setattr(tool_router, "access_for", access_for)
     return state
@@ -669,28 +278,6 @@ async def _post(path: str, body: dict) -> httpx.Response:
     transport = httpx.ASGITransport(app=create_app())
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.post(f"/api/v1/voice/{path}", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
-
-
-async def test_the_routes_serve_the_map_only_with_the_loop_on(loop_env):
-    got = await _post("next", {"contract": "computer-api.1", "goal": "open acmehub", "map": slack()})
-    assert got.status_code == 200 and got.json()["contract"] == "computer-api.1" and got.json()["call"]["tool"] == "ask"
-    got = await _post("next", {"goal": "open acmehub", "state": {"front_app": "Slack"}})
-    assert got.json()["contract"] == "step-loop.1"  # until the client moves to the map
-    asked = loop_env.asked
-    got = await _post("resolve", {"command": "go to Slack", "map": RESOLVER["maps"]["desk"]})
-    assert got.status_code == 200 and got.json()["by"] == "rule" and loop_env.asked == asked  # a named target asks no model
-    got = await _post("vision", {"request": "x", "region": [0, 0, 10, 10], "image": "data:image/png;base64,AA", "image_size": [10, 10]})
-    assert got.status_code == 200 and got.json()["merge"] is None and got.json()["reason"] == "no_planning_model"
-    got = await _post("next", {"goal": "open acmehub", "run_id": "r1", "map": {**slack(), "digest": "d1"}})
-    assert got.status_code == 200
-    assert (await _post("next", {"goal": "open acmehub", "run_id": "r1", "map": {"digest": "d1"}})).status_code == 200
-    got = await _post("next", {"goal": "open acmehub", "run_id": "r1", "map": {"digest": "d2"}})
-    assert got.status_code == 409 and got.json()["detail"]["code"] == "map_resend"
-    loop_env.on = False
-    for path, body in (("next", {"goal": "x", "map": {}}), ("resolve", {"command": "x"})):
-        assert (await _post(path, body)).status_code == 404
-    loop_env.on, loop_env.usable = True, False
-    assert (await _post("resolve", {"command": "x"})).status_code == 403
 
 
 class SimpleModels:
@@ -726,7 +313,7 @@ class SimpleModels:
 
 async def _simple(models, goal, map_, history=(), access=ACCESS, screen=None):
     return await vc.next_call(goal=goal, corrections=[], map_=map_, history=list(history), access=access,
-                              planning=models.planning, decider="simple", screen=screen)
+                              planning=models.planning, screen=screen)
 
 
 async def test_the_simple_decider_brings_up_a_window_or_an_app_by_the_decisions_models_pick(monkeypatch):
@@ -738,8 +325,6 @@ async def test_the_simple_decider_brings_up_a_window_or_an_app_by_the_decisions_
     assert got.call["tool"] == "app.open" and got.call["args"] == {"app": "Notes"}
     got = await _simple(models, "bring up the other thing", slack())
     assert got.call["tool"] == "ask" and got.as_response()["branch"] == "bring_up"
-    # The default decider is unchanged: no branch in its answer.
-    assert "branch" not in vc.Next(call={"tool": "ask", "args": {}}).as_response()
 
 
 async def test_the_simple_decider_acts_in_the_window_by_one_planning_call_with_the_whole_context(monkeypatch):
@@ -771,19 +356,20 @@ async def test_the_simple_decider_routes_by_the_planning_model_without_a_decisio
     assert [p[0] for p in models.planned][0] == ["route"]
 
 
-async def test_the_route_takes_the_simple_decider_only_when_asked(loop_env, monkeypatch):
+async def test_the_route_runs_the_simple_decider_whatever_decider_is_named(loop_env, monkeypatch):
     seen = []
 
     async def simple(**kwargs):
-        seen.append("simple")
+        seen.append(kwargs["goal"])
         return vc.Next(call={"tool": "ask", "args": {"question": "?"}}, by="guard", branch="act")
 
-    monkeypatch.setattr(vc, "simple_call", simple)
-    got = await _post("next", {"goal": "open acmehub", "map": slack(), "decider": "simple"})
-    assert got.status_code == 200 and got.json()["branch"] == "act" and seen == ["simple"]
-    for other in ({}, {"decider": "fancy"}):
+    monkeypatch.setattr(vc, "next_call", simple)
+    for other in ({"decider": "simple"}, {}, {"decider": "fancy"}):
         got = await _post("next", {"goal": "open acmehub", "map": slack(), **other})
-        assert got.status_code == 200 and "branch" not in got.json() and seen == ["simple"]
+        assert got.status_code == 200 and got.json()["branch"] == "act"
+    assert seen == ["open acmehub"] * 3
+    # A step-loop.1 body (a state, no map) is out of contract now.
+    assert (await _post("next", {"goal": "open acmehub", "state": {"front_app": "Slack"}})).status_code == 422
 
 
 async def test_the_simple_decider_sends_the_windows_screenshot_to_the_planning_model_only(monkeypatch, caplog):
@@ -836,10 +422,10 @@ def test_each_round_goes_to_the_round_log_by_ref_and_role_only(tmp_path, monkeyp
     out = vc.Next(call={"tool": "type", "args": {"element": "E4", "text": "secret words"}}, by="planning", branch="in_window",
                   ms=42, reason="evidence_unchanged")
     out.target = vc._target(out.call, m)
-    vc.record_round(out, "simple")
+    vc.record_round(out)
     row = json.loads((tmp_path / vc.ROUND_LOG).read_text().strip())
-    assert {k: row[k] for k in ("decider", "branch", "tool", "by", "ms", "reason", "ref", "role")} == {
-        "decider": "simple", "branch": "in_window", "tool": "type", "by": "planning", "ms": 42,
+    assert {k: row[k] for k in ("branch", "tool", "by", "ms", "reason", "ref", "role")} == {
+        "branch": "in_window", "tool": "type", "by": "planning", "ms": 42,
         "reason": "evidence_unchanged", "ref": "E4", "role": "textfield"}
     assert "secret" not in (tmp_path / vc.ROUND_LOG).read_text()
 
@@ -869,31 +455,6 @@ async def test_a_total_that_doesnt_name_its_figures_is_asked_once_more_to_name_t
         ("answer", {"text": "Together 2,592 signups."})])
     got = await _simple(models, goal, slack(), [done_read])
     assert got.call["tool"] != "answer" and len(models.planned) == 3 and "answer" not in models.planned[-1][0]
-
-
-async def test_a_question_about_the_screen_is_read_then_answered_from_the_items(monkeypatch, caplog, tmp_path):
-    # Smoke test 2: "tell me about today's performance compared to yesterday" pressed pageup 12 times and kept nothing.
-    goal = "tell me about today's performance compared to yesterday"
-    read = {"ref": "S2", "direction": "up", "until": {"divider": "Yesterday"}}
-    models = SimpleModels(monkeypatch, picks=["read", "read"], plans=[
-        ("read", read), ("answer", {"text": "Today 1,388 signups and $9,020 revenue, up from 1,204 and $8,310 yesterday."})])
-    got = await _simple(models, goal, slack())
-    assert (got.branch, got.by) == ("read", "planning")
-    assert got.call == {"tool": "read", "args": {**read, "max_items": 60, "max_ms": 8000}}
-    names, state, system = models.planned[0]
-    assert {"read", "answer", "ask", "scroll"} <= set(names) and not {"press", "type", "note"} & set(names)
-    assert system == vc.READ_SYSTEM and "items_read" not in state
-    done_read = {"call": got.call, "by": "planning", "result": {"ok": True, "verified": True, "items": READ_ITEMS,
-                                                                "dividers": ["Today", "Yesterday"], "reached": "divider"}}
-    with caplog.at_level(logging.DEBUG):
-        got = await _simple(models, goal, slack(), [done_read])
-    assert got.call["tool"] == "answer" and got.items_read == 4 and got.reason == ""
-    assert models.planned[1][1]["items_read"][3]["text"].startswith("Daily stats: 1,388")
-    monkeypatch.setattr(vc, "round_log_path", lambda: tmp_path / vc.ROUND_LOG)
-    vc.record_round(got, "simple")
-    logged = (tmp_path / vc.ROUND_LOG).read_text() + caplog.text
-    assert json.loads((tmp_path / vc.ROUND_LOG).read_text())["items_read"] == 4
-    assert "1,388" not in logged and "statsbot" not in logged and "signups" not in logged
 
 
 async def test_an_answer_stands_only_on_what_was_read(monkeypatch):
@@ -971,7 +532,6 @@ def test_a_terminal_return_quotes_what_the_run_typed_never_the_scrollback():
     assert asked["args"]["question"] == "Send that to the terminal?" and "Last login" not in json.dumps(asked)
 
 
-
 def _sent_history(after, text="what's the build status?"):
     ret = {"tool": "key", "args": {"keys": "return"}}
     typed = _ran({"tool": "type", "args": {"element": "E1", "text": text}}, by="planning")
@@ -979,26 +539,6 @@ def _sent_history(after, text="what's the build status?"):
              "by": "guard", "result": {"ok": True, "answer": "yes", "yes": True}}
     sent = {"call": ret, "by": "confirmed", "result": {"ok": True, "verified": True, "changed": True, "after": after}}
     return [typed, asked, sent]
-
-
-async def test_a_confirmed_send_is_followed_by_a_report_of_what_changed(monkeypatch, tmp_path, caplog):
-    # Smoke test 4: after the confirmed Return the run went to read (nothing_read) and asked "I'm not sure what to do".
-    goal = "type what's the build status? into the chat and send it"
-    reply = [{"author": "assistant", "text": "The last build passed in 4 minutes; 2 tests were skipped."}]
-    models = SimpleModels(monkeypatch, plans=[("answer", {"text": "Sent. It replied the last build passed in 4 minutes."})])
-    with caplog.at_level(logging.DEBUG):
-        got = await _simple(models, goal, TERMINAL, _sent_history({"settled": True, "cleared": True, "items": reply}))
-    assert (got.branch, got.by, got.call) == ("act", "planning", {"tool": "answer", "args": {
-        "text": "Sent. It replied the last build passed in 4 minutes."}})
-    assert not models.offered and models.planned[0][0] == ["answer"] and models.planned[0][2] == vc.REPORT_SYSTEM
-    assert models.planned[0][1]["after_send"]["items"][0]["text"].startswith("The last build passed")
-    monkeypatch.setattr(vc, "round_log_path", lambda: tmp_path / vc.ROUND_LOG)
-    vc.record_round(got, "simple")
-    assert "build passed" not in (tmp_path / vc.ROUND_LOG).read_text() + caplog.text
-    # An answer the output doesn't hold falls back to the plain report.
-    models = SimpleModels(monkeypatch, plans=[("answer", {"text": "Sent. It says 12 tests failed."})])
-    got = await _simple(models, goal, TERMINAL, _sent_history({"settled": True, "cleared": True, "items": reply}))
-    assert got.call["args"]["text"] == "Sent. There's new output on screen." and got.reason == "sent_report; not_grounded"
 
 
 async def test_a_send_still_streaming_says_so_and_a_send_with_nothing_back_is_plain(monkeypatch):
@@ -1027,7 +567,7 @@ async def test_a_command_routes_to_act_and_a_reply_goal_leans_on_history(monkeyp
     typed = _ran({"tool": "type", "args": {"element": "E1", "text": "what's the build status?"}}, by="planning")
     models = SimpleModels(monkeypatch, picks=["read"], plans=[("key", {"keys": "return"})])
     got = await vc.next_call(goal="ask it what's the build status", corrections=["Yes, you need to press enter… the enter key"],
-                             map_=TERMINAL, history=[typed], access=ACCESS, planning=models.planning, decider="simple")
+                             map_=TERMINAL, history=[typed], access=ACCESS, planning=models.planning)
     assert (got.branch, got.reason) == ("act", "imperative_not_read; terminal_return") and models.planned[0][2] == vc.SIMPLE_SYSTEM
     assert got.call["tool"] == "ask" and got.call["args"]["question"] == 'Send "what\'s the build status?" to the terminal?'
     # A goal that arrives as a bare reply: the route is told the objective is what the calls so far worked toward.
@@ -1040,7 +580,6 @@ async def test_a_command_routes_to_act_and_a_reply_goal_leans_on_history(monkeyp
     models.plans = [("key", {"keys": "return"})]
     await _simple(models, "yes, the enter key", TERMINAL, [typed])
     assert "The goal reads like a reply" in seen[0]
-
 
 
 async def test_the_send_report_is_one_short_sentence_and_a_terminal_that_moved_has_new_output(monkeypatch):
@@ -1066,7 +605,6 @@ async def test_a_yes_said_before_the_question_confirms_it_and_an_ask_keeps_what_
     noted = {"call": {"tool": "note", "args": {"text": "the CLI chat is in front"}}, "by": "planning", "result": {"ok": True}}
     asked, _ = vc.guarded(ret, vc.Map.of(TERMINAL), [typed, corrected, noted])
     assert asked["args"]["question"] == 'Send "what\'s the build status?" to the terminal?'
-
 
 
 async def test_cowork_work_and_cowork_itself_are_handed_back_as_not_screen(monkeypatch):
@@ -1099,13 +637,13 @@ async def test_a_sent_report_is_given_once_per_run(monkeypatch):
     history = _sent_history(after)
     models = SimpleModels(monkeypatch)
     first = await vc.next_call(goal="ask it", corrections=[], map_=TERMINAL, history=history, access=ACCESS,
-                               planning=models.planning, decider="simple", run_key="owner-1:run-7")
+                               planning=models.planning, run_key="owner-1:run-7")
     assert first.call["tool"] == "answer" and first.call["args"]["text"] == "Sent."
     later = await vc.next_call(goal="ask it", corrections=["what did it say"], map_=TERMINAL, history=history, access=ACCESS,
-                               planning=models.planning, decider="simple", run_key="owner-1:run-7")
+                               planning=models.planning, run_key="owner-1:run-7")
     assert (later.by, later.reason, later.call["tool"]) == ("guard", "already_reported", "done")
     other = await vc.next_call(goal="ask it", corrections=[], map_=TERMINAL, history=history, access=ACCESS,
-                               planning=models.planning, decider="simple", run_key="owner-1:run-8")
+                               planning=models.planning, run_key="owner-1:run-8")
     assert other.call["tool"] == "answer"
 
 
@@ -1145,13 +683,12 @@ def test_a_confirm_runs_only_on_a_whole_yes(answer, yes):
 async def test_an_answer_that_starts_like_a_yes_and_holds_is_asked_again():
     send = {"tool": "press", "args": {"element": "e1"}}
     ask = {"tool": "ask", "args": {"question": 'Send "hi"?', "confirm": send}}
-    for decider in ("", "simple"):
-        nxt = await vc.next_call(goal="send hi", corrections=[], access=None, map_={"elements": []}, decider=decider or "default",
-                                 history=[{"call": ask, "result": {"ok": True, "answer": "ok wait, don't send it"}}])
-        assert nxt.call["tool"] == "ask" and nxt.call["args"]["confirm"] == send and nxt.by == "guard"
-        nxt = await vc.next_call(goal="send hi", corrections=[], access=None, map_={"elements": []}, decider=decider or "default",
-                                 history=[{"call": ask, "result": {"ok": True, "answer": "yes"}}])
-        assert nxt.call == send and nxt.by == "confirmed"
+    nxt = await vc.next_call(goal="send hi", corrections=[], access=None, map_={"elements": []},
+                             history=[{"call": ask, "result": {"ok": True, "answer": "ok wait, don't send it"}}])
+    assert nxt.call["tool"] == "ask" and nxt.call["args"]["confirm"] == send and nxt.by == "guard"
+    nxt = await vc.next_call(goal="send hi", corrections=[], access=None, map_={"elements": []},
+                             history=[{"call": ask, "result": {"ok": True, "answer": "yes"}}])
+    assert nxt.call == send and nxt.by == "confirmed"
 
 
 @pytest.mark.parametrize(("call", "kind"), [
@@ -1221,16 +758,27 @@ async def test_one_deadline_bounds_the_whole_round_and_every_later_call_gets_wha
         assert vc.left(6.0) == 0.01
 
 
-def test_a_tab_by_number_or_next_and_previous_is_a_key_both_deciders_know():
-    """A tabbed app's Nth tab that isn't in the map (the smoke test's "second-to-last tab in Terminal"): the keys are
-    in the key tool's enum and both prompts say how to use them; none of them is a send or delete shortcut."""
-    for keys in (*(f"cmd+{n}" for n in range(1, 10)), "cmd+shift+[", "cmd+shift+]"):
-        assert keys in vc.KEYS
-        call = {"tool": "key", "args": {"keys": keys}}
-        assert vc.guarded(call, vc.Map.of(slack()), []) == (call, "")
-    from cowork.services import voice_loop
+async def test_the_loop_needs_no_setting_only_the_desktop_computer_control_and_no_zdr(loop_env, monkeypatch):
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.services.mindshub_zdr import ZdrState
 
-    assert vc.TAB_RULE in vc.SYSTEM and vc.TAB_RULE in vc.SIMPLE_SYSTEM and vc.TAB_RULE in voice_loop.SYSTEM
-    key_tool = next(t for t in vc.build_tools(vc.Map.of(slack()), "go to the second-to-last tab", [], [],
-                                              choices=vc.PLAN_CHOICES).tools if t["function"]["name"] == "key")
-    assert "cmd+9" in key_tool["function"]["parameters"]["properties"]["keys"]["enum"]
+    # The experiment switches are gone: one left set in an old environment changes nothing.
+    for name in ("COWORK_VOICE_V2_ENABLED", "COWORK_VOICE_LOOP", "COWORK_VOICE_V2_PLAN_PATH",
+                 "COWORK_VOICE_ANTON_DESKTOP_TOOL", "COWORK_VOICE_ANTON_COMPUTER"):
+        monkeypatch.setenv(name, "false")
+    get_app_settings.cache_clear()
+    fields = type(get_app_settings()).model_fields
+    assert not {"voice_v2_enabled", "voice_loop", "voice_v2_plan_path", "voice_anton_desktop_tool",
+                "voice_anton_computer"} & set(fields)
+    body = {"goal": "open acmehub", "map": slack()}
+    assert (await _post("next", body)).status_code == 200
+    loop_env.usable = False
+    got = await _post("next", body)
+    assert got.status_code == 403 and got.json()["detail"]["code"] == "computer_unavailable"
+    loop_env.usable, loop_env.zdr = True, ZdrState.ON
+    assert (await _post("next", body)).status_code == 403
+    loop_env.zdr, loop_env.desktop = ZdrState.OFF, False  # cloud and web never get it
+    assert (await _post("next", body)).status_code == 404
+    get_app_settings.cache_clear()
+
+

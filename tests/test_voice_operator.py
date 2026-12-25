@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
-from types import SimpleNamespace
 import re
+import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -1639,7 +1639,6 @@ async def test_look_at_screens_display_and_app_pass_through(inference, mac, no_s
     assert call["arguments"] == {"display": 2, "app": "Safari"}
 
 
-
 async def test_one_bad_value_from_another_app_never_fails_the_round(inference, mac, no_server_work):
     screen = {
         **VISIBLE,
@@ -1960,9 +1959,6 @@ async def test_nothing_earlier_is_read_while_memory_is_off(
     assert all("computer tasks that finished earlier, newest first" not in q["state"] for q in decisions_model.seen)
 
 
-# ── extract: the values a read found, for the act (ENG-5822) ────────────────
-
-
 async def _extract(body: dict) -> httpx.Response:
     transport = httpx.ASGITransport(app=create_app())
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
@@ -2033,6 +2029,9 @@ async def test_extract_without_a_credential_is_unavailable():
 async def test_extract_needs_computer_control(inference):
     answered = await _extract({"goal": "fill the form", "read": READ, "recent": []})
     assert answered.status_code == 403 and answered.json()["detail"]["code"] == "computer_unavailable"
+
+
+# ── extract: the values a read found, for the act (ENG-5822) ────────────────
 
 
 # ── the apps running now (ENG-5822) ─────────────────────────────────────────
@@ -2434,7 +2433,6 @@ def test_heard_lines_are_user_messages_the_denial_retry_reads():
     assert got["tool_calls"][0]["arguments"]["goal"] == "In Slack, find the channel acme hub daily stats"
 
 
-
 async def test_a_look_for_a_place_still_owed_opens_it(monkeypatch, inference, decisions_model, mac, no_server_work):
     from cowork.services import voice_screen
 
@@ -2636,7 +2634,6 @@ async def test_an_app_the_quick_move_already_brought_up_is_said_without_a_look(i
     assert len(inference.seen) >= 4
 
 
-
 async def test_only_desktop_v2_rounds_read_the_persons_connectors_and_turn_tiers_on(monkeypatch):
     """A round without the client's tier or cowork context (a released build) never waits on the connectors or
     gets the tiers; a current desktop client's round, with either, gets both."""
@@ -2802,3 +2799,17 @@ async def test_a_look_answers_within_its_one_bound_even_when_the_model_is_slow_t
     seen = await voice_screen.answer_from_frame(None, "what is this?", PICTURE, "")
     assert seen.error == "timeout" and time.monotonic() - started < 1.0
     assert voice_screen.VISION_OPEN_TIMEOUT_S < voice_screen.VISION_TIMEOUT_S < 15
+
+
+@pytest.mark.parametrize("caps", [["silent_after_task"], ["silent_after_task", operator.VOICE_LOOP]])
+async def test_only_a_client_running_the_voice_loop_gets_the_persons_own_words_as_the_goal(
+        inference, decisions_model, mac, no_server_work, caps):
+    """The voice loop reads the goal each turn and writes what to type itself, so a client that runs it (client cap
+    ``voice_loop``) gets the person's words verbatim; an older client gets the typed goal it runs as given."""
+    said = "can you search for acmehub daily stats in Slack"
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": "", "tool_calls": [
+        {"id": "x1", "type": "function", "function": {"name": "operate_computer", "arguments": json.dumps(
+            {"goal": "Search Slack", "app": "Slack", "inputs": {}})}}]}}]})
+    body = (await _ask(said, capabilities=["open_app"], client_caps=caps)).json()
+    [call] = body["tool_calls"]
+    assert (call["arguments"]["goal"] == said) is (operator.VOICE_LOOP in caps)
