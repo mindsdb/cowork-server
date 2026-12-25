@@ -1281,7 +1281,7 @@ async def _job_queued(*, r, job_stream: str, correlation_id: str) -> bool:
 
 
 async def _queued_after_a_failed_send(
-    *, r, job_stream: str, conversation_id: str, turn_id: int, correlation_id: str,
+    *, r, job: TurnJob, job_stream: str, turn_id: str | None,
 ) -> bool:
     """After a job XADD that failed without saying whether Redis applied it
     (a lost reply, or one slower than the socket timeout), whether the job is
@@ -1292,21 +1292,63 @@ async def _queued_after_a_failed_send(
     controller picks up later stops at its first check rather than run with
     nobody reading its replies. A resend would not be safe: the controller
     skips a repeated job only after its first run ended normally.
+
+    A job that is no turn's (``turn_id`` None) gets no flag here. Its sender
+    knows whether the job may be canceled (``agent_pods``).
     """
     try:
-        queued = await _job_queued(r=r, job_stream=job_stream, correlation_id=correlation_id)
+        queued = await _job_queued(r=r, job_stream=job_stream, correlation_id=job.correlation_id)
     except RedisError:
         queued = False
     logger.warning(
-        "A remote turn's job XADD failed without saying whether Redis applied it; read the job stream back.",
+        "A controller job's XADD failed without saying whether Redis applied it; read the job stream back.",
         extra={
-            "event": "remote_job_send_unconfirmed", "outcome": "queued" if queued else "canceled",
-            "conversation_id": conversation_id, "request_id": correlation_id,
+            "event": "remote_job_send_unconfirmed", "operation": job.op,
+            "outcome": "queued" if queued else "unconfirmed" if turn_id is None else "canceled",
+            "conversation_id": job.conversation_id, "request_id": job.correlation_id,
         },
     )
-    if not queued:
-        await stop_controller_turn(correlation_id, turn_id=str(turn_id), reason="job_send_unconfirmed")
+    if not queued and turn_id is not None:
+        await stop_controller_turn(job.correlation_id, turn_id=turn_id, reason="job_send_unconfirmed")
     return queued
+
+
+async def enqueue_job(*, r, job: TurnJob, jobs_stream: str, turn_id: str | None) -> str:
+    """Queue ``job`` for the controller, once, and return the entry of its reply stream to read after.
+
+    ``turn_id`` names the turn a turn's job runs, and is None for any other
+    job. Raises the ``RedisError`` of a send that the job stream doesn't show,
+    once a turn's cancel flag is written.
+    """
+    # Read replies from after the reply stream's newest entry as it is now,
+    # before the job is queued. The controller cannot answer a job that is not
+    # queued yet, so every reply to this job lands after that entry, and the
+    # earlier jobs' replies the stream still holds (until the conversation has
+    # been quiet for an hour) are never read.
+    tail = await r.xrevrange(job.reply_stream, count=1)
+    last_id = tail[0][0] if tail else "0-0"
+    # Registry first: a conversation whose stream exists but isn't registered would
+    # be invisible to the controller. The reverse is harmless, it prunes empty queues.
+    registry_key = f"{jobs_stream}:queues"
+    await r.sadd(registry_key, job.conversation_id)
+    job_stream = f"{jobs_stream}:{job.conversation_id}"
+    try:
+        # Sent at most once: an XADD resent after its reply was lost would
+        # queue the job twice, and the controller would run it twice.
+        with send_once():
+            await r.xadd(job_stream, {"payload": job.model_dump_json()})
+    except RedisError:
+        if not await _queued_after_a_failed_send(
+            r=r, job=job, job_stream=job_stream, turn_id=turn_id,
+        ):
+            raise
+    # Registered again: the controller retires a drained queue by deleting its
+    # stream and its registry entry in one script. One that ran between the
+    # SADD and the XADD above left this job in a new stream nobody reads. The
+    # new stream has no consumer group, so the script never retires it, and
+    # the controller creates the group when it next reads.
+    await r.sadd(registry_key, job.conversation_id)
+    return last_id
 
 
 def _remote_reset_at(*, code: str, value: object) -> str | None:
@@ -2029,34 +2071,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         project_id=workspace.project_id if workspace is not None else None,
         params=params,
     )
-    # Read replies from after the reply stream's newest entry as it is now,
-    # before the job is queued. The controller cannot answer a job that is not
-    # queued yet, so every reply to this turn lands after that entry, and the
-    # earlier turns' replies the stream still holds (until the conversation has
-    # been quiet for an hour) are never read.
-    tail = await r.xrevrange(reply_stream, count=1)
-    last_id = tail[0][0] if tail else "0-0"
-    # Registry first: a conversation whose stream exists but isn't registered would
-    # be invisible to the controller. The reverse is harmless, it prunes empty queues.
-    registry_key = f"{settings.jobs_stream}:queues"
-    await r.sadd(registry_key, conversation_id)
-    job_stream = f"{settings.jobs_stream}:{conversation_id}"
-    try:
-        # Sent at most once: an XADD resent after its reply was lost would
-        # queue the turn twice, and the controller would run it twice.
-        with send_once():
-            await r.xadd(job_stream, {"payload": job.model_dump_json()})
-    except RedisError:
-        if not await _queued_after_a_failed_send(
-            r=r, job_stream=job_stream, conversation_id=conversation_id, turn_id=turn_id, correlation_id=corr,
-        ):
-            raise
-    # Registered again: the controller retires a drained queue by deleting its
-    # stream and its registry entry in one script. One that ran between the
-    # SADD and the XADD above left this job in a new stream nobody reads. The
-    # new stream has no consumer group, so the script never retires it, and
-    # the controller creates the group when it next reads.
-    await r.sadd(registry_key, conversation_id)
+    last_id = await enqueue_job(r=r, job=job, jobs_stream=settings.jobs_stream, turn_id=str(turn_id))
     # Any replica can now find this turn: its turn_id to open the buffer, its
     # correlation_id to cancel it, its org to authorize the caller. Recorded
     # here rather than after the first buffer record, because this generator

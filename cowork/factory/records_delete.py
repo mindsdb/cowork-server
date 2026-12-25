@@ -357,6 +357,10 @@ KEPT_TABLES: Mapping[str, str] = MappingProxyType({
         "the branch folders the agent holds as their writer until its exit or End agent releases them, which hold "
         "no record of its work"
     ),
+    "factory_branch_volumes": (
+        "the cloud volumes of the work item's branches, with the ids that stop the pod a volume is mounted in, which "
+        "hold no record of the agent's work"
+    ),
 })
 
 #: A Codex thread id names its rollout file. Anything else is never put in a glob.

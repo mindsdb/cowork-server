@@ -1607,3 +1607,20 @@ def test_failed_codex_turn_preserves_reason_from_terminal_event_alone(tmp_path: 
     assert ("turn_completed", {
         "status": "completed", "outcome": "failed", "error": "Quota depleted",
     }) in client.events
+
+
+@pytest.mark.parametrize(("named", "kept_in"), [
+    ("{tmp}/pod-cache", "{tmp}/pod-cache/mindshub-code/check-caches"), (None, "{tmp}/root/coding/check-caches"),
+    ("relative", "{tmp}/root/coding/check-caches"),
+], ids=["a-pods-cache", "none", "no-absolute-path"])
+def test_the_checks_cache_below_the_folder_the_pod_names(tmp_path, monkeypatch, named, kept_in):
+    """The runtime's root in an agent's pod is the branch's volume, which its checks' downloads would fill."""
+    if named is None:
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_CACHE_HOME", named.format(tmp=tmp_path))
+
+    runtime = CodeOnlyRuntime(tmp_path / "root", Mock())
+
+    policy = runtime.workspaces.check_policy("project", PermissionMode.workspace, False)
+    assert policy.cache_root.parent == Path(kept_in.format(tmp=tmp_path))

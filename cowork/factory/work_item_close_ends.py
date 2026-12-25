@@ -34,6 +34,7 @@ from cowork.factory.dialect import json_type_of
 from cowork.factory.lifecycle_receipt import LifecycleReceipt, read_receipt, stored_receipt
 from cowork.factory.models import FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES
 
 #: How long after a close its Undo keeps the work item's folders and agents. The close answers that time as
 #: ``undo_until`` (``LifecycleResult``), and ``showUndo`` in cowork's
@@ -103,9 +104,6 @@ def _tab_open(*, session: Session, session_id: str, owner: str) -> bool:
 def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch_seq: int) -> OwedEnd | None:
     """The end the close of ``item`` owes ``session_id``'s launch ``launch_seq``, or None when it owes none: the
     agent ended, relaunched or left the item, or Undo reopened the item."""
-    # The senders the check asks import the End path, which imports this module.
-    from cowork.factory.agent_rest import agent_hold
-
     receipt = read_receipt(stored=item.lifecycle_receipt)
     record = session.get(FactorySessionRow, session_id)
     if item.state not in _CLOSED_STATES or receipt.closed_at is None or record is None:
@@ -113,29 +111,63 @@ def _owed(*, session: Session, item: FactoryWorkItemRow, session_id: str, launch
     row = SessionProjection.model_validate(record.projection)
     if row.launch_seq != launch_seq:
         return None
-    closed = receipt.closed_at
-    agent = ClosingAgent(session_id=session_id, work_item_id=item.id, launch_seq=launch_seq)
-    rested = receipt.finished.get(session_id) == launch_seq
     if (receipt.ends or {}).get(session_id) != launch_seq or row.state == "done" or (
             row.harness in HOSTED_HARNESSES
             and not _tab_open(session=session, session_id=session_id, owner=item.owner_user_id)):
         # The agent ended, or its process exited alone and the agent keeps its Resume.
         return None
+    due = _due(session=session, item=item, receipt=receipt, closed=receipt.closed_at, row=row)
+    return OwedEnd(agent=ClosingAgent(session_id=session_id, work_item_id=item.id, launch_seq=launch_seq),
+                   due_at=due.at, held=due.held)
+
+
+class _Due(NamedTuple):
+    #: None while the user keeps the agent running, and while ``held``.
+    at: datetime | None
+    held: bool = False
+
+
+def _due(*, session: Session, item: FactoryWorkItemRow, receipt: LifecycleReceipt, closed: datetime,
+         row: SessionProjection) -> _Due:
+    """When the close of ``item`` at ``closed`` ends the agent ``row``, by the rules above."""
+    # The senders the check asks import the End path, which imports this module.
+    from cowork.factory.agent_rest import agent_hold
+
+    session_id, launch_seq = row.session_id, row.launch_seq
+    rested = launch_seq is not None and receipt.finished.get(session_id) == launch_seq
     after_toast = undo_toast_ends(receipt=receipt, undo_token=item.undo_token) or closed
-    running_at_close = session_id in receipt.launches
+    running_at_close = launch_seq is not None and receipt.launches.get(session_id) == launch_seq
     requested = receipt.requested_stops.get(session_id)
     asked_to_stop = requested is not None and requested.launch_seq == launch_seq
     capability = receipt.stop_capabilities.get(session_id)
     hold = agent_hold(session=session, owner=item.owner_user_id, agent=row) if rested else None
     if (row.state == "stopped" or (rested and hold is None)
             or (row.state in _ENDED_TURN_STATES and (not running_at_close or asked_to_stop))):
-        return OwedEnd(agent=agent, due_at=after_toast)
+        return _Due(at=after_toast)
     if asked_to_stop or (running_at_close and capability is None and row.stop_attempt is not None):
-        return OwedEnd(agent=agent, due_at=max(after_toast, closed + CLOSE_NOTE_WAIT))
+        return _Due(at=max(after_toast, closed + CLOSE_NOTE_WAIT))
     if running_at_close and capability is None:
-        return OwedEnd(agent=agent, due_at=after_toast)
+        return _Due(at=after_toast)
     # The user kept it running, the close's own Stop hasn't reached the sidecar yet, or it works again.
-    return OwedEnd(agent=agent, due_at=None, held=rested)
+    return _Due(at=None, held=rested)
+
+
+def pod_stop_due(*, session: Session, item: FactoryWorkItemRow, session_id: str, at: datetime) -> bool:
+    """Whether the pod of a closed work item's agent may stop at ``at``, by the rules above. An agent the user kept
+    running, or relaunched since the close, keeps its pod until it stops.
+
+    The receipt's ``ends`` don't count here: on Claude Code and Codex they name only agents with a tab on a desktop."""
+    if item.state not in CLOSED_WORK_ITEM_STATES:
+        return False
+    receipt = read_receipt(stored=item.lifecycle_receipt)
+    closed = receipt.closed_at or item.updated_at
+    record = session.get(FactorySessionRow, session_id)
+    row = None if record is None else SessionProjection.model_validate(record.projection)
+    if row is None or row.state == "done":
+        due = undo_toast_ends(receipt=receipt, undo_token=item.undo_token) or closed
+    else:
+        due = _due(session=session, item=item, receipt=receipt, closed=closed, row=row).at
+    return due is not None and due <= at
 
 
 def owed_end(*, session: Session, owner: str, work_item_id: str | None, session_id: str,

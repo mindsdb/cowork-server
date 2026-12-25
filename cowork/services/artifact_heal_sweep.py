@@ -110,14 +110,14 @@ class SweepCounts(BaseModel, frozen=True):
     retried: int = 0
 
 
-def _claim_row(session: ScopedSession) -> Setting | None:
-    query = session.select(Setting).where(Setting.key == CLAIM_KEY, Setting.scope.is_(None))
+def _claim_row(session: ScopedSession, key: str) -> Setting | None:
+    query = session.select(Setting).where(Setting.key == key, Setting.scope.is_(None))
     return session.exec(query).first()
 
 
-def _due(row: Setting | None, *, now: datetime) -> bool:
+def _due(row: Setting | None, *, now: datetime, interval: timedelta) -> bool:
     """Whether a sweep is due at `now`: none has started, or the last one
-    started at least SELF_HEAL_INTERVAL_S ago. A value no sweep wrote counts
+    started at least `interval` ago. A value no sweep wrote counts
     as none, so the claim overwrites it rather than stopping every sweep."""
     if row is None:
         return True
@@ -125,13 +125,18 @@ def _due(row: Setting | None, *, now: datetime) -> bool:
         last = SweepStart.model_validate_json(row.value).started_at
     except ValidationError:
         return True
-    return now - last >= timedelta(seconds=SELF_HEAL_INTERVAL_S)
+    return now - last >= interval
 
 
-def claim_sweep(session: ScopedSession, *, now: datetime) -> bool:
+def claim_sweep(
+    session: ScopedSession, *, now: datetime, key: str = CLAIM_KEY, lock_key: int = _LOCK_KEY,
+    interval: timedelta = timedelta(seconds=SELF_HEAL_INTERVAL_S),
+) -> bool:
     """Claim the sweep due at `now` for this replica: True once it has
-    written `now` to the CLAIM_KEY row, and False when no sweep is due, or
-    another replica holds the lock or claimed first.
+    written `now` to the `key` row, and False when no sweep is due, or
+    another replica holds the lock or claimed first. The defaults claim the
+    heal sweep; another periodic job passes a key, a lock and an interval of
+    its own (cowork.factory.branch_volume_tasks).
 
     A read without the lock answers most polls, which find no sweep due. A
     due sweep takes the advisory try-lock and reads the row again under it,
@@ -141,23 +146,23 @@ def claim_sweep(session: ScopedSession, *, now: datetime) -> bool:
     its own and waits for nothing; SQLite has no such lock, so there it is
     always acquired, and the unique index on a global settings key still
     refuses a second replica's first row."""
-    row = _claim_row(session)
-    if not _due(row, now=now):
+    row = _claim_row(session, key)
+    if not _due(row, now=now, interval=interval):
         return False
-    with advisory_try_lock(session.get_bind(), _LOCK_KEY) as acquired:
+    with advisory_try_lock(session.get_bind(), lock_key) as acquired:
         if not acquired:
             return False
         # Read again under the lock: a replica that held it since the read
         # above may have claimed.
         if row is None:
-            row = _claim_row(session)
+            row = _claim_row(session, key)
         else:
             session.refresh(row)
-        if not _due(row, now=now):
+        if not _due(row, now=now, interval=interval):
             return False
         value = SweepStart(started_at=now).model_dump_json()
         if row is None:
-            session.add(Setting(key=CLAIM_KEY, value=value))
+            session.add(Setting(key=key, value=value))
         else:
             row.value = value
             session.add(row)

@@ -137,7 +137,7 @@ MARKED_PROMPT = "zebra-quartz-delete-check-7731"
 #: The columns that hold an agent's session id, under each name the schema gives one.
 SESSION_COLUMNS = (
     "session_id", "tab_id", "launch_session_id", "from_session", "to_session", "first_session_id", "writer_session_id",
-    "holder_session_id",
+    "holder_session_id", "holder_agent_id", "incoming_agent_id",
 )
 #: A work item member's row names exactly one session, so a table with a foreign key to it holds that session's
 #: rows, as the work item's start lines do.

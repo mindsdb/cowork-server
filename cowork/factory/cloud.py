@@ -91,10 +91,11 @@ def unfenced_tables(*, db_uri: str) -> list[str]:
         ).scalars())
 
 
-async def fence_is_active() -> bool:
+async def fence_is_active(*, log: bool = True) -> bool:
     """Whether the database holds every query on the Factory's tables to one organization. A good answer holds for
     ``FENCE_HOLDS_SECONDS``, and requests that arrive together without one each ask. A database whose fence isn't
-    active is asked each time, and logged once until it is."""
+    active is asked each time, and logged once until it is, unless ``log`` is False: a deployment that serves the
+    Factory to nobody needs no fence."""
     db_uri = get_app_settings().database.uri
     found_active = _fenced.get(db_uri)
     if found_active is not None and time.monotonic() - found_active < FENCE_HOLDS_SECONDS:
@@ -106,7 +107,7 @@ async def fence_is_active() -> bool:
         _logged_unfenced.discard(db_uri)
         return True
     _fenced.pop(db_uri, None)
-    if db_uri not in _logged_unfenced:
+    if log and db_uri not in _logged_unfenced:
         _logged_unfenced.add(db_uri)
         logger.error(
             "The Factory stays closed: the database doesn't hold its tables to one organization",

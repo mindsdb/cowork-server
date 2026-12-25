@@ -62,6 +62,7 @@ CREATED_AFTER_THE_REKEY = {
     ("factory_work_item_comments", "work_item_id"): "f64443ec0924",
     ("factory_coordinator_suggestions", "work_item_id"): "6f5d8a86da0c",
     ("factory_linear_writes", "work_item_id"): "4889ac24bf1e",
+    ("factory_branch_volumes", "work_item_id"): "feac0d64feaf",
 }
 
 REBUILT_TABLES = sorted({table for table, _ in ITEM_KEYS} | {"factory_branch_leases", "factory_work_item_prompts"})
