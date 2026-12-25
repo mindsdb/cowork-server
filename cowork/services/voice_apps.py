@@ -111,14 +111,39 @@ def _words(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", re.sub(r"\bto[- ]dos?\b", "todo", text.lower()))
 
 
+#: A maker's name before an app's own ("Google Chrome" is "Chrome" when said); the own name is said alone.
+_MAKERS = ("google", "microsoft", "mozilla", "apple")
+#: Own names too common to stand for the app alone ("word" in a request is rarely Microsoft Word).
+_COMMON_OWN = frozenset({"word", "edge", "maps", "meet", "photos", "notes", "mail", "music", "news", "home", "books"})
+
+
+def _aliases(name: str) -> list[str]:
+    """How the app is said: its name, and its own name without the maker's ("chrome" for Google Chrome)."""
+    words = _words(name)
+    out = [" ".join(words)]
+    if len(words) >= 2 and words[0] in _MAKERS and " ".join(words[1:]) not in _COMMON_OWN:
+        out.append(" ".join(words[1:]))
+    return out
+
+
 def named_app(request: str, installed: list[str]) -> str:
-    """The installed app the request names itself ("open Zoom"), longest name first; "" if none."""
+    """The installed app the request names itself ("open Zoom", "go to Chrome" for Google Chrome), longest name
+    first; "" if none."""
     said = f" {' '.join(_words(request))} "
     for name in sorted(installed, key=len, reverse=True):
-        words = " ".join(_words(name))
-        if len(words) >= 3 and f" {words} " in said:
+        if any(len(a) >= 3 and f" {a} " in said for a in _aliases(name)):
             return name
     return ""
+
+
+def grounded(app: str, request: str, installed: list[str]) -> bool:
+    """Whether *app* comes from what was said: the request names it (or its own name), or a purpose word or a
+    word of its name in the request points at it. A decided app that isn't is never used."""
+    if not app:
+        return False
+    if named_app(request, [app]):
+        return True
+    return app in candidates(request, installed, fill=False)
 
 
 def _purposes(request: str) -> list[str]:
@@ -136,9 +161,10 @@ def _purposes(request: str) -> list[str]:
     return out
 
 
-def candidates(request: str, installed: list[str], most: int = MAX_CANDIDATES) -> list[str]:
+def candidates(request: str, installed: list[str], most: int = MAX_CANDIDATES, fill: bool = True) -> list[str]:
     """The likeliest *most* installed apps for the request: the ones its
-    purpose points at, then the ones whose name shares a word with it."""
+    purpose points at, then the ones whose name shares a word with it (and,
+    with *fill*, the well-known apps on the computer after them)."""
     by_lower = {name.lower(): name for name in installed}
     out: list[str] = []
     for app in _purposes(request):
@@ -151,7 +177,7 @@ def candidates(request: str, installed: list[str], most: int = MAX_CANDIDATES) -
         key=lambda t: -t[0],
     )
     out.extend(name for score, name in scored if score > 0)
-    if out:
+    if out and fill:
         # Then the well-known apps on this computer, so a purpose word the table
         # lacks ("jot this down") still has its app among the choices.
         known = {app.lower() for apps in PURPOSES.values() for app in apps}
@@ -224,7 +250,11 @@ async def choose(
         return AppChoice()  # nothing points at an app: no question, the LLM decides
     if access is None or access.target is None:
         return AppChoice(candidates=apps, error="no_model")
-    return await decide_app(access, request, apps)
+    decided = await decide_app(access, request, apps)
+    if decided.app and not grounded(decided.app, request, installed):
+        # Nothing said points at it (an app from an example, or a guess): never opened; the LLM picks.
+        decided.app, decided.source, decided.error = "", "", "ungrounded"
+    return decided
 
 
 def installed_block(installed: list[str]) -> str:
@@ -254,8 +284,6 @@ def hint(choice: AppChoice | None, platform: str = computer_platform.DARWIN) -> 
 def with_app(calls: list[dict[str, Any]], choice: AppChoice | None, installed: list[str]) -> list[dict[str, Any]]:
     """The round's open_app / operate_computer calls with the chosen app,
     where the call names no installed app (a purpose, or nothing)."""
-    if choice is None or not choice.app:
-        return calls
     known = {n.lower() for n in installed}
     out = []
     for call in calls:
@@ -263,7 +291,11 @@ def with_app(calls: list[dict[str, Any]], choice: AppChoice | None, installed: l
         key = "name" if name == "open_app" else "app" if name == "operate_computer" else None
         if key is not None:
             args = dict(call.get("arguments") or {})
-            if str(args.get(key) or "").lower() not in known:
+            said = str(args.get(key) or "")
+            if said and said.lower() not in known and (named := named_app(said, installed)):
+                args[key] = named  # "Chrome" is the installed Google Chrome, whatever was decided
+                call = {**call, "arguments": args}
+            elif choice is not None and choice.app and said.lower() not in known:
                 args[key] = choice.app
                 call = {**call, "arguments": args}
         out.append(call)
@@ -274,7 +306,9 @@ def opening_line(calls: list[dict[str, Any]], choice: AppChoice | None) -> str:
     """"Let me open Clock." for a decided call into an app the person didn't name."""
     if choice is None or not choice.app or choice.source == "named":
         return ""
-    # Not for operate_computer: the app's narrator says a computer task's start line (ENG-5822).
-    if any(c.get("name") == "open_app" for c in calls):
+    # Not for operate_computer: the app's narrator says a computer task's start line (ENG-5822). The line names
+    # the app the call opens, from its checked arguments: never another one.
+    opened = [str((c.get("arguments") or {}).get("name") or "") for c in calls if c.get("name") == "open_app"]
+    if opened and opened[0] == choice.app:
         return f"Let me open {choice.app}."
     return ""
