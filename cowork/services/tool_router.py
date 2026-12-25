@@ -26,9 +26,8 @@ an image.
 Images (``images``: data URLs, the gateway's canonical form) pass through only
 to a model whose capabilities take them; phase 1 sends none.
 
-``POST /api/v1/decide`` (cowork.api.v1.endpoints.decide) serves it to the app:
-the voice call's intent and computer step by purpose (``voice_tools``, which
-builds their tools from the state), and any caller's own tools.
+The voice call asks it by purpose (``voice_tools``, which builds the tools from
+the state): the operator's route, v2's plan steps, and the loop's picks.
 """
 
 from __future__ import annotations

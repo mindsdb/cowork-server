@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
@@ -200,49 +199,6 @@ def forget_for_call(scope: Any = None) -> None:
         _call_cache.clear()
     else:
         _call_cache.pop(_person(scope), None)
-
-
-async def screen_allowed(scope: Any) -> bool:
-    """Whether this person's screen may be read for voice (the step loop's
-    element tables and pictures, the frontmost window, look_at_screen): on
-    the desktop, with ``computer_control_enabled``, a registered helper
-    bridge and the organization's switch on. ZDR is the caller's own check.
-    Never raises."""
-    from cowork.common.settings.user_settings import get_user_settings
-    from cowork.db.units import run_on_unit_threads
-
-    try:
-        user = await run_on_unit_threads(partial(get_user_settings, scope))
-        return unavailable_reason(user, agent=False) is None and not await organization_off()
-    except Exception:
-        logger.warning("computer: couldn't tell whether the screen may be read", exc_info=True)
-        return False
-
-
-async def voice_handoff_computer(scope: Any) -> bool:
-    """Whether a voice call's hand-off to Anton (a turn with origin "voice")
-    asks for the computer, as the floating widget's turns do with
-    ``computer: true`` (``voice_anton_computer``, off by default: the voice
-    call keeps the computer, and Anton gets the agent tier's work). Only on voice v2 (``voice_v2_enabled``): a v1 voice
-    call's hand-off is unchanged. Only while the computer is usable by the local
-    checks (``unavailable_reason``): on the desktop, with the person's
-    computer control on and a bridge registered. The turn's own check
-    (harness._computer_config) still adds the organization's switch and ZDR.
-    With ``voice_anton_desktop_tool`` on (the default), the turn gets the
-    desktop tool instead, which doesn't need anton's tool. Never raises."""
-    from cowork.common.settings.user_settings import get_user_settings
-    from cowork.db.units import run_on_unit_threads
-
-    settings = get_app_settings()
-    if not settings.voice_anton_computer or not settings.voice_v2_enabled or not on_desktop() \
-            or get_computer_bridge() is None:
-        return False
-    try:
-        user = await run_on_unit_threads(partial(get_user_settings, scope))
-    except Exception:
-        logger.warning("computer: couldn't tell whether a voice hand-off gets the computer", exc_info=True)
-        return False
-    return unavailable_reason(user, agent=not settings.voice_anton_desktop_tool) is None
 
 
 def attached_decisions_model(user_settings: "UserSettings", *, zdr: ZdrState | None) -> Literal["mindshub", "own"] | None:
