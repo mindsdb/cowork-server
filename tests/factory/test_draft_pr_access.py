@@ -216,18 +216,16 @@ async def test_a_tabs_hook_denies_a_call_with_no_connection_and_opens_no_ask(wor
     assert asks(world) == []
 
 
-async def test_the_hook_leaves_every_other_refusal_to_the_tool(world):
-    """Only a call that no answer could let push answers the hook. A call the tool would refuse for its arguments
-    still opens the tab's ask, with no word about the user's own git, and the allowed card keeps the refusal."""
+async def test_an_invalid_base_cannot_skip_the_hook_check_and_a_late_change_stays_on_the_card(world):
+    scope = launch(world, "build-1", harness="claude_code")
+    _, wait = permission_request(world, scope, "build-1", 3)
+    row, = asks(world)
+    assert row.kind == "reaches_people"
     with write_transaction(db_uri=world.db_uri) as db:
         db.exec(select(FactoryWorkItemRepositoryRow).where(
             FactoryWorkItemRepositoryRow.work_item_id == world.item_id, FactoryWorkItemRepositoryRow.resource_id == "alpha",
         )).one().base_branch = "develop"
     set_connections(world)
-    scope = launch(world, "build-1", harness="claude_code")
-    _, wait = permission_request(world, scope, "build-1", 3)
-    row, = asks(world)
-    assert row.kind == "reaches_people"
     await answer(world, row, ALLOW)
     assert (await wait.wait()).body()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
     assert await call(world, token(scope, "build-1")) == Refused(
@@ -237,6 +235,11 @@ async def test_the_hook_leaves_every_other_refusal_to_the_tool(world):
     assert failure(world) == DraftPrFailure(reason=(
         "The agent asked for a PR into main, but acme/alpha's base branch is develop, so Cowork pushed nothing."
     ))
+
+    _, retry = permission_request(world, scope, "build-1", 4)
+    decision = (await retry.wait()).body()["hookSpecificOutput"]["decision"]
+    assert decision == {"behavior": "deny", "message": "invalid_argument: base must be acme/alpha's base branch, develop"}
+    assert [ask.ask_id for ask in asks(world)] == [row.ask_id]
 
 
 async def test_the_hook_leaves_a_call_from_an_agent_the_tool_refuses_to_the_tool(world):
@@ -316,9 +319,8 @@ def test_only_a_host_cowork_doesnt_know_may_be_a_github_enterprise_server():
 
 
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
-async def test_a_saved_connection_that_cant_be_opened_leaves_the_hook_its_card(world, monkeypatch, caplog, harness):
-    """The hook reads the saved connection inside its write transaction. An error there must not fail the hook, which
-    then opens the card as it would with no such check."""
+async def test_an_unreadable_saved_connection_stops_the_hook_before_a_card(world, monkeypatch, caplog, harness):
+    """The tab cannot ask for approval of a request whose outgoing commits Cowork cannot check."""
     def integrations(scope):
         service = world.github.integrations(scope)
 
@@ -330,11 +332,13 @@ async def test_a_saved_connection_that_cant_be_opened_leaves_the_hook_its_card(w
     scope = launch(world, "build-1", harness=harness, harness_version="0.173.0" if harness == "codex_tab" else None)
     with caplog.at_level(logging.ERROR, logger="cowork.factory.draft_prs"):
         if harness == "claude_code":
-            assert await hook_deny(world, scope) is None
-            row, = asks(world)
-            assert row.kind == "reaches_people"
+            assert await hook_deny(world, scope) == draft_prs._SCAN_FAILED
         else:
-            assert await codex_hook(world, scope) == NO_DECISION
+            result = await codex_hook(world, scope)
+            assert json.loads(result["content"][0]["text"])["hookSpecificOutput"]["decision"] == {
+                "behavior": "deny", "message": draft_prs._SCAN_FAILED,
+            }
+    assert asks(world) == [] and world.github.pushes == []
     logged = [(record.levelno, record.getMessage()) for record in caplog.records
               if record.name == "cowork.factory.draft_prs"]
     assert logged == [(logging.ERROR, "Couldn't check a draft PR call before its ask")]
@@ -350,18 +354,26 @@ async def test_a_saved_connection_that_cant_be_opened_spends_the_cards_allow_onc
             raise SealedRecordError(connection=f"{provider}/{name}", cause="its access_token field isn't sealed")
         service.connections.runtime_fields = unopenable
         return service
+    scope = launch(world, "build-1", harness="claude_code")
+    _, wait = permission_request(world, scope, "build-1", 3)
+    row, = asks(world)
+    await answer(world, row, ALLOW)
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
     monkeypatch.setattr(draft_prs, "DeveloperIntegrationService", integrations)
     with pytest.raises(SealedRecordError):
-        await allowed_call(world, launch(world, "build-1", harness="claude_code"))
+        await call(world, token(scope, "build-1"))
     assert failure(world) == DraftPrFailure(reason=draft_prs._UNEXPECTED)
     assert [row.state for row in asks(world)] == ["answered"] and world.github.pushes == []
 
 
 async def test_a_repository_on_the_host_of_one_of_the_users_github_connections_still_asks(world):
     """GitHub Enterprise Server: the user's connection for that host could serve it, so the hook opens the card."""
-    move_repository(world, "alpha", "https://github.acme.com/acme/alpha.git")
+    # As in test_connector_reads, a public IP literal keeps the mock Enterprise read independent of DNS.
+    origin = "https://93.184.216.34:8443"
+    move_repository(world, "alpha", f"{origin}/acme/alpha.git")
+    world.github.api_base = f"{origin}/api/v3"
     world.github.accounts = ["work"]
-    world.github.stored["work"] = {"access_token": "work-fixture", "base_url": "https://github.acme.com"}
+    world.github.stored["work"] = {"access_token": "work-fixture", "base_url": origin}
     scope = launch(world, "build-1", harness="claude_code")
     assert await hook_deny(world, scope) is None
     row, = asks(world)
@@ -377,7 +389,7 @@ async def test_a_repository_read_that_says_the_account_cant_push_is_refused_befo
 
 
 async def test_in_a_claude_code_tab_the_card_the_hook_opened_keeps_that_refusal(world):
-    """The hook can't wait on GitHub, so the card opens, and the Allow once keeps the call's refusal."""
+    """The hook checks privacy. The tool checks push access and records its refusal on the allowed card."""
     world.github.can_push["alpha"] = False
     refused = await allowed_call(world, launch(world, "build-1", harness="claude_code"))
     assert refused == Refused(f"no_write_access: {NO_CONTENTS} {own_git('claude_code')}")
@@ -849,8 +861,7 @@ async def test_a_codex_tabs_hook_denies_a_misnamed_field_before_codex_prompts(wo
     assert json.loads(result["content"][0]["text"]) == {"hookSpecificOutput": {
         "hookEventName": "PermissionRequest",
         "decision": {"behavior": "deny", "message": (
-            "invalid_argument: head is missing; no field branch (use head). pr_create_draft takes repo, head, base,"
-            " title, body and merge_after (optional)."
+            f"invalid_argument: head is missing; no field branch (use head).{draft_pr_world.TAKES}"
         )},
     }}
     assert asks(world) == []

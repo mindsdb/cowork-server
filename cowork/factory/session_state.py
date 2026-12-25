@@ -272,8 +272,16 @@ class SessionRow(BaseModel):
 class BlockingAsk(BaseModel):
     ask_id: str
     from_agent_list: bool
+    kind: str | None = None
+    source: str | None = None
     tool_name: str | None = None
     tool_use_id: str | None = None
+
+    def yields_to_stop(self, *, how: StopHow) -> bool:
+        """A sign-off holds no tool. Stop can also interrupt ask_user, but Pause waits for its answer.
+        Native dialogs, permissions and unidentified waits keep their hold."""
+        return (self.kind == "sign_off" and self.source in {"window", "sidecar", "mcp"}
+                or how == "now" and self.kind == "question" and self.source == "mcp")
 
 
 class HeldStop(BaseModel):
@@ -294,6 +302,9 @@ class SessionProjection(SessionRow):
 
     # Sequence survives lossy redaction and truncation of an ask's ID.
     blocking_asks: dict[int, BlockingAsk] = Field(default_factory=dict)
+    #: Stop can release a tab without closing the card. Track its original opening until settlement so a refused
+    #: interrupt restores the wait and a later Pause after Resume can still recognize an open sign-off.
+    released_asks: dict[int, BlockingAsk] = Field(default_factory=dict)
     turn_index: int | None = None
     stop_attempt: StopAttempt | None = None
     engine_turn_id: str | None = None
@@ -422,6 +433,21 @@ class SessionProjection(SessionRow):
         return (self.harness in STREAM_SOURCES and self.stop_attempt is not None
                 and self.stop_attempt.phase == "awaiting_confirmation")
 
+    def for_stop(self, *, how: StopHow, at: datetime) -> "SessionProjection":
+        """Release only the tab's waits. The Inbox owns the asks and their answers independently."""
+        if self.harness not in HOSTED_HARNESSES or not self.blocking_asks:
+            return self
+        held = {seq: ask for seq, ask in self.blocking_asks.items() if not ask.yields_to_stop(how=how)}
+        if held == self.blocking_asks:
+            return self
+        released = {seq: ask for seq, ask in self.blocking_asks.items() if seq not in held}
+        row = self.model_copy(update={"blocking_asks": held, "released_asks": {**self.released_asks, **released}})
+        if held or self.state != "needs_you":
+            return row
+        if self.idle_under_ask:
+            return _between_turns(row.model_copy(update={"idle_under_ask": False}), at)
+        return _transition(row, "working", "working", at)
+
     @property
     def stop_turn_index(self) -> int | None:
         """The turn a Stop binds its key to: the row's own, or else the turn whose start a records delete
@@ -534,6 +560,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         line_code=line, action_code="resume" if stopped or offers_continue else None,
         watch_level="none" if event.harness in HOSTED_HARNESSES else "full",
         conversation_count=previous.conversation_count if previous else 0,
+        released_asks=previous.released_asks if previous and not fresh else {},
         harness_session_id=previous.harness_session_id if previous else None,
         turn_index=previous.turn_index if stopped else None,
         launched_at=event.at, launch_seq=event.seq,
@@ -625,10 +652,14 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         # fallen outside the stored preview after a particularly large card.
         if data.get("kind") == "question" and event.source == "sidecar" and "page_id" not in data:
             return row
-        outstanding[event.seq] = BlockingAsk(
-            ask_id=ask_id, from_agent_list=event.source == "agent_view",
+        ask = BlockingAsk(
+            ask_id=ask_id, from_agent_list=event.source == "agent_view", kind=data["kind"], source=event.source,
             tool_use_id=data.get("tool_use_id"), tool_name=data.get("tool_name"),
         )
+        if row.harness in HOSTED_HARNESSES and row.stop_attempt and ask.yields_to_stop(how=row.stop_attempt.how):
+            # The turn can open its sign-off after the click, including while writing the note.
+            return row.model_copy(update={"released_asks": {**row.released_asks, event.seq: ask}})
+        outstanding[event.seq] = ask
         between_turns = row.idle_under_ask or row.state in {"idle", "waiting_outside"}
         row = row.model_copy(update={"blocking_asks": outstanding, "idle_under_ask": between_turns})
         return _transition(row, "needs_you", "needs_you", event.at)
@@ -647,10 +678,14 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         return row
     opened_seq = data.get("opened_seq")
     if opened_seq is None:
-        matches = [seq for seq, ask in outstanding.items() if ask.ask_id == ask_id]
+        matches = [seq for seq, ask in (outstanding | row.released_asks).items() if ask.ask_id == ask_id]
         if len(matches) != 1:
             return row
         opened_seq = matches[0]
+    if opened_seq in row.released_asks and row.released_asks[opened_seq].ask_id == ask_id:
+        remaining = row.released_asks.copy()
+        del remaining[opened_seq]
+        return row.model_copy(update={"released_asks": remaining})
     if opened_seq not in outstanding or outstanding[opened_seq].ask_id != ask_id:
         return row
     del outstanding[opened_seq]
@@ -989,6 +1024,8 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
         reduced = reduced.model_copy(update={"line_code": "stopped_then_sent", "last_stop_sent_at": None})
     elif row.stop_attempt is not None or row.past_stops or kind == "stop.requested":
         reduced = apply_stop(current=row, reduced=reduced, event=event)
+    if reduced.released_asks and (reduced.conversation_count != row.conversation_count or reduced.state == "done"):
+        reduced = reduced.model_copy(update={"released_asks": {}})
     return _past_the_deleted_turn(current=row, reduced=reduced)
 
 

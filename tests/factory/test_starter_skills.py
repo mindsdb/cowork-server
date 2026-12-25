@@ -163,6 +163,13 @@ def test_an_agent_that_opens_a_pr_writes_its_title_and_body_in_the_pr_shape(name
     assert "narrat" in sentence and "the diff" in sentence or "no diff narration" in sentence
 
 
+@pytest.mark.parametrize("name", ("find-and-fix", "kickoff-ticket", "review-own-pr"))
+def test_draft_pr_callers_report_tests_for_each_repository_when_known(name):
+    in_order(prose(name), "pr_create_draft", "test_result", "this repository's final changes", "status", "passed",
+             "not_run", "failed", "only for failed", "positive integer", "failed_count",
+             "omit test_result if the outcome or the required count is unknown")
+
+
 def test_fix_my_pr_leaves_the_persons_title_and_body_alone():
     in_order(prose("pr-fix"), "never opens a second one", "the pr keeps its own title and body")
 
@@ -745,6 +752,12 @@ def test_review_reads_threads_at_fix_plan_and_leaves_public_actions_to_the_perso
              "sign-off", "after sign off", "already resolved", "already posted", "target and exact reply",
              "reaches other people ask", "prompts for this exact action", "person's approval", "auto sign-off leaves the draft pending",
              "unanswered ask", "missing tool", "keep the draft", "copy message")
+
+
+def test_review_can_start_and_finish_with_only_local_changes():
+    in_order(prose("review-own-pr"), "preceding agent's worktree", "without a pr", "review the local changes",
+             "configured base", "skip the thread checks", "fix plan", "ask for reviews",
+             "skip this step if there are no linked prs")
 
 
 def test_review_uses_the_preceding_agents_worktree_rechecks_debug_and_updates_the_existing_pr():

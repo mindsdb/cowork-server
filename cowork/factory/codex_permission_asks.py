@@ -34,7 +34,7 @@ from cowork.factory.codex_hook_inputs import permission_match_key
 from cowork.factory.contract import (
     CODEX_PERMISSION_HOLD_SECONDS, CODEX_TAB_INBOX_ANSWERS_VERSION, CodexConversationIdText, parse_release,
 )
-from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, hook_refusal
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, check_draft_hook
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.hook_inputs import PermissionRequest
 from cowork.factory.mcp_questions import RECEIPT_TIMEOUT_SECONDS, RecentCancellations, call_ask_id
@@ -284,7 +284,7 @@ class CodexPermissions:
 
     def _draft_pr_refusal(self, *, capability: CapabilityRecord, call: PermissionCall) -> str:
         """The deny for a ``pr_create_draft`` call that no answer could let push, as a Claude Code tab's hook gives it
-        (``hook_refusal``), so Codex's own prompt doesn't ask first; "" for any other call."""
+        (``check_draft_hook``), so Codex's own prompt doesn't ask first; "" for any other call."""
         scope = capability.scope
         assert scope is not None
         with read_transaction(db_uri=self.db_uri) as db:
@@ -292,7 +292,7 @@ class CodexPermissions:
             version = SessionLaunchingData.model_validate(launch.data).harness_version if launch is not None else None
         if launch is None or not inbox_answers(version):
             return ""
-        refused = hook_refusal(session_id=capability.session_id, scope=scope, fields=call.arguments.tool_input)
+        refused = check_draft_hook(session_id=capability.session_id, scope=scope, fields=call.arguments.tool_input).refused
         return refused.model_dump_json(by_alias=True, exclude_none=True) if refused is not None else ""
 
     async def ask(self, *, capability: CapabilityRecord, call: PermissionCall, ask_id: str) -> PermissionOutcome:

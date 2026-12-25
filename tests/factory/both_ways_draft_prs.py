@@ -95,9 +95,10 @@ _OFFERED_REVIEW = re.compile(
 #: names it for Push fixes on a line of its own before the hand-off. Only Review's hand-off carries a findings object
 #: with numeric counts.
 _REVIEW_HAND_OFF = re.compile(r"\n(?=To hand off: [^\n]*?The summary carries a findings object with numeric raised)")
-#: The line the head's Review frame has before its hand-off.
-_PUSH_FIXES = ("At Push fixes, after the fix plan approval and before the sign-off, call `pr_create_draft` once per "
-               "changed repository and wait for each answer; never push with git or gh unless its refusal says you may.")
+#: The instruction the head's Build, Debug and Review frames share.
+DRAFT_PR_CALL = ("call `pr_create_draft` once per changed repository with its test_result if known. "
+                 "Await each answer. Never push with git or gh unless its refusal says you may.")
+_PUSH_FIXES = f"At Push fixes, after the fix plan approval and before the sign-off, {DRAFT_PR_CALL}"
 
 
 def with_draft_pr_hand_off(text: str) -> str:
@@ -106,8 +107,7 @@ def with_draft_pr_hand_off(text: str) -> str:
     captured before the tool existed expect it as a changed case."""
     handed_off = _OFFERED_REVIEW.sub(lambda match: (
         "To hand off: On Sign off, Cowork sends you a line that starts your next turn. Whatever starts your next turn, "
-        "read sign_off with `work_item_get` first. Only after Sign off, call `pr_create_draft` once per changed "
-        "repository and wait for each answer; never push with git or gh unless its refusal says you may. Then "
+        f"read sign_off with `work_item_get` first. Only after Sign off, {DRAFT_PR_CALL} Then "
         f"{match['card']}call `step_done` with a "
         'summary and next set to "review", and no agent_step. '
     ), text)

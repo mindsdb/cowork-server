@@ -701,12 +701,32 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
     return ask
 
 
+class DeniedDraftPrRequest(BaseModel):
+    """The opening of the denied draft the person saw, with their note only for another writer attempt."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    ask_id: str = Field(min_length=1, max_length=ASK_ID_MAX_CHARS)
+    opened_seq: int = Field(gt=0)
+    note: AskNoteText | None = None
+
+
 class NextAgentRequest(BaseModel):
     """The work item page's Start for one agent of its kind, such as Start Review."""
 
     model_config = ConfigDict(extra="forbid")
 
     flow_agent: FlowAgent
+    denied_draft_pr: DeniedDraftPrRequest | None = None
+
+    @model_validator(mode="after")
+    def _after_denial(self) -> "NextAgentRequest":
+        if self.denied_draft_pr is not None:
+            if self.flow_agent not in ("review", "build", "debug"):
+                raise ValueError("Only Review, Build or Debug can follow a denied draft PR")
+            if (self.denied_draft_pr.note is not None) != (self.flow_agent != "review"):
+                raise ValueError("Send back requires a note and Review takes none")
+        return self
 
 
 class NextAgentAnswer(BaseModel):
@@ -786,7 +806,8 @@ def _role_start_pending(*, session: Session, item: WorkItem) -> bool:
     ).limit(1)).first() is not None
 
 
-def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: FlowAgent) -> NextAgentOpened:
+def _next_agent_in_transaction(*, session: Session, item: WorkItem, request: NextAgentRequest) -> NextAgentOpened:
+    flow_agent = request.flow_agent
     subject = handoffs.current_flow_session(session=session, item=item)
     if subject is None:
         raise NextAgentRefused("go_pending" if _role_start_pending(session=session, item=item) else "not_open")
@@ -800,6 +821,20 @@ def _next_agent_in_transaction(*, session: Session, item: WorkItem, flow_agent: 
                  if item.work_kind is not None and item.flow_step in flow else None)
     if not again and flow_agent != following:
         raise NextAgentRefused("wrong_agent")
+    denial = request.denied_draft_pr
+    if denial is not None:
+        # A click on this denial must never settle another card or silently join a redo with a different note.
+        signed = handoffs.latest_sign_off(session=session, item=item, subject_session_id=subject)
+        draft = handoffs.denied_draft_pr(session=session, item=item, stage=handoffs.StageSignOff(subject, signed))
+        if draft is None or (draft.ask_id, draft.opened_seq) != (denial.ask_id, denial.opened_seq):
+            raise NextAgentRefused("draft_pr_due")
+        assert signed is not None
+        opened = handoffs.open_next_in_transaction(
+            session=session, item=item, subject_session_id=subject, next_agent=flow_agent, source="window",
+            summary="", redo_of=subject if again else None, note=denial.note, sent_back=again,
+            suggested=None if again else Handoff.model_validate(signed.handoff).suggested,
+        )
+        return NextAgentOpened(ask_id=opened.ask_id, created=True)
     held = handoffs.outstanding_handoff(session=session, item=item, subject_session_id=subject)
     handoff = None
     if held is not None:
@@ -861,7 +896,7 @@ def open_next_agent(*, db_uri: str, owner: str, work_item_id: str, request: Next
     try:
         with work_item_lock(work_item_id), write_transaction(db_uri=db_uri) as session:
             item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
-            opened = _next_agent_in_transaction(session=session, item=item, flow_agent=request.flow_agent)
+            opened = _next_agent_in_transaction(session=session, item=item, request=request)
     except handoffs.HandoffError as error:
         # The gate's and the card's openings refuse with their own codes: ``sign_off_required``, ``skill_stop_due``
         # while a stop the current agent's skill declares waits for the person, ``not_open`` after their Stop here,

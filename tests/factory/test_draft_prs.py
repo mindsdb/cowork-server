@@ -14,6 +14,7 @@ from typing import get_args
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 from sqlmodel import Session, select
 
 from cowork import capability_tokens
@@ -48,8 +49,8 @@ from cowork.models.project import Project
 from cowork.models.project_repository import ProjectRepository as ProjectRepositoryRow
 from tests.factory import draft_pr_world
 from tests.factory.draft_pr_world import (
-    BRANCH, BRIDGE, CALL, RECORDED, START, LinkedPr, Posted, Push, Refused, agent_list, answer, asks, call, git,
-    hold_branch, hook, launch, make_pr_fix, opened, permission_request, posts, prs, short_deadline, token,
+    BRANCH, BRIDGE, CALL, RECORDED, START, TAKES, LinkedPr, Posted, Push, Refused, agent_list, answer, asks, call, git,
+    hook, launch, make_pr_fix, opened, permission_request, posts, prs, short_deadline, token,
 )
 from tests._no_fetch import recording_server
 from tests.support.git_https import git_https_remote, plant_credential_helper
@@ -89,6 +90,8 @@ def test_the_description_names_when_each_agent_calls_it():
                " exists.")
     assert moments in PR_CREATE_DRAFT.description
     assert "after your sign-off" not in PR_CREATE_DRAFT.description
+    assert "Include test_result for this repository's changes" in PR_CREATE_DRAFT.description
+    assert "If the result is unknown, omit test_result" in PR_CREATE_DRAFT.description
 
 
 @pytest.mark.parametrize("harness", NO_HOOK_HARNESSES)
@@ -125,6 +128,30 @@ async def test_allow_once_pushes_the_branch_and_opens_one_draft_pr_with_exactly_
     ]
     closed, = asks(world)
     assert (closed.state, closed.decision, closed.answered_in) == ("answered", "allow_once", "inbox")
+
+
+@pytest.mark.parametrize("report", [
+    None, {"status": "passed"}, {"status": "not_run"}, {"status": "failed", "failed_count": 2},
+])
+async def test_the_ask_and_its_history_keep_the_agents_report_out_of_the_published_pr(world, report):
+    scope = launch(world, "build-1")
+    task = asyncio.create_task(call(world, token(scope, "build-1"), test_result=report))
+    row = await opened(world)
+    expected = {**CALL, "agent": "build"}
+    if report is not None:
+        expected["test_result"] = report
+    assert row.draft_pr == expected
+    card, = read_factory_state(db_uri=world.db_uri).open_asks
+    assert card.model_dump(mode="json")["draft_pr"] == expected
+    await answer(world, row, ALLOW)
+    assert (await task).number == 100
+    assert world.github.posted == [
+        Posted(repo="alpha", title=CALL["title"], body=CALL["body"], head=BRANCH, base="main", draft=True),
+    ]
+    history = read_answer_history(db_uri=world.db_uri, owner_user_id="owner",
+                                  query=AnswerHistoryQuery(session_id="build-1"))
+    saved, = history.asks
+    assert saved.model_dump(mode="json")["draft_pr"] == expected
 
 
 async def test_a_codex_tabs_permission_call_opens_no_card_and_the_call_opens_the_draft_pr_ask(world):
@@ -589,10 +616,6 @@ def test_an_everyday_body_names_no_private_repository(body):
 LONG_REF = "acme/beta#" + "9" * 5000
 
 
-#: The end of every refusal of arguments the tool doesn't take.
-TAKES = " pr_create_draft takes repo, head, base, title, body and merge_after (optional)."
-
-
 @pytest.mark.parametrize(("arguments", "refusal"), [
     ({"repo": "acme/gamma"}, "unknown_repository"),
     # The card shows the repository as the PR opens on it.
@@ -627,6 +650,38 @@ async def test_a_call_the_tool_cant_carry_out_is_refused_before_any_ask(world, a
     sent = {name: value for name, value in arguments.items() if value is not None}
     assert await call(world, token(scope, "build-1"), leave_out=left_out, **sent) == Refused(refusal)
     assert asks(world) == [] and world.github.posted == [] and world.github.pushes == []
+
+
+@pytest.mark.parametrize("report", [
+    "passed", {}, {"status": "unrecognized input"}, {"status": "not_run", "failed_count": 1},
+    {"status": "passed", "failed_count": None}, {"status": "passed", "extra": True}, {"status": "failed"},
+    *({"status": "failed", "failed_count": count} for count in (None, 0, -1, True, 1.0, "2", 2**53)),
+])
+def test_an_invalid_test_result_names_its_fields_without_echoing_the_input(report):
+    with pytest.raises(ValidationError) as caught:
+        draft_prs.DraftPrInput.model_validate({**CALL, "test_result": report})
+    assert draft_prs.input_refusal(error=caught.value) == (
+        "invalid_argument: test_result needs status passed, not_run or failed. For failed, include a positive integer"
+        f" failed_count. Otherwise omit failed_count.{TAKES}"
+    )
+
+
+async def test_empty_arguments_and_a_missing_failure_count_open_no_ask_in_the_hook_or_the_tool(world):
+    scope = launch(world, "build-1", harness="claude_code")
+    for seconds, fields, reason in (
+        (3, {}, "repo is missing; head is missing; base is missing; title is missing; body is missing"),
+        (5, {**CALL, "test_result": {"status": "failed"}},
+         "test_result needs status passed, not_run or failed. For failed, include a positive integer failed_count."
+         " Otherwise omit failed_count"),
+    ):
+        message = f"invalid_argument: {reason}.{TAKES}"
+        _, wait = permission_request(world, scope, "build-1", seconds, tool_input=fields)
+        async with asyncio.timeout(5):
+            assert (await wait.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "deny", "message": message}
+            await wait.disconnect()
+            refused = await call(world, token(scope, "build-1"), leave_out=tuple(CALL.keys() - fields.keys()), **fields)
+        assert refused == Refused(message)
+        assert asks(world) == [] and world.github.pushes == []
 
 
 @pytest.mark.parametrize("flow_agent", ["start_work", "answer", "pr_review", "coordinator"])
@@ -798,10 +853,10 @@ def move_to_another_connection(world, session_id):
         session.commit()
 
 
-def hand_the_branch_on(world, session_id):
+def hand_the_branch_on(world, session_id, *, to="build-2"):
     with write_transaction(db_uri=world.db_uri) as db:
         for tree in db.exec(select(FactoryBranchWorktree).where(FactoryBranchWorktree.work_item_id == world.item_id)):
-            tree.holder_session_id = "build-2"
+            tree.holder_session_id = to
 
 
 def move_the_worktree(world, session_id):
@@ -1357,6 +1412,28 @@ async def test_a_call_with_other_arguments_gets_its_own_ask(world, monkeypatch):
     assert world.github.pushes == []
 
 
+@pytest.mark.parametrize("count", [1, 2])
+async def test_the_hook_allow_only_serves_a_call_with_the_same_test_report(world, count):
+    scope = launch(world, "build-1", harness="claude_code")
+    fields = {**CALL, "test_result": {"status": "failed", "failed_count": 1}}
+    _, wait = permission_request(world, scope, "build-1", 3, tool_input=fields)
+    original, = asks(world)
+    assert original.draft_pr == {**fields, "agent": "build"}
+    await answer(world, original, ALLOW)
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    report = {"status": "failed", "failed_count": count}
+    task = asyncio.create_task(call(world, token(scope, "build-1"), test_result=report))
+    if count == 1:
+        assert (await asyncio.wait_for(task, 5)).number == 100
+        assert len(asks(world)) == 1 and len(world.github.pushes) == 1
+    else:
+        changed = await own_ask(world)
+        assert changed.ask_id != original.ask_id and changed.draft_pr["test_result"] == report
+        await answer(world, changed, DENY)
+        assert await task == Refused("ask_denied")
+        assert world.github.pushes == []
+
+
 async def test_a_window_allow_after_the_hook_let_go_still_reaches_the_call(world):
     scope = launch(world, "build-1", harness="claude_code")
     _, wait = permission_request(world, scope, "build-1", 3)
@@ -1430,18 +1507,19 @@ async def test_a_retrys_newer_hook_ask_answers_the_call_and_withdraws_the_older_
 
 
 async def test_a_window_allow_for_a_call_the_tool_refuses_answers_that_call_alone(world):
-    scope = launch(world, "build-1", harness="claude_code", hold=False)
+    scope = launch(world, "build-1", harness="claude_code")
     _, wait = permission_request(world, scope, "build-1", 3)
     hook_ask, = asks(world)
     await answer(world, hook_ask, ALLOW)
     assert (await wait.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
-    # The agent holds no worktree yet, so the tool refuses the call that the allow let through.
+    # The branch changed hands between the checked card and the tool call.
+    hand_the_branch_on(world, "build-1")
     refused = await call(world, token(scope, "build-1"))
     assert refused == Refused(f"invalid_argument: you hold no worktree of acme/alpha on {BRANCH}")
     spent, = asks(world)
     assert (spent.state, spent.decision) == ("answered", "allow_once")
     # The same call again, once the agent holds the branch, asks again and pushes only on its own allow.
-    hold_branch(world, "build-1")
+    hand_the_branch_on(world, "build-2", to="build-1")
     task = asyncio.create_task(call(world, token(scope, "build-1")))
     own = await own_ask(world)
     assert own.ask_id != hook_ask.ask_id and world.github.pushes == []
