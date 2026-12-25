@@ -20,7 +20,8 @@ WEB_ADDRESS = re.compile(r"""(?<![\w/:])https?://[^\s<>"']+""", re.IGNORECASE)
 _LIBRARY_ADDRESS = re.compile(r"library:\S+")
 #: A code block's first line, also as a list item. A backtick later on the line makes it an inline code span.
 _FENCE_OPENS = re.compile(r" {0,3}(?:(?:[-*+]|[0-9]{1,9}[.)])\s+)?(`{3,}(?!.*`)|~{3,})")
-_FENCE_CLOSES = re.compile(r"\s*(`{3,}|~{3,})\s*")
+# Matched against a stripped line: a pattern with `\s*` on both sides backtracks on a long run of spaces.
+_FENCE_CLOSES = re.compile(r"`{3,}|~{3,}")
 _CODE_SPAN = re.compile(r"`[^`\n]*`")
 #: A Markdown link or image with its label. It starts at no escaped bracket and never backs up inside the label, so a
 #: line full of brackets stays linear.
@@ -57,7 +58,7 @@ def _readable_lines(text: str) -> Iterator[str]:
     fence: str | None = None
     for line in text.splitlines():
         if fence is not None:
-            if (mark := _FENCE_CLOSES.fullmatch(line)) is not None and mark[1].startswith(fence):
+            if (mark := _FENCE_CLOSES.fullmatch(line.strip())) is not None and mark[0].startswith(fence):
                 fence = None
             continue
         if (mark := _FENCE_OPENS.match(line)) is not None:
