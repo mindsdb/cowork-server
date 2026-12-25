@@ -105,7 +105,7 @@ class DecideRequest(BaseModel):
         return value
 
 
-# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; FOLLOWUP deletes it.
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post("", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def decide(body: DecideRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)) -> dict:
     named = body.purpose in voice_tools.PURPOSES

@@ -441,7 +441,7 @@ class VoiceComposeRequest(VoiceStepRequest):
     candidate: str = Field(default="", max_length=voice_v2.MAX_COMPOSED_CHARS * 2)
 
 
-# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; FOLLOWUP deletes it.
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post("/consult", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_consult_route(
     body: VoiceComposeRequest | VoiceStepConsultRequest | VoiceConsultRequest, request: Request, response: Response,
@@ -573,7 +573,7 @@ class VoiceExtractRequest(BaseModel):
     recent: list[Annotated[str, Field(max_length=1_000)]] = Field(default_factory=list, max_length=12)
 
 
-# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; FOLLOWUP deletes it.
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post("/extract", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_extract(
     body: VoiceExtractRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
@@ -724,7 +724,7 @@ async def voice_v2_confirm(
 
 # Deprecated jobs: queue, recall, anchor, form and method. No current desktop client calls them (only its renderer's
 # allowlist names them); kept, unchanged, for released builds that may. Remove once no supported build names them.
-# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; FOLLOWUP deletes it.
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post("/v2/{job}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_v2_decide(
     job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next", "turn", "think"],
@@ -1020,7 +1020,7 @@ class VoiceConsultOutcome(BaseModel):
     worked: bool
 
 
-# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; FOLLOWUP deletes it.
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post(
     "/consult/outcome", status_code=204, dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
