@@ -46,7 +46,11 @@ deployment:
     annotations:
       nginx.ingress.kubernetes.io/enable-cors: "true"
       nginx.ingress.kubernetes.io/cors-allow-origin: "https://console.mindshub.ai, https://mdb.ai, https://hub.mindsdb.com"
-      nginx.ingress.kubernetes.io/auth-url: "http://auth.prod.svc.cluster.local:80/v1/authenticate/"
+      # person/authenticate, not authenticate: this gate refuses a turn key, so
+      # scratchpad cell code (which can read its turn key) cannot call this API
+      # as the turn's member. A route legitimately called with a turn key, such
+      # as the decisions proxy, needs its own Ingress without this auth-url.
+      nginx.ingress.kubernetes.io/auth-url: "http://auth.prod.svc.cluster.local:80/v1/person/authenticate/"
     hosts:
       - host: cowork.mindshub.ai
         enableMultiPath: true
