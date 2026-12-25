@@ -125,7 +125,10 @@ class StepCase:
 
 #: The client's capability sets a route case runs with: the web app offers
 #: no desktop tools, the Mac app all three.
-CAPABILITY_SETS = {"web": (), "desktop": ("open_app", "call_contact", "show_cowork", "operate_computer")}
+CAPABILITY_SETS = {"web": (), "desktop": ("open_app", "call_contact", "show_cowork", "operate_computer"),
+                   # Desktop voice v2: also the look and the app's widget tools (route_desktop_v2.jsonl).
+                   "desktop_v2": ("open_app", "call_contact", "show_cowork", "operate_computer", "look_at_screen",
+                                  "widget_show", "widget_close", "widget_move", "widget_change", "widget_set")}
 
 
 @dataclass(frozen=True)
@@ -163,7 +166,8 @@ class RouteCase:
 def load_routes(path: Path | None = None) -> list[RouteCase]:
     from cowork.services import voice_operator
 
-    known = {t["function"]["name"] for t in voice_operator.offered_tools(list(CAPABILITY_SETS["desktop"]))} | {"none"}
+    known = {t["function"]["name"] for t in voice_operator.offered_tools(
+        list({c for caps in CAPABILITY_SETS.values() for c in caps}))} | {"none"}
     cases: list[RouteCase] = []
     seen: set[str] = set()
     for n, line in enumerate((path or HERE / "route.jsonl").read_text().splitlines(), 1):

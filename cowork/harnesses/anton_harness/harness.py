@@ -2307,8 +2307,6 @@ class AntonHarness:
         turn_scratch_dir: Path | None = None
         if LocalDataVault is not None:
             from cowork.services.connectors import app_held
-            from cowork.services.connectors.layered_vault import FilteredDataVault
-            from cowork.services.connectors.persist import own_vault_root, turn_vault_for_scope
 
             # The asker's own connections, with the operator's managed ones
             # over them and the ones others share with the asker after them,
@@ -2317,16 +2315,9 @@ class AntonHarness:
             # partitioned deployment is refused here rather than handed the
             # base vault. A connection the agent saves through it lands in
             # the asker's own vault, stamped with its creator.
-            source_vault = turn_vault_for_scope(current_settings_scope())
-            if disabled_connections:
-                data_vault = FilteredDataVault(
-                    source=source_vault,
-                    hidden=frozenset((d["engine"], d["name"]) for d in disabled_connections),
-                )
-            else:
-                data_vault = source_vault
-            data_vault = app_held.turn_vault(
-                data_vault, source_vault=source_vault, root=own_vault_root(current_settings_scope())
+            data_vault = app_held.scoped_turn_vault(
+                current_settings_scope(),
+                frozenset((d["engine"], d["name"]) for d in disabled_connections or ()),
             )
             # anton builds the cell's DS_* environment one connection at a
             # time and leaves out one that fails, so a sealed connection that
@@ -2844,6 +2835,8 @@ async def _desktop_tool_offered(
 
     if not voice_desktop.enabled() or channel_context is not None or not interactive:
         return False
+    if not voice_desktop.bridge_serves():
+        return False  # an app without the desktop tool's bridge keeps the `computer` tool
 
     async def read_zdr() -> ZdrState:
         return zdr if zdr is not None else await _turn_zdr_state(user)
