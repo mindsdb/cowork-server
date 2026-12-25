@@ -1412,3 +1412,11 @@ Dataset and scorer fixes made during this work:
 - V4 "the latest email from Ana" pointed at an older email; it now points at m1, her latest.
 - V4's scorer no longer counts a name the person said in the question as made up, nor requires the mailbox's owner (who is "you").
 - Scorers now fold curly apostrophes and hyphens.
+
+### 2026-12-25 - voice settings removed (ENG-5836)
+
+The voice loop (/voice/next, the simple decider) is how voice computer control runs, with no settings. Retired with
+the paths they measured: the Phase 0 v2 eval (`v2_eval.py`, its R/P/C/G suites and blind sets), the intent set
+(`intent*.jsonl`, the client's old intent router via /decide), the extract set and the step CLI. The plan job (Anton's
+desktop work) is v1's step under v2's guards with the strategy, always; the entries above that compare plan paths
+are history.

@@ -22,7 +22,6 @@ SCOPE = SimpleNamespace(org_id="o", user_id="u")
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
     monkeypatch.setattr(voice_strategy, "_kept", type(voice_strategy._kept)())
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1+strategy")
 
 
 @pytest.fixture
@@ -129,12 +128,6 @@ async def test_a_stuck_step_starts_an_unlock_from_the_help_consult_once_per_miss
     assert unlocked.kind == "unlock" and unlocked.lines[0] == "Close the dialog, then retry Submit"
 
 
-async def test_off_the_strategy_path_nothing_changes(model, monkeypatch):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
-    d = await voice_v2.plan(ACCESS, "sign me up", _given(), strategy=model.ctx())
-    assert not d.strategy_note and model.strategies == 0 and "strategy_relevant" not in model.calls[-1]["questions"]
-
-
 async def test_where_the_steps_would_hand_over_the_help_consults_next_step_runs_instead(model, monkeypatch):
     async def consult(scope, **kwargs):
         model.consults.append(kwargs)
@@ -149,15 +142,6 @@ async def test_where_the_steps_would_hand_over_the_help_consults_next_step_runs_
     assert (d.first["kind"], d.first["target"]) == ("element.press", {"element_id": 5, "table_id": FORM["stage"]["table_id"]})
     assert d.by == "reasoner" and d.slow and d.strategy_note["rescued"] == "element.press"
     assert len(model.consults) == 1 and "Two misses" in model.consults[0]["stuck"]
-
-
-async def test_off_the_strategy_path_two_misses_hand_over_as_today(model, monkeypatch):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
-    missed = {"action": {"kind": "element.press", "target": {"element_id": 6, "table_id": FORM["stage"]["table_id"]}},
-              "status": "failed", "error": "nothing happened"}
-    d = await voice_v2.plan(ACCESS, "sign me up", _given(attempts=[missed, missed]), strategy=model.ctx())
-    # In a group the hand-over is a replan, sent with an escalate the client follows.
-    assert not model.consults and d.replan and [a["kind"] for a in d.actions] == ["escalate"]
 
 
 async def test_another_requests_cancel_of_the_groups_task_never_kills_this_request(monkeypatch):

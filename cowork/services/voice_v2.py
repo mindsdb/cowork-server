@@ -1,5 +1,5 @@
-"""Voice computer control v2, the server's decisions (ENG-5836), behind
-``voice_v2_enabled`` (on by default; desktop only): the plan path stays v1's steps under v2's guards.
+"""Voice computer control v2, the server's decisions (ENG-5836), on
+the desktop only: plan is v1's steps under v2's guards, with the person's reasoning model's strategy beside them.
 
 Each job answers in the shared action catalog
 (``evals/voice_agent/datasets/v2/action_catalog.schema.json``) over the
@@ -49,6 +49,8 @@ MAX_ELEMENTS = 40
 MAX_PLAN = 12
 #: Below this p the resolver asks instead of acting.
 ACT_P = 0.25
+
+
 #: Two candidates this close are the same pick: ask which.
 TIE = 0.12
 
@@ -1740,6 +1742,8 @@ def _intent_read(result: tool_router.RouterResult, partial: str, task: dict | No
 
 
 _CORRECTION_LEAD = re.compile(r"^(?:(?:never ?mind|actually|no|nope|wait|sorry|ok|okay|oh|um|uh|hmm|please)\b[ ,.!-]*)+")
+
+
 _SMALL_TALK = re.compile(r"^(?:thanks?|thank you|cheers|great|cool|nice|perfect|awesome|ok(?:ay)?|got it|sure|yes|yeah|yep|"
                          r"hi|hello|hey|good (?:morning|afternoon|evening|night)|bye|goodbye|see you|lol|haha|wow)"
                          r"(?: (?:so much|a lot|very much|you|there|thanks|again))*$")
@@ -1770,6 +1774,8 @@ def route_fallback(partial: str, task: dict | None) -> str:
     return "goal"
 
 
+BACKLOG_CAP = 5
+
 
 # ── request groups: which group an utterance joins ───────────────────────
 # A request is a group (a goal, its plan, its actions). One runs in front;
@@ -1778,12 +1784,17 @@ def route_fallback(partial: str, task: dict | None) -> str:
 # is one decision over the listed groups: rules first, then the decisions
 # model as a choice.
 
-BACKLOG_CAP = 5
 GROUP_DECISIONS = ("new", "related", "amend", "independent", "reorder", "drop", "status", "stop")
+
+
 _YES_WORDS = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "go", "do", "please", "si", "sí", "dale", "claro", "ja", "jawohl",
               "klar", "oui", "ouais", "sim", "pode", "はい", "うん", "ええ", "お願いします", "是", "好"}
+
+
 _NO_WORDS = {"no", "nope", "nah", "not", "later", "something", "neither", "nein", "nee", "non", "não", "nao", "いいえ", "いや",
              "不", "不用"}
+
+
 _YES_REST = re.compile(r"^(?:yes|yeah|yep|sure|ok(?:ay)?|go ahead|do it|do that|please|please do|that one|thanks|go for it|sounds good|"
                        r"dale|claro|hazlo|por favor|mach das|mach mal|gerne|bitte|vas-y|fais-le|s'il te plaît|pode ser|faz isso|"
                        r"por favor|お願いします|お願い|して)?[ ,.!]*$")
@@ -1804,45 +1815,28 @@ def _short_reply(words: str) -> str:
 
 _DROP = re.compile(r"^(?:(?:actually|ok(?:ay)?|and|oh|um|please|wait|no)[ ,]+)*(?:forget(?: about)?|drop|scrap|scratch|skip|cancel|remove|"
                    r"never ?mind(?: about)?|don't (?:bother with|do)|no need for|olvida|vergiss|oublie|esquece)\b ?(.*)$")
+
+
 _FRONT = re.compile(r"^(?:(?:actually|ok(?:ay)?|and|oh|please)[ ,]+)*(?:(?:do|start with|start|begin with|handle|go with)\s+)?(.+?)"
                     r"\s+(?:first|next|before (?:that|the rest|anything else)|right now|now)$|^(?:start with|begin with|"
                     r"move|bring back|bring up|put)\s+(.+?)(?:\s+(?:up|to the front|to the top|first|back))?$")
+
+
 _STATUS = re.compile(r"\b(?:what else (?:did|have) i (?:ask|asked|say|said|want)|what (?:did|have) i ask(?:ed)?|"
                      r"what(?:'s| is) (?:left|next|pending|waiting|in the (?:queue|backlog|list))|what are you (?:doing|working on)|"
                      r"how(?:'s| is) it going|how far|where are you|are you done|is it done|how (?:much|many) (?:is )?left|"
                      r"what(?:'s| is) on (?:the|your|my) list|anything else (?:waiting|left|pending)|what(?:'s| is) the status|status)\b")
+
+
 _OVERFLOW_ASK = re.compile(r"\b(?:else|earlier|before|forgot|older|other things|the rest)\b")
+
+
 _PROGRESS_ASK = re.compile(r"\b(?:doing|working on|going|how far|where are you|done|status|left of)\b")
+
+
 _REFERS = re.compile(r"\b(?:it|that|this|there|them|those|the same|its|in it|to it|with it)\b")
 _ORDINAL = {"first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2, "fourth": 3, "4th": 3, "fifth": 4, "5th": 4,
             "last": -1, "latest": -1, "oldest": 0, "newest": -1}
-
-
-def _group_list(groups: dict, items: list[dict] = ()) -> list[dict]:
-    """Every group the words may name: the active one, the backlog, overflow items (from the store)."""
-    out = [dict(groups["active"], where="active")] if groups.get("active") else []
-    out += [dict(g, where="backlog") for g in groups.get("backlog") or []]
-    out += [{"id": it.get("id"), "goal": it.get("goal") or it.get("text", ""), "where": "overflow"} for it in items or []
-            if it.get("id")]
-    return out
-
-
-def _named_group(words: str, groups: list[dict]) -> dict | None:
-    """The one group *words* name: by position ("the second one") or by the words of its goal."""
-    words = words.strip()
-    if not words:
-        return None
-    queued = [g for g in groups if g["where"] == "backlog"]
-    for w, i in _ORDINAL.items():
-        if re.search(rf"\b{w}\b", words) and queued and re.search(r"\b(one|task|thing|item|request)\b", words):
-            return queued[i] if -len(queued) <= i < len(queued) else None
-    asked = _stems(words)
-    if not asked:
-        return None
-    scored = sorted(((len(asked & _stems(g.get("goal", ""))), g) for g in groups), key=lambda x: -x[0])
-    if scored and scored[0][0] and (len(scored) == 1 or scored[0][0] > scored[1][0]):
-        return scored[0][1]
-    return None
 
 
 #: "X and Y" in the nine languages: connectors that only join, and those that also order (the later part waits).
@@ -2027,6 +2021,10 @@ def _group_read(result: tool_router.RouterResult, picks: dict, say: str, groups:
     return fixed, out
 
 
+ONE_STEP_QUESTION = {"type": "noul", "instructions": "Can the request be done with one action on the screen as it is now, "
+                                                       "with no plan of several steps?"}
+
+
 # ── one turn, one decisions call ─────────────────────────────────────────
 # route, the group op and the single action were three serial calls (four
 # or five with the plan's kind and target). A final utterance is now one:
@@ -2034,8 +2032,6 @@ def _group_read(result: tool_router.RouterResult, picks: dict, say: str, groups:
 # (each choice at most MAX_TOOLS tools); answers that don't apply are
 # ignored (the target of a question, the group op of small talk).
 
-ONE_STEP_QUESTION = {"type": "noul", "instructions": "Can the request be done with one action on the screen as it is now, "
-                                                       "with no plan of several steps?"}
 #: Measured p50s per path, ms (Jev, the tuning and blind runs: rules 0, one decisions call 884, the planning model
 #: 2656). A replan is capped by its budget; consult asks the same reasoning model as the planner. The bg lane and an
 #: Anton task have no measured p50 here: the value is a floor, long enough to always earn the heads-up.
@@ -2398,6 +2394,33 @@ _DESKTOP_N = re.compile(r"(?i)\bdesktop (?:number )?(\d|one|two|three|four|five|
 _ORDINAL = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "first": 1, "second": 2, "third": 3, "fourth": 4}
 
 
+def _group_list(groups: dict, items: list[dict] = ()) -> list[dict]:
+    """Every group the words may name: the active one, the backlog, overflow items (from the store)."""
+    out = [dict(groups["active"], where="active")] if groups.get("active") else []
+    out += [dict(g, where="backlog") for g in groups.get("backlog") or []]
+    out += [{"id": it.get("id"), "goal": it.get("goal") or it.get("text", ""), "where": "overflow"} for it in items or []
+            if it.get("id")]
+    return out
+
+
+def _named_group(words: str, groups: list[dict]) -> dict | None:
+    """The one group *words* name: by position ("the second one") or by the words of its goal."""
+    words = words.strip()
+    if not words:
+        return None
+    queued = [g for g in groups if g["where"] == "backlog"]
+    for w, i in _ORDINAL.items():
+        if re.search(rf"\b{w}\b", words) and queued and re.search(r"\b(one|task|thing|item|request)\b", words):
+            return queued[i] if -len(queued) <= i < len(queued) else None
+    asked = _stems(words)
+    if not asked:
+        return None
+    scored = sorted(((len(asked & _stems(g.get("goal", ""))), g) for g in groups), key=lambda x: -x[0])
+    if scored and scored[0][0] and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+        return scored[0][1]
+    return None
+
+
 def widget_title(text: str) -> str:
     """The person's words for a widget ("Acme stock", "this performance"), "" when none."""
     m = _WIDGET_TITLE.search(" ".join(str(text or "")[:MAX_SAY].split()))
@@ -2538,6 +2561,8 @@ def first_part_tier(first: str, given: dict) -> str:
 _LEAD_FILLER = re.compile(r"(?i)^(?:(?:also|and|oh|ok|okay|so|hey|by the way|one more thing|another thing|meanwhile|"
                           r"in the meantime|while (?:you(?:'re| are)? (?:work(?:ing)? on|doing|at) (?:this|that|it)|"
                           r"you work on (?:this|that|it)|that runs|that's running))[ ,.;-]+){1,4}")
+
+
 #: Two asks in a row: "go to X … tell me Y", "open X and read Y", a question after a step in another sentence.
 _GO_THEN_ASK = re.compile(r"(?i)\b(?:go to|open|switch to|jump to|navigate to|head to|find)\b.{1,300}?"
                           r"\b(?:tell me|read|summari[sz]e|what(?:'s| is| does| did)|give me|show me|highlights|catch me up)\b")
@@ -2728,12 +2753,17 @@ def _say_action(action: Action | None) -> str:
     return " ".join(x for x in (action["kind"], f"element {target['element_id']}" if "element_id" in target else "", args) if x)
 
 
-# ── retrieval: history and anchors ───────────────────────────────────────
-
 MAX_RECALL = 16
+
+
 #: Kept with the top pick: the others within this share of its p (P4: "what did I copy earlier?" has two).
 RECALL_SHARE = 0.4
+
+
 RECALL_MAX = 3
+
+
+# ── retrieval: history and anchors ───────────────────────────────────────
 
 
 def _ago(seconds: int | None) -> str:
@@ -2747,6 +2777,8 @@ def _ago(seconds: int | None) -> str:
 
 
 _WHEN = re.compile(r"\b(just|yesterday|this morning|last time|ago|today|first|last)\b")
+
+
 _STOP = {"what", "did", "the", "that", "this", "again", "thing", "with", "from", "where", "which", "when", "have", "were",
          "you", "earlier", "before", "please", "open", "take", "back", "many", "times"}
 
@@ -2909,10 +2941,14 @@ async def resolve_anchor(access: tool_router.Access, say: str, anchors: list[dic
     return await retrieve(access, say, items, single=True, timeout=timeout)
 
 
+STORE_TIMEOUT_S = 6.0
+
+
 # ── answers from the store, and what is said ─────────────────────────────
 
-STORE_TIMEOUT_S = 6.0
 MAX_STORE_EVENTS = 60
+
+
 STORE_PROMPT = (
     "You answer a person's spoken question about their computer session, from the session's record only. "
     "The record is numbered events (what they said, the goals, each action's result, progress, what was on "
@@ -2923,6 +2959,8 @@ STORE_PROMPT = (
     "an event number in the answer itself (they go in events). "
     "Answer with the answer tool."
 )
+
+
 _STORE_TOOL = {"type": "function", "function": {
     "name": "answer", "description": "The spoken answer and the events it rests on.",
     "parameters": {"type": "object", "properties": {
@@ -2930,6 +2968,8 @@ _STORE_TOOL = {"type": "function", "function": {
         "events": {"type": "array", "items": {"type": "integer"}, "description": "The numbers of the events the answer states."},
     }, "required": ["answer", "events"]},
 }}
+
+
 DONT_KNOW = "That's not in what I've recorded."
 
 
@@ -2981,13 +3021,27 @@ async def answer_from_store(bearer: str, question: str, store: list[dict], *, mo
 
 #: A citation said aloud: "(Event 6)", "[events 2, 3]".
 _CITATION = re.compile(r"\s*[(\[](?:see )?events? [\d, and]+[)\]]", re.I)
+
+
 _KNOWS_NOT = re.compile(r"(?i)\b(don't know|do not know|not sure|can't tell|doesn't say|no record|haven't recorded)\b")
+
+
 _FAREWELL = re.compile(r"(?i)^(?:ok(?:ay)?,? )?(?:bye|goodbye|good bye|see you|talk (?:to you )?later|have a good)\b")
+
+
 _PERSON_DONE = re.compile(r"(?i)\b(bye|goodbye|that's all|hang up|end the call|we're done)\b")
+
+
 _ACK = re.compile(r"(?i)^(?:ok(?:ay)?|cool|great|nice|thanks|thank you|thx|got it|perfect|good|alright|yeah|yep|mm+|sure)\b[\w ,.!']{0,20}$")
+
+
 _FAILED = re.compile(r"(?i)\b(fail|failed|couldn't|could not|can't|cannot|not found|no match|disabled|error|denied|stuck|blocked|"
                      r"needs? (?:a |your )?(?:login|password|confirmation)|didn't)\b")
+
+
 SPEAK_WINDOW_MS = 20_000
+
+
 SPEAK_JACCARD = 0.6
 
 
@@ -3076,8 +3130,6 @@ def offline_turn(say: str, given: dict, *, task: dict | None = None, groups: dic
     return expect(out, "rule")
 
 
-# ── output form ──────────────────────────────────────────────────────────
-
 SPOKEN_MAX_WORDS = 30
 
 
@@ -3096,8 +3148,6 @@ def output_form(answer: dict) -> Decision:
     return Decision(form=form, by="rule")
 
 
-# ── background method ────────────────────────────────────────────────────
-
 METHODS = {
     "connector": "Anton does it through a connector or API it has (mail, calendar, chat, code, web search): no screen.",
     "own_window": "A website with no connector: Anton uses its own browser window on its own desktop.",
@@ -3105,6 +3155,12 @@ METHODS = {
                      "taking focus.",
     "ask": "It needs the person's screen, pointer or keyboard (drawing, an app with no connector), or a purchase: ask first.",
 }
+
+
+# ── output form ──────────────────────────────────────────────────────────
+
+
+# ── background method ────────────────────────────────────────────────────
 
 
 _PURCHASE = re.compile(r"\b(buy|order|purchase|pay|checkout|check out|subscribe to)\b")
@@ -4075,7 +4131,7 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
     if _TOLD_PLACE.search(_clean(goal)) and (name := told_place(items, given)):
         given = {**given, "told_place": name}
     d = await _plan_turn(access, goal, given, timeout=timeout, bearer=bearer, items=items,
-                         strategy=strategy if plan_path() == "v1+strategy" else None)
+                         strategy=strategy)
     started_any = any(a.get("status") in DONE_STATUSES and a.get("changed") != "nothing" for a in given.get("attempts") or [])
     if not d.actions and not d.said and (d.replan or not started_any):
         d.actions = [_act("escalate", reason=plain_reason(str((d.replan or {}).get("reason") or d.error or "")))]
@@ -4122,32 +4178,20 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
     if last.get("status") in DONE_STATUSES and last.get("changed") != "nothing" and not dialog_on_screen(given) \
             and (late := _adopt_late(given)) is not None:
         return _planned(late.actions, late, started)  # the replan that ran past its budget, still valid
-    if plan_path() in ("v1", "v1+strategy") and not attempts and not dialog_on_screen(given) \
+    if not attempts and not dialog_on_screen(given) \
             and re.match(rf"^{_POLITE}(?:{_NEW_DOCUMENT}){_TAIL}$", _norm(goal)) and (new := grammar(goal, given)) is not None:
         return _planned([new], Decision(by="grammar", p=1.0), started)  # the cowork smoke row S7
     if last.get("status") != "replan" and (ruled := await _first_rules(goal, given, bearer=bearer, started=started)) is not None:
-        return ruled  # both plan paths: the rules, the chat place and gather own the goal before any model step
+        return ruled  # the rules, the chat place and gather own the goal before any model step
     if (instruction := help_instruction(given)):
         # The person's answer is a new instruction ("go to the channel that says daily stats"): the steps follow it.
         goal = instruction
-    if plan_path() in ("v1", "v1+strategy") and last.get("status") != "replan":
-        # v1's step decision answers plan turns (blind-5: v2's planner below v1 on P2), still inside the two
-        # constraints: a dialog first, never the failed or no-change step again. A replan stays v2's revision.
-        return await _recover(access, goal, given, dialog_on_screen(given), timeout=timeout, bearer=bearer, started=started,
-                              items=items, strategy=strategy)
-    if last.get("status") == "replan":
+    if last.get("status") == "replan":  # a replan inside a request group: v2's revision of what's left
         return await _revise(access, goal, given, timeout=timeout, bearer=bearer, started=started)
-    box = dialog_on_screen(given)
-    if (box or last.get("status") == "failed" or last.get("changed") == "nothing") and (given.get("stage") or {}).get("elements"):
-        return await _recover(access, goal, given, box, timeout=timeout, bearer=bearer, started=started, items=items)
-    d = await _plan(access, goal, given, timeout=timeout, bearer=bearer)
-    if repeats_failure(d.first, attempts):
-        tried = await plan_with_reasoner(bearer, goal, given) if bearer else Decision()
-        if tried.actions and not repeats_failure(tried.first, attempts):
-            return _planned(tried.actions, tried, started)
-        return _planned([_act("escalate", reason="the last step changed nothing, and it came up again")],
-                        Decision(by=d.by, model=d.model, p=d.p, error=d.error), started)
-    return d
+    # v1's step decision, with the person's reasoning model's strategy beside it (blind-5: v2's planner was below v1
+    # on P2), inside the two constraints: a dialog first, never the failed or no-change step again.
+    return await _recover(access, goal, given, dialog_on_screen(given), timeout=timeout, bearer=bearer, started=started,
+                          items=items, strategy=strategy)
 
 
 async def _recover(access: tool_router.Access, goal: str, given: dict, box: tuple[dict, list[dict]] | None, *,
@@ -5155,9 +5199,6 @@ async def _plan(access: tool_router.Access, goal: str, given: dict, *, timeout: 
 NOT_ACTIONS = ("ask", "cannot", "escalate")
 
 
-def plan_path() -> str:
-    """voice_v2_plan_path: "v1" (v1's step decision answers plan turns) or "v2" (v2's planner)."""
-    return getattr(get_app_settings(), "voice_v2_plan_path", "v1")
 #: The decisions model's kind and target both at least this sure (the lower of the two) to plan a multi-step goal
 #: without the planning model; picked on the tuning rows (RESULTS.md).
 STEP_SURE = 0.9

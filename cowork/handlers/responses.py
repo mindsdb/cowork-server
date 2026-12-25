@@ -1193,15 +1193,6 @@ class ResponsesHandler:
             trace_metadata["ui_locale"] = self.ui_locale
         original_content = self._extract_original_content(request)
         self.origin = request.origin
-        # A voice call's hand-off to Anton asks for the computer as the
-        # floating widget's turns do (voice_anton_computer), only while the
-        # person's computer control is on and usable; every check below then
-        # treats it as a `computer: true` turn.
-        if request.origin == "voice" and not request.computer:
-            from cowork.services.computer import voice_handoff_computer
-
-            if await voice_handoff_computer(self.scope):
-                request = request.model_copy(update={"computer": True})
         disabled = (
             [dc.model_dump() for dc in request.disabled_connections]
             if request.disabled_connections else None

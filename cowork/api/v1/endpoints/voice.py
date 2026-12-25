@@ -4,10 +4,16 @@ GET  /voice/status   whether this deployment's MindsHub Inference serves live vo
 POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic, "computer" for the widget's push-to-talk
 POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator),
                      with the round's route, model and time in X-Operator-Route / -Model / -Ms
-POST /voice/extract  between a computer task's read and its act: the values the act needs, from the read
-                     text and the person's words only (ENG-5822)
+POST /voice/next     on the desktop, the voice loop's one next computer-api.1 call (cowork.services.voice_computer)
+POST /voice/v2/confirm  on the desktop, whether words heard after a yes still approve the action
+POST /voice/v2/{job}  on the desktop, v2's decisions: plan (the steps for Anton's desktop work); the other jobs only
+                     for apps released before the voice loop (deprecated)
+POST /voice/anton/epoch  on the desktop, a stop or new epoch for Anton's pending desktop requests
 
-All three act as the caller, with their own MindsHub credential. Status
+Deprecated, for apps released before the voice loop and removed after the next desktop release: /voice/consult,
+/voice/consult/outcome, /voice/extract, the v2 jobs other than plan and confirm, and /decide.
+
+Status, session and operate act as the caller, with their own MindsHub credential. Status
 answers ``available: false`` for any refusal or failure. Session keeps
 MindsHub's 401, 402, 403 or 429, and answers 409 where live voice is off;
 operate keeps 401, 402, 403 or 429. Either puts a code and a sentence for the
@@ -33,13 +39,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
-from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_computer, voice_consult, voice_loop, voice_memory, voice_operator, voice_screen, voice_step, voice_tools, voice_v2
+from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_computer, voice_consult, voice_memory, voice_operator, voice_screen, voice_step, voice_tools, voice_v2
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -47,8 +52,11 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+
 #: What /voice/extract reads of a window, at most (terminal text included).
 MAX_EXTRACT_LINES = 400
+
+
 MAX_EXTRACT_LINE_CHARS = 1_000
 
 
@@ -130,7 +138,7 @@ class VoiceOperateRequest(BaseModel):
     # (older clients, the web) means none.
     capabilities: list[str] = Field(default_factory=list, max_length=16)
     # The turn's tier from /voice/v2/turn (ENG-5836, draft.12): act or think takes Anton's tools away for this round.
-    # Honored only on the desktop with voice v2 on (voice_tier); none (the web, older clients) changes nothing.
+    # Honored only on the desktop (voice_tier); none (the web, older clients) changes nothing.
     tier: Literal["act", "think", "agent"] | None = None
     # The running computer task, the client's compact TaskState (ENG-5770):
     # context for the operator's model. None when no task runs.
@@ -338,12 +346,11 @@ async def voice_operate(
     return done.answer
 
 
-
 def voice_tier(tier: str | None) -> str | None:
     """The operate round's tier: the client's, only on the desktop with voice v2 on; else None (web voice unchanged)."""
     from cowork.services import computer
 
-    return tier if tier and get_app_settings().voice_v2_enabled and computer.on_desktop() else None
+    return tier if tier and computer.on_desktop() else None
 
 
 class VoiceConsultRequest(BaseModel):
@@ -434,6 +441,7 @@ class VoiceComposeRequest(VoiceStepRequest):
     candidate: str = Field(default="", max_length=voice_v2.MAX_COMPOSED_CHARS * 2)
 
 
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post("/consult", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_consult_route(
     body: VoiceComposeRequest | VoiceStepConsultRequest | VoiceConsultRequest, request: Request, response: Response,
@@ -445,12 +453,12 @@ async def voice_consult_route(
     a model failure; 400 on an observe answer it can't read; 403 under ZDR.
     ``kind: "step"`` is step mode's stuck step: ``{id, model, pick, cant?,
     reason?, ms}`` from the person's planning model (``voice_consult.step_consult``),
-    404 where ``/voice/step`` is. ``kind: "compose"`` is a compose pick's text:
+    404 off the desktop. ``kind: "compose"`` is a compose pick's text:
     ``{text, id, by, model?, ms}``, or ``{text: null, cant, reason}`` (``voice_consult.compose``)."""
     if isinstance(body, (VoiceStepConsultRequest, VoiceComposeRequest)):
         from cowork.services import computer
 
-        if not get_app_settings().voice_v2_enabled or not computer.on_desktop():
+        if not computer.on_desktop():
             raise HTTPException(status_code=404, detail="Not Found")
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
@@ -565,6 +573,7 @@ class VoiceExtractRequest(BaseModel):
     recent: list[Annotated[str, Field(max_length=1_000)]] = Field(default_factory=list, max_length=12)
 
 
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post("/extract", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_extract(
     body: VoiceExtractRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope)
@@ -673,11 +682,11 @@ def _gathered_within_bounds(given: dict) -> dict:
 
 
 def _v2_gate() -> None:
-    """Voice v2's routes are the desktop's: 404 with ``voice_v2_enabled`` off or off the desktop runtime, so cloud
-    and web voice never reach them."""
+    """Voice computer control's routes are the desktop's: 404 off the desktop runtime, so cloud and web voice never
+    reach them."""
     from cowork.services import computer
 
-    if not get_app_settings().voice_v2_enabled or not computer.on_desktop():
+    if not computer.on_desktop():
         raise HTTPException(status_code=404, detail="Not Found")
 
 
@@ -715,6 +724,7 @@ async def voice_v2_confirm(
 
 # Deprecated jobs: queue, recall, anchor, form and method. No current desktop client calls them (only its renderer's
 # allowlist names them); kept, unchanged, for released builds that may. Remove once no supported build names them.
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post("/v2/{job}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_v2_decide(
     job: Literal["resolve", "plan", "queue", "route", "recall", "anchor", "form", "method", "answer", "next", "turn", "think"],
@@ -793,8 +803,8 @@ async def _v2_job(job: str, access: tool_router.Access, body: VoiceV2Request, be
 
 
 def _strategy_context(scope: TenantScope | None, body: VoiceV2Request) -> voice_v2.StrategyContext | None:
-    """The v1+strategy path's context: the person's reasoning model opened as /consult opens it, per call."""
-    if scope is None or getattr(get_app_settings(), "voice_v2_plan_path", "v1") != "v1+strategy":
+    """The plan's strategy context: the person's reasoning model opened as /consult opens it, per call."""
+    if scope is None:
         return None
     from cowork.services import quick_edit
 
@@ -837,46 +847,18 @@ async def _v2_answer(job: str, access: tool_router.Access, body: VoiceV2Request,
     return await voice_v2.bg_method(access, body.say, body.given)
 
 
-@router.post("/step", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def voice_step_pick(
-    body: VoiceStepRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
-) -> dict:
-    """Step-by-step voice: exactly one macro and its params for one instruction (``voice_step.pick``): the rules
-    first, one call to the person's decisions model when they're unsure. ``{macro, params, place?, spelled,
-    confidence, rerun?, alternatives?, by}``. 404 with ``voice_v2_enabled`` off or off the desktop; 403 under ZDR or
-    with computer control off, as the v2 jobs."""
-    from cowork.services import computer
-
-    if not get_app_settings().voice_v2_enabled or not computer.on_desktop():
-        raise HTTPException(status_code=404, detail="Not Found")
-    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
-        raise _refuse_under_zdr(zdr)
-    if not await _computer_usable(scope, zdr):
-        raise HTTPException(status_code=403, detail={"code": "computer_unavailable", "message": "Computer control is off."})
-    ruled = voice_step.pick_rules(body.say, body.context)
-    access = None
-    if voice_step.model_gate(body.say, ruled, body.context):  # the same gate pick() applies
-        access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
-    done = await voice_step.pick(body.say, body.context, access=access)
-    response.headers["X-Voice-Step-Ms"] = str(done.ms)
-    return done.as_reply()
-
-
 class VoiceNextRequest(BaseModel):
     """One turn of the voice loop: the goal in the person's words, what they said during the run, and the steps so
-    far, over the client's world map (``map``, computer-map.1: the answer is one computer-api.1 call) or, until the
-    client moves to it, the window's state (``state``, step-loop.1)."""
+    far, over the client's world map (``map``, computer-map.1: the answer is one computer-api.1 call)."""
 
-    goal: str = Field(min_length=1, max_length=voice_loop.MAX_GOAL)
-    corrections: list[Annotated[str, Field(max_length=500)]] = Field(default_factory=list, max_length=voice_loop.MAX_CORRECTIONS)
+    goal: str = Field(min_length=1, max_length=voice_computer.MAX_GOAL)
+    corrections: list[Annotated[str, Field(max_length=500)]] = Field(default_factory=list, max_length=voice_computer.MAX_CORRECTIONS)
     run_id: str = Field(default="", max_length=100)
-    state: dict = Field(default_factory=dict)
-    map: dict | None = None
-    history: list[dict] = Field(default_factory=list, max_length=voice_loop.MAX_HISTORY)
-    # The computer-api.1 decider: "simple" routes to bring up, act or read (voice_computer.simple_call); absent or
-    # anything else is the default decider.
+    map: dict
+    history: list[dict] = Field(default_factory=list, max_length=voice_computer.MAX_HISTORY)
+    # The decider the client names ("simple"): accepted and ignored, the simple decider is the only one.
     decider: str = Field(default="", max_length=20)
-    # The simple decider's front-window screenshot: {jpeg_b64, w, h, window_ref}. It goes to the person's planning
+    # The front-window screenshot: {jpeg_b64, w, h, window_ref}. It goes to the person's planning
     # model only, and is never logged or kept.
     screen: dict | None = None
 
@@ -887,21 +869,18 @@ class VoiceNextRequest(BaseModel):
             raise ValueError("screen.jpeg_b64 is at most 2,000,000 characters")
         return value
 
-    @field_validator("state", "map", "history")
+    @field_validator("map", "history")
     @classmethod
     def _bounded(cls, value: Any) -> Any:
         if len(json.dumps(value, default=str)) > 240_000:
-            raise ValueError("state, map and history are at most 240 KB each")
+            raise ValueError("map and history are at most 240 KB each")
         return value
 
 
 async def _loop_gate(request: Request, scope: TenantScope) -> None:
-    """The voice loop's routes: 404 with ``voice_loop`` off or off the desktop; 403 under ZDR or with computer control
-    off, as /voice/step."""
-    from cowork.services import computer
-
-    if not get_app_settings().voice_loop or not computer.on_desktop():
-        raise HTTPException(status_code=404, detail="Not Found")
+    """The voice loop's routes, as v2's (``_v2_gate``): 404 off the desktop; 403 under ZDR or with computer control
+    off."""
+    _v2_gate()
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
         raise _refuse_under_zdr(zdr)
     if not await _computer_usable(scope, zdr):
@@ -929,10 +908,9 @@ class _Planning:
 async def voice_next_step(
     body: VoiceNextRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
 ) -> dict:
-    """The voice loop's one next call: over a map, one computer-api.1 call (``voice_computer.next_call``,
-    ``{contract, call, by, model, escalated, reason, ms}``); over a state, one step-loop.1 step
-    (``voice_loop.next_step``, ``{contract, step, ...}``). The person's decisions model, and their planning model in
-    the same call when the run stops making progress. Gated as ``_loop_gate``."""
+    """The voice loop's one next call over the map: one computer-api.1 call (``voice_computer.next_call``, ``{contract,
+    call, by, model, escalated, reason, ms}``), from the person's decisions model, and their planning model in the
+    same call when the run stops making progress. Gated as ``_loop_gate``."""
     await _loop_gate(request, scope)
     access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
     planning = _Planning(scope)
@@ -946,24 +924,17 @@ async def voice_next_step(
 
 
 async def _next_in_round(body: "VoiceNextRequest", scope: TenantScope, access: Any, planning: "_Planning") -> Any:
-    """One /voice/next round: a computer-api.1 call over a map, else a step-loop.1 step over a state."""
-    if body.map is not None:
-        from cowork.services import voice_desktop
+    """One /voice/next round: a computer-api.1 call over the map."""
+    from cowork.services import voice_desktop
 
-        try:
-            map_ = voice_computer.held_map(f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id else "", body.map)
-        except voice_computer.MapResend:
-            raise HTTPException(status_code=409, detail={"code": "map_resend", "message": "Send the whole map."}) from None
-        done: Any = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_,
-                                                   history=body.history, access=access, planning=planning,
-                                                   decider="simple" if body.decider == "simple" else "default",
-                                                   screen=body.screen if body.decider == "simple" else None,
-                                                   run_key=f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id
-                                                   else "")
-        await asyncio.to_thread(voice_computer.record_round, done, "simple" if body.decider == "simple" else "default")
-    else:
-        done = await voice_loop.next_step(goal=body.goal, corrections=body.corrections, state=body.state,
-                                          history=body.history, access=access, planning=planning)
+    run_key = f"{voice_desktop.owner_of(scope)}:{body.run_id}" if body.run_id else ""
+    try:
+        map_ = voice_computer.held_map(run_key, body.map)
+    except voice_computer.MapResend:
+        raise HTTPException(status_code=409, detail={"code": "map_resend", "message": "Send the whole map."}) from None
+    done = await voice_computer.next_call(goal=body.goal, corrections=body.corrections, map_=map_, history=body.history,
+                                          access=access, planning=planning, screen=body.screen, run_key=run_key)
+    await asyncio.to_thread(voice_computer.record_round, done)
     return done
 
 
@@ -1014,75 +985,6 @@ async def _voice_connectors(scope: TenantScope, request: Request, sent: dict | N
     return {"connected": list(connected.values()), "widgets": not off}
 
 
-class VoiceResolveRequest(BaseModel):
-    """A command and the client's world map (computer-map.1, L0 and L1 when it has it)."""
-
-    command: str = Field(min_length=1, max_length=voice_computer.MAX_GOAL)
-    map: dict = Field(default_factory=dict)
-
-    @field_validator("map")
-    @classmethod
-    def _bounded(cls, value: dict) -> dict:
-        if len(json.dumps(value, default=str)) > 240_000:
-            raise ValueError("map is at most 240 KB")
-        return value
-
-
-@router.post("/resolve", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def voice_resolve(
-    body: VoiceResolveRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope),
-) -> dict:
-    """What a command brings up (desktop, app, window, tab, pane, section) and the GO-TO calls to get there
-    (``voice_computer.resolve``): the map's names first, one choice from the person's decisions model when they
-    don't settle it. ``{contract, target, calls, by, alternatives, model, ms}``. Gated as ``_loop_gate``."""
-    await _loop_gate(request, scope)
-    target, _ = voice_computer.resolve_rules(body.command, voice_computer.Map.of(body.map))
-    access = None
-    if target is None:
-        access = await tool_router.access_for(scope, bearer=mindshub_credential(request), org_bearer=caller_bearer(request))
-    return (await voice_computer.resolve(body.command, body.map, access=access)).as_response()
-
-
-class VoiceVisionRequest(BaseModel):
-    """A window region's screenshot (a data URL, ``image_size`` its pixels), where it is on screen (``region``, screen
-    points), the request, and the elements already labelled there."""
-
-    request: str = Field(min_length=1, max_length=2_000)
-    window: str = Field(default="", max_length=40)
-    region: list[float] = Field(min_length=4, max_length=4)
-    image: str = Field(min_length=1, max_length=8_000_000)
-    image_size: list[float] = Field(min_length=2, max_length=2)
-    elements: list[dict] = Field(default_factory=list, max_length=voice_computer.MAX_ELEMENTS)
-
-    @field_validator("region", "image_size")
-    @classmethod
-    def _positive(cls, value: list[float]) -> list[float]:
-        if any(v <= 0 for v in value[-2:]):
-            raise ValueError("sizes are positive")
-        return value
-
-
-@router.post("/vision", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def voice_vision(
-    body: VoiceVisionRequest, request: Request, response: Response, scope: TenantScope = Depends(get_tenant_scope),
-) -> dict:
-    """Labels for what the accessibility tree misses in a window region, from the person's planning model reading
-    its screenshot (``voice_computer.vision``): ``{contract, merge: {window, elements[source: vision]}, model, ms}``,
-    or ``merge: null`` with ``reason``. Gated as ``_loop_gate``, as every model call is under ZDR."""
-    await _loop_gate(request, scope)
-    planning = _Planning(scope)
-    try:
-        llm = await planning()
-        if llm is None:
-            return voice_computer.Seen(window=body.window, reason="no_planning_model").as_response()
-        done = await voice_computer.vision(request=body.request, window=body.window, region=body.region, image=body.image,
-                                           image_size=body.image_size, elements=body.elements, llm=llm)
-    finally:
-        await planning.close()
-    response.headers["X-Voice-Vision-Ms"] = str(done.ms)
-    return done.as_response()
-
-
 class VoiceAntonEpoch(BaseModel):
     """The voice call's word to Anton's desktop tool (ENG-5836): the epoch it
     is in now, and whether the person said stop (every Anton request, or one
@@ -1102,10 +1004,10 @@ async def voice_anton_epoch(body: VoiceAntonEpoch, scope: TenantScope = Depends(
     (``voice_desktop.stop``): each matching do, tell or show answers
     ``stopped`` at once, and the bridge is told to drop them. No read before
     it, so it answers in milliseconds: ``{ok, epoch, cancelled, ms}``. 404
-    with ``voice_anton_desktop_tool`` off or off the desktop."""
+    off the desktop."""
     from cowork.services import computer, voice_desktop
 
-    if not voice_desktop.enabled() or not computer.on_desktop():
+    if not computer.on_desktop():
         raise HTTPException(status_code=404, detail="Not Found")
     done = voice_desktop.stop(voice_desktop.owner_of(scope), epoch=body.epoch, stop_all=body.stop, group=body.group_id)
     return {"ok": True, **done}
@@ -1118,6 +1020,7 @@ class VoiceConsultOutcome(BaseModel):
     worked: bool
 
 
+# Deprecated (ENG-5836): only desktop apps released before the voice loop call this; mindsdb/cowork-server#1598 deletes it.
 @router.post(
     "/consult/outcome", status_code=204, dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
@@ -1134,3 +1037,5 @@ async def voice_consult_outcome(
         if access.target is not None:
             voice_memory.learn_from(scope, access, action, voice_operator.lesson_writer(bearer))
     return Response(status_code=204)
+
+

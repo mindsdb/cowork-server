@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from unittest import mock
-import logging
 
 import httpx
 import pytest
@@ -723,7 +723,6 @@ async def test_a_target_the_table_doesnt_have_is_unsure_not_a_500(jev, monkeypat
     assert answered.json()["tool_calls"] == [] and answered.json()["act"] is None
 
 
-
 async def test_decide_without_a_decisions_model_is_409(jev, monkeypatch):
     _decisions(monkeypatch, available=False)
     answered = await _decide(_step_body())
@@ -844,9 +843,6 @@ def test_the_operate_computer_tool():
     assert '{"channel": "Daily Stats"}' in tool["description"]
 
 
-# ── the caller's configured decisions model drives every decision (ENG-5770) ──
-
-
 def _settings_model(monkeypatch, model: str, *, base_url="https://api.mindshub.ai/v1", api_key="k"):
     """The caller's settings resolve to *model* (``quick_edit.decisions_to_ask``)."""
     from cowork.services import quick_edit
@@ -903,6 +899,9 @@ async def test_an_organizations_own_decision_model_is_asked_at_its_own_url(jev, 
     assert str(request.url) == "https://decide.example.com/v1/decisions"
     assert request.headers["authorization"] == "Bearer own-key"
     assert jev.seen[0]["model"] == "our-router"
+
+
+# ── the caller's configured decisions model drives every decision (ENG-5770) ──
 
 
 def test_no_model_is_named_in_the_decision_paths():
@@ -1039,9 +1038,6 @@ def test_synonyms_name_a_controls_place():
     assert voice_tools.relevance("Output volume Sound", voice_tools.hint_words("mute")) == 1
 
 
-# ── /decide on the helper's observe answer ───────────────────────────────
-
-
 async def test_decide_takes_the_helpers_observe_and_answers_the_act(jev):
     observe = _observe()
     jev.tool = "type"
@@ -1112,6 +1108,9 @@ async def test_an_observe_answer_reporting_a_pending_stop_is_read_like_any_other
     assert answered.status_code == 200, answered.text
     assert answered.json()["act"]["commands"] == voice_tools.act_request(
         "click", {"target": "c2"}, observe=_observe())["commands"]
+
+
+# ── /decide on the helper's observe answer ───────────────────────────────
 
 
 # ── reading tasks, browser tabs and keys (the owner's retest) ─────────────
@@ -1336,9 +1335,6 @@ def test_any_other_key_is_refused(key):
         voice_tools.act_request("press_key", {"key": key}, observe=_observe())
 
 
-# ── contract v1.5: the helper's text read, and tabs with their host ──────
-
-
 def _with_text(lines: list[dict], cut: bool = False) -> dict:
     observe = _reading_observe()
     observe["elements"]["text"] = {"lines": lines, "cut": cut}
@@ -1383,6 +1379,9 @@ async def test_decide_reads_out_the_helpers_text_and_never_steps_on_it(jev, read
     assert window == ["Ben: lunch at 1? (in Slack › random)"]
     # The step's own question reads the controls, never the text.
     assert "lunch" not in json.dumps(jev.seen[0]["state"])
+
+
+# ── contract v1.5: the helper's text read, and tabs with their host ──────
 
 
 def test_the_contract_fixtures_tolerate_a_text_read():
