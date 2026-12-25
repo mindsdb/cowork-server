@@ -1464,17 +1464,21 @@ def _artifact_primary(folder: Path, metadata: ArtifactMetadata | None):
 
 
 def _access_state(folder: Path, metadata: ArtifactMetadata) -> ArtifactAccessView:
-    """The access state of the folder's primary file, in one file store hop;
-    404 when the folder has no publishable file."""
+    """The access state of the page the folder is published as, in one file
+    store hop; 404 when the folder has no publishable file."""
     from cowork.services.artifacts import published_access_view
+    from cowork.services.publish import _resolve_publish_target
 
-    primary = _artifact_primary(folder, metadata)
-    if primary is None:
+    if _artifact_primary(folder, metadata) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="This artifact has no publishable file.",
         )
-    return published_access_view(folder, primary)
+    # Read under the key a publish writes: a doc's is its page, not its primary.
+    _target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
+        folder, container_dirs=[folder.parent]
+    )
+    return published_access_view(published_dir, published_dir / published_key)
 
 
 class _AccessRead(NamedTuple):
