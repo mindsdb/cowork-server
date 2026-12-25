@@ -384,6 +384,26 @@ def test_pages_identify_the_writer_at_creation_and_the_project_of_a_personal_sou
 
 
 @pytest.mark.usefixtures("handoff_held")
+def test_images_with_the_same_name_carry_their_relative_paths_after_the_notes(
+    factory_home, factory_work_item_project, library_api, tmp_path,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    notes = tmp_path / "notes"
+    (notes / "reports").mkdir(parents=True)
+    (notes / "login.md").write_text("# Login")
+    (notes / "login.png").write_bytes(b"first")
+    (notes / "reports" / "login.png").write_bytes(b"second")
+    _set_folder(db_uri=uri, project_id=project, folder=notes)
+    assert list_library_folder(db_uri=uri, project_id=UUID(project), owner_user_id="owner").listed == 3
+
+    note, *images = _search(client=library_api, q="login")
+    assert note["kind"] == "source" and "path" not in note
+    assert sorted((hit["title"], hit["path"]) for hit in images) == [
+        ("login.png", "login.png"), ("login.png", "reports/login.png"),
+    ]
+
+
+@pytest.mark.usefixtures("handoff_held")
 def test_a_listed_source_is_never_the_persons_own_and_one_added_through_cowork_is(
     factory_home, factory_work_item_project, write_report, library_api, tmp_path,
 ):

@@ -16,7 +16,7 @@ from cowork.factory.contract import LaunchMode
 from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.findings_document import findings_page_id, latest_contributors
 from cowork.factory.library import page_writer_name, project_labels
-from cowork.factory.library_contracts import PageKind
+from cowork.factory.library_contracts import IMAGE_KIND, PageKind
 from cowork.factory.library_listing import listed
 from cowork.factory.dialect import json_seq, on_postgresql
 from cowork.factory.library_text_index import contains, folded_needle, page_text_matches
@@ -80,6 +80,8 @@ class AgentHit(_Hit):
 class PageHit(_Hit):
     type: Literal["page"] = "page"
     kind: PageKind
+    #: An image's path relative to its Library folder, so the window can tell identical file names apart.
+    path: str | None = Field(default=None, exclude_if=lambda value: value is None)
     writer: FlowAgent | None
     writer_name: str | None = None
     writer_is_user: bool = False
@@ -246,7 +248,8 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
 
 def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     """The owner's listed pages that match ``q`` by their title or the words of their current text
-    (``page_text_matches``)."""
+    (``page_text_matches``), newest first, with every image after every note, so images never take a note's place
+    under the limit."""
     page = LibraryPageRow.__table__
     first_version = PageVersionRow.__table__.c
     user_authored = select(first_version.page_id).where(
@@ -255,6 +258,7 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     ).exists()
     query = select(
         page.c.page_id.label("id"), page.c.project_id, page.c.work_item_id, page.c.title, page.c.kind,
+        case((page.c.kind == IMAGE_KIND, page.c.path)).label("path"),
         page.c.writer_flow_agent.label("writer"),
         page_writer_name().label("writer_name"), ((page.c.kind == "source") & user_authored).label("writer_is_user"),
         _items.title.label("work_item_title"), _items.line_key, _items.notes_page_id,
@@ -263,7 +267,7 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     ))).where(
         page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")),
         page_text_matches(session=session, q=q),
-    ).order_by(page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
+    ).order_by(page.c.kind == IMAGE_KIND, page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
     rows = session.execute(query).mappings().all()
     contributors = latest_contributors(session=session, page_ids=[
         row["id"] for row in rows if row["kind"] == "findings" and row["work_item_id"]

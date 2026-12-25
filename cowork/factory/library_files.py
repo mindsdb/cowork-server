@@ -1,4 +1,5 @@
-"""Serve the image files a Library page's Markdown names, and store the images the user pastes into a page.
+"""Serve the image files a Library page's Markdown names and the ones the Library lists as pages of their own, and
+store the images the user pastes into a page.
 
 A page names an image by a path relative to its project's Library folder,
 the same coordinates as the page row's own ``path``: the project's own
@@ -8,6 +9,10 @@ only the page row and the project's folder row, never the page's file, so it
 starts no outside-change check and writes nothing. The file is read through
 the pinned no-follow walk the artifact drafts use, and it is served only as
 the image type its own bytes say it is.
+
+An image a listing found in a project's own Library folder is a page itself
+(``IMAGE_KIND``). Its page names one file, its own, so its read serves the
+page's own path and nothing beside it (``_read_listed_image``).
 
 A pasted image is stored in the project's Library folder under ``images/``,
 by the same folder lookup the read uses (``LibraryRoots.project_folder``), so
@@ -34,14 +39,19 @@ from cowork.factory.library import (
     PASTED_IMAGES_DIRNAME,
     LibraryError,
     LibraryFolder,
+    LibraryRoots,
+    PageLocationError,
     _page_folder,
     _refuse_without_room,
     library_roots,
     owned_page,
+    page_location,
     pasted_image_link,
     real_images_path,
 )
-from cowork.factory.library_contracts import initial_path
+from cowork.factory.library_contracts import IMAGE_KIND, initial_path
+from cowork.factory.models import LibraryPageRow
+from cowork.factory.watched_files import read_named_file
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, local_project_in_transaction
 from cowork.factory.write_path import read_transaction
 from cowork.schemas.artifact_export import OmittedReason
@@ -181,10 +191,47 @@ def _named_parts(*, parts: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(named)
 
 
+def _read_listed_image(*, roots: LibraryRoots, page: LibraryPageRow, path: str) -> PageImage:
+    """The image a listed image's own page is for.
+
+    Only the page's own ``path``, as stored, names it, and the file is read
+    where that stored path places it (``page_location``), following no link,
+    so a name that holds a character Windows refuses opens where the volume
+    holds it. The type comes from the bytes alone: PNG, JPEG, GIF or WebP
+    (``sniff_image_type``), and any other bytes raise
+    ``LibraryError("unsupported_image")``.
+    """
+    if path != page.path:
+        raise LibraryError("not_found")
+    try:
+        location = page_location(roots=roots, page=page)
+        data = read_named_file(
+            base=location.folder.base, parts=(*location.folder.names, location.name), limit=LIBRARY_MAX_FILE_BYTES,
+            host_root=location.folder.host_root,
+        )
+    except PageLocationError:
+        raise LibraryError("not_found") from None
+    except OSError as error:
+        if error.errno in _NOTHING_TO_SERVE:
+            raise LibraryError("not_found") from None
+        raise
+    if data == "too_large":
+        raise LibraryError("too_large", max_bytes=LIBRARY_MAX_FILE_BYTES)
+    if not isinstance(data, bytes):
+        raise LibraryError("not_found")
+    media_type = sniff_image_type(data)
+    if media_type is None:
+        raise LibraryError("unsupported_image")
+    return PageImage(data=data, media_type=media_type)
+
+
 def read_page_image(
     *, db_uri: str, owner_user_id: str, page_id: str, path: str
 ) -> PageImage:
     """The image file at *path* in the project Library folder of the owner's listed page.
+
+    An image's own page serves only its own file (``_read_listed_image``).
+    For every other page the rules below hold.
 
     Raises ``LibraryError("not_found")`` for an unknown, archived or another
     owner's page, for a path that isn't plain names, names a hidden part,
@@ -201,6 +248,13 @@ def read_page_image(
     Any other ``OSError``, such as ``EIO`` or ``EMFILE`` while the project
     folder opens or the walk reads, raises as itself.
     """
+    with read_transaction(db_uri=db_uri) as session:
+        page = owned_page(
+            session=session, owner_user_id=owner_user_id, page_id=page_id
+        )
+        roots = library_roots(session=session, db_uri=db_uri)
+    if page.kind == IMAGE_KIND:
+        return _read_listed_image(roots=roots, page=page, path=path)
     try:
         parts = split_relative_path(text=path)
     except ArtifactFileRefused:
@@ -216,13 +270,7 @@ def read_page_image(
     if any(_WINDOWS_INVALID_CHARACTERS.intersection(part) for part in parts):
         raise LibraryError("not_found")
     parts = _named_parts(parts=parts)
-    with read_transaction(db_uri=db_uri) as session:
-        page = owned_page(
-            session=session, owner_user_id=owner_user_id, page_id=page_id
-        )
-        project_folder = library_roots(session=session, db_uri=db_uri).project_folder(
-            project_id=page.project_id
-        )
+    project_folder = roots.project_folder(project_id=page.project_id)
     try:
         with _page_folder(folder=project_folder, create=False) as folder:
             data = read_artifact_file_entry(

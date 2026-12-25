@@ -578,7 +578,7 @@ def test_the_watcher_keeps_no_new_stamp_on_a_page_its_first_read_opened_meanwhil
         location = library._location(session=session, page=session.get(LibraryPageRow, page_id))
     monkeypatch.setattr(library, "_page_file_stamp", opened_then_edited)
 
-    library._follow_unread_file(db_uri=db_uri, page_id=page_id, location=location, stored=listed)
+    library._follow_unread_file(db_uri=db_uri, page_id=page_id, kind="source", location=location, stored=listed)
 
     assert _versions(home=factory_home, page_id=page_id) == [(1, "external", None)]
     assert library.stored_file_stamp(page=_page(db_uri=db_uri, page_id=page_id)) == first_read[0]

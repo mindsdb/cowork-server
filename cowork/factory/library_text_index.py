@@ -45,6 +45,7 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, delete, select
 
 from cowork.factory.dialect import contains_text, is_postgresql_uri, on_postgresql, utf8_text
+from cowork.factory.library_contracts import IMAGE_KIND
 from cowork.factory.models import (
     LIBRARY_TEXT_INDEX_TABLE,
     LibraryPageRow,
@@ -412,8 +413,8 @@ def _index_unread_files(*, db_uri: str, stop: threading.Event, failed: dict[str,
 
 
 def _unread_pages(*, db_uri: str, failed: dict[str, FileStamp | None]) -> list[_UnreadPage]:
-    """Each page with no version and no row whose file the pass reads, newest first, placed once by the Library
-    folders read in the same transaction, with one warning for the pages no Library folder holds
+    """Each page with no version and no row whose file the pass reads, never an image's, newest first, placed once by
+    the Library folders read in the same transaction, with one warning for the pages no Library folder holds
     (``_placed_pages``), each of which goes into ``failed`` with the stamp it keeps. It leaves a page whose stamp
     names something that holds no text to read (no file, a link, a file over the size limit), a page that keeps
     the stamp ``failed`` holds for it, and each page of a project whose own Library folder isn't there, as on a
@@ -431,7 +432,7 @@ def _unread_pages(*, db_uri: str, failed: dict[str, FileStamp | None]) -> list[_
         roots = library_roots(session=session, db_uri=db_uri)
         rows = session.exec(
             select(LibraryPageRow)
-            .where(col(LibraryPageRow.head_version) == 0, _no_text_row())
+            .where(col(LibraryPageRow.head_version) == 0, LibraryPageRow.kind != IMAGE_KIND, _no_text_row())
             .order_by(col(LibraryPageRow.updated_at).desc(), LibraryPageRow.page_id)
         ).all()
         seen = {page.page_id: stored_file_stamp(page=page) for page in rows}

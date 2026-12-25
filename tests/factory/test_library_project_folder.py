@@ -102,7 +102,7 @@ def _row(*, db_uri: str, page_id: str) -> LibraryPageRow:
 
 
 def _list_file(
-    *, db_uri: str, project_id: str, path: str, body: bytes, kind: str = "source",
+    *, db_uri: str, project_id: str, path: str, body: bytes | None, kind: str = "source",
     changed_at: datetime = datetime(2026, 12, 4, 9, 30, tzinfo=UTC),
 ) -> str:
     with write_transaction(db_uri=db_uri) as session:

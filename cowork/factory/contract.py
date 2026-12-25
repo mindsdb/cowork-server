@@ -280,6 +280,14 @@ LIBRARY_WATCH_ENTRY_LIMIT = 10_000
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_FOLDER_FILE_LIMIT = 50_000
 
+#: Maximum image files, at any depth, that a listing of a project's own
+#: Library folder takes. An image never counts toward
+#: ``LIBRARY_FOLDER_FILE_LIMIT``, and a Markdown file never counts here. Past
+#: this limit the walk takes no more images and goes on for Markdown files, and
+#: the listing's ``skipped_files`` say ``too_many_images``.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
+LIBRARY_FOLDER_IMAGE_LIMIT = 50_000
+
 #: Maximum entries of any kind a walk of a project's own Library folder visits
 #: before it stops, so a folder that holds a large code tree can't hold up a
 #: Save or a start. A folder that its ignore files name counts as one
@@ -299,19 +307,22 @@ LibraryFolderLimit = Literal[
 ]
 
 #: Why a listing of a project's own Library folder made no page for a Markdown
-#: file it found, as each of a listing's ``skipped_files`` names it.
+#: or an image file it found, as each of a listing's ``skipped_files`` names it.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LibrarySkipReason = Literal[
-    # The file holds more than ``LIBRARY_MAX_BODY_BYTES``.
+    # The Markdown file holds more than ``LIBRARY_MAX_BODY_BYTES``.
     "too_large",
     # The sidecar could not read the file, or found a link where the walk found the file.
     "unreadable",
     # A page's path can't hold the file's name or path.
     "name",
+    # An image the walk found past ``LIBRARY_FOLDER_IMAGE_LIMIT``.
+    "too_many_images",
 ]
 
 #: The most skipped files one listing's answer names in ``skipped_files``,
-#: the first by path; its ``unlisted_files`` still counts them all.
+#: the first by path, with the images past ``LIBRARY_FOLDER_IMAGE_LIMIT``
+#: after every other file; its ``unlisted_files`` still counts them all.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 LIBRARY_SKIPPED_FILES_LIMIT = 1000
 

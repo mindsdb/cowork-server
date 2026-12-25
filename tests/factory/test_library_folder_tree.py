@@ -31,7 +31,7 @@ from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import _engines_for, write_transaction
 from tests.factory.conftest import _set_folder
 from tests.factory.test_library_own_folder_files import _pending
-from tests.factory.test_library_project_folder import OWNER, _list_file, _put, _row, _store_page
+from tests.factory.test_library_project_folder import OWNER, PNG, _list_file, _put, _row, _store_page
 
 #: The day the tests' pages last changed, before each one's own offset.
 DAY = datetime(2026, 12, 4, 9, 30, tzinfo=UTC)
@@ -73,16 +73,18 @@ def _listed(own: Own, path: str, *, minutes: int = 0, unread: bool = False, kind
     return page_id
 
 
-def _many(own: Own, paths: Sequence[str], *, at: Callable[[int], datetime], unread: Callable[[int], bool]) -> list[str]:
+def _many(
+    own: Own, paths: Sequence[str], *, at: Callable[[int], datetime], unread: Callable[[int], bool], kind: str = "source",
+) -> list[str]:
     """A folder group page for each of ``paths``, stored in one write as a listing stores it, with no file."""
     with write_transaction(db_uri=own.db_uri) as session:
         pages = []
         for index, path in enumerate(paths):
             page = library._new_page(
-                owner_user_id=OWNER, project_id=own.project_id, work_item_id=None, title=path, kind="source",
+                owner_user_id=OWNER, project_id=own.project_id, work_item_id=None, title=path, kind=kind,
                 at=at(index), path=path, file_origin="folder", names=own.names,
             )
-            page.head_version = 1
+            page.head_version = 0 if kind == "image" else 1
             page.read_at = None if unread(index) else at(index)
             pages.append(page)
         session.add_all(pages)
@@ -284,9 +286,89 @@ def test_a_project_with_no_folder_of_its_own_answers_an_empty_level(factory_work
     response = library_api.get(FACTORY_LIBRARY_FOLDER_TREE_PATH, params={"project_id": factory_work_item_project})
     assert response.status_code == 200
     assert response.json() == {
-        "dir": "", "folder_name": None, "total": 0, "unread": 0, "away": False, "folders": [], "pages": [],
+        "dir": "", "folder_name": None, "total": 0, "unread": 0, "images": 0, "away": False, "folders": [], "pages": [],
         "next": None,
     }
+
+
+# --- Images beside the notes ---------------------------------------------------------
+
+
+def _image(own: Own, path: str, *, minutes: int = 0) -> str:
+    """An image the person keeps at ``path``, and the page a listing made for it, last changed ``minutes`` after DAY."""
+    _put(folder=own.folder, path=path, body=PNG)
+    return _list_file(
+        db_uri=own.db_uri, project_id=own.project_id, path=path, body=None, kind="image",
+        changed_at=DAY + timedelta(minutes=minutes),
+    )
+
+
+def test_each_kind_answers_its_own_files_and_folders_and_neither_changes_a_count(own, library_api):
+    """A folder with only images is in no answer about notes, and one with only notes in none about images, while
+    ``total``, ``unread`` and ``images`` stay the same whichever kind is asked for."""
+    note = _listed(own, "plan.md", unread=True)
+    older, newer = _image(own, "a.png", minutes=1), _image(own, "b.png", minutes=2)
+    library.set_page_read_state(db_uri=own.db_uri, owner_user_id=OWNER, page_id=older, opened_version=None)
+    _listed(own, "both/deep/notes.md", unread=True)
+    _image(own, "both/deep/shot.png")
+    _listed(own, "notes only/n.md")
+    _image(own, "images only/deep/shot.png")
+
+    notes, images = (_level(library_api, own, kind=kind) for kind in ("source", "image"))
+
+    assert _level(library_api, own) == notes
+    for level in (notes, images):
+        assert (level.total, level.unread, level.images) == (3, 2, 4)
+    assert [(node.name, node.total, node.unread, node.images) for node in notes.folders] == [
+        ("both", 1, 1, 1), ("notes only", 1, 0, 0),
+    ]
+    assert [(node.name, node.total, node.unread, node.images) for node in images.folders] == [
+        ("both", 1, 1, 1), ("images only", 0, 0, 1),
+    ]
+    assert (_ids(notes.pages), _ids(images.pages)) == ([note], [older, newer])
+    assert {page.kind for page in images.pages} == {"image"}
+
+
+def test_an_images_cursor_reads_the_next_part_of_the_images_alone(own, library_api):
+    images = [_image(own, f"{index}.png", minutes=index) for index in range(3)]
+    _listed(own, "between.md", minutes=1)
+
+    first = _level(library_api, own, kind="image", limit=2)
+    second = _level(library_api, own, kind="image", limit=2, after=first.next)
+
+    assert (_ids(first.pages), _ids(second.pages), second.next) == ([images[2], images[1]], [images[0]], None)
+
+
+def test_the_notes_answers_are_the_same_with_and_without_images(own, library_api):
+    """``notes/a.png`` comes before ``Notes/p.md`` in key order and spells the folder another way, and the folder of
+    notes keeps its own spelling."""
+    _listed(own, "a.md", minutes=1, unread=True)
+    _listed(own, "b.md", minutes=9)
+    _listed(own, "Notes/p.md", minutes=3)
+    _listed(own, "Notes/deep/q.md", minutes=4, unread=True)
+    archived = _listed(own, "old.md")
+    library.trash_page(db_uri=own.db_uri, owner_user_id=OWNER, page_id=archived)
+    _store_page(db_uri=own.db_uri, project_id=own.project_id, kind="source")
+
+    def answers() -> list:
+        levels = [
+            _level(library_api, own, **params).model_dump(
+                exclude={"images": True, "folders": {"__all__": {"images"}}},
+            )
+            for params in ({}, {"limit": 1}, {"dir": "notes"}, {"dir": "Notes/deep"}, {"dir": "ui"})
+        ]
+        everything = {"include_trashed": True, "include_reminded": True}
+        lists = [
+            _pages(own, **filters)
+            for filters in ({}, {"folder_tree": True}, everything, {"folder_tree": True, **everything},
+                            {"kinds": ["source"]}, {"unread_only": True}, {"q": "p"})
+        ]
+        return [*levels, *lists]
+
+    before = answers()
+    for path in ("0.png", "zz.png", "notes/a.png", "Notes/deep/p.png", "ui/p.png"):
+        _image(own, path, minutes=60)
+    assert answers() == before
 
 
 def _big_folder(own: Own) -> list[str]:
@@ -512,10 +594,14 @@ def test_a_notes_folder_of_thousands_of_pages_answers_each_level_quickly(own, li
     Each level is read three times, and the time that counts is the fastest. One read on a CI runner can land in a
     pause that has nothing to do with the read, such as a full garbage collection of a worker that has run thousands
     of tests, and one such Inbox read took 1.6 s while the root read beside it took 0.12 s. A slower read path makes
-    every one of the three reads slower, so the fastest still catches it."""
+    every one of the three reads slower, so the fastest still catches it.
+
+    The folder holds two images beside each note, and each level is read for its notes and for its images."""
     paths = _notes_folder_paths()
     _many(own, paths, at=lambda index: DAY + timedelta(seconds=index), unread=lambda index: index % 5 == 0)
-    for path in paths[:4 + 618]:
+    images = [f"{path.removesuffix('.md')} {number}.png" for path in paths for number in (1, 2)]
+    _many(own, images, at=lambda index: DAY + timedelta(seconds=index), unread=lambda index: False, kind="image")
+    for path in (*paths[:4 + 618], *images[:2 * (4 + 618)]):
         _put(folder=own.folder, path=path, body=b"# A note\n")
 
     readers = _engines_for(db_uri=own.db_uri).readers
@@ -526,25 +612,28 @@ def test_a_notes_folder_of_thousands_of_pages_answers_each_level_quickly(own, li
 
     timings: dict[str, float] = {}
     statements: dict[str, int] = {}
-    for level, own_files in (("", 4), ("Inbox", LIBRARY_FOLDER_LEVEL_PART)):
+    part = LIBRARY_FOLDER_LEVEL_PART
+    for level, kind, own_files in (
+        ("", "source", 4), ("", "image", 8), ("Inbox", "source", part), ("Inbox", "image", part),
+    ):
         for _ in range(3):
             executed.clear()
             event.listen(readers, "before_cursor_execute", record)
             try:
                 started = time.perf_counter()
-                answer = _level(library_api, own, dir=level)
+                answer = _level(library_api, own, dir=level, kind=kind)
                 seconds = time.perf_counter() - started
             finally:
                 event.remove(readers, "before_cursor_execute", record)
             assert len(answer.pages) == own_files
-            name = level or "root"
+            name = f"{level or 'root'} {kind}"
             timings[name] = min(timings.get(name, seconds), seconds)
             statements[name] = max(statements.get(name, 0), len(executed))
     with capsys.disabled():
-        print(f"\nfolder tree level reads over {len(paths)} pages, best of three: " + ", ".join(
+        print(f"\nfolder tree level reads over {len(paths) + len(images)} pages, best of three: " + ", ".join(
             f"{level} {seconds * 1000:.0f} ms in {statements[level]} statements" for level, seconds in timings.items()
         ))
     root = _level(library_api, own)
-    assert (root.total, len(root.folders)) == (8_900, 12)
+    assert (root.total, root.images, len(root.folders)) == (8_900, 17_800, 12)
     assert all(count <= LEVEL_READ_STATEMENTS_MAX for count in statements.values()), statements
     assert all(seconds < LEVEL_READ_SECONDS_MAX for seconds in timings.values()), timings

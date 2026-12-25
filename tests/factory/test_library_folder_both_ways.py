@@ -886,6 +886,7 @@ def _images_held(scene: Scene, *, held: Literal["file", "link", "read-only"], pa
     if pasted:
         _a_pasted_screenshot(scene)
     images = scene.notes / "images"
+    listed = tuple(NOTES)
     if held == "file":
         _put(folder=scene.notes, path="images", body=b"A file named images.")
     elif held == "link":
@@ -893,7 +894,9 @@ def _images_held(scene: Scene, *, held: Literal["file", "link", "read-only"], pa
     else:
         _put(folder=scene.notes, path="images/team-logo.png", body=b"The team's logo.")
         _lock(scene, images, 0o555)
-    return Pick(folder=scene.notes, listed=tuple(NOTES))
+        # The person's own image lists as a page too.
+        listed = (*listed, "images/team-logo.png")
+    return Pick(folder=scene.notes, listed=listed)
 
 
 def _another_file_at_a_pasted_images_name(scene: Scene) -> Pick:
@@ -905,7 +908,7 @@ def _another_file_at_a_pasted_images_name(scene: Scene) -> Pick:
 def _the_same_image_at_its_name(scene: Scene) -> Pick:
     path = _a_pasted_screenshot(scene)
     _put(folder=scene.notes, path=path, body=SCREENSHOT)
-    return Pick(folder=scene.notes, listed=tuple(NOTES))
+    return Pick(folder=scene.notes, listed=(*NOTES, path))
 
 
 def _a_pasted_screenshot_in_the_store(scene: Scene, *, readable: bool) -> Pick:
@@ -914,7 +917,8 @@ def _a_pasted_screenshot_in_the_store(scene: Scene, *, readable: bool) -> Pick:
     path = _a_pasted_screenshot(scene)
     if not readable:
         _lock(scene, scene.store.home / "library" / scene.project_id / path, 0o000)
-    return Pick(folder=scene.notes, listed=tuple(NOTES)) if readable else Pick(folder=scene.notes)
+    # The Save copies the screenshot into the repository, where its listing finds it.
+    return Pick(folder=scene.notes, listed=(*NOTES, path)) if readable else Pick(folder=scene.notes)
 
 
 def _handbook_docs(scene: Scene) -> Path:
@@ -1403,7 +1407,7 @@ def _watched(*, entries: int) -> Callable[[Scene], Seen]:
         scans = scene.notes / "archive" / "2019" / "scans"
         _put(folder=scans, path="index.md", body=b"# Scans\n")
         for index in range(entries - 1):
-            (scans / f"scan {index:05}.jpg").write_bytes(b"")
+            (scans / f"scan {index:05}.tiff").write_bytes(b"")
         assert _save(scene.api, project_id=scene.project_id, folder=scene.notes).status_code == 200
         watcher = _configured(home=scene.request.getfixturevalue("watched_home"), monkeypatch=scene.monkeypatch)
         stopped = sorted(stop.status.largest_folder for stop in watcher.stops.values())

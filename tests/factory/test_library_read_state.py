@@ -87,7 +87,10 @@ def test_mark_routes_require_proof_and_the_page_owner(library_api, write_report,
             assert library_api.post(f"{url}/{verb}", json=body, headers=WINDOW).status_code == 404
         assert library_api.get(url).json()["read_at"] == before
         assert library_api.post(f"{url}/{verb}", json=body, headers=WINDOW).status_code == 204
-    for version in (0, -1, True, None):
+    # A page with a version was never shown at version 0, which only an image has, so nothing changes.
+    assert library_api.post(f"{url}/read", json={"version": 0}, headers=WINDOW).status_code == 204
+    assert library_api.get(url).json()["read_at"] is None
+    for version in (-1, True, None):
         assert library_api.post(f"{url}/read", json={"version": version}, headers=WINDOW).status_code == 422
     assert library_api.get(url).json()["read_at"] is None
 
