@@ -459,6 +459,16 @@ def test_the_browser_shows_only_when_needed_by_default_and_the_person_can_say_ot
     assert get_user_settings(LOCAL_SCOPE).browser_only_when_needed is False
 
 
+def test_learning_from_sites_is_on_by_default_and_the_persons_own(client):
+    from cowork.common.settings.user_settings import UserSettings, get_user_settings, setting_is_org_scoped
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    assert UserSettings().learn_from_sites is True
+    assert setting_is_org_scoped("learn_from_sites") is False
+    assert client.put("/api/v1/settings/learn_from_sites", json={"value": "false"}).status_code == 200
+    assert get_user_settings(LOCAL_SCOPE).learn_from_sites is False
+
+
 def test_no_setting_offers_an_exit_city_or_a_proxy():
     """Sites see MindsDB's own addresses: no setting picks where the browser
     leaves from or names a proxy that carries it."""
@@ -611,6 +621,34 @@ def test_the_harness_gives_a_desktop_turn_the_apps_browser(app_browser):
     assert config.token.get_secret_value() == APP_BROWSER.token.get_secret_value()
     off = SimpleNamespace(browser_enabled=False)
     assert asyncio.run(_browser_config(off, channel_context=None, conversation_id="conv-1", project_id=None)) is None
+
+
+class _FakeLessonsConfig:
+    """anton's SiteLessonsConfig, which the pinned anton may not have yet."""
+
+    def __init__(self, *, dir, write):
+        self.dir, self.write = dir, write
+
+
+def test_a_desktop_turn_with_the_browser_gets_the_persons_site_lessons(monkeypatch):
+    from cowork.harnesses.anton_harness.harness import _site_lessons_config
+
+    monkeypatch.setattr(svc, "site_lessons_config_class", lambda: _FakeLessonsConfig)
+    on = SimpleNamespace(learn_from_sites=True)
+    config = _site_lessons_config(on, object(), write=True)
+    assert config.dir.name == "site_lessons" and config.write is True
+    # A model-comparison side reads lessons but never writes them.
+    assert _site_lessons_config(on, object(), write=False).write is False
+
+
+def test_no_site_lessons_when_learning_is_off_there_is_no_browser_or_anton_lacks_them(monkeypatch):
+    from cowork.harnesses.anton_harness.harness import _site_lessons_config
+
+    monkeypatch.setattr(svc, "site_lessons_config_class", lambda: _FakeLessonsConfig)
+    assert _site_lessons_config(SimpleNamespace(learn_from_sites=False), object(), write=True) is None
+    assert _site_lessons_config(SimpleNamespace(learn_from_sites=True), None, write=True) is None
+    monkeypatch.setattr(svc, "site_lessons_config_class", lambda: None)
+    assert _site_lessons_config(SimpleNamespace(learn_from_sites=True), object(), write=True) is None
 
 
 def test_without_a_decisions_model_no_turn_gets_the_browser(app_browser, web, decisions):

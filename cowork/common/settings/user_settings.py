@@ -892,6 +892,14 @@ class UserSettings(Settings):
         title="Show The Browser Only When Needed",
         description="Show the agent's browser only when it needs the person.",
     )
+    # Untagged like browser_enabled. On, a desktop turn with the app's own
+    # browser shows the agent its lessons for each site and learns new ones
+    # after the turn, into the person's own folder. Apart from memory settings.
+    learn_from_sites: bool = Field(
+        default=True,
+        title="Learn From Sites",
+        description="Let the agent keep short lessons about the sites it uses, to waste fewer steps next time.",
+    )
     # Talk to your Mac or PC (ENG-5748, ENG-5822). Untagged like browser_enabled: whether the
     # agent may drive this computer is the person's own choice. Off by default; once
     # on, it only does something on the desktop, for a turn the floating widget
