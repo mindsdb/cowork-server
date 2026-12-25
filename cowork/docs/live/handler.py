@@ -12,6 +12,7 @@ of its own when it is saved: it comes back among the changes, marked ``own``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 import weakref
@@ -161,6 +162,8 @@ class _Session:
             return
         else:
             refused = await self._edit(sub, message)
+            if self._docs.get(doc) is not sub or not sub.live:
+                return  # doc.closed was the last word; the next doc.opened tells whether it is saved
         if refused is not None:
             await connection.send_json({
                 "type": "doc.refused", "doc": doc, "seq": seq, "code": refused.code, "message": refused.message})
@@ -173,6 +176,10 @@ class _Session:
             given = _Ops.model_validate(message)
         except ValidationError:
             return DocError("bad_op", f"an edit has a base and 1 to {MAX_OPS} operations.")
+        try:
+            json.dumps(message, ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            return DocError("bad_op", "the edit holds half of a character.")
         undo = sub.sent(given.seq)
         if undo is None:
             return None  # sent twice; the stream shows the first

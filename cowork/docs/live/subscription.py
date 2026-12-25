@@ -11,13 +11,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 from cowork.db.scoped import scope_from_principal
 from cowork.db.units import FilesystemBusy, run_efs
-from cowork.docs.changelog import MAX_BATCH_BYTES, Batch, State, get_changelog
+from cowork.docs.changelog import MAX_BATCH_BYTES, Batch, ChangeLog, State, get_changelog
 from cowork.docs.doc_diff import size
 from cowork.docs.model import DocError
 from cowork.docs.service import Changes, changes_since, last_seq, shown_to
@@ -134,12 +135,10 @@ class Subscription:
         self.state = None
         saved = [seq for seq, answer in self._undo.items() if answer.done()]
         try:
-            now = await self._by_the_file(state)
+            now = await self._by_the_file(state, at_most=MAX_CATCH_UP_BYTES)
         except FilesystemBusy:
             raise DocError("busy", "the doc couldn't be read right now; try again in a moment.") from None
         batches = now.batches
-        if batches is not None and size(batches) > MAX_CATCH_UP_BYTES:
-            batches = None
         shown = shown_to(batches or [], self.scope.user_id, self.client_id)
         await self._add_undo(shown)
         for seq in saved:  # the doc read here has them or has lost them: sent again, they go to the writer
@@ -182,12 +181,13 @@ class Subscription:
                 await self._send("doc.changes", batches=shown)
                 self.state = _end(part)
 
-    async def _by_the_file(self, state: State) -> Changes:
-        """What came after ``state``, by the file and the log together."""
+    async def _by_the_file(self, state: State, *, at_most: int | None = None) -> Changes:
+        """What came after ``state``, by the file and the log together; no batches when they
+        are longer than ``at_most`` bytes."""
         log = get_changelog()
         if log is None:
             raise DocError("off", "editing together is off on this server.")
-        now = await run_efs(partial(changes_since, self.folder, state, log), scope=self.scope)
+        now = await run_efs(partial(_since, self.folder, state, log, at_most), scope=self.scope)
         if now.batches and now.batches[-1]["hash"] == self._doc.ended:
             return now._replace(batches=None)  # they lead past the file to where it no longer is
         return now
@@ -208,18 +208,24 @@ def _end(batches: list[Batch]) -> State:
     return State(batches[-1]["rev"], batches[-1]["hash"])
 
 
-def _parts(batches: list[Batch]) -> list[list[Batch]]:
+def _since(folder: Path, state: State, log: ChangeLog, at_most: int | None) -> Changes:
+    now = changes_since(folder, state, log)
+    return now if at_most is None or not now.batches or size(now.batches) <= at_most else now._replace(batches=None)
+
+
+def _parts(batches: list[Batch]) -> Iterator[list[Batch]]:
     """``batches`` as messages of about MAX_BATCH_BYTES at most."""
-    parts: list[list[Batch]] = []
-    room = 0
+    part: list[Batch] = []
+    room = MAX_BATCH_BYTES
     for batch in batches:
         length = size(batch)
-        if not parts or length > room:
-            parts.append([])
-            room = MAX_BATCH_BYTES
-        parts[-1].append(batch)
+        if part and length > room:
+            yield part
+            part, room = [], MAX_BATCH_BYTES
+        part.append(batch)
         room -= length
-    return parts
+    if part:
+        yield part
 
 
 __all__ = ["SUBSCRIPTION_S", "Subscription"]

@@ -16,6 +16,7 @@ from cowork.docs import changelog, service, writer
 from cowork.docs.changelog import LogUnavailable, MemoryChangeLog
 from cowork.docs.hub import DocHub
 from cowork.docs.live import handler, subscription, tokens, watch
+from cowork.docs.model import DocError
 from cowork.docs.redis_changelog import RedisChangeLog
 from cowork.docs.relay import DocRelay
 from cowork.docs.service import create_doc, ops_change
@@ -290,6 +291,24 @@ async def test_a_file_rewritten_while_an_editor_catches_up_is_noticed(folder, lo
     await until(lambda: ann.heard("reload"))
 
 
+@pytest.mark.parametrize("renews", [False, True])
+async def test_a_file_rewritten_while_a_slow_editor_opens_is_noticed(folder, renews):
+    ann = Editor(folder)
+    if renews:
+        await ann.open()
+    token = await ann.token()
+    ann.socket.reads.clear()
+    ann.send("open", clientId="ann", rev=ann.rev, hash=ann.hash, token=token)
+    await asyncio.sleep(0.1)  # doc.opened is on its way out
+    [live] = watch._docs[asyncio.get_running_loop()].values()
+    path = folder / DOC_FILENAME
+    path.write_text(path.read_text().replace("three", "THREE"))
+    await live._look()
+    await live._look()
+    ann.socket.reads.set()
+    await until(lambda: ann.heard("reload"))
+
+
 async def test_a_busy_file_store_is_asked_again_and_costs_no_reload(folder, log, monkeypatch):
     monkeypatch.setattr(subscription, "BUSY_RETRY_S", 0.05)
     ann = Editor(folder)
@@ -319,7 +338,7 @@ async def test_a_rewritten_file_is_noticed_once_the_file_store_answers(folder, m
     await until(lambda: ann.heard("reload"))
 
 
-async def test_a_log_that_hangs_is_waited_for_once(folder, monkeypatch):
+async def test_editors_do_not_wait_in_turn_for_a_log_that_hangs(folder, monkeypatch):
     editors = [Editor(folder, f"e{n}") for n in range(5)]
     for e in editors:
         await e.open()
@@ -621,6 +640,34 @@ async def test_an_edit_that_breaks_the_writer_is_refused_and_the_rest_go_on(fold
         assert (await ann.answer("refused"))["code"] == "failed"
     await ann.saved(ann.type("y"))
     await writer.stop()
+
+
+async def test_half_a_character_is_refused_for_good(folder):
+    ann = Editor(folder)
+    await ann.open()
+    ann.type("\ud83d")
+    assert (await ann.answer("refused"))["code"] == "bad_op"
+    ann.edit({"op": "delete", "target": "\ud83d"})
+    refused = await ann.answer("refused")
+    assert refused["code"] == "bad_op" and refused["message"].encode()
+
+
+async def test_an_edit_refused_after_the_subscription_ended_is_not_told(folder, monkeypatch):
+    ann, let_go = Editor(folder), asyncio.Event()
+    await ann.open()
+
+    async def slow(*_args):
+        await let_go.wait()
+        raise DocError("gone", "gone")
+
+    monkeypatch.setattr(handler, "submit", slow)
+    ann.type("x")
+    await asyncio.sleep(0.05)
+    ann.expire()
+    await until(lambda: ann.heard("closed"))
+    let_go.set()
+    await asyncio.sleep(0.05)
+    assert ann.heard("refused") == []
 
 
 async def test_a_publish_is_passed_on(folder):

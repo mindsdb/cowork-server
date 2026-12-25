@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -388,3 +390,25 @@ def test_a_doc_replaced_while_it_is_opened_is_read_again(tmp_path, monkeypatch):
 
     monkeypatch.setattr(store, "dir_open", replaced)
     assert store.load_doc(folder)["title"] == "Plan" and len(writes) == 2
+
+
+def test_a_file_that_cannot_be_looked_at_is_closed(tmp_path, monkeypatch):
+    folder = create_doc(tmp_path / "artifacts", title="Plan", markdown="one", by="user").folder
+    real, opened, closed = store.dir_open, [], []
+
+    def noted(d, name, flags, *args):
+        fd = real(d, name, flags, *args)
+        opened.append(fd)
+        return fd
+
+    def fails(fd):
+        raise OSError(errno.ESTALE, "stale")
+
+    close = os.close
+    with monkeypatch.context() as m:
+        m.setattr(store, "dir_open", noted)
+        m.setattr(store.os, "fstat", lambda fd: fails(fd) if fd in opened else os.stat(fd))
+        m.setattr(store.os, "close", lambda fd: (closed.append(fd), close(fd)))
+        with pytest.raises(OSError):
+            store.load_doc(folder)
+    assert opened and set(opened) <= set(closed)

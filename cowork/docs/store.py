@@ -284,7 +284,11 @@ def read_child(d: PinnedDir, name: str, *, max_bytes: int) -> bytes:
             if exc.errno == errno.ELOOP:
                 raise DocError("bad_doc", f"{name} in this doc's folder is a link; it is not followed.") from exc
             raise
-        found = os.fstat(fd)
+        try:
+            found = os.fstat(fd)
+        except OSError:
+            os.close(fd)
+            raise
         if found.st_nlink != 0 or last_try:
             break
         os.close(fd)  # a write put a new file at the name since the open: that one is the doc

@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 POLL_S = 2.0
-# After a log that didn't answer, how long nobody here asks it again.
+# After a log that didn't answer, how long the others here don't wait for it in turn.
 LOG_REST_S = 1.0
 
 
@@ -148,7 +148,7 @@ class LiveDoc:
         elif self._doubt is None:
             self.ended = None
         for sub in list(self._subs):
-            sub.wake(check_file=certain and sub.state is not None and sub.state.hash != state.hash)
+            sub.wake(check_file=certain and (sub.state is None or sub.state.hash != state.hash))
 
 
 # One set per event loop: a subscription's tasks belong to the loop its connection is on.

@@ -120,7 +120,7 @@ Editors that edit together do it over the realtime WebSocket (`cowork.docs.live`
 - A client that reads slowly holds up its own subscription only: `cowork.realtime.protocol` makes a send wait for it, and the subscription reads the log on afterwards.
 - A batch may come twice, in `doc.changes` and again in the `doc.opened` of a renewal: the editor passes over one that is not newer than what it has. Only the first carries `undo`.
 - When the log can't tell how the doc got where it is, the editor hears `doc.reload` once and nothing more until it has read the doc and sent `doc.open` with the new state; that needs no token while the subscription lasts. An edit too long for the log is `{"reload": true}` in its batch: the editor reads the doc again too, but the batches after it keep coming.
-- After `doc.closed` `{reason}` nothing more comes of that doc until it is opened again: `expired`, `gone`, `token`, `off`, `busy`, `failed`, `rate_limited`, `too_many`, `bad_message`, or the code of a doc that can't be read (`bad_doc`, `too_big`). `doc.published` says the shared page changed. `doc.close` leaves a doc.
+- After `doc.closed` `{reason}` nothing more comes of that doc until it is opened again, a renewal that fails included: `expired`, `gone`, `token`, `off`, `busy`, `failed`, `rate_limited`, `too_many`, `bad_message`, or the code of a doc that can't be read (`bad_doc`, `too_big`). `doc.published` says the shared page changed. `doc.close` leaves a doc.
 - A connection may send 20 doc messages a second and have 16 docs open. One doc has one subscription on a connection, so one `clientId`: opening it with another one takes the first one's place.
 
 With it off there is no log, and an edit that names its base is taken only when that base is the newest doc.

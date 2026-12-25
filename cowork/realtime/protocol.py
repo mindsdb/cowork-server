@@ -14,6 +14,13 @@ class RealtimeProtocol(WebSocketsSansIOProtocol):
     def resume_writing(self) -> None:
         self.writable.set()
 
+    def keepalive_timeout(self) -> None:
+        super().keepalive_timeout()
+        # It closes the socket once everything is sent, which a client that reads nothing
+        # would put off for as long as its TCP connection lives.
+        if self.transport.get_write_buffer_size():
+            self.transport.abort()
+
     def connection_lost(self, exc: Exception | None) -> None:
         self.writable.set()  # whoever waits finds the socket closed
         super().connection_lost(exc)
