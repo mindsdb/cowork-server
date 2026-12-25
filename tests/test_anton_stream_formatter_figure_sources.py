@@ -1540,3 +1540,64 @@ class TestTheFigureSourcesEventIsUnchanged:
         frames = await _every_input_shape(compacted=True) + await _every_input_shape(compacted=False)
 
         assert frames == _EVERY_INPUT_SHAPE_FRAMES.read_text()
+
+
+def _cell_that_shows(*texts: str, stdout: str = "", pod: bool = False) -> list:
+    """A cell that printed `stdout` and showed the user `texts` with
+    print_to_user(), as anton streams it in process or as a pod sends it."""
+    code = "print_to_user(report)"
+    cell = json.dumps({"code": code, "stdout": stdout, "stderr": "", "error": None, "description": "Build report"})
+    results = [("scratchpad", "exec", cell), *(("print_to_user", "message", text) for text in texts)]
+    events = [
+        StreamToolUseStart(id="toolu_show", name="scratchpad"),
+        StreamToolUseDelta(id="toolu_show", json_delta=json.dumps({"action": "exec", "code": code})),
+        StreamToolUseEnd(id="toolu_show"),
+    ]
+    for name, action, content in results:
+        if pod:
+            events += step_stream_events(
+                {"step": "tool_result", "name": name, "action": action, "content": content, "id": "toolu_show"}
+            )
+        else:
+            events.append(StreamToolResult(name=name, action=action, content=content, id="toolu_show"))
+    return events
+
+
+class TestTextACellShowedTheUser:
+    """print_to_user() sends its text as a message, not in the cell's stdout."""
+
+    @pytest.mark.parametrize("pod", [False, True], ids=["in-process", "cloud-pod"])
+    async def test_a_figure_only_the_shown_text_holds_names_the_cell(self, pod: bool):
+        events = await _run(
+            *_cell_that_shows("| region | sales |\n| EU | 48,317 |", "| US | 1,250 |", stdout="done", pod=pod),
+            StreamTextDelta(text="The EU sold 48,317 and the US 1,250."),
+        )
+
+        figures = _by_text(_figures(events))
+        for text in ("48,317", "1,250"):
+            assert figures[text]["sources"] == [{"tool_use_id": "toolu_show", "page": None}]
+
+    async def test_the_note_on_a_cut_text_is_no_source(self):
+        events = await _run(
+            *_cell_that_shows("Showing the first 50,000 of 120,000 characters.\n\n```text\nrow 317\n```"),
+            StreamTextDelta(text="The log has 120,000 rows; row 317 failed."),
+        )
+
+        figures = _by_text(_figures(events))
+        assert figures["120,000"]["origin"] == "none"
+        assert figures["317"]["origin"] == "step"
+
+    async def test_a_replayed_cells_shown_part_is_not_what_it_printed(self):
+        result = (
+            "[output]\nP100,S1,250\n\n[shown to user]\n102 lines, 4,308 characters. The user sees this text above "
+            "your reply, so don't repeat it. It starts with:\nrow 317"
+        )
+        events = await _run_turn(
+            TurnContext(question="What is at S1?"),
+            StreamTextDelta(text="S1 holds 250 units; the text has 4,308 characters."),
+            TurnHistory(_tool_rows("toolu_rows", "scratchpad", {"action": "exec", "name": "main", "code": "x"}, result)),
+        )
+
+        figures = _by_text(_figures(events))
+        assert figures["250"]["sources"] == [{"tool_use_id": "toolu_rows", "page": None}]
+        assert figures["4,308"]["origin"] == "none"
