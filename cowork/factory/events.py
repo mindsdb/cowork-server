@@ -46,7 +46,7 @@ from cowork.factory.send_record_contracts import SendBox, SendRecordReason, Send
 from cowork.factory.stage_steps import StageStep
 from cowork.factory.tray_contracts import TrayReason, TraySendState
 from cowork.factory.work_item_contracts import (
-    FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, WorkItem, WorkItemMode, WorkKind,
+    FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, TitleFrom, WorkItem, WorkItemMode, WorkKind,
 )
 
 #: The kinds whose event may have no session: a work item's own changes, and
@@ -758,6 +758,8 @@ class WorkItemFieldChange(EventData):
 _WORK_ITEM_FIELD_TYPES = {
     name: TypeAdapter(field.rebuild_annotation()) for name, field in WorkItem.model_fields.items()
 }
+#: Beside ``title`` when the title came from the work item's source, so no person changed it. It moves no Inbox entry.
+_WORK_ITEM_FIELD_TYPES["title_from"] = TypeAdapter(TitleFrom)
 
 
 class WorkItemChanges(RootModel[dict[str, WorkItemFieldChange]]):

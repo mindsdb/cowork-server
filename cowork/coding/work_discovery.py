@@ -26,6 +26,7 @@ def linear_issue_link(url: str, identifier: str) -> str | None:
     """Identify an issue within its workspace, allowing the title slug to change."""
     try:
         parsed = urlparse(url)
+        port = parsed.port
     except ValueError:
         return None
     parts = parsed.path.strip("/").split("/")
@@ -34,7 +35,8 @@ def linear_issue_link(url: str, identifier: str) -> str | None:
         or not parts[0] or parts[1] != "issue" or parts[2].casefold() != identifier.casefold()
     ):
         return None
-    return f"{parsed.netloc}/{parts[0]}/issue/{identifier}".casefold()
+    host = parsed.netloc.removesuffix(":443") if port == 443 else parsed.netloc
+    return f"{host}/{parts[0]}/issue/{identifier}".casefold()
 
 
 class DeveloperWorkDiscovery:

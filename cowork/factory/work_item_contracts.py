@@ -169,6 +169,12 @@ ItemType = Literal["work_item", "todo"]
 #: (``first_start.claude_permission``).
 WorkItemMode = Literal["manual", "auto"]
 
+#: Who a work item's title came from, which only the sidecar reads. ``person``: someone typed it, so nothing replaces
+#: it. ``text``: Factory made it from the Start's text or an agent wrote it, so the first source's title or the ticket
+#: Plan creates may replace it. ``source``: it is a source's own title, or the source has none to give, so only the
+#: ticket Plan creates may replace it.
+TitleFrom = Literal["person", "text", "source"]
+
 
 class WorkItem(WorkItemFields):
     id: str

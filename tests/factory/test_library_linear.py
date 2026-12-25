@@ -1414,6 +1414,9 @@ def test_the_upload_rollback_keeps_the_link_and_drops_only_its_own_columns(page_
         with engine.begin() as connection:
             config = lineage.factory_alembic_config()
             config.attributes["connection"] = connection
+            at_the_heads = columns(connection)
+            # Below the work items' title_from, which a later revision added.
+            command.downgrade(config, "348ce4e0906f")
             before = columns(connection)
             # From the upload's last revision, so what a later one adds doesn't count.
             command.downgrade(config, "e27d90b4c6f1")
@@ -1424,7 +1427,7 @@ def test_the_upload_rollback_keeps_the_link_and_drops_only_its_own_columns(page_
             assert connection.exec_driver_sql("SELECT page_id, enabled FROM factory_findings_sync").fetchall() == [
                 (page_world[1], 0)]
             command.upgrade(config, "heads")
-            assert columns(connection) == before
+            assert columns(connection) == at_the_heads
     finally:
         engine.dispose()
 

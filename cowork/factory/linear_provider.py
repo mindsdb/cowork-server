@@ -91,6 +91,30 @@ class _Issue(BaseModel):
         return SourceLink(provider="linear", ref=self.identifier, url=self.url)
 
 
+class _TeamKey(BaseModel):
+    key: str
+
+
+class NamedIssue(BaseModel):
+    """One issue of the Project's team, as its link and its title need it."""
+
+    identifier: str
+    url: str
+    title: str
+    trashed: bool | None = None
+    team: _TeamKey
+
+
+class NamedTickets(BaseModel):
+    """What Linear answered for the ids a text holds. An id of the Project's team that ``issues`` leaves out isn't in
+    the team as this account sees it, or a person deleted it."""
+
+    #: By upper-case reference.
+    issues: dict[str, NamedIssue]
+    #: The asked keys that name a team this account sees.
+    team_keys: frozenset[str]
+
+
 _ISSUE_FIELDS = (
     "id identifier url title priority description archivedAt trashed state { id name } team { id key } "
     "parent { id }"
@@ -100,6 +124,18 @@ query FactoryLinearIssues($filter: IssueFilter!) {
   issues(filter: $filter, first: 1, includeArchived: true) { nodes { %s } }
 }
 """ % _ISSUE_FIELDS
+#: The issues with these numbers in one team, and which of these keys name a team the account sees, in one request.
+_NAMED_ISSUES = """
+query FactoryLinearNamedIssues($filter: IssueFilter!, $first: Int!) {
+  issues(filter: $filter, first: $first, includeArchived: true) { nodes { identifier url title trashed team { key } } }
+}
+"""
+_NAMED_ISSUES_AND_TEAMS = """
+query FactoryLinearNamedIssuesAndTeams($filter: IssueFilter!, $first: Int!, $keys: [String!]!) {
+  issues(filter: $filter, first: $first, includeArchived: true) { nodes { identifier url title trashed team { key } } }
+  teams(filter: { key: { in: $keys } }, first: 50) { nodes { key } }
+}
+"""
 _CREATE = """
 mutation FactoryLinearCreate($input: IssueCreateInput!) {
   issueCreate(input: $input) { success issue { %s } }
@@ -220,6 +256,26 @@ class LinearProvider:
         if issue.team.key != self.team or ref not in (issue.id, issue.identifier):
             raise LinearRefusal("out_of_scope")
         return issue
+
+    @_refuses_unexpected_replies
+    def named_tickets(self, *, refs: list[str], team_keys: list[str]) -> NamedTickets:
+        """The issues of the Project's team that ``refs`` name, and which of ``team_keys`` are teams, in one request.
+        Every failure raises ``LinearRefusal``, so an id this leaves out is one that Linear itself didn't have."""
+        numbers = [int(ref.rsplit("-", 1)[1]) for ref in refs]
+        variables: dict[str, Any] = {
+            # Linear refuses a page of no issues.
+            "filter": {"team": {"key": {"eq": self.team}}, "number": {"in": numbers}}, "first": max(len(numbers), 1),
+        }
+        if team_keys:
+            answer = self._query(_NAMED_ISSUES_AND_TEAMS, **variables, keys=team_keys)
+            keys = frozenset(_TeamKey.model_validate(node).key for node in answer["teams"]["nodes"])
+        else:
+            answer, keys = self._query(_NAMED_ISSUES, **variables), frozenset()
+        issues = [NamedIssue.model_validate(node) for node in answer["issues"]["nodes"]]
+        return NamedTickets(team_keys=keys, issues={
+            issue.identifier: issue for issue in issues
+            if issue.identifier in refs and issue.team.key == self.team and not issue.trashed
+        })
 
     def _issue(self, ref: str) -> _Issue:
         found = self._find(ref)

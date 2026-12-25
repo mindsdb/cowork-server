@@ -31,7 +31,9 @@ from cowork.factory.contract import (
     HOSTED_HARNESSES,
     LIBRARY_MAX_BODY_BYTES,
     REPOSITORY_NOT_CLONED,
+    SHOWN_TICKET_REFS_MAX,
     START_MODE_CHANGED,
+    TICKETS_UNLINKED,
     ClaudeStartEffort,
     CodexEffort,
     ModelId,
@@ -63,12 +65,14 @@ from cowork.factory.project_modes import remember_mode
 from cowork.factory.schemas import FactoryStartedRows
 from cowork.factory.session_launches import active_agent_launch_in_transaction
 from cowork.factory.short_title import short_title
+from cowork.factory.source_titles import StartSources, clean_title, read_source_title, read_start_sources
+from cowork.factory.ticket_ids import WEB_ADDRESS
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, FLOW_AGENT_LABELS, PR_FIX, FlowAgent, Origin, RepositorySelection, SourceLink, WorkItem,
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
 )
 from cowork.factory.work_item_repositories import (
-    CLONE_REPOSITORY, check_coordinator_repositories, uncloned_repositories,
+    CLONE_REPOSITORY, check_coordinator_repositories, resolve_work_item_repositories, uncloned_repositories,
 )
 from cowork.factory.work_items import (
     NoRepositoryLeft,
@@ -159,6 +163,15 @@ class FactoryStartRequest(BaseModel):
     #: coordinator's suggestion. None where the user made none. Only a request with ``coordinator_prepares`` sends
     #: it, since any other Start launches ``pick`` itself.
     own_picks: StartOwnPicks | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The bare ticket ids of the text that the Start box already said it can't link, an empty list at the first
+    #: click. With an empty list, an id that links nothing answers 409 ``TICKETS_UNLINKED`` and writes nothing. With
+    #: ids, the person saw them and clicked again, so the Start goes on without the ones that still link nothing. Each
+    #: click reads every id again, so one that can be read by now links. A request that leaves the
+    #: field out, as an older window's or a to-do's does, is never stopped. Left out when None, so a retry from an
+    #: older window still hashes to its stored digest.
+    shown_ticket_refs: Annotated[list[str], Field(max_length=SHOWN_TICKET_REFS_MAX)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @field_validator("opening")
     @classmethod
@@ -345,7 +358,6 @@ class ProposalRefused(ValueError):
     make."""
 
 
-_URL = re.compile(r"""(?<![\w/:])https?://[^\s<>"']+""", re.IGNORECASE)
 _LINEAR_ISSUE = re.compile(r"/[A-Za-z0-9_-]+/issue/([A-Za-z][A-Za-z0-9]*-[0-9]+)(?:/[^/]+)?/?")
 _GITHUB_ITEM = re.compile(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)(?:/([a-z]+))?/?")
 #: A PR's tabs, which a link copied from one of them names after the PR's number.
@@ -398,11 +410,16 @@ def _image_link_alts(line: str) -> list[str] | None:
         at = path_end + 1
 
 
-def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -> WorkItemCreate:
+def _draft(
+    *, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None, read: StartSources = StartSources(),
+) -> WorkItemCreate:
     """The work item the Start box's ``text`` describes. Its description keeps the whole text. Its title leaves out
     each line that holds only one provider link and each line that holds only image links. When nothing is left,
     the title is the one provider item's reference, else the first image's alt text, else "Image". The title is then
-    shortened to its first sentence (``short_title``)."""
+    shortened to its first sentence (``short_title``).
+
+    ``read`` holds what the providers answered for the text (``read_start_sources``). The tickets its bare ids name
+    follow the pasted links, and the first source's own title replaces the one made from the text."""
     sources = {}
     kept_lines = []
     removed_link = False
@@ -413,7 +430,7 @@ def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -
             removed_link = True
             continue
         only_link = False
-        for match in _URL.finditer(line):
+        for match in WEB_ADDRESS.finditer(line):
             url = match[0].rstrip(".,;:!?)]}")
             source = source_link(url=url)
             if source is not None:
@@ -432,7 +449,9 @@ def _draft(*, text: str, kind: WorkKind | None, pr: PrFixTarget | None = None) -
             title = next(iter(sources.values())).ref
         elif image_alts:
             title = image_alts[0].strip() or "Image"
-    title = short_title(title)
+    title = read.title or short_title(title)
+    for ticket in read.tickets:
+        sources.setdefault((ticket.provider, ticket.ref.casefold()), ticket)
     # Fix my PR works in the PR's repository alone, from the PR's own base.
     repositories = [RepositorySelection(resource_id=pr.resource_id, base_branch=pr.base)] if pr else None
     return WorkItemCreate(
@@ -680,6 +699,35 @@ def _start_todo(
     return item
 
 
+def _check_start(*, session: Session, owner: str, request: FactoryStartRequest) -> WorkItemMode:
+    """Refuse a new Start that Cowork's own records already rule out, and answer the mode its work item starts in."""
+    check_update_page(
+        session=session, owner_user_id=owner, project_id=str(request.project_id),
+        page_id=request.update_page_id, text=request.text,
+    )
+    mode = _unpicked_mode(session=session, owner=owner, request=request)
+    if request.mode is None and request.shown_mode is not None and request.shown_mode != mode:
+        # The pill read the project's mode before a pick in another Start box landed, so this Start would
+        # make a work item in a mode the person never saw.
+        raise AskError(status_code=409, body={"reason": START_MODE_CHANGED, "mode": mode})
+    return mode
+
+
+def _read_sources(
+    *, db_uri: str, request: FactoryStartRequest, sources: list[SourceLink], pr: PrFixTarget | None,
+) -> StartSources:
+    """What Linear and GitHub answer for the request's text. A to-do keeps the title its person typed, and its card has
+    no Start box to name an id in, so its Start reads nothing."""
+    if request.work_item_id is not None:
+        return StartSources()
+    # Fix my PR's check read the PR. Its title is the first source's only when no other link comes before it.
+    checked = pr is not None and sources[0].kind == "pull_request"
+    return read_start_sources(
+        db_uri=db_uri, project_id=str(request.project_id), text=request.text, sources=sources,
+        known_title=clean_title(pr.title) if checked else None,
+    )
+
+
 def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) -> FactoryStartReceipt:
     # The request UUID belongs to the owner across all their projects. Comparing
     # the original payload keeps a retried click from silently changing the work.
@@ -688,38 +736,42 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
     omit_default = {"pick": {"harness"}} if request.pick.harness == "claude_code" else None
     digest = hashlib.sha256(request.model_dump_json(exclude=omit_default).encode()).hexdigest()
     pr = None
-    if request.work_kind == PR_FIX:
-        with read_transaction(db_uri=db_uri) as session:
-            replay = session.get(AskRow, ask_id) is not None
+    read = StartSources()
+    with read_transaction(db_uri=db_uri) as session:
+        replay = session.get(AskRow, ask_id) is not None
         if not replay:
-            # GitHub answers outside the write transaction; a refusal creates nothing.
+            # The write checks the same again. A Start it will refuse never calls Linear or GitHub.
+            _check_start(session=session, owner=owner, request=request)
+            # Fix my PR works in the PR's repository alone, which its own check reads.
+            if request.work_item_id is None and request.work_kind != PR_FIX:
+                resolve_work_item_repositories(session=session, project_id=str(request.project_id), selection=None)
+    if not replay:
+        # Linear and GitHub answer outside the write transaction; a refusal creates nothing.
+        sources = _draft(text=request.text, kind=request.work_kind).sources
+        if request.work_kind == PR_FIX:
             try:
-                pr = check_own_pr(
-                    db_uri=db_uri, project_id=str(request.project_id),
-                    sources=_draft(text=request.text, kind=request.work_kind).sources,
-                )
+                pr = check_own_pr(db_uri=db_uri, project_id=str(request.project_id), sources=sources)
             except PrFixRefused as refused:
                 raise AskError(status_code=409, body={"reason": refused.reason}) from None
+        read = _read_sources(db_uri=db_uri, request=request, sources=sources, pr=pr)
     with write_transaction(db_uri=db_uri) as session:
         row = session.get(AskRow, ask_id)
         if row is None:
             if request.work_kind == PR_FIX and pr is None:
                 # A replay found a row that has gone again: check the PR as a first click does.
                 raise AskError(status_code=409, body={"reason": "start_request_conflict"})
-            check_update_page(
-                session=session, owner_user_id=owner, project_id=str(request.project_id),
-                page_id=request.update_page_id, text=request.text,
-            )
-            draft = _draft(text=request.text, kind=request.work_kind, pr=pr)
-            mode = _unpicked_mode(session=session, owner=owner, request=request)
-            if request.mode is None and request.shown_mode is not None and request.shown_mode != mode:
-                # The pill read the project's mode before a pick in another Start box landed, so this Start would
-                # make a work item in a mode the person never saw.
-                raise AskError(status_code=409, body={"reason": START_MODE_CHANGED, "mode": mode})
+            mode = _check_start(session=session, owner=owner, request=request)
+            # Only here, where no earlier click of this request made the work item, does the refusal say so truly.
+            if request.shown_ticket_refs == [] and read.unlinked:
+                raise AskError(status_code=409, body={
+                    "reason": TICKETS_UNLINKED, "tickets": [ticket.model_dump() for ticket in read.unlinked],
+                })
+            draft = _draft(text=request.text, kind=request.work_kind, pr=pr, read=read)
             if request.work_item_id is None:
                 item = create_work_item_in_transaction(
                     session=session, owner_user_id=owner, project_id=str(request.project_id), item=draft,
                     branch=pr.head if pr else None, mode=mode,
+                    title_from="source" if read.title else "text",
                 )
             else:
                 item = _start_todo(session=session, owner=owner, request=request, draft=draft, pr=pr, mode=mode)
@@ -762,6 +814,15 @@ class CoordinatorWorkItemRefused(Exception):
     nothing."""
 
 
+def _check_current_coordinator(*, session: Session, owner: str, project_id: str, session_id: str) -> None:
+    current = active_agent_launch_in_transaction(
+        session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
+    )
+    if current is None or current.session_id != session_id:
+        # A coordinator that a replacement took over from keeps running until it ends, and adds nothing.
+        raise CoordinatorWorkItemRefused("wrong_agent")
+
+
 def add_coordinator_work_item(
     *, db_uri: str, owner: str, project_id: str, session_id: str, title: str, description: str,
     source: SourceLink | None,
@@ -769,7 +830,8 @@ def add_coordinator_work_item(
     """Add the work item the person asked the coordinator ``session_id`` for, as Create makes one
     (``start_work_item`` with ``coordinator_prepares``): a Draft in ``project_id`` with the project's
     repositories, the mode a new work item starts in, no kind of work, ``description`` as its note and ``source`` as
-    its one source, and Plan's card open with no go, on the picks a Start box opens on for no kind. The user's Start
+    its one source, whose own title it takes once that can be read, and Plan's card open with no go, on the picks a
+    Start box opens on for no kind. The user's Start
     on the card starts Plan, so no agent starts here. Its origin names the coordinator's session and marks it
     ``added_by="coordinator"``, which the window shows on the work item's rows and page.
 
@@ -780,18 +842,23 @@ def add_coordinator_work_item(
     nothing written."""
     request_id = uuid4()
     ask_id = f"start-{uuid5(NAMESPACE_URL, f'cowork:factory:{owner}:{request_id}')}"
+    source_title = None
+    if source is not None:
+        with read_transaction(db_uri=db_uri) as session:
+            # The write checks the same again. A call it will refuse never reads the source.
+            _check_current_coordinator(session=session, owner=owner, project_id=project_id, session_id=session_id)
+            resolve_work_item_repositories(session=session, project_id=project_id, selection=None)
+        source_title = read_source_title(db_uri=db_uri, project_id=project_id, source=source).title
     with write_transaction(db_uri=db_uri) as session:
-        current = active_agent_launch_in_transaction(
-            session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
-        )
-        if current is None or current.session_id != session_id:
-            # A coordinator that a replacement took over from keeps running until it ends, and adds nothing.
-            raise CoordinatorWorkItemRefused("wrong_agent")
+        _check_current_coordinator(session=session, owner=owner, project_id=project_id, session_id=session_id)
         mode = starting_mode(session=session, owner=owner, project_id=project_id, work_kind=None)
         item = create_work_item_in_transaction(
             session=session, owner_user_id=owner, project_id=project_id,
-            item=WorkItemCreate(title=title, text=description, sources=[source] if source is not None else []),
+            item=WorkItemCreate(
+                title=source_title or title, text=description, sources=[source] if source is not None else [],
+            ),
             mode=mode, origin=Origin(session_id=session_id, added_by="coordinator"),
+            title_from="source" if source_title else "text",
         )
         opening = resolve_start_prefill(session=session, owner=owner, project_id=project_id, work_kind=None, mode=mode)
         # The request a window's Create sends for the same work, so Plan's card is the card that Create opens.

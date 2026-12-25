@@ -31,7 +31,7 @@ SIGNED_IN = "Opener"
 
 def _pull(**changes):
     pull = {
-        "user": {"login": "opener"}, "state": "open", "draft": False, "html_url": PR_URL,
+        "title": "Fix the login redirect", "user": {"login": "opener"}, "state": "open", "draft": False, "html_url": PR_URL,
         "head": {"sha": "abcd", "ref": "fix/login", "repo": {"full_name": "acme/alpha"}}, "base": {"ref": "main"},
     }
     return {**pull, **changes}
@@ -78,7 +78,8 @@ def start(monkeypatch):
 
 
 def test_the_users_own_open_pr_names_its_repository_and_branches(start):
-    assert start() == PrFixTarget(resource_id="alpha", repo="acme/alpha", number=4, head="fix/login", base="main")
+    assert start() == PrFixTarget(resource_id="alpha", repo="acme/alpha", number=4, head="fix/login", base="main",
+                                   title="Fix the login redirect")
     # A draft PR is open too.
     assert start(pull=_pull(draft=True)).head == "fix/login"
 
