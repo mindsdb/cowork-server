@@ -26,7 +26,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_agent_launch_in_transaction, uncancelled_launch
 from cowork.factory.session_resume import ResumeNote
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.stop_commands import StopBatch, StopRequest, claim_stop, lifecycle_stop_capability
+from cowork.factory.stop_commands import StopBatch, StopRequest, claim_stop, lifecycle_stop_capability, settle_expired_ends
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -354,6 +354,7 @@ def _due_restarts(session: Session) -> Iterator[FactoryEventRow]:
 
 def reconcile_stopped_coordinators(*, db_uri: str, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
+    settle_expired_ends(db_uri=db_uri, now=now)
     with read_transaction(db_uri=db_uri) as reader:
         if next(_due_restarts(reader), None) is None:
             return

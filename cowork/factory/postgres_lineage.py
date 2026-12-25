@@ -7,16 +7,24 @@ PostgreSQL the lineage starts at one baseline revision in
 revisions reach at their head, and records itself in the same version table,
 ``alembic_version_factory``.
 
-The baseline's statements come from two places:
+The baseline's statements come from three places:
 
 - ``FACTORY_METADATA`` compiled for PostgreSQL: every table, column, key,
   CHECK and index the models declare, with each partial index's
-  ``postgresql_where``;
+  ``postgresql_where``. ``organization_schema.organization_metadata`` first
+  gives each table its ``org_id`` and puts it in the table's keys;
 - ``HAND_WRITTEN``: what only the SQLite revisions make, in PostgreSQL's form.
-  That is the two views, the nine cascade keys to cowork's ``projects`` table,
-  one CHECK and the stream's one row. ``SQLITE_REVISION_ONLY_OBJECTS`` names
-  their SQLite side, and a test fails when the SQLite head gains an object
-  that no entry here covers.
+  That is the two views, the nine cascade keys to cowork's ``projects`` table
+  and one CHECK. ``SQLITE_REVISION_ONLY_OBJECTS`` names their SQLite side, and
+  a test fails when the SQLite head gains an object that no entry here covers.
+  The indexes that serve those cascades exist on PostgreSQL alone
+  (``PROJECT_INDEXES``);
+- ``organization_schema.fence_statements``: row-level security on each table
+  that has an ``org_id``. It comes last, since adding a key to a table reads
+  the table, and a forced policy refuses that read.
+
+The stream's one row, which a SQLite revision writes, isn't in the baseline:
+each organization gets its own at its first write (``cowork.factory.epoch``).
 
 The SQLite FTS5 word index and its trigger have no PostgreSQL form here, and
 search on PostgreSQL scans ``page_blobs``
@@ -49,6 +57,8 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 
+from cowork.factory.organization_schema import fence_statements, organization_metadata
+
 FACTORY_POSTGRES_SCRIPT_LOCATION = Path(__file__).resolve().parent / "alembic_pg"
 FACTORY_VERSION_TABLE = "alembic_version_factory"
 #: The revision id of the baseline that dev, staging or production runs, and
@@ -76,11 +86,21 @@ PROJECT_CASCADE_TABLES = (
     "factory_project_worktree_folders",
 )
 
+#: The index each cascade from ``projects`` finds its rows by, as ``name: table``. The cascade names ``project_id``
+#: alone, and a fenced table's keys start with ``org_id``, so without one PostgreSQL reads the whole table, every
+#: organization's rows, for each deleted project. The aliases' model declares its own.
+PROJECT_INDEXES = {
+    f"ix_{table}_project_id": table for table in PROJECT_CASCADE_TABLES if table != "factory_code_project_aliases"
+}
+
 #: A ``timestamptz`` past every real one: the SQLite view's text sentinel
 #: ``'9999-12-31 23:59:59.999999'``, typed, so the view's columns keep their type.
 _OPEN_END = "TIMESTAMPTZ '9999-12-31 23:59:59.999999+00'"
 
-_MANAGED_HOOK_GAPS_VIEW = f"""CREATE VIEW factory_claude_managed_hook_gaps AS SELECT w.session_id, w.launch_seq,
+# A view reads its tables with its owner's rights unless it says otherwise, so
+# one a superuser made would read every organization's rows: security_invoker
+# reads them with the caller's.
+_MANAGED_HOOK_GAPS_VIEW = f"""CREATE VIEW factory_claude_managed_hook_gaps WITH (security_invoker = true) AS SELECT w.session_id, w.launch_seq,
   GREATEST(w.began_at, p.at) AS began_at,
   LEAST(coalesce(w.ended_at, {_OPEN_END}), coalesce(
     (SELECT min(q.at) FROM factory_claude_hook_policies q WHERE q.session_id = p.session_id
@@ -91,7 +111,7 @@ WHERE p.cause IS NOT NULL"""
 # SQLite's two-argument max() is NULL when either argument is, so the coalesce
 # falls back to the facts' value; PostgreSQL's GREATEST skips a NULL, so the
 # CASE keeps that fallback.
-_TURN_RECORDS_VIEW = """CREATE VIEW factory_turn_records AS SELECT f.session_id, f.harness_session_id,
+_TURN_RECORDS_VIEW = """CREATE VIEW factory_turn_records WITH (security_invoker = true) AS SELECT f.session_id, f.harness_session_id,
   f.conversation_index, f.turn_index, f.schema_version, f.opened_by, f.began_at, f.ended_at,
   CASE WHEN c.working IS NULL THEN f.working_seconds ELSE GREATEST(0, c.working) END AS working_seconds,
   f.waiting_on_person_seconds,
@@ -105,8 +125,9 @@ _TURN_RECORDS_VIEW = """CREATE VIEW factory_turn_records AS SELECT f.session_id,
 FROM factory_turn_record_facts f LEFT JOIN factory_turn_clocks c
   ON c.session_id = f.session_id AND c.turn_index = f.turn_index AND c.ended_at = f.ended_at"""
 
-#: What only the SQLite revisions make, in PostgreSQL's form, in the order the
-#: baseline runs it, after the models' tables and indexes.
+#: What only the SQLite revisions make, in PostgreSQL's form, and
+#: ``PROJECT_INDEXES``, in the order the baseline runs them, after the models'
+#: tables and indexes.
 HAND_WRITTEN: tuple[str, ...] = (
     _MANAGED_HOOK_GAPS_VIEW,
     _TURN_RECORDS_VIEW,
@@ -115,9 +136,8 @@ HAND_WRITTEN: tuple[str, ...] = (
         "FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE"
         for table in PROJECT_CASCADE_TABLES
     ),
+    *(f"CREATE INDEX {name} ON {table} (project_id)" for name, table in PROJECT_INDEXES.items()),
     "ALTER TABLE factory_project_modes ADD CONSTRAINT ck_factory_project_mode CHECK (mode IN ('manual', 'auto'))",
-    "INSERT INTO factory_stream (id, epoch, last_seq, epoch_set_at) "
-    "VALUES (1, (extract(epoch FROM clock_timestamp()) * 1000)::bigint, 0, clock_timestamp())",
 )
 
 #: The SQLite head's objects that ``FACTORY_METADATA`` doesn't make, as
@@ -140,12 +160,16 @@ SQLITE_REVISION_ONLY_OBJECTS = frozenset({
 })
 
 
-def metadata_statements() -> list[str]:
-    """``FACTORY_METADATA``'s DDL for PostgreSQL, in ``create_all``'s order,
-    with each index made only for the dialect its ``ddl_if`` names."""
+def fenced_metadata() -> sa.MetaData:
+    """The Factory's tables as PostgreSQL holds them, each keyed by organization."""
     from cowork.factory import measurement_rollup_tables  # noqa: F401  (adds its tables to the metadata)
     from cowork.factory.models import FACTORY_METADATA
 
+    return organization_metadata(FACTORY_METADATA)
+
+
+def metadata_statements() -> list[str]:
+    """``fenced_metadata``'s DDL for PostgreSQL, in ``create_all``'s order."""
     statements: list[str] = []
     engine = sa.create_mock_engine(
         "postgresql+psycopg2://", lambda ddl, *args, **kwargs: statements.append(str(ddl.compile(dialect=engine.dialect)).strip())
@@ -156,7 +180,7 @@ def metadata_statements() -> list[str]:
     engine.dialect.supports_virtual_generated_columns = False
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Computed column .* is being created as 'STORED'")
-        FACTORY_METADATA.create_all(engine, checkfirst=False)
+        fenced_metadata().create_all(engine, checkfirst=False)
     # create_all walks a table's indexes in set order, which changes from one
     # process to the next; each table's run of CREATE INDEX statements is sorted.
     ordered: list[str] = []
@@ -174,7 +198,7 @@ def metadata_statements() -> list[str]:
 
 def baseline_statements() -> list[str]:
     """Every statement the baseline runs, in order."""
-    return [*metadata_statements(), *HAND_WRITTEN]
+    return [*metadata_statements(), *HAND_WRITTEN, *fence_statements(fenced_metadata())]
 
 
 def baseline_revision(statements: list[str]) -> str:

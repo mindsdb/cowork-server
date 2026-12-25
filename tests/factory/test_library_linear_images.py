@@ -5,6 +5,8 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+from cowork.coding.integrations import DeveloperIntegrationService
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory import library_linear_images as images
 from cowork.factory.library import LibraryError
 from cowork.factory.library_files import PageImage
@@ -179,6 +181,29 @@ def test_a_failed_put_never_names_the_signed_address(monkeypatch, linear, url):
     with pytest.raises(ImageRefusal, match="^image_upload_failed$") as refused:
         images.upload_image(provider=provider, path="images/x.png", media_type="image/png", data=b"PNG")
     assert refused.value.__suppress_context__ and refused.value.__cause__ is None
+
+
+@pytest.mark.parametrize("answer,code,image", [
+    (httpx.Response(200, json={"errors": [{"message": "File type not allowed"}]}), "image_upload_failed", "images/x.png"),
+    (httpx.Response(200, json={"data": {"fileUpload": {"success": False}}}), "image_upload_failed", "images/x.png"),
+    (httpx.Response(401, json={"errors": [{"message": "Authentication required"}]}), "linear_failed", None),
+    (httpx.Response(500), "linear_failed", None),
+    (httpx.ReadTimeout("no answer"), "linear_failed", None),
+])
+def test_only_a_file_linear_refuses_is_the_images_own_problem(monkeypatch, linear, answer, code, image):
+    def respond(request):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    provider, _ = linear
+    service = DeveloperIntegrationService(LOCAL_SCOPE, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(provider, "_graphql", lambda query, variables: service._linear_graphql(
+        authorization="key", query=query, variables=variables))
+    with pytest.raises(LinearRefusal, match=f"^{code}") as refused:
+        images.upload_image(provider=provider, path="images/x.png", media_type="image/png", data=b"PNG")
+    assert getattr(refused.value, "image", None) == image
+    service.close()
 
 
 def test_a_new_caption_in_linear_stays_on_the_external_image():

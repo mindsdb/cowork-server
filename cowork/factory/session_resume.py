@@ -17,6 +17,7 @@ from cowork.factory.ask_broker import get_ask_broker, withdraw_for_session_event
 from cowork.factory.contract import HOSTED_HARNESSES, TRAY_RECENT_PROMPTS, CodexConversationIdText, LaunchMode
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.coordinator_successors import visible_coordinator
+from cowork.factory.deleted_projects import stored_projects
 from cowork.factory.events import STREAM_SOURCES, ReasonData, Resumed, ResumedData, SessionEnded
 from cowork.factory.go_records import GoPickInvalid, valid_start_line
 from cowork.factory.library_contracts import PageActor, PageActorKind
@@ -343,7 +344,7 @@ def _target(*, session: Session, owner: str, row: SessionProjection, allow_ended
 
 
 def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> SessionProjection | None:
-    if row.flow_agent == "coordinator":
+    if row.flow_agent == "coordinator" or stored_projects(session=session).deleted(row.project_id):
         return None
     current = active_agent_launch_in_transaction(session=session, user_id=owner, project_id=row.project_id,
                                                 flow_agent="coordinator")
@@ -359,7 +360,8 @@ def _coordinator(*, session: Session, owner: str, row: SessionProjection) -> Ses
     if current is None or current.session_id is None:
         return None
     coordinator = SessionProjection.model_validate(_owned(session=session, owner=owner, session_id=current.session_id).projection)
-    return coordinator if coordinator.state in {"stopped", "done"} else None
+    # While its process still ends, the coordinator can't resume yet.
+    return coordinator if coordinator.shown_state in {"stopped", "done"} else None
 
 
 def resume_preview_in_transaction(*, session: Session, owner: str, session_id: str,
@@ -380,7 +382,10 @@ def resume_preview_in_transaction(*, session: Session, owner: str, session_id: s
     coordinator = (_target(session=session, owner=owner, row=companion, allow_ended=True)
                    if companion is not None else None)
     preview = ResumePreview(agent=agent, coordinator=coordinator, revision="")
-    revision = hashlib.sha256(preview.model_dump_json().encode()).hexdigest()
+    # A stopped coordinator's process ends on its own, also while the user reviews its note, so whether it runs is no
+    # part of what the user reviewed.
+    unreviewed = {"agent": {"pid", "hook_ready"}} if agent.flow_agent == "coordinator" else None
+    revision = hashlib.sha256(preview.model_dump_json(exclude=unreviewed).encode()).hexdigest()
     return preview.model_copy(update={"revision": revision})
 
 

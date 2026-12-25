@@ -2379,7 +2379,9 @@ from uuid import UUID
 
 import cowork.server  # every model, as the sidecar has them
 from cowork.factory.library_folder import save_library_folder
+from tests.factory import postgres_databases
 
+postgres_databases.use_test_organization()
 size, real_fsync = int(sys.argv[5]), os.fsync
 
 
@@ -2435,7 +2437,9 @@ from uuid import UUID
 import cowork.server  # every model, as the sidecar has them
 from cowork.common import paths
 from cowork.factory.library_folder import save_library_folder
+from tests.factory import postgres_databases
 
+postgres_databases.use_test_organization()
 real_unlink = paths.dir_unlink
 
 

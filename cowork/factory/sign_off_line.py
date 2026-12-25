@@ -54,7 +54,7 @@ import time
 from datetime import UTC, datetime
 from typing import Literal, NamedTuple
 
-from sqlalchemy import ColumnElement, and_, func, or_
+from sqlalchemy import ColumnElement, and_, or_
 from sqlmodel import Session, col, select
 
 from cowork.coding.control_errors import EngineRecordsDeleted, NoActiveTurn, StateConflict
@@ -243,11 +243,32 @@ def skill_line_gone(*, db: Session, row: AskRow) -> bool:
     return not skill_line_due(db=db, row=row)
 
 
-def queued_line_still_due(*, session: Session, record: FactorySendRecordRow) -> bool:
-    """Whether the queued ``sign_off_delivery`` record may still type its line, in the record write's transaction. A
-    declared stop's line may while it is due since the record was made (_skill_line_due_since): desktop main's release
-    check drops it otherwise, so it never types at a later stop or after a Resume. A Sign off's line always may."""
+def _changed_conversation(*, db: Session, row: AskRow, answered: int) -> bool:
+    """A sign-off stores no conversation id. The tab's hooks record both ids when the person changes conversations."""
+    if row.harness not in HOSTED_HARNESSES:
+        return False
+    previous = col(FactoryEventRow.data)["previous_harness_session_id"].as_string()
+    return db.exec(select(FactoryEventRow.seq).where(
+        FactoryEventRow.user_id == row.user_id, FactoryEventRow.session_id == row.session_id,
+        FactoryEventRow.kind == "conversation.started", FactoryEventRow.source == "hook",
+        FactoryEventRow.seq > answered,
+        previous.is_distinct_from(col(FactoryEventRow.harness_session_id)),
+    ).limit(1)).first() is not None
+
+
+def queued_line_still_due(*, session: Session, record: FactorySendRecordRow, typing: bool) -> bool:
+    """A Sign off waits in the queue during Stop. Before typing it, check whether Resume already carried the agent
+    past the answer. A declared stop's line can go by itself only while due since the record was made."""
     row = session.get(AskRow, record.ask_id) if record.ask_id is not None else None
+    if typing and row is not None and row.kind == "sign_off":
+        answered = answered_seq(db=session, row=row)
+        if answered is None:
+            return True
+        if _changed_conversation(db=session, row=row, answered=answered):
+            return False
+        # The next prompt can itself confirm the interrupt, so its turn precedes the stopped event.
+        if _stopped(db=session, row=row, after=col(FactoryEventRow.seq) > row.opened_seq):
+            return not moved_on_since(db=session, row=row, seq=answered)
     if row is None or row.kind != "skill_stop":
         return True
     return row.go_used_at is not None and _skill_line_due_since(db=session, row=row, at=record.created_at)
@@ -465,13 +486,11 @@ def _due_line(*, db: Session, owner: str, session_id: str) -> AskRow | None:
     if row.kind == "skill_stop":
         carried = _carried_answer(db=db, row=row) is not None
         return row if carried else due_plan_line(db=db, owner=owner, session_id=session_id)
-    answered = db.exec(select(func.max(FactoryEventRow.seq)).where(
-        FactoryEventRow.user_id == owner, FactoryEventRow.session_id == session_id,
-        FactoryEventRow.kind == "ask.answered", col(FactoryEventRow.data)["ask_id"].as_string() == row.ask_id,
-    )).one()
+    answered = answered_seq(db=db, row=row)
     if answered is None:
         return None
-    if not moved_on_since(db=db, row=row, seq=answered):
+    if (not moved_on_since(db=db, row=row, seq=answered)
+            and not _changed_conversation(db=db, row=row, answered=answered)):
         return row
     return due_plan_line(db=db, owner=owner, session_id=session_id)
 

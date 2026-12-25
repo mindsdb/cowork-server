@@ -90,26 +90,44 @@ def enabled() -> bool:
     return bool(get_app_settings().voice_anton_desktop_tool)
 
 
+#: The key an app sets true in its bridge hand-over's permissions when it answers Anton's desktop tool
+#: (/voice/anton): a permissions key, since every server takes any there and a new field would be refused by an older one.
+BRIDGE_FEATURE = "voice_anton"
+
+
+def bridge_serves() -> bool:
+    """Whether the registered bridge answers Anton's desktop tool: an app that doesn't keeps the `computer` tool."""
+    from cowork.common.settings.runtime_credential import get_computer_bridge
+
+    bridge = get_computer_bridge()
+    return bridge is not None and bridge.permissions.get(BRIDGE_FEATURE) is True
+
+
 #: The server's own words for the errors it answers itself.
 MESSAGES = {
     "no_desktop": "The desktop app isn't connected.",
     "computer_off": "Computer control is off.",
     "stopped": "Stopped by the person.",
     "moved_on": "The voice call moved on (a new epoch).",
+    "v2_off": "Voice computer control v2 is off.",
 }
 #: Why the computer can't run (cowork.services.computer.unavailable_reason), as this tool's codes.
 _UNAVAILABLE = {"not_desktop": "no_desktop", "not_registered": "no_desktop"}
 
 
-def unavailable(user_settings: Any) -> tuple[str, str] | None:
+def unavailable(user_settings: Any, op: str = "") -> tuple[str, str] | None:
     """The error code and message when the desktop can't take a request now,
     by the local checks only (the organization's switch and ZDR were read
     when the tool was offered): ``no_desktop`` off the desktop or with no
     bridge registered, ``computer_off`` with computer control off or a
-    platform it can't drive. None when it can."""
+    platform it can't drive, and for ``do`` with voice v2 off (the client runs
+    do only through v2's queue; look, tell, show and history don't need it).
+    None when it can."""
     from cowork.services.computer import unavailable_reason
 
     reason = unavailable_reason(user_settings, agent=False)
+    if reason is None and op == "do" and not get_app_settings().voice_v2_enabled:
+        return "computer_off", MESSAGES["v2_off"]
     if reason is None:
         return None
     code = _UNAVAILABLE.get(reason, "computer_off")

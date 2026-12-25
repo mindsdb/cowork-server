@@ -712,7 +712,14 @@ ROWS: list[Row] = []
 # The largest group runs about 70 seconds under coverage on a fast machine, past the 180-second default on CI.
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("group", CELL_GROUPS)
-async def test_auto_both_ways(api, bench_parts: BenchParts, group: Opener):
+async def test_auto_both_ways(api, bench_parts: BenchParts, group: Opener, monkeypatch):
+    if group == "draft_pr_hook":
+        # This bench has no repository. Give Auto an eligible draft and keep the real permission hook and
+        # approval policy. test_draft_pr_publication.py exercises the repository checks with actual commits.
+        from cowork.factory import hooks
+        from cowork.factory.draft_prs import DraftPrHookCheck
+
+        monkeypatch.setattr(hooks, "check_draft_hook", lambda **_: DraftPrHookCheck(revision="a" * 40))
     base = _fixture()
     async with api as client:
         outcomes = await run_group(client, bench_parts, CELL_GROUPS[group])

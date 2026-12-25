@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -81,13 +82,21 @@ def run_shell(script, env):
         ({"UNITS": "cancelled"}, False),
         ({"SERVICES": "skipped"}, False),
         ({"WHEELS": "failure"}, False),
-        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "success"}, True),
-        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "failure"}, False),
-        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "skipped"}, False),
+        ({"BASE": "factory-m0", "CODEQL": "skipped", "FACTORY_CONTRACT": "success"}, True),
+        ({"BASE": "factory-m0", "CODEQL": "skipped", "FACTORY_CONTRACT": "failure"}, False),
+        ({"BASE": "factory-m0", "CODEQL": "skipped", "FACTORY_CONTRACT": "skipped"}, False),
         ({"FACTORY_LINEAGE": "failure"}, False),
         ({"WINDOW_PROOF_GROWTH": "failure"}, False),
         ({"WINDOW_PROOF_GROWTH": "skipped"}, False),
         ({"BASE": "main", "FINAL_LOCK": "skipped"}, False),
+        ({"LINT": "failure"}, False),
+        # CodeQL skips only on a PR into factory-m0, whose own copy of this result also reads FACTORY_CONTRACT.
+        ({"CODEQL": "skipped"}, False),
+        ({"BASE": "main", "FINAL_LOCK": "success", "CODEQL": "skipped"}, False),
+        ({"BASE": "feature", "CODEQL": "skipped"}, False),
+        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "success", "CODEQL": "skipped"}, True),
+        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "success", "CODEQL": "failure"}, False),
+        ({"BASE": "factory-m0", "FACTORY_CONTRACT": "success", "CODEQL": "cancelled"}, False),
         ({"REUSE": "true", "SERVICES": "skipped", "STAGING_URL": "source", "AGGREGATE_URL": "aggregate",
           "PROMOTION_RESULT": "success"}, True),
         ({"REUSE": "true", "SERVICES": "skipped", "STAGING_URL": "source", "AGGREGATE_URL": "",
@@ -294,6 +303,30 @@ def test_a_superseded_fallback_skips_every_fresh_check():
         assert NOT_SUPERSEDED in caller[name]["if"], name
 
 
+def test_codeql_skips_only_prs_into_factory_m0():
+    assert jobs("dev-build-deploy.yml")["codeql"]["if"] == (
+        "${{ !cancelled() && github.base_ref != 'factory-m0' && "
+        "needs.ordinary-evidence.outputs.ordinary != 'true' && "
+        "needs.ordinary-evidence.outputs.superseded != 'true' }}")
+    # The final result reads the same base, so a skipped scan can't pass on any other PR.
+    assert jobs("dev-build-deploy.yml")["pr-tests"]["steps"][0]["env"]["BASE"] == "${{ github.base_ref }}"
+
+
+def test_the_broad_shards_measure_coverage_with_sys_monitoring():
+    step = next(step for step in jobs("tests-unit.yml")["unit-test-shards"]["steps"]
+                if step.get("name") == "Run broad shard")
+    # A coverage setting that sys.monitoring can't serve, such as branches on
+    # Python 3.12, sends coverage.py back to its default tracer with only a warning.
+    probe = ("import coverage; c = coverage.Coverage(source=['cowork'], data_file=None); "
+             "c.start(); c.stop(); print(dict(c.sys_info())['core'])")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COV")}
+    result = subprocess.run(
+        [sys.executable, "-c", probe], cwd=WORKFLOWS.parents[1], capture_output=True, text=True, timeout=60,
+        env={**env, "COVERAGE_CORE": step["env"]["COVERAGE_CORE"]},
+    )
+    assert result.stdout.strip() == "SysMonitor", result.stderr
+
+
 def test_each_check_cancels_only_its_own_prs_superseded_revision():
     caller = jobs("dev-build-deploy.yml")
     for job_id, segment in LABEL_GROUPS.items():
@@ -307,7 +340,7 @@ def test_a_push_cancels_every_label_group_of_the_previous_head():
     sha = "0" * 40
     caller = jobs("dev-build-deploy.yml")
     stop = caller["stop-label-checks"]
-    assert stop["if"] == "github.event.action == 'synchronize'"
+    assert stop["if"] == "github.event.action == 'synchronize' && github.event.pull_request.labels[0] != null"
     assert "needs" not in stop
     assert stop["permissions"] == {}
     assert stop["concurrency"]["cancel-in-progress"] is True
@@ -318,6 +351,23 @@ def test_a_push_cancels_every_label_group_of_the_previous_head():
                       .replace("${{ matrix.job }}", segment)
                       .replace("${{ github.event.before }}", sha))
         assert stop_group == label_group, job_id
+
+
+def test_a_push_into_factory_m0_builds_an_image_only_with_a_deploy_label():
+    caller = jobs("dev-build-deploy.yml")
+    # Another PR's preview can use the image, so a PR into any other branch builds without a label.
+    assert ("((github.event.action == 'opened' || github.event.action == 'reopened' || "
+            "github.event.action == 'synchronize') && "
+            "(github.base_ref != 'factory-m0' || "
+            "contains(github.event.pull_request.labels.*.name, 'deploy') || "
+            "contains(github.event.pull_request.labels.*.name, 'deploy-to-dev')) || "
+            "(github.event.action == 'labeled' && (github.event.label.name == 'deploy' || "
+            "github.event.label.name == 'deploy-to-dev' || github.event.label.name == 'redeploy' && "
+            ) in " ".join(caller["build-deploy"]["if"].split())
+    # A skipped build must not skip the comment that says the environment is gone.
+    assert "!cancelled()" in caller["pr-env-status"]["if"]
+    assert caller["pr-env-comment"]["if"] == (
+        "${{ !cancelled() && needs.pr-env-status.result == 'success' && needs.pr-env-status.outputs.status != '' }}")
 
 
 def test_redeploy_rebuilds_and_redeploys_the_preview():

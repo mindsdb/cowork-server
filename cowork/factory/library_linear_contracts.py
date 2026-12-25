@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, PositiveInt
+from pydantic import AwareDatetime, BaseModel, ConfigDict, PositiveInt
 
 from cowork.factory.linear_library_provider import LibraryLinearIdentity, LibraryLinearTarget
 
@@ -29,6 +29,8 @@ class ApprovedUpload(BaseModel):
     digest: str
     #: The versions earlier approvals sent without an answer. Linear may still show one later, under the same id.
     unanswered: list[PositiveInt] = []
+    #: Tells which of a page's stopped destinations it had last. None for an approval stored before this field.
+    approved_at: AwareDatetime | None = None
 
     def covers(self, *, version: int, title: str, digest: str) -> bool:
         return (self.version, self.title, self.digest) == (version, title, digest)

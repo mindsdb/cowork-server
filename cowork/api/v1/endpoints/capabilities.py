@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from cowork.api.v1.permissions import Authenticated, require
+from cowork.api.v1.permissions import Authenticated, AuthenticatedInOrgMode, require
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.principal import Principal
@@ -55,6 +55,23 @@ def organization_switch_capability(
         expected_organization_enforced=boundary_enforced,
         enabled=boundary_enforced and settings.organization_switch_enabled,
     )
+
+
+class Capabilities(BaseModel):
+    """What this server offers the caller's organization."""
+
+    factory_cloud: bool
+
+
+@router.get("", response_model=Capabilities)
+async def capabilities(principal: Principal | None = Depends(require(AuthenticatedInOrgMode))) -> Capabilities:
+    """``factory_cloud`` says whether org mode serves the Factory to the
+    caller's organization. It asks what the Factory's own routes ask
+    (``cowork.factory.cloud``), so the two never differ. The desktop, whose
+    Factory needs no such leave, answers false."""
+    from cowork.factory.cloud import serves_factory
+
+    return Capabilities(factory_cloud=principal is not None and await serves_factory(principal=principal))
 
 
 class DatasourceMethodCapability(BaseModel):

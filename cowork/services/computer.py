@@ -228,8 +228,8 @@ async def voice_handoff_computer(scope: Any) -> bool:
     checks (``unavailable_reason``): on the desktop, with the person's
     computer control on and a bridge registered. The turn's own check
     (harness._computer_config) still adds the organization's switch and ZDR.
-    With ``voice_anton_desktop_tool`` on, the turn gets the desktop tool
-    instead, which doesn't need anton's tool. Never raises."""
+    With ``voice_anton_desktop_tool`` on (the default), the turn gets the
+    desktop tool instead, which doesn't need anton's tool. Never raises."""
     from cowork.common.settings.user_settings import get_user_settings
     from cowork.db.units import run_on_unit_threads
 

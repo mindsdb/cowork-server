@@ -153,15 +153,18 @@ def test_ordinary_tool_keeps_its_input_and_uses_the_shared_utf8_bound_and_redact
     assert "sk-test-123" not in output and output.endswith("🙂")
     assert 8192 - 3 <= len(output.encode()) <= 8192
     assert "from_agent" not in event.data.model_dump()
+    assert "agent_type" not in event.data.model_dump()
 
 
 def test_a_subagents_or_teammates_tool_is_marked_as_an_agents():
-    """A teammate's or a subagent's tool step folds no queued prompt into the writer's turn."""
+    """A teammate's or a subagent's tool step folds no queued prompt into the writer's turn, and keeps the agent's
+    type, which Claude Code 2.1.355 draws in that agent's permission dialog's header."""
     hook = observation(
         "PostToolUse", tool_use_id="t1", tool_name="Bash", tool_input={"command": "touch k9-busy.txt"},
         tool_response="", agent_id="aworker2-abf942eec50562f7", agent_type="worker2",
     )
-    assert map_observation(hook, turn_index=1).event.data.model_dump()["from_agent"] is True
+    data = map_observation(hook, turn_index=1).event.data.model_dump()
+    assert (data["from_agent"], data["agent_type"]) == (True, "worker2")
 
 
 @pytest.mark.parametrize(("tool_input", "response", "background"), [

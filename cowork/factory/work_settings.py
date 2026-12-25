@@ -19,7 +19,8 @@ from pydantic import BaseModel, ConfigDict
 from sqlmodel import Session
 
 from cowork.common.settings.user_settings import UserSettings
-from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.db.scoped import ScopedSession
+from cowork.factory.caller import caller_scope
 from cowork.factory.work_item_contracts import WorkItemMode
 from cowork.services.settings import unit_setting_service
 
@@ -59,5 +60,5 @@ def write_work_settings(session: ScopedSession, *, settings: FactoryWorkSettings
 
 def work_settings_in_transaction(*, session: Session) -> FactoryWorkSettings:
     """The person's two settings, read in the caller's Factory transaction."""
-    return read_work_settings(ScopedSession(session, LOCAL_SCOPE))
+    return read_work_settings(ScopedSession(session, caller_scope()))
 

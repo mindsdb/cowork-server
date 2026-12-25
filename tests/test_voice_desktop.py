@@ -23,6 +23,9 @@ from cowork.services import computer, voice_desktop, voice_screen
 
 from tests.test_computer import BRIDGE, _AntonComputerConfig, _chat_session_config_with_computer, _install_anton_computer
 
+#: An app that answers Anton's desktop tool over its bridge says so; BRIDGE is an older app's.
+VOICE_BRIDGE = BRIDGE.model_copy(update={"permissions": {**BRIDGE.permissions, voice_desktop.BRIDGE_FEATURE: True}})
+
 V2 = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
 SCHEMA = json.loads((V2 / "desktop_bridge.schema.json").read_text())
 FIXTURES = V2 / "fixtures" / "desktop_bridge.json"
@@ -62,16 +65,17 @@ def _user(**values):
 # ── the settings ───────────────────────────────────────────────────────────
 
 
-def test_the_settings_default_to_no_computer_for_voice_and_no_desktop_tool(monkeypatch):
+def test_the_settings_default_to_no_computer_for_voice_and_the_desktop_tool_on(monkeypatch):
     monkeypatch.delenv("COWORK_VOICE_ANTON_COMPUTER", raising=False)
     monkeypatch.delenv("COWORK_VOICE_ANTON_DESKTOP_TOOL", raising=False)
     get_app_settings.cache_clear()
     settings = get_app_settings()
-    # Off by default since the tiers (ENG-5836): the call keeps the computer; Anton gets the agent tier's work.
-    assert settings.voice_anton_computer is False and settings.voice_anton_desktop_tool is False
-    assert "stopgap while the desktop tool" in type(settings).model_fields["voice_anton_computer"].description.lower()
-    _flags(monkeypatch, computer_on=False, desktop_tool=True)
-    assert get_app_settings().voice_anton_computer is False and voice_desktop.enabled() is True
+    # The call keeps the computer (tiers); Anton's desktop tool is on wherever the computer tool would be.
+    assert settings.voice_anton_computer is False and settings.voice_anton_desktop_tool is True
+    assert "stopgap" in type(settings).model_fields["voice_anton_computer"].description.lower()
+    # The off switch.
+    _flags(monkeypatch, computer_on=False, desktop_tool=False)
+    assert get_app_settings().voice_anton_desktop_tool is False and voice_desktop.enabled() is False
 
 
 # ── option 1: a voice hand-off asks for the computer ──────────────────────
@@ -145,7 +149,7 @@ async def test_the_desktop_tool_is_offered_only_when_on_and_replaces_the_compute
     from tests._turns import built_turn
 
     _chat_session_config_with_computer(monkeypatch)
-    runtime_credential.set_computer_bridge(BRIDGE)
+    runtime_credential.set_computer_bridge(VOICE_BRIDGE)
     for on in (False, True):
         _flags(monkeypatch, desktop_tool=on)
         async with built_turn(
@@ -159,6 +163,12 @@ async def test_the_desktop_tool_is_offered_only_when_on_and_replaces_the_compute
     _flags(monkeypatch, desktop_tool=True)
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None) as turn:
         assert voice_desktop.TOOL_NAME not in [t.name for t in turn.config.tools] and turn.config.computer is None
+    # An app whose bridge doesn't answer the desktop tool keeps anton's computer tool, so its widget turns still work.
+    runtime_credential.set_computer_bridge(BRIDGE)
+    async with built_turn(
+        monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, settings={"computer_control_enabled": True},
+    ) as turn:
+        assert voice_desktop.TOOL_NAME not in [t.name for t in turn.config.tools] and turn.config.computer is not None
 
 
 def test_requests_carry_id_op_source_task_and_for_do_group_and_epoch():
@@ -457,3 +467,43 @@ def test_the_tool_and_the_stop_route_key_the_same_owner():
     scope = SimpleNamespace(org_id="org-1", user_id="user-1")
     with use_settings_scope(scope):
         assert voice_desktop.owner_of(_units_scope()) == voice_desktop.owner_of(scope) == ("org-1", "user-1")
+
+
+# ── the desktop tool on by default: every gate, and the off switch (the owner's decision) ──
+
+
+@pytest.mark.parametrize("gate", ["off_switch", "not_desktop", "no_bridge", "old_bridge", "computer_off", "org_off", "zdr",
+                                  "channel", "not_interactive", "none"])
+async def test_the_desktop_tool_is_offered_only_where_the_computer_tool_would_be(monkeypatch, gate):
+    from cowork.harnesses.anton_harness import harness
+    from cowork.services import computer
+    from cowork.services.mindshub_zdr import ZdrState
+
+    _flags(monkeypatch, desktop_tool=gate != "off_switch", v2=False)  # voice v2 isn't needed to offer it
+    monkeypatch.setattr(computer, "on_desktop", lambda: gate != "not_desktop")
+    if gate != "no_bridge":
+        runtime_credential.set_computer_bridge(BRIDGE if gate == "old_bridge" else VOICE_BRIDGE)
+
+    async def org_off():
+        return gate == "org_off"
+
+    monkeypatch.setattr(computer, "organization_off", org_off)
+    user = _user(computer_control_enabled=gate != "computer_off")
+    offered = await harness._desktop_tool_offered(
+        user, channel_context=object() if gate == "channel" else None, interactive=gate != "not_interactive",
+        zdr=ZdrState.ON if gate == "zdr" else ZdrState.OFF)
+    assert offered is (gate == "none")
+
+
+@pytest.mark.parametrize(("v2", "op", "code"), [(False, "do", "computer_off"), (True, "do", None), (False, "look", None),
+                                                (False, "tell", None), (False, "show", None), (False, "history", None)])
+def test_only_do_needs_voice_v2(monkeypatch, v2, op, code):
+    from cowork.services import computer
+
+    _flags(monkeypatch, v2=v2)
+    monkeypatch.setattr(computer, "on_desktop", lambda: True)
+    runtime_credential.set_computer_bridge(BRIDGE)
+    off = voice_desktop.unavailable(_user(computer_control_enabled=True), op)
+    assert (off[0] if off else None) == code
+    if code:
+        assert off[1] == "Voice computer control v2 is off."

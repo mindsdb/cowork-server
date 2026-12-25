@@ -129,15 +129,17 @@ def _tool_data(*, payload: hook_inputs.PostToolUse | hook_inputs.PostToolUseFail
     return tool_used_data(
         tool_name=payload.tool_name, tool_use_id=payload.tool_use_id, tool_input=payload.tool_input,
         response=response, success=success, from_agent=payload.agent_id is not None, cwd=payload.cwd,
+        agent_type=payload.agent_type if payload.agent_id is not None else None,
     )
 
 
 def tool_used_data(
     *, tool_name: str, tool_use_id: str, tool_input: dict[str, JsonValue], response: JsonValue, success: bool,
-    from_agent: bool, cwd: str | None = None,
+    from_agent: bool, cwd: str | None = None, agent_type: str | None = None,
 ) -> MappedToolUse:
     """Project a hosted tab's tool observation before either side of the call enters the journal. ``cwd`` is the
-    folder the hook input names, which the evidence check compares runs by."""
+    folder the hook input names, which the evidence check compares runs by. ``agent_type`` is the subagent's or the
+    teammate's type a hook of another agent than the writer names."""
     cut_fields: frozenset[str] = frozenset()
     # The background mark reads the arguments as the agent sent them, before any redaction below.
     background = tool_input.get("run_in_background") is True or (
@@ -171,7 +173,8 @@ def tool_used_data(
     given = response.get("name") if tool_name == "Agent" and isinstance(response, dict) else None
     return MappedToolUse(events.ToolUsedData(
         agent_name=given if isinstance(given, str) else None, tool_name=tool_name, tool_use_id=tool_use_id, success=success, input=tool_input, output=output,
-        from_agent=from_agent, background=background, interrupted=interrupted, nonzero_exit=nonzero_exit, cwd=cwd,
+        from_agent=from_agent, agent_type=agent_type, background=background, interrupted=interrupted,
+        nonzero_exit=nonzero_exit, cwd=cwd,
     ), cut_fields)
 
 

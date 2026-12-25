@@ -6,11 +6,12 @@ from typing import Annotated, Literal, Self
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
 from cowork.factory import session_wrap_up, work_item_cleanup_stops, work_item_close_ends
 from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
+from cowork.factory.deleted_projects import deleted_project_coordinators
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     STREAM_SOURCES,
@@ -25,7 +26,13 @@ from cowork.factory.events import (
 )
 from cowork.factory.lifecycle_contracts import StopCapability
 from cowork.factory.lifecycle_receipt import read_receipt
-from cowork.factory.models import AskRow, FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.models import (
+    STOPPED_COORDINATOR,
+    STOPPED_COORDINATOR_POSTGRESQL,
+    AskRow,
+    FactorySessionRow,
+    FactoryWorkItemRow,
+)
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction, launch_for_sequence
 from cowork.factory.session_state import SessionProjection
@@ -136,6 +143,9 @@ class StopBatch(BaseModel):
     stopped_coordinators: list[StoppedCoordinator] = Field(
         default_factory=list, exclude_if=lambda coordinators: not coordinators,
     )
+    #: The session ids of deleted projects' coordinators that haven't ended: desktop main ends each one through End
+    #: agent's path (``deleted_projects``). Not entries of ``ending_agents``, whose every entry names a work item.
+    ending_coordinators: list[str] = Field(default_factory=list, exclude_if=lambda session_ids: not session_ids)
 
 
 class NoSuchAgent(Exception):
@@ -182,12 +192,36 @@ def _end_expired(row: SessionProjection, at: datetime) -> bool:
     return row.ending_process is not None and at - row.ending_process.since >= _CLAIM_TIMEOUT
 
 
-def _stopped_coordinators(session: Session, owner: str) -> list[StoppedCoordinator]:
+def _stopped_coordinators(session: Session, owner: str, *, ended_for_good: list[str]) -> list[StoppedCoordinator]:
+    """The owner's coordinators whose process desktop main ends for a Resume. Those in ``ended_for_good`` go through
+    End agent's path instead."""
     records = session.exec(select(FactorySessionRow).where(FactorySessionRow.user_id == owner, _ENDING_PROCESS)
                            .order_by(FactorySessionRow.session_id))
     rows = [SessionProjection.model_validate(record.projection) for record in records]
     return [StoppedCoordinator(session_id=row.session_id, attempt_id=row.ending_process.attempt_id,
-                               launch_seq=row.launch_seq) for row in rows]
+                               launch_seq=row.launch_seq) for row in rows if row.session_id not in ended_for_good]
+
+
+def _expired_ends(session: Session, at: datetime) -> list[tuple[FactorySessionRow, SessionProjection]]:
+    # The candidate clause repeats the partial index's own text, so each database's planner can use the index.
+    candidate = STOPPED_COORDINATOR_POSTGRESQL if on_postgresql(session) else STOPPED_COORDINATOR
+    records = session.exec(select(FactorySessionRow).where(candidate, _ENDING_PROCESS))
+    rows = [(record, SessionProjection.model_validate(record.projection)) for record in records]
+    return [(record, row) for record, row in rows if _end_expired(row, at)]
+
+
+def settle_expired_ends(*, db_uri: str, now: datetime) -> None:
+    """Let every owner's stopped coordinator read Stopped once desktop main hasn't settled its process within the limit.
+    The sidecar's own loop calls this (``coordinator_lifecycle.watch_coordinators``), so the limit needs no ready
+    poll, and a poll that comes late still hands the process over."""
+    with read_transaction(db_uri=db_uri) as reader:
+        if not _expired_ends(reader, now):
+            return
+    with write_transaction(db_uri=db_uri) as session:
+        for record, row in _expired_ends(session, now):
+            _append(session, record, StopUpdatedData(attempt_id=row.ending_process.attempt_id, outcome="process_settled"),
+                    deferred=True, at=now)
+    notifier_for(db_uri=db_uri).publish()
 
 
 def _claimable(row: SessionProjection, at: datetime) -> bool:
@@ -226,9 +260,12 @@ def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_o
                 ))
     holders, retiring = work_item_cleanup_stops.stopped_holders(session, owner)
     ending, ends_later = work_item_close_ends.ending_agents(session=session, owner=owner, at=datetime.now(UTC))
-    stopped = _stopped_coordinators(session, owner)
-    return StopBatch(commands=commands, pending=pending or retiring or bool(ending) or ends_later or bool(stopped),
-                     watches=watches, cleanup_holders=holders, ending_agents=ending, stopped_coordinators=stopped)
+    coordinators = [row.session_id for row in deleted_project_coordinators(session=session, owner=owner)
+                    if row.projection["state"] != "done"]
+    stopped = _stopped_coordinators(session, owner, ended_for_good=coordinators)
+    return StopBatch(commands=commands, pending=pending or retiring or ends_later or bool(ending or coordinators or stopped),
+                     watches=watches, cleanup_holders=holders, ending_agents=ending, ending_coordinators=coordinators,
+                     stopped_coordinators=stopped)
 
 
 def _append(session: Session, record: FactorySessionRow, data: StopRequestedData | StopUpdatedData | StoppedData,
@@ -264,10 +301,6 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
         # The engine accepted cancellation of this turn. Its event may arrive
         # after another click or a bulk stop, neither may cancel it again.
         return None, False
-    if ready_only and row.ending_process is not None and _end_expired(row, at):
-        _append(session, record, StopUpdatedData(attempt_id=row.ending_process.attempt_id, outcome="process_settled"),
-                deferred=True, at=at)
-        return None, True
     if attempt and _expired(row, at):
         _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="unconfirmed"),
                 deferred=attempt.deferred, at=at)
@@ -346,11 +379,11 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
     """
     agents = select(FactorySessionRow).where(FactorySessionRow.user_id == owner)
     if ready_only:
-        agents = agents.where(or_(_PHASE.in_(("ready", *_UNAUTHORIZED)), _ENDING_PROCESS))
+        agents = agents.where(_PHASE.in_(("ready", *_UNAUTHORIZED)))
         with read_transaction(db_uri=db_uri) as reader:
             at = datetime.now(UTC)
             candidates = (SessionProjection.model_validate(record.projection) for record in reader.exec(agents))
-            if not any(_claimable(row, at) or _expired(row, at) or _end_expired(row, at) for row in candidates):
+            if not any(_claimable(row, at) or _expired(row, at) for row in candidates):
                 return _batch(reader, owner, [], ready_only=True)
     elif request:
         agents = agents.where(FactorySessionRow.session_id == request.session_id)

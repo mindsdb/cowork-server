@@ -88,7 +88,7 @@ from cowork.factory.send_record_contracts import (
     SendRecordWrite,
 )
 from cowork.factory.session_launches import (
-    active_agent_launch_in_transaction, agent_names, last_launch_state_in_transaction,
+    active_agent_launch_in_transaction, agent_names, last_launch_state_in_transaction, stored_projection,
 )
 from cowork.factory.session_state import held_mail_ids
 from cowork.factory.kept_asks import (
@@ -328,10 +328,10 @@ def write_send_record(
     is ``harness_not_supported``; and a write that names another session or
     box than the record's is ``invalid_argument``. Each ``queued`` write of a
     coordinator line checks its coordinator and its item again
-    (``_check_coordinator_line``). Each ``queued`` write of a plan's line or
-    of a declared stop's line checks that the line is still due
+    (``_check_coordinator_line``). A plan's line, a Sign off's line and a
+    declared stop's line must still be due before they type
     (``plan_line.line_still_due``, ``sign_off_line.queued_line_still_due``),
-    and closes the record ``removed`` as ``not_due`` once it isn't. A write
+    or the record closes ``removed`` as ``not_due``. A write
     that moves a record it doesn't create stores a change event for each
     move.
 
@@ -437,6 +437,11 @@ def write_send_record(
             record.launch_seq = launch.seq
             answer = launch_writer_answer(session=session, launch=launch, active=active, screen=write.screen)
             outcome = queue_outcome(answer=answer, send_now=write.send_now)
+            if write.box == "sign_off_delivery" and outcome.delivered == "to_type":
+                # The input box can clear before the interrupt is confirmed. Keep the line queued until Stop settles.
+                state = stored_projection(session=session, session_id=write.session_id)
+                if state is not None and (state.stop_attempt is not None or state.state == "stopped"):
+                    outcome = QueueOutcome(delivered="queued", reason="stopped")
             plan_hold = _plan_line_hold(outcome=outcome, answer=answer) if write.box == "plan_delivery" else None
             record.state = "queued"
             if (write.box == "plan_delivery" and outcome.delivered != "held" and write.ask_id is not None
@@ -445,9 +450,9 @@ def write_send_record(
                 # queued (plan_line.moved_on_since).
                 _close(record=record, state="removed", reason="not_due")
             elif (write.box == "sign_off_delivery" and outcome.delivered != "held"
-                    and not queued_line_still_due(session=session, record=record)):
-                # The agent went on, reached another stop or was stopped since a declared stop's line queued. The line
-                # names no step, so typed now it would read as the answer to whatever the agent waits for next.
+                    and not queued_line_still_due(session=session, record=record,
+                                                  typing=outcome.delivered == "to_type")):
+                # Resume already moved the agent on, or the answer to a declared stop can no longer go by itself.
                 _close(record=record, state="removed", reason="not_due")
             elif plan_hold is not None:
                 record.writer_state = None

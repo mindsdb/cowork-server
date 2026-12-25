@@ -10,6 +10,7 @@ from sqlmodel import Session, col, select
 
 from cowork.factory.contract import HOSTED_HARNESSES
 from cowork.factory.coordinator_successors import visible_coordinator
+from cowork.factory.deleted_projects import StoredProjects, is_deleted_projects_coordinator, stored_projects
 from cowork.factory.events import Stopped
 from cowork.factory.claude_hook_watch import open_window
 from cowork.factory.models import ClaudeHookPolicy, FactoryEventRow, FactoryHostedTab, FactorySessionRow
@@ -136,11 +137,27 @@ def finish_managed_hook_gap(*, session: Session, session_id: str, until: datetim
     return False
 
 
-def _process_runs(*, session: Session, row: SessionProjection) -> bool:
-    """Whether the process of ``row``'s latest launch still runs, as its tab's row says."""
+def _process_may_run(*, session: Session, row: SessionProjection) -> bool:
+    """Whether the process of ``row``'s latest launch may still run. Its tab's row says so once that launch's spawn
+    receipt came. A hook can beat the receipt, so a launch with none yet counts as running."""
     tab = session.get(FactoryHostedTab, row.session_id)
-    return (tab is not None and tab.launch_seq == row.launch_seq
-            and tab.pid is not None and tab.closed_at is None)
+    if tab is None or tab.launch_seq != row.launch_seq:
+        return True
+    return tab.pid is not None and tab.closed_at is None
+
+
+def _identify_waits(*, session: Session, owner: str, current: SessionProjection) -> SessionProjection:
+    """Older projections kept only the ask id and opening sequence. Trust only a matching original opening."""
+    asks = current.blocking_asks.copy()
+    for seq, ask in asks.items():
+        if ask.kind is not None:
+            continue
+        opened = session.get(FactoryEventRow, seq)
+        if (opened is not None and opened.kind == "ask.opened" and opened.session_id == current.session_id
+                and opened.user_id == owner and opened.project_id == current.project_id
+                and opened.harness == current.harness and opened.data.get("ask_id") == ask.ask_id):
+            asks[seq] = ask.model_copy(update={"kind": opened.data.get("kind"), "source": opened.source})
+    return current.model_copy(update={"blocking_asks": asks})
 
 
 def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionEffects:
@@ -172,10 +189,15 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
         finish_managed_hook_gap(session=session, session_id=row.session_id, until=row.at)
         current = current.model_copy(update={"managed_hook_gap_since": None})
     if (row.kind == "stopped" and current is not None and current.flow_agent == "coordinator"
-            and current.harness == "claude_code" and _process_runs(session=session, row=current)):
+            and current.harness == "claude_code"
+            and not row.data.get("next_prompt") and not row.data.get("preserve_current_turn")
+            and _process_may_run(session=session, row=current)):
         # The row is reduced from its events alone, so the event says what the tab's row says now. A Codex tab keeps
-        # its process: its Resume after an exit opens the conversation with nothing typed.
+        # its process: its Resume after an exit opens the conversation with nothing typed. A stop that a newer turn
+        # outlived leaves the coordinator running.
         row.data = {**row.data, "ends_process": True}
+    if current and current.harness in HOSTED_HARNESSES and row.kind == "stop.requested" and current.blocking_asks:
+        current = _identify_waits(session=session, owner=row.user_id, current=current)
     updated = reduce_session(current, row)
     effects = SessionEffects()
     if current is not None and updated is not None and (current.stop_attempt or current.past_stops):
@@ -238,13 +260,15 @@ def _public_rows(*, session: Session, stored: Iterable[FactorySessionRow]) -> li
 
 
 def read_session_rows(*, session: Session) -> list[SessionRow]:
-    """Read the agents at the caller's snapshot cursor, including ended agents, each with its last finding."""
+    """Read the agents at the caller's snapshot cursor, including ended agents, each with its last finding. A deleted
+    project's coordinator is left out."""
     from cowork.factory.findings_document import session_report_summaries
     from cowork.factory.library import page_summary_lines
 
-    stored = list(session.exec(select(FactorySessionRow).where(
+    projects = stored_projects(session=session)
+    stored = [row for row in session.exec(select(FactorySessionRow).where(
         visible_coordinator(col(FactorySessionRow.session_id)),
-    ).order_by(FactorySessionRow.session_id)))
+    ).order_by(FactorySessionRow.session_id)) if not is_deleted_projects_coordinator(row=row, projects=projects)]
     by_project: dict[tuple[str, str], list[str]] = {}
     for row in stored:
         by_project.setdefault((row.user_id, row.project_id), []).append(row.session_id)
@@ -261,6 +285,14 @@ def read_session_rows(*, session: Session) -> list[SessionRow]:
         if row.session_id in pages else row
         for row in _public_rows(session=session, stored=stored)
     ]
+
+
+def read_deleted_projects_coordinators(*, session: Session, projects: StoredProjects) -> list[SessionRow]:
+    """The deleted projects' coordinators that ``read_session_rows`` leaves out. Today's total still holds their spend."""
+    return [SessionRow.model_validate(row.projection) for row in session.exec(select(FactorySessionRow).where(
+        visible_coordinator(col(FactorySessionRow.session_id)),
+        col(FactorySessionRow.projection)["flow_agent"].as_string() == "coordinator",
+    ).order_by(FactorySessionRow.session_id)) if is_deleted_projects_coordinator(row=row, projects=projects)]
 
 
 def read_project_sessions_in_transaction(*, session: Session, user_id: str, project_id: str) -> list[SessionProjection]:
@@ -289,7 +321,7 @@ def list_project_sessions(*, db_uri: str, user_id: str, project_id: str) -> list
         )
     return [
         SessionSummary(
-            name=row.name, flow_agent=row.flow_agent, state=row.state,
+            name=row.name, flow_agent=row.flow_agent, state=row.shown_state,
             latest_findings_page_id=findings.get(row.session_id),
         )
         for row in listed

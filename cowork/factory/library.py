@@ -39,6 +39,7 @@ from cowork.common.paths import (
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.migration_backup import failure_reason
 from cowork.db.session import sqlite_database_file
+from cowork.factory.caller import in_org_mode
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, LIBRARY_MAX_FILE_BYTES
 from cowork.factory.dialect import bound_db_uri, sqlite_code
 from cowork.factory.event_stream import append_in_transaction
@@ -74,6 +75,7 @@ from cowork.factory.findings_document import contributed_lines, findings_page_id
 from cowork.factory.findings_section import (
     _visible_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
 )
+from cowork.factory.library_linear_state import Ticket, page_syncs
 from cowork.factory.library_listing import folder_tree_page, listed
 from cowork.factory.library_text_index import drop_page_text, kick_text_index, page_text_matches, replace_page_text
 from cowork.factory.library_update import granted_page, granted_read
@@ -288,8 +290,10 @@ def _save_version(
     A session's save marks the page unread, unless ``keep_read`` keeps its
     read mark as it was, as the coordinator's saves of the project's pages do.
 
-    The page's file stamp goes, since the file doesn't hold the new head
-    yet. A caller that knows the file holds it keeps the stamp again after.
+    The page waits for its publish (``pending_version``), unless pages have no
+    files (``pages_have_files``). Its file stamp goes, since the file doesn't
+    hold the new head yet. A caller that knows the file holds it keeps the
+    stamp again after.
     The new head's text replaces the page's words in the word index
     (``replace_page_text``).
     """
@@ -300,7 +304,7 @@ def _save_version(
     version = _append_version_to_history(session=session, page=page, body=body, actor=actor,
                                          base_version=base_version, at=at, restored_from=restored_from,
                                          summary=summary, save_id=save_id)
-    page.pending_version = version
+    page.pending_version = version if pages_have_files() else None
     markdown = _markdown(body=body)
     replace_page_text(session=session, page_id=page.page_id, text=markdown)
     synced = sync_page_asks_in_transaction(
@@ -1457,10 +1461,18 @@ def page_file_sha256(*, session: Session, page: LibraryPageRow) -> str | None:
     return hashlib.sha256(read).hexdigest() if isinstance(read, bytes) else None
 
 
+def pages_have_files() -> bool:
+    """Whether a Library page has a file beside its rows. In org mode its rows are the whole page, since every
+    organization shares the server's disk."""
+    return not in_org_mode()
+
+
 def page_file_holds_what_cowork_wrote(*, session: Session, page: LibraryPageRow) -> bool:
     """Whether ``page``'s file holds no edit made outside Cowork, read as the check before a save reads it
     (``_keep_outside_edit_before_save``): no file, or a body Cowork wrote there. A file someone edited, replaced by a
     link, filled past the size limit or made unreadable answers False, since it may hold words no version keeps."""
+    if not pages_have_files():
+        return True
     try:
         read = _read_page_file(location=_location(session=session, page=page))
     except (OSError, PageLocationError):
@@ -1581,6 +1593,8 @@ def _defer_unavailable_publication(*, page_id: str) -> AbstractContextManager[No
 
 
 def publish_pending_page(*, db_uri: str, page_id: str, notify: bool = True) -> OutsideCheck | None:
+    if not pages_have_files():
+        return None
     outcome = None
     with _defer_unavailable_publication(page_id=page_id), write_transaction(db_uri=db_uri) as session:
         outcome = _publish_pending_page(session=session, db_uri=db_uri, page_id=page_id, at=datetime.now(UTC))
@@ -1849,9 +1863,14 @@ def check_page_file(*, db_uri: str, page_id: str, notify: bool = True, keep_unre
     (``_keep_first_read``). With ``keep_unread``, as the watcher checks, it
     stays unread instead: nothing reads the file, and the page's stamp
     follows the file (``_follow_unread_file``).
+
+    Where pages have no files (``pages_have_files``) it reads no disk, and a
+    listed page is ``unchanged``.
     """
     with read_transaction(db_uri=db_uri) as session:
         page = session.get(LibraryPageRow, page_id)
+        if not pages_have_files():
+            return "missing" if page is None or page.trashed_at is not None else "unchanged"
         pending = page is not None and page.pending_version is not None
     published = None
     if pending:
@@ -2992,19 +3011,22 @@ def _list_items(
     projects = project_labels(session=session, project_ids={page.project_id for page in pages})
     item_ids = {page.work_item_id for page in pages if page.work_item_id is not None}
     items = {}
-    canonical_ids = set()
+    findings: dict[str, Ticket | None] = {}
     if item_ids:
         query = select(FactoryWorkItemRow.id, FactoryWorkItemRow.title, FactoryWorkItemRow.project_id,
-                       FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id)
+                       FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id, FactoryWorkItemRow.sources)
         work_items = session.exec(query.where(FactoryWorkItemRow.owner_user_id == owner_user_id, col(FactoryWorkItemRow.id).in_(item_ids)))
-        for work_item_id, title, project_id, line_key, note_id in work_items:
+        for work_item_id, title, project_id, line_key, note_id, sources in work_items:
             items[project_id, work_item_id] = title
-            canonical_ids.add(findings_page_id(work_item_id, line_key=line_key, notes_page_id=note_id))
-    contributors = latest_contributors(session=session, page_ids=[p.page_id for p in pages if p.page_id in canonical_ids])
+            url = next((link["url"] for link in sources if link["provider"] == "linear"), None)
+            findings[findings_page_id(work_item_id, line_key=line_key, notes_page_id=note_id)] = (
+                Ticket(project_id=project_id, url=url) if url is not None else None)
+    contributors = latest_contributors(session=session, page_ids=[p.page_id for p in pages if p.page_id in findings])
+    linear_syncs = page_syncs(session=session, pages=pages, findings=findings)
     results = []
     for page, writer_name, answered_at in rows:
         title = items.get((page.project_id, page.work_item_id))
-        extra = {"is_findings_document": True} if page.page_id in canonical_ids else {}
+        extra = {"is_findings_document": True} if page.page_id in findings else {}
         if include_note_body and page.kind == "note":
             extra["body_markdown"] = _markdown(body=_head_body(session=session, page=page))
         summary = LibraryPage.model_validate(page)
@@ -3018,7 +3040,9 @@ def _list_items(
             project_name=projects.get(page.project_id), writer_name=writer_name,
             answered_at=answered_at if summary.asked is not None else None,
             file_missing=file_states.get(page.page_id) == "missing" and page.pending_version is None,
-            file_link=file_states.get(page.page_id) == "link", delete_keeps_file=page.page_id in keeps_file, **extra,
+            file_link=file_states.get(page.page_id) == "link", delete_keeps_file=page.page_id in keeps_file,
+            # The list route leaves out a field nobody set, and the window reads null as not linked.
+            linear_sync=linear_syncs.get(page.page_id), **extra,
         ))
     return results
 

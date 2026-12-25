@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
+from cowork.factory.library_links import is_storable
 from cowork.factory.source_text import strip_hidden_characters
 
 
@@ -351,6 +352,9 @@ class TodoCapture(WorkItemFields):
             raise ValueError("an origin names one source: a page, a session or a web address")
         if any(len(value) > ORIGIN_ID_MAX_CHARS for value in (origin.page_id, origin.session_id) if value is not None):
             raise ValueError(f"an origin's page or session id holds at most {ORIGIN_ID_MAX_CHARS} characters")
+        if not all(is_storable(text=value) for value in (origin.page_id, origin.session_id, origin.url) if value):
+            # Stored, it would fail the answer to the capture that had already made the to-do.
+            raise ValueError("an origin holds text UTF-8 can't encode")
         if origin.line is not None and (origin.page_id is None or origin.line < 1):
             raise ValueError("a line needs its page and counts from 1")
         if origin.url is not None:

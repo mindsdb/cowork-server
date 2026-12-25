@@ -114,7 +114,21 @@
       }
     },
     {
-      "cell": "Coordinator: Stop with no process",
+      "cell": "Coordinator: Stop before its process is reported",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Coordinator: Stop after its process quit with the app",
       "stopped": {
         "state": "stopped",
         "line": "stopped",

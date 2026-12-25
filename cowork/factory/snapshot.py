@@ -22,6 +22,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import get_args
 
 from pydantic import ValidationError
@@ -48,19 +49,21 @@ from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, AnswerHistoryWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.coordinator_suggestions import window_suggestions
+from cowork.factory.deleted_projects import StoredProjects, stored_projects
 from cowork.factory.dialect import json_type_of
 from cowork.factory.launch_frame import launch_part_labels
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
-    STOP_HERE_AGENTS, StageSignOff, approved_start_draft, close_after_sign_off, counts_as_sign_off, done_stage_session,
+    STOP_HERE_AGENTS, StageSignOff, approved_start_draft, close_after_sign_off, counts_as_sign_off, denied_draft_pr,
+    done_stage_session,
     linear_ticket_pending, read_stage_sign_off, starts_on_their_way, stop_in_force, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactorySessionRecordRow, FactoryWorkItemMember,
-    FactoryWorkItemRow, LibraryPageRow,
+    AskRow, FactoryEventRow, FactoryRuleTurn, FactorySendRecordRow, FactorySessionRecordRow, FactorySessionRow,
+    FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow,
 )
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
@@ -68,12 +71,12 @@ from cowork.factory.permission_setting import claude_mindshub_skips_asks, projec
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
     FACTORY_STATE_INCLUDES, INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, RECENT_CHANGE_CARDS_LIMIT, AnswerCursor,
-    AnsweredAsk, AnswerHistory, AnswerHistoryQuery, ChangeCard, FactoryStartedRows, FactoryState, FactoryStateInclude,
-    LatestPage,
+    AnsweredAsk, AnswerHistory, AnswerHistoryQuery, ChangeCard, DeniedDraftPr, FactoryStartedRows, FactoryState,
+    FactoryStateInclude, LatestPage,
     SnapshotSessionRow, SnapshotWorkItem, StartSignOff,
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
-from cowork.factory.session_rows import agents_row_name, read_session_rows
+from cowork.factory.session_rows import agents_row_name, read_deleted_projects_coordinators, read_session_rows
 from cowork.factory.session_state import SessionRow
 from cowork.factory.sign_off_line import lines_on_their_way
 from cowork.factory.suggested_picks import read_anton_on_mindshub
@@ -596,6 +599,18 @@ def _open_asks(
     return result
 
 
+def _without_deleted_coordinators[A: OpenAsk](*, session: Session, projects: StoredProjects, asks: list[A]) -> list[A]:
+    """``asks`` without the ones a deleted project's coordinator asks. The project's other asks stay."""
+    gone = [ask for ask in asks if projects.deleted(ask.project_id)]
+    if not gone:
+        return asks
+    coordinators = set(session.exec(select(FactorySessionRow.session_id).where(
+        col(FactorySessionRow.session_id).in_({ask.session_id for ask in gone if ask.session_id is not None}),
+        col(FactorySessionRow.projection)["flow_agent"].as_string() == "coordinator",
+    )))
+    return [ask for ask in asks if ask.session_id not in coordinators]
+
+
 def with_members[Q: Select](query: Q) -> Q:
     """``query`` over ``factory_events`` with each event's session's work
     item membership outer-joined beside it, NULL for a session that joined
@@ -731,6 +746,7 @@ def _work_items(
     for item in items:
         stage = read_stage_sign_off(session=session, item=item)
         plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts, stage=stage)
+        denied = denied_draft_pr(session=session, item=item, stage=stage)
         result.append(SnapshotWorkItem(
             **item.model_dump(exclude={"repositories"}), repositories=item.repositories,
             changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
@@ -738,6 +754,9 @@ def _work_items(
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
             start_sign_off=plan, close_handoff=close, handoff_under_way=item.id in under_way,
+            denied_draft_pr=DeniedDraftPr(
+                session_id=stage.subject, ask_id=denied.ask_id, opened_seq=denied.opened_seq,
+            ) if denied is not None and stage is not None else None,
             done_stage_session=done_stage_session(session=session, item=item, stage=stage),
         ))
     return result
@@ -815,14 +834,20 @@ def _read_snapshot(
             session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
         )
         texts = texts_on_their_way(session=session, agents=[row for row in rows if row.state == "idle"])
-        costs = read_session_costs(session=session, rows=rows, owner_user_id=owner_user_id, now=now)
+        projects = stored_projects(session=session)
+        listed = {row.session_id for row in rows}
+        costs = read_session_costs(
+            session=session, rows=[*rows, *read_deleted_projects_coordinators(session=session, projects=projects)],
+            owner_user_id=owner_user_id, now=now,
+        )
+        shown = partial(_without_deleted_coordinators, session=session, projects=projects)
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch, included=sorted(set(include)),
-            open_asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting),
-            recent_rule_saves=_recent_rule_saves(session=session, owner=owner_user_id, now=now),
-            recent_change_cards=_recent_change_cards(session=session, owner=owner_user_id, now=now),
-            recent_expired_asks=_recent_expired_asks(session=session, owner=owner_user_id),
-            recent_restarted_asks=_recent_restarted_asks(session=session, owner=owner_user_id),
+            open_asks=shown(asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting)),
+            recent_rule_saves=shown(asks=_recent_rule_saves(session=session, owner=owner_user_id, now=now)),
+            recent_change_cards=shown(asks=_recent_change_cards(session=session, owner=owner_user_id, now=now)),
+            recent_expired_asks=shown(asks=_recent_expired_asks(session=session, owner=owner_user_id)),
+            recent_restarted_asks=shown(asks=_recent_restarted_asks(session=session, owner=owner_user_id)),
             sessions=[
                 SnapshotSessionRow(**dict(row), owes_start_line=row.session_id in owed,
                                    latest_page=pages.get(row.session_id), codex_telemetry_missing=row.session_id in missing,
@@ -834,7 +859,7 @@ def _read_snapshot(
             ],
             work_items=_work_items(session=session, owner_user_id=owner_user_id, include=include),
             unread=read_unread(session=session, user_id=owner_user_id) if owner_user_id is not None else [],
-            session_costs=costs,
+            session_costs=[cost for cost in costs if cost.session_id in listed],
             today=read_today(
                 session=session, owner_user_id=owner_user_id, since=local_midnight(now=now),
                 unavailable=[cost.session_id for cost in costs if cost.cost_unavailable],
@@ -875,9 +900,11 @@ def read_started_rows(*, db_uri: str, owner_user_id: str, work_item_id: str) -> 
             return FactoryStartedRows(
                 epoch=position.epoch, as_of_seq=position.last_seq,
                 work_items=_work_items(session=session, owner_user_id=owner_user_id, include=(), only=work_item_id),
-                open_asks=_open_asks(
-                    session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting,
-                    work_item_id=work_item_id,
+                open_asks=_without_deleted_coordinators(
+                    session=session, projects=stored_projects(session=session), asks=_open_asks(
+                        session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting,
+                        work_item_id=work_item_id,
+                    ),
                 ),
             )
 

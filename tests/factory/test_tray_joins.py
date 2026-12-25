@@ -57,7 +57,7 @@ from cowork.factory.prompt_origins import _digest
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.tray_checks import settle_due_sends
 from cowork.factory.tray_message import prompt_digest
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.write_path import organization_of, read_transaction, write_transaction
 from tests.factory.tray_setup import (
     FIRST,
     MAIN,
@@ -3433,7 +3433,9 @@ def _kept_replay_agrees(*, factory_home, capability) -> bool:
     with read_transaction(db_uri=factory_home.db_uri) as session:
         launch = session.get(FactoryEventRow, capability.scope.launch_seq)
         assert launch is not None
-        key = (str(session.get_bind().url), launch.seq)
+        key = tray_turns._LaunchKey(
+            db_uri=str(session.get_bind().url), organization=organization_of(session=session), seq=launch.seq,
+        )
         kept_before = key in tray_turns._REPLAYS
         kept = tray_turns.LaunchTurns(session=session, launch=launch)
     # The read's commit kept its replay, so the fresh one reads in a transaction of its own.

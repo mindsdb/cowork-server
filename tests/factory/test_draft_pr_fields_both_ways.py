@@ -27,7 +27,7 @@ BASE_COMMIT = "bdfbdd466922a035c1d79b64746661794092e040"
 BASE = FieldRuns.model_validate_json(
     (Path(__file__).parent / "fixtures" / "draft_pr_fields_both_ways_bdfbdd466.json").read_text(encoding="utf-8"),
 )
-TAKES = " pr_create_draft takes repo, head, base, title, body and merge_after (optional)."
+TAKES = draft_pr_world.TAKES
 PR = "acme/alpha#100 draft"
 CARD = "reaches_people open inbox+tab"
 TERMINAL = "reaches_people open tab"

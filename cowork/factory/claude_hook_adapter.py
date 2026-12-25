@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -11,7 +12,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply, PermissionChanges
+from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply, PermissionChanges, opens_dialog
 from cowork.factory.claude_hook_mapping import HookObservation, hook_envelope, map_observation
 from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
 from cowork.factory.claude_transcript import mail_prompt_origin
@@ -40,6 +41,7 @@ from cowork.factory.write_path import read_transaction, write_transaction, write
 if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
 
+logger = logging.getLogger(__name__)
 
 
 def _ended_by_agent_list(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:
@@ -412,10 +414,13 @@ def store_hook_with_permissions(
     """Commit the observation, its receipt and its asks together, then wake live waiters."""
     scope = hook.capability.scope
     if scope is None or scope.harness != "claude_code" or scope.launch_seq is None:
+        _dropped(hook=hook, reason="no_claude_launch_scope")
         return False, None
     origin = hook.feedback_origin or feedback_origin(hook)
     line = feedback_candidate(hook)
     changes = PermissionChanges()
+    # The receiver supplies this before queuing. Direct adapter callers also check before taking the writer.
+    hook = hook.check_draft()
     with writer_lock(db_uri=scope.db_uri):
         with write_transaction(db_uri=scope.db_uri) as db:
             if line is not None:
@@ -443,6 +448,16 @@ def store_hook_with_permissions(
     return current, changes.wait or changes.settled
 
 
+def _dropped(*, hook: ReceivedHook, reason: str) -> None:
+    """Log a dialog's hook the sidecar stores nothing for, which opens no ask, so only the Terminal shows the dialog.
+    Any other hook it drops, such as one that comes after its process exits, stays silent."""
+    if opens_dialog(hook.payload):
+        logger.warning("A Claude Code dialog opened no ask", extra={
+            "event": "claude_dialog_dropped", "session_id": hook.capability.session_id,
+            "hook_event_name": hook.payload.hook_event_name, "reason": reason,
+        })
+
+
 def _store_in_transaction(
     db: Session, hook: ReceivedHook, permissions: ClaudePermissions | None, changes: PermissionChanges, *, wake_line: str | None = None,
 ) -> tuple[bool, bool]:
@@ -450,11 +465,13 @@ def _store_in_transaction(
     session_id = hook.capability.session_id
     latest = last_launch_state_in_transaction(session=db, session_id=session_id)
     if latest is None:
+        _dropped(hook=hook, reason="no_launch")
         return False, False
     launch = latest[0]
     if (launch.seq, launch.user_id, launch.project_id, launch.work_item_id, launch.harness) != (
         scope.launch_seq, scope.user_id, scope.project_id, scope.work_item_id, scope.harness,
     ):
+        _dropped(hook=hook, reason="not_latest_launch")
         return False, False
     state = _receipt(db, hook, scope.launch_seq)
     tab = db.get(FactoryHostedTab, session_id)
@@ -493,6 +510,7 @@ def _store_in_transaction(
     current = active and not stale_conversation
     tool = isinstance(payload, (hook_inputs.PostToolUse, hook_inputs.PostToolUseFailure))
     if not current and not tool:
+        _dropped(hook=hook, reason="launch_ended" if not active else "conversation_not_current")
         return False, False
     # A subagent's or a teammate's prompt and turn end name its agent and
     # carry the lead's prompt ID. They start and end no turn of the writer's,

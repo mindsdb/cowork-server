@@ -4,8 +4,8 @@ that records them.
 Each cell drives one Stop through the routes desktop main uses and the events a harness reports, and records what the
 window reads right after the stop took effect, whether the sidecar hands the agent's process to desktop main to end,
 and what the window reads once desktop main answered. The cells that must change are a Claude Code coordinator's
-stops. The cells that must stay are every other agent's stops, and a coordinator that isn't stopped yet, is already
-back or has no process.
+stops, also before its process is reported. The cells that must stay are every other agent's stops, and a coordinator
+that isn't stopped yet, is already back or whose process quit with the app.
 
 Desktop main's own half, which keeps a process for the user's unsent text or a running turn, has its table in cowork's
 src/main/factory/stopped-process-both-ways.test.ts.
@@ -26,10 +26,10 @@ from pydantic import BaseModel
 
 from cowork.factory import events
 from cowork.factory.contract import (
-    STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT, HostedTabSpawned,
+    STOP_ALL_NOW_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT, HostedTabExit, HostedTabSpawned,
 )
 from cowork.factory.event_stream import append_event
-from cowork.factory.hosted_tabs import record_spawned
+from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.snapshot import read_factory_state
 from tests.factory.test_stop_commands import HEADERS, desktop  # noqa: F401 - desktop is a fixture
 
@@ -76,7 +76,7 @@ class World:
         return scope
 
     def agent(self, name: str, *, flow_agent: str = "coordinator", harness: str = "claude_code", process: bool = True) -> dict:
-        """An agent in its first turn, its process running in the desktop app."""
+        """An agent in its first turn, its process running in the desktop app, reported unless ``process`` is false."""
         scope = self.launch(name, flow_agent=flow_agent, harness=harness)
         if process:
             record_spawned(db_uri=self.uri, session_id=name, spawned=HostedTabSpawned(
@@ -190,10 +190,17 @@ def prompted_again(world: World) -> CellOutcome:
     return world.outcome("Coordinator: Stop while idle, then the user's own prompt", "prompted")
 
 
-def no_process(world: World) -> CellOutcome:
-    world.end(world.agent("gone", process=False), 1)
-    world.stop("gone", "now")
-    return world.outcome("Coordinator: Stop with no process", "gone")
+def before_the_receipt(world: World) -> CellOutcome:
+    world.end(world.agent("early", process=False), 1)
+    world.stop("early", "now")
+    return world.outcome("Coordinator: Stop before its process is reported", "early")
+
+
+def process_quit(world: World) -> CellOutcome:
+    world.end(world.agent("quit"), 1)
+    record_exit(db_uri=world.uri, session_id="quit", exited=HostedTabExit(quitting=True, exit_code=0, pid=4242))
+    world.stop("quit", "now")
+    return world.outcome("Coordinator: Stop after its process quit with the app", "quit")
 
 
 def codex_coordinator(world: World) -> CellOutcome:
@@ -222,7 +229,7 @@ def review_waits_outside(world: World) -> CellOutcome:
 
 CELLS: tuple[Callable[[World], CellOutcome], ...] = (
     idle_stop, idle_pause_all, waits_outside, pause_mid_turn, stop_mid_turn, pause_waits_for_the_turn, no_stop,
-    prompted_again, no_process, codex_coordinator, build_idle, build_mid_turn, review_waits_outside,
+    prompted_again, before_the_receipt, process_quit, codex_coordinator, build_idle, build_mid_turn, review_waits_outside,
 )
 
 

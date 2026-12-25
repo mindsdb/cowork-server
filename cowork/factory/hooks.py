@@ -23,6 +23,7 @@ from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply
 from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, CodexHook, CodexHookInput, hook_key
 from cowork.factory.codex_hook_inputs import SessionStart as CodexSessionStart
 from cowork.factory.contract import HostedHarness
+from cowork.factory.draft_prs import DRAFT_PR_HOOK_TOOL, DraftPrHookCheck, check_draft_hook
 from cowork.factory.credentials import HOOKS_PATH, SEND_GATE_PATH, SocketCapabilityMiddleware
 from cowork.factory.hook_inputs import HOOK_INPUT, ClaudeHook, PermissionRequest, UserPromptSubmit, source_event_id
 from cowork.factory.mcp import router as mcp_router
@@ -57,6 +58,17 @@ class ReceivedHook:
     #: Only the sidecar sets this after a mail feedback admission commits.
     feedback_admitted: bool = False
     feedback_origin: Literal["native", "human", "unknown"] | None = None
+
+    draft_check: DraftPrHookCheck | None = None
+
+    def check_draft(self) -> ReceivedHook:
+        """Before the shared queue, with only this session's admission lock held."""
+        scope = self.capability.scope
+        if (self.draft_check is None and scope is not None and isinstance(self.payload, PermissionRequest)
+                and self.payload.tool_name == DRAFT_PR_HOOK_TOOL):
+            check = check_draft_hook(session_id=self.capability.session_id, scope=scope, fields=self.payload.tool_input)
+            return replace(self, draft_check=check)
+        return self
 
     def answered_at(self) -> datetime:
         """When the sidecar answers the hook if it answers now: its receipt
@@ -246,6 +258,10 @@ class HookReceiver:
                 if item.committed.done():
                     logger.exception("Could not settle an admitted hook")
                 else:
+                    logger.exception("Could not store a hook", extra={
+                        "event": "operation_failed", "operation": "store_hook",
+                        "session_id": item.hook.capability.session_id,
+                    })
                     item.committed.set_exception(HookStorageUnavailable())
             else:
                 if not item.committed.done():
@@ -297,6 +313,9 @@ class HookReceiver:
                 digest = hashlib.sha256(event_id.encode()).digest()
                 if digest in self._seen.get(session_id, ()):
                     return False, None
+
+        elif isinstance(hook.payload, PermissionRequest) and hook.payload.tool_name == DRAFT_PR_HOOK_TOOL:
+            hook = await asyncio.to_thread(hook.check_draft)
 
         if self._queue.full() or self._queued_bytes + size > _MAX_QUEUED_BYTES:
             raise HTTPException(status_code=503, detail="Hook queue is full")

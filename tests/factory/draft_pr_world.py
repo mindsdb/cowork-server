@@ -77,6 +77,8 @@ BRANCH = RECORDED["tool_input"]["head"]
 REPOS = ("alpha", "beta")
 #: The recorded call's arguments, which every test's call starts from.
 CALL = RECORDED["tool_input"]
+#: The fields every invalid-input refusal lists, whether the hook or the tool refuses the call.
+TAKES = " pr_create_draft takes repo, head, base, title, body, merge_after (optional) and test_result (optional)."
 START = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
 #: The MCP bridge's identity, which it sends with every request.
 BRIDGE = "1" * 32
@@ -124,7 +126,7 @@ class Posted:
 
 @dataclass(frozen=True)
 class Push:
-    """One push the tool asked credentials for: the repository's URL and the connection it named."""
+    """One Git push attempt, excluding the reads before an ask: the repository's URL and the connection it named."""
 
     url: str
     connection: str | None
@@ -157,6 +159,7 @@ class GitHub:
     def __init__(self, root: Path) -> None:
         self.private = {name: False for name in REPOS}
         self.api_token = "work-fixture"
+        self.api_base = "https://api.github.com"
         self.unreadable: set[str] = set()
         #: GitHub's reason for refusing a new PR, by repository.
         self.refused: dict[str, str] = {}
@@ -182,6 +185,7 @@ class GitHub:
         self.posted: list[Posted] = []
         self.requests: list[GitHubRequest] = []
         self.pushes: list[Push] = []
+        self.destinations: dict[str, Push] = {}
         self.remotes = {name: root / f"{name}.git" for name in REPOS}
         for remote in self.remotes.values():
             remote.mkdir(parents=True)
@@ -204,19 +208,19 @@ class GitHub:
         connection_credentials = service.git_push_credentials
 
         def credentials(project, repository_url, connection_name=None):
-            self.pushes.append(Push(url=repository_url, connection=connection_name))
+            remote = self.push_urls[repository_url.rsplit("/", 1)[-1]]
+            self.destinations[remote] = Push(url=repository_url, connection=connection_name)
             # The connection's own Git environment, which holds its fixture token, on a push to the test's remote.
             environment = connection_credentials(project, repository_url, connection_name).environment
-            return GitPushCredentials(remote_url=self.push_urls[repository_url.rsplit("/", 1)[-1]],
-                                      environment=environment)
+            return GitPushCredentials(remote_url=remote, environment=environment)
 
         service.git_push_credentials = credentials
         return service
 
     def respond(self, request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "api.github.com"
+        assert str(request.url).startswith(f"{self.api_base}/repos/")
         assert request.headers["Authorization"] == f"Bearer {self.api_token}"
-        prefix, owner, repo, *path = request.url.path.strip("/").split("/")
+        prefix, owner, repo, *path = request.url.path.removeprefix(httpx.URL(self.api_base).path).strip("/").split("/")
         assert (prefix, owner) == ("repos", "acme")
         self.requests.append(GitHubRequest(method=request.method, repo=repo, path=tuple(path)))
         if not path:
@@ -354,6 +358,14 @@ async def world(factory_home, factory_work_item_project, add_work_item_project_r
     github = GitHub(tmp_path / "remotes")
     if (module := tool_module()) is not None:
         monkeypatch.setattr(module, "DeveloperIntegrationService", github.integrations)
+
+        class RecordingGit(module.GitRunner):
+            def run(self, folder, *args, **kwargs):
+                if "push" in args:
+                    github.pushes.append(github.destinations[args[-2]])
+                return super().run(folder, *args, **kwargs)
+
+        monkeypatch.setattr(module, "GitRunner", RecordingGit)
     transport = httpx.ASGITransport(app=create_hook_app(db_uri=factory_home.db_uri))
     async with httpx.AsyncClient(transport=transport, base_url="http://cowork") as client:
         yield World(db_uri=factory_home.db_uri, project_id=factory_work_item_project, item_id=item.id,

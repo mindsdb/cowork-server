@@ -670,7 +670,10 @@ def test_the_next_agent_route_and_bodies():
     so a refusal without one carries no ``ask_id`` key."""
     from fastapi.routing import APIRoute
 
-    from cowork.factory.handoff_answers import NextAgentAnswer, NextAgentRefusal, NextAgentRefused, NextAgentRequest
+    from cowork.factory.handoff_answers import (
+        DeniedDraftPrRequest, NextAgentAnswer, NextAgentRefusal, NextAgentRefused, NextAgentRequest,
+    )
+    from cowork.factory.schemas import DeniedDraftPr, SnapshotWorkItem, factory_api_markers
     from cowork.server import create_app
 
     assert contract.WORK_ITEM_NEXT_AGENT_PATH == "/api/v1/factory/work-items/{work_item_id}/next-agent"
@@ -689,7 +692,12 @@ def test_the_next_agent_route_and_bodies():
         for method in route.methods
     }
     assert (contract.WORK_ITEM_NEXT_AGENT_PATH, "POST") in served
-    assert list(NextAgentRequest.model_fields) == ["flow_agent"]
+    assert list(NextAgentRequest.model_fields) == ["flow_agent", "denied_draft_pr"]
+    assert NextAgentRequest(flow_agent="review").denied_draft_pr is None
+    assert list(DeniedDraftPrRequest.model_fields) == ["ask_id", "opened_seq", "note"]
+    assert list(DeniedDraftPr.model_fields) == ["session_id", "ask_id", "opened_seq"]
+    assert SnapshotWorkItem.model_fields["denied_draft_pr"].default is None
+    assert "draft-pr-checks" in factory_api_markers()
     assert list(NextAgentAnswer.model_fields) == ["ask_id"]
     assert list(NextAgentRefusal.model_fields) == ["error", "ask_id"]
     assert NextAgentRefusal(error="not_open").model_dump(mode="json") == {"error": "not_open"}
@@ -1695,9 +1703,17 @@ def test_the_agent_list_route_and_bodies():
     # cowork's src/renderer/cowork/factory/asks/types.ts mirrors it as ASK_TERMINAL_REASONS.
     assert get_args(TerminalReason) == ("still_asks",)
     assert list(contract.AgentViewPoll.model_fields) == ["polled_at", "sessions"]
-    assert list(contract.AgentViewSession.model_fields) == ["session_id", "launch_seq", "pid", "spawned_at", "row"]
+    assert list(contract.AgentViewSession.model_fields) == [
+        "session_id", "launch_seq", "pid", "spawned_at", "row", "screen", "screen_lost",
+    ]
     assert contract.AgentViewSession.model_fields["session_id"].metadata[-1].max_length == contract.STOP_SESSION_ID_MAX_CHARS
     assert list(contract.AgentViewRow.model_fields) == ["status", "waiting_for"]
+    assert contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS == 200
+    assert get_args(contract.AgentViewScreenDialog) == ("permission", "unreadable")
+    assert list(contract.AgentViewScreen.model_fields) == ["dialog", "tool", "agent", "header_shown"]
+    for name in ("tool", "agent"):
+        assert contract.AgentViewScreen.model_fields[name].metadata[-1].max_length == \
+            contract.AGENT_VIEW_SCREEN_TOOL_MAX_CHARS
     assert list(contract.AgentViewAnswer.model_fields) == ["sessions"]
     assert list(contract.AgentViewTurn.model_fields) == ["session_id", "turn_index", "harness_session_id"]
     poll = contract.AgentViewPoll.model_validate_json(
@@ -1706,6 +1722,42 @@ def test_the_agent_list_route_and_bodies():
         '"spawned_at":"2026-12-06T08:00:00.000Z","row":{"status":"waiting","waiting_for":"permission prompt"}}]}'
     )
     assert poll.polled_at.utcoffset() == timedelta(0) and poll.sessions[0].row is None
+    # A body from before the screen read names none, and so does a session whose read failed: the key is left out,
+    # which the sidecar tells from null, so it keeps the last reading.
+    assert [session.screen for session in poll.sessions] == [None, None]
+    assert ["screen" in session.model_fields_set for session in poll.sessions] == [False, False]
+    screens = contract.AgentViewPoll.model_validate_json(
+        '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
+        '"spawned_at":"2026-12-06T08:59:30.000Z","row":null,"screen":{"dialog":"permission",'
+        '"tool":"Claude Docs — Create doc, tab, or comment"}},{"session_id":"t","launch_seq":4,"pid":43,'
+        '"spawned_at":"2026-12-06T08:00:00.000Z","row":null,"screen":{"dialog":"unreadable","tool":null}},'
+        '{"session_id":"u","launch_seq":5,"pid":44,"spawned_at":"2026-12-06T08:00:00.000Z","row":null,"screen":null}]}'
+    )
+    assert [session.screen for session in screens.sessions] == [
+        contract.AgentViewScreen(dialog="permission", tool="Claude Docs — Create doc, tab, or comment"),
+        contract.AgentViewScreen(dialog="unreadable"), None,
+    ]
+    assert all("screen" in session.model_fields_set for session in screens.sessions)
+    # A null screen is a read that found no dialog unless desktop main says the tab had no screen to read, and a
+    # teammate's or subagent's permission dialog names the agent its header draws.
+    assert [session.screen_lost for session in (*poll.sessions, *screens.sessions)] == [False] * 5
+    named = contract.AgentViewPoll.model_validate_json(
+        '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
+        '"spawned_at":"2026-12-06T08:59:30.000Z","row":null,"screen":{"dialog":"permission","tool":"Edit",'
+        '"agent":"worker3"}},{"session_id":"t","launch_seq":4,"pid":43,"spawned_at":"2026-12-06T08:00:00.000Z",'
+        '"row":null,"screen":null,"screen_lost":true}]}'
+    )
+    assert [(session.screen, session.screen_lost) for session in named.sessions] == [
+        (contract.AgentViewScreen(dialog="permission", tool="Edit", agent="worker3"), False), (None, True),
+    ]
+    # A reading says whether its header row was on the screen; an older desktop's says nothing, which reads as shown.
+    headed = contract.AgentViewPoll.model_validate_json(
+        '{"polled_at":"2026-12-06T09:00:00.000Z","sessions":[{"session_id":"s","launch_seq":3,"pid":42,'
+        '"spawned_at":"2026-12-06T08:59:30.000Z","row":null,"screen":{"dialog":"permission","tool":"Bash",'
+        '"agent":null,"header_shown":false}}]}'
+    )
+    assert headed.sessions[0].screen.header_shown is False
+    assert all(session.screen.header_shown for session in named.sessions[:1] + screens.sessions[:2])
     assert poll.sessions[0].spawned_at == poll.polled_at - timedelta(seconds=30)
     for spawned_at in ('', ',"spawned_at":"2026-12-06T08:59:30"'):
         with pytest.raises(ValidationError):

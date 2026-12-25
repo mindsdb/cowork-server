@@ -260,6 +260,7 @@ class LibraryFolderOwners:
         from cowork.factory.other_stores import ProjectFolder
 
         others = self.read_other_stores()
+        self.session.reach_factory_rows()
         rows = self.session.exec(
             self.session.select(FactoryProjectLibraryFolder).order_by(FactoryProjectLibraryFolder.folder)
         ).all()
@@ -1829,14 +1830,18 @@ class ProjectService:
             self._stage_default_fallback(project)
             if before_commit is not None:
                 before_commit()
+            # After before_commit, which can end a transaction, and with it the reach.
+            self.session.reach_factory_rows()
             self._republish_library_pages_in_the_store(project_id)
             self._forget_unlisted_library_files(project_id)
             self.session.delete(project)
             from cowork.factory.models import KindOfWorkRow, MemoryFolderRow
 
             if self.session.has_table(KindOfWorkRow):
-                # Flush the deletion before reading overrides. A concurrent Factory
-                # settings write then either finishes first or sees a missing project.
+                # Flush the deletion before reading overrides. On SQLite a concurrent Factory
+                # settings write then either finishes first or sees a missing project, since
+                # the flush takes the one write lock. PostgreSQL orders the two by no such
+                # lock, so there a write that began first can leave its override behind.
                 self.session.flush()
                 overrides = self.session.select(KindOfWorkRow).where(KindOfWorkRow.project_id == str(project_id))
                 for override in self.session.exec(overrides).all():

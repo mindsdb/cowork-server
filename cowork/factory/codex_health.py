@@ -9,7 +9,8 @@ import sqlalchemy as sa
 from sqlmodel import Session, col, select
 
 from cowork.factory.dialect import bound_db_uri
-from cowork.factory.models import STREAM_ROW_ID, FactoryCodexObservation, FactoryCodexTelemetryGap, FactoryStreamState
+from cowork.factory.epoch import writable_stream
+from cowork.factory.models import FactoryCodexObservation, FactoryCodexTelemetryGap
 from cowork.factory.notifier import notifier_for
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -88,7 +89,7 @@ def expire_due(*, db_uri: str, now: datetime) -> None:
     from cowork.factory import codex_measurements
 
     with write_transaction(db_uri=db_uri) as session:
-        stream = session.get(FactoryStreamState, STREAM_ROW_ID)
+        stream = writable_stream(session=session)
         previous_seq = stream.last_seq
         codex_measurements.drain_due(session=session, now=now)
         appended = previous_seq != stream.last_seq

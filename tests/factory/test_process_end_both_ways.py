@@ -4,10 +4,10 @@ cell (both_ways_process_end.py).
 The base column comes from ``FIXTURE``, which the same module captured in an export of 989f2786c, the factory-m0
 commit the branch starts from. There every stop reads Stopped at once and no process ends. The bar:
 
-- Must change: each stop of a Claude Code coordinator with a process hands that process to desktop main, reads
+- Must change: each stop of a Claude Code coordinator whose process may run hands that process to desktop main, reads
   ``stopping_now`` until desktop main is done, and then reads what the base read.
-- Must stay: a coordinator whose turn still runs, that has no Stop, that the user prompted again or that has no
-  process, a Codex coordinator, and every other agent.
+- Must stay: a coordinator whose turn still runs, that has no Stop, that the user prompted again or whose process
+  quit with the app, a Codex coordinator, and every other agent.
 """
 
 from pathlib import Path
@@ -29,6 +29,7 @@ MUST_CHANGE = {
     "Coordinator: Stop while background work runs",
     "Coordinator: Pause in a turn, its note written",
     "Coordinator: Stop in a turn",
+    "Coordinator: Stop before its process is reported",
 }
 
 
