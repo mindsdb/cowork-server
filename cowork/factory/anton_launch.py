@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlmodel import Session, col, select
@@ -492,6 +492,12 @@ def _release_skill_refusal(*, db_uri: str, session_id: str, owner: str, opening:
         release_in_transaction(session=db, session_id=session_id, owner=owner, unconfirmed_opening=opening)
 
 
+def _launch_facts(item: WorkItem) -> dict[str, Any]:
+    """What a launch depends on. A source's title can land between the check and the write, and the write reads the
+    title again for the frame, so a new title refuses no Start."""
+    return item.model_dump(exclude={"title", "updated_at"})
+
+
 def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[ResponsesRequest], None],
                  deadline: float) -> GoCheckAnswer:
     """Create the conversation and consume the go atomically before any observer sees a turn. Once the go commits,
@@ -523,7 +529,8 @@ def launch_anton(*, db_uri: str, request: GoCheckRequest, start_turn: Callable[[
 
         with write_transaction(db_uri=db_uri) as db:
             row, pick, item = _approved_anton_launch(session=db, request=request)
-            if item != checked_item or pick != checked_pick or proposal_of(row=row) != checked_proposal:
+            if (_launch_facts(item) != _launch_facts(checked_item) or pick != checked_pick
+                    or proposal_of(row=row) != checked_proposal):
                 raise GoRefused(status_code=409, detail="go_changed")
             if db.get(Conversation, chat_id) is not None:
                 raise GoRefused(status_code=409, detail="go_used")

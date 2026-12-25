@@ -679,7 +679,8 @@ def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call: _Call,
                 except ReservedIssueArchived:
                     source = create(reserve(fresh=True)[1])
         with work_item_lock(work_item_id):
-            _record(scope=scope, session_id=session_id, key=key, source=source)
+            _record(scope=scope, session_id=session_id, key=key, source=source,
+                    title=draft.title if draft is not None else None)
     return _result(source)
 
 
@@ -687,10 +688,12 @@ def _result(source: SourceLink) -> dict:
     return {"id": source.ref, "url": source.url}
 
 
-def _record(*, scope: SessionScope, session_id: str, key: str, source: SourceLink) -> None:
-    """Keep what Linear created, and give the work item its ticket and the next agent in the same write."""
+def _record(*, scope: SessionScope, session_id: str, key: str, source: SourceLink, title: str | None) -> None:
+    """Keep what Linear created, and give the work item its ticket, the ticket's title and the next agent in the same
+    write. A title that can't show leaves the work item's own, since the ticket exists either way."""
     from cowork.factory.handoff_answers import after_linear_ticket_created
-    from cowork.factory.work_items import add_linear_source_in_transaction
+    from cowork.factory.source_titles import clean_title
+    from cowork.factory.work_items import add_linear_source_in_transaction, take_ticket_title_in_transaction
 
     with write_transaction(db_uri=scope.db_uri) as db:
         receipt = db.get(LinearWriteReceipt, (scope.work_item_id, key))
@@ -699,6 +702,9 @@ def _record(*, scope: SessionScope, session_id: str, key: str, source: SourceLin
         if key == "ticket":
             item = add_linear_source_in_transaction(session=db, owner_user_id=scope.user_id,
                                                     work_item_id=scope.work_item_id, source=source)
+            if (shown := clean_title(title)) is not None:
+                item = take_ticket_title_in_transaction(session=db, owner_user_id=scope.user_id,
+                                                        work_item_id=scope.work_item_id, title=shown)
             after_linear_ticket_created(session=db, item=item, session_id=session_id)
     notifier_for(db_uri=scope.db_uri).publish()
 

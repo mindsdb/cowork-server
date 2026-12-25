@@ -41,13 +41,14 @@ class PrFixRefused(Exception):
 
 
 class PrFixTarget(BaseModel):
-    """The PR's repository in the Project, and its branches."""
+    """The PR's repository in the Project, its branches and its title on GitHub."""
 
     resource_id: str
     repo: str
     number: int
     head: str
     base: str
+    title: str | None = None
 
 
 def pr_source(sources: list[SourceLink]) -> SourceLink | None:
@@ -95,4 +96,5 @@ def check_own_pr(*, db_uri: str, project_id: str, sources: list[SourceLink]) -> 
         raise PrFixRefused("pr_unreadable")
     return PrFixTarget(
         resource_id=resource_id, repo=target.repo, number=int(number), head=pr.head_branch, base=pr.base_branch,
+        title=pr.title,
     )

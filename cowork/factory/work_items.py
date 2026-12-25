@@ -50,6 +50,7 @@ from cowork.factory.work_item_contracts import (
     WorkItemSummary,
     WorkKind,
     canonical_work_item_id,
+    TitleFrom,
 )
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound, branchable_repositories, project_repository_resources, resolve_work_item_repositories,
@@ -189,7 +190,7 @@ def _read_many[R: WorkItem](
     return [
         record.model_validate({
             **row.model_dump(exclude={"first_session_id", "first_launch_id", "line_key",
-                                     "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs"}),
+                                     "cleanup_consent", "dropped_from", "undo_token", "merge_check_due", "lifecycle_receipt", "last_merge_prs", "title_from"}),
             "dropped_from": _dropped_from(row),
             "findings_page_id": (findings_page_id(row.id, line_key=row.line_key, notes_page_id=row.notes_page_id)
                                  if row.item_type == "work_item" else None),
@@ -273,13 +274,14 @@ def _add_repositories(
 def create_work_item_in_transaction(
     *, session: Session, owner_user_id: str, project_id: str, item: WorkItemCreate, branch: str | None = None,
     item_type: ItemType = "work_item", flow_step: FlowAgent | None = "start_work", origin: Origin | None = None,
-    mode: WorkItemMode = "manual", leave_out_unusable_repositories: bool = False,
+    mode: WorkItemMode = "manual", title_from: TitleFrom = "person", leave_out_unusable_repositories: bool = False,
 ) -> WorkItem:
     """``branch`` names an existing branch the work item takes at its first writer's start, as Fix my PR's PR head.
     A Fix my PR item needs it, and its kind is fixed from the start. A to-do is a Draft with no flow step, which
     keeps where it came from in ``origin``. ``mode`` is the mode the work item or the to-do starts in
-    (``kind_of_work.starting_mode``). ``leave_out_unusable_repositories`` makes the item without a repository it
-    can't take rather than refuse (``resolve_work_item_repositories``)."""
+    (``kind_of_work.starting_mode``). ``title_from`` says who the title came from.
+    ``leave_out_unusable_repositories`` makes the item without a repository it can't take rather than refuse
+    (``resolve_work_item_repositories``)."""
     if (item.work_kind == PR_FIX) != (branch is not None):
         raise PrFixNeedsStart
     repositories = resolve_work_item_repositories(
@@ -292,7 +294,7 @@ def create_work_item_in_transaction(
     now = datetime.now(UTC)
     row = FactoryWorkItemRow(
         owner_user_id=owner_user_id, project_id=canonical_project_id,
-        title=item.title, work_kind=item.work_kind, work_kind_fixed=item.work_kind == PR_FIX, priority=item.priority,
+        title=item.title, title_from=title_from, work_kind=item.work_kind, work_kind_fixed=item.work_kind == PR_FIX, priority=item.priority,
         due=item.due, branch=branch,
         sources=[source.model_dump(mode="json") for source in item.sources],
         origin=origin.model_dump(mode="json") if origin is not None else None,
@@ -460,7 +462,7 @@ def _changed(
     """Apply one change to the locked record, and the event that describes it, or None when nothing changed.
     ``reopens_card`` is False for the change a Start click itself makes, whose go stands on the card it answered."""
     row = _owned_row(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
-    before = _read(session=session, row=row)
+    before, title_was_from = _read(session=session, row=row), row.title_from
     apply(session, row)
     after = _read(session=session, row=row)
     if before == after:
@@ -485,6 +487,8 @@ def _changed(
         mark_work_item_reads_due(session=session, work_item_id=work_item_id)
     old, new = before.model_dump(mode="json"), after.model_dump(mode="json")
     changes = {field: {"old": old[field], "new": value} for field, value in new.items() if old[field] != value}
+    if "title" in changes and row.title_from == "source":
+        changes["title_from"] = {"old": title_was_from, "new": row.title_from}
     return after, WorkItemChanged(
         user_id=owner_user_id, project_id=row.project_id, work_item_id=work_item_id,
         data=WorkItemChanges.model_validate(changes),
@@ -518,6 +522,45 @@ def add_linear_source_in_transaction(
             row.sources = [*row.sources, source.model_dump(mode="json")]
 
     return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=attach)
+
+
+def _set_title(*, session: Session, row: FactoryWorkItemRow, title: str, title_from: TitleFrom) -> None:
+    """The one place that changes a work item's title once it exists. Its note page takes the same title. File names
+    stay as they were made."""
+    row.title, row.title_from = title, title_from
+    note = session.get(LibraryPageRow, row.notes_page_id) if row.notes_page_id is not None else None
+    if note is not None:
+        note.title = title
+
+
+def take_ticket_title_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, title: str,
+) -> WorkItem:
+    """Title the work item after the ticket Plan created for it, in the write that records the ticket. A title a
+    person gave stays."""
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        if row.title_from != "person":
+            _set_title(session=db, row=row, title=title, title_from="source")
+
+    return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
+
+
+def settle_source_title_in_transaction(
+    *, session: Session, owner_user_id: str, work_item_id: str, source: SourceLink, title: str | None,
+) -> None:
+    """Give the work item its first source's title, read after it was made. None keeps the title and ends the wait,
+    since the source has none to give. Nothing changes when the work item closed, took another title or got another
+    first source since the read."""
+    def apply(db: Session, row: FactoryWorkItemRow) -> None:
+        if (row.title_from != "text" or row.state in CLOSED_WORK_ITEM_STATES
+                or not row.sources or SourceLink.model_validate(row.sources[0]) != source):
+            return
+        if title is None:
+            row.title_from = "source"
+        else:
+            _set_title(session=db, row=row, title=title, title_from="source")
+
+    _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
 
 
 def _snooze(until: datetime | None) -> Apply:
@@ -626,8 +669,10 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
                 )
                 _add_repositories(session=session, row=row, repositories=repositories)
                 _reopen_on_repositories(session=session, openings=openings, repositories=repositories)
-        for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories"}).items():
+        for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories", "title"}).items():
             setattr(row, field, value)
+        if patch.title is not None:
+            _set_title(session=session, row=row, title=patch.title, title_from="person")
         if "priority" in patch.model_fields_set:
             from cowork.factory.linear_writes import refresh_ticket_priority_in_transaction
 
