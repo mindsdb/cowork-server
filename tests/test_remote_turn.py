@@ -159,9 +159,9 @@ async def test_a_channel_turn_always_sends_the_fail_closed_skills_block(monkeypa
     assert sent == [block]
 
 
-def test_the_skills_block_is_empty_when_it_cant_be_built(monkeypatch):
-    """A failure sends {} (no skills), never no block, which would let the
-    pod fall back to a mounted skills tree."""
+def test_the_skills_block_holds_only_the_product_skill_when_it_cant_be_built(monkeypatch):
+    """A failure still sends a block: without one the pod would fall back to a
+    mounted skills tree."""
     import cowork.handlers.responses as responses_mod
 
     class _Broken:
@@ -169,7 +169,7 @@ def test_the_skills_block_is_empty_when_it_cant_be_built(monkeypatch):
             raise RuntimeError("no conversation")
 
     monkeypatch.setattr(responses_mod, "ConversationService", _Broken)
-    assert responses_mod.remote_turn_skills(_FakeSession(), uuid4()) == {}
+    assert list(responses_mod.remote_turn_skills(_FakeSession(), uuid4())) == ["cowork-product"]
 
 
 @pytest.mark.asyncio
