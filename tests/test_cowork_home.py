@@ -642,6 +642,8 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # (orgStoreEnv), so neither changes with the store this sidecar serves.
         ("cowork/factory/other_stores.py", "_home", "shared_cowork_home() or cowork_home()"),
         ("cowork/factory/other_stores.py", "_other_databases.roots", "cowork_home()"),
+        # The voice loop's round log sits beside the desktop's cowork-server.log: the install's, not an organization's.
+        ("cowork/services/voice_computer.py", "round_log_path", "cowork_home() / 'logs' / ROUND_LOG"),
         # The dotenv and provider config must survive organization switches.
         ("cowork/server.py", "create_app.env_path", "cowork_home() / '.env'"),
         ("cowork/migrations.py", "_ENV_PATH", "cowork_home() / '.env'"),

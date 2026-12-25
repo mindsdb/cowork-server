@@ -53,7 +53,8 @@ from cowork.factory.launch_frame import launch_part_labels
 from cowork.factory.library_contracts import ANALYSIS_KINDS
 from cowork.factory.event_stream import read_stream_position
 from cowork.factory.handoffs import (
-    STOP_HERE_AGENTS, StageSignOff, approved_start_draft, close_after_sign_off, counts_as_sign_off, done_stage_session,
+    STOP_HERE_AGENTS, StageSignOff, approved_start_draft, close_after_sign_off, counts_as_sign_off, denied_draft_pr,
+    done_stage_session,
     linear_ticket_pending, read_stage_sign_off, starts_on_their_way, stop_in_force, takes_linear_ticket,
 )
 from cowork.factory.inbox_new import marked_seqs, read_unread
@@ -68,8 +69,8 @@ from cowork.factory.permission_setting import claude_mindshub_skips_asks, projec
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
     FACTORY_STATE_INCLUDES, INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, RECENT_CHANGE_CARDS_LIMIT, AnswerCursor,
-    AnsweredAsk, AnswerHistory, AnswerHistoryQuery, ChangeCard, FactoryStartedRows, FactoryState, FactoryStateInclude,
-    LatestPage,
+    AnsweredAsk, AnswerHistory, AnswerHistoryQuery, ChangeCard, DeniedDraftPr, FactoryStartedRows, FactoryState,
+    FactoryStateInclude, LatestPage,
     SnapshotSessionRow, SnapshotWorkItem, StartSignOff,
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
@@ -731,6 +732,7 @@ def _work_items(
     for item in items:
         stage = read_stage_sign_off(session=session, item=item)
         plan, close = handoff_choices(session=session, item=item, start_pending=item.id in starts, stage=stage)
+        denied = denied_draft_pr(session=session, item=item, stage=stage)
         result.append(SnapshotWorkItem(
             **item.model_dump(exclude={"repositories"}), repositories=item.repositories,
             changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
@@ -738,6 +740,9 @@ def _work_items(
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
             start_sign_off=plan, close_handoff=close, handoff_under_way=item.id in under_way,
+            denied_draft_pr=DeniedDraftPr(
+                session_id=stage.subject, ask_id=denied.ask_id, opened_seq=denied.opened_seq,
+            ) if denied is not None and stage is not None else None,
             done_stage_session=done_stage_session(session=session, item=item, stage=stage),
         ))
     return result

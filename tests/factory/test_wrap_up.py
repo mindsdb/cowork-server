@@ -90,11 +90,14 @@ def _ask(uri: str, scope: dict, ask_id: str) -> None:
 
 
 def _sign_off(uri: str, scope: dict, ask_id: str) -> None:
-    """The agent's step_done opens its sign-off, then its turn ends while the ask waits."""
+    _open_sign_off(uri=uri, scope=scope, ask_id=ask_id)
+    _end(uri, scope, 1)
+
+
+def _open_sign_off(*, uri: str, scope: dict, ask_id: str) -> None:
     append_event(db_uri=uri, event=events.AskOpened(**scope, source="mcp", data=events.AskOpenedData(
         ask_id=ask_id, kind="sign_off", summary="Start Build?", answerable_in=["inbox"],
     )))
-    _end(uri, scope, 1)
 
 
 def _answer(uri: str, scope: dict, ask_id: str) -> None:
@@ -201,23 +204,82 @@ def test_stop_on_an_agent_left_idle_by_an_answer_after_its_turn_stops_it_with_no
     assert _stopped(uri) == [("signed", "wrap_up", False)]
 
 
-def test_stop_while_an_ask_outlives_the_turn_types_the_text_once_the_answer_leaves_the_agent_idle(desktop, factory_home):
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+@pytest.mark.parametrize("pause_first", [False, True])
+def test_stop_with_an_idle_sign_off_needs_no_key_even_after_pause_all(*, desktop, factory_home, harness, pause_first):
     uri = factory_home.db_uri
-    scope = agent(uri, "signer")
+    scope = agent(uri, "signer", harness=harness)
     _sign_off(uri, scope, "ask-1")
-    _stop(desktop, "signer")
+    claimed = []
+    if pause_first:
+        claimed = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"}).json()["commands"]
+    reply = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={
+        "session_id": "signer", "interrupt_pending": pause_first,
+    })
+    assert reply.status_code == 200 and reply.json()["commands"] == []
     row = _row(uri, "signer")
-    assert (row["state"], row["line_code"], row["stop_pending"]) == ("needs_you", "stop_wrap_up_waits_ask", "wrap_up")
-    assert _row(uri, "signer")["stop_attempt"]["turn_open"] is False
+    assert (row["state"], row["action_code"], row["blocking_asks"]) == ("stopped", "resume", {})
+    assert _stopped(uri) == [("signer", "now", False)]
+    if pause_first:
+        command, = claimed
+        assert observe(desktop, command, "authorized").status_code == 409
     assert _ready(desktop)["commands"] == []
-    _answer(uri, scope, "ask-1")
+    _turn(uri, scope, 2)
+    assert _row(uri, "signer")["state"] == "working"
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+@pytest.mark.parametrize("timing", ["idle", "active", "after_request"])
+def test_pause_all_writes_one_note_with_the_sign_off_open(*, desktop, factory_home, harness, timing):
+    uri = factory_home.db_uri
+    scope = agent(uri, "signer", harness=harness)
+    if timing != "after_request":
+        _open_sign_off(uri=uri, scope=scope, ask_id="ask-1")
+    if timing == "idle":
+        _end(uri, scope, 1)
+    commands = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"}).json()["commands"]
+    if timing == "after_request":
+        _open_sign_off(uri=uri, scope=scope, ask_id="ask-1")
     row = _row(uri, "signer")
-    assert (row["state"], row["line_code"], _phase(uri, "signer")) == ("stopping", "stopping_wrap_up", "ready")
-    _type_once(desktop, uri, scope, 2)
+    assert (row["state"], row["action_code"]) == ("stopping", "stop_now")
+    if timing != "idle":
+        assert commands == [] and _ready(desktop)["commands"] == []
+        _end(uri, scope, 1)
+        commands = _ready(desktop)["commands"]
+    command, = commands
+    assert command["how"] == "wrap_up"
+    assert observe(desktop, command, "authorized").status_code == 204
+    assert observe(desktop, command, "dispatched").status_code == 204
+    _turn(uri, scope, 2, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
     _card(uri, scope)
     _end(uri, scope, 2)
     assert _row(uri, "signer")["line_code"] == "stopped_wrote_note"
     assert _stopped(uri) == [("signer", "wrap_up", True)]
+    assert _ready(desktop)["commands"] == []
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+def test_stop_interrupts_the_note_turn_once_with_the_sign_off_open(*, desktop, factory_home, harness):
+    uri = factory_home.db_uri
+    scope = agent(uri, "signer", harness=harness)
+    _sign_off(uri, scope, "ask-1")
+    note, = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"}).json()["commands"]
+    assert observe(desktop, note, "authorized").status_code == 204
+    _turn(uri, scope, 2, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
+    command, = _stop(desktop, "signer", "now")["commands"]
+    assert (command["how"], command["turn_index"]) == ("now", 2)
+    assert observe(desktop, note, "dispatched").status_code == 409
+    for outcome in ("authorized", "dispatched"):
+        assert observe(desktop, command, outcome).status_code == 204
+    if harness == "claude_code":
+        assert observe(desktop, command, "stopped").status_code == 204
+    else:
+        append_event(db_uri=uri, event=events.TurnEnded(
+            **scope, source="hook", harness_session_id="conversation",
+            data=events.TurnEndedData(turn_index=2, reason="interrupt"),
+        ))
+    assert _stopped(uri) == [("signer", "now", False)] and _ready(desktop)["commands"] == []
+
 
 def test_stop_on_an_agent_already_waiting_outside_says_it_writes_its_note_when_its_wait_ends(desktop, factory_home):
     uri = factory_home.db_uri
@@ -757,3 +819,28 @@ def test_the_wrap_up_turns_record_keeps_its_own_end_and_is_not_interrupted(deskt
         records = db.exec(select(FactoryTurnRecordRow).where(FactoryTurnRecordRow.session_id == "build")
                           .order_by(FactoryTurnRecordRow.turn_index)).all()
     assert [(r.turn_index, r.opened_by, r.interrupted) for r in records] == [(1, "user", False), (2, "wrap_up", False)]
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+@pytest.mark.parametrize("answer", [True, False])
+def test_pause_after_resume_writes_a_note_only_if_the_sign_off_is_still_open(*, desktop, factory_home, harness, answer):
+    uri = factory_home.db_uri
+    scope = agent(uri, "signer", harness=harness)
+    _sign_off(uri, scope, "ask-1")
+    assert _stop(desktop, "signer", "now")["commands"] == []
+    _turn(uri, scope, 2, opened_by="resume")
+    _end(uri, scope, 2)
+    if answer:
+        _answer(uri, scope, "ask-1")
+    commands = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"}).json()["commands"]
+    if answer:
+        assert commands == [] and _row(uri, "signer")["state"] == "stopped"
+        return
+    note, = commands
+    assert note["how"] == "wrap_up"
+    for outcome in ("authorized", "dispatched"):
+        assert observe(desktop, note, outcome).status_code == 204
+    _turn(uri, scope, 3, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
+    _card(uri, scope)
+    _end(uri, scope, 3)
+    assert _stopped(uri) == [("signer", "now", False), ("signer", "wrap_up", True)]

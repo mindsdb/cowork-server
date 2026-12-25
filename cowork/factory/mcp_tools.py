@@ -1847,9 +1847,11 @@ PR_CREATE_DRAFT = Tool(
     name=DRAFT_PR_TOOL,
     description=(
         "Push the work item's branch to one of its repositories and open its draft PR, or return the draft or open"
-        " PR already on the branch. Its fields are repo, head (the work item's branch), base, title, body and, when"
-        " another of the work item's PRs must merge first, merge_after. That PR keeps its own title and body: the"
-        " result then holds existing true and a note that says so, which you tell the user. Build calls it once per repository after Sign off; Debug after"
+        " PR already on the branch. An existing PR keeps its title and body. Tell the user when the result says"
+        " existing true. Send repo, head (the work item's branch), base, title, body and, when another of the work"
+        " item's PRs must merge first, merge_after. Include test_result for this repository's changes. Set status"
+        " to passed, failed (include failed_count) or not_run. If the result is unknown, omit test_result. The"
+        " card shows your report before approval. Build calls it once per repository after Sign off; Debug after"
         " its Fix step and Sign off; Review at Push fixes, after its fix plan is approved, to push its fixes to the open"
         " PR or open one where none exists. The user sees the repository, head, base, title and full body, with any"
         " Depends-On lines Cowork adds, in Cowork and answers Allow once or Deny; nothing reaches GitHub before the"

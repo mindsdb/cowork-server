@@ -1729,6 +1729,13 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
 
     monkeypatch.setattr(responses, "decide_route", gate)
 
+    # ZDR off, as the next test has it: an org whose ZDR read is unknown counts as on, and that answer can be left
+    # over from another test on the same worker.
+    async def zdr_off(_self, *_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(responses.ResponsesHandler, "zdr_on", zdr_off)
+
     async def no_binding():
         return None, None
 

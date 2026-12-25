@@ -57,7 +57,7 @@ from tests.factory.test_send_records import (  # noqa: F401 - store and writer a
 )
 from tests.factory.test_skill_stops import agent_scope, emit, install_steps, open_design, set_row
 from tests.factory.test_start_box import START
-from tests.factory.tray_setup import OWNER, PROJECT, WRITER, hook
+from tests.factory.tray_setup import OWNER, PROJECT, WRITER, hook, spawn
 from tests.support.coding.service_fakes import CREDS, wait_for_status
 
 api = test_handoff_answers.api
@@ -492,13 +492,14 @@ def _resume(factory_home, session_id) -> None:
     _set_state(factory_home, session_id, "idle")
 
 
-async def _queue_line(client, session_id, card, *, record_id=None):
-    """Desktop main's ``queued`` write of the stop's line, its create or a release check. The tab shows a clear input
-    box, so nothing but the line itself can hold it."""
+async def _queue_line(client, session_id, card, *, record_id=None, clear=True, send_now=False):
+    """Desktop main creates or checks a queued line, normally with a clear input box."""
     path = FACTORY_SEND_RECORD_PATH.replace("{record_id}", record_id or f"rec_{uuid4().hex}")
+    text = SIGN_OFF_LINE if card.kind == "sign_off" else SKILL_STEP_LINE
     return await client.put(path, headers=MAIN, json={
-        "state": "queued", "session_id": session_id, "box": "sign_off_delivery", "text": SKILL_STEP_LINE,
-        "ask_id": card.ask_id, "screen": {"session_id": session_id, "turn": "idle", "box": "clear"},
+        "state": "queued", "session_id": session_id, "box": "sign_off_delivery", "text": text,
+        "ask_id": card.ask_id, "send_now": send_now,
+        "screen": {"session_id": session_id, "turn": "idle", "box": "clear"} if clear else None,
     })
 
 
@@ -520,6 +521,202 @@ async def _continue(client, session_id, card) -> None:
     assert (await client.get(path, headers=START)).json() == {"due": True, **line}
     sent = await client.post(path, headers=START)
     assert (sent.status_code, sent.json()) == (200, {"delivery": "window", **line}), sent.text
+
+
+def _tab_at_sign_off(*, db_uri, project_id, harness, agent="review", running=False, registered=True):
+    cell = SignOffCell(work_kind="feature", flow_agent=agent, harness=harness, draft_pr=False, decisions=("sign_off",))
+    item_id, session_id = plant_agent(db_uri=db_uri, project_id=project_id, cell=cell)
+    if registered:
+        spawn(db_uri=db_uri, session_id=session_id)
+    scope = agent_scope(db_uri, session_id)
+    emit(scope, session_id, events.TurnStarted, source="hook",
+         data=events.TurnStartedData(turn_index=1, opened_by="user"))
+    card = open_sign_off(db_uri=db_uri, project_id=project_id, item_id=item_id, session_id=session_id, flow_agent=agent)
+    if not running:
+        emit(scope, session_id, events.TurnEnded, source="hook", data=events.TurnEndedData(turn_index=1, reason="stop"))
+    return session_id, card
+
+
+def _turns(*, db_uri, session_id):
+    with read_transaction(db_uri=db_uri) as db:
+        return db.exec(select(FactoryEventRow.turn_index).where(
+            FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "turn.started",
+        ).order_by(col(FactoryEventRow.seq))).all()
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+@pytest.mark.parametrize("resume_first", [False, True])
+async def test_a_live_review_gets_its_sign_off_line_once(
+    api, factory_home, factory_work_item_project, harness, resume_first,
+):
+    db_uri = factory_home.db_uri
+    session_id, card = _tab_at_sign_off(db_uri=db_uri, project_id=factory_work_item_project, harness=harness)
+    scope = agent_scope(db_uri, session_id)
+    if resume_first:
+        # An answer given after Resume still belongs to the live Review.
+        assert not request_stops(db_uri=db_uri, owner=OWNER, request=StopRequest(session_id=session_id)).commands
+        assert _stored_row(factory_home, session_id).state == "stopped"
+        emit(scope, session_id, events.TurnStarted, source="hook",
+             data=events.TurnStartedData(turn_index=2, opened_by="resume"))
+        emit(scope, session_id, events.TurnEnded, source="hook", data=events.TurnEndedData(turn_index=2, reason="stop"))
+    next_turn = 3 if resume_first else 2
+    async with api as client:
+        answered = await _answer(client, card, "sign_off")
+        assert (answered.status_code, answered.json().get("continue_line")) == (200, True), answered.text
+        record_id = f"rec_{uuid4().hex}"
+        sent = await _queue_line(client, session_id, card, record_id=record_id)
+        assert (sent.status_code, sent.json()["delivered"]) == (200, "to_type"), sent.text
+        path = FACTORY_SEND_RECORD_PATH.replace("{record_id}", record_id)
+        written = await client.put(path, headers=MAIN, json={
+            "state": "written", "session_id": session_id, "box": "sign_off_delivery",
+            "entered_at": datetime.now(UTC).isoformat(),
+        })
+        assert written.status_code == 200, written.text
+        emit(scope, session_id, events.TurnStarted, source="hook",
+             data=events.TurnStartedData(turn_index=next_turn, opened_by="user", prompt=SIGN_OFF_LINE))
+        assert await _refuses_line(client, session_id, card)
+        assert not await _continue_due(client, session_id)
+    assert _turns(db_uri=db_uri, session_id=session_id) == list(range(1, next_turn + 1))
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+@pytest.mark.parametrize("timing", [
+    "queued_before_stop", "answered_while_stopping", "answered_when_stopped", "send_now_before_spawn_receipt",
+])
+async def test_a_review_sign_off_cannot_start_a_turn_while_stopping_or_after_resume(
+    api, factory_home, factory_work_item_project, harness, timing,
+):
+    db_uri = factory_home.db_uri
+    before = timing == "queued_before_stop"
+    running = timing == "answered_while_stopping"
+    send_now = timing == "send_now_before_spawn_receipt"
+    session_id, card = _tab_at_sign_off(db_uri=db_uri, project_id=factory_work_item_project, harness=harness,
+                                        running=running, registered=not (before or send_now))
+    record_id = f"rec_{uuid4().hex}"
+    async with api as client:
+        if before:
+            # The missing screen and spawn receipt hold the line in the queue before the click.
+            answered = await _answer(client, card, "sign_off")
+            assert (answered.status_code, answered.json().get("continue_line")) == (200, True), answered.text
+            queued = await _queue_line(client, session_id, card, record_id=record_id, clear=False)
+            assert (queued.status_code, queued.json()["delivered"]) == (200, "queued"), queued.text
+            spawn(db_uri=db_uri, session_id=session_id)
+        batch = request_stops(db_uri=db_uri, owner=OWNER, request=StopRequest(session_id=session_id))
+        if running:
+            command, = batch.commands
+        else:
+            assert batch.commands == []
+            assert _stored_row(factory_home, session_id).state == "stopped"
+        if not before:
+            answered = await _answer(client, card, "sign_off")
+            assert (answered.status_code, answered.json().get("continue_line")) == (200, True), answered.text
+        if running:
+            # A clear box can appear before the interrupt has been confirmed.
+            waiting = await _queue_line(client, session_id, card, record_id=record_id)
+            assert (waiting.status_code, waiting.json()["delivered"]) == (200, "queued"), waiting.text
+            for outcome in ("authorized", "dispatched"):
+                observe_stop(db_uri=db_uri, owner=OWNER, observation=StopObservation(
+                    session_id=session_id, attempt_id=command.attempt_id, outcome=outcome, at=datetime.now(UTC),
+                ))
+            emit(agent_scope(db_uri, session_id), session_id, events.TurnEnded,
+                 source="agent_view" if harness == "claude_code" else "hook",
+                 data=events.TurnEndedData(turn_index=1, reason="interrupt"))
+        held = await _queue_line(client, session_id, card, record_id=record_id, send_now=send_now)
+        assert (held.status_code, held.json()["delivered"]) == (200, "queued"), held.text
+        assert held.json()["record"]["reason"] == "stopped"
+        assert await _refuses_line(client, session_id, card)
+        assert _stored_row(factory_home, session_id).state == "stopped"
+        assert _turns(db_uri=db_uri, session_id=session_id) == [1]
+        if send_now:
+            spawn(db_uri=db_uri, session_id=session_id)
+        # The hook reports the person's Resume. The next release must not type a second prompt.
+        emit(agent_scope(db_uri, session_id), session_id, events.TurnStarted, source="hook",
+             data=events.TurnStartedData(turn_index=2, opened_by="resume"))
+        released = await _queue_line(client, session_id, card, record_id=record_id)
+        assert released.status_code == 200, released.text
+        record = released.json()["record"]
+        assert (released.json()["delivered"], record["state"], record["reason"]) == (None, "removed", "not_due")
+        assert not await _continue_due(client, session_id)
+        assert _turns(db_uri=db_uri, session_id=session_id) == [1, 2]
+
+
+@pytest.mark.parametrize(("harness", "change"), [
+    ("claude_code", "clear"), ("codex_tab", "clear"), ("claude_code", "same_conversation"),
+    ("claude_code", "user"), ("claude_code", "peer_message"), ("codex_tab", "late_receipt"),
+])
+async def test_a_queued_sign_off_follows_the_answer_when_the_tab_changes_during_stop(
+    api, factory_home, factory_work_item_project, harness, change,
+):
+    from cowork.factory.event_stream import append_event
+    from cowork.factory.models import FactoryHostedTab
+
+    db_uri = factory_home.db_uri
+    session_id, card = _tab_at_sign_off(db_uri=db_uri, project_id=factory_work_item_project, harness=harness,
+                                        running=True)
+    scope = agent_scope(db_uri, session_id)
+    command, = request_stops(db_uri=db_uri, owner=OWNER, request=StopRequest(session_id=session_id)).commands
+    record_id = f"rec_{uuid4().hex}"
+    async with api as client:
+        assert (await _answer(client, card, "sign_off")).status_code == 200
+        held = await _queue_line(client, session_id, card, record_id=record_id)
+        assert (held.status_code, held.json()["delivered"]) == (200, "queued"), held.text
+        if change in {"clear", "same_conversation"}:
+            # A conversation start cancels the interrupt. A new conversation must never receive the old prompt.
+            with read_transaction(db_uri=db_uri) as db:
+                previous = db.get_one(FactoryHostedTab, session_id).harness_session_id
+            current = str(uuid4()) if change == "clear" else previous
+            append_event(db_uri=db_uri, event=events.ConversationStarted(
+                user_id=OWNER, project_id=scope.project_id, work_item_id=scope.work_item_id, session_id=session_id,
+                harness=harness, source="hook", harness_session_id=current,
+                data=events.ConversationStartedData(opened_by="clear" if change == "clear" else "resume",
+                                                    previous_harness_session_id=previous),
+            ))
+            assert _stored_row(factory_home, session_id).stop_attempt is None
+        else:
+            observe_stop(db_uri=db_uri, owner=OWNER, observation=StopObservation(
+                session_id=session_id, attempt_id=command.attempt_id, outcome="authorized", at=datetime.now(UTC),
+            ))
+            dispatched = StopObservation(session_id=session_id, attempt_id=command.attempt_id,
+                                         outcome="dispatched", at=datetime.now(UTC))
+            if change == "late_receipt":
+                # Codex reports both the interrupt and the next turn before desktop main reports its key.
+                emit(scope, session_id, events.TurnEnded, source="hook",
+                     data=events.TurnEndedData(turn_index=1, reason="interrupt"))
+            else:
+                observe_stop(db_uri=db_uri, owner=OWNER, observation=dispatched)
+            emit(scope, session_id, events.TurnStarted, source="hook", data=events.TurnStartedData(
+                turn_index=2, opened_by="peer_message" if change == "peer_message" else "user",
+            ))
+            if change == "late_receipt":
+                observe_stop(db_uri=db_uri, owner=OWNER, observation=dispatched)
+            with read_transaction(db_uri=db_uri) as db:
+                stop = db.exec(select(FactoryEventRow).where(
+                    FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "stopped",
+                )).one()
+            assert stop.data["preserve_current_turn" if change == "late_receipt" else "next_prompt"]
+        released = await _queue_line(client, session_id, card, record_id=record_id)
+        assert released.status_code == 200, released.text
+        if change in {"same_conversation", "peer_message"}:
+            assert released.json()["delivered"] == "to_type", released.text
+        else:
+            record = released.json()["record"]
+            assert (released.json()["delivered"], record["state"], record["reason"]) == (None, "removed", "not_due")
+            assert not await _continue_due(client, session_id)
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+async def test_a_stopped_plan_sign_off_offers_no_line_to_its_tab(api, factory_home, factory_work_item_project, harness):
+    db_uri = factory_home.db_uri
+    session_id, card = _tab_at_sign_off(db_uri=db_uri, project_id=factory_work_item_project,
+                                        harness=harness, agent="start_work")
+    assert not request_stops(db_uri=db_uri, owner=OWNER, request=StopRequest(session_id=session_id)).commands
+    assert _stored_row(factory_home, session_id).state == "stopped"
+    async with api as client:
+        answered = await _answer(client, card, "sign_off")
+        assert answered.status_code == 200 and "continue_line" not in answered.json(), answered.text
+        assert await _refuses_line(client, session_id, card)
+    assert _stored_row(factory_home, session_id).state == "stopped"
+    assert _turns(db_uri=db_uri, session_id=session_id) == [1]
 
 
 async def test_a_stops_wrap_up_turn_keeps_continue(api, factory_home, factory_work_item_project):
