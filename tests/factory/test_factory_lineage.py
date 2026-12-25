@@ -1654,12 +1654,13 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
-                ("factory_events", "turn_index"),
+                ("factory_events", "turn_index"), ("factory_work_items", "title_from"),
             }
             command.downgrade(config, "f9385735928f@-1")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
                 ("factory_hosted_tabs", "trust_folders"), ("factory_events", "turn_index"),
+                ("factory_work_items", "title_from"),
             }
     finally:
         engine.dispose()
@@ -1720,6 +1721,7 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             } - MESSAGE_SESSION_MAIL_COLUMNS - {
                 ("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
                 ("asks", "launch_failure_folder"), ("asks", "skill_step_id"), ("factory_events", "turn_index"),
+                ("factory_work_items", "title_from"),
             } | {("factory_session_rows", "coordinator_first_started_at")}
             assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
             assert connection.exec_driver_sql(
@@ -1758,8 +1760,9 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
             head_columns = all_columns(connection)
             command.downgrade(config, rollback)
             before = all_columns(connection)
-            # The turn index's revision sits above this one, so its column goes and comes back with it.
-            dropped = MESSAGE_SESSION_MAIL_COLUMNS | {("factory_events", "turn_index")}
+            # The revisions of the turn index and of who a title came from sit above this one, so their columns go and
+            # come back with it.
+            dropped = MESSAGE_SESSION_MAIL_COLUMNS | {("factory_events", "turn_index"), ("factory_work_items", "title_from")}
             assert before == {col for col in head_columns if col[0] not in MESSAGE_SESSION_TABLES} - dropped
             connection.exec_driver_sql(
                 "INSERT INTO factory_mail (id, user_id, project_id, to_session, kind, chain_id, subject, body,"
