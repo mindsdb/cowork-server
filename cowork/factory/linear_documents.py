@@ -82,9 +82,6 @@ class DocumentProvider(LinearProvider):
 
     @_refuses_unexpected_replies
     def update_document(self, *, document_id: str, issue_id: str, body: str) -> DocumentBody:
-        # Linear ignores an empty content string on update. Keep that edit for retry rather than reporting a save.
-        if not body:
-            raise LinearRefusal("empty_document")
         result = self._mutate(
             """mutation FactoryFindingsUpdate($id: String!, $input: DocumentUpdateInput!) {
                  documentUpdate(id: $id, input: $input) { success document { id content url archivedAt trashed issue { id } project { id } } }
