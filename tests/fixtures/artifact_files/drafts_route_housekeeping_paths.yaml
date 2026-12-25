@@ -10,3 +10,5 @@
   rel_path: sub/.revisions/r1.md
 - id: publish-state-at-depth
   rel_path: sub/.published.json
+- id: publish-state-temporary-at-depth
+  rel_path: sub/.published.json.4242.tmp

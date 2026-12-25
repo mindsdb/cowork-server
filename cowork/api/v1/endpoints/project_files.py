@@ -88,6 +88,7 @@ from cowork.schemas.sharepoint import (
     SharePointImportResponse,
     SharePointSkippedItem,
 )
+from cowork.services.artifact_files import ArtifactFileRefused, refuse_housekeeping
 from cowork.services.artifact_ownership import project_root_source
 from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifact_owner
 from cowork.services.artifact_roots import (
@@ -229,6 +230,8 @@ class _PreviewMount:
             try:
                 parts = target.relative_to(self.project_base).parts
             except ValueError:
+                return False
+            if _is_artifact_housekeeping(parts):
                 return False
             location = _artifact_location(parts)
             if (
@@ -801,6 +804,22 @@ def _artifact_location(parts: tuple[str, ...]) -> ArtifactLocation | None:
     return ArtifactLocation((*prefix, *rest[:2]), rest[2])
 
 
+def _is_artifact_housekeeping(parts: tuple[str, ...]) -> bool:
+    """Whether a project path is one the artifact routes refuse as an
+    artifact's housekeeping: the publish record, which holds the link password
+    in plain text, the revision journal, metadata.json and the rest. A file
+    directly in an artifacts root is checked by its own name, because older
+    publishes kept one record there for every artifact."""
+    location = _artifact_location(parts)
+    if location is None:
+        return False
+    try:
+        refuse_housekeeping(parts=parts[len(location.root) + 1:] or (location.name,))
+    except ArtifactFileRefused:
+        return True
+    return False
+
+
 def _require_artifact_not_hidden_for_mutation(
     project_name: str, path: _ValidatedProjectPath, scoped: ScopedSession
 ) -> None:
@@ -883,11 +902,18 @@ def _artifact_location_of(target: Path, base: Path) -> ArtifactLocation | None:
     return _artifact_location(parts)
 
 
-def _require_not_owner_only_hidden(target: Path, base: Path, scoped: ScopedSession) -> None:
-    """404, as for a missing file, when ``target`` belongs to an artifact
+def _require_readable_artifact_file(target: Path, base: Path, scoped: ScopedSession) -> None:
+    """In org mode, 404, as for a missing file, when ``target`` is an
+    artifact's housekeeping file, for its owner too, or belongs to an artifact
     another member kept to themselves."""
+    if not scoped.scope.org_mode:
+        return
     location = _artifact_location_of(target, base)
-    if location is not None and _owner_only_hidden_folders(base, {location}, scoped):
+    if location is None:
+        return
+    if _is_artifact_housekeeping(target.relative_to(base.resolve()).parts) or _owner_only_hidden_folders(
+        base, {location}, scoped
+    ):
         raise HTTPException(status_code=404, detail="File not found")
 
 
@@ -1784,7 +1810,10 @@ def _list_project_files(
         meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
             continue
-        location = _artifact_location(tuple(meta["path"].split("/")))
+        parts = tuple(meta["path"].split("/"))
+        if scoped.scope.org_mode and _is_artifact_housekeeping(parts):
+            continue
+        location = _artifact_location(parts)
         if location is not None and _owner_only_hidden_in_root(
             base, location, scoped, hidden_by_root
         ):
@@ -1870,7 +1899,7 @@ def _read_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
-    _require_not_owner_only_hidden(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped)
     try:
         resolved_parts = target.relative_to(base.resolve()).parts
     except ValueError as exc:
@@ -2854,7 +2883,7 @@ def _preview_mount_file(
     base = _project_dir(req.name, scoped)
     target = _safe_relpath(req.path, base)
     _require_workspace_access(target, base, scoped)
-    _require_not_owner_only_hidden(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     if target.suffix.lower() not in (".html", ".htm"):
@@ -2957,7 +2986,7 @@ def _download_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
-    _require_not_owner_only_hidden(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
