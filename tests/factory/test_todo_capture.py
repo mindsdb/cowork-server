@@ -252,6 +252,9 @@ class _Linear:
                 return self.answer(identifier)
             return self.answer
 
+        # The capture waits 3 s for the lookup, and a loaded runner can take that long to reach the stub, so a
+        # lookup the test expects to finish gets 30 s. The timeout test sets its own shorter wait after this.
+        monkeypatch.setattr(todos, "TICKET_LOOKUP_SECONDS", 30.0)
         monkeypatch.setattr(todos, "connector_read_scope", scope)
         monkeypatch.setattr(DeveloperIntegrationService, "_connection", lambda service, project, provider, name, exact=False: (
             ProjectConnection(provider=provider, name=name), {"access_token": "test-token"}))
