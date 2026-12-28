@@ -53,7 +53,7 @@ from cowork.services.mindshub_client import canonical_uuid
 
 # How far each mode opens the link: a mode is wider than another when its
 # number is higher.
-_BREADTH = {AccessMode.RESTRICTED: 0, AccessMode.PASSWORD: 1, AccessMode.PUBLIC: 2}
+_BREADTH = {AccessMode.RESTRICTED: 0, AccessMode.PASSWORD: 1, AccessMode.PUBLIC: 2, AccessMode.WEBSITE: 3}
 
 
 class OwnerChoice(NamedTuple):
@@ -216,25 +216,28 @@ def restore_after_refused_save(*, narrowing: Narrowing, scope: TenantScope) -> N
         raise ArtifactAccessUnavailable("Could not restore the sharing the artifact's owner chose") from exc
 
 
-def record_owner_choice(*, key: str, choice: OwnerChoice, scope: TenantScope) -> None:
+def record_owner_choice(
+    *, key: str, choice: OwnerChoice, scope: TenantScope, owner_only: bool | None = None
+) -> None:
     """Record ``choice`` as the owner's for the artifact under ``key``,
     replacing what was there, under the row's lock (_stage_choice), so a
     restore in progress can't put a wider mode back over it. Nothing for a
     key the column can't hold, as a legacy loose file's service-generated
     key may be: that artifact keeps no record. A failed write raises
-    ArtifactAccessUnavailable."""
+    ArtifactAccessUnavailable. ``owner_only``, when given, records whether
+    the owner kept it to themselves (owner_only_hidden)."""
     if not _keyable(key):
         return
     try:
         with authorization_session(scope) as session:
-            _stage_choice(session, key=key, choice=choice)
+            _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
             try:
                 session.commit()
             except IntegrityError:
                 # Another save of the same artifact inserted its row first;
                 # this one replaces it.
                 session.rollback()
-                _stage_choice(session, key=key, choice=choice)
+                _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
                 session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not record the sharing the artifact's owner chose") from exc
@@ -249,7 +252,9 @@ def _owner_user_id(scope: TenantScope) -> UUID:
     return UUID(owner)
 
 
-def _stage_choice(session: ScopedSession, *, key: str, choice: OwnerChoice) -> datetime:
+def _stage_choice(
+    session: ScopedSession, *, key: str, choice: OwnerChoice, owner_only: bool | None = None
+) -> datetime:
     """Stage ``choice`` as the row under ``key``, and return the stamp it
     sets. Set here on every write, so a write of the same mode still changes
     it, which ``onupdate`` doesn't: SQLAlchemy sends no UPDATE for a row
@@ -275,6 +280,51 @@ def _stage_choice(session: ScopedSession, *, key: str, choice: OwnerChoice) -> d
     row.access_mode = choice.access_mode.value
     row.published = choice.published
     row.owner_user_id = owner_user_id
+    if owner_only is not None:
+        row.owner_only = owner_only
     row.modified_at = stamp
     session.add(row)
     return stamp
+
+
+def owner_only_hidden(session: ScopedSession, local_ids: Iterable[str]) -> set[str]:
+    """Which of ``local_ids`` (artifact ids, as metadata.json and the cards
+    carry them) their owner kept to themselves, for anyone in the session's
+    scope but that owner (ENG-4943): other members of the artifact's project
+    don't list or preview it. Read through the artifact's identity alias,
+    which the server writes, and the owner's own record of their choice. MindsHub
+    mode only; empty elsewhere."""
+    from cowork.models.artifact_identity import ArtifactIdentity
+
+    scope = session.scope
+    if not scope.org_mode or not scope.user_id:
+        return set()
+    by_hex: dict[str, str] = {}
+    for raw in local_ids:
+        try:
+            by_hex[UUID(str(raw)).hex] = raw
+        except (ValueError, TypeError, AttributeError):
+            continue
+    if not by_hex:
+        return set()
+    identities = session.exec(
+        session.select(ArtifactIdentity).where(
+            ArtifactIdentity.local_artifact_id.in_(list(by_hex))  # type: ignore[attr-defined]
+        )
+    ).all()
+    local_by_key = {
+        row.canonical_artifact_id: row.local_artifact_id for row in identities if row.canonical_artifact_id
+    }
+    if not local_by_key:
+        return set()
+    me = canonical_uuid(scope.user_id)
+    hidden: set[str] = set()
+    for row in session.exec(
+        session.select(ArtifactOwnerChoice).where(
+            ArtifactOwnerChoice.artifact_key.in_(list(local_by_key)),  # type: ignore[attr-defined]
+            ArtifactOwnerChoice.owner_only.is_(True),  # type: ignore[attr-defined]
+        )
+    ).all():
+        if str(row.owner_user_id) != me:
+            hidden.add(by_hex[local_by_key[row.artifact_key]])
+    return hidden

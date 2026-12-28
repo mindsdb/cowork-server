@@ -26,6 +26,7 @@ from cowork.services.connectors import connector_test_flow
 from cowork.services.connectors.catalog import ConnectorCatalog
 from cowork.harnesses.anton_harness import tools
 from cowork.services.connectors.custom_connectors import CustomConnectorService, UnstorableFormError, check_handcrafted_form
+from cowork.services.connectors.persist import ORG_LOCAL_SAVE_REFUSAL
 from cowork.services.connectors.probe import ProbeOutcome
 from cowork.services.connectors.submissions import store
 from tests._connector_test_request import with_test_request

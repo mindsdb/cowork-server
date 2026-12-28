@@ -1,12 +1,18 @@
 """Bearer-token auth middleware for the Cowork server.
 
 When COWORK_REQUIRE_AUTH is true the server validates every request (except
-OPTIONS preflight and the /health endpoint) against a shared secret token
+the /health endpoint; CORS answers preflights before this layer) against a shared secret token
 stored in ~/.cowork/.env as COWORK_AUTH_TOKEN.  If no token is set, one is
-auto-generated at startup and written back to that file so the desktop app
-can read it. With COWORK_TRUST_IDENTITY_HEADERS on, the token comes from the
-environment alone, and create_app removes any copy from that file
-(remove_auth_token).
+auto-generated at startup and written back to that file so a client started
+from a terminal, or a desktop app that predates the launch hand-off, can read
+it. A desktop app that hands the server its launch hand-off
+(cowork.app_secret, ``COWORK_APP_SECRET_STDIN=2``) gives the token on stdin
+instead: it stays in memory for that launch, the check is on whatever the
+settings say, and create_app removes any copy from that file
+(remove_auth_token). With COWORK_TRUST_IDENTITY_HEADERS on, or
+COWORK_AUTH_TOKEN_FILE set, the token comes from the process environment or
+the file COWORK_AUTH_TOKEN_FILE names alone, and create_app removes any copy
+from that file too.
 
 Defaults on in local/desktop tenancy (see AppSettings.require_auth) and stays
 off in org mode, where it isn't supported at all — see create_app()'s
@@ -34,7 +40,7 @@ from cowork.common.paths import open_fd
 
 logger = logging.getLogger(__name__)
 
-# Paths that are always accessible without a token (health probe + CORS preflight).
+# Paths that are always accessible without a token (health probe).
 _EXEMPT_PATHS = frozenset({
     "/api/v1/health", "/api/v1/health/",
     "/api/v1/health/live",
@@ -58,19 +64,10 @@ class BearerTokenMiddleware(BaseHTTPMiddleware):
         self._exempt_paths = exempt_paths
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
-        # Let a CORS preflight through: the browser sends OPTIONS before the
-        # real request and never includes an Authorization header. Only a
-        # genuine one, carrying Origin and Access-Control-Request-Method
-        # together, as TrustedHeaderMiddleware requires: an OPTIONS without
-        # them is an ordinary request, and passing it here would let it name
-        # a person in the identity headers with no token.
-        if (
-            request.method == "OPTIONS"
-            and request.headers.get("origin")
-            and request.headers.get("access-control-request-method")
-        ):
-            return await call_next(request)
-
+        # No CORS preflight reaches this layer: CORSMiddleware sits outside it
+        # and answers every OPTIONS that carries Origin and
+        # Access-Control-Request-Method itself. So no request header, Origin
+        # included, decides whether a token is needed.
         if request.url.path in _EXEMPT_PATHS or request.url.path in self._exempt_paths:
             return await call_next(request)
 
@@ -147,9 +144,18 @@ def remove_auth_token(env_path: Path) -> bool:
 
 # ── private helpers ────────────────────────────────────────────────────────
 
-_TOKEN_RE = re.compile(r"^COWORK_AUTH_TOKEN\s*=\s*(.+)$", re.MULTILINE)
-# The whole line, as python-dotenv reads it: optional indent and `export`.
-_TOKEN_LINE_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?COWORK_AUTH_TOKEN[ \t]*=.*(?:\r?\n|\Z)", re.MULTILINE)
+# `[ \t]*`, not `\s*`, which crosses a line break: an empty value would read
+# the next line as the token, and a write would replace that line with it.
+_TOKEN_RE = re.compile(r"^COWORK_AUTH_TOKEN[ \t]*=[ \t]*(.+)$", re.MULTILINE)
+# The whole line, as python-dotenv reads it: optional indent and `export`, and
+# the key bare or quoted, in any case. python-dotenv reads a single-quoted key,
+# and the settings read the name in any case. The desktop app's filter of the
+# same file (envForRenderer in cowork's src/main/server-auth.ts) drops the same
+# spellings, a double-quoted key included.
+_TOKEN_LINE_RE = re.compile(
+    r"""^[ \t]*(?:export[ \t]+)?(['"]?)COWORK_AUTH_TOKEN\1[ \t]*=.*(?:\r?\n|\Z)""",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 
 def _read_token(env_path: Path) -> str:

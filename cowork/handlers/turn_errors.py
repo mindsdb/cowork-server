@@ -50,9 +50,18 @@ except ImportError:  # TODO(ENG-1585): import it above once uv.lock pins an anto
             self.status_code = status_code
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-from cowork.coding.context import BUDGET_MODEL_PATTERN, BUDGET_PERIOD_ADJECTIVES, BUDGET_SCOPE_PATTERN
+from cowork.coding.context import (
+    BALANCE_USE_CODES,
+    BALANCE_USE_OFF,
+    BUDGET_MODEL_PATTERN,
+    BUDGET_PERIOD_ADJECTIVES,
+    BUDGET_SCOPE_PATTERN,
+    balance_off_message,
+)
+from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.settings.app_settings import default_minds_url
 from cowork.db.units import busy_retry_seconds
+from cowork.schemas.mindshub_usage import PAID_PLAN_TIERS, PLAN_WINDOWS, is_one_of
 
 # Curated copy for the unsupported-image case. Surfaced verbatim.
 IMAGE_FORMAT_USER_MESSAGE = (
@@ -140,15 +149,17 @@ TOKEN_LIMIT_CODE = "token_limit"
 # Curated copy + wire code for a spent or absent FREE allowance (gateway 429
 # `included_allowance_exhausted`). Kept apart from `token_limit` and its
 # out-of-credits card: they are different situations.
-# MindsHub decides it, and the logic is exact. This reason fires
-# ONLY for a free-bucket model on an org that has NEVER topped up ("a non-free
-# model always needs the wallet"). So the person seeing this card has not spent
-# money. Credits genuinely unlock the rest of the catalogue for them, because
-# non-free models need a wallet they do not have.
+# MindsHub decides it, and the logic is exact. This reason fires ONLY for a
+# model the Free tier covers (`covered_by_tier` "free") on an org that has
+# NEVER topped up, because a model Free does not cover always needs the
+# wallet. So the person seeing this card has not spent money. Credits
+# genuinely unlock the rest of the catalog for them, because the models
+# Free does not cover need a wallet they do not have.
 # The same reason also fires for an org with NO free grant at all: MindsHub zeroes
 # the allowance of an org that is not `free_grant_eligible`, so its first
-# free-bucket request lands here and nothing ever refills. The denial does not
-# say which case it is. The card learns that from the MindsHub usage read instead:
+# request for a model the Free tier covers lands here and nothing ever
+# refills. The denial does not say which case it is.
+# The card learns that from the MindsHub usage read instead:
 # `cowork/services/mindshub_usage.py` relays MindsHub's `free_grant_eligible: false` as
 # `freeTokens.limit` 0, and the card says there is no grant when it reads that.
 # The failure frame's `reset_at` only supplies the refill time. This string is
@@ -159,13 +170,41 @@ TOKEN_LIMIT_CODE = "token_limit"
 # and the window is plan config.
 ALLOWANCE_EXHAUSTED_CODE = "included_allowance_exhausted"
 ALLOWANCE_EXHAUSTED_USER_MESSAGE = (
-    "You have no free MindsHub Air allowance left. "
+    "You have no free allowance left. "
     "Add credits to keep working now."
+)
+
+# Curated copy + wire code for a spent subscription window (gateway 429
+# `window_allowance_exhausted`, ENG-4186). A Plus or Pro plan covers the model,
+# one of its rolling windows (5 hours or 7 days) is used up, and the wallet
+# cannot pay. Credits (with balance use on) lift it, else it holds until the
+# window frees up; `balance_use: "off"` makes the copy name that setting.
+# The gate names that instant on `X-MindsHub-Reset-At`, which rides the failure
+# frame as `reset_at`, and which window is spent in the body's `window`, which
+# rides it as `window`. The copy names neither: this string is the fallback
+# for consumers that do not render the card, and never states a size, because
+# the product never shows allowance sizes.
+WINDOW_ALLOWANCE_EXHAUSTED_CODE = "window_allowance_exhausted"
+WINDOW_ALLOWANCE_EXHAUSTED_USER_MESSAGE = (
+    "You've used your plan's allowance for now. "
+    "Add credits to keep working now, or wait for it to reset."
+)
+
+# Curated copy + wire code for a model the plan does not cover (gateway 403
+# `model_not_in_tier`, ENG-4186), when the wallet cannot pay for it either.
+# Not an admin's rule, so it never shares the model_restricted card: upgrading
+# to the tier the body's `required_tier` names, or adding credits, lifts it.
+# `required_tier` rides the failure frame beside the code. With balance use
+# beyond the plan off, `balance_use: "off"` rides it too and the copy names that setting.
+MODEL_NOT_IN_TIER_CODE = "model_not_in_tier"
+MODEL_NOT_IN_TIER_USER_MESSAGE = (
+    "Your plan doesn't include this model. "
+    "Upgrade your plan or add credits to use it."
 )
 
 # Curated copy + wire code for the fleet-wide free-Air spend fuse (gateway 429
 # `free_air_daily_spend_fuse_exceeded`). The gate trips it when the day's
-# budget for free MindsHub Air serving is spent, and then denies every org
+# budget for serving free models is spent, and then denies every org
 # whose wallet cannot pay until the end of the UTC day. The gate names that
 # instant on `X-MindsHub-Reset-At`, which rides the failure frame as
 # `reset_at`. The user did nothing to cause this, so the copy must not read as
@@ -173,7 +212,7 @@ ALLOWANCE_EXHAUSTED_USER_MESSAGE = (
 # wallet that can pay is not subject to the fuse.
 FREE_SERVING_PAUSED_CODE = "free_serving_paused"
 FREE_SERVING_PAUSED_USER_MESSAGE = (
-    "Free MindsHub Air is paused for everyone until the daily budget resets. "
+    "Free models are paused for everyone until the daily budget resets. "
     "Add credits to keep working now."
 )
 
@@ -208,7 +247,7 @@ _BUDGET_MODEL_PATTERN = BUDGET_MODEL_PATTERN
 # named `*_CODE` on purpose: the wire-vocabulary inventory test collects those,
 # and this is not a wire code.
 RESET_AT_CODES: frozenset[str] = frozenset(
-    {ALLOWANCE_EXHAUSTED_CODE, FREE_SERVING_PAUSED_CODE}
+    {ALLOWANCE_EXHAUSTED_CODE, WINDOW_ALLOWANCE_EXHAUSTED_CODE, FREE_SERVING_PAUSED_CODE}
 )
 
 # Curated copy + wire code for a VELOCITY rate-limit (gateway 429
@@ -321,6 +360,23 @@ MODEL_RESTRICTED_USER_MESSAGE = (
     "Choose another model in Settings."
 )
 
+# The org's zero data retention rules the model out (deny detail `zdr_restricted`).
+# Like the admin rule, credits can't lift it, so the card offers another model.
+ZDR_RESTRICTED_CODE = "zdr_restricted"
+ZDR_RESTRICTED_USER_MESSAGE = (
+    "Zero data retention is on for your organization, so this model isn't available. "
+    "Choose another model in Settings."
+)
+
+# The key belongs to a MindsHub workspace its owner may now only view (deny detail
+# `workspace_read_only`). Sent under GENERIC_TURN_ERROR_CODE with this copy: the renderer has
+# no card for it, and its generic card shows the message.
+WORKSPACE_READ_ONLY_USER_MESSAGE = (
+    "You can no longer use the MindsHub workspace this key belongs to "
+    "(your access there is view-only or was removed), so it can't run models. "
+    "Ask a workspace Admin for access, or use a key from another workspace."
+)
+
 # Every code that means "the turn died on the MODEL, and picking another one is
 # the remedy": the two legacy 403s, the live 404, and the admin model rule. They
 # share a renderer card; only its copy differs.
@@ -334,6 +390,7 @@ MODEL_UNAVAILABLE_CODES = frozenset(
         MODEL_DISABLED_CODE,
         MODEL_NOT_FOUND_CODE,
         MODEL_RESTRICTED_CODE,
+        ZDR_RESTRICTED_CODE,
     }
 )
 
@@ -348,14 +405,15 @@ MODEL_UNAVAILABLE_FALLBACK_MESSAGE = (
 # The X-MindsHub-Reason header values the inference gateway sets to name the
 # billing decision precisely. Preferred over status/message heuristics.
 #
-# mindshub_inference (`denial_error()` and `credential_rejected()` in
-# minds/inference/errors.py) emits nine reasons today: unknown_model,
+# The inference service (its `denial_error()` and `credential_rejected()`)
+# emits eleven reasons today: unknown_model,
 # rate_limited, wallet_empty, included_allowance_exhausted,
+# window_allowance_exhausted, model_not_in_tier,
 # free_air_daily_spend_fuse_exceeded, budget_exceeded, policy_unavailable,
 # permission_denied and invalid_credentials. Any other gate reason fails closed
 # to policy_unavailable.
 #
-# This module maps the first seven, below. permission_denied (403) and
+# This module maps the first nine, below. permission_denied (403) and
 # invalid_credentials (401) are credential rejections with no reason mapping
 # here: they fall through to the rest of `friendly_turn_error`'s ladder, where
 # `is_auth_error` picks up anton's typed ProviderAuthError for a 401 and a 403
@@ -363,6 +421,8 @@ MODEL_UNAVAILABLE_FALLBACK_MESSAGE = (
 # deny detail below: `_is_model_restricted` maps that to MODEL_RESTRICTED_CODE.
 _REASON_WALLET_EMPTY = "wallet_empty"
 _REASON_ALLOWANCE_EXHAUSTED = "included_allowance_exhausted"
+_REASON_WINDOW_ALLOWANCE_EXHAUSTED = "window_allowance_exhausted"
+_REASON_MODEL_NOT_IN_TIER = "model_not_in_tier"
 _REASON_FREE_AIR_FUSE = "free_air_daily_spend_fuse_exceeded"
 _REASON_BUDGET_EXCEEDED = "budget_exceeded"
 _REASON_POLICY_UNAVAILABLE = "policy_unavailable"
@@ -374,6 +434,8 @@ _REASON_RATE_LIMITED = "rate_limited"
 # rides the `X-MindsHub-Deny-Detail` header and the body's `error.deny_detail`,
 # so a client that reads only the reason still sees the same 403 as before.
 _DENY_DETAIL_MODEL_RESTRICTED = "model_restricted"
+_DENY_DETAIL_ZDR_RESTRICTED = "zdr_restricted"
+_DENY_DETAIL_WORKSPACE_READ_ONLY = "workspace_read_only"
 
 # Wire-level code for a transient provider incident that didn't clear within
 # anton's retry budget (ENG-673) — the model provider (or an upstream it depends
@@ -966,8 +1028,8 @@ def _configured_minds_host() -> str | None:
     """Hostname of the MindsHub API URL this install is configured to call.
 
     Read from user settings (``minds_url``); when settings can't be loaded
-    (e.g. no DB in a bare context) falls back to the environment-aware default
-    URL, which is what the settings field itself defaults to.
+    (e.g. no DB in a bare context), use the desktop launch origin or the
+    standalone server's environment-aware default.
     """
     url: str | None
     try:
@@ -977,7 +1039,7 @@ def _configured_minds_host() -> str | None:
     except Exception:
         url = None
     if not url:
-        url = default_minds_url()
+        url = desktop_minds_api_origin() or default_minds_url()
     if "://" not in url:
         url = f"https://{url}"
     try:
@@ -1041,6 +1103,8 @@ def _gateway_body_denial(*, exc: BaseException) -> _BodyDenial | None:
     known = (
         _REASON_WALLET_EMPTY,
         _REASON_ALLOWANCE_EXHAUSTED,
+        _REASON_WINDOW_ALLOWANCE_EXHAUSTED,
+        _REASON_MODEL_NOT_IN_TIER,
         _REASON_FREE_AIR_FUSE,
         _REASON_BUDGET_EXCEEDED,
         _REASON_POLICY_UNAVAILABLE,
@@ -1272,7 +1336,7 @@ def _deny_detail(*, exc: BaseException) -> _DenyDetail | None:
     return None
 
 
-def _is_model_restricted(*, exc: BaseException) -> bool:
+def _is_model_restricted(*, exc: BaseException, detail: str = _DENY_DETAIL_MODEL_RESTRICTED) -> bool:
     """Whether the MindsHub gateway refused this turn over an admin model rule.
 
     Needs a 403 carrying the ``model_restricted`` deny detail, trusted by the
@@ -1285,7 +1349,7 @@ def _is_model_restricted(*, exc: BaseException) -> bool:
     found = _deny_detail(exc=exc)
     if found is None or found.status != 403:
         return False
-    if found.detail != _DENY_DETAIL_MODEL_RESTRICTED:
+    if found.detail != detail:
         return False
     if found.from_header:
         return not _origin_is_known_third_party(found.host)
@@ -1297,6 +1361,8 @@ def _map_gateway_reason(reason: str) -> tuple[str, str] | None:
 
     An empty wallet is "out of credits". A spent or absent free allowance is
     NOT, because that user has never paid, so it has its own code and copy.
+    A spent subscription window and a model outside the plan's tier are not
+    either: waiting or upgrading lifts them as well as credits do.
     The free-Air spend fuse is neither: free serving is paused for
     every org whose wallet cannot pay, not just this one, so it has its own code
     and copy too. A spent budget is not out of credits either: an admin
@@ -1312,6 +1378,10 @@ def _map_gateway_reason(reason: str) -> tuple[str, str] | None:
         return RATE_LIMITED_CODE, RATE_LIMITED_USER_MESSAGE
     if reason == _REASON_ALLOWANCE_EXHAUSTED:
         return ALLOWANCE_EXHAUSTED_CODE, ALLOWANCE_EXHAUSTED_USER_MESSAGE
+    if reason == _REASON_WINDOW_ALLOWANCE_EXHAUSTED:
+        return WINDOW_ALLOWANCE_EXHAUSTED_CODE, WINDOW_ALLOWANCE_EXHAUSTED_USER_MESSAGE
+    if reason == _REASON_MODEL_NOT_IN_TIER:
+        return MODEL_NOT_IN_TIER_CODE, MODEL_NOT_IN_TIER_USER_MESSAGE
     if reason == _REASON_FREE_AIR_FUSE:
         return FREE_SERVING_PAUSED_CODE, FREE_SERVING_PAUSED_USER_MESSAGE
     if reason == _REASON_BUDGET_EXCEEDED:
@@ -1332,18 +1402,21 @@ class GatewayDenial(NamedTuple):
     # `code` that carries the same value.
     reason: str
     # The gate's X-MindsHub-Reset-At instant, as the opaque ISO string it sent.
-    # The gate sets it on the allowance and free-Air fuse denials only.
+    # The gate sets it on the allowance, plan-window and free-Air fuse denials only.
     reset_at: str | None
 
 
 # The gateway reasons `gateway_denial` reports. The credential and model
 # reasons (invalid_credentials, permission_denied, unknown_model) stay out:
 # the Settings probe reads a 401 or 403 as a rejected key by its status, and it
-# always sends a model the gateway serves.
+# always sends a model the gateway serves. model_not_in_tier is a 403 too, but
+# it names a billing decision rather than a rejected key, so it is reported.
 PROBE_DENIAL_REASONS: frozenset[str] = frozenset(
     {
         _REASON_WALLET_EMPTY,
         _REASON_ALLOWANCE_EXHAUSTED,
+        _REASON_WINDOW_ALLOWANCE_EXHAUSTED,
+        _REASON_MODEL_NOT_IN_TIER,
         _REASON_FREE_AIR_FUSE,
         _REASON_BUDGET_EXCEEDED,
         _REASON_RATE_LIMITED,
@@ -1386,6 +1459,9 @@ def friendly_turn_error(
         return BUDGET_EXCEEDED_CODE, budget_exceeded_message(
             gate_budget_scope(exc), gate_budget_period(exc), gate_budget_model(exc)
         )
+    if friendly is not None and friendly[0] in BALANCE_USE_CODES and gate_balance_use(exc) == BALANCE_USE_OFF:
+        # Balance use beyond the plan is off: point at that setting, not at credits.
+        return friendly[0], balance_off_message(friendly[0], gate_window(exc), gate_reset_at(exc))
     return friendly
 
 
@@ -1405,6 +1481,14 @@ def _classify_turn_error(
     # first: it is not a provider failure, so nothing below applies to it.
     if isinstance(exc, PoolTimeoutError):
         return SERVER_BUSY_CODE, server_busy_message(busy_retry_seconds())
+
+    # Not a provider failure either: a sealed connection that won't open. Its
+    # message names the connection and the cause, never a value, so it reaches
+    # the person in the generic frame, which shows the message as it is.
+    from cowork.services.connectors.sealed_vault import SealedRecordError
+
+    if isinstance(exc, SealedRecordError):
+        return GENERIC_TURN_ERROR_CODE, f"{exc} Ask your operator: Cowork's log names it too."
 
     # anton's model-call deadline. Its message is curated copy that names the
     # deadline, so it passes through. Checked before every rung that walks the
@@ -1478,6 +1562,22 @@ def _classify_turn_error(
         if model_info is not None and model_info[0] == MODEL_RESTRICTED_CODE and str(exc):
             return MODEL_RESTRICTED_CODE, str(exc)
         return MODEL_RESTRICTED_CODE, MODEL_RESTRICTED_USER_MESSAGE
+
+    # Zero data retention rules the model out: same origin rules, same card.
+    if _is_model_restricted(exc=exc, detail=_DENY_DETAIL_ZDR_RESTRICTED):
+        if model_info is _UNSET:
+            model_info = model_unavailable_info(exc)
+        if model_info is not None and model_info[0] == ZDR_RESTRICTED_CODE and str(exc):
+            return ZDR_RESTRICTED_CODE, str(exc)
+        return ZDR_RESTRICTED_CODE, ZDR_RESTRICTED_USER_MESSAGE
+
+    # The key's owner may now only view its workspace: same origin rules, its own copy.
+    if _is_model_restricted(exc=exc, detail=_DENY_DETAIL_WORKSPACE_READ_ONLY):
+        # On a desktop the held key stays bound to that workspace for up to an hour; replace it now.
+        from cowork.services.inference_key import remint_after_view_only
+
+        remint_after_view_only()
+        return GENERIC_TURN_ERROR_CODE, WORKSPACE_READ_ONLY_USER_MESSAGE
 
     # Anton exhausted its rate-limit wait budget and re-raised with the code;
     # keep that verdict.
@@ -1606,6 +1706,18 @@ _REMOTE_TYPE_MAPPINGS: dict[str, _RemoteTypeMapping] = {
     "AllowanceExhaustedError": _RemoteTypeMapping(
         ALLOWANCE_EXHAUSTED_CODE, ALLOWANCE_EXHAUSTED_USER_MESSAGE
     ),
+    # ENG-4186's two plan stops, under the names anton's billing stops follow.
+    # Inert until the worker image's anton raises them: a worker that predates
+    # them reports the stop under whatever type it falls back to, and the card
+    # is the one that type maps to. The worker sends `window` and
+    # `required_tier` beside `error`, as it does `reset_at`, and the producer
+    # keeps each for its own code only.
+    "WindowAllowanceExhaustedError": _RemoteTypeMapping(
+        WINDOW_ALLOWANCE_EXHAUSTED_CODE, WINDOW_ALLOWANCE_EXHAUSTED_USER_MESSAGE
+    ),
+    "ModelNotInTierError": _RemoteTypeMapping(
+        MODEL_NOT_IN_TIER_CODE, MODEL_NOT_IN_TIER_USER_MESSAGE
+    ),
     "FreeServingPausedError": _RemoteTypeMapping(
         FREE_SERVING_PAUSED_CODE, FREE_SERVING_PAUSED_USER_MESSAGE
     ),
@@ -1652,6 +1764,16 @@ _REMOTE_TYPE_MAPPINGS: dict[str, _RemoteTypeMapping] = {
     # name is matched exactly, so the parent's row above never catches it.
     "ModelRestrictedError": _RemoteTypeMapping(
         MODEL_RESTRICTED_CODE, MODEL_RESTRICTED_USER_MESSAGE,
+        passes_message_through=True,
+    ),
+    # Zero data retention rules the model out; anton names the model in its message.
+    "ZdrRestrictedError": _RemoteTypeMapping(
+        ZDR_RESTRICTED_CODE, ZDR_RESTRICTED_USER_MESSAGE,
+        passes_message_through=True,
+    ),
+    # The key's owner may only view its MindsHub workspace; anton's copy says what to do.
+    "WorkspaceReadOnlyError": _RemoteTypeMapping(
+        GENERIC_TURN_ERROR_CODE, WORKSPACE_READ_ONLY_USER_MESSAGE,
         passes_message_through=True,
     ),
     PROVIDER_AUTH_ERROR_TYPE_NAME: _RemoteTypeMapping(AUTH_ERROR_CODE, AUTH_ERROR_USER_MESSAGE),
@@ -1841,6 +1963,73 @@ def _gate_budget_field(exc: BaseException, name: str, clean) -> str | None:
     return None
 
 
+def clean_plan_window(value: object) -> str | None:
+    """``value`` when it names a plan window (``5h`` or ``7d``), else None."""
+    return value if is_one_of(value, PLAN_WINDOWS) else None
+
+
+def clean_required_tier(value: object) -> str | None:
+    """``value`` when it names a tier a model can require (``plus`` or ``pro``), else None."""
+    return value if is_one_of(value, PAID_PLAN_TIERS) else None
+
+
+def _gate_body_field(exc: BaseException, name: str, clean) -> str | None:
+    """A denial field the gateway sends only in the body, from anywhere in the cause chain.
+
+    ENG-4186's ``window`` and ``required_tier`` are top-level body fields beside
+    ``reset_at``, with no header. Read from anton's attribute of the same name,
+    then the exception's ``body`` (top level, or inside the ``error`` envelope
+    a proxy may keep), then the response's own JSON: the OpenAI SDK keeps only
+    the ``error`` envelope as ``body``, which drops top-level fields, but the
+    response it holds still has them. Only read once the denial is the
+    gateway's, and every value passes ``clean`` first. Never raises.
+    """
+    for cur in _cause_chain(exc=exc):
+        value = clean(getattr(cur, name, None))
+        if value is not None:
+            return value
+        body = getattr(cur, "body", None)
+        if isinstance(body, list) and body and isinstance(body[0], dict):
+            body = body[0]
+        if isinstance(body, dict):
+            env = body.get("error") if isinstance(body.get("error"), dict) else {}
+            value = clean(body.get(name)) or clean(env.get(name))
+            if value is not None:
+                return value
+        resp = getattr(cur, "response", None)
+        if resp is not None:
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = None
+            if isinstance(payload, dict):
+                env = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+                value = clean(payload.get(name)) or clean(env.get(name))
+                if value is not None:
+                    return value
+    return None
+
+
+def gate_window(exc: BaseException) -> str | None:
+    """Which plan window a window_allowance_exhausted denial names, from anywhere in the cause chain."""
+    return _gate_body_field(exc, "window", clean_plan_window)
+
+
+def gate_required_tier(exc: BaseException) -> str | None:
+    """The tier a model_not_in_tier denial names, from anywhere in the cause chain."""
+    return _gate_body_field(exc, "required_tier", clean_required_tier)
+
+
+def clean_balance_use(value: object) -> str | None:
+    """``"off"`` when ``value`` says balance use beyond the plan is off, else None."""
+    return BALANCE_USE_OFF if value == BALANCE_USE_OFF else None
+
+
+def gate_balance_use(exc: BaseException) -> str | None:
+    """``"off"`` when a plan stop names balance use beyond the plan as off, from anywhere in the cause chain."""
+    return _gate_body_field(exc, "balance_use", clean_balance_use)
+
+
 def gate_budget_scope(exc: BaseException) -> str | None:
     """Whose budget a budget_exceeded denial names, from anywhere in the cause chain."""
     return _gate_budget_field(exc, "scope", clean_budget_scope)
@@ -1869,6 +2058,9 @@ def response_failed_payload(
     budget_scope: str | None = None,
     budget_period: str | None = None,
     budget_model: str | None = None,
+    window: str | None = None,
+    required_tier: str | None = None,
+    balance_use: str | None = None,
     request_id: str | None = None,
     assistant_message_id: str | None = None,
 ) -> dict:
@@ -1880,7 +2072,10 @@ def response_failed_payload(
     can name the locked model ("Sonnet needs credits"); ``retry_after`` only for
     ``rate_limited`` so the card can time-gate its Retry; ``budget_scope``,
     ``budget_period`` and ``budget_model`` only for ``budget_exceeded``, naming whose budget is spent, its
-    period and its model — omitted otherwise to keep the shape unchanged for every other failure. All additive: an older
+    period and its model; ``window`` only for ``window_allowance_exhausted``
+    (which plan window is spent) and ``required_tier`` only for
+    ``model_not_in_tier`` — omitted otherwise to keep the shape unchanged for every other failure. ``balance_use``
+    (``"off"``) only on those two codes when balance use beyond the plan is off. All additive: an older
     client ignores fields it doesn't read.
 
     ``request_id`` is the producing turn's own correlation id — present on
@@ -1915,6 +2110,12 @@ def response_failed_payload(
         payload["budget_period"] = budget_period
     if budget_model is not None:
         payload["budget_model"] = budget_model
+    if window is not None:
+        payload["window"] = window
+    if required_tier is not None:
+        payload["required_tier"] = required_tier
+    if balance_use is not None:
+        payload["balance_use"] = balance_use
     if request_id is not None:
         payload["request_id"] = request_id
     if assistant_message_id is not None:
@@ -1935,6 +2136,9 @@ def response_failed_sse(
     budget_scope: str | None = None,
     budget_period: str | None = None,
     budget_model: str | None = None,
+    window: str | None = None,
+    required_tier: str | None = None,
+    balance_use: str | None = None,
     request_id: str | None = None,
     assistant_message_id: str | None = None,
 ) -> str:
@@ -1952,6 +2156,9 @@ def response_failed_sse(
         budget_scope=budget_scope,
         budget_period=budget_period,
         budget_model=budget_model,
+        window=window,
+        required_tier=required_tier,
+        balance_use=balance_use,
         request_id=request_id,
         assistant_message_id=assistant_message_id,
     )

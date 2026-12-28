@@ -7,7 +7,8 @@ from cryptography.fernet import InvalidToken
 from pydantic import SecretStr, ValidationError
 from sqlmodel import Session, select
 
-from cowork.common.encryption import decrypt, encrypt
+from cowork.app_secret import desktop_minds_api_origin
+from cowork.common.encryption import UnopenableSettingError, decrypt, encrypt, sealing_keys
 from cowork.common.event_clock import approvals_off_ms
 from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.user_settings import (
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 def _mask_provider_keys(providers_json: str) -> str:
-    """Return providers_json with each card's apiKey replaced by '***'.
+    """Mask each card's apiKey and show the desktop's active MindsHub destination.
 
     providers_json is non-sensitive (so GET /settings/ returns it verbatim),
     but each card embeds the raw provider key — the same secret that's masked
@@ -42,9 +43,14 @@ def _mask_provider_keys(providers_json: str) -> str:
     except (ValueError, TypeError):
         return "[]"
     if isinstance(cards, list):
+        origin = desktop_minds_api_origin()
         for card in cards:
-            if isinstance(card, dict) and card.get("apiKey"):
+            if not isinstance(card, dict):
+                continue
+            if card.get("apiKey"):
                 card["apiKey"] = "***"
+            if origin is not None and card.get("type") in ("minds-cloud", "minds_cloud"):
+                card["mindsUrl"] = origin
     return json.dumps(cards)
 
 
@@ -61,7 +67,7 @@ class SettingService:
     person) routes like an org whose ``org_id`` is the person's partition, with
     one exception: an operator-pinned key (``setting_is_operator_pinned``: the
     model, its endpoint, memory and cost, and how the agent acts: act_first,
-    proactive_dashboards) reads and writes the global row only,
+    proactive_dashboards, inline_visuals, proactive_mode) reads and writes the global row only,
     so it resolves from that row, then the environment, and a person's own row
     for it is ignored. Admin gating on org-key writes is an endpoint concern;
     this layer only routes.
@@ -199,8 +205,9 @@ class SettingService:
             raise ValueError(f"Unknown setting: '{key}'")
 
     @staticmethod
-    def _raw_data(rows: list[Setting], *, include_runtime: bool = True) -> dict[str, str]:
+    def _raw_data(rows: list[Setting]) -> dict[str, str]:
         """Decrypted field → value map for ``rows``, before model validation.
+        Stored values only: ``_with_runtime_key`` adds the desktop login.
 
         Split out of ``_load`` so ``load_pending`` can overlay in-flight values
         on the same footing as stored ones (both plaintext at this point).
@@ -213,6 +220,10 @@ class SettingService:
                 try:
                     decrypted = decrypt(row.value)
                 except InvalidToken:
+                    # Under a key file, a secret the key doesn't open is an
+                    # error, never an unset setting the server then fills in.
+                    if sealing_keys() is not None:
+                        raise UnopenableSettingError(key=row.key) from None
                     # Wrong master key → treat as unset, not a load-wide failure.
                     logger.warning(
                         "settings: %r could not be decrypted (master key mismatch); treating as unset",
@@ -227,29 +238,43 @@ class SettingService:
                 data[row.key] = decrypted
             else:
                 data[row.key] = row.value
-        # The desktop app hands its MindsHub credential over at runtime instead
-        # of storing it, so overlay it here — the one point every reader of
-        # get_user_settings() goes through. It beats a stored row deliberately:
-        # an install upgrading from a build that persisted its key still has
-        # that row until the migration clears it, and a stale key must never
-        # shadow the live credential. Returns None outside local mode.
-        runtime_minds_key = get_minds_credential() if include_runtime else None
-        if runtime_minds_key:
-            data["minds_api_key"] = runtime_minds_key
         return data
 
     @staticmethod
-    def _load(rows: list[Setting]) -> UserSettings:
-        data = SettingService._raw_data(rows, include_runtime=False)
+    def _effective_settings(data: dict[str, Any]) -> UserSettings:
+        """Use the desktop's launch destinations for saved and pending settings."""
+        origin = desktop_minds_api_origin()
+        if origin is not None:
+            from cowork.services.providers import publish_url_for_desktop_origin
+
+            # Each service appends its own path. Legacy chat uses /api/v1,
+            # whereas comments use /v1 even on that deployment.
+            for name, value in (("minds_url", origin), ("publish_url", publish_url_for_desktop_origin(origin=origin))):
+                if name in data and data[name] != value:
+                    logger.debug("Ignoring %s in settings because the desktop supplied the MindsHub host", name)
+                data[name] = value
+        return UserSettings(**data)
+
+    @staticmethod
+    def _with_runtime_key(data: dict[str, Any]) -> UserSettings:
+        """Settings from stored values, with the desktop's live login over any stored MindsHub key.
+
+        Both are recorded, so a sign-out after this falls back to the stored key, never the login token.
+        """
         stored_minds_key = data.get("minds_api_key")
+        # The live login wins: an upgraded install may still hold a stale stored key. None outside local mode.
         runtime_minds_key = get_minds_credential()
         if runtime_minds_key:
-            data["minds_api_key"] = runtime_minds_key
-        settings = UserSettings(**data)
+            data = {**data, "minds_api_key": runtime_minds_key}
+        settings = SettingService._effective_settings(data)
         if runtime_minds_key:
             settings._stored_minds_api_key = SecretStr(stored_minds_key) if stored_minds_key else None
             settings._runtime_minds_credential = True
         return settings
+
+    @staticmethod
+    def _load(rows: list[Setting]) -> UserSettings:
+        return SettingService._with_runtime_key(SettingService._raw_data(rows))
 
     @staticmethod
     def _is_set(key: str, settings: UserSettings, set_keys: set[str]) -> bool:
@@ -302,7 +327,7 @@ class SettingService:
         writers do, and treats a blank credential as unset, matching ``_load``.
         Read-only: nothing here touches the session.
         """
-        data = self._raw_data(self._fetch_all_rows())
+        data: dict[str, Any] = self._raw_data(self._fetch_all_rows())
         for key, value in (updates or {}).items():
             if key not in UserSettings.model_fields:
                 continue
@@ -312,7 +337,8 @@ class SettingService:
                 data.pop(key, None)  # clearing a key = unset, not empty-string
                 continue
             data[key] = value
-        return UserSettings(**data)
+        # After the updates: a MindsHub key in this save is the stored key a sign-out falls back to.
+        return self._with_runtime_key(data)
 
     def list_settings(self) -> list[SettingResponse]:
         rows = self._fetch_all_rows()
@@ -391,6 +417,8 @@ class SettingService:
             self.session.rollback()
             raise
         invalidate_user_settings_cache()
+        if key in {"minds_url", "publish_url"} and desktop_minds_api_origin() is not None:
+            return self.get_setting(key)
         return self._to_response(key, validated, True)
 
     def save_all(self, updates: dict[str, str]) -> list[str]:

@@ -19,9 +19,16 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, DotEnvSettingsSource, EnvSettingsSource, NoDecode, SettingsConfigDict
+from pydantic_settings.sources import ENV_FILE_SENTINEL, DotenvType
+from pydantic_settings.sources.utils import parse_env_vars
 
-from cowork.common.paths import cowork_home
+from cowork.common import env_lines
+from cowork.common.env_lines import AUTH_BASE_FOLDED_NAMES
+from cowork.common.launch_environment import captured_environment, launch_value
+from cowork.common.paths import cowork_home, uses_default_production_home
+from cowork.common.settings.secret_files import SecretFileSettingsSource, require_process_secrets
+from cowork.db.data_store_refusal import UPGRADE_UNSTAMPED_STORE_ENV
 from cowork.db.personal_resources import ALL_PERSONAL_RESOURCES, PersonalResource
 from cowork.schemas.artifact_export import ExportPdfSettings
 
@@ -64,8 +71,8 @@ RECOMMENDED_MODELS: dict[str, list[str]] = {
 # it the lookup misses → None (not the prior provider's model), which trips
 # config_status's model gate ("select a model") rather than misrouting.
 #
-# The one model MindsHub's free included allowance covers; every other alias
-# bills the wallet. It is also every minds-cloud role default below, so the
+# A model MindsHub's free allowance covers, so a turn on it charges no wallet
+# while the allowance has room. It is also every minds-cloud role default below, so the
 # name is declared here rather than beside the org-mode fallback that used to
 # be its only reader.
 MINDS_FREE_MODEL = "mindshub_air"
@@ -262,10 +269,24 @@ def default_minds_url() -> str:
     return f"{default_minds_api_host()}/v1"
 
 
+# A per-PR namespace: ``pr-`` and then lowercase letters, digits and hyphens,
+# at most 63 characters in all. The pattern admits a trailing or doubled
+# hyphen, which no namespace the PR environments create has, but no ``.``,
+# so the host stays under ``dev.mindshub.ai``.
+_PR_NAMESPACE = re.compile(r"pr-[a-z0-9-]{1,60}")
+
+
 def _pr_namespace() -> str:
-    """This pod's per-PR namespace (``pr-...``) from the downward API, else ''."""
+    """This pod's per-PR namespace (``pr-<slug>``) from the downward API, else ''.
+
+    The namespace becomes part of a host name, and the caller's credential
+    goes to that host (``default_minds_auth_host``). So only ``pr-`` and then
+    lowercase letters, digits and hyphens count (``_PR_NAMESPACE``): a ``.``,
+    ``/``, ``@``, ``#`` or ``:`` would move the host out of
+    ``dev.mindshub.ai``.
+    """
     ns = (os.environ.get("POD_NAMESPACE") or os.environ.get("NAMESPACE") or "").strip()
-    return ns if ns.startswith("pr-") else ""
+    return ns if _PR_NAMESPACE.fullmatch(ns) else ""
 
 
 def default_turn_minds_api_host() -> str:
@@ -299,6 +320,13 @@ def default_draft_env_label() -> str:
     return _pr_namespace() or _env_slug() or "prod"
 
 
+def caller_inference_origin() -> str:
+    """Destination for a gateway request carrying the caller's MindsHub credential."""
+    from cowork.app_secret import desktop_minds_api_origin
+
+    return desktop_minds_api_origin() or default_turn_minds_api_host()
+
+
 def default_minds_auth_host() -> str:
     """MindsHub auth-service host, derived from the API host rather than built.
 
@@ -313,9 +341,34 @@ def default_minds_auth_host() -> str:
 
     This is the PUBLIC host. It is not ``TurnQueueSettings.auth_internal_base_url``,
     which is a ClusterIP address for the secret-authenticated mint routes and is
-    unreachable from a desktop install.
+    unreachable from a desktop install. A desktop install, and any deployment
+    that sets no internal auth base, reads MindsHub here. A hosted deployment
+    reads it at ``OAuthSettings.auth_service_base_url``
+    (cowork.services.mindshub_client.mindshub_v1) and keeps this host only for
+    the URLs a browser loads, such as brand images (org_branding.absolute_auth_url).
     """
+    origin = _desktop_auth_origin()
+    if origin:
+        return origin
     return re.sub(r"^(https?://)api([.-])", r"\1auth\2", default_turn_minds_api_host())
+
+
+#: The auth origin the desktop app signed in against, which it sets in the
+#: server's launch environment. ``cowork-server`` drops a value its startup
+#: ``.env`` load added (``cowork.launch_switches.LAUNCH_ONLY_NAMES``).
+DESKTOP_AUTH_ORIGIN_VAR = "COWORK_MINDS_AUTH_ORIGIN"
+
+
+def _desktop_auth_origin() -> str:
+    """The auth origin the desktop signed in against, from its spawn environment.
+
+    A desktop pointed at a PR environment has ENV=dev and no namespace, so the
+    derived host would be shared dev's. Only a MindsHub https origin counts, and
+    only from the launch environment, never the account dotenv.
+    """
+    value = (launch_value(DESKTOP_AUTH_ORIGIN_VAR) or "").strip().rstrip("/")
+    match = re.fullmatch(r"https://([a-z0-9-]+\.)*mindshub\.ai", value)
+    return value if match else ""
 
 
 def default_publish_url() -> str:
@@ -330,8 +383,8 @@ def _launched_by_pre_token_desktop() -> bool:
     # host 127.0.0.1 and no COWORK_SERVER_OWNER; every token-aware build sets the
     # owner, and the Docker image binds 0.0.0.0.
     return (
-        os.environ.get("COWORK_SERVER_HOST") == "127.0.0.1"
-        and not os.environ.get("COWORK_SERVER_OWNER")
+        launch_value("COWORK_SERVER_HOST") == "127.0.0.1"
+        and not launch_value("COWORK_SERVER_OWNER")
     )
 
 
@@ -340,8 +393,8 @@ def _env_file_chain() -> list[str]:
 
     ``<COWORK_HOME>/.env`` is the current global config, with a local ``.env``
     highest for dev overrides. The legacy ``~/.anton/.env`` is a fallback for
-    un-migrated installs — but ONLY for the default (prod) home. An isolated
-    build (``COWORK_HOME`` set) must NOT inherit that prod-era file: a path var
+    un-migrated installs using the implicit production home. Explicit homes
+    and the source checkout's dev fallback must skip it because a path var
     living there (``DATABASE_URI``, ``MASTER_KEY_PATH``, ``COWORK_PROJECTS_DIR``,
     …) would resolve every build back onto the same DB/paths and defeat the
     isolation (the exact ENG-324 shared-DB failure this exists to prevent).
@@ -357,10 +410,10 @@ def _env_file_chain() -> list[str]:
     file server about a missing file, and a slow file server would slow every
     one of them.
     """
-    if os.environ.get("COWORK_TENANCY_MODE") == "org":
+    if launch_value("COWORK_TENANCY_MODE") == "org":
         return [".env"]
     files = [str(cowork_home() / ".env"), ".env"]
-    if not os.environ.get("COWORK_HOME"):
+    if uses_default_production_home():
         # Prod (default home) still consults the legacy file, ordered BEFORE
         # <COWORK_HOME>/.env so the migrated file wins (fresh over stale).
         files.insert(0, str(Path.home() / ".anton" / ".env"))
@@ -375,7 +428,7 @@ def _dev_oauth_env_path() -> Path | None:
     pointer. Reject every other path rather than turning an environment
     variable into an arbitrary dotenv-file loader.
     """
-    raw = os.environ.get("COWORK_DEV_OAUTH_ENV_FILE", "").strip()
+    raw = (launch_value("COWORK_DEV_OAUTH_ENV_FILE") or "").strip()
     if not raw:
         return None
 
@@ -413,6 +466,65 @@ def _dev_oauth_settings_source() -> dict[str, str]:
     }
 
 
+def dotenv_may_set_auth_base() -> bool:
+    """Whether a settings ``.env`` file may set the auth base: on org tenancy
+    alone (``without_auth_base_lines``).
+
+    Only the environment names org tenancy here, as it does for the chain
+    (``_env_file_chain``). Settings read the ``.env`` files on every
+    construction, so agent code could otherwise write a line naming org
+    tenancy and turn the filter off.
+    """
+    return launch_value("COWORK_TENANCY_MODE") == "org"
+
+
+def without_auth_base_lines(dotenv_settings: DotEnvSettingsSource) -> dict[str, str | None]:
+    """Read the local settings chain without its auth-base lines.
+
+    On a desktop install every MindsHub read sends the account's credential to
+    the auth base (``cowork.services.mindshub_client.mindshub_v1``). Agent code
+    runs as the user and can write every file in the chain, and settings read
+    those files on every construction, so a line there would send the next
+    read to the agent's host. The launch environment still sets the base.
+    Settings fold names with ``str.lower()``, so a lowercase spelling, or one
+    with U+212A KELVIN SIGN for the K, is dropped too. Every settings class
+    reads its ``.env`` files through this, so a field added later that reads
+    an auth-base name gets no value from a file either.
+
+    Org tenancy keeps the file when the environment names it
+    (``dotenv_may_set_auth_base``): the hosted image ships none, and the pod
+    environment outranks it. Each line dropped is recorded and logged once,
+    with its file and a value that leaves the environment out
+    (``cowork.common.env_lines``), and ``GET /api/v1/security/events`` lists
+    it from then on, even after the file changes again.
+    """
+    files = dotenv_settings.env_file
+    if files is None:
+        return {}
+    chain = [files] if isinstance(files, (str, os.PathLike)) else files
+    merged: dict[str, str | None] = {}
+    for values in env_lines.read_settings_files(chain=chain, encoding=dotenv_settings.env_file_encoding or "utf-8"):
+        # As in DotEnvSettingsSource, normalize each file before merging it.
+        merged.update(
+            parse_env_vars(
+                values, dotenv_settings.case_sensitive, dotenv_settings.env_ignore_empty, dotenv_settings.env_parse_none_str
+            )
+        )
+    return {name: value for name, value in merged.items() if name.lower() not in AUTH_BASE_FOLDED_NAMES}
+
+
+class LaunchEnvironmentSource(EnvSettingsSource):
+    """The ``COWORK_*`` and ``MINDSHUB_*`` variables a local launch moved out of
+    the environment (cowork.common.launch_environment), read as the
+    environment is. Ranked just under the live environment, so a settings
+    object built after the scrub reads what it read before."""
+
+    def _load_env_vars(self) -> Mapping[str, str | None]:
+        return parse_env_vars(
+            captured_environment(), self.case_sensitive, self.env_ignore_empty, self.env_parse_none_str
+        )
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=_env_file_chain(),
@@ -420,6 +532,32 @@ class Settings(BaseSettings):
         env_nested_delimiter="_",
         extra="ignore",
     )
+
+    @classmethod
+    def _settings_init_sources(cls, *, _env_file: DotenvType | None = ENV_FILE_SENTINEL, **kwargs):
+        # Pydantic reads the files before settings_customise_sources runs.
+        # Defer that read locally, then populate the selected source in place
+        # so every settings class keeps its own source order and parser options.
+        if dotenv_may_set_auth_base():
+            return super()._settings_init_sources(_env_file=_env_file, **kwargs)
+        sources, init_kwargs = super()._settings_init_sources(_env_file=None, **kwargs)
+        for source in sources:
+            if isinstance(source, DotEnvSettingsSource):
+                source.env_file = cls.model_config.get("env_file") if _env_file == ENV_FILE_SENTINEL else _env_file
+                source.env_vars = without_auth_base_lines(source)
+        return sources, init_kwargs
+
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        return (
+            init_settings,
+            env_settings,
+            LaunchEnvironmentSource(settings_cls),
+            dotenv_settings,
+            file_secret_settings,
+        )
 
 
 class DatabaseSettings(Settings):
@@ -596,17 +734,30 @@ class ConnectorSettings(Settings):
     )
 
 
+def _desktop_connector_secrets() -> dict[str, str]:
+    from cowork.app_secret import held_handoff
+
+    handoff = held_handoff()
+    if handoff is None:
+        return {}
+    return {name: value.get_secret_value() for name, value in handoff.connector_secrets.items()}
+
+
 class OAuthSettings(Settings):
     @classmethod
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
-        # Explicit values, process env, and the isolated COWORK_HOME dotenv all
-        # win. The fixed developer file is a narrow fallback and returns only
-        # the validation aliases for the two coding connectors.
+        # Explicit values, the private desktop handoff, process env (live, then captured), and
+        # the isolated COWORK_HOME dotenv all win. The fixed developer file is
+        # a narrow fallback and returns only the validation aliases for the
+        # two coding connectors. On local tenancy the dotenv sets no auth base
+        # (without_auth_base_lines).
         return (
             init_settings,
+            _desktop_connector_secrets,
             env_settings,
+            LaunchEnvironmentSource(settings_cls),
             dotenv_settings,
             _dev_oauth_settings_source,
             file_secret_settings,
@@ -650,8 +801,9 @@ class OAuthSettings(Settings):
 
     slack_client_id: str = Field(default="", validation_alias=AliasChoices("SLACK_CLIENT_ID"))
     slack_client_secret: str = Field(default="", validation_alias=AliasChoices("SLACK_CLIENT_SECRET"))
-    # Offers Slack's `mcp` method for new connections. Off hides it and refuses
-    # new sign-ins; existing connections of any method keep working.
+    # Offers Slack's `mcp` method for new connections. Off (the default, while
+    # our Slack app is distributed outside the Marketplace) shows the REST
+    # sign-in under the same label instead and refuses new MCP sign-ins.
     slack_connector_enabled: bool = Field(default=False, validation_alias=AliasChoices("SLACK_CONNECTOR_ENABLED"))
 
     # Browser-side key for the Google Picker widget (drive.file scope only
@@ -673,10 +825,13 @@ class OAuthSettings(Settings):
         description=(
             "Base URL of the auth service's public API, used in org/cloud mode to proxy the "
             "OAuth Connector Lifecycle (start/status/catalogue), the Google Drive Picker token "
-            "mint, and the turn-key oauth-token base URL anton calls directly. This is the same "
+            "mint, the turn-key oauth-token base URL anton calls directly, and every MindsHub "
+            "read made for a caller (mindshub_client.mindshub_v1, which falls back to the "
+            "public default_minds_auth_host when this is unset). This is the same "
             "auth service TurnQueueSettings.auth_internal_base_url reaches (just different, "
             "public /v1/... routes instead of /internal/...) — accepts that env var as a "
-            "fallback so a single k8s config value covers both."
+            "fallback so a single k8s config value covers both. On local tenancy only the "
+            "environment sets it, never a .env file (without_auth_base_lines)."
         ),
     )  # AUTH_SERVICE_BASE_URL
 
@@ -777,7 +932,7 @@ class TurnQueueSettings(Settings):
     @property
     def needs_turn_key_id(self) -> bool:
         """Whether a turn key's public prefix is minted, which auth binds turn grants to."""
-        return self.datasource_enabled or self.custom_api_enabled
+        return self.datasource_enabled or self.custom_api_enabled or self.custom_mcp_enabled
 
     redis_url: str = Field(
         default="redis://localhost:6379/0",
@@ -821,7 +976,8 @@ class TurnQueueSettings(Settings):
         default=1200,
         description=(
             "TTL, in seconds, of the minted per-turn MindsHub key for a turn without a "
-            "time limit (20 min; keep within auth's turn_key_max_ttl_seconds). "
+            "time limit, and for a time-limited turn whose longer key auth refused "
+            "(20 min; keep within auth's turn_key_max_ttl_seconds). "
             "scratchpad-controller's MAX_TURN_WALL_CLOCK_SECONDS (1080) is derived from "
             "it (TTL - 120); change both together."
         ),
@@ -840,7 +996,9 @@ class TurnQueueSettings(Settings):
             "none, and the turn keeps today's caps. Turn it on only where auth extends "
             "turn keys and scratchpad-controller raises its backstop for time-limited "
             "turns; a turn key then lives one time-limit window at a time "
-            "(turn_key_lifetime_seconds) and is extended on each \"Keep going\"."
+            "(turn_key_lifetime_seconds) and is extended on each \"Keep going\". "
+            "An auth whose turn-key cap is below that window refuses the key; the "
+            "turn then runs untimed on a turn_key_ttl_seconds key."
         ),
     )  # COWORK_TURN_TIME_LIMIT_SECONDS
     time_limit_key_margin_seconds: int = Field(
@@ -863,8 +1021,8 @@ class TurnQueueSettings(Settings):
             raise ValueError(
                 f"COWORK_TURN_TIME_LIMIT_SECONDS + COWORK_TURN_TIME_LIMIT_KEY_MARGIN_SECONDS "
                 f"({self.turn_key_lifetime_seconds}s) must leave {AUTH_TURN_KEY_SKEW_SECONDS}s "
-                f"under auth's turn-key cap ({AUTH_TURN_KEY_MAX_TTL_SECONDS}s), or every web "
-                f"turn's key mint is refused"
+                f"under auth's turn-key cap ({AUTH_TURN_KEY_MAX_TTL_SECONDS}s), or auth refuses "
+                f"every time-limited key and each web turn runs untimed"
             )
         return self
 
@@ -891,6 +1049,16 @@ class TurnQueueSettings(Settings):
             "per-PR / non-standard envs whose host the slug logic cannot derive. Empty = derive."
         ),
     )  # COWORK_TURN_MINDS_BASE_URL
+    memory_compaction_enabled: bool = Field(
+        default=False,
+        description=(
+            "Compact a person's or a project's memory on the server after a remote turn "
+            "saved to it, once it holds more than 20 rules and lessons and grew by 10 since "
+            "the last attempt (cowork.services.memory_compaction). One coding-model call per "
+            "file (rules, lessons), on a turn key minted for that person. Off by default "
+            "while it rolls out: a compaction deletes entries for good."
+        ),
+    )  # COWORK_TURN_MEMORY_COMPACTION_ENABLED
     jev_route_model: str = Field(
         default="jev",
         description="MindsHub catalog alias of the Jev model the route gate asks ('/v1/decisions').",
@@ -962,6 +1130,14 @@ class TurnQueueSettings(Settings):
             "anton that serve those connections are deployed."
         ),
     )  # COWORK_TURN_CUSTOM_API_ENABLED
+    custom_mcp_enabled: bool = Field(
+        default=False,
+        description=(
+            "Give a member's org-mode cloud turns the switched-on tools of the custom MCP "
+            "servers they added, and open the web routes that add and manage them. Keep "
+            "false until auth, the inference gateway and the pod's anton serve them."
+        ),
+    )  # COWORK_TURN_CUSTOM_MCP_ENABLED
     custom_connect_refused_domains: list[str] = Field(
         default=[
             "mindshub.ai", "mindshub.co", "mindsdb.com", "mindsdb.cloud", "mindscloud.ai",
@@ -1010,6 +1186,23 @@ class AppSettings(Settings):
     _deployment_identity: DeploymentIdentity | None = PrivateAttr(default=None)
     _deployment_identity_initialized: bool = PrivateAttr(default=False)
 
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        # A credential whose file the process environment names wins over the
+        # environment and every .env (cowork.common.settings.secret_files).
+        # The values a local launch moved out of the environment rank just
+        # under it, as for every other settings class (Settings).
+        return (
+            init_settings,
+            SecretFileSettingsSource(settings_cls),
+            env_settings,
+            LaunchEnvironmentSource(settings_cls),
+            dotenv_settings,
+            file_secret_settings,
+        )
+
     deployment_kind: Literal["self-hosted"] | None = Field(
         default=None,
         validation_alias=AliasChoices("COWORK_DEPLOYMENT_KIND"),
@@ -1023,6 +1216,14 @@ class AppSettings(Settings):
             "agent's product name when COWORK_DEPLOYMENT_KIND=self-hosted. Read once at startup."
         ),
     )
+
+    @model_validator(mode="after")
+    def _self_hosted_credentials_come_from_the_process(self) -> "AppSettings":
+        """A self-hosted process stops rather than fall back to SQLite, a generated
+        token or a credential in cowork-home's .env (secret_files.require_process_secrets)."""
+        if self.deployment_kind == "self-hosted":
+            require_process_secrets()
+        return self
 
     env: str = Field(default="local", description="The environment (local, dev, prod, etc.)")  # ENV
 
@@ -1060,7 +1261,7 @@ class AppSettings(Settings):
     # webSecurity:false so no Origin header is sent — not needed here.
     # Override for cloud/VPC:  COWORK_ALLOWED_ORIGINS='["https://app.example.com"]'
     # Use ["*"] only when an ingress controller enforces origin filtering upstream.
-    allowed_origins: list[str] = Field(
+    allowed_origins: Annotated[list[str], NoDecode] = Field(
         default=[],
         validation_alias=AliasChoices("COWORK_ALLOWED_ORIGINS"),
         description=(
@@ -1068,6 +1269,17 @@ class AppSettings(Settings):
             "Defaults to localhost on COWORK_LISTEN_PORT and COWORK_RENDERER_PORT."
         ),
     )
+
+    # NoDecode leaves the JSON to this validator, which sees only the value
+    # that won. pydantic-settings would otherwise decode the field in every
+    # source, so a malformed .env line the launch environment overrides
+    # (cowork.launch_switches) would still stop the start.
+    @field_validator("allowed_origins", mode="before")
+    @classmethod
+    def _decode_allowed_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
 
     @model_validator(mode="after")
     def _default_allowed_origins(self) -> "AppSettings":
@@ -1079,6 +1291,51 @@ class AppSettings(Settings):
                 f"http://127.0.0.1:{self.renderer_port}",
             ]
         return self
+
+    # NoDecode: a bare name or a comma-separated list is the natural thing to
+    # type here, and failing JSON decoding would stop the server from booting.
+    allowed_hosts: Annotated[list[str], NoDecode] = Field(
+        default=[],
+        validation_alias=AliasChoices("COWORK_ALLOWED_HOSTS"),
+        description=(
+            "Extra Host names accepted whenever token auth is off in local "
+            "tenancy (JSON array or comma-separated). localhost, IP addresses and "
+            "the COWORK_PUBLIC_BASE_URL host are always accepted; any other name, "
+            "e.g. a domain, a tunnel or a Docker service name, must be listed here."
+        ),
+    )
+
+    @field_validator("allowed_hosts", mode="before")
+    @classmethod
+    def _split_allowed_hosts(cls, v: object) -> object:
+        if not isinstance(v, str):
+            return v
+        # An IPv6 literal such as [::1] also starts with [ like a JSON array
+        # does, so only a value that actually parses as one is treated as one.
+        if v.strip().startswith("["):
+            try:
+                parsed = json.loads(v)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                return parsed
+        return [name.strip() for name in v.split(",") if name.strip()]
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _validate_allowed_hosts(cls, v: list[str]) -> list[str]:
+        for entry in v:
+            if "/" in entry or "*" in entry:
+                raise ValueError(
+                    f"COWORK_ALLOWED_HOSTS entry {entry!r} must be a bare host name, e.g. "
+                    "cowork.example.com or tunnel.example:8443 — no scheme, path or wildcard."
+                )
+            if not entry.isascii():
+                raise ValueError(
+                    f"COWORK_ALLOWED_HOSTS entry {entry!r} must use its ASCII (xn--) spelling, "
+                    "the form browsers send as Host."
+                )
+        return v
 
     # Which connector methods this deployment may run as a cloud datasource:
     # `{"manifest_version": 1, "enabled": ["postgres:host-port"]}`. A string,
@@ -1092,6 +1349,16 @@ class AppSettings(Settings):
         default="",
         validation_alias=AliasChoices("COWORK_DATASOURCE_CAPABILITIES"),
         description="Versioned datasource capability manifest as JSON; empty means nothing is enabled.",
+    )
+
+    upgrade_unstamped_store: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(UPGRADE_UNSTAMPED_STORE_ENV),
+        description=(
+            "Update, in place, a database that has tables past the first schema and no "
+            "migration version, which the server otherwise refuses to start on. The "
+            "desktop app sets it for the one start a person asks for."
+        ),
     )
 
     require_auth: bool = Field(
@@ -1169,6 +1436,59 @@ class AppSettings(Settings):
             "kill switch because a renderer that does not know the event "
             "drops it silently, stalling the agent until the question times "
             "out. Set to false to degrade to plain-text questions (ENG-1984)."
+        ),
+    )
+    remote_docs: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_REMOTE_DOCS"),
+        description=(
+            "Org mode: whether a remote (pod) turn's agent gets the doc tools, which "
+            "this server runs for the pod (cowork/turnqueue/host_tools.py). Off by "
+            "default. Turn it on only once the anton image and scratchpad-controller "
+            "that relay host tools are deployed: before that the turn's input tells "
+            "the agent to call doc tools its pod does not have."
+        ),
+    )
+    ws_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("COWORK_WS_ENABLED"),
+        description="Serve the realtime WebSocket: POST /api/v1/ws/tickets, /api/v1/ws and the "
+        "'websocket' health capability. Off is the rollback switch.",
+    )  # COWORK_WS_ENABLED
+    ws_max_lifetime_s: int = Field(
+        default=3600,
+        ge=60,
+        le=86400,
+        validation_alias=AliasChoices("COWORK_WS_MAX_LIFETIME_S"),
+        description="Lease of one realtime connection. The server closes it with 4401 and the client "
+        "mints a new ticket, which passes the HTTP auth again.",
+    )  # COWORK_WS_MAX_LIFETIME_S
+    ws_max_connections_per_user: int = Field(
+        default=16,
+        ge=1,
+        le=256,
+        validation_alias=AliasChoices("COWORK_WS_MAX_CONNECTIONS_PER_USER"),
+        description="Realtime connections one user may hold on this process; one more closes with 4429.",
+    )  # COWORK_WS_MAX_CONNECTIONS_PER_USER
+    ws_ticket_ttl_s: int = Field(
+        default=60,
+        ge=5,
+        le=300,
+        validation_alias=AliasChoices("COWORK_WS_TICKET_TTL_S"),
+        description="How long a realtime ticket can open a connection.",
+    )  # COWORK_WS_TICKET_TTL_S
+    multi_file_artifacts: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_MULTI_FILE_ARTIFACTS"),
+        description=(
+            "Multi-file HTML artifacts (ENG-5509): copied onto anton's "
+            "`multi_file_artifacts` for every in-process turn and quick edit, so "
+            "the agent may build a page as a folder (assets/, data/, styles/ "
+            "files next to it) instead of one file. Off by default. What does "
+            "not depend on it: the bundle listing, zip download, versions of "
+            "the whole folder and the revision file route, which are inert for "
+            "single-file pages. Pod (remote) turns read ANTON_MULTI_FILE_ARTIFACTS "
+            "from the pod's own environment."
         ),
     )
     quick_edit_enabled: bool = Field(
@@ -1313,6 +1633,20 @@ class AppSettings(Settings):
             return None
         return value
 
+    desktop_sandbox: Literal["off", "on"] = Field(
+        default="off",
+        validation_alias=AliasChoices("COWORK_DESKTOP_SANDBOX"),
+        description=(
+            "Whether the agent's code runs under macOS Seatbelt on a single-user "
+            "desktop (cowork.desktop_sandbox). 'on' starts every cell, install, "
+            "health check, app backend and verifier check through sandbox-exec, "
+            "denied Cowork's data homes, Electron's user data, the login keychains "
+            "and ~/.anton, and writing only the project and a private folder. It "
+            "turns no feature off. Ignored off macOS, in org tenancy, and with "
+            "COWORK_CODE_SANDBOX=landlock. The desktop app sets it; 'off' is the "
+            "support switch."
+        ),
+    )
     code_sandbox: Literal["off", "landlock"] = Field(
         default="off",
         validation_alias=AliasChoices("COWORK_CODE_SANDBOX"),
@@ -1427,7 +1761,6 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_VOICE_OPERATOR_MODEL"),
         description="The MindsHub model that turns a voice call's requests into app actions (cowork.services.voice_operator).",
     )
-
     browser_scope_key_file: str = Field(
         default="",
         validation_alias=AliasChoices("COWORK_BROWSER_SCOPE_KEY_FILE"),
@@ -1454,6 +1787,32 @@ class AppSettings(Settings):
             "Defaults off so deploying protocol support cannot expose it."
         ),
     )
+    artifact_websites: Literal["off", "on"] = Field(
+        default="off",
+        validation_alias=AliasChoices("COWORK_ARTIFACT_WEBSITES"),
+        description=(
+            "'on' lets an artifact's owner publish it as a public website from the "
+            "Share panel. MindsHub mode only: publish_artifact refuses a website "
+            "elsewhere whatever this says. Re-publishes of an existing website go on "
+            "with 'off'. create_app refuses 'on' on an anton without the website mode."
+        ),
+    )  # COWORK_ARTIFACT_WEBSITES
+
+    @field_validator("artifact_websites", mode="before")
+    @classmethod
+    def _blank_artifact_websites_is_off(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.strip().lower() or "off"
+        return v
+
+    def artifact_websites_enabled(self) -> bool:
+        """Whether the owner's save may turn an artifact into a public website."""
+        return self.artifact_websites == "on"
+
+    def artifact_websites_offered(self) -> bool:
+        """Whether the Share panel offers "Public website": MindsHub mode with websites on."""
+        return self.tenancy_mode == "org" and self.artifact_websites_enabled()
+
     # Draft-preview links. Org web only. All six values together turn the
     # signed draft links on; any one missing leaves previews on the srcdoc
     # path (see draft_links_enabled).
@@ -1513,6 +1872,28 @@ class AppSettings(Settings):
             return 0
         return v
 
+    preview_port: int = Field(
+        default=0,
+        ge=0,
+        le=65535,
+        validation_alias=AliasChoices("COWORK_PREVIEW_PORT"),
+        description=(
+            "Preferred port of the desktop preview listener; the desktop app "
+            "passes one per app run so a restarted server keeps its previews' "
+            "address. 0 (default) takes any free port."
+        ),
+    )  # COWORK_PREVIEW_PORT
+
+    @field_validator("preview_port", mode="before")
+    @classmethod
+    def _unreadable_preview_port_is_any(cls, v: object) -> object:
+        # Only a preference: a bad value must not keep the server from starting.
+        try:
+            port = int(str(v).strip()) if v not in (None, "") else 0
+        except ValueError:
+            return 0
+        return port if 0 <= port <= 65535 else 0
+
     def draft_host_names(self) -> frozenset[str]:
         """COWORK_DRAFT_HOSTS as lower-case host names, without a trailing dot."""
         return frozenset(
@@ -1550,6 +1931,11 @@ class AppSettings(Settings):
         """
         parsed = _bare_origin(self.web_origin)
         return parsed[0] if parsed else ""
+
+    def remote_docs_available(self) -> bool:
+        """Whether remote turns get the doc tools. Doc tools answer the pod on
+        the stdin only an interactive turn keeps open, so ask_user must be on."""
+        return bool(self.remote_docs and self.ask_user_enabled)
 
     def draft_links_enabled(self) -> bool:
         """Whether this server issues and serves signed draft links."""

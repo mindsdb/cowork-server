@@ -29,6 +29,10 @@ from cowork.handlers.turn_errors import TURN_LOST_CODE, TURN_LOST_MESSAGE
 
 REPO = Path(__file__).resolve().parents[1]
 PARTIAL = "persist this partial answer"
+#: How long a server may take to answer its readiness check. The wait ends at
+#: the first answer, so the bound only matters on a loaded machine, where a
+#: server can still be importing after 30 s.
+SERVER_READY_SECONDS = 120
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires SIGTERM and SIGKILL")
 
 
@@ -88,7 +92,7 @@ def server_process(tmp_path):
             )
         children.append(process)
         base_url = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + SERVER_READY_SECONDS
         while time.monotonic() < deadline and process.poll() is None:
             try:
                 with urlopen(f"{base_url}/__shutdown_test/ready", timeout=0.2) as response:

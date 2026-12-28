@@ -20,7 +20,6 @@ import html
 import ipaddress
 import json
 import logging
-import os
 import posixpath
 import re
 import socket
@@ -36,6 +35,7 @@ import psutil
 from anton.config.settings import AntonSettings
 from anton.core.utils.write_check import HttpWriteRule, http_write_rule_matches, parse_http_write_rules
 
+from cowork.common.launch_environment import launch_value
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import tenant_scope_required
 from cowork.services.connectors.custom_connectors import PLACEHOLDER
@@ -139,14 +139,15 @@ class ConnectorTestOutcome:
 def private_allowlist() -> tuple[frozenset[str], tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]]:
     """The operator's private hosts and ranges, from the process environment.
 
-    Read once and only from ``os.environ``: never from ``<COWORK_HOME>/.env``
-    or settings, which code the agent runs can write. The server reads it as
-    it starts (``create_app``), so nothing written to the environment later
-    changes it.
+    Read once and only from the process environment the server started with
+    (``launch_value``, which also holds what a local launch moved out of
+    ``os.environ``): never from ``<COWORK_HOME>/.env`` or settings, which code
+    the agent runs can write. The server reads it as it starts
+    (``create_app``), so nothing written to the environment later changes it.
     """
     hosts: set[str] = set()
     networks = []
-    for entry in (os.environ.get(ALLOWLIST_ENV) or "").split(","):
+    for entry in (launch_value(ALLOWLIST_ENV) or "").split(","):
         entry = entry.strip()
         if not entry:
             continue
@@ -175,8 +176,8 @@ def started_certificates() -> StartedCertificates | None:
     """The operator's certificate file as it was when the server started, or
     None when no file is named.
 
-    Read once, with its text (``create_app``, and the CLI before it loads
-    ``<COWORK_HOME>/.env``), like ``private_allowlist``. An unreadable file
+    Read once, with its text (``create_app``), like ``private_allowlist``: the
+    start drops a name ``<COWORK_HOME>/.env`` added. An unreadable file
     is kept as a path with no text, so a single-user install, which never
     uses the file, still starts.
 
@@ -185,7 +186,7 @@ def started_certificates() -> StartedCertificates | None:
     ``cadata`` as text would refuse. A block that is not ASCII is kept as it
     is, so a damaged certificate fails to load here as it does in OpenSSL.
     """
-    path = os.environ.get(CA_FILE_ENV)
+    path = launch_value(CA_FILE_ENV)
     if not path:
         return None
     try:

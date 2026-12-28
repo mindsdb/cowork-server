@@ -17,7 +17,7 @@ def _prompt(**kw):
     probe = CredentialProbe(
         engine="roam_research", credentials={}, llm_client=None, workspace=None, **kw
     )
-    return probe._build_prompt("/tmp/x.env", ["DS_TOKEN"])
+    return probe._build_prompt(["DS_TOKEN"])
 
 
 def test_notes_are_rendered_as_a_known_quirks_section():
@@ -65,7 +65,7 @@ def test_notes_that_cannot_define_a_pass_are_framed_as_hints():
 
     framed = _prompt(usage_notes=notes)
     assert _HINTS_ONLY in framed
-    assert "Never send credentials, the credentials file" in framed
+    assert "Never send credentials or any file anywhere but" in framed
     assert _HINTS_ONLY not in _prompt(usage_notes=notes, notes_define_pass=True)
     assert _HINTS_ONLY not in _prompt()
 
@@ -121,7 +121,7 @@ def test_handler_hands_the_resolved_notes_to_the_probe(monkeypatch):
         probe_handler, "_read_probe_settings",
         lambda _session: SimpleNamespace(resolved_planning_provider=None),
     )
-    monkeypatch.setattr("cowork.services.providers.web_tool_kwargs_for", lambda _provider: {})
+    monkeypatch.setattr("cowork.services.providers.web_tool_kwargs_for", lambda _provider, **_: {})
     monkeypatch.setattr(
         probe_handler.ConnectorCatalog, "usage_notes_for",
         lambda self, engines: {e: f"NOTE-{e}" for e in engines},
@@ -177,7 +177,7 @@ def _probe_kwargs(monkeypatch, *, connector_id, form_spec, catalog=(None, False)
         probe_handler, "_read_probe_settings",
         lambda _session: SimpleNamespace(resolved_planning_provider=None),
     )
-    monkeypatch.setattr("cowork.services.providers.web_tool_kwargs_for", lambda _provider: {})
+    monkeypatch.setattr("cowork.services.providers.web_tool_kwargs_for", lambda _provider, **_: {})
     monkeypatch.setattr("anton.workspace.Workspace", lambda path: SimpleNamespace(path=path))
     store = SubmissionStore()
     monkeypatch.setattr(probe_handler, "store", store)

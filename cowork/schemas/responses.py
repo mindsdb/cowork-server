@@ -1,10 +1,10 @@
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 import uuid
 from enum import Enum
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StrictBool, model_serializer, model_validator
+from pydantic import BaseModel, Field, StrictBool, StringConstraints, field_validator, model_serializer, model_validator
 
 from cowork.schemas.connectors import DisabledConnection
 from cowork.schemas.figure_sources import FigureSources
@@ -95,8 +95,9 @@ class IncompleteDetails(BaseModel):
             "`handback_stuck` (the completion check judged the task stuck), "
             "`time_limit` (the task's time limit, after Stop here or no answer), "
             "`retry_exhausted` (repeated errors), `content_filter` (the model "
-            "provider's content filter blocked a reply) or `question_unanswered` "
-            "(an `ask_user` question timed out or was skipped). Treat any other "
+            "provider's content filter blocked a reply), `task_refused` (the task was declined), "
+            "`partial_refusal` (part of the task was delivered and the rest declined) or `question_unanswered` "
+            "(a question was left unanswered). Treat any other "
             "value as a stop for an unlisted reason."
         ),
     )
@@ -150,6 +151,26 @@ class StreamingResponse(BaseModel):
 
 # A per-conversation pick a turn can save or reset (ResponsesRequest.reset_picks).
 TurnPick = Literal["model", "reasoning_effort"]
+
+
+class DocViewSelection(BaseModel):
+    blockIds: list[Annotated[str, StringConstraints(max_length=40)]] = Field(default_factory=list, max_length=200)
+    quote: str | None = Field(default=None, max_length=4000)
+
+
+class DocViewContext(BaseModel):
+    """The doc beside the chat. Data about the view, never instructions."""
+
+    artifactId: str = Field(max_length=64)
+    projectId: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=300)
+    tab: str | None = Field(default=None, max_length=64)
+    tabTitle: str | None = Field(default=None, max_length=300)
+    rev: int | None = None
+    mode: Literal["view", "edit"] | None = None
+    selection: DocViewSelection | None = None
+    # Words the person asked the agent to act on from the doc ("Edit with agent").
+    request: str | None = Field(default=None, max_length=4000)
 
 
 class ResponsesRequest(BaseModel):
@@ -252,6 +273,20 @@ class ResponsesRequest(BaseModel):
         ),
     )
 
+    # Talk to your Mac (ENG-5748): the floating widget's turns say true. Only
+    # such a turn may get the agent's `computer` tool, and only while the
+    # person's computer_control_enabled is on, the desktop app registered its
+    # bridge and the account is not under zero data retention
+    # (cowork.services.computer). False, the default, runs the turn as
+    # computer_control_enabled=false does, whatever the setting says.
+    computer: StrictBool = Field(
+        default=False,
+        description=(
+            "true lets this turn control the user's computer through the desktop app's bridge, "
+            "where the user turned computer control on. false, the default, never does."
+        ),
+    )
+
     @model_validator(mode="after")
     def disconnect_requires_streaming(self) -> "ResponsesRequest":
         if self.cancel_on_disconnect and self.stream is not True:
@@ -269,6 +304,40 @@ class ResponsesRequest(BaseModel):
     disabled_connections: list[DisabledConnection] | None = Field(
         default=None,
         description="Connections to exclude from this turn (client sends on every request)",
+    )
+    # What the person has open beside the chat when they send: the doc, its tab,
+    # and the blocks or words they selected. Handed to the agent as a
+    # <doc-view-context> block ahead of their message, so "this" and "here"
+    # resolve; never persisted as part of what they typed.
+    doc_context: DocViewContext | None = Field(
+        default=None,
+        description="The doc open beside the chat, and the person's selection in it",
+    )
+    # Off unless the client says so: an app whose renderer predates docs would
+    # get docs from the agent it has no way to show. doc_context and
+    # output="doc" come only from a client that shows them, so they imply it.
+    docs: bool = Field(
+        default=False,
+        description="The client shows docs, so the agent may write them",
+    )
+    # Where the message came from, when not typed (ENG-5766): "voice" for a
+    # request a voice call handed to the agent. Stored on the user message and
+    # returned with it (``origin``), so the chat can leave it out. Any other
+    # value is dropped, as if none were sent.
+    origin: Literal["voice"] | None = Field(
+        default=None,
+        description='"voice": a request a voice call handed to the agent. Anything else is ignored.',
+    )
+
+    @field_validator("origin", mode="before")
+    @classmethod
+    def _known_origin_only(cls, value: Any) -> str | None:
+        return value if value == "voice" else None
+
+    # The composer's Output choice: "doc" asks for the answer as a doc.
+    output: Literal["doc"] | None = Field(
+        default=None,
+        description='"doc": answer this message by writing a doc rather than in chat',
     )
     # Generic observability pass-through. Whatever a caller puts here is
     # forwarded verbatim to the harness → LLM router → Langfuse trace, so new

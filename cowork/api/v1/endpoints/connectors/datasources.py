@@ -13,6 +13,10 @@ switching a method off never traps a connection captured while it was on.
 Create, edit and retry then drive one validation attempt and answer with what
 auth records, because a connection nobody probed is pending forever and the
 interface excludes it from every conversation.
+
+The list stays an array of the connections the caller manages, so an app from
+before sharing reads it unchanged. The connections shared with the caller, and
+whether they may share, come from their own route, which that app never calls.
 """
 
 from __future__ import annotations
@@ -28,6 +32,9 @@ from cowork.schemas.connectors import (
     DatasourceConnectionResponse,
     DatasourceCreateRequest,
     DatasourceEditRequest,
+    DatasourceSharedResponse,
+    DatasourceSharingRequest,
+    DatasourceSharingResponse,
 )
 from cowork.services.connectors.datasource_validation import validate_and_reread
 from cowork.services.connectors.datasources import (
@@ -35,6 +42,7 @@ from cowork.services.connectors.datasources import (
     require_cloud_method_enabled,
 )
 from cowork.services.connectors.oauth import auth_proxy
+from cowork.services.skill_sharing import normalize_team_ids, normalize_user_ids
 
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
@@ -71,6 +79,42 @@ async def list_datasource_connections(request: Request) -> list[DatasourceConnec
     """List the caller's own datasource connections as masked metadata."""
     items = await auth_proxy.proxy_datasource_list(request, OAuthSettings())
     return [DatasourceConnectionResponse.model_validate(item) for item in items]
+
+
+@router.get("/shared", response_model=DatasourceSharedResponse)
+async def list_shared_datasource_connections(request: Request) -> DatasourceSharedResponse:
+    """The connections others shared with the caller, and whether the caller
+    may share: empty and null while datasource sharing is off."""
+    overview = await auth_proxy.proxy_datasource_overview(request, OAuthSettings())
+    shared = overview.get("shared_with_you")
+    sharing = overview.get("sharing")
+    return DatasourceSharedResponse.model_validate(
+        {
+            "shared_with_you": shared if isinstance(shared, list) else [],
+            "sharing": sharing if isinstance(sharing, dict) else None,
+        }
+    )
+
+
+@router.put("/{connection_id}/sharing", response_model=DatasourceSharingResponse)
+async def share_datasource_connection(
+    connection_id: int, body: DatasourceSharingRequest, request: Request
+) -> DatasourceSharingResponse:
+    """Replace who besides its managers may use the connection; auth decides who may share."""
+    try:
+        payload = {
+            "org_allowed": body.org_allowed,
+            "allowed_team_ids": list(normalize_team_ids(body.allowed_team_ids, subject="a connection")),
+            "allowed_user_ids": list(normalize_user_ids(body.allowed_user_ids, subject="a connection")),
+        }
+    except ValueError as invalid:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(invalid)) from invalid
+    if body.name is not None:
+        payload["name"] = body.name
+    if body.description is not None:
+        payload["description"] = body.description
+    result = await auth_proxy.proxy_datasource_share(connection_id, request, OAuthSettings(), payload)
+    return DatasourceSharingResponse.model_validate(result)
 
 
 @router.get("/{connection_id}", response_model=DatasourceConnectionResponse)

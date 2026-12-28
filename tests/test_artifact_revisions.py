@@ -1896,3 +1896,190 @@ def test_comment_on_viewer_capture_keeps_its_id_and_content(artifact):
     assert first["id"] not in {r["id"] for r in list_revisions(folder)}
     _refresh(folder, "# Data 3\n")
     assert revision_with_content(folder, observed["id"])["content"] == "# Data 2\n"
+
+
+@pytest.fixture
+def inline_app(tmp_path):
+    folder = tmp_path / "contacts"
+    folder.mkdir()
+    metadata = {"id": "c0ffee00", "slug": "contacts", "type": "html-app", "primary": "index.html", "display": "inline"}
+    (folder / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (folder / "index.html").write_text("<ul></ul>", encoding="utf-8")
+    artifact_id, metadata = ensure_full_id(folder, ArtifactMetadata.model_validate(metadata))
+    return folder, metadata, artifact_id
+
+
+def test_an_interrupted_first_state_save_is_finished_on_the_next_read(inline_app, monkeypatch):
+    """ENG-4684: the save that creates state.json recovers like any other."""
+    folder, metadata, artifact_id = inline_app
+    with pytest.raises(FileNotFoundError):
+        current_source(folder, metadata, artifact_id, "state.json")
+    write_manifest = revision_service._write_manifest
+
+    def fail_once(folder_arg, payload):
+        monkeypatch.setattr(revision_service, "_write_manifest", write_manifest)
+        raise OSError("simulated manifest interruption")
+
+    monkeypatch.setattr(revision_service, "_write_manifest", fail_once)
+    with pytest.raises(OSError, match="simulated manifest interruption"):
+        save_source(
+            folder, metadata, artifact_id,
+            content='{"done": true}', expected_revision_id=None,
+            rel_path="state.json", actor_id="user-1", summary="Inline state",
+        )
+
+    recovered = current_source(folder, metadata, artifact_id, "state.json")
+    assert recovered["content"] == '{"done": true}'
+    assert recovered["revision"]["summary"] == "Inline state"
+    assert not (folder / ".revisions" / "pending-source-write.json").exists()
+
+
+def test_the_turn_capture_never_takes_state_json_for_the_page(inline_app):
+    folder, metadata, artifact_id = inline_app
+    save_source(folder, metadata, artifact_id, content="{}", expected_revision_id=None, rel_path="state.json")
+    (folder / "index.html").write_text("<ul><li>Ana</li></ul>", encoding="utf-8")
+
+    captured = capture_agent_revision(folder, conversation_id="conversation-1")
+
+    assert captured["path"] == "index.html"
+    assert current_source(folder, metadata, artifact_id)["path"] == "index.html"
+
+
+def test_inline_state_saves_never_push_out_the_page_revisions(inline_app, monkeypatch):
+    """ENG-4684: a page that saves its state on every click must not prune the
+    page revisions earlier chat cards name. Stale state saves go first, and
+    the newest state save stays."""
+    folder, metadata, artifact_id = inline_app
+    monkeypatch.setattr(revision_service, "MAX_REVISIONS", 5)
+    first_page = capture_agent_revision(folder, conversation_id="conversation-1")
+    (folder / "index.html").write_text("<ul><li>Ana</li></ul>", encoding="utf-8")
+    second_page = capture_agent_revision(folder, conversation_id="conversation-1")
+
+    head = None
+    for n in range(8):
+        saved = save_source(
+            folder, metadata, artifact_id, content=json.dumps({"n": n}),
+            expected_revision_id=head, rel_path="state.json",
+        )
+        head = saved["revision"]["id"]
+
+    kept = list_revisions(folder)
+    assert len(kept) == 5
+    ids = {r["id"] for r in kept}
+    assert {first_page["id"], second_page["id"], head} <= ids
+    assert revision_with_content(folder, first_page["id"])["content"] == "<ul></ul>"
+    assert json.loads(current_source(folder, metadata, artifact_id, "state.json")["content"]) == {"n": 7}
+
+
+def test_without_state_saves_pruning_still_drops_the_oldest(inline_app, monkeypatch):
+    folder, metadata, artifact_id = inline_app
+    monkeypatch.setattr(revision_service, "MAX_REVISIONS", 3)
+    captured = []
+    for n in range(5):
+        (folder / "index.html").write_text(f"<p>{n}</p>", encoding="utf-8")
+        captured.append(capture_agent_revision(folder, conversation_id="conversation-1")["id"])
+
+    assert [r["id"] for r in list_revisions(folder)] == list(reversed(captured[-3:]))
+
+
+def test_snapshot_saves_never_push_out_the_page_revisions(inline_app, monkeypatch):
+    """ENG-4684: snapshot.json, saved on every slider move, prunes like
+    state.json: stale saves of either go first, and the newest of each stays."""
+    folder, metadata, artifact_id = inline_app
+    monkeypatch.setattr(revision_service, "MAX_REVISIONS", 5)
+    first_page = capture_agent_revision(folder, conversation_id="conversation-1")
+    (folder / "index.html").write_text("<ul><li>Ana</li></ul>", encoding="utf-8")
+    second_page = capture_agent_revision(folder, conversation_id="conversation-1")
+
+    state = save_source(
+        folder, metadata, artifact_id, content='{"s": 1}', expected_revision_id=None, rel_path="state.json",
+    )["revision"]["id"]
+    head = None
+    for n in range(8):
+        head = save_source(
+            folder, metadata, artifact_id, content=json.dumps({"controls": [], "text": str(n)}),
+            expected_revision_id=head, rel_path="snapshot.json",
+        )["revision"]["id"]
+
+    kept = {r["id"] for r in list_revisions(folder)}
+    assert len(kept) == 5
+    assert {first_page["id"], second_page["id"], state, head} <= kept
+    assert json.loads(current_source(folder, metadata, artifact_id, "snapshot.json")["content"])["text"] == "7"
+
+
+def test_the_turn_capture_never_takes_snapshot_json_for_the_page(inline_app):
+    folder, metadata, artifact_id = inline_app
+    save_source(folder, metadata, artifact_id, content="{}", expected_revision_id=None, rel_path="snapshot.json")
+    (folder / "index.html").write_text("<ul><li>Ana</li></ul>", encoding="utf-8")
+
+    assert capture_agent_revision(folder, conversation_id="conversation-1")["path"] == "index.html"
+
+
+# A primary that names no file (metadata.primary is agent-written): the source
+# opens the page the card opens, so the viewer's source, revision bar and
+# quick edits work instead of answering "Artifact source not found".
+
+
+def _fullstack_folder(tmp_path):
+    (tmp_path / "static").mkdir()
+    (tmp_path / "static" / "index.html").write_text("<html>app</html>", encoding="utf-8")
+    (tmp_path / "backend.py").write_text("def handler(*a): return {}", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_a_full_stack_app_whose_primary_names_nothing_opens_its_page(tmp_path):
+    folder = _fullstack_folder(tmp_path)
+    metadata = ArtifactMetadata.model_validate({"type": "fullstack-stateless-app", "primary": "index.html"})
+
+    target, rel = revision_service.resolve_source(folder, metadata)
+
+    assert rel == "static/index.html"
+    assert target == (folder / "static" / "index.html").resolve()
+
+
+def test_an_existing_primary_still_wins(tmp_path):
+    folder = _fullstack_folder(tmp_path)
+    (folder / "notes.html").write_text("<p>n</p>", encoding="utf-8")
+    metadata = ArtifactMetadata.model_validate({"type": "fullstack-stateless-app", "primary": "notes.html"})
+
+    _, rel = revision_service.resolve_source(folder, metadata)
+
+    assert rel == "notes.html"
+
+
+def test_a_missing_primary_prefers_the_shallowest_index_page(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "index.html").write_text("x", encoding="utf-8")
+    (tmp_path / "index.html").write_text("x", encoding="utf-8")
+    (tmp_path / "about.html").write_text("x", encoding="utf-8")
+    metadata = ArtifactMetadata.model_validate({"type": "html-app", "primary": "gone.html"})
+
+    _, rel = revision_service.resolve_source(tmp_path, metadata)
+
+    assert rel == "index.html"
+
+
+def test_a_missing_primary_without_a_page_takes_the_usual_pick(tmp_path):
+    (tmp_path / "report.md").write_text("x", encoding="utf-8")
+    metadata = ArtifactMetadata.model_validate({"type": "document", "primary": "report.html"})
+
+    _, rel = revision_service.resolve_source(tmp_path, metadata)
+
+    assert rel == "report.md"
+
+
+def test_an_explicit_missing_path_is_still_not_found(tmp_path):
+    folder = _fullstack_folder(tmp_path)
+    metadata = ArtifactMetadata.model_validate({"type": "fullstack-stateless-app", "primary": "index.html"})
+
+    with pytest.raises(FileNotFoundError):
+        revision_service.resolve_source(folder, metadata, "nope.html")
+
+
+def test_a_primary_outside_the_folder_is_still_refused(tmp_path):
+    folder = _fullstack_folder(tmp_path)
+    metadata = ArtifactMetadata.model_validate({"type": "fullstack-stateless-app", "primary": "../secret.html"})
+
+    with pytest.raises(revision_service.RevisionValidationError):
+        revision_service.resolve_source(folder, metadata)
