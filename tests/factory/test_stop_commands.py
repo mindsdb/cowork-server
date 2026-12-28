@@ -136,7 +136,8 @@ def test_ready_poll_claims_only_after_limit_resumes(desktop, factory_home):
     assert again == command
     for outcome in ("authorized", "dispatched", "stopped"):
         assert observe(desktop, again, outcome).status_code == 204
-    assert read_session_state(db_uri=uri, user_id="owner", project_id="project", session_id="held") == "stopped"
+    # The coordinator stopped, and desktop main ends its process next.
+    assert read_session_state(db_uri=uri, user_id="owner", project_id="project", session_id="held") == "stopping"
 
 
 def test_an_earlier_stops_late_receipt_confirms_it_while_a_second_one_waits_out_a_limit(desktop, factory_home):
@@ -206,7 +207,8 @@ def test_a_turn_after_a_limit_gets_the_waiting_key_at_once_only_when_another_ses
     assert (command["turn_index"], command["harness_session_id"]) == (2, "conversation")
     for outcome in ("authorized", "dispatched", "stopped"):
         assert observe(desktop, command, outcome).status_code == 204
-    assert read_session_state(db_uri=uri, user_id="owner", project_id="project", session_id="held") == "stopped"
+    # The coordinator stopped, and desktop main ends its process next.
+    assert read_session_state(db_uri=uri, user_id="owner", project_id="project", session_id="held") == "stopping"
 
 
 def test_an_agent_whose_own_turn_followed_a_limit_can_be_stopped_during_it_and_after_it(desktop, factory_home):

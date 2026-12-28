@@ -51,6 +51,7 @@ from cowork.factory.contract import (
     LAUNCH_FAILED_PATH,
     SESSION_END_PATH,
     SIDELOAD_PATH,
+    STOP_OBSERVATION_PATH,
     GoCheckRequest,
     PluginSkill,
 )
@@ -210,6 +211,16 @@ async def check(
         **({"expected_opened_seq": expected_opened_seq} if expected_opened_seq is not None else {}),
         **({"shell_effort_override": shell_effort_override} if shell_effort_override is not None else {}),
     })
+
+
+async def settle_processes(*, client: httpx.AsyncClient, batch: dict) -> None:
+    """Desktop main is done with the process of each coordinator the Stop's answer lists, so its row reads Stopped."""
+    for listed in batch.get("stopped_coordinators", []):
+        settled = await client.post(STOP_OBSERVATION_PATH, headers=DESKTOP, json={
+            "session_id": listed["session_id"], "attempt_id": listed["attempt_id"], "outcome": "process_settled",
+            "at": datetime.now(UTC).isoformat(),
+        })
+        assert settled.status_code == 204, settled.text
 
 
 async def test_a_link_at_the_images_folder_grants_nothing_and_the_go_still_answers(store, tmp_path, caplog):

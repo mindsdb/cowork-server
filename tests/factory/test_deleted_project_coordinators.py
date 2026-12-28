@@ -12,7 +12,7 @@ from cowork.db.session import get_engine
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, Grant
 from cowork.factory.contract import (
-    FACTORY_COORDINATOR_PATH, FACTORY_SIGNED_IN_HEADER, SESSION_END_PATH, STOP_READY_PATH,
+    FACTORY_COORDINATOR_PATH, FACTORY_SIGNED_IN_HEADER, SESSION_END_PATH, STOP_NOW_PATH, STOP_READY_PATH,
 )
 from cowork.factory.coverage import NOTHING_ARRIVING_AFTER
 from cowork.factory.deleted_projects import deleted_project_coordinators
@@ -149,6 +149,17 @@ async def test_a_deleted_projects_coordinator_leaves_every_list_and_its_end_is_o
     # Its records stay, and an ended coordinator stays off the list.
     assert any(row.session_id == gone.session_id for row in events_after(db_uri=store.db_uri, after=0))
     assert listed(store) & {gone.session_id, kept.session_id} == {kept.session_id}
+
+
+async def test_a_stopped_coordinator_whose_project_goes_ends_for_good_and_not_for_a_resume(window, store):
+    gone = await coordinator(window, store, project_id=store.project_id)
+    stopped = await window.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": gone.session_id})
+    assert [listed["session_id"] for listed in stopped.json()["stopped_coordinators"]] == [gone.session_id]
+    assert (await delete_project(window, store.project_id)).status_code == 204
+    batch = await ready(window)
+    assert (batch["ending_coordinators"], "stopped_coordinators" in batch) == ([gone.session_id], False)
+    await end(window, gone.session_id)
+    assert (await ready(window))["pending"] is False
 
 
 async def test_only_the_coordinators_cards_leave_the_inbox(window, store):

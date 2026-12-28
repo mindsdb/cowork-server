@@ -15,7 +15,7 @@ from cowork.factory.ask_records import ask_from_row
 from cowork.factory.claude_hook_adapter import store_hook_with_permissions
 from cowork.factory.claude_permission_asks import ClaudePermissions, HookWait
 from cowork.factory.contract import (
-    FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT,
+    FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, STOP_NOW_PATH, STOP_OBSERVATION_PATH, STOP_READY_PATH, WRAP_UP_TEXT,
 )
 from cowork.factory.coordinator_lifecycle import (
     CoordinatorChanged, _due_restarts, _open_card, current_launch, propose_replacement, reconcile_stopped_coordinators,
@@ -33,7 +33,7 @@ from tests.factory.test_hosted_tab_relaunch import (
     Agent, exited, hook_scope, relaunch, spawned, started, state_of, stop_now, worked,
 )
 from tests.factory.test_launch_go import (  # noqa: F401
-    BEARER, DESKTOP, HARNESS_VERSION, OWNER, START_HEADERS, _client, check, store,
+    BEARER, DESKTOP, HARNESS_VERSION, OWNER, START_HEADERS, _client, check, settle_processes, store,
 )
 from tests.factory.test_session_resume import write_note
 
@@ -445,6 +445,25 @@ async def test_stop_with_note_shows_restart_until_same_session_works(store):
         assert await card(client, store) is None
         reconcile_stopped_coordinators(db_uri=store.db_uri, now=first + timedelta(hours=4))
         assert await card(client, store) is None
+
+
+async def test_the_restart_card_waits_for_the_process_and_the_real_end_leaves_a_resume(store):
+    """Desktop main ends the process as a relaunch does, so its exit receipt says quitting, and then settles it."""
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        write_note(store=store, agent=agent, text="Resume here", coordinator=True)
+        stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": agent.session_id})
+        assert (state_of(store=store, session_id=agent.session_id), await card(client, store)) == ("stopping", None)
+        reconcile_stopped_coordinators(db_uri=store.db_uri)
+        assert await card(client, store) is None
+        await exited(client=client, agent=agent, quitting=True, exit_code=None)
+        assert (state_of(store=store, session_id=agent.session_id), await card(client, store)) == ("stopping", None)
+        await settle_processes(client=client, batch=stopped.json())
+        assert state_of(store=store, session_id=agent.session_id) == "stopped"
+        assert (await card(client, store))["kind"] == "coordinator_restart"
+        resumed = await relaunch(client=client, session_id=agent.session_id, intent="resume", seq=agent.launch_seq)
+        assert resumed.status_code == 200, resumed.text
+        assert state_of(store=store, session_id=agent.session_id) == "starting"
 
 
 def _closed(store, ask_id: str) -> tuple[str, str | None, str | None, datetime | None]:

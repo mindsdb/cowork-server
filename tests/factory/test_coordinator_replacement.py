@@ -110,6 +110,16 @@ async def post_review(client, body):
     return await client.post(path, headers=START_HEADERS, json=body)
 
 
+async def test_a_review_opened_while_the_old_process_ends_starts_the_replacement_after_it(window, store):
+    body = await reviewed_replacement(window, store)
+    old = (await panel(window, store))["coordinator"]
+    assert old["state"] == "stopping"
+    agent = Agent(session_id=old["session_id"], launch_seq=old["launch_seq"], conversation="")
+    await exited(client=window, agent=agent, quitting=True)
+    opened = await post_review(window, body)
+    assert opened.status_code == 200, opened.text
+
+
 async def reserve(client, store, body, *, codex=False, trust_step=False):
     opened = await post_review(client, body)
     assert opened.status_code == 200, opened.text

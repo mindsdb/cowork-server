@@ -64,7 +64,7 @@ from tests.factory.test_factory_mcp import kept_versions, library_call
 from tests.factory.test_launch_go import (  # noqa: F401
     DESKTOP, HARNESS_VERSION, OWNER, PICK, REPOSITORY_FACTS_LINE, START_HEADERS, WINDOW, Store, _client, _start_request,
     _your_start_work, assert_inline_builtin, check, launches_of, plant_memory, plant_repository_facts, recorded_go, refused_skill,
-    start_work_frame, store,
+    settle_processes, start_work_frame, store,
 )
 
 PID = 4242
@@ -546,6 +546,7 @@ async def test_a_restore_withdraws_the_asks_the_crashed_process_left_open(store)
 async def stop_now(*, client: httpx.AsyncClient, agent: Agent) -> None:
     stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": agent.session_id})
     assert stopped.status_code == 200, stopped.text
+    await settle_processes(client=client, batch=stopped.json())
 
 
 async def test_a_stopped_agent_is_not_restored_and_its_resume_takes_it_out_of_stopped(store):

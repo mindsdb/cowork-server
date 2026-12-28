@@ -11,6 +11,7 @@ from sqlmodel import Session, col, select
 from cowork.factory import session_wrap_up, work_item_cleanup_stops, work_item_close_ends
 from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
 from cowork.factory.deleted_projects import deleted_project_coordinators
+from cowork.factory.dialect import on_postgresql
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
     STREAM_SOURCES,
@@ -25,7 +26,13 @@ from cowork.factory.events import (
 )
 from cowork.factory.lifecycle_contracts import StopCapability
 from cowork.factory.lifecycle_receipt import read_receipt
-from cowork.factory.models import AskRow, FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.models import (
+    STOPPED_COORDINATOR,
+    STOPPED_COORDINATOR_POSTGRESQL,
+    AskRow,
+    FactorySessionRow,
+    FactoryWorkItemRow,
+)
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction, launch_for_sequence
 from cowork.factory.session_state import SessionProjection
@@ -111,6 +118,16 @@ class StopWatch(StopCommand):
     force_offered: bool
 
 
+class StoppedCoordinator(BaseModel):
+    """A Claude Code coordinator that stopped while its process runs. Desktop main ends the process and reports
+    ``process_settled`` for ``attempt_id``. cowork's src/main/factory/agent-stop.ts reads these fields; change both
+    sides together."""
+
+    session_id: SessionId
+    attempt_id: AttemptId
+    launch_seq: int
+
+
 class StopBatch(BaseModel):
     commands: list[StopCommand]
     pending: bool
@@ -122,6 +139,9 @@ class StopBatch(BaseModel):
     #: (``work_item_close_ends``).
     ending_agents: list[work_item_close_ends.ClosingAgent] = Field(
         default_factory=list, exclude_if=lambda agents: not agents,
+    )
+    stopped_coordinators: list[StoppedCoordinator] = Field(
+        default_factory=list, exclude_if=lambda coordinators: not coordinators,
     )
     #: The session ids of deleted projects' coordinators that haven't ended: desktop main ends each one through End
     #: agent's path (``deleted_projects``). Not entries of ``ending_agents``, whose every entry names a work item.
@@ -142,12 +162,14 @@ class InvalidObservation(Exception):
 
 _PHASE = col(FactorySessionRow.projection)["stop_attempt"]["phase"].as_string()
 _STATE = col(FactorySessionRow.projection)["state"].as_string()
+_ENDING_PROCESS = col(FactorySessionRow.projection)["ending_process"]["attempt_id"].as_string().is_not(None)
 _ELIGIBLE = ("working", "needs_you", "limit_reached", "waiting_outside", "idle")
 _UNAUTHORIZED = ("claimed", "force_claimed")
 _WATCHABLE = ("dispatched", "force_offered", "forced")
 # A wrap-up waiting for its turn's end, or for work outside its turn, keeps desktop main's ready poll going.
 _PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORIZED, "awaiting_turn_end", "pending_outside")
-# Only a reservation that has never authorized a write can expire safely.
+# Only a reservation that has never authorized a write can expire safely. A coordinator's process that desktop main
+# hasn't settled in this time, such as one with a dialog open in its terminal, keeps running and its row reads Stopped.
 _CLAIM_TIMEOUT = timedelta(minutes=1)
 
 
@@ -164,6 +186,42 @@ def _expired(row: SessionProjection, at: datetime) -> bool:
     attempt = row.stop_attempt
     return (attempt is not None and attempt.phase in _UNAUTHORIZED
             and at - (attempt.phase_at or attempt.requested_at) >= _CLAIM_TIMEOUT)
+
+
+def _end_expired(row: SessionProjection, at: datetime) -> bool:
+    return row.ending_process is not None and at - row.ending_process.since >= _CLAIM_TIMEOUT
+
+
+def _stopped_coordinators(session: Session, owner: str, *, ended_for_good: list[str]) -> list[StoppedCoordinator]:
+    """The owner's coordinators whose process desktop main ends for a Resume. Those in ``ended_for_good`` go through
+    End agent's path instead."""
+    records = session.exec(select(FactorySessionRow).where(FactorySessionRow.user_id == owner, _ENDING_PROCESS)
+                           .order_by(FactorySessionRow.session_id))
+    rows = [SessionProjection.model_validate(record.projection) for record in records]
+    return [StoppedCoordinator(session_id=row.session_id, attempt_id=row.ending_process.attempt_id,
+                               launch_seq=row.launch_seq) for row in rows if row.session_id not in ended_for_good]
+
+
+def _expired_ends(session: Session, at: datetime) -> list[tuple[FactorySessionRow, SessionProjection]]:
+    # The candidate clause repeats the partial index's own text, so each database's planner can use the index.
+    candidate = STOPPED_COORDINATOR_POSTGRESQL if on_postgresql(session) else STOPPED_COORDINATOR
+    records = session.exec(select(FactorySessionRow).where(candidate, _ENDING_PROCESS))
+    rows = [(record, SessionProjection.model_validate(record.projection)) for record in records]
+    return [(record, row) for record, row in rows if _end_expired(row, at)]
+
+
+def settle_expired_ends(*, db_uri: str, now: datetime) -> None:
+    """Let every owner's stopped coordinator read Stopped once desktop main hasn't settled its process within the limit.
+    The sidecar's own loop calls this (``coordinator_lifecycle.watch_coordinators``), so the limit needs no ready
+    poll, and a poll that comes late still hands the process over."""
+    with read_transaction(db_uri=db_uri) as reader:
+        if not _expired_ends(reader, now):
+            return
+    with write_transaction(db_uri=db_uri) as session:
+        for record, row in _expired_ends(session, now):
+            _append(session, record, StopUpdatedData(attempt_id=row.ending_process.attempt_id, outcome="process_settled"),
+                    deferred=True, at=now)
+    notifier_for(db_uri=db_uri).publish()
 
 
 def _claimable(row: SessionProjection, at: datetime) -> bool:
@@ -204,8 +262,10 @@ def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_o
     ending, ends_later = work_item_close_ends.ending_agents(session=session, owner=owner, at=datetime.now(UTC))
     coordinators = [row.session_id for row in deleted_project_coordinators(session=session, owner=owner)
                     if row.projection["state"] != "done"]
-    return StopBatch(commands=commands, pending=pending or retiring or bool(ending) or ends_later or bool(coordinators),
-                     watches=watches, cleanup_holders=holders, ending_agents=ending, ending_coordinators=coordinators)
+    stopped = _stopped_coordinators(session, owner, ended_for_good=coordinators)
+    return StopBatch(commands=commands, pending=pending or retiring or ends_later or bool(ending or coordinators or stopped),
+                     watches=watches, cleanup_holders=holders, ending_agents=ending, ending_coordinators=coordinators,
+                     stopped_coordinators=stopped)
 
 
 def _append(session: Session, record: FactorySessionRow, data: StopRequestedData | StopUpdatedData | StoppedData,
@@ -387,7 +447,23 @@ def observe_sidecar_delivery(*, db_uri: str, owner: str, command: StopCommand,
     return True
 
 
+def _settle_process(*, db_uri: str, owner: str, observation: StopObservation) -> None:
+    """Record that desktop main is done with a stopped coordinator's process, so its row reads Stopped."""
+    with write_transaction(db_uri=db_uri) as session:
+        record = session.get(FactorySessionRow, observation.session_id)
+        if record is None or record.user_id != owner:
+            raise NoSuchAgent
+        ending = SessionProjection.model_validate(record.projection).ending_process
+        if ending is None or ending.attempt_id != observation.attempt_id:
+            raise StaleObservation
+        _append(session, record, StopUpdatedData(attempt_id=ending.attempt_id, outcome="process_settled"),
+                at=max(observation.at, ending.since))
+    notifier_for(db_uri=db_uri).publish()
+
+
 def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> None:
+    if observation.outcome == "process_settled":
+        return _settle_process(db_uri=db_uri, owner=owner, observation=observation)
     with write_transaction(db_uri=db_uri) as session:
         record = session.get(FactorySessionRow, observation.session_id)
         if record is None or record.user_id != owner:

@@ -11,7 +11,7 @@ from cowork.capability_tokens import SessionScope
 from cowork.factory import events as ev
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_PATH, HOSTED_TABS_RESTORABLE_PATH, SESSION_END_PATH, SESSION_RESUME_CONFIRM_PATH, SESSION_RESUME_MISSING_TRANSCRIPT_PATH, SESSION_RESUME_PATH,
-    SESSION_RESUME_RECEIPT_PATH, SESSION_RESUME_SIGNAL_PATH,
+    SESSION_RESUME_RECEIPT_PATH, SESSION_RESUME_SIGNAL_PATH, STOP_NOW_PATH,
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
@@ -27,7 +27,7 @@ from tests.factory.test_hosted_tab_relaunch import (
     Agent, exited, hook_scope, launched, relaunch, spawned, started, state_of, stop_now, worked,
 )
 from tests.factory.test_launch_go import (
-    BEARER, DESKTOP, OWNER, START_HEADERS, WINDOW, _client, check, store,  # noqa: F401
+    BEARER, DESKTOP, OWNER, START_HEADERS, WINDOW, _client, check, settle_processes, store,  # noqa: F401
 )
 from tests.factory.test_project_notes_write_read import hooks
 
@@ -360,7 +360,9 @@ async def test_a_stopped_then_ended_coordinator_is_the_projects_candidate(store)
         await stop_now(client=client, agent=agent)
         running = (await preview(client=client, session_id=agent.session_id)).json()
         assert running["coordinator"] is None
-        await stop_now(client=client, agent=coord)
+        stopping = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": session_id})
+        assert (await preview(client=client, session_id=agent.session_id)).json()["coordinator"] is None
+        await settle_processes(client=client, batch=stopping.json())
         pair = (await preview(client=client, session_id=agent.session_id)).json()
         assert (pair["coordinator"]["session_id"], pair["coordinator"]["state"], pair["coordinator"]["note"]["markdown"]) == (
             session_id, "stopped", "My coordinator note",
