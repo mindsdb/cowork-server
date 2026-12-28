@@ -1,4 +1,4 @@
-"""The `cowork-product` and `inline-pages` skills come from this server on desktop, in cloud turns and in direct answers."""
+"""Cowork's own skills come from this server on desktop, in cloud turns and in direct answers."""
 
 import re
 from pathlib import Path
@@ -15,10 +15,14 @@ from anton.core.tools.recall_skill import handle_recall_skill
 from cowork.handlers import direct_answer
 from cowork.handlers.responses import remote_turn_skills
 from cowork.harnesses.anton_harness.harness import HOST_SKILLS_DIR
-from cowork.host_skills import INLINE_PAGES_SKILL, PRODUCT_SKILL, product_facts, with_host_skills
+from cowork.host_skills import DASHBOARD_SKILL, INLINE_PAGES_SKILL, PRODUCT_SKILL, product_facts, with_host_skills
 from cowork.schemas.turn_skills import TurnSkillEntry, turn_skills_wire
 from cowork.turnqueue.producer import _request_wire_size, _shed_skills
 from tests._turns import built_turn
+
+
+# Cowork's skills for a page written by hand, in the order a cloud turn sends them.
+PAGE_SKILLS = [DASHBOARD_SKILL, INLINE_PAGES_SKILL]
 
 
 @pytest.fixture()
@@ -33,40 +37,43 @@ def _skill(text: str) -> TurnSkillEntry:
     return TurnSkillEntry(files={"SKILL.md": f"---\nname: x\ndescription: d\n---\n{text}"})
 
 
-async def test_a_turn_on_this_server_recalls_both(anton_without_skills, tmp_path, monkeypatch):
+async def test_a_turn_on_this_server_recalls_them_all(anton_without_skills, tmp_path, monkeypatch):
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None) as turn:
         settings = turn.config.settings
         store = SkillStore(root=settings.skills_root, extra_roots=settings.skills_extra_roots)
-        skill, inline = store.load(PRODUCT_SKILL), store.load(INLINE_PAGES_SKILL)
+        skill, pages = store.load(PRODUCT_SKILL), [store.load(slug) for slug in PAGE_SKILLS]
     assert skill is not None and skill.label == PRODUCT_SKILL
     assert skill.declarative_md.strip() == product_facts()
-    assert inline is not None and inline.label == INLINE_PAGES_SKILL and inline.provenance == "host"
+    assert [(page.label, page.provenance) for page in pages] == [(slug, "host") for slug in PAGE_SKILLS]
 
 
 def test_a_cloud_turn_recalls_the_product_skill_and_never_a_persons_own(anton_without_skills):
     block = with_host_skills({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
-    assert list(block) == [PRODUCT_SKILL, INLINE_PAGES_SKILL, "notes"]
+    assert list(block) == [PRODUCT_SKILL, *PAGE_SKILLS, "notes"]
     skill = SkillStore(root=_stage_skills(block)).load(PRODUCT_SKILL)
     assert skill.label == PRODUCT_SKILL and skill.declarative_md.strip() == product_facts()
 
 
-def test_a_cloud_turn_recalls_inline_pages(anton_without_skills):
-    skill = SkillStore(root=_stage_skills(with_host_skills({}))).load(INLINE_PAGES_SKILL)
-    assert skill.label == INLINE_PAGES_SKILL and "INLINE AND WIDGET" in skill.declarative_md
+@pytest.mark.parametrize("slug, text", [(DASHBOARD_SKILL, "HOST CONTRACT"), (INLINE_PAGES_SKILL, "INLINE AND WIDGET")])
+def test_a_cloud_turn_recalls_the_page_skills(anton_without_skills, slug, text):
+    skill = SkillStore(root=_stage_skills(with_host_skills({}))).load(slug)
+    assert skill.label == slug and text in skill.declarative_md
 
 
-def test_a_persons_own_inline_pages_wins_on_this_server(tmp_path):
-    own = tmp_path / "skills" / INLINE_PAGES_SKILL
+@pytest.mark.parametrize("slug", PAGE_SKILLS)
+def test_a_persons_own_page_skill_wins_on_this_server(tmp_path, slug):
+    own = tmp_path / "skills" / slug
     own.mkdir(parents=True)
     (own / "SKILL.md").write_text(_skill("Mine.").files["SKILL.md"], encoding="utf-8")
     store = SkillStore(root=own.parent, extra_roots=[HOST_SKILLS_DIR])
-    assert store.load(INLINE_PAGES_SKILL).declarative_md.strip() == "Mine."
+    assert store.load(slug).declarative_md.strip() == "Mine."
 
 
-def test_a_persons_own_inline_pages_wins_in_a_cloud_turn(anton_without_skills):
-    block = with_host_skills({"alpha": _skill("a"), INLINE_PAGES_SKILL: _skill("Mine.")})
-    assert list(block) == [PRODUCT_SKILL, "alpha", INLINE_PAGES_SKILL]
-    assert SkillStore(root=_stage_skills(block)).load(INLINE_PAGES_SKILL).declarative_md.strip() == "Mine."
+@pytest.mark.parametrize("slug", PAGE_SKILLS)
+def test_a_persons_own_page_skill_wins_in_a_cloud_turn(anton_without_skills, slug):
+    block = with_host_skills({"alpha": _skill("a"), slug: _skill("Mine.")})
+    assert list(block) == [PRODUCT_SKILL, *(s for s in PAGE_SKILLS if s != slug), "alpha", slug]
+    assert SkillStore(root=_stage_skills(block)).load(slug).declarative_md.strip() == "Mine."
 
 
 @pytest.mark.parametrize("inline_visuals", [True, False])
@@ -78,18 +85,20 @@ async def test_inline_pages_is_recalled_only_where_the_chat_shows_them(anton_wit
     assert ("INLINE AND WIDGET" in text) is inline_visuals
 
 
-def test_a_cloud_turn_whose_skills_cant_be_read_still_has_both():
+def test_a_cloud_turn_whose_skills_cant_be_read_still_has_them():
     # No session at all: reading the conversation raises.
-    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL, INLINE_PAGES_SKILL]
+    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL, *PAGE_SKILLS]
 
 
 def test_an_oversized_request_drops_them_after_the_other_on_demand_skills():
     params = {"skills": turn_skills_wire(with_host_skills({"alpha": _skill("a"), "beta": _skill("b")}))}
     full = _request_wire_size(params)
     size = _shed_skills(params, size=full, budget=full - 1, always_on=False)
-    assert list(params["skills"]) == [PRODUCT_SKILL, INLINE_PAGES_SKILL, "alpha"] and size == _request_wire_size(params)
+    assert list(params["skills"]) == [PRODUCT_SKILL, *PAGE_SKILLS, "alpha"] and size == _request_wire_size(params)
+    size = _shed_skills(params, size=size, budget=size - 1, always_on=False)
+    assert list(params["skills"]) == [PRODUCT_SKILL, *PAGE_SKILLS]
     _shed_skills(params, size=size, budget=size - 1, always_on=False)
-    assert list(params["skills"]) == [PRODUCT_SKILL, INLINE_PAGES_SKILL]
+    assert list(params["skills"]) == [PRODUCT_SKILL, DASHBOARD_SKILL]
 
 
 def test_a_direct_answer_carries_it(anton_without_skills):
