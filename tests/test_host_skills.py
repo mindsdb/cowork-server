@@ -11,7 +11,7 @@ from anton.core.memory.skills import SkillStore
 
 from cowork.handlers import direct_answer
 from cowork.handlers.responses import remote_turn_skills
-from cowork.product_skill import PRODUCT_SKILL, product_facts, with_product_skill
+from cowork.host_skills import PRODUCT_SKILL, product_facts, with_host_skills
 from cowork.schemas.turn_skills import TurnSkillEntry, turn_skills_wire
 from cowork.turnqueue.producer import _request_wire_size, _shed_skills
 from tests._turns import built_turn
@@ -39,7 +39,7 @@ async def test_a_turn_on_this_server_recalls_it(anton_without_skills, tmp_path, 
 
 
 def test_a_cloud_turn_recalls_it_and_never_a_persons_own(anton_without_skills):
-    block = with_product_skill({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
+    block = with_host_skills({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
     assert list(block) == [PRODUCT_SKILL, "notes"]
     skill = SkillStore(root=_stage_skills(block)).load(PRODUCT_SKILL)
     assert skill.label == PRODUCT_SKILL and skill.declarative_md.strip() == product_facts()
@@ -51,7 +51,7 @@ def test_a_cloud_turn_whose_skills_cant_be_read_still_has_it():
 
 
 def test_an_oversized_request_drops_it_after_the_other_on_demand_skills():
-    params = {"skills": turn_skills_wire(with_product_skill({"alpha": _skill("a"), "beta": _skill("b")}))}
+    params = {"skills": turn_skills_wire(with_host_skills({"alpha": _skill("a"), "beta": _skill("b")}))}
     full = _request_wire_size(params)
     size = _shed_skills(params, size=full, budget=full - 1, always_on=False)
     assert list(params["skills"]) == [PRODUCT_SKILL, "alpha"] and size == _request_wire_size(params)

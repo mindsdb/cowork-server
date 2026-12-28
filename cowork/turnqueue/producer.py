@@ -198,7 +198,7 @@ def _shed_skills(params: dict, *, size: int, budget: int, always_on: bool) -> in
     """Drop the skills block's on-demand skills (or, with ``always_on``, its
     always-on ones) one at a time from the end of the block until the request
     fits; the request's size after. The block holds Cowork's product skill
-    first (cowork.product_skill), so it goes last of the on-demand ones, then
+    first (cowork.host_skills), so it goes last of the on-demand ones, then
     the always-on skills, the ones shared with everyone before the team ones, then the
     on-demand ones by slug (cowork.services.skills.build_turn_skills), so the
     on-demand skills go in reverse slug order, and the always-on ones team
