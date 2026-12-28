@@ -518,8 +518,9 @@ def asks(world: World) -> list[AskRow]:
 
 
 async def opened(world: World, *, count: int = 1, call: asyncio.Task | None = None) -> AskRow | None:
-    """The newest open ask, once ``count`` asks are open, or None when ``call`` ends first."""
-    async with asyncio.timeout(5):
+    """The newest open ask, once ``count`` asks are open, or None when ``call`` ends first. It returns as soon as the
+    ask opens; the 30 s cap only bounds a failure, since a call's checks can pass 5 s on a loaded runner."""
+    async with asyncio.timeout(30):
         while True:
             rows = [row for row in await asyncio.to_thread(asks, world) if row.state == "open"]
             if len(rows) == count:

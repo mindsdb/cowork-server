@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import sys
 import threading
 from contextlib import asynccontextmanager, contextmanager, suppress
 from unittest.mock import patch
@@ -190,6 +191,10 @@ def _configured(*, home, monkeypatch, initial=()):
     return watcher
 
 
+# `library_watcher.watch` is chosen at import, so on a Mac this test would run the macOS helper with
+# one watch per folder, a mix the desktop never runs. That helper reports the beside page's new
+# findings/ folder as added, which marks it replaced too. test_library_own_folder_watcher.py covers macOS.
+@pytest.mark.skipif(sys.platform == "darwin", reason="checks the Linux and Windows watch mode")
 def test_a_page_folder_gone_before_the_subscription_keeps_every_watch_and_rechecks_only_new_pages(
     watched_home, monkeypatch,
 ):

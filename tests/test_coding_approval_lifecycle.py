@@ -79,6 +79,11 @@ def make_task(
         CREDS, engine.id, "fake-model",
     )
     task = wait_for_status(service, task.id, SessionStatus.completed)
+    # The turn reads completed before its thread lets go of the task in
+    # ``service._running``. A test that patches ``_running`` could otherwise
+    # save the finishing turn and put it back, leaving the task busy for good.
+    wait_for_turn_thread(task.id)
+    assert task.id not in service._running
     return service, engine, task
 
 
