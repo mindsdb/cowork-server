@@ -12,10 +12,12 @@ those runs through ``contextvars.copy_context().run``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.common.settings.user_settings import bind_settings_scope
+from cowork.common.settings.user_settings import bind_settings_scope, use_settings_scope
 from cowork.db.scoped import LOCAL_SCOPE, MissingTenantScopeError, TenantScope
 
 logger = logging.getLogger(__name__)
@@ -36,9 +38,20 @@ def bind_caller(scope: TenantScope) -> None:
     bind_settings_scope(scope)
 
 
+@contextmanager
+def working_as(scope: TenantScope) -> Iterator[None]:
+    """``bind_caller`` for the block alone, for a task of the server's own that no request started."""
+    token = _caller.set(scope)
+    try:
+        with use_settings_scope(scope):
+            yield
+    finally:
+        _caller.reset(token)
+
+
 def bound_caller() -> TenantScope | None:
-    """The caller the gate let into the Factory in org mode. None on the desktop, and in org mode outside a Factory
-    request, such as in a chat's turn."""
+    """The caller the gate let into the Factory in org mode, or the one a task of the server's own works as. None on
+    the desktop, and in org mode anywhere else, such as in a chat's turn."""
     return _caller.get()
 
 

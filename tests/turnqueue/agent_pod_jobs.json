@@ -1,0 +1,643 @@
+{
+ "about": "The jobs that start and stop an agent's pod and delete its branch volume, and their answers. The sender and the controller each keep this file, byte for byte the same, and check it with their own models. Change both together. The controller deploys first.",
+ "jobs": {
+  "start": {
+   "op": "start",
+   "conversation_id": "1a000000-0000-4000-8000-00000000000a",
+   "correlation_id": "7a000000-0000-4000-8000-00000000000a",
+   "reply_stream": "scratchpad:reply:1a000000-0000-4000-8000-00000000000a",
+   "organization_id": "2a000000-0000-4000-8000-00000000000a",
+   "user_id": "3a000000-0000-4000-8000-00000000000a",
+   "project_id": "4a000000-0000-4000-8000-00000000000a",
+   "deadline_ms": null,
+   "params": {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "notes-3f9a1c2b",
+      "mount_path": "/Users/ana/notes"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   }
+  },
+  "start_without_a_volume": {
+   "op": "start",
+   "conversation_id": "1a000000-0000-4000-8000-00000000000a",
+   "correlation_id": "7a000000-0000-4000-8000-00000000000a",
+   "reply_stream": "scratchpad:reply:1a000000-0000-4000-8000-00000000000a",
+   "organization_id": "2a000000-0000-4000-8000-00000000000a",
+   "user_id": "3a000000-0000-4000-8000-00000000000a",
+   "project_id": "4a000000-0000-4000-8000-00000000000a",
+   "deadline_ms": null,
+   "params": {
+    "pod_kind": "cli",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": []
+   }
+  },
+  "stop": {
+   "op": "stop",
+   "conversation_id": "1a000000-0000-4000-8000-00000000000a",
+   "correlation_id": "7a000000-0000-4000-8000-00000000000a",
+   "reply_stream": "scratchpad:reply:1a000000-0000-4000-8000-00000000000a",
+   "organization_id": "2a000000-0000-4000-8000-00000000000a",
+   "user_id": "3a000000-0000-4000-8000-00000000000a",
+   "project_id": "4a000000-0000-4000-8000-00000000000a",
+   "deadline_ms": null,
+   "params": {
+    "volume_name": "bv-0123456789012345678901234567890123456789"
+   }
+  },
+  "stop_whatever_it_mounts": {
+   "op": "stop",
+   "conversation_id": "1a000000-0000-4000-8000-00000000000a",
+   "correlation_id": "7a000000-0000-4000-8000-00000000000a",
+   "reply_stream": "scratchpad:reply:1a000000-0000-4000-8000-00000000000a",
+   "organization_id": "2a000000-0000-4000-8000-00000000000a",
+   "user_id": "3a000000-0000-4000-8000-00000000000a",
+   "project_id": "4a000000-0000-4000-8000-00000000000a",
+   "deadline_ms": null,
+   "params": {}
+  },
+  "delete_volume": {
+   "op": "delete_volume",
+   "conversation_id": "6a000000-0000-4000-8000-00000000000a",
+   "correlation_id": "7a000000-0000-4000-8000-00000000000a",
+   "reply_stream": "scratchpad:reply:6a000000-0000-4000-8000-00000000000a",
+   "organization_id": "2a000000-0000-4000-8000-00000000000a",
+   "user_id": "3a000000-0000-4000-8000-00000000000a",
+   "project_id": "4a000000-0000-4000-8000-00000000000a",
+   "deadline_ms": null,
+   "params": {
+    "name": "bv-0123456789012345678901234567890123456789",
+    "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+    "branch": "feat/eng-1"
+   }
+  }
+ },
+ "refused_params": {
+  "start": [
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "notes-3f9a1c2b",
+      "mount_path": "/Users/ana/notes"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    },
+    "unknown": 1
+   },
+   {
+    "pod_kind": "live",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "notes-3f9a1c2b",
+      "mount_path": "/Users/ana/notes"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "latest",
+    "extra_folders": [
+     {
+      "name": "notes-3f9a1c2b",
+      "mount_path": "/Users/ana/notes"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "notes-3f9a1c2b",
+      "mount_path": "/Users/ana/notes"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1"
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "notes-3f9a1c2b",
+      "mount_path": "/Users/ana/notes"
+     }
+    ],
+    "branch_volume": {
+     "name": "2a000000-0000-4000-8000-00000000000a",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "notes-3f9a1c2b",
+      "mount_path": "/Users/ana/notes"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "a\nb",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "a/b",
+      "mount_path": "/Users/ana/n"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "..",
+      "mount_path": "/Users/ana/n"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "",
+      "mount_path": "/Users/ana/n"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "mount_path": "/Users/ana/n"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "/home/agent/n"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "/branch/n"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "/Users"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "/Users/../etc/n"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "/Users/ana/"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "//Users/ana"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "Users/ana/n"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "/Users/ana/a:b"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "n",
+      "mount_path": "/Users/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "same",
+      "mount_path": "/Users/ana/a"
+     },
+     {
+      "name": "same",
+      "mount_path": "/Users/ana/b"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "a",
+      "mount_path": "/Users/ana/n"
+     },
+     {
+      "name": "b",
+      "mount_path": "/Users/ana/n/sub"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "a",
+      "mount_path": "/Users/ana/n"
+     },
+     {
+      "name": "b",
+      "mount_path": "/Users/ana/n-old"
+     },
+     {
+      "name": "c",
+      "mount_path": "/Users/ana/n/sub"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   },
+   {
+    "pod_kind": "runtime",
+    "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+    "extra_folders": [
+     {
+      "name": "f0",
+      "mount_path": "/Users/ana/f0"
+     },
+     {
+      "name": "f1",
+      "mount_path": "/Users/ana/f1"
+     },
+     {
+      "name": "f2",
+      "mount_path": "/Users/ana/f2"
+     },
+     {
+      "name": "f3",
+      "mount_path": "/Users/ana/f3"
+     },
+     {
+      "name": "f4",
+      "mount_path": "/Users/ana/f4"
+     },
+     {
+      "name": "f5",
+      "mount_path": "/Users/ana/f5"
+     },
+     {
+      "name": "f6",
+      "mount_path": "/Users/ana/f6"
+     },
+     {
+      "name": "f7",
+      "mount_path": "/Users/ana/f7"
+     },
+     {
+      "name": "f8",
+      "mount_path": "/Users/ana/f8"
+     },
+     {
+      "name": "f9",
+      "mount_path": "/Users/ana/f9"
+     },
+     {
+      "name": "f10",
+      "mount_path": "/Users/ana/f10"
+     },
+     {
+      "name": "f11",
+      "mount_path": "/Users/ana/f11"
+     },
+     {
+      "name": "f12",
+      "mount_path": "/Users/ana/f12"
+     },
+     {
+      "name": "f13",
+      "mount_path": "/Users/ana/f13"
+     },
+     {
+      "name": "f14",
+      "mount_path": "/Users/ana/f14"
+     },
+     {
+      "name": "f15",
+      "mount_path": "/Users/ana/f15"
+     },
+     {
+      "name": "f16",
+      "mount_path": "/Users/ana/f16"
+     }
+    ],
+    "branch_volume": {
+     "name": "bv-0123456789012345678901234567890123456789",
+     "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+     "branch": "feat/eng-1",
+     "may_create": true
+    }
+   }
+  ],
+  "stop": [
+   {
+    "volume_name": "2a000000-0000-4000-8000-00000000000a"
+   },
+   {
+    "volume_name": null
+   },
+   {
+    "volume_name": "bv-0123456789012345678901234567890123456789",
+    "unknown": 1
+   },
+   {
+    "unknown": 1
+   }
+  ],
+  "delete_volume": [
+   {
+    "name": "2a000000-0000-4000-8000-00000000000a",
+    "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+    "branch": "feat/eng-1"
+   },
+   {
+    "name": "bv-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+    "branch": "feat/eng-1"
+   },
+   {
+    "name": "bv-0123456789012345678901234567890123456789",
+    "work_item_id": "5A000000-0000-4000-8000-00000000000A",
+    "branch": "feat/eng-1"
+   },
+   {
+    "name": "bv-0123456789012345678901234567890123456789",
+    "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+    "branch": ""
+   },
+   {
+    "name": "bv-0123456789012345678901234567890123456789",
+    "work_item_id": "5a000000-0000-4000-8000-00000000000a",
+    "branch": "feat/eng-1",
+    "may_create": true
+   },
+   {
+    "name": "bv-0123456789012345678901234567890123456789"
+   }
+  ]
+ },
+ "answers": {
+  "start": {
+   "stdout": "",
+   "stderr": "",
+   "error": null,
+   "logs": "",
+   "result": "created",
+   "pod_name": "sp-agent-1",
+   "pod_kind": "runtime",
+   "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+   "branch_volume": {
+    "name": "bv-0123456789012345678901234567890123456789",
+    "result": "created",
+    "zone": "us-east-1a"
+   }
+  },
+  "start_without_a_volume": {
+   "stdout": "",
+   "stderr": "",
+   "error": null,
+   "logs": "",
+   "result": "reused",
+   "pod_name": "sp-agent-1",
+   "pod_kind": "cli",
+   "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+   "branch_volume": null
+  },
+  "stop": {
+   "stdout": "",
+   "stderr": "",
+   "error": null,
+   "logs": "",
+   "pod_deleted": true
+  },
+  "delete_volume": {
+   "stdout": "",
+   "stderr": "",
+   "error": null,
+   "logs": "",
+   "volume_deleted": true
+  }
+ },
+ "failure": {
+  "error": "branch volume is gone",
+  "reason": "volume_missing"
+ },
+ "reasons": [
+  "invalid_params",
+  "identity_mismatch",
+  "timeout",
+  "api_error",
+  "volume_missing",
+  "volume_unusable",
+  "volume_held",
+  "in_use"
+ ],
+ "answered_within_seconds": {
+  "start": 200,
+  "delete_volume": 180
+ }
+}

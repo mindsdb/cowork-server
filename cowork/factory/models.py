@@ -1018,6 +1018,64 @@ class FactoryBranchLease(FactoryModel, table=True):
     confirmed: bool = False
 
 
+class FactoryBranchVolume(FactoryModel, table=True):
+    """The cloud volume that holds every repository of one work item's branch, and the agent that has it
+    (``cowork.factory.branch_volumes``). Only org mode writes one.
+
+    It has no foreign key to its work item. A cascade would delete the only record of a volume that still exists, so
+    nothing would ever delete the volume.
+    """
+
+    __tablename__ = "factory_branch_volumes"
+    __table_args__ = (
+        sa.UniqueConstraint("work_item_id", "branch", "generation"),
+        sa.Index("ux_factory_branch_volumes_kept", "work_item_id", "branch", unique=True,
+                 sqlite_where=sa.text("state = 'kept'"), postgresql_where=sa.text("state = 'kept'")),
+        sa.CheckConstraint("state IN ('kept', 'deleting', 'deleted')", name="ck_factory_branch_volume_state"),
+        sa.CheckConstraint(
+            "(handoff_phase IS NULL AND handoff_started_at IS NULL) OR "
+            "(handoff_phase IS NOT NULL AND handoff_phase IN ('stopping', 'starting') AND handoff_started_at IS NOT NULL)",
+            name="ck_factory_branch_volume_handoff",
+        ),
+    )
+
+    #: A UUID, which names the queue of the volume's delete jobs.
+    id: str = Field(primary_key=True)
+    #: The work item's author. Only this person's agents mount the volume.
+    owner_user_id: str
+    project_id: str
+    work_item_id: str
+    branch: str
+    #: Counts up from 1 for one branch. It is part of ``name``, so a late delete never hits a newer volume.
+    generation: int
+    #: The volume's name (``branch_volumes.volume_name``), made once and never computed again.
+    name: str
+    #: Moves one way: ``kept``, ``deleting``, ``deleted``.
+    state: str
+    #: When a pod first started on the volume. Until then a start may create the volume.
+    first_started_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: The zone the volume's disk is in, when the first start said so.
+    zone: str | None = None
+    #: The ids of the last pod that may mount the volume. A stop needs exactly these.
+    holder_agent_id: str | None = None
+    holder_organization_id: str | None = None
+    holder_user_id: str | None = None
+    holder_project_id: str | None = None
+    #: The ids of the pod that waits for the holder's to stop.
+    incoming_agent_id: str | None = None
+    incoming_organization_id: str | None = None
+    incoming_user_id: str | None = None
+    incoming_project_id: str | None = None
+    #: ``stopping`` while the holder's pod stops, then ``starting`` while the new holder's starts.
+    handoff_phase: str | None = None
+    #: When ``handoff_phase`` began, so a hand-off whose server died can be found.
+    handoff_started_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    #: When a closed work item's volume may go.
+    delete_after: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    created_at: datetime = Field(sa_type=UTCDateTime)
+    updated_at: datetime = Field(sa_type=UTCDateTime)
+
+
 class FactoryWorkItemPrompt(FactoryModel, table=True):
     """The original prompt saved by a launch, with one receipt per member and launch."""
 

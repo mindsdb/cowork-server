@@ -708,8 +708,11 @@ class WorkspaceRemovalQueue(Protocol):
 class WorkspaceManager:
     def __init__(
         self, root: Path, git: GitRunner | None = None, *, pending_removals: WorkspaceRemovalQueue | None = None,
+        check_caches: Path | None = None,
     ) -> None:
         self.root = root
+        #: The caches of checks and commit hooks, one folder per project.
+        self.check_caches_root = check_caches or root / "check-caches"
         # Git worktrees and local folder copies share a per-task parent. Codex
         # goal turns receive only a thread-level workspace root, so this layout
         # lets one narrowly scoped root cover every folder in a Code Project.
@@ -1726,7 +1729,7 @@ class WorkspaceManager:
         return CheckPolicy.for_task(
             permission_mode,
             network_access,
-            cache_root=self.root / "check-caches" / managed_key(owner_id),
+            cache_root=self.check_caches_root / managed_key(owner_id),
             sandbox_home=self.sandbox_home,
         )
 

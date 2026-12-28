@@ -23,6 +23,7 @@ from sqlmodel import Session, select
 from cowork import scheduler, server
 from cowork.db.scoped import SYSTEM_SCOPE, TenantScope, scope_for_org
 from cowork.db.units import unit_session
+from cowork.factory import branch_volume_tasks
 from cowork.models.held_artifact_root import HeldArtifactRoot
 from cowork.models.message import Message
 from cowork.models.project import Project
@@ -270,7 +271,7 @@ def test_a_first_row_another_replica_wrote_since_the_read_claims_nothing(no_clai
         raw.commit()
     # This replica's reads, before the lock and under it, ran before that
     # write.
-    monkeypatch.setattr(sweep, "_claim_row", lambda _session: None)
+    monkeypatch.setattr(sweep, "_claim_row", lambda _session, _key: None)
 
     with unit_session(scope=SYSTEM_SCOPE) as session:
         assert not sweep.claim_sweep(session, now=datetime.now(timezone.utc))
@@ -718,9 +719,10 @@ async def test_a_folder_whose_turn_end_record_was_lost_shows_after_the_sweep(
 # ── the poll loop and the shutdown ────────────────────────────────────────
 
 
-async def test_the_scheduler_poll_starts_the_heal_sweep(monkeypatch):
+async def test_the_scheduler_poll_starts_the_heal_sweep_and_the_volume_tasks(monkeypatch):
     polls: list[int] = []
     starts: list[int] = []
+    volume_starts: list[int] = []
 
     async def poll(fn, *, scope):
         polls.append(len(polls))
@@ -734,19 +736,20 @@ async def test_the_scheduler_poll_starts_the_heal_sweep(monkeypatch):
     monkeypatch.setattr(scheduler, "run_db", poll)
     monkeypatch.setattr(ap, "start_due_self_heals", lambda: [])
     monkeypatch.setattr(sweep, "start_heal_sweep", start_heal_sweep)
+    monkeypatch.setattr(branch_volume_tasks, "start_volume_tasks", lambda: volume_starts.append(len(polls)))
     polling = asyncio.create_task(scheduler._scheduler_loop())
     try:
         async with asyncio.timeout(2):
-            while len(starts) < 2:
+            while len(volume_starts) < 2:
                 await asyncio.sleep(0)
     finally:
         polling.cancel()
         await asyncio.gather(polling, return_exceptions=True)
 
-    assert starts[:2] == [1, 2]
+    assert starts[:2] == volume_starts[:2] == [1, 2]
 
 
-async def test_a_shutdown_cancels_the_running_sweep_and_waits_for_it(org_deployment, monkeypatch):
+async def test_a_shutdown_cancels_the_running_sweep_and_volume_tasks_and_waits_for_them(org_deployment, monkeypatch):
     unwound: list[bool] = []
 
     async def held():
@@ -764,6 +767,8 @@ async def test_a_shutdown_cancels_the_running_sweep_and_waits_for_it(org_deploym
             return 0
 
     monkeypatch.setattr(sweep, "_claim_and_sweep", held)
+    volume_tasks = {name: asyncio.create_task(held()) for name in ("pass", "delete")}
+    monkeypatch.setattr(branch_volume_tasks, "_tasks", dict(volume_tasks))
     monkeypatch.setattr(server, "registry", _Registry())
     monkeypatch.setattr(server, "stop_scheduler", lambda: None)
     monkeypatch.setattr(server, "cancel_self_heals", lambda: [])
@@ -772,5 +777,5 @@ async def test_a_shutdown_cancels_the_running_sweep_and_waits_for_it(org_deploym
 
     await server._end_remote_turns()
 
-    assert running.cancelled()
-    assert unwound == [True]
+    assert running.cancelled() and all(task.cancelled() for task in volume_tasks.values())
+    assert unwound == [True] * 3
