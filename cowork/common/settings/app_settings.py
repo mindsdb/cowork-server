@@ -2068,7 +2068,7 @@ class AppSettings(Settings):
     site_lessons_dir: str = Field(
         default_factory=lambda: str(cowork_home() / "site_lessons"),
         validation_alias=AliasChoices("COWORK_SITE_LESSONS_DIR"),
-        description="Root directory for the browser agent's per-site lessons, one folder per person",
+        description="Desktop (local mode) folder for the browser agent's per-site lessons; org mode keeps them under storage.shared_root",
     )  # COWORK_SITE_LESSONS_DIR
 
     public_base_url: str = Field(

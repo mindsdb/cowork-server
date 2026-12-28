@@ -26,6 +26,7 @@ def private_stores() -> list[Path]:
     stores = [
         Path(settings.project.root_dir), Path(settings.file.root_dir), Path(settings.skill.root_dir),
         Path(settings.connector.vault_dir), Path(settings.memory.root_dir), Path(settings.master_key_path),
+        Path(settings.site_lessons_dir),
         Path(OAuthSettings().state_path),
     ]
     sealing_key = key_file_path()
