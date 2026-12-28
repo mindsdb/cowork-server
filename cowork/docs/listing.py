@@ -14,6 +14,10 @@ from uuid import UUID
 from cowork.common.logger import log_context
 from cowork.db.scoped import TenantScope
 from cowork.db.units import unit_session
+from cowork.services.artifact_autopublish import (
+    request_project_location_check,
+    request_self_heal_for_untimed_folders,
+)
 from cowork.services.artifact_locations import keeps_locations
 from cowork.services.artifact_sort_times import id_holder_times, record_sort_times
 from cowork.services.held_artifact_roots import hold_root
@@ -30,12 +34,6 @@ def record_new_doc(*, scope: TenantScope, project_id: str | None, artifacts_base
     project's location check, which writes both rows, is asked for."""
     if not project_id or not keeps_locations(scope):
         return
-    # Org only: a desktop never loads the autopublish.
-    from cowork.services.artifact_autopublish import (
-        request_project_location_check,
-        request_self_heal_for_untimed_folders,
-    )
-
     base = Path(artifacts_base)
     try:
         read = id_holder_times(base=base, slugs=[slug])
@@ -50,6 +48,7 @@ def record_new_doc(*, scope: TenantScope, project_id: str | None, artifacts_base
         )
         request_project_location_check(artifacts_base=base, scope=scope, project_id=str(project_id))
         return
+    # The folder was just made, so one with no time failed to read, whatever the reason.
     request_self_heal_for_untimed_folders(
-        folders=read.unreadable, artifacts_base=base, scope=scope, project_id=str(project_id),
+        folders={slug}.difference(read.times), artifacts_base=base, scope=scope, project_id=str(project_id),
     )

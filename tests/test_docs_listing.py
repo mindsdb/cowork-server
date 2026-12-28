@@ -122,6 +122,9 @@ def test_a_new_doc_is_listed_and_found_by_slug_at_once(client, org, held_roots, 
     assert _id_by_slug(org, path, slug) == _stored_id(path, slug)
     assert _listed(client, org, f"?project_id={_project_id(org, path)}") == others | {slug}
     assert _listed(client, org) == others | {slug}
+    # The time after the last write of metadata.json, the turn's provenance included.
+    written = (_shared_root(path) / slug / "metadata.json").stat().st_mtime
+    assert sort_times_of(org)[_project_id(org, path), None, slug] == written
     assert _location_checks() == set()
 
 
@@ -153,15 +156,17 @@ def test_a_failed_record_keeps_the_doc_and_asks_for_the_projects_check(
     assert _listed(client, org) == {slug}
 
 
-def test_an_unreadable_time_still_holds_the_root_and_asks_for_the_check(
-    client, org, held_roots, make_doc, monkeypatch,  # noqa: F811
+@pytest.mark.parametrize("unreadable", [True, False], ids=["read-error", "no-id-found"])
+def test_a_doc_with_no_time_still_holds_the_root_and_asks_for_the_check(
+    client, org, held_roots, make_doc, unreadable, monkeypatch,  # noqa: F811
 ):
     from cowork.services.artifact_sort_times import SortTimesRead
 
     path = _project(client, org)
     held_roots()
     monkeypatch.setattr(
-        listing, "id_holder_times", lambda *, base, slugs: SortTimesRead(times={}, unreadable=frozenset(slugs))
+        listing, "id_holder_times",
+        lambda *, base, slugs: SortTimesRead(times={}, unreadable=frozenset(slugs if unreadable else ())),
     )
     slug = make_doc(path)
 
