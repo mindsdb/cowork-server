@@ -238,6 +238,7 @@ async def test_the_log_past_a_file_that_went_back_counts_only_when_the_file_does
     assert (await bob.open())["reload"] is True  # from the first state the log leads past the file
     bob.read()
     assert (await bob.enter())["batches"] == []
+    await bob.idle()  # still reading, it would find the file ahead of the last look and reload
     (folder / DOC_FILENAME).write_bytes(files[2])
     await live._look()
     [edit] = await until(bob.edits)

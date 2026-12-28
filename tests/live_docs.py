@@ -106,6 +106,11 @@ class Editor:
         sub._expires_at = time.monotonic() + in_s
         sub._wake.set()
 
+    async def idle(self) -> None:
+        """Its subscription has nothing more to read and waits to be woken."""
+        sub = handler._sessions[self.connection]._docs[self.doc["id"]]
+        await until(lambda: sub._wake._waiters)
+
     def leave(self) -> None:
         handler.closed(self.connection)
 
