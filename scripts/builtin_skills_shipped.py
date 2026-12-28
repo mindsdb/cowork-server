@@ -10,6 +10,14 @@ deleted.
     python scripts/builtin_skills_shipped.py --check  # exit 1 if it is stale
 
 Run it in a full clone (it reads history), after any change to a builtin.
+The writer reads the versions committed on HEAD, origin/staging and origin/main.
+`--check` collects each builtin's `shipped` list from HEAD's history alone,
+plus the `shipped` lists the file already holds, and fails when the result
+differs from the file.
+A version that only another branch holds therefore never makes this branch's
+file stale, and a builtin this branch's own commits changed without a
+regenerated file still fails.
+
 Bump BUILTIN_SKILLS_VERSION (CODE_BUILTIN_SKILLS_VERSION for a Code skill)
 first: a new or changed builtin is refused until the version is higher than the
 one the manifest on origin/staging recorded for that store, because a store
@@ -91,18 +99,27 @@ class NeedsVersionBump(Exception):
 
 
 def entry_for(slug: str, fingerprint: str, version: int, previous: dict, *,
-              store_last: int, bootstrap_introduced: int = 0) -> dict:
+              store_last: int, bootstrap_introduced: int = 0, head: dict | None = None) -> dict:
     """The manifest fields for one builtin, except `shipped`.
 
     `version` is its store's version now; `store_last` is the highest version
     the previous manifest recorded for that store (0 when there is none, i.e.
     the manifest is being created). A new or changed builtin needs `version`
     above what was recorded, or stores already there would never get it.
+    `head` is the manifest the branch itself carries.
     """
     prev = previous.get(slug)
+    # A release PR carries several bumps since its baseline, so the head's own
+    # manifest can record this exact content at a version between the
+    # baseline's and the store's. Keep that version instead of the store's.
+    mine = (head or {}).get(slug)
+    kept = (bool(store_last) and mine is not None and mine.get("current") == fingerprint
+            and store_last < mine.get("version", 0) <= version)
     if prev is None:
         if store_last and version <= store_last:
             raise NeedsVersionBump(f"{slug} is new: bump its store's version above {store_last} first")
+        if kept and store_last < mine.get("introduced", 0) <= mine["version"]:
+            return {"introduced": mine["introduced"], "version": mine["version"], "current": fingerprint}
         introduced = version if store_last else (bootstrap_introduced or version)
         return {"introduced": introduced, "version": version, "current": fingerprint}
     if fingerprint == prev.get("current"):
@@ -111,6 +128,8 @@ def entry_for(slug: str, fingerprint: str, version: int, previous: dict, *,
     # store_last never re-seeds, even if this skill was recorded lower.
     if "current" in prev and version <= store_last:
         raise NeedsVersionBump(f"{slug} changed: bump its store's version above {store_last} first")
+    if kept:
+        return {"introduced": prev["introduced"], "version": mine["version"], "current": fingerprint}
     return {"introduced": prev["introduced"], "version": version, "current": fingerprint}
 
 
@@ -134,8 +153,10 @@ def released_manifest() -> dict:
     return json.loads(shown.stdout) if shown.returncode == 0 else {}
 
 
-def build() -> dict:
+def build(*, own_history_only: bool = False) -> dict:
+    """The manifest. With own_history_only, each `shipped` list draws on HEAD's history alone."""
     refs = existing_refs()
+    shipped_refs = ["HEAD"] if own_history_only else refs
     previous = {}
     if BUILTIN_SKILLS_SHIPPED.exists():
         previous = json.loads(BUILTIN_SKILLS_SHIPPED.read_text(encoding="utf-8"))
@@ -153,8 +174,9 @@ def build() -> dict:
             slug, fingerprint, versions[store_of(slug)], released,
             store_last=store_last[store_of(slug)],
             bootstrap_introduced=0 if released else version_when_added(slug, refs),
+            head=previous,
         )
-        shipped = committed_fingerprints(slug, refs) | set(previous.get(slug, {}).get("shipped", ()))
+        shipped = committed_fingerprints(slug, shipped_refs) | set(previous.get(slug, {}).get("shipped", ()))
         shipped.add(fingerprint)
         manifest[slug] = {**entry, "shipped": sorted(shipped)}
     return manifest
@@ -165,12 +187,13 @@ def render(manifest: dict) -> str:
 
 
 def main() -> int:
+    check = "--check" in sys.argv
     try:
-        text = render(build())
+        text = render(build(own_history_only=check))
     except NeedsVersionBump as exc:
         print(f"refused: {exc}")
         return 1
-    if "--check" in sys.argv:
+    if check:
         if not BUILTIN_SKILLS_SHIPPED.exists() or BUILTIN_SKILLS_SHIPPED.read_text(encoding="utf-8") != text:
             print(f"{BUILTIN_SKILLS_SHIPPED} is stale: run python scripts/builtin_skills_shipped.py")
             return 1

@@ -9,11 +9,18 @@ cowork.services.skill_access). Its names mirror MindsHub's artifact rule
 org). Nothing set is "Only me".
 
 - Only me: the owner sees and changes it.
-- Specific people: each one sees and uses it; only the owner changes it.
-- A team: every member of a team it's shared with sees it and changes it.
-- Everyone at the org (``org_allowed``): everyone sees and uses it; changing
-  it takes being its owner or ``skills.write_org``, and sharing a skill with
-  everyone takes ``skills.share_org``.
+- Specific people: each one sees and uses it.
+- A team: every member of a team it's shared with sees and uses it.
+- Everyone at the org (``org_allowed``): everyone sees and uses it, and
+  sharing a skill with everyone takes ``skills.share_org``.
+
+Each person and team it's shared with has a role
+(cowork.services.sharing_contract.ShareRole, kept in the row's
+``user_roles`` and ``team_roles``): a ``viewer`` uses the skill, an
+``editor`` also changes it. Someone newly added is a ``viewer``. Changing a
+skill shared with everyone takes being its owner or ``skills.write_org``,
+whatever everyone's role (``org_role``) says: the org's role never lets
+anyone without ``skills.write_org`` change it (SkillViewer.can_edit).
 
 A skill shared with everyone or with a team is recalled on demand like any
 other unless it is marked ``always_on``, which puts it in every turn's prompt
@@ -71,8 +78,18 @@ from cowork.services.sharing_contract import (
     ARTIFACTS_SHARE_ORG,
     MAX_PEOPLE_PER_RULE,
     MAX_TEAMS_PER_RULE,
+    ORG_PRINCIPAL,
     SKILLS_SHARE_ORG,
     SKILLS_WRITE_ORG,
+    ShareRole,
+    SharedKind,
+    allows,
+    best_role,
+    joined_roles,
+    role_or_viewer,
+    split_roles,
+    team_principal,
+    user_principal,
 )
 
 if TYPE_CHECKING:
@@ -89,7 +106,12 @@ async def get_org_member_lookup(request: Request) -> OrgMemberLookup:
     validated (cowork.principal.caller_bearer). A coroutine, so the dependency
     takes none of anyio's default threads: it does no I/O until the lookup it
     returns is awaited."""
-    bearer_token = caller_bearer(request)
+    return org_member_lookup(caller_bearer(request))
+
+
+def org_member_lookup(bearer_token: str) -> OrgMemberLookup:
+    """The org membership check, asked with ``bearer_token``: the caller's
+    validated Authorization, a route's or a chat turn's."""
 
     async def lookup(ids: Iterable[str]) -> frozenset[str] | None:
         members = await org_members_by_ids(bearer_token=bearer_token, ids=ids)
@@ -130,13 +152,19 @@ def sharing_applies(scope: TenantScope | None) -> bool:
 @dataclass(frozen=True)
 class SkillAccessRule:
     """Who one skill is shared with, as its ``skill_access`` row records it.
-    The default is only its owner."""
+    The default is only its owner. ``roles`` is each principal's role by
+    principal key, for the principals the rule names only."""
 
     org_allowed: bool = False
     allowed_team_ids: tuple[str, ...] = ()
     allowed_user_ids: tuple[str, ...] = ()
     always_on: bool = False
     owner_user_id: str | None = None
+    roles: tuple[tuple[str, str], ...] = ()
+
+    def role_of(self, principal: str) -> ShareRole:
+        """``principal``'s role; ``viewer`` for one it gives none."""
+        return role_or_viewer(dict(self.roles).get(principal))
 
     @property
     def broad(self) -> bool:
@@ -146,26 +174,57 @@ class SkillAccessRule:
 
     @classmethod
     def from_row(cls, row: SkillAccess) -> SkillAccessRule:
+        team_ids = tuple(row.allowed_team_ids or ())
+        user_ids = tuple(row.allowed_user_ids or ())
+        roles = joined_roles(
+            org_allowed=bool(row.org_allowed),
+            team_ids=team_ids,
+            user_ids=user_ids,
+            org_role=row.org_role,
+            team_roles=row.team_roles,
+            user_roles=row.user_roles,
+            kind=SharedKind.SKILL,
+        )
         return cls(
             org_allowed=bool(row.org_allowed),
-            allowed_team_ids=tuple(row.allowed_team_ids or ()),
-            allowed_user_ids=tuple(row.allowed_user_ids or ()),
+            allowed_team_ids=team_ids,
+            allowed_user_ids=user_ids,
             always_on=bool(row.always_on),
             owner_user_id=str(row.owner_user_id) if row.owner_user_id is not None else None,
+            roles=tuple(roles.items()),
         ).normalized()
 
     def normalized(self) -> SkillAccessRule:
         """``always_on`` kept only on a skill shared with everyone or with a
-        team."""
-        return self if not self.always_on or self.broad else replace(self, always_on=False)
+        team, and a role for exactly each principal the rule names, in the
+        order a row reads them: ``viewer`` for one it gives none
+        (sharing_contract.joined_roles)."""
+        split = split_roles(dict(self.roles), kind=SharedKind.SKILL)
+        roles = tuple(
+            joined_roles(
+                org_allowed=self.org_allowed,
+                team_ids=self.allowed_team_ids,
+                user_ids=self.allowed_user_ids,
+                org_role=split.org_role,
+                team_roles=split.team_roles,
+                user_roles=split.user_roles,
+                kind=SharedKind.SKILL,
+            ).items()
+        )
+        return replace(self, always_on=self.always_on and self.broad, roles=roles)
 
     def with_default_team_as_org(self, default_team_id: str) -> SkillAccessRule:
         """The org's default team named among the teams means everyone: drop
-        it from the teams and set ``org_allowed`` (default_team_as_org)."""
+        it from the teams and set ``org_allowed`` (default_team_as_org). The
+        org keeps its own role, else takes the default team's."""
         teams = default_team_as_org(self.allowed_team_ids, default_team_id)
         if not teams.named_default:
             return self
-        return replace(self, org_allowed=True, allowed_team_ids=teams.team_ids)
+        roles = dict(self.roles)
+        default_role = roles.pop(team_principal(default_team_id), None)
+        if default_role is not None and not self.org_allowed:
+            roles[ORG_PRINCIPAL] = default_role
+        return replace(self, org_allowed=True, allowed_team_ids=teams.team_ids, roles=tuple(roles.items()))
 
 
 class TeamsWithoutDefault(NamedTuple):
@@ -300,27 +359,36 @@ class SkillViewer:
         skills in their agent."""
         return replace(self, is_admin=False) if self.is_admin else self
 
-    def can_edit(self, rule: SkillAccessRule) -> bool:
-        """Change the content, enable or disable, rename or delete. Its owner
-        always may, whoever it is shared with; anyone else needs
-        skills.write_org for a skill shared with everyone, or to be a member
-        of a team a team skill is shared with; people it is shared with
-        personally read only."""
-        if self.is_admin or self.owns(rule.owner_user_id):
-            return True
+    def role(self, rule: SkillAccessRule) -> ShareRole | None:
+        """The caller's role for a skill with ``rule``: ``owner`` for its
+        owner, else the best of their own role, each of their teams' and,
+        for a skill shared with everyone, ``editor`` with skills.write_org
+        and ``viewer`` without it, whatever the org's role says. None when it
+        isn't shared with them."""
+        if self.owns(rule.owner_user_id):
+            return ShareRole.OWNER
         rule = self.effective(rule)
+        held: list[ShareRole | None] = []
         if rule.org_allowed:
-            return self.can_write_skills_org
-        return self.in_team_of(rule)
+            held.append(ShareRole.EDITOR if self.can_write_skills_org else ShareRole.VIEWER)
+        if self.named_in(rule):
+            held.append(rule.role_of(user_principal(self.user_id or "")))
+        held += [rule.role_of(team_principal(t)) for t in self.team_ids.intersection(rule.allowed_team_ids)]
+        return best_role(held)
+
+    def can_edit(self, rule: SkillAccessRule) -> bool:
+        """Change the content, enable or disable, rename or delete: an admin,
+        its owner, or an editor (role)."""
+        return self.is_admin or allows(self.role(rule), ShareRole.EDITOR)
 
     def unsure_of(self, rule: SkillAccessRule) -> bool:
         """Whether a can_edit refusal of ``rule`` rests on what MindsHub
         couldn't be asked: the caller's permissions for a skill shared with
-        everyone, or their teams for a team one."""
+        everyone, or their teams for one shared with a team."""
         rule = self.effective(rule)
-        if rule.org_allowed:
-            return not self.permissions_known
-        return bool(rule.allowed_team_ids) and not self.teams_known
+        return (rule.org_allowed and not self.permissions_known) or (
+            bool(rule.allowed_team_ids) and not self.teams_known
+        )
 
     def can_manage_sharing(self, rule: SkillAccessRule) -> bool:
         """Change who a skill is shared with, taking it back from everyone

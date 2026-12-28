@@ -1,5 +1,6 @@
 """Tests for the published-artifact `modified` badge + update flow (2026-06-23)."""
 
+import inspect
 import json
 import os
 import sys
@@ -8,6 +9,10 @@ from pathlib import Path
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.artifacts import _content_mtime, _user_files_with_mtimes
+
+#: Frames the deep tree test leaves above the stack it starts on, and levels
+#: its tree goes past the limit that leaves.
+DEEP_TREE_STACK_HEADROOM = 100
 
 
 def _touch(path: Path, mtime: float) -> None:
@@ -63,8 +68,14 @@ def test_user_files_with_mtimes_survives_a_deep_tree(tmp_path: Path):
     one `os.mkdir` per level instead. Torn down the same way afterwards —
     pytest's own tmp_path cleanup uses `shutil.rmtree`, which would otherwise
     hit the very RecursionError this test exists to rule out.
+
+    The test lowers the recursion limit for its own run rather than building
+    past the default one: 1,200 levels of `/d` make a 2,400-byte path, and
+    macOS refuses a path over 1,024 bytes. A walker that recursed once per
+    level still runs out of stack at this depth.
     """
-    depth = sys.getrecursionlimit() + 200
+    limit = len(inspect.stack(0)) + DEEP_TREE_STACK_HEADROOM
+    depth = limit + DEEP_TREE_STACK_HEADROOM
     root = tmp_path / "deep"
     root.mkdir()
     current = root
@@ -76,11 +87,14 @@ def test_user_files_with_mtimes_survives_a_deep_tree(tmp_path: Path):
     bottom_file = current / "index.html"
     bottom_file.write_text("<h1>deep</h1>", encoding="utf-8")
 
+    previous_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(limit)
     try:
         files = [p for p, _ in _user_files_with_mtimes(root)]
-        assert bottom_file in files
     finally:
+        sys.setrecursionlimit(previous_limit)
         _rmtree_iterative(root)
+    assert bottom_file in files
 
 
 def test_prepare_artifact_card_walks_folder_once(tmp_path: Path, monkeypatch):
@@ -195,6 +209,7 @@ class _FakeUserSettings:
 
 class _FakeAppSettings:
     publish_token = None
+    deployment_kind = None
 
     class connector:  # noqa: N801
         vault_dir = "/tmp/does-not-matter"
@@ -413,9 +428,10 @@ def test_update_endpoint_delegates(tmp_path: Path):
 
     captured = {}
 
-    def _fake_update(path, *, scope):
+    def _fake_update(path, *, scope, approved_datasources=None):
         captured["path"] = path
         captured["scope"] = scope
+        captured["approved_datasources"] = approved_datasources
         return {"status": "ok", "url": "https://4nton.ai/a/uuid-1"}
 
     with patch.object(publish_ep, "_update", _fake_update):
@@ -425,6 +441,7 @@ def test_update_endpoint_delegates(tmp_path: Path):
     assert captured["path"] == "/some/art"
     # The request's own scope, which resolves the path; no person here.
     assert captured["scope"] == LOCAL_SCOPE
+    assert captured["approved_datasources"] is None
 
 
 def test_update_endpoint_404_when_not_published(tmp_path: Path):
@@ -436,7 +453,7 @@ def test_update_endpoint_404_when_not_published(tmp_path: Path):
     app.include_router(publish_ep.router, prefix="/api/v1/publish")
     client = TestClient(app)
 
-    def _raise(path, *, scope):
+    def _raise(path, *, scope, approved_datasources=None):
         raise FileNotFoundError("No published version to update")
 
     with patch.object(publish_ep, "_update", _raise):
@@ -789,3 +806,39 @@ def test_publish_answer_names_its_page_only_under_result(tmp_path: Path):
     assert answer["result"]["report_id"] == "rid-top"
     assert "reportId" not in answer
     assert "report_id" not in answer
+
+
+def test_content_clock_ignores_inline_state_json(tmp_path: Path):
+    """ENG-4684: saving an inline page's picks must not look like a page edit,
+    or every open frame reloads, saves again and reloads again."""
+    from cowork.services.artifacts import content_mtime_ns
+
+    (tmp_path / "metadata.json").write_text(
+        json.dumps({"slug": "picks", "type": "html-app", "display": "inline"})
+    )
+    page = tmp_path / "index.html"
+    page.write_text("<p>hi</p>")
+    _touch(page, 1000)
+    state = tmp_path / "state.json"
+    state.write_text('{"picked": ["a"]}')
+    _touch(state, 5000)
+    assert _content_mtime(tmp_path) == 1000
+    assert content_mtime_ns(tmp_path) == 1000 * 1_000_000_000
+
+
+def test_content_clock_ignores_inline_snapshot_json(tmp_path: Path):
+    """ENG-4684: the form snapshot the shim reports is saved on every change,
+    like state.json, and is no page edit either."""
+    from cowork.services.artifacts import content_mtime_ns
+
+    (tmp_path / "metadata.json").write_text(
+        json.dumps({"slug": "picks", "type": "html-app", "display": "inline"})
+    )
+    page = tmp_path / "index.html"
+    page.write_text("<p>hi</p>")
+    _touch(page, 1000)
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text('{"controls": [], "text": ""}')
+    _touch(snapshot, 6000)
+    assert _content_mtime(tmp_path) == 1000
+    assert content_mtime_ns(tmp_path) == 1000 * 1_000_000_000

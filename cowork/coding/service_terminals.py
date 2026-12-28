@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+
 from cowork.coding.contracts import (
     TerminalPage,
     TerminalShellPreference,
@@ -39,8 +41,10 @@ class CodingTerminalOperations:
         terminal_id: str,
         after: int,
         timeout: float = 15.0,
+        *,
+        stop: threading.Event | None = None,
     ) -> TerminalPage:
-        return self.task_terminals.wait(session_id, terminal_id, after, timeout)
+        return self.task_terminals.wait(session_id, terminal_id, after, timeout, stop=stop)
 
     def start_terminal_tab(
         self,
@@ -69,8 +73,15 @@ class CodingTerminalOperations:
     def terminal(self, session_id: str, after: int = 0) -> TerminalPage:
         return self.task_terminals.legacy_page(session_id, after)
 
-    def wait_for_terminal(self, session_id: str, after: int, timeout: float = 15.0) -> TerminalPage:
-        return self.task_terminals.legacy_wait(session_id, after, timeout)
+    def wait_for_terminal(
+        self,
+        session_id: str,
+        after: int,
+        timeout: float = 15.0,
+        *,
+        stop: threading.Event | None = None,
+    ) -> TerminalPage:
+        return self.task_terminals.legacy_wait(session_id, after, timeout, stop=stop)
 
     def start_terminal(
         self,

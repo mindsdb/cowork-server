@@ -10,8 +10,8 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from cowork import app_secret
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnly, require
-from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnly, WindowProof, require
+from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings, TurnQueueSettings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import run_db, run_efs, unit_session
 from cowork.schemas.connectors import (
@@ -20,11 +20,14 @@ from cowork.schemas.connectors import (
     DirectSaveRequest,
     DirectSaveResponse,
     PatchPickedFilesBody,
+    TOOL_CONTEXT_DESCRIPTION_CHARS,
+    ToolContextRequest,
+    ToolContextResponse,
 )
-from cowork.services.connectors import app_held
+from cowork.services.connectors import app_held, slack_rest
 from cowork.services.connectors.catalog import ConnectorCatalog
 from cowork.services.connectors.connections import ConnectionsService
-from cowork.services.connectors.custom_mcp import is_connection_id, is_custom_mcp
+from cowork.services.connectors.custom_mcp import CUSTOM_MCP_ENGINE, is_connection_id, is_custom_mcp
 from cowork.services.connectors.developer_validation import (
     DeveloperCredentialError,
     DeveloperProviderUnavailable,
@@ -35,13 +38,14 @@ from cowork.services.connectors.layered_vault import SHARED_CONNECTION_REFUSAL, 
 from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.oauth.google import oauth_service
 from cowork.services.connectors.persist import own_vault_for_scope, own_vault_root, persist_connection, vault_for_scope
+from cowork.services.connectors.sealed_vault import RecordTooLargeError, ReservedFieldError
 from cowork.services.connectors.sharepoint import ENGINE as SHAREPOINT, generic_setup_refusal
 
 _log = logging.getLogger("cowork.connectors.connections")
 router = APIRouter()
 
-# Every route resolves the tenant scope: the vault is org-keyed, the same as
-# SkillService/skills.py, and must never be read/written through the unscoped
+# Every route resolves the tenant scope: in org mode the vault is per member
+# (own_vault_root), and must never be read/written through the unscoped
 # module-level `service` singleton on an org request.
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
@@ -49,12 +53,19 @@ ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 def require_app_secret(request: Request) -> None:
     """While the server holds the desktop app's secret, refuse a caller that
     doesn't send it: these routes change what an MCP connection may do, and
-    COWORK_AUTH_TOKEN alone is readable by agent code on the same machine.
+    a COWORK_AUTH_TOKEN kept in cowork-home's .env, as a launch without the
+    launch hand-off keeps it, is readable by agent code on the same machine.
     A no-op otherwise."""
     if app_secret.get_app_secret() is None:
         return
     if not app_secret.matches(request.headers.get(app_secret.HEADER)):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="app_secret_required")
+        # Names the refusal in the request log (cowork.common.request_logging),
+        # and in the header a client reads, as WindowProof does.
+        reason = "app_secret_required"
+        request.state._request_log_reason = reason
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=reason, headers={"X-Cowork-Reason": reason}
+        )
 
 
 def _refuse_unchangeable(scope: TenantScope, engine: str, name: str) -> None:
@@ -86,18 +97,112 @@ async def list_connections(scope: ScopeDep, request: Request):
         # The card reads a missing status as healthy, like the local vault's
         # list, so only the one actionable state is passed on; auth's
         # "active" would otherwise render as an unknown status.
-        return [
+        built_in = [
             ConnectionSummaryResponse(
                 engine=c["engine"],
                 name=c["name"],
                 user_label=c.get("user_label"),
                 status="needs_reconnect" if c.get("status") == "needs_reconnect" else None,
+                method=c.get("method"),
+                access_mode=c.get("access_mode"),
             )
             for item in catalogue.get("items", [])
             for c in item.get("connections", [])
         ]
+        return built_in + await _org_custom_mcp_connections(request)
     specs = await run_db(lambda session: ConnectorCatalog(session).get_connectors(), scope=scope)
     return ConnectionsService(scope).list(specs)
+
+
+async def _org_custom_mcp_connections(request: Request) -> list[ConnectionSummaryResponse]:
+    """The member's own custom MCP servers from auth, as connection rows, when the setting is on.
+
+    Empty, with a warning, when auth cannot list them (its setting off answers
+    404): the built-in connectors must list whatever happens here.
+    """
+    if not TurnQueueSettings().custom_mcp_enabled:
+        return []
+    try:
+        answer = await auth_proxy.proxy_custom_mcp("GET", "/connections", request, OAuthSettings())
+    except HTTPException as exc:
+        _log.warning("custom MCP servers left out of the connection list: auth answered %s", exc.status_code)
+        return []
+    items = answer.get("items")
+    if not isinstance(items, list):
+        _log.warning("custom MCP servers left out of the connection list: auth's answer has no list")
+        return []
+    rows = []
+    for item in items:
+        if not isinstance(item, dict) or not is_connection_id(item.get("name")):
+            continue
+        label = item.get("label") if isinstance(item.get("label"), str) else None
+        server_url = item.get("server_url") if isinstance(item.get("server_url"), str) else None
+        rows.append(ConnectionSummaryResponse(
+            engine=CUSTOM_MCP_ENGINE,
+            name=item["name"],
+            label=label,
+            user_label=label,
+            server_url=server_url,
+            status="needs_reconnect" if item.get("status") == "needs_reconnect" else None,
+        ))
+    return rows
+
+
+def _anton_tool_context():
+    """anton's MCP tool-context helper, or ``None`` when the installed anton
+    predates it, so an older anton shows no sizes instead of failing."""
+    try:
+        # Optional: only anton releases with the helper have this module.
+        from anton.core.mcp.tool_context import describe_mcp_tool_context_async
+    except ImportError:
+        return None
+    return describe_mcp_tool_context_async
+
+
+def _display_description(text: str) -> str:
+    """The display copy of a tool description: a text over
+    TOOL_CONTEXT_DESCRIPTION_CHARS is cut there and ends with an ellipsis, so
+    the panel never shows a cut description as complete."""
+    if len(text) <= TOOL_CONTEXT_DESCRIPTION_CHARS:
+        return text
+    return text[:TOOL_CONTEXT_DESCRIPTION_CHARS] + "…"
+
+
+# AuthenticatedInOrgMode, and the app secret where the server holds one: the
+# route opens a live session to each MCP server with its stored token, which
+# other code on the desktop must not trigger (as the custom MCP routes).
+@router.post(
+    "/tool-context",
+    response_model=ToolContextResponse,
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require_app_secret)],
+)
+async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep):
+    """The MCP tools each of the caller's connections would send with a
+    message, with estimated sizes, leaving out the chat's turned-off ones.
+
+    Input: the chat's turned-off connections (at most
+    MAX_TOOL_CONTEXT_DISABLED). Output: one entry per MCP connection, in turn
+    order, with tool names as the turn registers them. Opens and closes one
+    MCP session per connection. Org mode, whose turns run in a pod, and an
+    anton without the helper answer an empty list.
+    """
+    describe = _anton_tool_context()
+    if scope.org_mode or describe is None:
+        return ToolContextResponse(connections=[])
+    hidden = frozenset((item.engine, item.name) for item in body.disabled_connections)
+
+    def _read() -> tuple[object, list[dict]]:
+        """The scope's turn vault without the hidden connections, and its
+        connection list; runs on the file store's threads (run_efs)."""
+        vault = app_held.scoped_turn_vault(scope, hidden)
+        return vault, vault.list_connections()
+
+    vault, connections = await run_efs(_read, scope=scope)
+    rows = await describe(vault, connections)
+    for row in rows:
+        for tool in row["tools"]:
+            tool["description"] = _display_description(tool["description"])
+    return ToolContextResponse(connections=rows)
 
 
 # Non-secret fields surfaced from auth's connection-detail response —
@@ -153,7 +258,7 @@ async def get_connection(engine: str, name: str, scope: ScopeDep, request: Reque
 @router.post(
     "/save",
     response_model=DirectSaveResponse,
-    dependencies=[Depends(require(LoopbackDesktopOnly))],
+    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))],
 )
 def save_connection_direct(body: DirectSaveRequest, scope: ScopeDep):
     """Persist credentials to the vault without running a probe.
@@ -173,7 +278,7 @@ def save_connection_direct(body: DirectSaveRequest, scope: ScopeDep):
 @router.post(
     "/validate-and-save",
     response_model=DirectSaveResponse,
-    dependencies=[Depends(require(LoopbackDesktopOnly))],
+    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))],
 )
 def validate_and_save_developer_connection(body: DirectSaveRequest, scope: ScopeDep):
     """Validate a Code developer-tool credential before storing it.
@@ -282,9 +387,11 @@ def _persist_direct_connection(
             vault=vault,
             scope=scope,
         )
-    except SharedConnectionError:
-        # A derived name that lands on a connection the caller can't change:
-        # create_app's handler answers it with 403, not the 500 below.
+    except (SharedConnectionError, RecordTooLargeError, ReservedFieldError):
+        # A derived name that lands on a connection the caller can't change,
+        # a sealed record too large to read back, or a field named like the
+        # sealed mark: create_app's handlers answer them with 403 and 422,
+        # not the 500 below.
         raise
     except Exception:
         _log.exception("Failed to save connection %s", body.connector_id)
@@ -299,7 +406,9 @@ def _persist_direct_connection(
 # Confirmed: auth's own /v1/oauth/{engine}/{name} view requires authentication
 # (IsAuthenticated) independently of anything cowork-server does.
 @router.delete(
-    "/{engine}/{name}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(AuthenticatedInOrgMode))]
+    "/{engine}/{name}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def delete_connection(engine: str, name: str, scope: ScopeDep, request: Request):
     if scope.org_mode:
@@ -340,7 +449,7 @@ class PatchTokenBody(BaseModel):
 # handler runs. The in-body org-mode refusal below stays as a second check.
 @router.patch(
     "/{engine}/{name}/token",
-    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require_app_secret)],
+    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof)), Depends(require_app_secret)],
 )
 def patch_connection_token(engine: str, name: str, body: PatchTokenBody, scope: ScopeDep):
     """Partially update token fields on a vault entry.
@@ -433,7 +542,7 @@ _ORG_PICKED_FILE_REMOVAL_ENGINES = frozenset({"notion"})
 # stick for them yet (auth has no route for them).
 @router.delete(
     "/{engine}/{name}/picked-files/{file_id}",
-    dependencies=[Depends(require(AuthenticatedInOrgMode))],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def delete_picked_file(
     engine: str, name: str, file_id: str, project: str, scope: ScopeDep, request: Request = None,
@@ -488,7 +597,7 @@ class PatchAccessModeBody(BaseModel):
 # (CustomizeView.jsx), same as patch_picked_files above.
 @router.patch(
     "/{engine}/{name}/access-mode",
-    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require_app_secret)],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof)), Depends(require_app_secret)],
 )
 async def patch_access_mode(engine: str, name: str, body: PatchAccessModeBody, scope: ScopeDep, request: Request):
     """Change a connection's read/write/none MCP tool-access mode after it's
@@ -497,7 +606,7 @@ async def patch_access_mode(engine: str, name: str, body: PatchAccessModeBody, s
     every new connection defaults to "read" with no connect-time picker
     (see the HubSpot blueprint tab, Stage 0). No PKCE, no reconnect, no
     provider round-trip — a purely local write, same shape as
-    patch_picked_files above."""
+    patch_picked_files above. A Slack REST connection has no mode to change."""
     _refuse_custom_mcp(engine)
     if body.access_mode not in _ACCESS_MODES:
         raise HTTPException(
@@ -508,6 +617,10 @@ async def patch_access_mode(engine: str, name: str, body: PatchAccessModeBody, s
         return await auth_proxy.proxy_access_mode(engine, name, body.access_mode, request, OAuthSettings())
     _refuse_unchangeable(scope, engine, name)
     service = ConnectionsService(scope)
+    fields = service.runtime_fields(engine, name)
+    if fields is not None and slack_rest.is_slack_rest(engine, fields):
+        # Slack grants the token every scope the app has; no mode narrows it.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This Slack connection always reads and writes.")
     if app_held.active() and _method_of(service, engine, name) == "mcp":
         service.hold_app_held(engine, name, {"access_mode": body.access_mode})
         return {"ok": True, "access_mode": body.access_mode}
@@ -528,7 +641,7 @@ class AppHeldBody(BaseModel):
 # refusal below stays as a second check.
 @router.put(
     "/{engine}/{name}/app-held",
-    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require_app_secret)],
+    dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof)), Depends(require_app_secret)],
 )
 def put_app_held(engine: str, name: str, body: AppHeldBody, scope: ScopeDep):
     """Hold an MCP connection's access token and access mode in server memory

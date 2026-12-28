@@ -699,6 +699,11 @@ def test_a_failed_rekey_is_logged_and_never_raises(publisher, monkeypatch, caplo
         raise OperationalError("SELECT", {}, RuntimeError("unavailable"))
 
     monkeypatch.setattr(ownership, "get_engine", unavailable)
+    # The filter the server's handlers carry, on the capture handler itself:
+    # which handlers the root logger has depends on the tests run before.
+    from cowork.common.logger import DatabaseErrorFilter
+
+    caplog.handler.addFilter(DatabaseErrorFilter())
     with caplog.at_level(logging.WARNING, logger=ownership.logger.name):
         ownership.rekey_published_page_paths(page.parent, moved)
     # The database-error filter names the call site in place of the message.

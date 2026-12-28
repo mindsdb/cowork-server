@@ -1,0 +1,37 @@
+"""Configured stores shared by desktop filesystem access checks."""
+
+from pathlib import Path
+
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+
+from cowork.common.encryption import key_file_path
+from cowork.common.settings.app_settings import OAuthSettings, get_app_settings
+
+
+def _sqlite_file(uri: str) -> str | None:
+    """The database file a SQLite URI names, or None for any other database."""
+    try:
+        url = make_url(uri)
+    except ArgumentError:
+        return None
+    if not url.drivername.startswith("sqlite") or not url.database or url.database == ":memory:":
+        return None
+    return url.database
+
+
+def private_stores() -> list[Path]:
+    """Locations that remain private even when an enclosing workspace is selected."""
+    settings = get_app_settings()
+    stores = [
+        Path(settings.project.root_dir), Path(settings.file.root_dir), Path(settings.skill.root_dir),
+        Path(settings.connector.vault_dir), Path(settings.memory.root_dir), Path(settings.master_key_path),
+        Path(OAuthSettings().state_path),
+    ]
+    sealing_key = key_file_path()
+    if sealing_key is not None:
+        stores.append(sealing_key)
+    database = _sqlite_file(settings.database.uri)
+    if database:
+        stores.extend(Path(database + suffix) for suffix in ("", "-wal", "-shm", "-journal"))
+    return stores

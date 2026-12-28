@@ -13,22 +13,29 @@ import signal
 import stat
 import threading
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from types import FrameType
+from urllib.parse import urlparse
 
 import psutil
 from fastapi import FastAPI
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.datastructures import MutableHeaders
 
-from cowork.api.v1.route_walker import contradictory_routes, route_key, undeclared_routes
+from cowork.api.body_limits import BodyLimitMiddleware
+from cowork.api.v1.route_walker import checked_routes, contradictory_routes, route_key, undeclared_routes
 from cowork.api.v1.router import api_router as v1_router
+from cowork.realtime.router import ws_router as realtime_ws_router
 from starlette.responses import JSONResponse
 
+from cowork import app_secret
+from cowork.launch_switches import dropped_env_names, ignored_env_lines, launch_only_lines
 from cowork.auth_middleware import (
     BearerTokenMiddleware,
     ensure_auth_token,
@@ -36,6 +43,7 @@ from cowork.auth_middleware import (
     sync_auth_token,
 )
 from cowork.code_sandbox import check_startup as check_code_sandbox_startup
+from cowork.desktop_sandbox import check_startup as check_desktop_sandbox_startup
 from cowork.coding.inference_proxy import INFERENCE_PATHS
 from cowork.db.personal_resources import PersonalResource, check_personal_resource_dependencies
 from cowork.db.scoped import MissingTenantScopeError, ScopedSession
@@ -50,9 +58,11 @@ from cowork.db.units import (
 )
 from cowork.common.loop_watchdog import LoopWatchdog
 from cowork.draft_host.listener import start_draft_listener, stop_draft_listener
+from cowork.preview_host.listener import start_preview_listener, stop_preview_listener
 from cowork.handlers.turn_errors import SERVER_BUSY_CODE, server_busy_message
 from cowork.harnesses.anton_harness.settings import AntonHarnessSettings, check_write_approval_startup
 from cowork.harnesses.memory.policy import memory_start_warning
+from cowork.host_middleware import RebindingHostMiddleware
 from cowork.managed import (
     ManagedFolder,
     SharedRegistryError,
@@ -62,22 +72,27 @@ from cowork.managed import (
 from cowork.shared_skills import read_shared_skills, shared_skills_file
 from cowork.principal import TrustedHeaderMiddleware
 from cowork.services.live_apps import live_app_slot_paths
+from cowork.services.product_permissions import ProductPermissionUnavailable, report_permission_unavailable
 from cowork.schemas.refusals import TURN_IN_PROGRESS, Refusal
 from cowork.services.connectors.layered_vault import SharedConnectionError
+from cowork.services.connectors.sealed_vault import RecordTooLargeError, ReservedFieldError, SealedRecordError
 from cowork.streaming import ServerShuttingDown, TurnInProgress, registry
 from cowork.streaming.registry import TURN_SHUTDOWN_GRACE_SECONDS
 from cowork.streaming.turn_claim import TurnClaimUnavailable
 from cowork.common.request_logging import RequestLoggingApp
 from cowork.common.logger import find_database_error, relayed_error, setup_logging
 from cowork.common.paths import O_NONBLOCK, dir_open, dir_scandir, dir_stat, pinned_dir
+from cowork.common.launch_environment import launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.app_settings import (
     TurnQueueSettings,
+    dotenv_may_set_auth_base,
     get_app_settings,
     get_export_pdf_settings,
 )
+from cowork.common.settings.secret_files import file_variable, process_secret
 from cowork.dev_setup import run_dev_setup
-from cowork.scheduler import start_scheduler, stop_scheduler, wait_for_scheduled_runs
+from cowork.scheduler import start_scheduler, stop_scheduler, wait_for_scheduled_notices, wait_for_scheduled_runs
 from cowork.services.artifact_autopublish import cancel_self_heals
 from cowork.services.artifact_heal_sweep import cancel_heal_sweep
 from cowork.services.pending_credential_clear import consume_pending_credential_clear
@@ -266,12 +281,17 @@ async def _end_remote_turns() -> None:
     stopping = [task for task in (poll_loop, heal_sweep, *self_heals) if task is not None]
     if stopping:
         await asyncio.wait(stopping, timeout=remaining())
+    # A run waiting on a ZDR refusal's model list refresh stops waiting; its fallback would be refused anyway.
+    from cowork.services.model_list_refresh import cancel_background_refreshes
+
+    await cancel_background_refreshes(timeout=min(remaining(), 3.0))
     unfinished = await wait_for_scheduled_runs(timeout_seconds=remaining())
     if unfinished:
         logger.warning(
             "Scheduled runs still recording their outcome at shutdown",
             extra={"event": "shutdown_scheduled_runs_unfinished", "count": unfinished},
         )
+    await wait_for_scheduled_notices(timeout_seconds=remaining())
 
 
 def _log_cancelled_turns(cancelled: int) -> None:
@@ -570,6 +590,39 @@ def _warm_agent_runtime() -> None:
             logger.debug("agent runtime warm-up skipped %s", name, exc_info=True)
 
 
+async def _revoke_turn_keys() -> None:
+    from cowork.services.inference_key import revoke_held_inference_keys
+
+    try:
+        # Bounded by the revoke timeout, inside the desktop's SIGTERM grace. A no-op once
+        # the desktop's pre-stop request has revoked them.
+        await asyncio.to_thread(revoke_held_inference_keys)
+    except Exception:
+        logger.warning("Could not revoke turn keys at shutdown", extra={"event": "turn_key_revoke_failed"})
+
+
+async def _run_sealing_start_check(*, check: Callable[[], None]) -> None:
+    """Run a sealing start check off the event loop, and log why it refused.
+
+    Starlette hands a failed start to Uvicorn as traceback text, and the log
+    formatter keeps only that text's frames and exception classes
+    (structured_logging._event_schema), so without this line the operator's
+    log wouldn't say why Cowork stopped. A KeyFileError or SealedDataError
+    message names only paths, settings' names and records, never a value.
+    """
+    from cowork.common.encryption import KeyFileError
+    from cowork.services.sealing import SealedDataError
+
+    try:
+        await asyncio.to_thread(check)
+    except (KeyFileError, SealedDataError) as refusal:
+        logger.error(
+            "A sealing start check refused, so Cowork won't start",
+            extra={"event": "sealing_start_refused", "reason": str(refusal)},
+        )
+        raise
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     clock = _StartupClock()
@@ -577,8 +630,18 @@ async def lifespan(app: FastAPI):
     # still log it as running once _SLOW_STEP_S passed. The end of the task
     # that runs the lifespan stops that timer.
     asyncio.current_task().add_done_callback(lambda _task: clock.stop_timer())
+    clock.begin("sealing_check")
+    # Before anything reads a setting or could make a legacy key: a deployment
+    # sealed under a key file doesn't start without one.
+    from cowork.services.sealing import refuse_sealed_state_without_key_file, refuse_unopenable_sealed_data
+
+    await _run_sealing_start_check(check=refuse_sealed_state_without_key_file)
     clock.begin("dev_setup")
     run_dev_setup()
+    clock.begin("sealed_data_check")
+    # After migrations, before anything serves: every sealed setting and
+    # connection opens with the key file, or the start stops naming each one.
+    await _run_sealing_start_check(check=refuse_unopenable_sealed_data)
     clock.begin("credential_clear")
     # After migrations and the .env seed, before anything reads a credential.
     app_settings = get_app_settings()
@@ -610,6 +673,40 @@ async def lifespan(app: FastAPI):
             extra={"event": "published_page_backfill_unavailable", "reason": str(exc)},
         )
     clock.begin("warm_agent_runtime")
+    # A .env line for a security switch the desktop app set in the launch
+    # environment has no effect, and agent code can write that file
+    # (cowork.launch_switches): name each file and switch.
+    for line in ignored_env_lines():
+        logger.warning(
+            "A .env line is ignored because the launch environment sets this security switch",
+            extra={"event": "env_line_ignored", "env_file": line.file, "env_name": line.name, "env_value": line.value},
+        )
+    # A .env line for a name the server doesn't read from that file has no
+    # effect either: a name it takes from its launch environment alone, such
+    # as the MindsHub auth base or a proxy, or a tenancy in a startup file
+    # outside the settings chain. A cowork-server start logged its lines when
+    # it found them. Reading the list here reads the settings chain again and
+    # logs, once, each line not logged yet: one written since, or one a
+    # settings read recorded before logging had a handler, as on a uvicorn
+    # start (cowork.common.env_lines.note). A URL shows its origin alone.
+    launch_only_lines()
+    # Settings that name org tenancy from a .env file, where the launch
+    # environment names none, get no auth base from a .env file
+    # (without_auth_base_lines): a developer's org-mode server started from a
+    # checkout's .env then reads MindsHub at the public host.
+    if get_app_settings().tenancy_mode == "org" and not dotenv_may_set_auth_base():
+        logger.warning(
+            "Org tenancy comes from a .env file, so no .env file sets the MindsHub auth base; "
+            "set COWORK_TENANCY_MODE=org in the launch environment to read it from one",
+            extra={"event": "org_tenancy_from_env_file"},
+        )
+    # Names only: a dropped value can hold a credential, such as a proxy URL's
+    # password.
+    if dropped := dropped_env_names():
+        logger.warning(
+            "Names a .env file spells in another case than the launch environment are dropped",
+            extra={"event": "env_names_dropped", "env_names": list(dropped)},
+        )
     # After the clear, since resolving MEMORY_ENABLED where memory is shared
     # loads the stored settings.
     try:
@@ -676,18 +773,29 @@ async def lifespan(app: FastAPI):
     try:
         from cowork.db.scoped import ScopedSession, SYSTEM_SCOPE
         from cowork.db.session import get_open_session
-        from cowork.scheduler import boot_reap_cutoff
+        from cowork.scheduler import boot_reap_cutoff, post_reaped_run_notices
         from cowork.services.schedules import ScheduleRunService
 
         recovery_session = ScopedSession(get_open_session(), SYSTEM_SCOPE)
         try:
+            executed: list = []
             reaped = ScheduleRunService(recovery_session).reap_orphaned_runs(
-                started_before=boot_reap_cutoff(),
+                started_before=boot_reap_cutoff(), executed=executed,
             )
             if reaped:
                 logger.warning("Reaped orphaned scheduled runs", extra={"event": "orphaned_runs_reaped", "count": reaped})
+            # Their owners hear the runs didn't finish, as the lease reaper's do.
+            post_reaped_run_notices(recovery_session, [run.id for run in executed])
         finally:
             recovery_session.close()
+        from cowork.services.connectors.teams.delivery import forget_interrupted_deliveries, resume_owed_deliveries
+
+        if interrupted := forget_interrupted_deliveries():
+            logger.warning("Teams deliveries a stop interrupted are unknown",
+                           extra={"event": "teams_deliveries_unknown", "count": interrupted})
+        if owed := resume_owed_deliveries():
+            logger.info("Posting Teams deliveries a stop left unstarted",
+                        extra={"event": "teams_deliveries_resumed", "count": owed})
     except Exception:
         logger.exception("scheduled-run boot recovery failed (non-fatal)")
     clock.begin("model_map_warm")
@@ -700,7 +808,21 @@ async def lifespan(app: FastAPI):
     clock.begin("scheduler_and_channels")
     start_scheduler()
     await _start_channels(app)
+    # Shared docs catch up on what was still waiting when the app quit (see
+    # cowork.docs.sync; on a background thread, so boot never waits).
+    from cowork.docs import sync as shared_docs
+
+    shared_docs.start()
+    from cowork.docs.relay import start_doc_relay, stop_doc_relay
+    from cowork.docs.publish_queue import (
+        pause_doc_publish_worker,
+        start_doc_publish_worker,
+        stop_doc_publish_worker,
+    )
+
     clock.begin("draft_listener")
+    app.state.doc_relay = None
+    app.state.doc_publish_worker = None
     app.state.channel_ingress_reconciler = None
     app.state.artifact_owner_backfill = None
     app.state.artifact_location_backfill = None
@@ -730,6 +852,7 @@ async def lifespan(app: FastAPI):
         # not delay readiness while the configured endpoint is unavailable.
         app.state.router_startup_probe = asyncio.create_task(run_router_startup_probe())
     draft_listener = None
+    preview_listener = None
     # Only where turns run remotely: desktop and in-process deployments keep
     # Uvicorn's own SIGTERM handling and end their turns in the teardown below.
     remote_turns = TurnQueueSettings().is_remote
@@ -737,18 +860,30 @@ async def lifespan(app: FastAPI):
         _end_remote_turns_on_sigterm()
     watchdog = None
     try:
+        # Doc events reach the other replicas' editors; only where replicas share Redis.
+        app.state.doc_relay = start_doc_relay()
+        # Shared doc pages follow their edits; only on an org deployment with Redis.
+        app.state.doc_publish_worker = start_doc_publish_worker()
         draft_listener = await start_draft_listener()
+        preview_listener = await start_preview_listener()
         clock.finished()
         # Last, once nothing left in startup blocks the loop on purpose.
         watchdog = LoopWatchdog(loop_limiters())
         watchdog.start()
         yield
     finally:
+        # Turns still draining queue their pages for the other replicas; this
+        # replica stops taking new uploads it would have to abandon.
+        await pause_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))
         if watchdog is not None:
             watchdog.stop()
-        # First, so no draft request is still reading files or the database
+        # First, beside the turn drain, so a later step that raises can't skip it: a quit or
+        # restart would otherwise leave each turn key live for up to an hour.
+        revoking_turn_keys = asyncio.create_task(_revoke_turn_keys())
+        # Early, so no draft request is still reading files or the database
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
+        await stop_preview_listener(preview_listener)
         from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes
@@ -756,6 +891,8 @@ async def lifespan(app: FastAPI):
         from cowork.coding.inference_proxy import close_inference_client
         from cowork.handlers.jev_route import close_client as close_jev_client
         from cowork.services.artifacts import shutdown_launched_backends
+        from cowork.services.memory_compaction import cancel_compactions
+        from cowork.services.model_list_refresh import cancel_background_refreshes as cancel_model_list_refreshes
         from cowork.services.scratchpad_runtime import close_all as close_scratchpads
         from cowork.coding.service import get_coding_service
 
@@ -768,6 +905,7 @@ async def lifespan(app: FastAPI):
             await _end_remote_turns()
         else:
             _log_cancelled_turns(await registry.shutdown())
+        await revoking_turn_keys
 
         await _cancel_and_wait(getattr(app.state, "channel_ingress_reconciler", None))
         await _cancel_and_wait(getattr(app.state, "artifact_owner_backfill", None))
@@ -779,14 +917,32 @@ async def lifespan(app: FastAPI):
 
         await app.state.channel_ingress.stop_all()
         await drain_background_tasks()
+        await cancel_compactions()
+        await cancel_model_list_refreshes()
         # After the turn drains above, whose endings may each have started a
         # push, and the scheduled runs, which push when they finish.
         await drain_push_notifications()
+        shared_docs.stop()
+        await stop_doc_relay(getattr(app.state, "doc_relay", None))
         # After both turn drains above: each turn they unwound has queued the
-        # close of its scratchpad processes, and those must finish before the
-        # event loop stops.
-        await drain_scratchpad_closes()
+        # close of its scratchpad processes, and its last doc writes their
+        # pages. The worker's stop runs inside the closes' wait: the pod's
+        # grace period has no room for a wait of its own.
+        closes, worker_stop = await asyncio.gather(
+            drain_scratchpad_closes(),
+            stop_doc_publish_worker(getattr(app.state, "doc_publish_worker", None)),
+            return_exceptions=True,
+        )
+        if isinstance(worker_stop, BaseException):
+            logger.warning("doc_publish", exc_info=worker_stop, extra={
+                "event": "doc_publish", "outcome": "stop_failed", "error_type": type(worker_stop).__name__})
+        if isinstance(closes, BaseException):
+            # As before the gather: a failed wait for the closes ends the teardown.
+            raise closes
         await app.state.channel_adapters.shutdown()
+        teams_bot = getattr(app.state, "teams_bot", None)
+        if teams_bot is not None:
+            await teams_bot.aclose()
         get_coding_service().close_all()
         shutdown_launched_backends()
         await close_scratchpads()
@@ -944,6 +1100,16 @@ def create_app() -> FastAPI:
     # PDF export settings come from the process environment alone. An engine
     # other than "render", or "render" without an http(s) URL, stops the start.
     get_export_pdf_settings()
+    # So does COWORK_KEY_FILE: a key file that is missing, unreadable or
+    # malformed stops the start, naming the cause and never a key.
+    from cowork.common.encryption import sealing_keys, warn_ignored_key_settings
+
+    sealing_keys()
+    warn_ignored_key_settings(
+        master_key=settings.master_key,
+        master_key_path_set="master_key_path" in settings.model_fields_set,
+        code_sandbox=settings.code_sandbox,
+    )
 
     from cowork.deployment_identity import initialize_deployment_identity
 
@@ -1006,6 +1172,15 @@ def create_app() -> FastAPI:
         )
         return _server_busy(retry_after=busy_retry_seconds(), status_code=FilesystemBusy.status_code)
 
+    # A permission auth could not verify, answered 503 as any HTTPException
+    # is. The line saying why is logged here, where a person gets the answer,
+    # not where it was raised: a turn that goes on without what auth couldn't
+    # confirm logs its own line instead.
+    @app.exception_handler(ProductPermissionUnavailable)
+    async def _permission_unavailable(request, exc):
+        report_permission_unavailable(exc)
+        return await http_exception_handler(request, exc)
+
     # A question that reached a replica already ending its turns for a
     # shutdown (RunRegistry.close). Refused as a busy server is: the client
     # waits Retry-After, and its retry reaches another replica, which the
@@ -1039,10 +1214,37 @@ def create_app() -> FastAPI:
     async def _shared_connection(request, exc: SharedConnectionError):
         return JSONResponse({"detail": exc.detail}, status_code=403)
 
+    # A sealed connection whose record won't open, read by a request: a list,
+    # a delete, or a turn's scrubbing registration. Its message names the
+    # connection and the cause, never a value.
+    @app.exception_handler(SealedRecordError)
+    async def _sealed_connection_unopenable(request, exc: SealedRecordError):
+        logger.error(
+            "A saved connection can't be opened",
+            extra={"event": "sealed_connection_unopenable", "connection": exc.connection, "reason": exc.cause},
+        )
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    # A save whose sealed record would be larger than the vault reads back
+    # (SealedDataVault.save). Its message names the connection and the sizes.
+    @app.exception_handler(RecordTooLargeError)
+    async def _record_too_large(request, exc: RecordTooLargeError):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    # A save with a key file whose values hold a field named like the sealed
+    # mark (SealedDataVault.save). Its message names the connection and the
+    # field, never a value.
+    @app.exception_handler(ReservedFieldError)
+    async def _reserved_field(request, exc: ReservedFieldError):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
     # Bearer-token auth. On by default in local mode (see AppSettings.
-    # require_auth). Token is auto-generated on first startup when
-    # COWORK_AUTH_TOKEN is not set, then persisted to <cowork_home>/.env so
-    # the desktop app and subsequent server runs share the same secret.
+    # require_auth), and always on while the server holds the desktop app's
+    # launch hand-off (cowork.app_secret.held_handoff), whose token lives in
+    # memory for this launch only. Otherwise the token is auto-generated on
+    # first startup when COWORK_AUTH_TOKEN is not set, then persisted to
+    # <cowork_home>/.env so a client started from a terminal and later server
+    # runs share the same secret.
     #
     # Registered BEFORE CORS so CORS ends up the outer layer (Starlette applies
     # the last-added middleware outermost): a 401 from the auth layer still
@@ -1119,13 +1321,19 @@ def create_app() -> FastAPI:
                 f"COWORK_MANAGED_DIR's shared registry is malformed: {error}. "
                 "Fix or remove the file; a missing one shares nothing."
             ) from error
-        from anton.core.datasources.data_vault import LocalDataVault
+        from cowork.services.connectors.persist import data_vault_at
 
+        try:
+            managed_connections = str(len(data_vault_at(managed.vault_dir).list_connections()))
+        except SealedRecordError:
+            # The lifespan's sealed-data check names every record that won't
+            # open (refuse_unopenable_sealed_data); this count leaves it to that.
+            managed_connections = "an unknown number of"
         logger.info(
-            "managed folder: %s (%d skills, %d connections, %d shared connections)",
+            "managed folder: %s (%d skills, %s connections, %d shared connections)",
             managed.root,
             len(managed.skill_slugs()),
-            len(LocalDataVault(managed.vault_dir).list_connections()),
+            managed_connections,
             len(shared_connections.root),
         )
 
@@ -1151,6 +1359,8 @@ def create_app() -> FastAPI:
     # Identity headers need the code sandbox, and the sandbox needs a kernel
     # and an anton that hold it (cowork.code_sandbox.check_startup).
     check_code_sandbox_startup(settings, remote_turns=TurnQueueSettings().is_remote)
+    # And COWORK_DESKTOP_SANDBOX=on needs an anton that carries Seatbelt.
+    check_desktop_sandbox_startup()
     # The edge's access check and stopped page for each live-app slot carry
     # only the visitor's viewer sign-in cookie, and a slot's stop report
     # carries nothing; each route checks its caller itself
@@ -1163,6 +1373,11 @@ def create_app() -> FastAPI:
         ask_user_enabled=settings.ask_user_enabled,
         remote_turns=TurnQueueSettings().is_remote,
     )
+
+    # Validate hosted request bodies inside the identity and CORS middleware.
+    # This lets both layers process refusals and keeps desktop uploads uncapped.
+    if settings.tenancy_mode == "org":
+        app.add_middleware(BodyLimitMiddleware)
 
     # Org mode, or local tenancy that trusts identity headers: build a
     # per-request Principal from the identity headers. Added first so it sits
@@ -1201,42 +1416,64 @@ def create_app() -> FastAPI:
         else:
             logger.info("storage: org-keyed shared root at %s", settings.storage.shared_root)
 
-    if settings.require_auth:
-        # The token is mirrored into cowork_home()/.env so a desktop user can
-        # read it back. On an org deployment cowork_home() is shared storage
-        # that every organization's agent pod can read and write, so mirroring
-        # a bearer token there would publish it to every tenant and let any of
-        # them overwrite it. Inert today only because require_auth defaults off
-        # and no values file sets it; guarded so turning it on is not a trap.
+    handoff = app_secret.held_handoff()
+    if settings.require_auth or handoff is not None:
+        # Outside a launch hand-off the token is mirrored into
+        # cowork_home()/.env so a desktop app that predates the hand-off, or a
+        # client started from a terminal, can read it back. On an org
+        # deployment cowork_home() is shared storage that every
+        # organization's agent pod can read and write, so mirroring a bearer
+        # token there would publish it to every tenant and let any of them
+        # overwrite it. Inert today only because require_auth defaults off and
+        # no values file sets it; guarded so turning it on is not a trap. A
+        # desktop launch that holds the hand-off is refused too: only the
+        # .env file, which agent code can write, could have named org tenancy
+        # there. cowork.cli.main refuses that launch first, with a line the
+        # desktop shows; this covers a caller that builds the app directly.
         if settings.tenancy_mode == "org":
             raise RuntimeError(
-                "COWORK_REQUIRE_AUTH is not supported in org tenancy mode: the bearer token "
-                "would be mirrored into shared storage readable by every organization. "
+                "COWORK_REQUIRE_AUTH is not supported in org tenancy mode, nor is the desktop "
+                "app's launch hand-off: the bearer token would be mirrored into shared storage "
+                "readable by every organization, and the desktop always runs local tenancy. "
                 "Org deployments authenticate at the ingress instead."
             )
         env_path = cowork_home() / ".env"
-        if settings.trust_identity_headers:
+        if handoff is not None:
+            # The desktop app handed this launch its token on stdin
+            # (cowork.app_secret.read_handoff_from_stdin). It stays in memory:
+            # nothing generates, mirrors or reads a token from cowork-home's
+            # .env, which agent code can read and write, and a copy an
+            # earlier launch wrote there is removed.
+            token = handoff.auth_token
+            remove_auth_token(env_path)
+        elif settings.trust_identity_headers or launch_value(file_variable(name="COWORK_AUTH_TOKEN")):
             # With identity headers on, the token acts as any person, and the
             # desktop app, which reads the copy in cowork-home's .env, never
-            # runs here. The token comes from the process environment alone,
-            # never settings.auth_token, which cowork-home's .env also fills,
-            # and a copy an earlier start wrote there is removed.
-            token = os.environ.get("COWORK_AUTH_TOKEN", "")
+            # runs here. A token in the file COWORK_AUTH_TOKEN_FILE names is
+            # kept off the disk the same way, with identity headers on or off.
+            # The token comes from the process environment alone, or that
+            # file, never settings.auth_token, which cowork-home's .env also
+            # fills, and a copy an earlier start wrote there is removed. A
+            # local launch has moved both variables out of os.environ by now,
+            # so both reads go through launch_value.
+            token = process_secret(name="COWORK_AUTH_TOKEN")
             if not token:
                 raise RuntimeError(
-                    "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN in the server's "
-                    "environment: with identity headers on, the token acts as any person, "
-                    "so Cowork neither generates it nor keeps a copy in cowork-home's .env. "
-                    "Set COWORK_AUTH_TOKEN where the server starts."
+                    "COWORK_TRUST_IDENTITY_HEADERS needs COWORK_AUTH_TOKEN or COWORK_AUTH_TOKEN_FILE "
+                    "in the server's environment: with identity headers on, the token acts as any "
+                    "person, so Cowork neither generates it nor keeps a copy in cowork-home's .env. "
+                    "Set one of them where the server starts."
                 )
             remove_auth_token(env_path)
         else:
             token = settings.auth_token or ensure_auth_token(env_path)
             sync_auth_token(env_path, token)
-        # Codex has a separate, process-local inference credential, not the
-        # desktop's API token. These exact routes retain their own constant-time
-        # credential check and LoopbackDesktopOnly guard. Do not exempt the
-        # coding prefix: that would expose task/filesystem APIs to the agent.
+        # Codex has a separate inference credential, not the desktop's API
+        # token: each engine session's own `inference` capability token
+        # (cowork.capability_tokens). These exact routes check it themselves
+        # (coding._require_inference_client) behind the LoopbackDesktopOnly
+        # guard. Do not exempt the coding prefix: that would expose
+        # task/filesystem APIs to the agent.
         channel_webhook_paths.update(
             f"/api/v1/coding/inference/{path}" for path in INFERENCE_PATHS
         )
@@ -1245,8 +1482,8 @@ def create_app() -> FastAPI:
         )
         logger.info("auth: bearer-token authentication enabled")
 
-    # Configure CORS outside the authentication and principal layers. The
-    # no-store wrapper added below remains outermost.
+    # Configure CORS outside the authentication and principal layers. Only the
+    # no-store wrapper and, when present, the Host check sit outside it.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.allowed_origins,
@@ -1270,18 +1507,48 @@ def create_app() -> FastAPI:
             "/api/v1/settings",
             "/api/v1/connectors/oauth",
             "/api/v1/capabilities",
+            "/api/v1/runtime-credential/minds/inference-key",
         ),
     )
 
+    # Without a token, a DNS-rebound page could reach every route under its own
+    # hostname. Outermost, so it refuses before CORS, auth or any handler. The
+    # public base URL's host is the operator's own tunnel or domain.
+    if settings.tenancy_mode == "local" and not settings.require_auth and handoff is None:
+        public_host = urlparse(settings.public_base_url).hostname or ""
+        # The check compares ASCII names, so only the host must be ASCII;
+        # webhook URLs keep the configured path as it is.
+        if not public_host.isascii():
+            raise RuntimeError(
+                f"COWORK_PUBLIC_BASE_URL host {public_host!r} must use its ASCII (xn--) spelling, "
+                "the form browsers send as Host."
+            )
+        app.add_middleware(
+            RebindingHostMiddleware,
+            allowed_hosts=[*settings.allowed_hosts, public_host],
+            exempt_paths=channel_webhook_paths,
+        )
+
     # Include v1 API routes
     app.include_router(v1_router)
+    # Beside api_router: its bind_project_viewer takes a Request, which a WebSocket route cannot give.
+    app.include_router(realtime_ws_router)
 
     _install_channels(app, channel_webhook_paths)
+
+    # The Teams connector's internal routes, called only by the recording proxy and signed by it, so
+    # they join the paths the bearer and identity layers skip.
+    from cowork.api.v1.endpoints.connectors.teams import install_teams_routes
+
+    install_teams_routes(app, channel_webhook_paths)
 
     # ENG-2094: every route must declare a Permission (require(...)) so a
     # walker can tell "open on purpose" from "someone forgot the line" — see
     # route_walker.py and its docstring. Boot-time, not just CI, so a gap
     # can't reach any environment undetected.
+    if not checked_routes(app):
+        # ENG-3364: an empty walk passes every check below, so it must not boot.
+        raise RuntimeError("the route walk found no routes, so no Permission was checked (ENG-2094, ENG-3364)")
     gaps = undeclared_routes(app)
     if gaps:
         # route_key, not route.methods: APIWebSocketRoute has no .methods, so
@@ -1324,16 +1591,13 @@ def _warn_if_the_front_door_outranks_the_identity_layer(app: FastAPI) -> None:
     if settings.tenancy_mode != "org" or settings.identity_enforce == "enforce":
         return
 
-    from fastapi.routing import APIRoute, APIWebSocketRoute
-
     from cowork.api.v1.permissions import Authenticated
     from cowork.api.v1.route_walker import declared_permissions
 
     still_enforcing = sum(
         1
-        for route in app.routes
-        if isinstance(route, (APIRoute, APIWebSocketRoute))
-        and any(issubclass(cls, Authenticated) for cls in declared_permissions(route))
+        for route in checked_routes(app)
+        if any(issubclass(cls, Authenticated) for cls in declared_permissions(route))
     )
     logger.warning(
         "identity_enforce=%s applies to TrustedHeaderMiddleware only. %d route(s) "

@@ -49,17 +49,56 @@ class ConnectionExistsError(Exception):
     """A ``create_only`` save named a connection that already exists."""
 
 
+ORG_LOCAL_SAVE_REFUSAL = "Connections for an organization are stored in its data vault, not on this server."
+
+
+class OrgLocalSaveRefused(PermissionError):
+    """A save for an organization reached this server's vault, which no org turn reads."""
+
+    def __init__(self) -> None:
+        super().__init__(ORG_LOCAL_SAVE_REFUSAL)
+
+
+def _refuses_local_save(scope: "TenantScope | None") -> bool:
+    """True for an org scope, with or without an org id, and for any save under org tenancy."""
+    return (scope is not None and scope.org_mode) or get_app_settings().tenancy_mode == "org"
+
+
 def own_vault_root(scope: "TenantScope | None" = None) -> Path:
     """The folder of the vault ``scope`` saves into (own_vault_for_scope), and
     the root its record locks are keyed by (vault_lock)."""
-    from cowork.db.scoped import scoped_storage_root
+    from cowork.db.scoped import scoped_storage_root, scoped_user_storage_root
 
-    # Org mode keys the persisted vault per org, the same as SkillService and
-    # FileService. Desktop passes no scope and gets vault_dir unchanged; on an
-    # org deployment a missing scope RAISES rather than falling back, because
-    # the fallback path is the shared namespace root and saved credentials
-    # must never land there.
-    return scoped_storage_root(Path(ConnectorSettings().vault_dir), scope, store="data-vault")
+    # Org mode keys a member's vault per (org, user), as it does memory, so a
+    # member never reads, replaces or edits another member's saved keys. The
+    # top-level files of the org folder are older org-wide records with no
+    # creator; members no longer see them. An org scope with no user (a
+    # channel turn registering secrets to scrub) still reads that folder:
+    # raising there would leave those older records unscrubbed in channel
+    # history. Desktop passes no scope and gets vault_dir unchanged; on an org
+    # deployment a missing scope RAISES rather than falling back, because the
+    # fallback path is the shared namespace root and saved credentials must
+    # never land there.
+    base = Path(ConnectorSettings().vault_dir)
+    if scope is not None and scope.org_mode and scope.user_id:
+        return scoped_user_storage_root(base, scope, store="data-vault")
+    return scoped_storage_root(base, scope, store="data-vault")
+
+
+def data_vault_at(root: Path) -> LocalDataVault:
+    """The vault in folder ``root``, the one way the server builds a vault.
+
+    With COWORK_KEY_FILE set it is a SealedDataVault, which seals every
+    non-bookkeeping value under the key file; otherwise anton's plain
+    LocalDataVault, as on every deployment that hasn't turned sealing on.
+    """
+    from anton.core.datasources.data_vault import LocalDataVault
+
+    from cowork.common.encryption import sealing_keys
+    from cowork.services.connectors.sealed_vault import SealedDataVault
+
+    keys = sealing_keys()
+    return LocalDataVault(root) if keys is None else SealedDataVault(root, keys=keys)
 
 
 def own_vault_for_scope(scope: "TenantScope | None" = None) -> LocalDataVault:
@@ -71,11 +110,9 @@ def own_vault_for_scope(scope: "TenantScope | None" = None) -> LocalDataVault:
     (refuse_planted_links) instead of the server following it. Someone else
     reading what they share goes on without it (_shared_sources).
     """
-    from anton.core.datasources.data_vault import LocalDataVault
-
     root = own_vault_root(scope)
     refuse_planted_links(root)
-    return LocalDataVault(root)
+    return data_vault_at(root)
 
 
 def _registry_for(scope: "TenantScope | None", managed: ManagedFolder | None) -> SharedConnections:
@@ -159,13 +196,11 @@ def _vault_changed_by(
     managed = managed_folder()
     if managed is None and not get_app_settings().trust_identity_headers:
         return own
-    from anton.core.datasources.data_vault import LocalDataVault
-
     registry = _registry_for(scope, managed).root
     own_partition = None if scope is None else scope.org_id
     return LayeredDataVault(
         own=own,
-        managed=None if managed is None else LocalDataVault(managed.vault_dir),
+        managed=None if managed is None else data_vault_at(managed.vault_dir),
         shared=_shared_sources(registry, own_partition=own_partition),
         shared_by_own=frozenset(
             (entry.engine, entry.name) for entry in registry if entry.partition_id == own_partition
@@ -263,7 +298,13 @@ def persist_connection(
     ``scope`` names the vault saved into and the record lock the save takes
     (own_vault_root); a caller passing ``vault`` passes the scope it built
     that vault for.
+
+    Raises ``OrgLocalSaveRefused`` before the vault is touched for an org
+    scope, and for any save under org tenancy: an org's credentials live in
+    auth's data vault.
     """
+    if _refuses_local_save(scope):
+        raise OrgLocalSaveRefused()
     if vault is None:
         vault = vault_for_scope(scope)
 

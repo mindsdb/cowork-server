@@ -53,8 +53,11 @@ async def test_terminal_stream_completion_preserves_terminal_page_contract(monke
             assert session_id == "task-1"
             return object()
 
-        def wait_for_terminal(self, session_id: str, after: int, timeout: float) -> TerminalPage:
+        def wait_for_terminal(
+            self, session_id: str, after: int, timeout: float, *, stop: threading.Event,
+        ) -> TerminalPage:
             assert (session_id, after, timeout) == ("task-1", 2, 15.0)
+            assert not stop.is_set()
             return page
 
     class Request:
@@ -92,10 +95,13 @@ async def test_named_terminal_stream_is_scoped_to_its_tab(monkeypatch) -> None:
             terminal_id: str,
             after: int,
             timeout: float,
+            *,
+            stop: threading.Event,
         ) -> TerminalPage:
             assert (session_id, terminal_id, after, timeout) == (
                 "task-1", "terminal-2", 4, 15.0,
             )
+            assert not stop.is_set()
             return page
 
     class Request:

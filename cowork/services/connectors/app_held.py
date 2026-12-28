@@ -16,11 +16,15 @@ import json
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cowork.app_secret import get_app_secret
 from cowork.services.connectors.custom_mcp import CUSTOM_MCP_ENGINE, is_custom_mcp, refuse_generic_write
 from cowork.services.connectors.layered_vault import LABEL_FIELDS, FilteredDataVault, LayeredDataVault
+from cowork.services.connectors import persist
+
+if TYPE_CHECKING:
+    from cowork.db.scoped import TenantScope
 
 MCP_METHOD = "mcp"
 
@@ -135,6 +139,17 @@ def overlay(root: Path, engine: str, name: str, fields: dict, keys: tuple[str, .
     return out
 
 
+ACCESS_MODES = ("read", "write", "none")
+
+
+def effective_access_mode(root: Path, engine: str, name: str, fields: dict) -> str:
+    """The access mode the agent runs an MCP connection with: while values are
+    app-held, the held mode (never the file's, see AppHeldVault); otherwise the
+    file's. A missing or unknown mode runs as "read"."""
+    mode = held(root, engine, name).get("access_mode") if active() else fields.get("_access_mode")
+    return mode if mode in ACCESS_MODES else "read"
+
+
 def _secure_keys_naming_token(secure_keys: Any, fields: dict) -> list[str] | None:
     """A record's ``secure_keys`` that anton reads as covering a held token.
 
@@ -163,8 +178,8 @@ class AppHeldVault(FilteredDataVault):
     The access mode is the held one, else "read", never the file's: agent code
     can write the file, or delete the connection and save it again, while only
     the secret-guarded routes may set a mode. A save of an MCP connection keeps
-    the token out of the file, holds it here, ignores any mode it carries and
-    holds "read" when no mode is held.
+    the token out of the file, ignores any mode it carries, and once the file
+    is written holds the token here and "read" when no mode is held.
 
     A custom MCP connection (``custom_mcp``) reads nothing from the file but
     its existence: its URL, label and allowed tools come from the held entry,
@@ -183,7 +198,7 @@ class AppHeldVault(FilteredDataVault):
     def _held_mode(self, engine: str, name: str, fields: dict) -> dict:
         if not active() or fields.get("_method") != MCP_METHOD:
             return fields
-        return {**fields, "_access_mode": held(self._root, engine, name).get("access_mode") or "read"}
+        return {**fields, "_access_mode": effective_access_mode(self._root, engine, name, fields)}
 
     def _custom_fields(self, name: str) -> dict[str, str]:
         """A custom connection's fields, from the held entry only."""
@@ -264,12 +279,17 @@ class AppHeldVault(FilteredDataVault):
         secure_keys: list[str] | None = None,
     ) -> object:
         refuse_generic_write(engine)
-        if active() and credentials.get("_method") == MCP_METHOD:
-            credentials = dict(credentials)
-            token = credentials.pop("access_token", None)
-            credentials.pop("_access_mode", None)
-            _hold_token_and_default_mode(self._root, engine, name, token, credentials.get("expires_at"))
-        return super().save(engine, name, credentials, secure_keys=secure_keys)
+        if not active() or credentials.get("_method") != MCP_METHOD:
+            return super().save(engine, name, credentials, secure_keys=secure_keys)
+        credentials = dict(credentials)
+        token = credentials.pop("access_token", None)
+        credentials.pop("_access_mode", None)
+        saved = super().save(engine, name, credentials, secure_keys=secure_keys)
+        # Held only once the record is written. A save the sealed vault refuses (ReservedFieldError,
+        # RecordTooLargeError) or that fails otherwise would leave the token in memory, and a later
+        # read at this name would lay it over whatever record is saved there next.
+        _hold_token_and_default_mode(self._root, engine, name, token, credentials.get("expires_at"))
+        return saved
 
 
 def turn_vault(data_vault: Any, *, source_vault: Any, root: Path) -> Any:
@@ -285,3 +305,16 @@ def turn_vault(data_vault: Any, *, source_vault: Any, root: Path) -> Any:
             is_own=source_vault.answers_from_own if isinstance(source_vault, LayeredDataVault) else None,
         )
     return FilteredDataVault(source=data_vault, hidden=frozenset(), hidden_engines=frozenset({CUSTOM_MCP_ENGINE}))
+
+
+def scoped_turn_vault(scope: TenantScope | None, hidden: frozenset[tuple[str, str]]) -> Any:
+    """The vault a turn for ``scope`` reads, with the ``(engine, name)``
+    connections in ``hidden`` left out.
+
+    The scope's vault (turn_vault_for_scope, which refuses an unbound scope on
+    a partitioned deployment), filtered, then read through turn_vault. Reads
+    the file store; call it off the event loop.
+    """
+    source_vault = persist.turn_vault_for_scope(scope)
+    data_vault = FilteredDataVault(source=source_vault, hidden=hidden) if hidden else source_vault
+    return turn_vault(data_vault, source_vault=source_vault, root=persist.own_vault_root(scope))

@@ -14,6 +14,7 @@ Two things the ad-hoc string-matching used to get wrong:
 """
 from __future__ import annotations
 
+import io
 import json
 import urllib.error
 from pathlib import Path
@@ -112,7 +113,8 @@ def _wire_publish(monkeypatch, tmp_path, target: Path, key: str, *, publish_side
     monkeypatch.setattr(
         publish, "get_app_settings",
         lambda: SimpleNamespace(
-            tenancy_mode="local", connector=SimpleNamespace(vault_dir=str(tmp_path / "vault"))
+            tenancy_mode="local", publish_token="",
+            connector=SimpleNamespace(vault_dir=str(tmp_path / "vault")),
         ),
     )
     monkeypatch.setattr(
@@ -225,6 +227,38 @@ def test_a_401_keeps_the_credentials_advice_instead_of_the_server_text(tmp_path,
     msg = str(error.value)
     assert "Invalid token" not in msg
     assert "invalid or expired credentials" in msg
+
+
+@pytest.mark.parametrize(("status", "body", "expected_type", "message"), [
+    (404, {"error": "Not Found"}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (404, {"detail": "Not Found"}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (404, b"404 page not found\n", publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (405, {}, publish.PublisherUnavailable, "Publishing is unavailable on this MindsHub deployment"),
+    (404, {"error": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
+    (404, {"detail": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
+    (404, b"Report does not exist\n", publish.PublishRejected, "Report does not exist"),
+    (404, {"message": "Report does not exist"}, publish.PublishRejected, "Report does not exist"),
+    (401, {}, publish.PublishRejected, "invalid or expired credentials"),
+    (500, {}, publish.PublishRejected, "500"),
+])
+def test_private_publisher_reports_its_own_upload_result(
+    tmp_path, monkeypatch, private_inference_launch, offline_publisher_transport, status, body, expected_type, message,
+):
+    page = tmp_path / "report.html"
+    page.write_text("<html></html>")
+    _wire_publish(monkeypatch, tmp_path, page, "report.html", publish_side_effect=None)
+    attempted = []
+
+    def private_upload(_source, *, api_key, publish_url, **kwargs):
+        attempted.append((publish_url, api_key))
+        response = io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode())
+        raise urllib.error.HTTPError(f"{publish_url}/upload", status, "Rejected", {}, response)
+
+    monkeypatch.setattr("anton.publisher.publish", private_upload)
+    key, destination = publish.desktop_publish_credential()
+    with pytest.raises(expected_type, match=message):
+        publish.publish_artifact(page, artifacts_base=tmp_path, api_key=key, publish_url=destination)
+    assert attempted == [(private_inference_launch, "key")]
 
 
 def test_long_server_text_keeps_its_end_where_pip_names_the_cause(tmp_path, monkeypatch):
@@ -466,3 +500,22 @@ def test_a_report_the_owner_record_refuses_is_logged_orphaned_and_not_kept(tmp_p
         )
     assert not published_json.exists()
     assert any("orphaned_publish" in r.getMessage() for r in caplog.records)
+
+
+def test_a_refused_website_on_the_desktop_update_route_is_409_with_its_code():
+    from cowork.services.publish import WEBSITE_REFUSALS, WEBSITE_REQUIRES_PUBLISH_KEY_CODE, WebsiteRefused
+
+    refused = WebsiteRefused(WEBSITE_REQUIRES_PUBLISH_KEY_CODE)
+    with _patch_context(), patch.object(publish_ep, "_update", side_effect=refused):
+        res = _client().post("/api/v1/publish/update", json={"path": "/some/art"})
+    assert res.status_code == 409
+    assert res.json() == {
+        "detail": WEBSITE_REFUSALS[WEBSITE_REQUIRES_PUBLISH_KEY_CODE], "code": WEBSITE_REQUIRES_PUBLISH_KEY_CODE,
+    }
+
+
+def test_the_desktop_publish_route_takes_no_website_mode():
+    with _patch_context(), patch.object(publish_ep, "_publish") as published:
+        res = _client().post("/api/v1/publish/", json={"path": "/some/art", "access": {"mode": "website"}})
+    assert res.status_code == 422
+    published.assert_not_called()

@@ -35,9 +35,11 @@ OWNERSHIP_UNAVAILABLE = "Published page ownership is unavailable. Try again late
 
 
 def protects_publisher(publish_url: str) -> bool:
+    """An empty URL names no publisher, so there is nothing to protect."""
     settings = get_app_settings()
     return (
-        settings.tenancy_mode != "org"
+        bool(publish_url)
+        and settings.tenancy_mode != "org"
         and settings.trust_identity_headers
         and not is_mindshub_publish_url(publish_url)
     )

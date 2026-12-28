@@ -535,6 +535,55 @@ def test_remote_branch_selection_works_on_the_first_clone_and_next_task(tmp_path
         assert prepared.primary.base_branch == "staging"
 
 
+def test_include_local_changes_on_an_unborn_branch_layers_working_files_over_the_staged_baseline(tmp_path):
+    repo = tmp_path / "new"
+    repo.mkdir()
+    git(repo, "init")
+    (repo / "notes").write_text("staged")
+    git(repo, "add", "notes")
+    (repo / "notes").write_text("edited after staging")
+    (repo / "extra").write_text("untracked")
+    index = (repo / ".git/index").read_bytes()
+    manager = ProjectWorkspaceManager(WorkspaceManager(tmp_path / "runtime"))
+
+    prepared = manager.prepare("task", project_for(repo), TaskRepositorySetup(include_local_changes=True))
+    task = Path(prepared.primary.workspace_path)
+    assert git(task, "show", "HEAD:notes") == "staged"
+    assert (task / "notes").read_text() == "edited after staging"
+    assert (task / "extra").read_text() == "untracked"
+    assert (repo / ".git/index").read_bytes() == index
+
+
+def test_sandboxed_reads_get_their_private_index_and_objects_from_the_coding_root(tmp_path, monkeypatch):
+    # On Windows a sandboxed Git read runs under another account, which can
+    # open the coding root but not a tempfile folder.
+    repo = tmp_path / "new"
+    repo.mkdir()
+    git(repo, "init")
+    (repo / "notes").write_text("staged")
+    git(repo, "add", "notes")
+    (repo / "notes").write_text("edited after staging")
+    workspaces = WorkspaceManager(tmp_path / "runtime")
+    private: list[Path] = []
+    run = workspaces.git.run
+
+    def record(cwd, *args, **options):
+        environment = options.get("environment") or {}
+        if args[:1] in {("diff",), ("status",)}:
+            private.extend(Path(environment[name]) for name in ("GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY") if name in environment)
+        return run(cwd, *args, **options)
+
+    monkeypatch.setattr(workspaces.git, "run", record)
+
+    ProjectWorkspaceManager(workspaces).prepare("task", project_for(repo), TaskRepositorySetup(include_local_changes=True))
+
+    # The staged baseline's index, then the local changes' index and objects.
+    assert len(private) == 3
+    root = workspaces.root.resolve()
+    assert all(path.resolve().is_relative_to(root) for path in private)
+    assert list(workspaces.scratch_root.iterdir()) == []
+
+
 def test_empty_repository_never_silently_ignores_branch_or_exclude_choice(tmp_path):
     repo = tmp_path / "empty"
     repo.mkdir()

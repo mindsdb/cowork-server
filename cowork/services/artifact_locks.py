@@ -50,7 +50,17 @@ LOCKS_DIRNAME = ".locks"
 
 
 def _lock_path(artifacts_base: Path, slug: str) -> Path:
-    return Path(artifacts_base) / LOCKS_DIRNAME / f"{slug}.lock"
+    """The lock file of one artifact folder. The slug comes from a folder an
+    HTTP route resolved, so it must be one plain path component: anything
+    that could name another place (a separator, `.` or `..`, a NUL) is
+    refused with ValueError, and the lock stays inside the locks folder."""
+    if not isinstance(slug, str):
+        raise ValueError("Invalid artifact slug for a publish lock")
+    # The path is built from the basename, never from the slug as given.
+    name = os.path.basename(slug)
+    if not name or name != slug or name in (".", "..") or "\0" in name or "\\" in name:
+        raise ValueError("Invalid artifact slug for a publish lock")
+    return Path(artifacts_base) / LOCKS_DIRNAME / f"{name}.lock"
 
 
 def _create_exclusive(path: Path) -> bool:
@@ -77,7 +87,11 @@ def acquire(artifacts_base: Path, slug: str, *, ttl_s: float) -> bool:
     error is reported as "not acquired": skipping a publish this turn is safe (the
     next turn retries), publishing twice is not.
     """
-    path = _lock_path(artifacts_base, slug)
+    try:
+        path = _lock_path(artifacts_base, slug)
+    except ValueError:
+        logger.warning("Refused a publish lock for an invalid slug")
+        return False
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -108,7 +122,7 @@ def refresh(artifacts_base: Path, slug: str) -> None:
     """
     try:
         os.utime(_lock_path(artifacts_base, slug))
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         pass
     except OSError:
         logger.warning("Could not refresh publish lock for %s", slug, exc_info=True)
@@ -123,5 +137,7 @@ def release(artifacts_base: Path, slug: str) -> None:
     """
     try:
         _lock_path(artifacts_base, slug).unlink(missing_ok=True)
+    except ValueError:
+        pass
     except OSError:
         logger.warning("Could not release publish lock for %s", slug, exc_info=True)

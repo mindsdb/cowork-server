@@ -15,9 +15,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sys
 from contextlib import contextmanager
 from types import ModuleType
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -346,7 +348,7 @@ def _handler_with_raising_formatter(exc: Exception) -> ResponsesHandler:
 
     async def _stream_response(
         *, conversation, input, model=None, reasoning_effort=None, disabled_connections=None,
-        trace_tags=None, trace_metadata=None, tool_messages=False, model_wait=None, interactive=True, ui_locale=None, schedule_id=None,
+        trace_tags=None, trace_metadata=None, tool_messages=False, model_wait=None, interactive=True, ui_locale=None, schedule_id=None, docs=False, zdr=None, brand=None,
     ):
         if False:
             yield
@@ -502,13 +504,7 @@ def test_collect_raises_400_with_curated_message_for_image_error():
 
 @contextmanager
 def _records_from(name: str, level: int = logging.WARNING):
-    """Capture one logger's records, with that logger forced back on.
-
-    Not caplog: the alembic env used by the migration tests calls fileConfig,
-    which defaults to disable_existing_loggers=True and leaves every logger
-    built before it with disabled=True for the rest of the session. A log
-    assertion running after one of those silently captures nothing, so this
-    clears the flag for the duration and puts it back.
+    """Capture one logger's records through a handler on that logger itself.
     """
     captured: list[logging.LogRecord] = []
 
@@ -518,16 +514,15 @@ def _records_from(name: str, level: int = logging.WARNING):
 
     target = logging.getLogger(name)
     handler = _Capture(level)
-    restore = (target.level, target.propagate, target.disabled)
+    restore = (target.level, target.propagate)
     target.setLevel(level)
     target.propagate = False
-    target.disabled = False
     target.addHandler(handler)
     try:
         yield captured
     finally:
         target.removeHandler(handler)
-        target.level, target.propagate, target.disabled = restore
+        target.level, target.propagate = restore
 
 
 def test_collect_puts_the_same_id_on_the_body_and_the_log_line():
@@ -1087,6 +1082,8 @@ def _byok_failure(status_code, message="Server returned an upstream error"):
     [
         (402, "wallet_empty", te.TOKEN_LIMIT_CODE),
         (429, "included_allowance_exhausted", te.ALLOWANCE_EXHAUSTED_CODE),
+        (429, "window_allowance_exhausted", te.WINDOW_ALLOWANCE_EXHAUSTED_CODE),
+        (403, "model_not_in_tier", te.MODEL_NOT_IN_TIER_CODE),
         (429, "free_air_daily_spend_fuse_exceeded", te.FREE_SERVING_PAUSED_CODE),
         (402, "budget_exceeded", te.BUDGET_EXCEEDED_CODE),
         (429, "rate_limited", te.RATE_LIMITED_CODE),
@@ -1133,10 +1130,11 @@ def test_reason_header_wallet_empty_maps_to_out_of_credits():
 
 def test_spent_free_allowance_is_its_own_card_not_out_of_credits():
     # ENG-1537. These used to share the credits card, but they are different
-    # situations: `access.py` only issues this reason for a free-bucket model on
-    # an org that has NEVER topped up, so the user has not spent money — they
-    # used the free grant, which resets. Telling them "you're out of credits"
-    # both misdescribes it and hides the free way forward.
+    # situations: `access.py` only issues this reason for a model the Free tier
+    # covers (`covered_by_tier` "free") on an org that has NEVER topped up, so
+    # the user has not spent money — they used the free grant, which resets.
+    # Telling them "you're out of credits" both misdescribes it and hides the
+    # free way forward.
     code, message = te.friendly_turn_error(
         _gateway_failure(429, reason="included_allowance_exhausted")
     )
@@ -1177,8 +1175,8 @@ def test_reset_at_rides_the_failed_payload_only_when_present():
 
 # ── The free-Air spend fuse is its own stop ─────────────────────────────────
 #
-# The gate trips `free_air_daily_spend_fuse_exceeded` (429) when the day's free
-# MindsHub Air budget is spent fleet-wide, and denies every org whose wallet
+# The gate trips `free_air_daily_spend_fuse_exceeded` (429) when the day's
+# budget for serving free models is spent fleet-wide, and denies every org whose wallet
 # cannot pay until the end of the UTC day. It must not read as out of credits,
 # which misnames a stop the user did nothing to cause.
 
@@ -1511,13 +1509,36 @@ def test_fuse_copy_names_the_shared_pause_and_the_way_out():
     assert "—" not in te.FREE_SERVING_PAUSED_USER_MESSAGE
 
 
+# A model or model family named as a whole word, so "Air" alone or "DeepSeek
+# Flash" matches and "repair" or "flashing" does not.
+_MODEL_NAME = re.compile(r"\b(mindshub|air|jev|glm|deepseek|gemini|flash)\b")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(te.ALLOWANCE_EXHAUSTED_USER_MESSAGE, id="allowance"),
+        pytest.param(te.FREE_SERVING_PAUSED_USER_MESSAGE, id="fuse"),
+    ],
+)
+def test_the_free_stop_copy_names_no_model(message):
+    # The free allowance and the free-serving fuse can cover more than one
+    # model, so the copy speaks of what is free and names no model. A model
+    # name would tell a user on another free model that the stop is not theirs.
+    lowered = message.lower()
+    assert "free" in lowered
+    assert _MODEL_NAME.search(lowered) is None
+
+
 def test_the_free_allowance_is_never_called_monthly():
-    # The free MindsHub Air allowance is not monthly. Copy that calls it
+    # The free allowance is not monthly. Copy that calls it
     # monthly tells a user who hit it to wait weeks for something that comes
-    # back much sooner. Both strings reach users: the allowance message is the
-    # channel reply on Slack and Discord, and the description is the settings
-    # help text. The allowance message makes no refill claim at all, because an
-    # org with no free grant hits the same stop and nothing refills for it.
+    # back much sooner. Both strings reach callers: the allowance message is the
+    # channel reply on Slack and Discord, and the description is what
+    # `GET /settings/` serves for the field. The allowance message makes no
+    # refill claim at all, because an org with no free grant hits the same stop
+    # and nothing refills for it. The description names no model, because the
+    # free allowance covers more than one.
     from cowork.common.settings.user_settings import UserSettings
 
     allowance = te.ALLOWANCE_EXHAUSTED_USER_MESSAGE
@@ -1528,6 +1549,10 @@ def test_the_free_allowance_is_never_called_monthly():
 
     description = UserSettings.model_fields["max_turn_tokens"].description
     assert "month" not in description.lower()
+    assert (
+        re.search(r"\b(air|jev|glm|deepseek|gemini|flash)\b", description.lower())
+        is None
+    )
 
 
 # Words that would claim the free allowance comes back, or say when. An org
@@ -1661,6 +1686,7 @@ def test_velocity_rate_limit_maps_from_the_body_code_when_the_header_is_lost():
 
 @pytest.mark.parametrize("code", [
     "wallet_empty", "rate_limited", "included_allowance_exhausted",
+    "window_allowance_exhausted", "model_not_in_tier",
     "free_air_daily_spend_fuse_exceeded", "budget_exceeded",
 ])
 def test_a_third_party_body_cannot_select_a_billing_verdict(code):
@@ -2635,6 +2661,13 @@ def test_wire_code_inventory_matches_the_renderer_contract():
         "rate_limited",
         # ENG-1537 — the spent free allowance, split off the credits card.
         "included_allowance_exhausted",
+        # ENG-4186 — a spent Plus/Pro window, and a model outside the plan's
+        # tier. Split off the free-allowance and credits cards because waiting
+        # for the window or upgrading the plan lifts them as well as credits.
+        # The renderer branches land in mindsdb/cowork's ChatView.jsx + its
+        # turnFailureCards list.
+        "window_allowance_exhausted",
+        "model_not_in_tier",
         # ENG-1992 — a content-shaped rejection the server already repaired;
         # distinct copy from image_format (no re-upload needed).
         "content_recovery",
@@ -2657,6 +2690,9 @@ def test_wire_code_inventory_matches_the_renderer_contract():
         # another model is a way forward. The renderer branch lands in
         # mindsdb/cowork's ChatView.jsx + its turnFailureCards list.
         "model_restricted",
+        # Zero data retention rules the model out. Shares the model card; the
+        # renderer gives it ZDR copy instead of naming an admin.
+        "zdr_restricted",
         # ENG-1585 — a spent organization budget. Split off the credits card
         # because credits cannot lift it; an admin raises it in Budgets. The
         # renderer branch lands in mindsdb/cowork's ChatView.jsx.
@@ -2725,6 +2761,8 @@ def test_no_return_emits_a_literal_code():
         # The rung the ticket's headline case takes.
         (402, "wallet_empty", te.TOKEN_LIMIT_CODE),
         (429, "included_allowance_exhausted", te.ALLOWANCE_EXHAUSTED_CODE),
+        (429, "window_allowance_exhausted", te.WINDOW_ALLOWANCE_EXHAUSTED_CODE),
+        (403, "model_not_in_tier", te.MODEL_NOT_IN_TIER_CODE),
         (429, "free_air_daily_spend_fuse_exceeded", te.FREE_SERVING_PAUSED_CODE),
         (402, "budget_exceeded", te.BUDGET_EXCEEDED_CODE),
         (429, "rate_limited", te.RATE_LIMITED_CODE),
@@ -3046,6 +3084,8 @@ def test_responses_emits_model_for_every_model_unavailable_code():
 @pytest.mark.parametrize("reason,forbidden_code", [
     ("wallet_empty", "token_limit"),
     ("included_allowance_exhausted", "included_allowance_exhausted"),
+    ("window_allowance_exhausted", "window_allowance_exhausted"),
+    ("model_not_in_tier", "model_not_in_tier"),
     ("free_air_daily_spend_fuse_exceeded", "free_serving_paused"),
     ("budget_exceeded", "budget_exceeded"),
     ("rate_limited", "rate_limited"),
@@ -3313,6 +3353,177 @@ def test_remote_model_restricted_error_keeps_its_own_code():
     )
 
 
+def _zdr_failure(*, url, carrier="header"):
+    """The gateway's ZDR 403 as an anton without ZdrRestrictedError surfaces it."""
+    exc = _restricted_failure(url=url, carrier=carrier)
+    inner = exc.__cause__
+    if carrier == "header":
+        inner.response.headers["X-MindsHub-Deny-Detail"] = "zdr_restricted"
+    else:
+        inner.body["deny_detail"] = "zdr_restricted"
+    return exc
+
+
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_the_zdr_deny_detail_maps_to_zdr_restricted(carrier):
+    code, message = te.friendly_turn_error(_zdr_failure(url=_minds_gateway_url(), carrier=carrier))
+    assert code == te.ZDR_RESTRICTED_CODE
+    assert message == te.ZDR_RESTRICTED_USER_MESSAGE
+
+
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_third_party_cannot_claim_zdr_ruled_out_the_model(carrier):
+    exc = _zdr_failure(url="https://openrouter.ai/api/v1/chat/completions", carrier=carrier)
+    result = te.friendly_turn_error(exc)
+    assert result is None or result[0] != te.ZDR_RESTRICTED_CODE
+
+
+@pytest.mark.parametrize("carrier", ["header", "body"])
+def test_a_view_only_workspace_names_itself_rather_than_an_unexpected_error(carrier):
+    exc = _restricted_failure(url=_minds_gateway_url(), carrier=carrier)
+    inner = exc.__cause__
+    if carrier == "header":
+        inner.response.headers["X-MindsHub-Deny-Detail"] = "workspace_read_only"
+    else:
+        inner.body["deny_detail"] = "workspace_read_only"
+    with patch("cowork.services.inference_key.remint_after_view_only") as remint:
+        code, message = te.friendly_turn_error(exc)
+    assert code == te.GENERIC_TURN_ERROR_CODE
+    assert message == te.WORKSPACE_READ_ONLY_USER_MESSAGE
+    remint.assert_called_once()
+
+
+def test_anton_zdr_error_keeps_its_copy_in_process():
+    copy = "Zero data retention is on for your organization, so the model 'sonnet' isn't available."
+    exc = _FakeModelErr(copy, "zdr_restricted", "sonnet")
+    assert te.model_unavailable_info(exc) == ("zdr_restricted", "sonnet")
+    assert te.friendly_turn_error(exc) == (te.ZDR_RESTRICTED_CODE, copy)
+
+
+async def test_an_in_process_zdr_refusal_refreshes_the_saved_model_list(monkeypatch):
+    # The desktop's next turn must not pick the refused model from a stale saved list.
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    frames = await _collect_produce_sse(_handler_with_raising_formatter(_zdr_failure(url=_minds_gateway_url())))
+    payload = json.loads([f for f in frames if "response.failed" in f][0].split("data: ", 1)[1].strip())
+    assert payload["code"] == te.ZDR_RESTRICTED_CODE
+    assert len(scheduled) == 1
+
+
+async def test_an_in_process_admin_restriction_does_not_refresh_the_saved_model_list(monkeypatch):
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    await _collect_produce_sse(_handler_with_raising_formatter(_restricted_failure(url=_minds_gateway_url())))
+    assert scheduled == []
+
+
+def test_a_non_streaming_zdr_refusal_refreshes_the_saved_model_list(monkeypatch):
+    # A desktop stream=false turn answers 400 and still refreshes the saved list.
+    from cowork.handlers import responses as responses_mod
+
+    scheduled = []
+    monkeypatch.setattr(
+        responses_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    handler = _handler_with_raising_formatter(_zdr_failure(url=_minds_gateway_url()))
+    handler.scope = object()
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(handler._collect(stream=None, conversation_id=uuid4(), model="anton", original_content="hi"))
+    assert err.value.status_code == 400
+    assert err.value.detail["code"] == te.ZDR_RESTRICTED_CODE
+    assert scheduled == [handler.scope]
+
+
+@pytest.mark.parametrize(("zdr", "refreshes"), [(True, True), (False, False)])
+async def test_an_in_process_channel_zdr_refusal_refreshes_the_saved_model_list(monkeypatch, zdr, refreshes):
+    from cowork.channels import runtime as runtime_mod
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    scheduled = []
+    monkeypatch.setattr(
+        runtime_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    failure = _zdr_failure if zdr else _restricted_failure
+    await runtime_mod._refresh_if_zdr_refusal(LOCAL_SCOPE, failure(url=_minds_gateway_url()))
+    assert scheduled == ([LOCAL_SCOPE] if refreshes else [])
+
+
+async def test_an_in_process_channel_turn_refused_for_zdr_refreshes_and_keeps_its_error(monkeypatch):
+    # The turn's own exception propagates unchanged, and the question is still saved.
+    from types import SimpleNamespace
+
+    from cowork.channels import runtime as runtime_mod
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.db.scoped import LOCAL_SCOPE
+    from _fakes import inline_run_db
+
+    refusal = _zdr_failure(url=_minds_gateway_url())
+    scheduled, saved = [], []
+    monkeypatch.setattr(
+        runtime_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal", scheduled.append,
+    )
+    runtime = object.__new__(runtime_mod.AntonChannelRuntime)
+
+    class _Refused:
+        def stream_response(self, **_kwargs):
+            return None
+
+        async def formatter(self, stream, model, event_sink, **_kwargs):
+            raise refusal
+            yield  # pragma: no cover
+
+    class _Service:
+        def __init__(self, session):
+            pass
+
+        def save_user_message(self, conversation_id, content, created_at=None):
+            saved.append(content)
+
+    async def text_only(scoped, adapter, event, text):
+        return [{"type": "text", "text": text}]
+
+    monkeypatch.setattr(
+        runtime, "_read_turn_setup",
+        lambda scoped, conversation: runtime_mod._TurnSetup(harness_id="anton", settings=UserSettings()),
+        raising=False,
+    )
+    monkeypatch.setattr(runtime, "build_input_blocks", text_only, raising=False)
+    monkeypatch.setattr(runtime_mod, "get_harness", lambda harness_id: _Refused())
+    monkeypatch.setattr(runtime_mod, "ConversationService", _Service)
+    monkeypatch.setattr(runtime_mod, "run_db", inline_run_db(None))
+    event = SimpleNamespace(message=SimpleNamespace(content="hi", is_group=False, sender_name=None, attachments=[]))
+
+    with pytest.raises(type(refusal)) as raised:
+        await runtime._run_anton(LOCAL_SCOPE, SimpleNamespace(id=uuid4()), event)
+
+    assert raised.value is refusal
+    assert saved == ["hi"]
+    assert scheduled == [LOCAL_SCOPE]
+
+
+def test_remote_zdr_restricted_error_keeps_its_own_code():
+    code, message = te.remote_turn_error("ZdrRestrictedError: no 'sonnet' under ZDR")
+    assert (code, message) == (te.ZDR_RESTRICTED_CODE, "no 'sonnet' under ZDR")
+    assert te.remote_turn_error("ZdrRestrictedError: ") == (
+        te.ZDR_RESTRICTED_CODE, te.ZDR_RESTRICTED_USER_MESSAGE,
+    )
+
+
+def test_zdr_restricted_is_a_model_unavailable_code():
+    # The scheduler's default-model fallback and the switch-model card key on this set.
+    assert te.ZDR_RESTRICTED_CODE in te.MODEL_UNAVAILABLE_CODES
+    lowered = te.ZDR_RESTRICTED_USER_MESSAGE.lower()
+    assert "another model" in lowered and "credit" not in lowered and "admin" not in lowered
+
+
 def test_model_restricted_copy_offers_another_model_not_credits():
     lowered = te.MODEL_RESTRICTED_USER_MESSAGE.lower()
     assert "admin" in lowered
@@ -3337,6 +3548,8 @@ _PROBE_RESET_AT = "2026-09-25T00:00:00Z"
         (429, "rate_limited", None),
         (429, "free_air_daily_spend_fuse_exceeded", _PROBE_RESET_AT),
         (429, "included_allowance_exhausted", _PROBE_RESET_AT),
+        (429, "window_allowance_exhausted", _PROBE_RESET_AT),
+        (403, "model_not_in_tier", None),
         (402, "wallet_empty", None),
         (402, "budget_exceeded", None),
         (503, "policy_unavailable", None),
@@ -3433,4 +3646,126 @@ def test_a_remote_per_model_budget_stop_names_the_model(monkeypatch):
     assert message == (
         "Your team's monthly spending budget for Claude Haiku is used up. Other models still work. "
         "An administrator can raise it in Budgets."
+    )
+
+
+# ── ENG-4186: the plan-window and model-tier fields ──────────────────────
+
+
+class _Body(Exception):
+    def __init__(self, body=None, response=None, **attrs):
+        super().__init__("denied")
+        self.body = body
+        self.response = response
+        for name, value in attrs.items():
+            setattr(self, name, value)
+
+
+class _JsonResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(_Body(window="7d"), id="anton_attribute"),
+        pytest.param(_Body(body={"window": "7d"}), id="body_top_level"),
+        pytest.param(_Body(body={"error": {"window": "7d"}}), id="body_envelope"),
+        # The OpenAI SDK keeps only the `error` envelope as `body`; the gateway's
+        # top-level field survives on the response alone.
+        pytest.param(
+            _Body(body={"code": "window_allowance_exhausted"}, response=_JsonResponse({"window": "7d"})),
+            id="response_json",
+        ),
+    ],
+)
+def test_gate_window_reads_every_carrier(exc):
+    wrapped = ConnectionError("denied")
+    wrapped.__cause__ = exc
+    assert te.gate_window(wrapped) == "7d"
+
+
+@pytest.mark.parametrize("value", ["1d", "", 5, None, "5H"])
+def test_gate_window_drops_anything_but_the_two_windows(value):
+    assert te.gate_window(_Body(body={"window": value}, response=_JsonResponse({"window": value}))) is None
+
+
+def test_gate_window_never_raises_on_an_unreadable_response():
+    assert te.gate_window(_Body(response=_JsonResponse(ValueError("not json")))) is None
+
+
+@pytest.mark.parametrize(("value", "expected"), [("plus", "plus"), ("pro", "pro"), ("free", None), ("x", None)])
+def test_gate_required_tier_keeps_only_a_tier_a_model_can_require(value, expected):
+    assert te.gate_required_tier(_Body(response=_JsonResponse({"required_tier": value}))) == expected
+
+
+def test_a_spent_plan_window_carries_its_reset_instant():
+    assert te.WINDOW_ALLOWANCE_EXHAUSTED_CODE in te.RESET_AT_CODES
+    assert te.MODEL_NOT_IN_TIER_CODE not in te.RESET_AT_CODES
+
+
+def test_both_plan_reasons_are_probe_denials():
+    assert {"window_allowance_exhausted", "model_not_in_tier"} <= te.PROBE_DENIAL_REASONS
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            "WindowAllowanceExhaustedError: anything the pod said",
+            (te.WINDOW_ALLOWANCE_EXHAUSTED_CODE, te.WINDOW_ALLOWANCE_EXHAUSTED_USER_MESSAGE),
+        ),
+        (
+            "ModelNotInTierError: anything the pod said",
+            (te.MODEL_NOT_IN_TIER_CODE, te.MODEL_NOT_IN_TIER_USER_MESSAGE),
+        ),
+    ],
+)
+def test_remote_plan_stops_map_by_type_name_and_drop_the_pod_text(error, expected):
+    assert te.remote_turn_error(error) == expected
+    assert te.remote_error_label(error=error) == error.partition(":")[0]
+
+
+def test_the_failure_frame_carries_the_plan_fields_only_when_set():
+    payload = te.response_failed_payload(
+        "x", te.WINDOW_ALLOWANCE_EXHAUSTED_CODE, reset_at="2026-11-19T18:00:00Z", window="5h",
+    )
+    assert payload["window"] == "5h"
+    assert payload["reset_at"] == "2026-11-19T18:00:00Z"
+    assert "required_tier" not in payload
+
+    payload = te.response_failed_payload("x", te.MODEL_NOT_IN_TIER_CODE, required_tier="pro")
+    assert payload["required_tier"] == "pro"
+    assert "window" not in payload
+    assert "window" not in te.response_failed_payload("x", te.TOKEN_LIMIT_CODE)
+
+
+def test_gateway_error_attribution_uses_the_launch_origin_when_settings_are_unavailable(
+    private_inference_launch, monkeypatch,
+):
+    from urllib.parse import urlsplit
+
+    from cowork.common.settings import user_settings
+
+    def unavailable():
+        raise RuntimeError("settings unavailable")
+
+    monkeypatch.setattr(user_settings, "get_user_settings", unavailable)
+    assert te._configured_minds_host() == urlsplit(private_inference_launch).hostname
+
+
+
+def test_a_hosted_view_only_refusal_shows_its_copy():
+    copy = "You can no longer use the MindsHub workspace this key belongs to, so it can't run models."
+    code, message = te.remote_turn_error(f"WorkspaceReadOnlyError: {copy}")
+    assert code == te.GENERIC_TURN_ERROR_CODE
+    assert message == copy
+    assert te.remote_turn_error("WorkspaceReadOnlyError: ") == (
+        te.GENERIC_TURN_ERROR_CODE, te.WORKSPACE_READ_ONLY_USER_MESSAGE,
     )

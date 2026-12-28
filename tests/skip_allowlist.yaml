@@ -27,4 +27,6 @@
     Premise check. When the model ends the turn before the first answer delta
     lets the client drop mid-answer on replica A, replica B's replay and saved
     answer are still checked, but no mid-turn reconnect happened. That is a
-    fact about the deployment's speed, not a defect.
+    fact about the deployment's speed, not a defect. It also skips in every CI
+    run: it needs two pods reached directly, and CI has no path to a pod, so
+    it runs only by hand.

@@ -20,6 +20,7 @@ import cowork.models.pin  # noqa: F401
 import cowork.models.published_page  # noqa: F401
 import cowork.models.push_device  # noqa: F401
 import cowork.models.project  # noqa: F401
+import cowork.models.project_repository  # noqa: F401
 import cowork.models.schedule  # noqa: F401
 import cowork.models.setting  # noqa: F401
 import cowork.models.shared_resource  # noqa: F401
@@ -39,8 +40,10 @@ def _ensure_sqlite_dir(url: str) -> None:
 
 config = context.config
 
+# fileConfig disables every logger that already exists unless told not to,
+# and the modules this run imported made theirs before it.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = SQLModel.metadata
 

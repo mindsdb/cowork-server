@@ -8,11 +8,11 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, sta
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnly, OpenByDesign, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnly, OpenByDesign, WindowProof, require
 from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings, get_app_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import run_efs
-from cowork.schemas.connectors import OAuthStartRequest, OAuthStartResponse, PickerTokenResponse
+from cowork.schemas.connectors import OAuthFinishRequest, OAuthStartRequest, OAuthStartResponse, PickerTokenResponse
 from cowork.services.connectors.notion_pages import is_token_rejection
 from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.oauth.config import OAUTH_SERVICES
@@ -59,13 +59,11 @@ ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
     "/{service}/start",
     response_model=OAuthStartResponse,
     response_model_by_alias=True,
-    dependencies=[Depends(require(AuthenticatedInOrgMode))],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def start_oauth(service: str, request: Request, scope: ScopeDep,
                        body: OAuthStartRequest = Body(default_factory=OAuthStartRequest)):
     if service not in OAUTH_SERVICES:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown OAuth service: {service!r}")
-    if service == "slack" and not OAuthSettings().slack_connector_enabled:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown OAuth service: {service!r}")
     if scope.org_mode:
         # auth runs the actual PKCE handshake in org mode — no LocalDataVault/
@@ -98,7 +96,9 @@ async def start_oauth(service: str, request: Request, scope: ScopeDep,
 # LoopbackDesktopOnly: returns a raw client_secret, so the credential is the
 # caller being on this machine, the same restriction as settings reveal-key.
 # Only Electron main calls it, so an org deployment refuses it outright.
-@router.get("/{engine}/credentials", dependencies=[Depends(require(LoopbackDesktopOnly))])
+@router.get(
+    "/{engine}/credentials", dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))]
+)
 def get_oauth_credentials(engine: str):
     """Return client_id and client_secret for a builtin-OAuth engine.
     Called by Electron main process only — never exposed to the renderer."""
@@ -187,7 +187,9 @@ def _parse_mcp_identity(user_details: Any, org_details: Any) -> tuple[str, str]:
 # itself (it's TypeScript, the client is Python), so it hands the
 # freshly-obtained access token here instead of calling the provider
 # directly, unlike every other FETCHERS entry.
-@router.post("/{engine}/mcp/identity", dependencies=[Depends(require(LoopbackDesktopOnly))])
+@router.post(
+    "/{engine}/mcp/identity", dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))]
+)
 async def get_mcp_identity(engine: str, body: McpIdentityRequest):
     """Resolve {account_email, account_name} for an MCP-based connector by
     calling its `get_user_details`/`get_organization_details` tools directly
@@ -311,6 +313,16 @@ async def oauth_status(request: Request, scope: ScopeDep, state: str = Query(...
     if outcome.get("status") in {"success", "error"}:
         oauth_service.clear_outcome(state, settings)
     return outcome
+
+
+# AuthenticatedInOrgMode: forwards to auth_proxy.proxy_finish, which binds the
+# sign-in to the caller's own session; auth refuses anyone but its starter.
+@router.post("/finish", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def finish_oauth(body: OAuthFinishRequest, request: Request, scope: ScopeDep):
+    """Finish a web sign-in for the member who started it. Org mode only: the desktop finishes on its own loopback."""
+    if not scope.org_mode:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not available outside org deployments")
+    return await auth_proxy.proxy_finish(body.completion, request, OAuthSettings())
 
 
 # OpenByDesign, standalone reason: this is the OAuth provider's own redirect

@@ -296,8 +296,7 @@ class _Upstream:
 
 
 def test_a_backend_preview_token_forwards_only_for_the_owner(two_people, monkeypatch, launches_backends):
-    """The proxy token is a hash of A's artifact root, as stable as the asset
-    one, and A's backend runs with A's connection secrets: holding the token
+    """A's backend runs with A's connection secrets: holding the token
     must not forward B's request to it."""
     from cowork.services import artifacts, preview_proxy
 
@@ -993,6 +992,34 @@ async def test_two_peoples_same_slug_backends_keep_running(stack, monkeypatch, l
     assert set(artifacts._LAUNCHED_BACKENDS) == roots
     assert all(set(backends) == {"app"} for backends in artifacts._LAUNCHED_BACKENDS.values())
     assert len(artifacts._BACKEND_LAUNCH_LOCKS) == 2
+
+
+async def test_a_partitioned_preview_does_not_reuse_a_backend(stack, monkeypatch, launches_backends):
+    """Where projects are partitioned the proxy forwards only to a backend this
+    server launched for the caller, so the preview never takes over one it
+    did not start."""
+    from cowork.services import artifacts
+
+    app = _artifact(_general(ALICE), "app", title="A app")
+    seen: list[bool] = []
+
+    async def fake_launch(
+        *, slug, artifact_folder, scratchpad_pool, tracked_backends, ds_env, health_timeout,
+        reuse_running=False,
+    ):
+        seen.append(reuse_running)
+        tracked_backends[slug] = {"proc": None, "port": 4242, "pid": 1, "log_path": ""}
+        return {"port": 4242, "pid": 1, "reused": False}
+
+    monkeypatch.setattr("anton.core.artifacts.backend_launcher.launch_artifact_backend", fake_launch)
+    monkeypatch.setattr(artifacts, "_probe_port", lambda _port, **_kw: False)
+    monkeypatch.setattr(artifacts, "_LAUNCHED_BACKENDS", {})
+    monkeypatch.setattr(artifacts, "_BACKEND_LAUNCH_LOCKS", {})
+
+    running = await artifacts._ensure_backend_running(app, 1, scope=ALICE)
+
+    assert running[:2] == (True, "launched")
+    assert seen == [False]
 
 
 class _FakePad:
