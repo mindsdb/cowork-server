@@ -37,6 +37,7 @@ from cowork.code_sandbox import backends_off_message, build_cell_sandbox, code_s
 from cowork.docs.store import DOC_HTML, is_doc_primary
 from cowork.common.paths import (
     O_NOFOLLOW,
+    O_NONBLOCK,
     PinnedDir,
     dir_child_stat,
     dir_open,
@@ -470,9 +471,10 @@ def _load_published_map(folder: Path) -> dict:
 
 
 def _load_published_map_pinned(folder: PinnedDir) -> dict:
-    """Read the direct publish record without following a planted link."""
+    """Read the direct publish record without following a planted link or
+    waiting on a planted FIFO."""
     try:
-        fd = dir_open(folder, ".published.json", os.O_RDONLY | O_NOFOLLOW)
+        fd = dir_open(folder, ".published.json", os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     except OSError:
         return {}
     try:

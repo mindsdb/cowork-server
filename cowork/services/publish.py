@@ -2152,9 +2152,14 @@ def publish_artifact(
         raise ValueError(
             "Only web pages, Markdown, PDF, Word, Excel, PowerPoint, CSV and text artifact content can be published"
         )
+    from cowork.services.artifact_rename import artifact_root
+
+    # The page can sit in a subfolder; its metadata, its revisions and the
+    # card's mtime are the whole artifact's. A loose file has no artifact.
+    artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
     # Every publish path ends here, so this is the one place a widget is kept
     # from going live or being shared; the routes also refuse it up front.
-    if is_widget_folder(published_dir):
+    if is_widget_folder(artifact_dir):
         raise WidgetPublishRefused()
     # anton bundles files from this folder by path. A file there with a second
     # name, such as a hard link a cell made to the project's `.anton/.env`,
@@ -2203,12 +2208,8 @@ def publish_artifact(
 
     # The revision of the files about to be bundled, read before the bundle
     # is built so it names what goes live (ENG-4595). Never raises.
-    from cowork.services.artifact_rename import artifact_root
     from cowork.services.artifact_revisions import published_head_revision_id
 
-    # The page can sit in a subfolder; its revisions and the card's mtime are
-    # the whole artifact's. A loose file has no artifact.
-    artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
     published_revision_id = published_head_revision_id(artifact_dir)
 
     with publication_owner(

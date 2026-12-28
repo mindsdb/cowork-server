@@ -193,6 +193,52 @@ def test_publish_artifact_refuses_a_widget_before_anything_is_built(widget_folde
     assert str(refused.value) == WIDGET_PUBLISH_REFUSAL
 
 
+@pytest.fixture
+def nested_widget_page(tmp_path, local_mode, monkeypatch):
+    """A desktop widget whose page sits in a subfolder, with a live publish
+    record, so /publish/update gets as far as the publish."""
+    folder = tmp_path / "proj" / ".anton" / "artifacts" / "picker"
+    page = folder / "dist" / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("<html><body>pick</body></html>")
+    (folder / "metadata.json").write_text(json.dumps(
+        {"slug": "picker", "type": "html-app", "primary": "dist/index.html", "display": "widget"}
+    ))
+    (page.parent / ".published.json").write_text(json.dumps({"index.html": {
+        "published": True, "report_id": "rid-1", "url": "https://view.example/r/1", "mode": "public",
+    }}))
+
+    def no_upload(*_a, **_kw):
+        raise AssertionError("a widget is never uploaded")
+
+    for module in ("artifacts", "publish"):
+        monkeypatch.setattr(f"cowork.services.{module}._scan_artifact_dirs", lambda *, scope: [folder.parent])
+    monkeypatch.setattr("anton.publisher.publish", no_upload)
+    monkeypatch.setattr(publish, "desktop_publish_credential", lambda: ("k", "https://api.example"))
+    return page
+
+
+@pytest.mark.parametrize("addressed_by", ["folder", "page"])
+@pytest.mark.parametrize("route", ["/api/v1/publish/", "/api/v1/publish/update"])
+def test_the_desktop_routes_refuse_a_widget_with_a_nested_page(nested_widget_page, route, addressed_by):
+    from fastapi.testclient import TestClient
+
+    from cowork.server import create_app
+
+    path = nested_widget_page if addressed_by == "page" else nested_widget_page.parent.parent
+
+    refused = TestClient(create_app(), raise_server_exceptions=False).post(route, json={"path": str(path)})
+
+    assert (refused.status_code, refused.json().get("detail")) == (400, WIDGET_PUBLISH_REFUSAL)
+
+
+def test_the_agents_desktop_publish_refuses_a_widget_with_a_nested_page(nested_widget_page):
+    from cowork.harnesses.anton_harness.tools import _publish_artifact
+
+    with pytest.raises(publish.WidgetPublishRefused):
+        _publish_artifact(str(nested_widget_page))
+
+
 def test_autopublish_and_the_publishable_list_skip_a_widget(widget_folder, monkeypatch):
     decision = artifact_autopublish.needs_publish(widget_folder, widget_folder.parent)
     assert decision.reason == artifact_autopublish.REASON_NOT_PUBLISHABLE
