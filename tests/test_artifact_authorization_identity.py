@@ -1658,7 +1658,7 @@ def test_a_subfolder_page_that_is_no_longer_the_artifacts_own_is_never_made_publ
     assert (record.reason, record.artifact_slug) == ("rule_held", folder.name)
 
 
-def _published_without_identity(issuer, folder, sub, scope, project, monkeypatch, access):
+def _published_without_identity(issuer, folder, sub, scope, project, monkeypatch, access, *, owner_save=True):
     """Leave the subfolder page as a server that sent no key for it did: its
     report, rule and the owner's recorded choice under the upload service's
     own key. Answers (run, uploads, that key)."""
@@ -1670,7 +1670,7 @@ def _published_without_identity(issuer, folder, sub, scope, project, monkeypatch
     monkeypatch.setattr(issuer, "lambda_publish", lambda kwargs: type(issuer).lambda_publish(
         issuer, {**kwargs, "artifact_key": kwargs["artifact_key"] or legacy}
     ))
-    _share_file(sub / "index.html", folder, scope, project, access, owner_save=True)
+    _share_file(sub / "index.html", folder, scope, project, access, owner_save=owner_save)
     assert _uploads[-1]["artifact_key"] is None
     assert _entry(sub)["artifact_key"] == legacy
     if legacy in issuer.rules:
@@ -1745,6 +1745,43 @@ async def test_a_page_published_without_identity_is_never_made_public_by_an_agen
 
     assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is False
     assert len(uploads) == uploaded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ("live_sync", "autopublish"))
+@pytest.mark.parametrize(("emails", "owner_saved"), (
+    (["b@else.com"], True), ([], False),
+), ids=("shared_by_its_owner", "only_ever_autopublished"))
+async def test_a_page_published_without_identity_is_never_shared_with_the_older_root_pages_audience(
+    issuer, scope, local_id, owned_artifact, monkeypatch, caplog, emails, owner_saved, how
+):
+    """The artifact's key can hold the rule of the page it published before
+    this one. The owner never shared this page with those people, so it
+    waits for their save."""
+    _session, project, _conversation, folder = owned_artifact
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+    everyone = {"mode": "restricted", "emails": ["a@else.com"], "org_allowed": True}
+    key = run(everyone, owner_save=True)["artifactKey"]
+    sub = _nest(folder, local_id, "hint")
+    own = {"mode": "restricted", "emails": emails, "org_allowed": False}
+    # Naming nobody is public unless it says owner-only.
+    chosen = {**own, "owner_only": not emails}
+    run, uploads, legacy = _published_without_identity(
+        issuer, folder, sub, scope, project, monkeypatch, chosen, owner_save=owner_saved
+    )
+
+    with caplog.at_level(logging.WARNING, logger="cowork.services.publish"):
+        assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is False
+
+    assert uploads == []
+    assert issuer.rules[key]["allowed_emails"] == ["a@else.com"]
+    assert issuer.rules[legacy]["allowed_emails"] == emails
+    [record] = _mode_changed_records(caplog)
+    assert record.reason == "rule_of_another_page"
+
+    run(chosen, owner_save=True)
+    assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is True
+    assert uploads[-1]["access"] == own
 
 
 @pytest.mark.asyncio
@@ -2391,7 +2428,8 @@ def test_the_owner_choice_record_judges_by_the_narrowest_key_and_fails_closed(sc
     get_app_settings.cache_clear()
 
 
-def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope, monkeypatch):
+@pytest.mark.parametrize("replaces", ("", "a1b2c3d4e/report-1"), ids=("no_older_key", "an_older_key"))
+def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope, monkeypatch, replaces):
     """Two owner saves of one artifact can each find no row and each insert
     one. The unique key lets the first commit; the second's commit fails,
     rolls back, finds the row the first committed and records its own
@@ -2418,7 +2456,9 @@ def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope
                 other.commit()
 
     monkeypatch.setattr(choices, "_stage_choice", stage_then_race)
-    choices.record_owner_choice(key=key, choice=choices.OwnerChoice(AccessMode.RESTRICTED, True), scope=scope)
+    choices.record_owner_choice(
+        key=key, choice=choices.OwnerChoice(AccessMode.RESTRICTED, True), scope=scope, replaces=replaces
+    )
 
     assert raced, "the race never ran"
     assert choices.read_owner_choice(keys=[key], scope=scope) == choices.OwnerChoice(AccessMode.RESTRICTED, True)

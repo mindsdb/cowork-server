@@ -235,16 +235,18 @@ def record_owner_choice(
         replaces = ""
     try:
         with authorization_session(scope) as session:
-            _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
+            # First: its read would flush a staged insert here, outside the
+            # retry below.
             _stage_removal(session, key=replaces)
+            _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
             try:
                 session.commit()
             except IntegrityError:
                 # Another save of the same artifact inserted its row first;
                 # this one replaces it.
                 session.rollback()
-                _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
                 _stage_removal(session, key=replaces)
+                _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
                 session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not record the sharing the artifact's owner chose") from exc

@@ -387,6 +387,9 @@ class AccessModeChanged(PublishRejected):
     Refused before anything is uploaded, so the artifact never goes public
     or password-protected over the rule (_access_mode_refusal).
 
+    Also a restricted re-publish of a page that takes the artifact's key while
+    that key holds the rule of another page (_audience_refusal).
+
     Also a re-publish that would open the artifact wider than the sharing its
     owner last chose, as recorded where the pod can't write
     (cowork.services.artifact_owner_choice): a password artifact whose entry
@@ -1671,6 +1674,25 @@ def _access_mode_refusal(
     return None
 
 
+def _audience_refusal(
+    canonical_key: str | None, entry: Any, *, scope: TenantScope
+) -> Literal["rule_of_another_page"] | None:
+    """Why a restricted re-publish that isn't a person's save must not go
+    ahead (AccessModeChanged), or None. ``entry`` says the page was last
+    published under another key than the artifact's, and the rule under the
+    artifact's key differs from the page's own: it belongs to the page the
+    artifact published before, whose audience the owner never gave this one.
+    A failed read raises."""
+    if not canonical_key or not isinstance(entry, dict):
+        return None
+    if canonical_key in (entry.get("artifact_key"), entry.get("lambda_artifact_key")):
+        return None
+    held = _held_rule([canonical_key], scope)
+    if held is None or held == _stored_rule([_report_rule_key(entry, owner_user_id=scope.user_id)], scope):
+        return None
+    return "rule_of_another_page"
+
+
 def _choice_key_to_narrow(canonical_key: str | None, entry: Any, scope: TenantScope) -> str:
     """The key an owner's save narrows their recorded choice under before it
     uploads: the one the save records under (_rule_key), else, while nothing
@@ -2308,18 +2330,18 @@ def publish_artifact(
             )
         org_scope = scope if scope is not None and scope.org_mode else None
         restricted = access is not None and access.restricted
-        refusal = (
-            _access_mode_refusal(
-                canonical_artifact_key, previous, reuses_report=report_id is not None, scope=org_scope
+        refusal = None
+        if org_scope is not None and not owner_save:
+            refusal = (
+                _audience_refusal(canonical_artifact_key, previous, scope=org_scope)
+                if restricted
+                else _access_mode_refusal(
+                    canonical_artifact_key, previous, reuses_report=report_id is not None, scope=org_scope
+                )
             )
-            if org_scope is not None and not owner_save and not restricted
-            else None
-        )
         if refusal is not None:
             logger.warning(
-                "Refused a re-publish whose .published.json entry isn't restricted: "
-                "MindsHub still holds a restricted rule for the artifact, "
-                "or the entry names no key to read one under",
+                "Refused a re-publish that could open the page to people its owner didn't choose",
                 extra={
                     "event": "artifact_access_mode_changed",
                     "reason": refusal,
