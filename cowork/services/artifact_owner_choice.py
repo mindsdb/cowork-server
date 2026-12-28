@@ -131,7 +131,8 @@ def republish_widening(
     the artifact wider than its owner chose, judged against the narrowest
     choice recorded under any key its rule could sit under (``keys``: the
     artifact's identity first, then each key its entry recorded, which the
-    pod can write but which only ever adds a narrower record). None when it
+    pod can write but which only ever adds a narrower record, then the
+    report's id from before stable ids). None when it
     wouldn't, or when no choice is recorded."""
     choice = read_owner_choice(keys=keys, scope=scope)
     return None if choice is None else widening(mode=mode, choice=choice)
@@ -217,7 +218,7 @@ def restore_after_refused_save(*, narrowing: Narrowing, scope: TenantScope) -> N
 
 
 def record_owner_choice(
-    *, key: str, choice: OwnerChoice, scope: TenantScope, owner_only: bool | None = None
+    *, key: str, choice: OwnerChoice, scope: TenantScope, owner_only: bool | None = None, replaces: str = ""
 ) -> None:
     """Record ``choice`` as the owner's for the artifact under ``key``,
     replacing what was there, under the row's lock (_stage_choice), so a
@@ -225,12 +226,17 @@ def record_owner_choice(
     key the column can't hold, as a legacy loose file's service-generated
     key may be: that artifact keeps no record. A failed write raises
     ArtifactAccessUnavailable. ``owner_only``, when given, records whether
-    the owner kept it to themselves (owner_only_hidden)."""
+    the owner kept it to themselves (owner_only_hidden). ``replaces`` is an
+    older key of the same artifact: its row goes in the same transaction, so
+    a narrower choice left there never outlives this one."""
     if not _keyable(key):
         return
+    if replaces == key or not _keyable(replaces):
+        replaces = ""
     try:
         with authorization_session(scope) as session:
             _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
+            _stage_removal(session, key=replaces)
             try:
                 session.commit()
             except IntegrityError:
@@ -238,9 +244,21 @@ def record_owner_choice(
                 # this one replaces it.
                 session.rollback()
                 _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
+                _stage_removal(session, key=replaces)
                 session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not record the sharing the artifact's owner chose") from exc
+
+
+def _stage_removal(session: ScopedSession, *, key: str) -> None:
+    """Stage the removal of the row under ``key``; nothing for "" or no row."""
+    if not key:
+        return
+    row = session.exec(
+        session.select(ArtifactOwnerChoice).where(ArtifactOwnerChoice.artifact_key == key).with_for_update()
+    ).first()
+    if row is not None:
+        session.delete(row)
 
 
 def _owner_user_id(scope: TenantScope) -> UUID:

@@ -1671,6 +1671,20 @@ def _access_mode_refusal(
     return None
 
 
+def _choice_key_to_narrow(canonical_key: str | None, entry: Any, scope: TenantScope) -> str:
+    """The key an owner's save narrows their recorded choice under before it
+    uploads: the one the save records under (_rule_key), else, while nothing
+    is recorded there, the report's id from before stable ids
+    (_report_rule_key), where a page published without the artifact's
+    identity keeps its choice until this save moves it."""
+    from cowork.services.artifact_owner_choice import read_owner_choice
+
+    key = _rule_key(canonical_key, entry)
+    if read_owner_choice(keys=[key], scope=scope) is not None:
+        return key
+    return _report_rule_key(entry, owner_user_id=scope.user_id) or key
+
+
 def _held_rule(keys: list[str], scope: TenantScope) -> ArtifactRule | None:
     """The first rule MindsHub holds under ``keys``, in order, or
     None when it holds none. A failed read raises, a 409 for a key
@@ -1684,21 +1698,31 @@ def _held_rule(keys: list[str], scope: TenantScope) -> ArtifactRule | None:
 
 
 def _authorization_key(
-    published_dir: Path, artifacts_base: Path, project_id: str | None, scope: TenantScope | None
+    published_dir: Path, published_key: str, artifacts_base: Path, project_id: str | None,
+    scope: TenantScope | None,
 ) -> str | None:
     """One identity spans private drafts, published versions, and comments:
-    the artifact's, from its metadata. A legacy loose file has no metadata
-    and keeps the service-generated key (None)."""
-    if not (published_dir / "metadata.json").is_file():
-        return None
+    the artifact's, from the metadata in its root folder. The page the
+    artifact publishes can sit in a subfolder of it. Any other file in a
+    subfolder has no identity, like a legacy loose file, and keeps the
+    service-generated key (None): under the artifact's key, sharing that file
+    would replace who the artifact's own page is shared with."""
     from cowork.services.artifact_identity import artifact_key, ensure_full_id
+    from cowork.services.artifact_rename import artifact_root, is_artifacts_page
 
-    artifact_id, _metadata = ensure_full_id(published_dir)
+    # The page's own folder is used unresolved, so ensure_full_id still
+    # refuses a linked one.
+    root = published_dir
+    if not (published_dir / "metadata.json").is_file():
+        root = artifact_root(published_dir, artifacts_base)
+        if root is None or not is_artifacts_page(root, published_dir, published_key, artifacts_base):
+            return None
+    artifact_id, _metadata = ensure_full_id(root)
     if scope is not None and scope.org_mode:
         from cowork.services.artifact_authorization_identity import publish_authorization_key
 
         return publish_authorization_key(
-            artifact_id, artifacts_base, published_dir.name, project_id, scope
+            artifact_id, artifacts_base, root.name, project_id, scope
         )
     return artifact_key(artifact_id)
 
@@ -1741,7 +1765,7 @@ def stored_rule_keys(
         artifact, container_dirs=[artifacts_base]
     )
     previous = _load_published_map(published_dir).get(published_key)
-    canonical_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+    canonical_key = _authorization_key(published_dir, published_key, artifacts_base, project_id, scope)
     return _audience_rule_keys(canonical_key, previous, owner_user_id=scope.user_id)
 
 
@@ -1780,7 +1804,7 @@ def held_rule_keys_over_entry(
     entry = _load_published_map(published_dir).get(published_key)
     if not isinstance(entry, dict) or not entry.get("published", True):
         return []
-    canonical_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+    canonical_key = _authorization_key(published_dir, published_key, artifacts_base, project_id, scope)
     return _held_rule_keys(canonical_key, entry, owner_user_id=scope.user_id)
 
 
@@ -1933,7 +1957,7 @@ def pending_datasources(raw_path: str, *, scope: TenantScope | None) -> list[dic
     )
     if not is_fullstack:
         return []
-    artifact_key = _authorization_key(published_dir, found.artifacts_base, None, scope)
+    artifact_key = _authorization_key(published_dir, published_key, found.artifacts_base, None, scope)
     if not artifact_key:
         return []
     target = _ApprovalTarget(
@@ -2152,6 +2176,11 @@ def publish_artifact(
         raise ValueError(
             "Only web pages, Markdown, PDF, Word, Excel, PowerPoint, CSV and text artifact content can be published"
         )
+    from cowork.services.artifact_rename import artifact_root
+
+    # The page can sit in a subfolder; its metadata, its revisions and the
+    # card's mtime are the whole artifact's. A loose file has no artifact.
+    artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
     # Every publish path ends here, so this is the one place a widget is kept
     # from going live or being shared; the routes also refuse it up front.
     if is_widget_folder(published_dir):
@@ -2175,7 +2204,7 @@ def publish_artifact(
         if resolved is not None and resolved.mode == AccessMode.WEBSITE:
             _refuse_a_website(
                 scope=scope, owner_save=owner_save, is_fullstack=is_fullstack,
-                project_id=project_id, artifact_slug=published_dir.name,
+                project_id=project_id, artifact_slug=artifact_dir.name,
             )
 
     refuse_website(access)
@@ -2203,12 +2232,8 @@ def publish_artifact(
 
     # The revision of the files about to be bundled, read before the bundle
     # is built so it names what goes live (ENG-4595). Never raises.
-    from cowork.services.artifact_rename import artifact_root
     from cowork.services.artifact_revisions import published_head_revision_id
 
-    # The page can sit in a subfolder; its revisions and the card's mtime are
-    # the whole artifact's. A loose file has no artifact.
-    artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
     published_revision_id = published_head_revision_id(artifact_dir)
 
     with publication_owner(
@@ -2253,11 +2278,11 @@ def publish_artifact(
                     extra={
                         "event": "artifact_website_refused",
                         "reason": WEBSITE_REQUIRES_OWNER_CODE,
-                        **log_context(project_id=project_id, artifact_slug=published_dir.name),
+                        **log_context(project_id=project_id, artifact_slug=artifact_dir.name),
                     },
                 )
                 raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE, remembered=True)
-        canonical_artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+        canonical_artifact_key = _authorization_key(published_dir, published_key, artifacts_base, project_id, scope)
         from cowork.services.artifact_rename import anton_titles, artifact_name, link_title
 
         # The artifact's name, sent once and compared after the upload: a
@@ -2298,7 +2323,7 @@ def publish_artifact(
                 extra={
                     "event": "artifact_access_mode_changed",
                     "reason": refusal,
-                    **log_context(project_id=project_id, artifact_slug=published_dir.name),
+                    **log_context(project_id=project_id, artifact_slug=artifact_dir.name),
                 },
             )
             raise AccessModeChanged()
@@ -2337,7 +2362,10 @@ def publish_artifact(
         )
         if chosen is not None and not owner_save:
             widened = republish_widening(
-                keys=_prior_rule_keys(canonical_artifact_key, previous),
+                keys=[
+                    *_prior_rule_keys(canonical_artifact_key, previous),
+                    _report_rule_key(previous, owner_user_id=org_scope.user_id),
+                ],
                 mode=chosen.access_mode,
                 scope=org_scope,
             )
@@ -2347,7 +2375,7 @@ def publish_artifact(
                     extra={
                         "event": "artifact_access_mode_changed",
                         "reason": widened.value,
-                        **log_context(project_id=project_id, artifact_slug=published_dir.name),
+                        **log_context(project_id=project_id, artifact_slug=artifact_dir.name),
                     },
                 )
                 raise AccessModeChanged()
@@ -2369,7 +2397,9 @@ def publish_artifact(
             # record as it was.
             narrowing = (
                 narrow_before_save(
-                    key=_rule_key(canonical_artifact_key, previous), chosen=chosen, scope=org_scope
+                    key=_choice_key_to_narrow(canonical_artifact_key, previous, org_scope),
+                    chosen=chosen,
+                    scope=org_scope,
                 )
                 if chosen is not None and owner_save
                 else None
@@ -2414,14 +2444,14 @@ def publish_artifact(
             # report_id for another account.
             _restore_after_refused_save(
                 narrowing=narrowing, exc=exc, publish_url=publish_url, scope=org_scope,
-                project_id=project_id, artifact_slug=published_dir.name,
+                project_id=project_id, artifact_slug=artifact_dir.name,
             )
             raise PublishOwnedByOtherUser() from exc
         except Exception as exc:
             # Before classify_upload_error, which raises the typed refusal.
             _restore_after_refused_save(
                 narrowing=narrowing, exc=exc, publish_url=publish_url, scope=org_scope,
-                project_id=project_id, artifact_slug=published_dir.name,
+                project_id=project_id, artifact_slug=artifact_dir.name,
             )
             if isinstance(exc, PublishJobTimeout) and exc.report_id and report_id is None:
                 _keep_timed_out_report(
@@ -2555,6 +2585,7 @@ def publish_artifact(
             if chosen is not None and owner_save:
                 record_owner_choice(
                     key=_rule_key(canonical_artifact_key, entry),
+                    replaces=_report_rule_key(entry, owner_user_id=org_scope.user_id),
                     choice=chosen,
                     scope=org_scope,
                     # "Only me": other members of its project don't see it
