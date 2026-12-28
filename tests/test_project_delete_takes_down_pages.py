@@ -129,6 +129,19 @@ def test_org_project_delete_takes_down_every_live_page_then_removes_the_project(
     assert not Path(project["path"]).exists()
 
 
+def test_a_page_in_a_subfolder_comes_down_with_the_project(org_client, org, upstream):
+    project = _create_project(org_client, org)
+    folder = _artifact(Path(project["path"]) / ".anton" / "artifacts", "site", published=None, primary=False)
+    (folder / "dist").mkdir()
+    (folder / "dist" / "index.html").write_text("<html></html>")
+    (folder / "dist" / ".published.json").write_text(json.dumps({"index.html": {"report_id": "rid-nested"}}))
+
+    res = org_client.delete(f"/api/v1/projects/{project['id']}", headers=_headers(org, ALICE))
+
+    assert res.status_code == 204, res.text
+    assert [identifier for identifier, *_ in upstream.taken_down] == ["rid-nested"]
+
+
 def test_a_failed_take_down_aborts_the_project_delete(org_client, org, upstream):
     project = _create_project(org_client, org)
     base = Path(project["path"]) / ".anton" / "artifacts"

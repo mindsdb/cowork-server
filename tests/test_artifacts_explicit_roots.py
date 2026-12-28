@@ -599,3 +599,112 @@ def test_a_pinned_record_read_never_follows_a_link_out_of_the_artifact(source, t
         page = io_folder / "dist" / "index.html"
         assert a._load_published_map(page.parent)
         assert a._load_page_record(page, folder=io_folder, pinned_folder=pinned) == {}
+
+
+# -- deleting an artifact whose live pages sit in subfolders -------------------
+
+
+def _record(folder, report_id, **entry):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ".published.json").write_text(json.dumps({"index.html": {
+        "report_id": report_id, "url": f"https://view.example/r/{report_id}", "published": True, **entry,
+    }}))
+
+
+@pytest.fixture
+def taken_down(monkeypatch):
+    """The page ids the publishing service was asked to take down."""
+    ids = []
+    monkeypatch.setattr("cowork.services.publish.unpublish_identifier",
+                        lambda identifier, entry, **kw: ids.append(identifier))
+    return ids
+
+
+def _delete(folder, source):
+    a.delete_artifact(folder, artifacts_base=source.base, api_key="k", publish_url="https://api.staging.mindshub.ai")
+
+
+def test_delete_takes_down_a_nested_page(source, taken_down):
+    folder = _nested_published_site(source)
+    assert a.has_live_pages(folder)
+
+    _delete(folder, source)
+
+    assert taken_down == ["rid-1"]
+    assert not folder.exists()
+
+
+def test_delete_takes_down_the_pages_of_earlier_primaries(source, taken_down):
+    """The primary moved from the root to dist/, and its first page stayed up."""
+    folder = _nested_published_site(source)
+    _record(folder, "rid-root")
+    _record(folder / "old" / "site", "rid-old")
+    _record(folder / "down", "rid-down", published=False)
+
+    _delete(folder, source)
+
+    assert sorted(taken_down) == ["rid-1", "rid-old", "rid-root"]
+    assert not folder.exists()
+
+
+def test_delete_keeps_the_folder_when_a_nested_page_fails_to_come_down(source, monkeypatch):
+    folder = _nested_published_site(source)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("Unpublishing failed: HTTP Error 500")
+
+    monkeypatch.setattr("cowork.services.publish.unpublish_identifier", boom)
+
+    with pytest.raises(RuntimeError):
+        _delete(folder, source)
+    assert a.has_live_pages(folder)
+
+
+def test_delete_leaves_up_the_page_of_another_artifact_copied_inside(source, taken_down):
+    folder = _nested_published_site(source)
+    copy = _make_artifact(folder, "reference", files={"dist/index.html": "<html></html>"},
+                          meta={"id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "slug": "reference", "type": "html-app"})
+    _record(copy / "dist", "rid-other")
+
+    _delete(folder, source)
+
+    assert taken_down == ["rid-1"]
+
+
+def test_a_pages_own_metadata_json_does_not_hide_its_record(source, taken_down):
+    folder = _nested_published_site(source)
+    (folder / "dist" / "metadata.json").write_text(json.dumps({"name": "Sales", "description": "Site data"}))
+
+    _delete(folder, source)
+
+    assert taken_down == ["rid-1"]
+
+
+def test_a_copied_record_takes_its_page_down_once(source, taken_down):
+    """A build folder copied whole carries its record: the second request for
+    the same page would be refused as already gone and block the delete."""
+    folder = _nested_published_site(source)
+    _record(folder / "dist-copy", "rid-1")
+    (folder / "dist-copy" / "index.html").write_text("<html></html>")
+
+    _delete(folder, source)
+
+    assert taken_down == ["rid-1"]
+
+
+def test_delete_takes_down_the_static_page_of_an_artifact_now_fullstack(source, taken_down):
+    folder = _nested_published_site(source)
+    (folder / "metadata.json").write_text(json.dumps(
+        {"slug": "site", "type": "fullstack-stateless-app", "primary": "dist/index.html"}
+    ))
+
+    _delete(folder, source)
+
+    assert taken_down == ["rid-1"]
+    assert not folder.exists()
+
+
+def test_has_live_pages_is_false_without_a_live_record(source):
+    folder = _nested_published_site(source, published=False)
+    assert not a.has_live_pages(folder)
+    assert not a.has_live_pages(folder / "gone")
