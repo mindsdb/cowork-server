@@ -7,7 +7,7 @@ minutes must not outlive the process on disk, and a user-supplied API key is
 kept out of the settings table for the same reason the desktop keeps it out of
 ``.env``.
 
-``SettingService._raw_data`` overlays whatever is held here onto the stored
+``SettingService._with_runtime_key`` overlays whatever is held here onto the stored
 rows, so every reader of ``get_user_settings()`` picks it up with no further
 wiring: both harnesses, the publish and comments proxies, and the readiness
 gate behind ``/health``'s ``config_ready``.
@@ -32,8 +32,12 @@ over and held the same way: its loopback address, bearer key and protocol
 version reach anton only as the in-process turn's computer config
 (cowork.services.computer.desktop_computer_config).
 
-The credential handoff and turn-key installation share a lock. A slow mint can finish
-after a second account signs in to the same organization.
+Held in module globals. Uvicorn runs sync endpoints on a thread pool, so the
+writes and reads land on different threads. The credential handoff and turn-key
+installation share a lock, since a slow mint can finish after a second account
+signs in to the same organization. The credential and its organization change
+together: a reader that needs both goes through ``get_hand_over`` or
+``get_inference_credential``.
 """
 
 from __future__ import annotations
@@ -101,6 +105,20 @@ def clear_minds_credential() -> None:
         _turn_key_owner = object()
 
 
+def hand_over(value: str, organization_id: str | None, *, account_id: str | None = None) -> None:
+    """Hold the credential and its organization in one step: a session token seen
+    without its organization would bill whatever organization Keycloak has active."""
+    with _credential_lock:
+        set_minds_credential(value, account_id=account_id)
+        set_organization(organization_id)
+
+
+def get_hand_over() -> tuple[str | None, str | None]:
+    """The held credential and its organization, read in one step."""
+    with _credential_lock:
+        return get_minds_credential(), get_organization()
+
+
 def set_organization(organization_id: str | None) -> None:
     global _organization_id
     if not _org_mode():
@@ -143,18 +161,20 @@ def get_inference_credential() -> str | None:
     With a mounted organization, only a live key pinned to it: the session
     token would bill whatever organization Keycloak has active right now.
     """
-    organization_id = get_organization()
-    if organization_id is None:
-        return get_minds_credential()
+    with _credential_lock:
+        organization_id = get_organization()
+        if organization_id is None:
+            return get_minds_credential()
     return get_pinned_inference_credential(organization_id)
 
 
 def get_pinned_inference_credential(organization_id: str) -> str | None:
     """A live turn key issued for the mounted organization, including while the desktop rotates it."""
-    key = get_inference_key()
+    with _credential_lock:
+        key, mounted = get_inference_key(), get_organization()
     if (
         key
-        and get_organization() == organization_id == key.organization_id
+        and mounted == organization_id == key.organization_id
         and key.expires_at > datetime.now(timezone.utc)
     ):
         return key.value
