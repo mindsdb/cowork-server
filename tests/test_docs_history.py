@@ -13,7 +13,7 @@ from cowork.docs import history, store
 from cowork.docs.changes import describe
 from cowork.docs.model import DocError
 from cowork.docs.ops import apply_ops, build_new_doc
-from cowork.docs.service import apply, create_doc
+from cowork.docs.service import apply, create_doc, ops_change
 from cowork.docs.store import DOC_FILENAME, DOC_HTML, list_history, load_doc
 from cowork.services.projects import GENERAL_PROJECT_ID
 
@@ -554,3 +554,28 @@ def test_a_status_columns_new_choices_are_a_change():
     retoned, _ = apply_ops(new, [{"op": "update_column", "table": table["id"], "col": state["id"],
                                   "options": [{"name": "Open", "tone": "red"}]}])
     assert describe(new, retoned) == "Changed the choices in “State”"
+
+
+def test_a_version_names_who_wrote_it_and_whether_the_agent_did_too(made, monkeypatch):
+    now = [time.time()]
+    monkeypatch.setattr(store.time, "time", lambda: now[0])
+
+    def write(text, user, *, by="user", turn=None):
+        lead = load_doc(made.folder)["tabs"][0]["blocks"][0]
+        ops = [{"op": "update", "id": lead["id"], "set": {"text": text}}]
+        [out] = store.mutate_batch(made.folder, [store.Write(ops_change(ops, by=by, user_id=user), by, turn, user_id=user)])
+        assert not isinstance(out, Exception)
+
+    write("One.", "ann", by="agent", turn="r1")
+    write("Two.", "ann")
+    write("Three.", "bob")
+    write("Four.", "ann", by="agent", turn="r1")
+    listed = history.list_versions(made.folder, user_id="ann")["current"]
+    assert (listed["by"], listed["agent"]) == ("user", True)
+    assert listed["people"] == [{"id": "ann", "own": True}, {"id": "bob", "own": False}]
+    now[0] += 6 * 60
+    write("Five.", "bob")
+    listed = history.list_versions(made.folder, user_id="ann")
+    assert listed["versions"][0]["people"] == [{"id": "ann", "own": True}, {"id": "bob", "own": False}]
+    assert listed["versions"][0]["agent"] is True
+    assert listed["current"]["people"] == [{"id": "bob", "own": False}] and "agent" not in listed["current"]

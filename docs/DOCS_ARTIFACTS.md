@@ -121,7 +121,9 @@ Editors that edit together do it over the realtime WebSocket (`cowork.docs.live`
 - A batch may come twice, in `doc.changes` and again in the `doc.opened` of a renewal: the editor passes over one that is not newer than what it has. Only the first carries `undo`.
 - When the log can't tell how the doc got where it is, the editor hears `doc.reload` once and nothing more until it has read the doc and sent `doc.open` with the new state; that needs no token while the subscription lasts. An edit too long for the log is `{"reload": true}` in its batch: the editor reads the doc again too, but the batches after it keep coming.
 - After `doc.closed` `{reason}` nothing more comes of that doc until it is opened again, a renewal that fails included: `expired`, `gone`, `token`, `off`, `busy`, `failed`, `rate_limited`, `too_many`, `bad_message`, or the code of a doc that can't be read (`bad_doc`, `too_big`). `doc.published` says the shared page changed. `doc.close` leaves a doc.
-- A connection may send 20 doc messages a second and have 16 docs open. One doc has one subscription on a connection, so one `clientId`: opening it with another one takes the first one's place.
+- `doc.cursor` `{doc, cursor}` says where the editor's caret is: `{rev, block, field, anchor, head}`, offsets in the text `field` (`text` or `title`) had in the doc of `rev`, without a field the block as a whole, or null. `doc.lock` `{doc, blocks}` names all the blocks its agent has in hand (`Edit with agent`), none to let go of them. Neither is answered, and 20 a second are taken. Everyone in the doc hears `doc.presence` `{people}`, at most ten times a second: each `{id, userId, cursor, locked}` who may edit, but the person themselves, and `name` where no directory has it. Readers hear it and aren't named in it. Whoever leaves goes with their caret and locks, and an editor (`clientId`) that comes back on another connection takes the place of the one before; the locks only tell the editors' pages, and `if_rev` is what keeps the agent off a person's text.
+- Presence (`cowork.docs.live.presence`) is kept in memory. Each replica tells the others the whole of its own over the hub's `live:` topic and the relay, after a change and every 15 s, and is forgotten after 40 s of silence.
+- A connection may send 20 doc messages a second besides and have 16 docs open. One doc has one subscription on a connection, so one `clientId`: opening it with another one takes the first one's place.
 
 With it off there is no log, and an edit that names its base is taken only when that base is the newest doc.
 
@@ -182,7 +184,7 @@ Sharing a doc publishes its page (`doc.html`) through the normal publish flow an
 
 The editor's clock button lists the doc's versions, newest first and the doc as it is now on top, and restores one. All three routes are the owner's alone, an editor's not, because a version can hold what was later taken out:
 
-- `GET /{project}/{artifact}/history?limit=30` returns `current` and `versions`, each with `rev`, `at` (the session's last write), `by` (`agent` or `user`), `summary` and, for a restore, `restoredFrom` (`{rev, at}`).
+- `GET /{project}/{artifact}/history?limit=30` returns `current` and `versions`, each with `rev`, `at` (the session's last write), `by` (`agent` or `user`), `summary` and, for a restore, `restoredFrom` (`{rev, at}`). A session people wrote has `people` (`{id, own}`, `own` for whoever asks) and `agent: true` when the agent wrote in it too.
 - `GET /{project}/{artifact}/history/{rev}` returns that version's doc, for the read-only preview.
 - `POST /{project}/{artifact}/history/{rev}/restore` brings it back and returns `replacedRev`.
 
