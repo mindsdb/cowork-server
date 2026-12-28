@@ -13,6 +13,7 @@ import binascii
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from dataclasses import dataclass
 
@@ -22,11 +23,13 @@ REF_FIELDS: dict[str, tuple[str, ...]] = {
     "revision": ("proj", "art", "rev"),
     "asset": ("token", "file", "page"),
     "project_asset": ("token", "file", "page"),
+    "app": ("token", "label"),
 }
 
 _VERSION = "v1"
 _MAX_TOKEN_LENGTH = 4096
 _LABEL_LENGTH = 26
+_LABEL = re.compile(r"[a-z2-7]{26}")
 
 
 class CapabilityError(ValueError):
@@ -56,6 +59,17 @@ def _canonical(value: dict) -> bytes:
     return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
 
 
+def _as_label(digest: bytes) -> str:
+    return base64.b32encode(digest).decode("ascii").lower()[:_LABEL_LENGTH]
+
+
+def app_label(folder: str) -> str:
+    """The host label of the fullstack app in ``folder``. It outlives the
+    process key, because the app's own browser storage belongs to its host. It
+    is no secret and grants nothing: the capability does."""
+    return _as_label(hashlib.sha256(b"preview-app\0" + folder.encode("utf-8", "surrogatepass")).digest())
+
+
 def _checked_ref(source: object, ref: object) -> dict[str, str]:
     fields = REF_FIELDS.get(source) if isinstance(source, str) else None
     if fields is None or not isinstance(ref, dict) or set(ref) != set(fields):
@@ -63,6 +77,8 @@ def _checked_ref(source: object, ref: object) -> dict[str, str]:
     if not all(isinstance(ref[name], str) for name in fields):
         raise CapabilityError("malformed")
     if not all(ref[name] for name in fields if name != "file"):
+        raise CapabilityError("malformed")
+    if source == "app" and _LABEL.fullmatch(ref["label"]) is None:
         raise CapabilityError("malformed")
     return {name: ref[name] for name in fields}
 
@@ -76,9 +92,12 @@ class CapabilityKeys:
 
     def label_for(self, source: str, ref: dict[str, str]) -> str:
         """One DNS label per source: frames of one source share a host, and so
-        a renderer process, while two sources never do."""
-        digest = self._mac(b"label\0" + _canonical({"src": source, **_checked_ref(source, ref)}))
-        return base64.b32encode(digest).decode("ascii").lower()[:_LABEL_LENGTH]
+        a renderer process, while two sources never do. An app names its own
+        (``app_label``)."""
+        checked = _checked_ref(source, ref)
+        if source == "app":
+            return checked["label"]
+        return _as_label(self._mac(b"label\0" + _canonical({"src": source, **checked})))
 
     def issue(self, source: str, ref: dict[str, str]) -> tuple[str, str]:
         checked = _checked_ref(source, ref)

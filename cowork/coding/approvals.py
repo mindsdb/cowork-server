@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 import shlex
@@ -9,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from cowork.coding.command_approvals import APPROVAL_DETAIL_CHARS, command_rule
+from cowork.coding.command_approvals import APPROVAL_DETAIL_CHARS, CommandRule, command_rule
 from cowork.coding.contracts import (
     ApprovalDecision,
     ApprovalGrant,
@@ -27,12 +28,36 @@ MCP_ELICITATION_METHOD = "mcpServer/elicitation/request"
 #: How Codex asks to widen its sandbox. Its reply grants a permission profile, not a decision.
 PERMISSIONS_METHOD = "item/permissions/requestApproval"
 FILE_CHANGE_METHOD = "item/fileChange/requestApproval"
+COMMAND_METHOD = "item/commandExecution/requestApproval"
+#: Cowork's own request, from ``site_gateway``: a command wants to reach a site that isn't listed. ``site`` names it.
+SITE_METHOD = "cowork/site/requestApproval"
 #: Cowork's own key on a file change's request: the files of the patch it asks to apply. Codex's request names no
-#: files, so the client adds them from the model's ``apply_patch`` call (``codex_client.PatchFilesCodexClient``).
+#: files, so the client adds them from the patch's own item (``codex_client.PatchFilesCodexClient``).
 PATCH_FILES = "coworkPatchFiles"
 _TRUNCATED = " [truncated]"
 #: The most paths, or files, one card lists. The rest show under ``ApprovalGrant.other``.
 GRANT_PATHS = 100
+_SITE_CARD_POLL_SECONDS = 0.1
+
+
+@dataclass(frozen=True)
+class SiteRule:
+    """A site allowed for the rest of the task."""
+
+    site: str
+
+    @property
+    def grant(self) -> str:
+        return hashlib.sha256(json.dumps(["site-approval-v1", self.site]).encode()).hexdigest()
+
+    def matches(self, grants: list[str]) -> bool:
+        return self.grant in grants
+
+
+def _remembered_rule(method: str, params: dict) -> CommandRule | SiteRule | None:
+    if method == SITE_METHOD:
+        return SiteRule(ApprovalBroker._string(params.get("site")))
+    return command_rule(method, params)
 
 
 @dataclass
@@ -65,6 +90,7 @@ class ApprovalBroker:
         self._is_stopping = is_stopping
         self._lock = threading.RLock()
         self._waiters: dict[str, _Waiter] = {}
+        self._card_left = threading.Condition(self._lock)
 
     def request(self, session_id: str, method: str, params: dict | None) -> dict[str, str]:
         pending = self._describe(method, params or {})
@@ -74,12 +100,14 @@ class ApprovalBroker:
             # Decline before any card or remembered grant is consulted.
             self._on_refuse(session_id, pending)
             return {"decision": "decline"}
-        rule = command_rule(method, params or {})
+        rule = _remembered_rule(method, params or {})
         waiter = _Waiter(
             session_id=session_id, pending=pending, event=threading.Event(),
             command_grant=rule.grant if rule else None,
         )
         with self._lock:
+            while self._waits_for_site_card(session_id, method) and not self._is_stopping(session_id):
+                self._card_left.wait(timeout=_SITE_CARD_POLL_SECONDS)
             if self._is_stopping(session_id):
                 # Stop marks the task before it clears open cards under this
                 # lock, so a request seen here either is cleared by Stop or sees
@@ -109,15 +137,28 @@ class ApprovalBroker:
         # still failing closed if the UI disappears.
         waiter.event.wait(timeout=60 * 60)
         with self._lock:
-            self._waiters.pop(pending.id, None)
             decision = waiter.decision or ApprovalDecision.deny
             close_now = not waiter.closed
             waiter.closed = True
-        if close_now:
-            self._on_close(session_id, pending, decision, None)
+        try:
+            if close_now:
+                self._on_close(session_id, pending, decision, None)
+        finally:
+            with self._lock:
+                self._waiters.pop(pending.id, None)
+                self._card_left.notify_all()
         if decision in {ApprovalDecision.approve_once, ApprovalDecision.approve_session}:
             return {"decision": "accept"}
         return {"decision": "decline"}
+
+    def _waits_for_site_card(self, session_id: str, method: str) -> bool:
+        """Whether a request takes turns with an open card. A running command raises a site's card, so it can meet
+        another request, and declining either would refuse something the person never saw."""
+        return any(
+            SITE_METHOD in (method, item.pending.method)
+            # A closed card still counts until its close is saved, or that save would clear the next card.
+            for item in self._waiters.values() if item.session_id == session_id
+        )
 
     def resolve(self, session_id: str, approval_id: str, decision: ApprovalDecision) -> PendingApproval:
         with self._lock:
@@ -189,6 +230,12 @@ class ApprovalBroker:
                     arguments = arguments[:4_000 - len(_TRUNCATED)] + _TRUNCATED
                 detail = f"{detail}\n\nArguments: {arguments}"
             risk = "The tool may read or change data in the service its MCP server connects to."
+        elif method == SITE_METHOD:
+            kind = "site"
+            title = "Connect to a site"
+            session_rule = ApprovalBroker._string(params.get("site"))
+            detail = f"A command wants to connect to {session_rule}.\n\nAllow once lasts until this turn ends."
+            risk = "The command can send data to this site, including files it can read."
         elif "commandExecution" in method:
             kind = "command"
             title = "Run command"
@@ -252,7 +299,7 @@ def is_mcp_tool_approval(params: dict | None) -> bool:
 def approval_grant(method: str, params: dict) -> ApprovalGrant | None:
     """What a click on the card grants beyond the request's own command, from the request's structured fields: the
     files a file change writes and the folder it asks to write under, and the paths and network an access request
-    asks for. Accepting an access request grants its whole ``permissions`` (``engine_reply``), so a field the card
+    asks for, or a command asks to run with. Accepting either grants all of it (``engine_reply``), so a field the card
     can't name shows under ``other`` as Codex sent it."""
     if "fileChange" in method:
         root = params.get("grantRoot")
@@ -270,8 +317,8 @@ def approval_grant(method: str, params: dict) -> ApprovalGrant | None:
             files=files[:GRANT_PATHS], write_root=write_root,
             other=ApprovalBroker._fit(json.dumps(more, ensure_ascii=False)) if more else None,
         )
-    permissions = params.get("permissions")
-    if method != PERMISSIONS_METHOD or not isinstance(permissions, dict):
+    permissions = params.get({PERMISSIONS_METHOD: "permissions", COMMAND_METHOD: "additionalPermissions"}.get(method, ""))
+    if not isinstance(permissions, dict):
         return None
     paths: list[GrantedPath] = []
     network = False
@@ -281,7 +328,8 @@ def approval_grant(method: str, params: dict) -> ApprovalGrant | None:
             network = value.get("enabled") is True
         elif key == "fileSystem" and isinstance(value, dict):
             named, rest = _file_system_paths(value, cwd=params.get("cwd"))
-            paths += named
+            # Codex can send one path both as a list item and as an entry.
+            paths += {(path.path, path.access): path for path in named}.values()
             if rest:
                 unnamed[key] = rest
         elif value is not None:

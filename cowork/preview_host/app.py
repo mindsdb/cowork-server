@@ -1,9 +1,10 @@
-"""The desktop preview listener's app: ``GET/HEAD /_t/{token}/{rel_path}``.
+"""The desktop preview listener's app: ``/_t/{token}/{rel_path}``.
 
 No bearer layer, CORS or identity headers: the capability in the path is the
 only pass, and it names one source. Each source has a host of its own,
 ``<label>.localhost``, so two artifacts' previews never share an origin or a
-renderer process. The boot-time route walker does not see this app;
+renderer process. A fullstack app takes any method, forwarded to its backend;
+every other source is files, read with GET and HEAD. The boot-time route walker does not see this app;
 tests/test_preview_host_listener.py::test_only_the_preview_route_is_served
 pins its surface.
 """
@@ -33,6 +34,8 @@ from cowork.services import pdf_viewer
 logger = logging.getLogger(__name__)
 
 PREVIEW_ROUTE = "/_t/{token}/{rel_path:path}"
+_FILE_METHODS = ("GET", "HEAD")
+_APP_METHODS = (*_FILE_METHODS, "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 _FIXED_HEADERS = {
     "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
@@ -58,7 +61,8 @@ def _csp_for(content_type: str, strict: bool) -> str | None:
 class _PreviewHeadersMiddleware:
     """Pure ASGI, so a streamed file is not buffered. A CSP goes on every
     response but a PDF: ``*.localhost`` is a secure context, and an SVG opened as a
-    document without one could register a service worker."""
+    document without one could register a service worker. A fullstack app keeps
+    the headers its proxy settled: it needs its origin, and that host is its own."""
 
     def __init__(self, app) -> None:
         self.app = app
@@ -69,7 +73,7 @@ class _PreviewHeadersMiddleware:
             return
 
         async def send_with_headers(message):
-            if message["type"] == "http.response.start":
+            if message["type"] == "http.response.start" and not scope.get("preview_app"):
                 headers = MutableHeaders(raw=list(message.get("headers") or []))
                 for name in _REMOVED_RESPONSE_HEADERS:
                     del headers[name]
@@ -100,8 +104,6 @@ def create_preview_app(keys: CapabilityKeys, port: Callable[[], int]) -> Starlet
         if "sec-fetch-site" not in request.headers:
             _refuse(request, "preview_no_fetch_metadata")
             return PlainTextResponse("Unauthorized", status_code=401)
-        if "download" in request.query_params:
-            return PlainTextResponse("Bad Request", status_code=400)
         token = request.path_params["token"]
         try:
             cap = keys.verify(token)
@@ -113,6 +115,14 @@ def create_preview_app(keys: CapabilityKeys, port: Callable[[], int]) -> Starlet
         if request.headers.get("host", "").strip().lower() != f"{cap.label}.localhost:{port()}":
             _refuse(request, "preview_host_mismatch")
             return PlainTextResponse("Not Found", status_code=404)
+        if cap.source == "app":
+            request.scope["preview_app"] = True
+        elif request.method not in _FILE_METHODS:
+            return PlainTextResponse(
+                "Method Not Allowed", status_code=405, headers={"Allow": ", ".join(_FILE_METHODS)}
+            )
+        elif "download" in request.query_params:
+            return PlainTextResponse("Bad Request", status_code=400)
         if cap.source == "revision":
             # Revision files keep the API port's strict sandbox, nested pages included.
             request.scope["preview_strict_csp"] = True
@@ -139,7 +149,7 @@ def create_preview_app(keys: CapabilityKeys, port: Callable[[], int]) -> Starlet
             return RequestLoggingMiddleware(super().build_middleware_stack())
 
     app = _PreviewApp(
-        routes=[_NamedRoute(PREVIEW_ROUTE, serve, methods=["GET", "HEAD"])],
+        routes=[_NamedRoute(PREVIEW_ROUTE, serve, methods=list(_APP_METHODS))],
         middleware=[Middleware(_PreviewHeadersMiddleware)],
     )
     app.router.redirect_slashes = False

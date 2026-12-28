@@ -20,8 +20,7 @@ async def test_a_minted_link_serves_its_page_and_nothing_else(monkeypatch, tmp_p
     folder.mkdir(parents=True)
     (folder / "page.html").write_text("<p>hello</p>", encoding="utf-8")
     (folder / "metadata.json").write_text("{}", encoding="utf-8")
-    token = "e2e-token"
-    artifacts_service._register_preview(token, folder, None)
+    token = artifacts_service._register_preview(folder, None)
     monkeypatch.setattr(
         L, "_current", SimpleNamespace(port=PORT, keys=keys, task=SimpleNamespace(done=lambda: False))
     )

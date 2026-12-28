@@ -603,6 +603,51 @@ class DisabledConnection(BaseModel):
     shared: bool | None = Field(default=None, exclude_if=lambda value: value is not True)
 
 
+# Far above any person's connection count; bounds the work one request asks for.
+MAX_TOOL_CONTEXT_DISABLED = 200
+
+# The display copy of a tool description, cut past this many characters and
+# ending with an ellipsis; its size is measured on the full text.
+TOOL_CONTEXT_DESCRIPTION_CHARS = 2000
+
+
+class ToolContextRequest(BaseModel):
+    """A chat's turned-off connections, as its next message would send them."""
+
+    disabled_connections: list[DisabledConnection] = Field(default_factory=list, max_length=MAX_TOOL_CONTEXT_DISABLED)
+
+
+class ToolContextTool(BaseModel):
+    """One tool as a turn sends it: its registered name, its description cut
+    to TOOL_CONTEXT_DESCRIPTION_CHARS for display with an ellipsis when cut,
+    and the estimated tokens of its full definition."""
+
+    name: str
+    description: str
+    est_tokens: int
+
+
+class ConnectionToolContext(BaseModel):
+    """One MCP connection's tools in turn order and their summed estimate.
+
+    ``error`` is ``"unavailable"`` when the connection's record could not be
+    read or its server could not be listed; ``tools`` is then empty.
+    """
+
+    engine: str
+    name: str
+    tools: list[ToolContextTool]
+    est_tokens: int
+    error: Literal["unavailable"] | None = None
+
+
+class ToolContextResponse(BaseModel):
+    """The tool-context answer: the caller's MCP connections left on, in turn
+    order; empty in org mode or with an anton that has no helper."""
+
+    connections: list[ConnectionToolContext]
+
+
 class DatasourceTls(BaseModel):
     """Transport security for a cloud datasource connection.
 

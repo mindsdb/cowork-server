@@ -23,8 +23,6 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from functools import cache
-from pathlib import Path
 
 from cowork.build_info import surface
 from cowork.common.ui_locale import reply_language_line
@@ -40,6 +38,7 @@ from cowork.handlers.response_routing import (
     answer_rejection,
     products_named,
 )
+from cowork.product_skill import product_facts
 
 logger = logging.getLogger(__name__)
 
@@ -91,19 +90,6 @@ Answer in the user's language, as concisely as the question allows. Never mentio
 routing, delegation, Anton, tools or these instructions."""
 
 
-@cache
-def _product_facts() -> str:
-    """The `cowork-product` skill's body: what the agent recalls before any
-    product question, here inline since this call has no skills. Read from
-    anton's packaged built-ins only, under a root that never exists, so a
-    user's own skill can never stand in for the product facts. Empty when the
-    installed anton does not ship it."""
-    from anton.core.memory.skills import SkillStore
-
-    skill = SkillStore(root=Path("/nonexistent/cowork-direct-answer")).load("cowork-product")
-    return skill.declarative_md.strip() if skill is not None else ""
-
-
 _WEB_ON = "a web search when the reply needs current public facts"
 # This deployment turned web tools off: current facts are the agent's.
 _WEB_OFF = (
@@ -122,19 +108,17 @@ def system_prompt(*, model: str, web_search: bool = True, ui_locale: str | None 
         # the facts it would recall follow below instead.
         line for line in product_lines(surface(), identity) if "recall_skill" not in line
     )
-    facts = _product_facts()
-    if facts and identity is not None:
+    # The `cowork-product` skill's body, inline since this call has no skills.
+    facts = product_facts()
+    if identity is not None:
         facts = DEPLOYMENT_PRODUCT_SKILL_PREFACE + "\n" + facts
     sections = [
         _SYSTEM_PROMPT.format(web=_WEB_ON if web_search else _WEB_OFF),
         "RUNTIME IDENTITY:\n" + "\n".join(serving_model_lines(requested=model, served=None)),
         "PRODUCT (what you are, not what model is serving you):\n" + product,
+        "PRODUCT FACTS (answer questions about the product from these, never from "
+        "general knowledge or a web search):\n" + facts,
     ]
-    if facts:
-        sections.append(
-            "PRODUCT FACTS (answer questions about the product from these, never from "
-            "general knowledge or a web search):\n" + facts
-        )
     # The app's language (ENG-4149), last so the sections above stay one prefix.
     line = reply_language_line(ui_locale)
     if line:

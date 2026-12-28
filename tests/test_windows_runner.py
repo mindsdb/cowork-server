@@ -24,6 +24,7 @@ def test_windows_runner_during_initialization(tmp_path, monkeypatch, filtered):
     monkeypatch.setattr(check_sandbox, "_has_sandbox_read_grant", lambda cwd: bool(calls))
     monkeypatch.setattr(shutil, "which", lambda name: git)
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex.exe"))
     manager = workspace.WorkspaceManager(tmp_path / "coding")
     folder = tmp_path / "Downloads" / "code9"

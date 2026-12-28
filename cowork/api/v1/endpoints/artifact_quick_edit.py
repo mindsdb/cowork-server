@@ -81,6 +81,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs, run_to_completion
 from cowork.harnesses.anton_harness.preview_checker import ask_preview
+from cowork.page_checker import page_checker_kwargs
 from cowork.preview_policy import preview_policy_kwargs
 from cowork.principal import caller_bearer
 from cowork.services import artifact_quick_edits
@@ -642,6 +643,7 @@ class QuickEditRun:
             return checkers.select_checker(
                 self.kind, slug=slug, preview_checker=preview_checker,
                 **preview_policy_kwargs(checkers.select_checker),
+                **page_checker_kwargs(checkers.select_checker),
             )
         if checkers is not None and hasattr(checkers, "PreviewChecker"):
             return checkers.PreviewChecker(preview_checker, slug=slug)

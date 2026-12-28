@@ -225,6 +225,7 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "learn whether any path on this computer is a folder or a Git repository"
     ),
     ("/api/v1/coding/workspace/windows-local", ("POST",)): "trigger elevated sandbox setup and authorize direct Local work in a chosen folder",
+    ("/api/v1/coding/workspace/windows-sandbox", ("POST",)): "show Windows' administrator prompt whenever it likes",
     ("/api/v1/coding/workspace/initialize-git", ("POST",)): "make any folder on this computer a Git repository",
     ("/api/v1/coding/git/identity", ("PUT",)): (
         "set the Git author name and email for commits on this computer where none is set"
@@ -680,6 +681,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/connectors/custom", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/custom-connections/{connection_id}", ("DELETE",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/connections/custom_mcp/check-url", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/connectors/connections/tool-context", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/connectors/datasources/", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/datasources/{connection_id}", ("PATCH",)): ORG_TENANCY_ONLY,
     ("/api/v1/connectors/datasources/{connection_id}", ("DELETE",)): ORG_TENANCY_ONLY,
@@ -723,6 +725,8 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/extract", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/v2/{job}", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/v2/confirm", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/next", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
 }
 
@@ -842,8 +846,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     the bearer token.
     217: the realtime WebSocket's ticket route.
     218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit.
-    220: the two routes that hand out preview-listener links."""
-    assert len(proof_routes) <= 220, (
+    220: the two routes that hand out preview-listener links.
+    221: Windows sandbox setup for a new task, which shows an administrator prompt."""
+    assert len(proof_routes) <= 221, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

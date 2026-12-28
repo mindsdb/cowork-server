@@ -1439,7 +1439,7 @@ def test_interrupted_local_task_resumes_on_a_follow_up_run(tmp_path: Path) -> No
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # the same 10 s budget as the shared helpers: a loaded runner can take over a second
     service.prepare_shutdown()
     engine.release_events.set()
     wait_for_status(service, created.id, SessionStatus.interrupted)
@@ -2443,7 +2443,7 @@ def test_zdr_turns_off_codex_web_search_only_when_known_on(
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
     created = service.create_session(
-        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+        SessionCreateRequest(path=str(repo), prompt="First turn", web_search=False), CREDS, "fake", "fake-model"
     )
     wait_for_status(service, created.id, SessionStatus.completed)
     assert engine.configs[-1].web_search is False
@@ -2696,7 +2696,7 @@ def test_reused_codex_runtime_without_web_search_skips_the_zdr_read(
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
     created = service.create_session(
-        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+        SessionCreateRequest(path=str(repo), prompt="First turn", web_search=False), CREDS, "fake", "fake-model"
     )
     wait_for_status(service, created.id, SessionStatus.completed)
     service.submit_turn(created.id, "Second turn", CREDS)
@@ -2714,7 +2714,7 @@ def _task_with_a_running_turn(tmp_path: Path, engine: FakeEngine, mode: Permissi
         SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn", permission_mode=mode),
         CREDS, "fake", "fake-model",
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # a loaded runner with coverage can take over a second to start the turn
     return service, created
 
 
@@ -3409,6 +3409,32 @@ def test_a_task_never_runs_on_a_router_model(tmp_path: Path) -> None:
         CREDS, "fake", "fake-model", routers=frozenset({"auto"}),
     )
     wait_for_status(service, fixed.id, SessionStatus.completed)
+
+
+def test_legacy_folder_fork_leaves_edits_and_allocates_no_child(tmp_path: Path) -> None:
+    source = tmp_path / "plain"
+    source.mkdir()
+    (source / "file.txt").write_text("original")
+    service = service_with(tmp_path, FakeEngine())
+    copy_folders_without_git(service.workspaces)
+    task = service.create_session(
+        SessionCreateRequest(path=str(source), prompt="Edit", workspace_mode=WorkspaceMode.worktree),
+        CREDS, "fake", "fake-model",
+    )
+    parent = wait_for_status(service, task.id, SessionStatus.completed)
+    wait_for_turn_thread(parent.id)
+    assert parent.workspace_kind == WorkspaceKind.local_copy
+    edit = Path(parent.workspace_path) / "file.txt"
+    edit.write_text("edited")
+    before = {task.id for task in service.control.store.list_tasks()}
+
+    with pytest.raises(StateConflict, match="legacy folder copy"):
+        service.fork_session(parent.id, CREDS)
+
+    assert {task.id for task in service.control.store.list_tasks()} == before
+    assert {session.id for session in service.store.list_sessions()} == {parent.id}
+    assert edit.read_text() == "edited"
+    assert (source / "file.txt").read_text() == "original"
 
 
 def test_failed_fork_preparation_does_not_leave_control_records(

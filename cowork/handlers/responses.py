@@ -78,6 +78,7 @@ from cowork.harnesses.anton_harness.stream_formatter import (
 )
 from cowork.models.conversation import Conversation
 from cowork.models.message import Message
+from cowork.product_skill import with_product_skill
 from cowork.streaming import StreamBuffer, TurnLifecycle, new_buffer, registry, sse_frame
 from cowork.streaming.answer_text import accumulate_answer_text
 from cowork.streaming import liveness
@@ -783,22 +784,23 @@ def remote_turn_skills(
     session: ScopedSession, conv_id: UUID, *, viewer: SkillViewer | None = None
 ) -> TurnSkills:
     """The skills block for a cloud turn's request: every skill the pod's
-    agent may recall in it, and the always-on ones flagged and first
+    agent may recall in it, and the always-on ones flagged
     (cowork.services.skills.build_turn_skills). In MindsHub mode only the
     skills ``viewer`` sees; without one (a scheduled or channel turn, or one
-    whose teams couldn't be read) the fail-closed viewer's.
+    whose teams couldn't be read) the fail-closed viewer's. Always with
+    Cowork's own product skill, first (with_product_skill).
 
     Never None: the pod's anton recalls only what a block names, and falls
     back to whatever org skills tree its pod mounts for a request without
     one, which can hold every member's skills, so every turn path sends one.
-    A failure sends an empty block, a turn with no skills, rather than
-    failing the turn or leaving the pod to fall back.
+    A failure sends only the product skill, rather than failing the turn or
+    leaving the pod to fall back.
     """
     from cowork.services.skills import build_turn_skills
 
     try:
         conversation = ConversationService(session).get_conversation(conv_id)
-        return build_turn_skills(
+        skills = build_turn_skills(
             session.scope,
             project_name=conversation.project.name,
             viewer=viewer,
@@ -806,10 +808,11 @@ def remote_turn_skills(
         )
     except Exception:
         logger.exception(
-            "[responses] failed to build the turn's skills; sending none",
+            "[responses] failed to build the turn's skills; sending none of them",
             extra=log_context(conversation_id=conv_id),
         )
-        return {}
+        skills = {}
+    return with_product_skill(skills)
 
 
 @dataclass
@@ -1147,15 +1150,6 @@ class ResponsesHandler:
             trace_metadata["ui_locale"] = self.ui_locale
         original_content = self._extract_original_content(request)
         self.origin = request.origin
-        # A voice call's hand-off to Anton asks for the computer as the
-        # floating widget's turns do (voice_anton_computer), only while the
-        # person's computer control is on and usable; every check below then
-        # treats it as a `computer: true` turn.
-        if request.origin == "voice" and not request.computer:
-            from cowork.services.computer import voice_handoff_computer
-
-            if await voice_handoff_computer(self.scope):
-                request = request.model_copy(update={"computer": True})
         disabled = (
             [dc.model_dump() for dc in request.disabled_connections]
             if request.disabled_connections else None
@@ -3862,9 +3856,9 @@ class ResponsesHandler:
                 partial(self._read_remote_turn_inputs, conv_id=conv_id, with_memory=not memory_off), scope=scope
             )
             # The skills the caller sees, the pod's whole recallable set
-            # (remote_turn_skills); empty when they see none. It seeds the
-            # built-in skills and reads each selected skill's folder, so it
-            # runs on the file store's threads.
+            # (remote_turn_skills). It seeds the built-in skills and reads
+            # each selected skill's folder, so it runs on the file store's
+            # threads.
             skills: TurnSkills = await run_efs_unit(
                 partial(remote_turn_skills, conv_id=conv_id, viewer=self._skill_viewer), scope=scope
             )
