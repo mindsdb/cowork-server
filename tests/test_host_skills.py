@@ -1,6 +1,8 @@
-"""The `cowork-product` skill comes from this server on desktop, in cloud turns and in direct answers."""
+"""The `cowork-product` and `inline-pages` skills come from this server on desktop, in cloud turns and in direct answers."""
 
 import re
+from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -8,10 +10,12 @@ from anton.cloud_turn.session import _stage_skills
 from anton.core.llm.identity import product_lines
 from anton.core.memory import skills as anton_skills
 from anton.core.memory.skills import SkillStore
+from anton.core.tools.recall_skill import handle_recall_skill
 
 from cowork.handlers import direct_answer
 from cowork.handlers.responses import remote_turn_skills
-from cowork.product_skill import PRODUCT_SKILL, product_facts, with_product_skill
+from cowork.harnesses.anton_harness.harness import HOST_SKILLS_DIR
+from cowork.host_skills import INLINE_PAGES_SKILL, PRODUCT_SKILL, product_facts, with_host_skills
 from cowork.schemas.turn_skills import TurnSkillEntry, turn_skills_wire
 from cowork.turnqueue.producer import _request_wire_size, _shed_skills
 from tests._turns import built_turn
@@ -29,34 +33,63 @@ def _skill(text: str) -> TurnSkillEntry:
     return TurnSkillEntry(files={"SKILL.md": f"---\nname: x\ndescription: d\n---\n{text}"})
 
 
-async def test_a_turn_on_this_server_recalls_it(anton_without_skills, tmp_path, monkeypatch):
+async def test_a_turn_on_this_server_recalls_both(anton_without_skills, tmp_path, monkeypatch):
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None) as turn:
         settings = turn.config.settings
         store = SkillStore(root=settings.skills_root, extra_roots=settings.skills_extra_roots)
-        skill = store.load(PRODUCT_SKILL)
+        skill, inline = store.load(PRODUCT_SKILL), store.load(INLINE_PAGES_SKILL)
     assert skill is not None and skill.label == PRODUCT_SKILL
     assert skill.declarative_md.strip() == product_facts()
+    assert inline is not None and inline.label == INLINE_PAGES_SKILL and inline.provenance == "host"
 
 
-def test_a_cloud_turn_recalls_it_and_never_a_persons_own(anton_without_skills):
-    block = with_product_skill({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
-    assert list(block) == [PRODUCT_SKILL, "notes"]
+def test_a_cloud_turn_recalls_the_product_skill_and_never_a_persons_own(anton_without_skills):
+    block = with_host_skills({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
+    assert list(block) == [PRODUCT_SKILL, INLINE_PAGES_SKILL, "notes"]
     skill = SkillStore(root=_stage_skills(block)).load(PRODUCT_SKILL)
     assert skill.label == PRODUCT_SKILL and skill.declarative_md.strip() == product_facts()
 
 
-def test_a_cloud_turn_whose_skills_cant_be_read_still_has_it():
+def test_a_cloud_turn_recalls_inline_pages(anton_without_skills):
+    skill = SkillStore(root=_stage_skills(with_host_skills({}))).load(INLINE_PAGES_SKILL)
+    assert skill.label == INLINE_PAGES_SKILL and "INLINE AND WIDGET" in skill.declarative_md
+
+
+def test_a_persons_own_inline_pages_wins_on_this_server(tmp_path):
+    own = tmp_path / "skills" / INLINE_PAGES_SKILL
+    own.mkdir(parents=True)
+    (own / "SKILL.md").write_text(_skill("Mine.").files["SKILL.md"], encoding="utf-8")
+    store = SkillStore(root=own.parent, extra_roots=[HOST_SKILLS_DIR])
+    assert store.load(INLINE_PAGES_SKILL).declarative_md.strip() == "Mine."
+
+
+def test_a_persons_own_inline_pages_wins_in_a_cloud_turn(anton_without_skills):
+    block = with_host_skills({"alpha": _skill("a"), INLINE_PAGES_SKILL: _skill("Mine.")})
+    assert list(block) == [PRODUCT_SKILL, "alpha", INLINE_PAGES_SKILL]
+    assert SkillStore(root=_stage_skills(block)).load(INLINE_PAGES_SKILL).declarative_md.strip() == "Mine."
+
+
+@pytest.mark.parametrize("inline_visuals", [True, False])
+async def test_inline_pages_is_recalled_only_where_the_chat_shows_them(anton_without_skills, inline_visuals):
+    store = SkillStore(root=_stage_skills(with_host_skills({})))
+    session = SimpleNamespace(_skill_store=store, history=[], inline_visuals=inline_visuals)
+    outcome = await handle_recall_skill(session, {"label": INLINE_PAGES_SKILL})
+    text = outcome if isinstance(outcome, str) else outcome.content
+    assert ("INLINE AND WIDGET" in text) is inline_visuals
+
+
+def test_a_cloud_turn_whose_skills_cant_be_read_still_has_both():
     # No session at all: reading the conversation raises.
-    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL]
+    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL, INLINE_PAGES_SKILL]
 
 
-def test_an_oversized_request_drops_it_after_the_other_on_demand_skills():
-    params = {"skills": turn_skills_wire(with_product_skill({"alpha": _skill("a"), "beta": _skill("b")}))}
+def test_an_oversized_request_drops_them_after_the_other_on_demand_skills():
+    params = {"skills": turn_skills_wire(with_host_skills({"alpha": _skill("a"), "beta": _skill("b")}))}
     full = _request_wire_size(params)
     size = _shed_skills(params, size=full, budget=full - 1, always_on=False)
-    assert list(params["skills"]) == [PRODUCT_SKILL, "alpha"] and size == _request_wire_size(params)
+    assert list(params["skills"]) == [PRODUCT_SKILL, INLINE_PAGES_SKILL, "alpha"] and size == _request_wire_size(params)
     _shed_skills(params, size=size, budget=size - 1, always_on=False)
-    assert list(params["skills"]) == [PRODUCT_SKILL]
+    assert list(params["skills"]) == [PRODUCT_SKILL, INLINE_PAGES_SKILL]
 
 
 def test_a_direct_answer_carries_it(anton_without_skills):
@@ -287,3 +320,50 @@ class TestHermesIsNotStatedAsFact:
         Nous Research binary. Being wrong in the other direction is no better."""
         for wrong in ("nous research", "third-party harness", "external agent"):
             assert wrong not in body.lower()
+
+
+@pytest.fixture(scope="module")
+def inline_md() -> str:
+    return (HOST_SKILLS_DIR / INLINE_PAGES_SKILL / "SKILL.md").read_text(encoding="utf-8")
+
+
+class TestInlinePagesSkill:
+    """The rules a page inside a reply must follow, as the app that shows it works."""
+
+    def test_has_the_inline_contract(self, inline_md):
+        for needle in ('data-theme="dark"', ':root[data-theme="dark"]', "600 px", "100vh",
+                       "NO NETWORK", "fetch", "echarts@5.5.1", "MutationObserver"):
+            assert needle in inline_md, needle
+
+    def test_sends_the_model_to_the_dashboard_contract_too(self, inline_md):
+        # The description is folded YAML, so its line breaks are not words' ends.
+        assert "Recall build-html-dashboard as well" in " ".join(inline_md.split())
+        assert "Everything in `build-html-dashboard` still holds" in inline_md
+        assert "the view helper from `build-html-dashboard`" in inline_md
+
+    def test_documents_the_page_api(self, inline_md):
+        for needle in ("anton.setState(obj)", "32 KB", "`state.json`", "anton.getState()", "anton.onState(cb)",
+                       "anton.submit(obj, message)", "if (window.anton)", "Render from the data in the page first",
+                       "same slug", "captures the page's form controls", "`<label for>`",
+                       "use `anton.setState` for any choice that is not a form control"):
+            assert needle in inline_md, needle
+
+    def test_teaches_widgets_and_voice(self, inline_md):
+        for needle in ('display="widget"', "not a deliverable", "no Share", "Artifacts list",
+                       'update_artifact(slug=..., display="inline")', "VOICE", "voice call",
+                       '{"people":[{"name":"Ana Li","picked":true}]}', "Render fully from `onState`",
+                       "pushed from outside at any time", "short and human"):
+            assert needle in inline_md, needle
+
+    def test_the_example_uses_the_readable_state_shape_and_no_html_strings(self, inline_md):
+        example = inline_md.split("```html", 1)[1].split("```", 1)[0]
+        for needle in ("people:", "name:", "picked:", "api.onState(apply)", "api.submit(", "Contact "):
+            assert needle in example, needle
+        assert "innerHTML" not in example
+
+    def test_names_only_tokens_the_preview_sets(self, inline_md):
+        shim = Path(direct_answer.__file__).parents[1] / "services" / "preview_shim.js"
+        names = re.search(r"var HOST_VARS = \[(.*?)\];", shim.read_text(encoding="utf-8"), re.S).group(1)
+        host = {"--host-" + re.sub(r"[A-Z]", lambda m: "-" + m.group().lower(), n) for n in re.findall(r"'(\w+)'", names)}
+        used = set(re.findall(r"--host-[a-z-]*[a-z]", inline_md))
+        assert used and used <= host, used - host
