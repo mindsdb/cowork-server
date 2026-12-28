@@ -3,14 +3,17 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import sqlalchemy as sa
 from alembic import command
+from sqlmodel import col
 
 from cowork.factory import events, otlp_store
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.event_stream import append_event
 from cowork.factory.lineage import factory_alembic_config
 from cowork.factory.measurement_writer import _next_deadline, flush_due_requests
-from cowork.factory.write_path import dispose_engines
+from cowork.factory.models import PendingClaudeObservation
+from cowork.factory.write_path import dispose_engines, read_transaction
 from tests.factory.test_measurement_timing import when
 from tests.factory.test_otlp_store import boundary, launch, no_silence_checks, recorded, request, tab as telemetry_tab
 
@@ -150,7 +153,12 @@ def test_unmatched_rows_expire_after_terminal_grace_even_after_restart(tab, exit
     assert deadline is not None
     flush_due_requests(db_uri=store.db_uri, now=deadline - timedelta(seconds=1))
     assert store.rows(sql="SELECT COUNT(*) FROM factory_pending_claude_observations") == [(2,)]
-    flush_due_requests(db_uri=store.db_uri, now=deadline + timedelta(seconds=2))
+    # Each row's grace runs from the real clock: one from the agent's end, one from the late report's
+    # arrival. A slow runner can put those seconds apart, so flush past the later row's deadline.
+    with read_transaction(db_uri=store.db_uri) as session:
+        last = session.scalar(sa.select(sa.func.max(col(PendingClaudeObservation.expires_at))))
+    assert last is not None and last >= deadline
+    flush_due_requests(db_uri=store.db_uri, now=last + timedelta(seconds=2))
     assert store.rows(sql="SELECT COUNT(*) FROM factory_pending_claude_observations") == [(0,)]
     assert recorded(store) == []
 
