@@ -7,15 +7,20 @@ from uuid import uuid4
 
 import pytest
 from anton.cloud_turn.session import _stage_skills
+from anton.core.artifacts.preview_policy import fill_hosts, parse_preview_policy
 from anton.core.llm.identity import product_lines
+from anton.core.llm.prompt_builder import DIRECT_REPORTS_SKILL_NOTE
 from anton.core.memory import skills as anton_skills
 from anton.core.memory.skills import SkillStore
+from anton.core.tools import tool_handlers
+from anton.core.tools.generate_artifact import prompts
 from anton.core.tools.recall_skill import handle_recall_skill
 
 from cowork.handlers import direct_answer
 from cowork.handlers.responses import remote_turn_skills
 from cowork.harnesses.anton_harness.harness import HOST_SKILLS_DIR
 from cowork.host_skills import DASHBOARD_SKILL, INLINE_PAGES_SKILL, PRODUCT_SKILL, product_facts, with_host_skills
+from cowork.preview_policy import preview_policy
 from cowork.schemas.turn_skills import TurnSkillEntry, turn_skills_wire
 from cowork.turnqueue.producer import _request_wire_size, _shed_skills
 from tests._turns import built_turn
@@ -376,3 +381,61 @@ class TestInlinePagesSkill:
         host = {"--host-" + re.sub(r"[A-Z]", lambda m: "-" + m.group().lower(), n) for n in re.findall(r"'(\w+)'", names)}
         used = set(re.findall(r"--host-[a-z-]*[a-z]", inline_md))
         assert used and used <= host, used - host
+
+
+@pytest.fixture(scope="module")
+def dashboard():
+    return SkillStore(root=Path("/nonexistent/skills"), extra_roots=[HOST_SKILLS_DIR]).load(DASHBOARD_SKILL)
+
+
+class TestDashboardSkill:
+    """The rules for a page written by hand match what anton checks and what the preview loads."""
+
+    def test_names_exactly_the_hosts_the_preview_allows(self, dashboard):
+        static = parse_preview_policy(preview_policy()).static
+        assert set(re.findall(r"https://([a-z0-9-]+\.[a-z0-9.-]+)/", dashboard.declarative_md)) == set(static.hosts)
+        assert not re.search(r"\{(library_base|data_\w+|more_\w+)\}", dashboard.declarative_md)
+
+    def test_matches_antons_copy_while_anton_ships_one(self, dashboard):
+        """Fails when an anton update changes its copy: make the same change here."""
+        path = anton_skills._BUILTIN_SKILLS_ROOT / DASHBOARD_SKILL / "SKILL.md"
+        if not path.is_file():
+            pytest.skip("anton no longer ships it")
+        theirs = SkillStore(root=Path("/nonexistent/skills")).load(DASHBOARD_SKILL)
+        assert dashboard.description == theirs.description
+        assert dashboard.declarative_md == fill_hosts(theirs.declarative_md, parse_preview_policy(preview_policy()))
+
+    def test_carries_antons_view_helper_word_for_word(self, dashboard):
+        assert prompts.VIEW_HELPER_JS in dashboard.declarative_md
+
+    def test_pins_the_library_versions_antons_generator_uses(self, dashboard):
+        pinned = r"((?:@tailwindcss/browser|echarts|d3|topojson-client|world-atlas|globe\.gl)@\d+\.\d+\.\d+)"
+        generator = prompts.build_subagent_system_prompt(Path("/tmp/a"))
+        ours = set(re.findall(pinned, dashboard.declarative_md))
+        assert len(ours) == 6 and ours <= set(re.findall(pinned, generator))
+
+    @pytest.mark.parametrize("rule", [
+        "<body>", 'name="viewport"', "No absolute URL in any `fetch()`", "No root-relative path", 'target="_blank"',
+        "window.__antonCommentsLayer", "!important", "z-index", "stable `id` attributes", "Chart type by purpose",
+        "names the measure AND its unit", "never a raw float", "BROWSER STORAGE", "data-view-failed",
+        "helper alone in the page's first inline `<script>`",
+        "Give each view an inline `<script>` of its own that holds only its setup",
+        "Await or return every promise the setup starts", "stays silent or uses `console.warn`",
+    ])
+    def test_states_the_rules_anton_gives_its_generator(self, dashboard, rule):
+        assert rule in dashboard.declarative_md
+        assert rule in "\n".join(value for value in vars(prompts).values() if isinstance(value, str))
+
+    def test_quotes_the_line_anton_prints_without_a_browser_check(self, dashboard):
+        assert f"`{tool_handlers._NO_PAGE_CHECK.split('. ')[0]}`" in dashboard.declarative_md
+
+    def test_the_description_steers_to_the_generator_first(self, dashboard):
+        text = dashboard.description
+        assert text.startswith("ONLY for writing dashboard/chart HTML BY HAND") and len(text) <= 1024
+        assert "NOT needed with generate_artifact" in text and "browser_check_failed" in text
+        # anton cuts this note where direct reports are off.
+        assert DIRECT_REPORTS_SKILL_NOTE.search(text)
+
+    def test_leaves_inline_pages_to_their_own_skill(self, dashboard):
+        for word in ("widget", 'display="inline"', "window.anton", "setState"):
+            assert word not in dashboard.declarative_md
