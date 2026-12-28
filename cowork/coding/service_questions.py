@@ -1,16 +1,33 @@
 from __future__ import annotations
 
+import logging
+
 from cowork.coding.approvals import MCP_ELICITATION_METHOD, engine_reply, is_mcp_tool_approval
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
 from cowork.coding.questions import PendingQuestion, QuestionResponse
 
 USER_INPUT_METHOD = "item/tool/requestUserInput"
 
+logger = logging.getLogger(__name__)
+
 
 class CodingQuestionOperations:
     """Route input requests separately from security approvals."""
 
     def _engine_request(self, session_id: str, method: str, params: dict | None) -> dict:
+        # This runs on the engine client's only reader. An exception there
+        # ends the client and with it the task's turn, so a request that
+        # cannot be shown is refused instead.
+        try:
+            return self._route_engine_request(session_id, method, params)
+        except Exception as exc:
+            # Validation exceptions may contain the agent's original input.
+            logger.warning("Coding task %s could not handle the engine's %s request (%s)", session_id, method, type(exc).__name__)
+            if method == USER_INPUT_METHOD:
+                return {"answers": {}}
+            return engine_reply(method, "decline", params)
+
+    def _route_engine_request(self, session_id: str, method: str, params: dict | None) -> dict:
         if method == USER_INPUT_METHOD:
             return self.questions.request(session_id, params or {})
         if method == MCP_ELICITATION_METHOD and not is_mcp_tool_approval(params):

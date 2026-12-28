@@ -6,7 +6,6 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -334,33 +333,6 @@ def test_codex_launch_policy_is_resolved_once_for_client_and_thread(monkeypatch)
     assert launch.thread_params["approvalPolicy"] == launch.approval_policy
     assert launch.thread_params["approvalsReviewer"] == "auto_review"
     assert launch.thread_params["sandbox"] == "workspace-write"
-
-
-@pytest.mark.parametrize("task_mode", ["build", "plan"])
-def test_only_a_thread_that_can_ask_sends_raw_items(tmp_path, monkeypatch, task_mode) -> None:
-    from openai_codex.client import CodexClient
-
-    client = Mock(spec=CodexClient)
-    client._proc = None
-    client.request.return_value = SimpleNamespace(data=[])
-    client.thread_start.return_value.thread.id = "thread"
-    client.next_notification.side_effect = OSError("end of test stream")
-    monkeypatch.setattr("cowork.coding.engines.codex_client.PatchFilesCodexClient", lambda **_: client)
-    monkeypatch.setattr(codex_module, "model_catalog", lambda *_: contextlib.nullcontext(None))
-    session = codex_module.CodexEngineSession(
-        cowork_root=tmp_path, workspace=tmp_path,
-        config=EngineSessionConfig(
-            model="test-model", permission_mode=PermissionMode.supervised, task_mode=task_mode, session_id="task",
-            skill_roots=(), inference_api_key="capability", inference_base_url="http://127.0.0.1:1",
-        ),
-        credentials=EngineCredentials(minds_url="", minds_api_key="test-key"),
-        existing_session_id=None, approval_handler=lambda *_: {"decision": "decline"},
-    )
-    try:
-        # Only a thread that can ask sends the raw items that name a patch's files on its approval.
-        assert client.thread_start.call_args.args[0]["experimentalRawEvents"] is (task_mode != "plan")
-    finally:
-        session.close()
 
 
 def test_codex_integration_mcp_server_gets_this_installs_connector_storage(monkeypatch) -> None:
@@ -807,10 +779,11 @@ def _cancellable_session(client) -> codex_module.CodexEngineSession:
     engine_session = object.__new__(codex_module.CodexEngineSession)
     engine_session._client = client
     engine_session._session_id = "session-1"
-    engine_session._catalog_resources = contextlib.ExitStack()
+    engine_session._resources = contextlib.ExitStack()
     engine_session._cancel_watchdogs = {}
     engine_session._cancel_lock = codex_module.threading.Lock()
     engine_session._goal_states = {}
+    engine_session._file_baselines = {}
     engine_session._closed = codex_module.threading.Event()
     engine_session._secrets = ()
     engine_session._terminal_handlers = {"terminal-1": lambda *_args: None}
@@ -1200,6 +1173,7 @@ def test_a_finished_turn_reaps_its_command_trees_but_keeps_codex_helpers(monkeyp
     session._cancel_watchdogs = {}
     session._cancel_lock = threading.Lock()
     session._goal_states = {}
+    session._file_baselines = {}
     session._mcp_servers = (("node", ("mcp.js",)),)
     session._terminal_commands = {("/bin/bash", "--login")}
 

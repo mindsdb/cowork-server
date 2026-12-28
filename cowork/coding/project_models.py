@@ -101,7 +101,12 @@ class ProjectCommandRefresh(BaseModel):
     run_count: int = Field(ge=0)
 
 
+class ApplyReviewRequest(BaseModel):
+    review_versions: dict[str, str]
+
+
 class ReviewFileActionRequest(BaseModel):
+    review_version: str | None = Field(default=None, min_length=64, max_length=64)
     folder_id: str | None = Field(default=None, min_length=1, max_length=120)
     path: str = Field(min_length=1, max_length=32_768)
     action: Literal["stage", "unstage", "discard"]

@@ -11,6 +11,7 @@ turn. The local cases pin that desktop keeps its one vault.
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -51,11 +52,16 @@ def org_mode(monkeypatch, sharepoint_stores):
     get_app_settings.cache_clear()
 
 
-def _save(scope: TenantScope, token: str, *, vault=None) -> str:
-    return persist_connection(
-        ENGINE, METHOD, "", {"graph_name": "team-graph", "api_token": token},
-        user_label="Team graph", vault=vault or vault_for_scope(scope), scope=scope,
-    )
+def _save(scope: TenantScope, token: str, *, label: str = "Team graph", vault=None) -> str:
+    """Store a record as a save did before org saves were refused, and return its name.
+
+    Only the refusal is lifted, so the record is the real save's.
+    """
+    with patch("cowork.services.connectors.persist._refuses_local_save", return_value=False):
+        return persist_connection(
+            ENGINE, METHOD, "", {"graph_name": "team-graph", "api_token": token},
+            user_label=label, vault=vault or vault_for_scope(scope), scope=scope,
+        )
 
 
 def _with_picked_files(scope: TenantScope, name: str) -> None:
@@ -80,9 +86,7 @@ def test_saving_the_same_account_never_touches_another_members_record(org_mode):
     # ...but in Bob's they replace nothing...
     assert connection_a_new_save_replaces(ENGINE, METHOD, same, vault=vault_for_scope(BOB)) is None
     # ...and his save lands in his own vault.
-    persist_connection(
-        ENGINE, METHOD, "", dict(same), user_label="Bob's copy", vault=vault_for_scope(BOB), scope=BOB,
-    )
+    _save(BOB, ALICE_TOKEN, label="Bob's copy")
 
     fields = vault_for_scope(ALICE).read_record(ENGINE, name)["fields"]
     assert fields["_user_label"] == "Team graph"
@@ -120,7 +124,7 @@ def test_a_member_cannot_untag_files_on_another_members_connection(org_client):
     assert alice.json()["files"][0]["projects"] == []
 
 
-def test_the_replace_prompt_names_no_other_members_connection(org_client):
+def test_the_replace_prompt_names_no_connection_in_an_org(org_client):
     _save(ALICE, ALICE_TOKEN)
     body = {
         "connector_id": ENGINE,
@@ -133,8 +137,10 @@ def test_the_replace_prompt_names_no_other_members_connection(org_client):
     assert bob.status_code == 200
     assert bob.json() == {"replaces": None}
 
+    # Nor her own: an org saves nothing here, so nothing is replaced.
     alice = org_client.post("/api/v1/connectors/submissions/replaces", json=body, headers=_headers(ALICE_ID))
-    assert alice.json()["replaces"]["label"] == "Team graph"
+    assert alice.status_code == 200
+    assert alice.json() == {"replaces": None}
 
 
 def test_older_org_wide_records_reach_only_a_channel_turn(org_client):

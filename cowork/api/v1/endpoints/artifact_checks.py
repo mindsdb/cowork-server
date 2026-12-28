@@ -10,9 +10,13 @@ A quick edit's check (ENG-4227) is held by no turn: it carries the owner of
 the request that runs the edit, and the caller must be that owner, by the
 same rule a turn's owner is matched with.
 
-On the remote turn backend no turn's check is ever opened in this process (the pod
-runs anton), so every turn's id is a 404 there. That is the intended degradation
-until the pod side exists: anton reads no answer as "unverified".
+On the remote turn backend a turn's check is opened in the pod, not in this
+process: its id is looked up in Redis and the answer queued for the pod's stdin
+(``_answer_remote_check``).
+
+The answer decides whether the agent's edit is kept, so on desktop it needs the
+window proof. The previewed page's frame holds the bearer token and can read
+the check id from the turn's stream, but only the app's own window sends the proof.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ from cowork.api.v1.endpoints.responses import (
     _owner_matches,
     _require_streaming_scope,
 )
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.streaming.preview_checks import CHECK_ID_PREFIX, CheckSubmitResult, preview_checks
 from cowork.streaming.registry import registry
 
@@ -93,7 +97,9 @@ _RESPONSES: dict[CheckSubmitResult, tuple[int, dict]] = {
 }
 
 
-@router.post("/checks/{check_id}", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post(
+    "/checks/{check_id}", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))]
+)
 async def answer_preview_check(
     body: PreviewCheckAnswer,
     scope: TenantScopeDep,

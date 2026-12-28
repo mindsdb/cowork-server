@@ -52,6 +52,7 @@ class WorkspaceReasonCode(str, Enum):
     """Why a workspace mode is refused, stable so a client can word it in its own language."""
 
     git_unavailable = "git_unavailable"
+    windows_sandbox_setup = "windows_sandbox_setup"
     not_a_repository = "not_a_repository"
     no_commits = "no_commits"
     in_place_unsupported_platform = "in_place_unsupported_platform"
@@ -79,6 +80,8 @@ class WorkspaceModeOptions(BaseModel):
     worktree_unavailable_folder: str | None = None
     # The folder isn't a Git repository and could be made one here.
     can_initialize_git: bool = False
+    windows_local_setup: bool = False
+    windows_local_ready: bool = False
 
 
 class InitializeGitRequest(BaseModel):
@@ -291,7 +294,7 @@ class ChangedFile(BaseModel):
 class ApprovalGrant(BaseModel):
     """What a click on the card grants, from the request's structured fields (``approval_grant``)."""
 
-    #: The files a file change writes, from the patch the model sent before Codex asked (``PATCH_FILES``).
+    #: The files a file change writes, from the patch's item, which Codex starts before it asks (``PATCH_FILES``).
     files: list[ChangedFile] = Field(default_factory=list)
     paths: list[GrantedPath] = Field(default_factory=list)
     network: bool = False
@@ -314,7 +317,7 @@ class PendingApproval(BaseModel):
     grant: ApprovalGrant | None = None
     allow_session: bool = False
     #: What Always allow keeps allowing for the rest of the task: commands that start with these words, run in
-    #: ``cwd``, as ``command_rule`` remembers them. Set whenever ``allow_session`` is: a card shows what it keeps.
+    #: ``cwd``, as ``command_rule`` remembers them, or on a ``site`` card the site. Set whenever ``allow_session`` is: a card shows what it keeps.
     session_rule: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
 
@@ -518,6 +521,7 @@ class CodingSession(BaseModel):
     # ``None`` identifies tasks created before the mode was recorded; they
     # were all isolated, so treat them as ``worktree``.
     workspace_mode: WorkspaceMode | None = None
+    windows_local_identity: tuple[int, int] | None = None
     workspaces: list[TaskWorkspace] = Field(default_factory=list)
     repository_root: str | None = None
     base_revision: str | None = None
@@ -575,7 +579,23 @@ class WorkspaceInspection(BaseModel):
     warning: str | None = None
 
 
+def patch_counts(patch: str) -> tuple[int, int]:
+    additions = deletions = 0
+    in_hunk = False
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            additions += 1
+        elif in_hunk and line.startswith("-"):
+            deletions += 1
+    return additions, deletions
+
+
 class DiffFile(BaseModel):
+    review_version: str | None = None
     folder_id: str | None = None
     folder_name: str | None = None
     path: str
@@ -658,7 +678,8 @@ class SessionCreateRequest(BaseModel):
     service_tier: ServiceTier = "standard"
     personality: Personality = "pragmatic"
     network_access: bool = False
-    web_search: bool = False
+    # On for new tasks. A stored task without the field predates the default and stays off.
+    web_search: bool = True
     additional_dirs: list[str] = Field(default_factory=list, max_length=16)
     attachments: list[InputReference] = Field(default_factory=list, max_length=20)
     # ``None`` lets the server choose from the project and the computer.
@@ -725,6 +746,7 @@ class ModeTurnRequest(TurnRequest):
 
 
 class QueueRunRequest(BaseModel):
+    user_requested: bool = Field(default=False, strict=True)
     instruction_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 

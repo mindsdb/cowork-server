@@ -228,6 +228,9 @@ class ComputerBridgeBody(BaseModel):
     # And what the OS said about screen recording, accessibility and the
     # microphone, as the bridge's /healthz reports them.
     permissions: dict[Annotated[str, Field(max_length=32)], bool] = Field(default_factory=dict, max_length=16)
+    # An app that answers Anton's desktop tool over the bridge (/voice/anton) also sends "voice_anton": true here
+    # (a key every server takes, so a newer app still registers with an older one); without it, turns keep the
+    # `computer` tool.
 
     @field_validator("url")
     @classmethod

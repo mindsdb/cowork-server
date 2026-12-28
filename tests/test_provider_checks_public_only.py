@@ -47,6 +47,7 @@ _DNS = {
     "169.254.169.254.nip.io.": ["169.254.169.254"],
     "llm.cowork.svc.cluster.local.": ["172.20.14.9"],
     "staff.dev.mindshub.ai.": ["10.8.4.21"],
+    "api.other.mindshub.ai.": [_PUBLIC],
 }
 
 #: Check targets an org-mode check must refuse before it connects.
@@ -255,6 +256,16 @@ async def test_validate_answers_a_fixed_class_never_the_upstream_text(org_mode, 
     result = await _validate("openai-compatible", "https://api.example.test/v1")
 
     assert result == {"ok": False, "error": expected}
+
+
+@pytest.mark.parametrize("provider", ["openai-compatible", "minds"])
+async def test_a_view_only_refusal_from_a_vetted_host_never_shows_its_text(org_mode, network, provider):
+    # A public MindsHub host that isn't this deployment's own: the member sees only our copy.
+    network.serve(_error_body(403, headers={"X-MindsHub-Deny-Detail": "workspace_read_only"}))
+
+    result = await _validate(provider, "https://api.other.mindshub.ai/v1")
+
+    assert result == {"ok": False, "error": te.WORKSPACE_READ_ONLY_USER_MESSAGE}
 
 
 @pytest.mark.parametrize("provider", ["openai-compatible", "minds", "anthropic"])

@@ -63,6 +63,8 @@ deployment:
   # above, where the web app runs.
   draftHost: draft.mindshub.co
   webOrigin: https://cowork.mindshub.ai
+  # Off in prod until the WebSocket path is verified on staging.
+  websocketEnabled: "false"
   ingress_secondary:
     enabled: true
 

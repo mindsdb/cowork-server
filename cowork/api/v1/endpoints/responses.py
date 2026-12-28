@@ -384,7 +384,7 @@ class CancelRequest(BaseModel):
     reason: str | None = None
 
 
-@router.post("/cancel", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post("/cancel", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def cancel_response(req: CancelRequest, scope: TenantScopeDep):
     """Halt the in-flight producer (Stop button), optionally matching one run.
 
@@ -766,7 +766,7 @@ _REMOTE_WITHDRAW_RESPONSES: dict[RemoteWithdrawResult, tuple[int, dict]] = {
 }
 
 
-@router.post("/addon/withdraw", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post("/addon/withdraw", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def withdraw_addon(req: AddonWithdrawRequest, scope: TenantScopeDep):
     """Take an added message back before the model reads it ("Move to
     queue"). 409 once the model has it; 404 for no turn the caller may touch,

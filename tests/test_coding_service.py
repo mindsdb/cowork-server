@@ -345,6 +345,27 @@ def test_emit_swallows_only_missing_runs_and_state_conflicts(tmp_path: Path, mon
         service._emit(session.id, CodingEvent(type=EventType.session, phase="progress"))
 
 
+@pytest.mark.parametrize(("mode", "refused"), [(PermissionMode.workspace, True), (PermissionMode.full_access, False)])
+def test_a_sandboxed_task_is_refused_in_a_folder_the_windows_sandbox_never_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: PermissionMode, refused: bool,
+) -> None:
+    from cowork.coding import check_sandbox
+
+    (tmp_path / ".config").mkdir()
+    repo = repository(tmp_path / ".config")
+    monkeypatch.setattr(check_sandbox, "sandbox_excluded_folder", lambda path: tmp_path / ".config" if ".config" in str(path) else None)
+    service = service_with(tmp_path, FakeEngine())
+    request = SessionCreateRequest(path=str(repo), prompt="Go", permission_mode=mode)
+
+    if refused:
+        with pytest.raises(WorkspaceError, match="keeps the sandbox out of"):
+            service.create_session(request, CREDS, "fake", "fake-model")
+        assert service.list_sessions().items == []
+    else:
+        created = service.create_session(request, CREDS, "fake", "fake-model")
+        wait_for_status(service, created.id, SessionStatus.completed)
+
+
 def test_completed_task_persists_events_and_reuses_live_engine_runtime(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     engine = FakeEngine()
@@ -1207,6 +1228,38 @@ def test_successful_turn_commands_report_completion_but_operations_stay_silent(t
     assert result.data == {"command": "cancel", "commandId": claimed["cancel"].id}
 
 
+def test_a_remote_turn_that_failed_shows_as_failed_and_keeps_its_queue(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, service)
+    run, lease_id = service.control.acquire_lease(remote.id)
+    runtime_event(service, run, lease_id, 1, "status", {"status": "ready"})
+    runtime_event(service, run, lease_id, 2, "status", {"status": "running"})
+    service.queue_turn(created.id, "Run this after the current work")
+
+    runtime_event(service, run, lease_id, 3, "turn_completed", {
+        "status": "completed", "outcome": "failed", "error": "Model refused the request",
+    })
+
+    session = service.get_session(created.id)
+    assert session.status == SessionStatus.failed
+    assert session.last_error == "Model refused the request"
+    assert len(session.queued_instructions) == 1
+    last = service.store.events_after(created.id)[-1]
+    assert (last.title, last.phase, last.text) == ("Coding agent failed", "failed", "Model refused the request")
+
+
+def test_a_remote_turn_from_an_older_worker_still_completes(tmp_path: Path) -> None:
+    service = service_with(tmp_path, FakeEngine())
+    created, remote = remote_task(tmp_path, service)
+    run, lease_id = service.control.acquire_lease(remote.id)
+    runtime_event(service, run, lease_id, 1, "status", {"status": "ready"})
+    runtime_event(service, run, lease_id, 2, "status", {"status": "running"})
+
+    runtime_event(service, run, lease_id, 3, "turn_completed", {"status": "completed"})
+
+    assert service.get_session(created.id).status == SessionStatus.completed
+
+
 def test_failed_queued_start_is_reported_without_requeuing_the_instruction(tmp_path: Path) -> None:
     service = service_with(tmp_path, FakeEngine())
     created, remote = remote_task(tmp_path, service)
@@ -1230,6 +1283,37 @@ def test_failed_queued_start_is_reported_without_requeuing_the_instruction(tmp_p
     assert service.get_session(created.id).queued_instructions == []
 
 
+@pytest.mark.parametrize("outcome", [SessionStatus.cancelled, SessionStatus.failed])
+def test_stopped_queue_needs_an_explicit_send_for_the_same_head(tmp_path: Path, outcome: SessionStatus) -> None:
+    engine = FakeEngine(block_until_cancel=outcome == SessionStatus.cancelled)
+    if outcome == SessionStatus.failed:
+        engine.block_until_release = True
+        engine.turn_failure_message = "Turn failed"
+    service = service_with(tmp_path, engine)
+    task = service.create_session(
+        SessionCreateRequest(path=str(repository(tmp_path)), prompt="First"), CREDS, "fake", "fake-model"
+    )
+    assert engine.started.wait(timeout=2)
+    head = service.queue_turn(task.id, "Follow up").queued_instructions[0].id
+    if outcome == SessionStatus.cancelled:
+        service.cancel(task.id)
+    else:
+        engine.release_events.set()
+    wait_for_status(service, task.id, outcome)
+    wait_for_turn_thread(task.id)
+
+    for expected in (None, head):
+        with pytest.raises(StateConflict, match="Choose Send"):
+            service.run_next_queued(task.id, CREDS, expected)
+    assert engine.prompts == ["First"]
+    assert service.get_session(task.id).queued_instructions[0].id == head
+    engine.block_until_cancel = False
+    engine.turn_failure_message = ""
+    service.run_next_queued(task.id, CREDS, head, user_requested=True)
+    wait_for_status(service, task.id, SessionStatus.completed)
+    assert engine.prompts == ["First", "Follow up"]
+
+
 def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = service_with(tmp_path, FakeEngine())
     created, remote = remote_task(tmp_path, service)
@@ -1250,7 +1334,11 @@ def test_queue_run_accepts_an_optional_body_over_http(tmp_path: Path, monkeypatc
 
     with TestClient(app) as client:
         stale = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run", json={"instruction_id": "not-the-head"})
-        started = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run", json={"instruction_id": instruction_id})
+        url = f"/api/v1/coding/sessions/{created.id}/queue/run"
+        assert client.post(url).status_code == 409
+        assert client.post(url, json={"instruction_id": instruction_id}).status_code == 409
+        assert client.post(url, json={"user_requested": True}).status_code == 409
+        started = client.post(url, json={"instruction_id": instruction_id, "user_requested": True})
         bodiless = client.post(f"/api/v1/coding/sessions/{created.id}/queue/run")
 
     assert stale.status_code == 409
@@ -1278,11 +1366,11 @@ def test_queue_run_with_an_instruction_id_is_idempotent(tmp_path: Path, monkeypa
         return coding.run_next_queued(created.id, session=None, scope=None, body=body)
 
     with pytest.raises(HTTPException) as stale:
-        run_queued(QueueRunRequest(instruction_id="not-the-head"))
+        run_queued(QueueRunRequest(instruction_id="not-the-head", user_requested=True))
     assert stale.value.status_code == 409
     assert [item.id for item in service.get_session(created.id).queued_instructions] == [instruction_id]
 
-    started = run_queued(QueueRunRequest(instruction_id=instruction_id))
+    started = run_queued(QueueRunRequest(instruction_id=instruction_id, user_requested=True))
     assert started.queued_instructions == []
     starts = [item for item in service.control.store.list_commands(run.id) if item.idempotency_key == f"queued-turn-{instruction_id}"]
     assert len(starts) == 1
@@ -1351,7 +1439,7 @@ def test_interrupted_local_task_resumes_on_a_follow_up_run(tmp_path: Path) -> No
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # the same 10 s budget as the shared helpers: a loaded runner can take over a second
     service.prepare_shutdown()
     engine.release_events.set()
     wait_for_status(service, created.id, SessionStatus.interrupted)
@@ -2355,7 +2443,7 @@ def test_zdr_turns_off_codex_web_search_only_when_known_on(
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
     created = service.create_session(
-        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+        SessionCreateRequest(path=str(repo), prompt="First turn", web_search=False), CREDS, "fake", "fake-model"
     )
     wait_for_status(service, created.id, SessionStatus.completed)
     assert engine.configs[-1].web_search is False
@@ -2608,7 +2696,7 @@ def test_reused_codex_runtime_without_web_search_skips_the_zdr_read(
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
     created = service.create_session(
-        SessionCreateRequest(path=str(repo), prompt="First turn"), CREDS, "fake", "fake-model"
+        SessionCreateRequest(path=str(repo), prompt="First turn", web_search=False), CREDS, "fake", "fake-model"
     )
     wait_for_status(service, created.id, SessionStatus.completed)
     service.submit_turn(created.id, "Second turn", CREDS)
@@ -2626,7 +2714,7 @@ def _task_with_a_running_turn(tmp_path: Path, engine: FakeEngine, mode: Permissi
         SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn", permission_mode=mode),
         CREDS, "fake", "fake-model",
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # a loaded runner with coverage can take over a second to start the turn
     return service, created
 
 
@@ -3321,6 +3409,32 @@ def test_a_task_never_runs_on_a_router_model(tmp_path: Path) -> None:
         CREDS, "fake", "fake-model", routers=frozenset({"auto"}),
     )
     wait_for_status(service, fixed.id, SessionStatus.completed)
+
+
+def test_legacy_folder_fork_leaves_edits_and_allocates_no_child(tmp_path: Path) -> None:
+    source = tmp_path / "plain"
+    source.mkdir()
+    (source / "file.txt").write_text("original")
+    service = service_with(tmp_path, FakeEngine())
+    copy_folders_without_git(service.workspaces)
+    task = service.create_session(
+        SessionCreateRequest(path=str(source), prompt="Edit", workspace_mode=WorkspaceMode.worktree),
+        CREDS, "fake", "fake-model",
+    )
+    parent = wait_for_status(service, task.id, SessionStatus.completed)
+    wait_for_turn_thread(parent.id)
+    assert parent.workspace_kind == WorkspaceKind.local_copy
+    edit = Path(parent.workspace_path) / "file.txt"
+    edit.write_text("edited")
+    before = {task.id for task in service.control.store.list_tasks()}
+
+    with pytest.raises(StateConflict, match="legacy folder copy"):
+        service.fork_session(parent.id, CREDS)
+
+    assert {task.id for task in service.control.store.list_tasks()} == before
+    assert {session.id for session in service.store.list_sessions()} == {parent.id}
+    assert edit.read_text() == "edited"
+    assert (source / "file.txt").read_text() == "original"
 
 
 def test_failed_fork_preparation_does_not_leave_control_records(

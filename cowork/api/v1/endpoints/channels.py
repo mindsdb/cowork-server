@@ -109,7 +109,11 @@ def get_channel_agent(scoped: ScopedSessionDep) -> ChannelAgentResponse:
     return ChannelAgentResponse(harness=current, options=available_harness_ids())
 
 
-@router.put("/agent", response_model=ChannelAgentResponse, dependencies=[Depends(require(AuthenticatedOrgAdmin))])
+@router.put(
+    "/agent",
+    response_model=ChannelAgentResponse,
+    dependencies=[Depends(require(AuthenticatedOrgAdmin)), Depends(require(WindowProof))],
+)
 def set_channel_agent(
     body: ChannelAgentUpdateRequest, session: SessionDep, scoped: ScopedSessionDep,
 ) -> ChannelAgentResponse:
@@ -276,7 +280,11 @@ def update_binding(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
-@router.delete("/bindings/{binding_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/bindings/{binding_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(WindowProof))],
+)
 def delete_binding(binding_id: UUID, scoped: ScopedSessionDep, principal: PrincipalDep) -> None:
     try:
         deleted = ChannelBindingService(scoped).delete(binding_id, org_admin=can_manage_org(principal))

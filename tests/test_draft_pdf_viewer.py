@@ -70,7 +70,7 @@ def test_the_draft_host_serves_nothing_else_from_the_viewer_folder(host, name):
 def test_a_navigation_to_a_pdf_gets_the_viewer_page_on_the_draft_host(host, dest):
     _token, response = _host_get(host, "docs/report.pdf", dest)
     assert response.status_code == 200
-    assert response.text == prepare_preview_html(pdf_viewer.viewer_page("docs/report.pdf", draft=True), comments=False)
+    assert response.text == prepare_preview_html(pdf_viewer.viewer_page("docs/report.pdf", draft=True), comment_layer=None)
     assert '<html lang="en" data-anton-pdf-draft>' in response.text
     assert 'href="../_anton_pdf/viewer.css"' in response.text
     assert response.headers["vary"] == "Sec-Fetch-Dest"
@@ -86,7 +86,7 @@ def test_a_fetch_of_a_pdf_gets_the_bytes_on_the_draft_host(host):
 
 def test_the_draft_host_gives_the_shim_its_viewer_address(host):
     token, response = _host_get(host, "index.html", "iframe")
-    assert response.text == prepare_preview_html(DOC, comments=False, pdf_assets=f"/_t/{token}/_anton_pdf/")
+    assert response.text == prepare_preview_html(DOC, comment_layer=None, pdf_assets=f"/_t/{token}/_anton_pdf/")
     assert f'var PDF_ASSETS = "/_t/{token}/_anton_pdf/";' in response.text
 
 
@@ -144,7 +144,7 @@ async def test_desktop_pdf_bytes_answer_any_origin(desktop, tmp_path, monkeypatc
 async def test_desktop_frame_navigation_gets_the_viewer_page(desktop, tmp_path, monkeypatch):
     response = await _drafts(monkeypatch, tmp_path, "docs/report.pdf", "iframe")
     assert response.body.decode() == prepare_preview_html(
-        pdf_viewer.viewer_page("docs/report.pdf", draft=True), comments=False
+        pdf_viewer.viewer_page("docs/report.pdf", draft=True), comment_layer=None
     )
     assert response.headers["access-control-allow-origin"] == "*"
 

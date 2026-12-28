@@ -19,6 +19,8 @@ class ApprovalEngine(FakeEngine):
 
     next_request: dict | None = None
     next_method: str = METHOD
+    # Runs on the turn thread just before the engine asks for approval.
+    before_request = None
 
     def __init__(self):
         super().__init__()
@@ -31,6 +33,8 @@ class ApprovalEngine(FakeEngine):
         def events(turn_id):
             params, self.next_request = self.next_request, None
             if params:
+                if self.before_request:
+                    self.before_request()
                 self.decisions.append(kwargs["approval_handler"](self.next_method, params))
             yield from original(turn_id)
 
@@ -153,6 +157,19 @@ def test_read_only_task_declines_every_request_without_a_card(tmp_path, method, 
     assert refusal.title == "Declined: this task is Read only"
     assert "Switch the task to Ask for approval" in refusal.text
     assert service.get_session(task.id).command_approval_grants == []
+
+
+def test_an_approval_that_arrives_after_stop_is_declined_without_a_card(tmp_path):
+    service, engine, task = make_task(tmp_path)
+    # Stop lands after its clearing pass and before Codex sees the interrupt.
+    engine.before_request = lambda: setattr(service._running[task.id], "cancel_requested", True)
+    engine.next_request = request()
+    service.submit_turn(task.id, "Run the command", CREDS)
+    wait_for_status(service, task.id, SessionStatus.cancelled)
+
+    assert engine.decisions == [{"decision": "decline"}]
+    assert not [event for event in service.events(task.id).items if event.type == EventType.approval]
+    assert service.get_session(task.id).pending_approval is None
 
 
 def test_read_only_task_ignores_a_remembered_always_allow(tmp_path):

@@ -10,12 +10,12 @@ replaced by the DB-backed project service.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import heapq
 import json
 import logging
 import mimetypes
 import os
+import secrets
 import shutil
 import socket
 import stat
@@ -143,7 +143,7 @@ class ExecutionRefused(RuntimeError):
     """
 
 
-# In-memory registry: deterministic token → parent dir of an artifact.
+# In-memory registry: random token → parent dir of an artifact.
 # Used for both static (HTML asset) and proxy (fullstack backend) mounts;
 # `kind` field on the preview-mount response payload discriminates.
 _PREVIEW_MOUNTS: dict[str, Path] = {}
@@ -161,7 +161,13 @@ def adopted_backend_port(token: str, folder: Path) -> int | None:
     return None
 
 
-def _register_preview(token: str, folder: Path, snapshot: PreviewSnapshot | None) -> None:
+def _register_preview(folder: Path, snapshot: PreviewSnapshot | None) -> str:
+    """Mount ``folder`` and return its token, the same one while it stays
+    mounted. Looking it up and registering it is one step without an await, so
+    two mounts at once get one token."""
+    token = next((known for known, mounted in _PREVIEW_MOUNTS.items() if mounted == folder), None)
+    if token is None:
+        token = secrets.token_hex(16)
     if snapshot is not None:
         if len(_ADOPTED_SNAPSHOTS) >= 16:
             oldest = next(iter(_ADOPTED_SNAPSHOTS))
@@ -169,6 +175,8 @@ def _register_preview(token: str, folder: Path, snapshot: PreviewSnapshot | None
             del _ADOPTED_SNAPSHOTS[oldest]
         _ADOPTED_SNAPSHOTS[token] = snapshot
     _PREVIEW_MOUNTS[token] = folder
+    return token
+
 
 # Launched-by-cowork-server backend tracking, keyed by project root, then by
 # artifact slug inside it: anton's launcher keys the dict it is handed by slug
@@ -2235,7 +2243,6 @@ async def mount_preview(
         # route layer fills it in using the incoming Request URL so the
         # absolute URL matches whatever host/scheme the client used to
         # reach us.
-        root_token = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
         if snapshot is None:
             backend = await _ensure_backend_running(root, backend_port, scope=scope)
         else:
@@ -2245,7 +2252,7 @@ async def mount_preview(
             )
         if snapshot is not None and not snapshot.selection.current():
             raise FileNotFoundError("Preview directory changed")
-        _register_preview(root_token, root, snapshot)
+        root_token = _register_preview(root, snapshot)
         display_root = root
         if snapshot is not None:
             display_root = (snapshot.selection.source.base / snapshot.selection.slug
@@ -2270,8 +2277,7 @@ async def mount_preview(
         raise ValueError("Preview mount is only available for HTML artifacts")
     if snapshot is not None and not snapshot.selection.current():
         raise FileNotFoundError("Preview directory changed")
-    token = hashlib.sha256(str(parent).encode("utf-8")).hexdigest()[:16]
-    _register_preview(token, parent, snapshot)
+    token = _register_preview(parent, snapshot)
 
     return {
         "kind": "static",
@@ -2293,9 +2299,9 @@ def preview_mount_for(token: str, *, scope: TenantScope | None) -> Path | None:
     ``scope``'s artifacts roots; None otherwise, the same answer as an unknown
     token.
 
-    A token is a hash of the mounted path, the registry is process-wide, and
-    the asset route has no other owner to check, so a token minted for another
-    person's artifact must not serve its files to whoever presents it.
+    The registry is process-wide, and the asset route has no other owner to
+    check, so a token minted for another person's artifact must not serve its
+    files to whoever presents it.
     """
     mounted = _PREVIEW_MOUNTS.get(token)
     if mounted is None:

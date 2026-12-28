@@ -532,21 +532,23 @@ class RemoteExecutionCoordinator:
 
     def _accept_turn_completed(self, run: TaskRun, event: RuntimeEvent) -> None:
         outcome = self._turn_outcome(event)
+        failed = outcome == "failed"
+        message = redact_text(str(event.payload.get("error") or "")).strip()[:4_000] or "The coding agent failed."
 
         def update(current: CodingSession) -> None:
-            current.status = SessionStatus.cancelled if outcome == "cancelled" else SessionStatus.completed
+            current.status = SessionStatus(outcome)
             current.active_turn_id = None
             current.pending_approval = None
             current.workspace_warning = None
-            current.last_error = None
+            current.last_error = message if failed else None
 
         self.store.append_event(
             run.task_id,
             CodingEvent(
-                type=EventType.session,
-                title="Stopped" if outcome == "cancelled" else "Completed",
-                text="The task workspace remains available for review and follow-up.",
-                phase="completed",
+                type=EventType.error if failed else EventType.session,
+                title={"cancelled": "Stopped", "failed": "Coding agent failed"}.get(outcome, "Completed"),
+                text=message if failed else "The task workspace remains available for review and follow-up.",
+                phase="failed" if failed else "completed",
                 source_event_id=event.id,
                 data={"computerId": run.computer_id, "runId": run.id},
             ),
@@ -555,10 +557,13 @@ class RemoteExecutionCoordinator:
 
     @staticmethod
     def _turn_outcome(event: RuntimeEvent) -> str:
-        outcome = str(event.payload.get("status") or "completed")
-        if outcome not in {"completed", "cancelled"}:
+        status = str(event.payload.get("status") or "completed")
+        if status not in {"completed", "cancelled"}:
             raise ValueError("Runtime turn completion status is invalid")
-        return outcome
+        # A worker that reports how the turn really ended puts it here. Older
+        # workers send only status, which never says failed.
+        outcome = event.payload.get("outcome")
+        return "failed" if status == "completed" and outcome == "failed" else status
 
     @staticmethod
     def _coding_event(run: TaskRun, event: RuntimeEvent) -> tuple[PendingApproval | None, CodingEvent]:

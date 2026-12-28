@@ -395,10 +395,6 @@ _APPENDED_CONTEXT = re.compile(r"^\[[^\n]*Anton-only context[^\n]*\]$", re.MULTI
 # anton's session appends [artifact lint] after a cell that changed an
 # artifact, and [live app] after a cell that relaunched a running live app.
 _CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|error|artifact lint|live app)\]\n", re.MULTILINE)
-# The note format_cell_result puts after printed output it cut short, with
-# the line breaks before the next part.
-# Newer anton follows it with a sentence on how to read files whole.
-_TRUNCATION_NOTE = re.compile(r"\n\n\.\.\. \(truncated, \d+ chars total\)[^\n]*\n*\Z")
 
 
 class _HistoryRow(BaseModel):
@@ -738,12 +734,12 @@ def _replayed_cell(result: str, *, arguments: _CellArguments) -> CellResult:
     """A cell's result as history rows hold it: its code and description
     from the call's arguments, and what it printed, the [output] part,
     without the logs, stderr, error, artifact lint and live-app lines the
-    model saw beside it, or the note on how long output cut short was."""
+    model saw beside it."""
     stdout = ""
     if result.startswith("[output]\n"):
         printed = result[len("[output]\n"):]
         next_part = _CELL_RESULT_PART.search(printed)
-        stdout = _TRUNCATION_NOTE.sub("", printed[:next_part.start()] if next_part else printed)
+        stdout = printed[:next_part.start()] if next_part else printed
     return CellResult(code=arguments.code, stdout=stdout, description=arguments.one_line_description)
 
 

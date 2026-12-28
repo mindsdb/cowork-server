@@ -150,7 +150,7 @@ def test_plan_mode_stays_read_only_without_approvals_when_writes_are_held() -> N
 @pytest.mark.parametrize("permission_mode", list(PermissionMode))
 def test_commands_the_engine_runs_get_a_blank_inference_key(permission_mode: PermissionMode) -> None:
     """The app-server reads its inference credential from its own environment
-    and every command it starts inherits that environment. Codex 0.147 drops
+    and every command it starts inherits that environment. Codex drops
     no *KEY* variable by default, so the launch blanks this one for commands:
     its shell_environment_policy `set` runs after inheritance and excludes.
     Checked against the bundled app-server: with this override a command/exec
@@ -216,3 +216,32 @@ def test_the_integration_mcp_server_gets_no_env_table_when_nothing_was_set(monke
     parsed = tomllib.loads("\n".join(_integration_launch().config_overrides))
 
     assert "env" not in parsed["mcp_servers"]["mindshub_code"]
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_windows_local_profile_is_offline_and_protects_metadata(tmp_path, allowed):
+    (tmp_path / ".git").mkdir()
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(model="fable", permission_mode=PermissionMode.workspace,
+                            windows_local=True, writes_allowed=allowed),
+        tmp_path, "http://127.0.0.1:26866/api/v1/coding/inference",
+    )
+    parsed = tomllib.loads("\n".join(launch.config_overrides))
+    assert parsed["windows"]["sandbox"] == "elevated"
+    profile = parsed["permissions"][parsed["default_permissions"]]
+    assert profile["network"] == {"enabled": False}
+    assert profile["filesystem"] == {
+        ":minimal": "read", ":workspace_roots": "write" if allowed else "read",
+        str(tmp_path / ".git"): "read",
+    }
+    assert launch.sandbox_policy is None
+    assert "sandbox" not in launch.thread_params
+
+
+@pytest.mark.parametrize("control", [
+    {"permission_mode": PermissionMode.full_access}, {"network_access": True}, {"additional_dirs": ("extra",)},
+])
+def test_windows_local_cannot_expand_access(tmp_path, control):
+    config = {"model": "fable", "permission_mode": PermissionMode.supervised, "windows_local": True}
+    with pytest.raises(ValueError, match="Windows Local"):
+        codex_config.prepare_launch(EngineSessionConfig(**(config | control)), tmp_path, "http://localhost")

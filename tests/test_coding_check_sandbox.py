@@ -13,6 +13,7 @@ from cowork.coding.check_sandbox import (
     CheckPolicy, GitDirectories, check_environment, filter_storage, sandbox_environment, sandboxed_argv,
 )
 from cowork.coding.contracts import PermissionMode, TaskWorkspace, WorkspaceKind
+from cowork.coding.engines.codex_config import persistent_home
 from cowork.coding.project_models import CodeProject, ProjectCommand, ProjectEnvironment, ProjectFolder
 from cowork.coding.project_workspaces import ProjectCommandRunner, ProjectWorkspaceManager
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager
@@ -81,6 +82,27 @@ def test_check_environment_keeps_proxies_only_without_credentials() -> None:
     assert "HTTP_PROXY" not in environment and "ALL_PROXY" not in environment
     assert environment["NO_PROXY"] == "localhost"
     assert environment["NODE_EXTRA_CA_CERTS"] == "/etc/corp-ca.pem"
+
+
+def test_packaged_checks_and_hooks_keep_the_system_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    selectors = {
+        "UV_TLS_CA_STORE": "system", "UV_SYSTEM_CERTS": "1", "UV_NATIVE_TLS": "1", "NODE_USE_SYSTEM_CA": "1",
+    }
+    parent = {
+        **selectors,
+        "HTTPS_PROXY": "http://proxy.corp:3128",
+        "HTTP_PROXY": "http://person:secret@proxy.corp:3128",
+        "UV_INDEX_URL": "https://person:secret@packages.test",
+    }
+    environment = check_environment(parent)
+    online = CheckPolicy.for_task(PermissionMode.workspace, network_access=True)
+    assert sandbox_environment(environment, online) == {**selectors, "HTTPS_PROXY": parent["HTTPS_PROXY"]}
+    assert check_environment(parent, variables={"UV_TLS_CA_STORE": "bundled"})["UV_TLS_CA_STORE"] == "bundled"
+
+    # Preserve the Windows offline rule even when the parent has a proxy.
+    monkeypatch.setattr(sys, "platform", "win32")
+    offline = CheckPolicy.for_task(PermissionMode.workspace, network_access=False)
+    assert sandbox_environment(environment, offline) == selectors
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the hook under test is a POSIX shell script")
@@ -325,6 +347,191 @@ def test_staging_is_sandboxed_and_the_commit_is_recorded_on_the_host(
     assert recording[0] == "git"
     assert not any(argv[0] == "git" and "commit" in argv for argv in calls)
     assert git(repo, "show", "HEAD:README.md") == "changed"
+
+
+def test_sandboxed_staging_writes_under_the_coding_root(
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # On Windows the sandbox runs as another account. What it writes in a
+    # tempfile folder belongs to that account, and the app cannot read it back.
+    from cowork.coding import check_sandbox
+
+    repo = repository(tmp_path / "repo")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    manager = WorkspaceManager(tmp_path / "root")
+    objects: list[Path] = []
+
+    def run(argv, *, cwd, environment, **_kwargs):
+        if "GIT_OBJECT_DIRECTORY" in environment:
+            objects.append(Path(environment["GIT_OBJECT_DIRECTORY"]))
+        return subprocess.run(argv, cwd=cwd, env=environment, capture_output=True, text=True, check=False)
+
+    monkeypatch.setattr(check_sandbox, "run_sandboxed", run)
+
+    manager.commit(str(repo), "Change", checks)
+
+    assert objects
+    assert all(path.is_relative_to(manager.root.resolve()) for path in objects)
+    assert git(repo, "show", "HEAD:README.md") == "changed"
+    assert list(manager.scratch_root.iterdir()) == []
+
+
+def test_windows_sandboxed_git_reads_a_copy_of_the_global_git_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The Windows sandbox is never granted ~/.config, where Git keeps its
+    # global ignore rules, so it gets a copy it can read.
+    from cowork.coding import check_sandbox
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    xdg = tmp_path / "config"
+    (xdg / "git").mkdir(parents=True)
+    (xdg / "git" / "ignore").write_text("*.log\n", encoding="utf-8")
+    home = tmp_path / "coding" / "codex-home"
+    policy = CheckPolicy.for_task(PermissionMode.workspace, True, sandbox_home=home)
+
+    environment = check_sandbox.sandbox_environment(check_sandbox.check_environment({"XDG_CONFIG_HOME": str(xdg)}), policy)
+
+    mirror = Path(environment["XDG_CONFIG_HOME"])
+    assert mirror == tmp_path / "coding" / "sandbox-git-config"
+    assert (mirror / "git" / "ignore").read_text(encoding="utf-8") == "*.log\n"
+    assert sorted(path.name for path in (mirror / "git").iterdir()) == ["ignore"]
+
+    (xdg / "git" / "ignore").unlink()
+    environment = check_sandbox.sandbox_environment(check_sandbox.check_environment({"XDG_CONFIG_HOME": str(xdg)}), policy)
+
+    assert environment["XDG_CONFIG_HOME"] == str(xdg)
+    assert not (mirror / "git" / "ignore").exists()
+
+
+@pytest.mark.parametrize("section", ["include", "INCLUDE", 'includeIf "gitdir:*/repo/"', "includeIf.gitdir:repo"])
+def test_mirroring_git_settings_refuses_to_lose_included_rules(tmp_path: Path, section: str) -> None:
+    from cowork.coding import check_sandbox
+
+    source = tmp_path / "git"
+    source.mkdir()
+    (source / "config").write_text(f"[{section}]\n path = prefs.inc\n", encoding="utf-8")
+    (source / "prefs.inc").write_text("[core]\n excludesFile = ~/.myignore\n", encoding="utf-8")
+
+    with pytest.raises(WorkspaceError, match="move included settings"):
+        check_sandbox._mirror_git_settings({"XDG_CONFIG_HOME": str(tmp_path)}, tmp_path / "mirror")
+
+
+def test_mirroring_git_settings_distinguishes_comments_and_bom(tmp_path: Path) -> None:
+    from cowork.coding import check_sandbox
+
+    source = tmp_path / "git"
+    source.mkdir()
+    config = source / "config"
+    mirror = tmp_path / "mirror"
+    environment = {"XDG_CONFIG_HOME": str(tmp_path)}
+    config.write_bytes(b"# [include]\n[core]\n excludesFile = includes.txt\n")
+    assert check_sandbox._mirror_git_settings(environment, mirror) == mirror
+    assert (mirror / "git/config").read_bytes() == config.read_bytes()
+
+    config.write_bytes(b"\xef\xbb\xbf  [INCLUDE]\r\n path = prefs.inc\r\n")
+    with pytest.raises(WorkspaceError, match="move included settings"):
+        check_sandbox._mirror_git_settings(environment, mirror)
+
+
+def test_a_sandboxed_commit_stops_when_git_could_not_read_its_settings(
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Git only warns about a settings file it cannot read, then ignores it.
+    # A commit made that way could include files the person ignores.
+    from cowork.coding import check_sandbox
+
+    repo = repository(tmp_path / "repo")
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    manager = WorkspaceManager(tmp_path / "root")
+    git(repo, "config", "core.excludesFile", os.devnull)
+    (repo / "debug.log").write_text("ignored", encoding="utf-8")
+    git(repo, "add", "README.md")
+    (repo / "README.md").write_text("another change\n", encoding="utf-8")
+    original = (repo / ".git/index").read_bytes()
+    unreadable = "C:\\Users\\me\\.aws\\gitignore"
+
+    def run(argv, *, cwd, environment, **_kwargs):
+        result = subprocess.run(argv, cwd=cwd, env=environment, capture_output=True, text=True, check=False)
+        if (repo / "ignore").exists():
+            return result
+        warning = f"warning: unable to access '{unreadable}': Permission denied\n"
+        return subprocess.CompletedProcess(argv, result.returncode, result.stdout, warning + result.stderr)
+
+    monkeypatch.setattr(check_sandbox, "run_sandboxed", run)
+
+    with pytest.raises(WorkspaceError, match=r"could not read .*gitignore, so Cowork stopped"):
+        manager.commit(str(repo), "Change", checks)
+
+    assert git(repo, "log", "-1", "--format=%s") == "base"
+    assert (repo / ".git/index").read_bytes() == original
+    assert git(repo, "show", ":README.md") == "changed"
+
+    (repo / "ignore").write_text("debug.log\n", encoding="utf-8")
+    git(repo, "config", "core.excludesFile", (repo / "ignore").as_posix())
+    manager.commit(str(repo), "Retry", checks)
+    assert "debug.log" not in git(repo, "ls-tree", "--name-only", "HEAD").splitlines()
+    assert git(repo, "show", "HEAD:README.md") == "another change"
+
+
+def test_sandboxed_staging_respects_an_existing_index_lock(tmp_path: Path, checks: CheckPolicy) -> None:
+    repo = repository(tmp_path / "repo")
+    lock = repo / ".git/index.lock"
+    lock.write_bytes(b"pending")
+    with pytest.raises(WorkspaceError, match="index is locked"):
+        WorkspaceManager(tmp_path / "root").commit(str(repo), "Change", checks)
+    assert lock.read_bytes() == b"pending"
+
+
+def test_a_sandboxed_command_names_git_by_its_full_path_on_windows(
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The sandbox account does not search the app's PATH, so a per-user Git
+    # install is found only by its full path.
+    from cowork.coding import check_sandbox
+
+    executable = str((tmp_path / "AppData/Local/Programs/Git/cmd/git.exe").resolve())
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
+    monkeypatch.setattr(shutil, "which", lambda name: executable if name == "git.exe" else None)
+
+    def command(argv: list[str]) -> list[str]:
+        wrapped = check_sandbox.sandboxed_argv(argv, checks, [tmp_path], codex=Path("codex"))
+        return wrapped[wrapped.index("--") + 1:]
+
+    assert command(["git", "add", "--all"]) == [executable, "add", "--all"]
+    assert command(["npm", "test"]) == ["npm", "test"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Simulate Windows cleanup on a host with unprivileged symlinks")
+def test_windows_cleanup_only_clears_read_only_on_regular_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cowork.coding.local_copy import force_remove
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    target = tmp_path / "outside"
+    target.touch(mode=0o400)
+    link = scratch / "link"
+    link.symlink_to(target)
+    obj = scratch / "object"
+    obj.touch(mode=0o400)
+
+    def remove_object(name: str) -> None:
+        assert os.lstat(name).st_mode & stat.S_IWUSR
+        os.unlink(name)
+
+    def retry_removal(path, *, onexc):
+        onexc(os.unlink, str(link), PermissionError())
+        onexc(remove_object, str(obj), PermissionError())
+        path.rmdir()
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "rmtree", retry_removal)
+    force_remove(scratch)
+    assert not scratch.exists()
+    assert not target.stat().st_mode & stat.S_IWUSR
 
 
 def test_a_read_only_task_cannot_commit(tmp_path: Path) -> None:
@@ -764,8 +971,9 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
 
     repo = repository(tmp_path / "repo")
     git(repo, "config", "filter.normalize.clean", "cat")
-    manager = WorkspaceManager(tmp_path / "coding")
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
+    manager = WorkspaceManager(tmp_path / "coding")
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
@@ -781,9 +989,20 @@ def test_windows_filtered_git_reads_reuse_the_cowork_sandbox_home(tmp_path: Path
     monkeypatch.setattr(subprocess, "run", record)
     for operation in ("status", "diff"):
         manager.git.run(repo, operation)
-    home = manager.root / "check-sandbox"
+    # The agent's home: a second one would reset the sandbox accounts'
+    # passwords the agent's home recorded, and each would ask for elevation.
+    home = persistent_home(manager.root)
     assert homes == [home, home]
     assert home.is_dir()
+    assert manager.check_policy("project", PermissionMode.workspace, False).sandbox_home == home
+
+
+def test_checks_outside_windows_keep_their_own_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    manager = WorkspaceManager(tmp_path / "coding")
+
+    assert manager.check_policy("project", PermissionMode.workspace, False).sandbox_home == manager.root / "check-sandbox"
+    assert manager.git.sandbox_home == manager.root / "check-sandbox"
 
 
 def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -795,6 +1014,7 @@ def test_windows_filtered_git_reads_name_the_account_to_the_sandbox(tmp_path: Pa
     git(repo, "config", "filter.normalize.clean", "cat")
     manager = WorkspaceManager(tmp_path / "coding")
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(check_sandbox.windows_setup, "required", lambda _: False)
     # Windows shutil.which needs _winapi, which this host lacks.
     monkeypatch.setattr(shutil, "which", lambda _name: "git")
     monkeypatch.setattr(check_sandbox, "sandbox_codex", lambda: Path("codex"))
@@ -936,6 +1156,28 @@ def test_a_recorded_commit_is_reported_even_when_status_cannot_be_read(
     assert git(repo, "log", "-1", "--format=%s") == "Change"
 
 
+@pytest.mark.parametrize(("platform", "folder_writable"), [("darwin", False), ("win32", True), ("linux", True)])
+def test_the_stash_is_granted_through_its_folder_where_missing_files_cannot_be_granted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, folder_writable: bool,
+) -> None:
+    from cowork.coding import check_sandbox
+
+    repo = repository(tmp_path / "repo")
+    common = (repo / ".git").resolve()
+    monkeypatch.setattr(check_sandbox, "_GRANTS_MISSING_FILES", platform == "darwin")
+    monkeypatch.setattr(check_sandbox, "_GRANTS_FOLDERS_FOR_NEW_FILES", platform == "linux")
+
+    grants = check_sandbox.GitDirectories(common=common, private=common).grants()
+
+    if folder_writable:
+        assert grants[common / "refs"] == "write"
+        assert grants[common / "refs" / "heads"] == "read"
+        assert common / "refs" / "stash.lock" not in grants
+    else:
+        assert grants[common / "refs"] == "read"
+        assert grants[common / "refs" / "stash.lock"] == "write"
+
+
 def test_redirected_filter_storage_is_never_granted(tmp_path: Path) -> None:
     repo = repository(tmp_path / "repo")
     outside = tmp_path / "outside"
@@ -1048,3 +1290,46 @@ def test_an_edit_made_right_after_staging_is_still_reported(tmp_path: Path, monk
 
     assert git(repo, "show", "HEAD:README.md") == "task"
     assert state.dirty
+
+
+def test_windows_names_the_profile_folder_its_sandbox_never_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.coding.check_sandbox import sandbox_excluded_folder
+
+    profile = tmp_path / "me"
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    assert sandbox_excluded_folder(profile / ".config" / "repo") == profile / ".config"
+    # Codex matches these names without regard to case.
+    assert sandbox_excluded_folder(profile / ".AWS" / "tools") == profile / ".AWS"
+    assert sandbox_excluded_folder(profile / "Documents" / ".config") is None
+    assert sandbox_excluded_folder(profile) is None
+    assert sandbox_excluded_folder(tmp_path / "elsewhere" / ".config") is None
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert sandbox_excluded_folder(profile / ".config" / "repo") is None
+
+
+def test_a_sandboxed_command_in_an_excluded_folder_is_refused_before_it_starts(
+    tmp_path: Path, checks: CheckPolicy, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cowork.coding import check_sandbox
+
+    folder = tmp_path / ".config" / "repo"
+    monkeypatch.setattr(check_sandbox, "sandbox_excluded_folder", lambda path: tmp_path / ".config" if ".config" in str(path) else None)
+    monkeypatch.setattr(check_sandbox.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("the sandbox started"))
+
+    with pytest.raises(WorkspaceError, match=r"keeps the sandbox out of .*\.config"):
+        check_sandbox.run_sandboxed(["git", "status"], cwd=folder, policy=checks, environment={}, writable=[folder])
+
+
+def test_choosing_a_folder_the_sandbox_never_reads_explains_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cowork.coding import check_sandbox
+
+    repo = repository(tmp_path / ".config" / "repo")
+    monkeypatch.setattr(check_sandbox, "sandbox_excluded_folder", lambda path: tmp_path / ".config" if ".config" in str(path) else None)
+
+    inspection = WorkspaceManager(tmp_path / "coding").inspect(str(repo))
+
+    assert inspection.is_git
+    assert inspection.warning and "keeps the sandbox out of" in inspection.warning

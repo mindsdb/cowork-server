@@ -14,9 +14,9 @@ import base64
 import json
 import sys
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,6 +27,7 @@ from cowork.api.v1.endpoints import artifact_quick_edit as quick_ep
 from cowork.api.v1.endpoints import artifact_workspace as workspace_ep
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
+from cowork.preview_policy import preview_policy
 from cowork.services import quick_edit as quick_edit_service
 from cowork.services.artifact_identity import ensure_full_id
 from cowork.services.artifact_metadata import ArtifactMetadata
@@ -336,6 +337,52 @@ def test_the_multi_file_switch_reaches_the_quick_editor(client, fake_anton, arti
 
     assert response.status_code == 200, response.text
     assert fake_anton.edit_calls[0]["multi_file"] is (True if on else None)
+
+
+def test_the_editor_and_its_checks_get_the_preview_policy(client, fake_anton, artifact, monkeypatch):
+    """An anton without the keyword gets none, which every other test here covers."""
+    _folder, _metadata, artifact_id = artifact
+    parser = ModuleType("anton.core.artifacts.preview_policy")
+    parser.parse_preview_policy = lambda value: ("parsed", value)
+    monkeypatch.setitem(sys.modules, "anton.core.artifacts.preview_policy", parser)
+    got = {}
+
+    async def run_quick_edit(folder, message, *, preview_policy=None, **_):
+        got["editor"] = preview_policy
+        return QuickEditResult("no_change", [], "Nothing to change.")
+
+    def select_checker(kind, *, slug, preview_checker, preview_policy=None):
+        got["checks"] = preview_policy
+        return FakePreviewChecker(preview_checker, slug)
+
+    api = replace(
+        fake_anton.api(), run_quick_edit=run_quick_edit, checkers=SimpleNamespace(select_checker=select_checker),
+    )
+    monkeypatch.setattr(quick_edit_service, "anton_quick_edit", lambda: api)
+    response = post(client, artifact_id)
+
+    assert response.status_code == 200, response.text
+    assert got == {"editor": ("parsed", preview_policy()), "checks": ("parsed", preview_policy())}
+
+
+def test_the_editors_checks_get_the_desktops_page_checker(client, fake_anton, artifact, monkeypatch):
+    _folder, _metadata, artifact_id = artifact
+    got = []
+
+    def select_checker(kind, *, slug, preview_checker, page_checker=None):
+        got.append(page_checker)
+        return FakePreviewChecker(preview_checker, slug)
+
+    monkeypatch.setattr(
+        quick_ep, "page_checker_kwargs",
+        lambda target: {"page_checker": "the app's browser"} if target is select_checker else {},
+    )
+    api = replace(fake_anton.api(), checkers=SimpleNamespace(select_checker=select_checker))
+    monkeypatch.setattr(quick_edit_service, "anton_quick_edit", lambda: api)
+    response = post(client, artifact_id)
+
+    assert response.status_code == 200, response.text
+    assert got == ["the app's browser"]
 
 
 def test_a_failed_preview_answer_reaches_done_with_its_findings(client, fake_anton, artifact):

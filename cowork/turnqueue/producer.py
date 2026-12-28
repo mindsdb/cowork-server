@@ -42,6 +42,7 @@ from cowork.handlers.turn_errors import (
 from cowork.coding.reasoning import advertised_levels
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills, turn_skills_wire
 from cowork.services.user_progress import user_progress
+from cowork.preview_policy import preview_policy
 from cowork.services.providers import cached_org_model_catalog, minds_chat_base_url, router_model_ids
 from cowork.db.scoped import TenantScope, scope_for_identity
 from cowork.db.units import run_db
@@ -196,8 +197,9 @@ def _unlock_skills(host_tools: list[dict] | None) -> set[str]:
 def _shed_skills(params: dict, *, size: int, budget: int, always_on: bool) -> int:
     """Drop the skills block's on-demand skills (or, with ``always_on``, its
     always-on ones) one at a time from the end of the block until the request
-    fits; the request's size after. The block holds the always-on skills
-    first, the ones shared with everyone before the team ones, then the
+    fits; the request's size after. The block holds Cowork's own skills
+    first (cowork.host_skills), so they go last of the on-demand ones, then
+    the always-on skills, the ones shared with everyone before the team ones, then the
     on-demand ones by slug (cowork.services.skills.build_turn_skills), so the
     on-demand skills go in reverse slug order, and the always-on ones team
     skills first. The block itself stays, empty at worst: it is the pod's
@@ -247,7 +249,7 @@ def _shed_brand_logo(params: dict, *, size: int, budget: int, original: int, con
 def _fit_request(params: dict, conversation_id: str) -> dict:
     """Shed what is optional until the request fits, least needed first: the
     skills recalled on demand, one at a time from the end of the block, which
-    orders them by slug; then the brand's logo (_shed_brand_logo); then
+    orders them by slug, Cowork's own last; then the brand's logo (_shed_brand_logo); then
     project memory; then the always-on skills one at a time, team ones
     before the ones shared with everyone (_shed_skills). Then warn if the
     request still will not fit.
@@ -1963,6 +1965,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # Absent without one. scratchpad-controller relays it to the
               # pod; a controller or pod that predates it drops it.
               **({"brand": brand} if brand else {}),
+              # The hosts the turn's pages may load from, read by anton's
+              # TurnRequestV1. A controller or pod that predates it drops it.
+              "preview_policy": preview_policy(),
               **({"memory": memory_block} if memory_block else {}),
               **({"memory_off": True} if memory_off else {}),
               # Only the skills the caller sees, and the pod's whole

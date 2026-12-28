@@ -824,23 +824,154 @@
      value is taken only as a plain CSS value: a string of at most 300
      characters with nothing that could end the declaration or start a rule
      (; { } < > \ @), no control character, and no url(), image(),
-     image-set() or expression(), so it can't load anything. */
+     image-set() or expression(), so it can't load anything.
+     The controls' tokens come the same way (accentSolid, accentInk, control,
+     borderStrong, ring, hover, track, selected, as --host-accent-solid ...),
+     and with the look comes one base stylesheet for a widget's controls
+     (buttons, fields, selects, ranges, checkboxes, tabs, pressed and
+     selected states, the focus ring) drawn from those variables. Every rule
+     is inside :where() and the sheet goes first in the head, so any style of
+     the page's own wins. The root takes the theme's background only when the
+     page leaves its own transparent (the surface in dark), and the color
+     scheme only when the page's text follows the theme (its own text color stays on the
+     browser's canvas, so dark text is never put on a dark background). */
   try {
     var THEMES = { light: 1, dark: 1 };
-    var HOST_VARS = ['bg', 'surface', 'text', 'muted', 'border', 'accent', 'radius', 'font'];
+    var HOST_VARS = ['bg', 'surface', 'text', 'muted', 'border', 'accent', 'radius', 'font', 'accentSolid', 'accentInk',
+      'control', 'borderStrong', 'ring', 'hover', 'track', 'selected'];
     var UNSAFE_VALUE = /[;{}<>\\@\u0000-\u001f\u007f]|url\s*\(|image(-set)?\s*\(|expression\s*\(/i;
+    var BASE_ID = 'anton-host-base';
+    var BASE_CSS = [
+      ':where(button, input, select, textarea) { font: inherit; color: var(--host-text, inherit); }',
+      ':where(button, input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]), select, textarea) {',
+      '  background-color: var(--host-control, var(--host-surface, Field));',
+      '  border: 1px solid var(--host-border-strong, var(--host-border, ButtonBorder));',
+      '  border-radius: var(--host-radius, 6px); padding: 0.35em 0.6em; }',
+      ':where(button, input[type=button], input[type=submit], input[type=reset], [role=tab]) { cursor: pointer; }',
+      ':where(button, input[type=button], input[type=reset]):where(:hover:not(:disabled)) {',
+      '  background-color: var(--host-hover, var(--host-control, ButtonFace)); }',
+      ':where(button[type=submit], input[type=submit]) { background-color: var(--host-accent-solid, var(--host-accent, AccentColor));',
+      '  color: var(--host-accent-ink, AccentColorText); border-color: transparent; }',
+      ':where(input, textarea)::placeholder { color: var(--host-muted, GrayText); }',
+      ':where(input[type=checkbox], input[type=radio], input[type=range], progress, meter) {',
+      '  accent-color: var(--host-accent-solid, var(--host-accent, auto)); }',
+      ':where([role=tablist]) { display: inline-flex; gap: 2px; padding: 2px; border-radius: var(--host-radius, 6px);',
+      '  background-color: var(--host-track, var(--host-control, transparent)); }',
+      ':where([role=tab]) { border: 0; background-color: transparent; color: var(--host-muted, inherit);',
+      '  border-radius: var(--host-radius, 6px); padding: 0.3em 0.8em; }',
+      ':where([role=tab][aria-selected=true], [aria-selected=true]) {',
+      '  background-color: var(--host-selected, var(--host-surface, Highlight)); color: var(--host-text, inherit); }',
+      ':where([aria-pressed=true]) { color: var(--host-text, inherit);',
+      '  background-color: color-mix(in srgb, var(--host-accent, Highlight) 12%, var(--host-selected, transparent));',
+      '  border-color: var(--host-accent-solid, var(--host-accent, Highlight)); }',
+      ':where(button, input, select, textarea, a, [role=tab], [tabindex]):where(:focus-visible) {',
+      '  outline: 2px solid var(--host-ring, var(--host-accent, Highlight)); outline-offset: 2px; }',
+      ':where(:disabled) { opacity: 0.55; cursor: default; }'
+    ].join('\n');
+    var cssName = function (key) {
+      return '--host-' + key.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
+    };
     var theme = '';
     var hostVars = null;
+    var paintedBg = false;
+    var baseSheet = function (on) {
+      var head = document.head;
+      var had = document.getElementById ? document.getElementById(BASE_ID) : null;
+      if (!on) {  // a page that keeps its own colors keeps its own controls too
+        if (had && had.parentNode) had.parentNode.removeChild(had);
+        return;
+      }
+      if (!head || !document.createElement || had) return;
+      var sheet = document.createElement('style');
+      sheet.id = BASE_ID;
+      sheet.textContent = BASE_CSS;
+      head.insertBefore(sheet, head.firstChild);  // first: every style of the page's own comes after it
+    };
+    /* Whether the page's text follows the theme, read from its own styles and never by flipping its attributes
+       (a page watching data-theme would redraw): its sheets key off data-theme, prefers-color-scheme or
+       light-dark(), or it sets no text color of its own on the root or body. Kept per load, read again when its
+       sheets change. A sheet from another origin can't be read and counts as nothing. */
+    var followsCache = null;
+    var followsKey = -1;
+    var THEMED_RULE = /data-theme|prefers-color-scheme|light-dark\s*\(/i;
+    var followsTheme = function () {
+      var sheets = document.styleSheets;
+      var n = sheets ? sheets.length : 0;
+      if (followsCache !== null && followsKey === n) return followsCache;
+      var root = document.documentElement;
+      var body = document.body;
+      var themed = false;
+      var own = !!((body && body.style && body.style.color) || (root && root.style && root.style.color));
+      var hits = function (sel) {
+        try { return !!((root && root.matches && root.matches(sel)) || (body && body.matches && body.matches(sel))); }
+        catch (inner) { return false; }
+      };
+      var walk = function (rules) {
+        for (var i = 0; rules && i < rules.length && !themed; i++) {
+          var rule = rules[i];
+          if (THEMED_RULE.test(String(rule.cssText || ''))) { themed = true; return; }
+          if (rule.cssRules) walk(rule.cssRules);
+          if (rule.selectorText && rule.style && rule.style.color && hits(rule.selectorText)) own = true;
+        }
+      };
+      for (var s = 0; s < n && !themed; s++) {
+        try {
+          if (sheets[s].ownerNode && sheets[s].ownerNode.id === BASE_ID) continue;
+          walk(sheets[s].cssRules);
+        } catch (inner) { /* another origin's sheet */ }
+      }
+      followsCache = themed || !own;
+      followsKey = n;
+      return followsCache;
+    };
+    var computed = function (el, prop) {
+      if (!el || typeof window.getComputedStyle !== 'function') return null;
+      return String(window.getComputedStyle(el)[prop] || '');
+    };
+    var clear = function (color) {
+      return color === null || color === '' || color === 'transparent' || /^rgba\((\s*\d+\s*,){3}\s*0\s*\)$/.test(color);
+    };
+    var CONTROL_VARS = ['accentSolid', 'accentInk', 'control', 'borderStrong', 'ring', 'hover', 'track', 'selected'];
+    /* The controls' look (the base sheet, the theme's background, the scheme read from the page) only for a host
+       that sends the controls' tokens; a host that sends the first eight variables only gets them as before. */
+    var styledHost = function () {
+      for (var i = 0; hostVars && i < CONTROL_VARS.length; i++) if (hostVars[CONTROL_VARS[i]]) return true;
+      return false;
+    };
     var applyTheme = function () {
       var root = document.documentElement;
       if (!theme || !root) return;
       root.dataset.theme = theme;
-      root.style.colorScheme = theme;
+      if (!styledHost()) {
+        root.style.colorScheme = theme;
+        baseSheet(false);
+        if (paintedBg) root.style.removeProperty('background-color');
+        paintedBg = false;
+        for (var j = 0; j < HOST_VARS.length; j++) {
+          var key = HOST_VARS[j];
+          if (hostVars && hostVars[key]) root.style.setProperty(cssName(key), hostVars[key]);
+          else root.style.removeProperty(cssName(key));
+        }
+        return;
+      }
+      var own = !followsTheme();
+      if (own) root.style.removeProperty ? root.style.removeProperty('color-scheme') : (root.style.colorScheme = '');
+      else root.style.colorScheme = theme;
       if (!hostVars) return;
       for (var i = 0; i < HOST_VARS.length; i++) {
         var name = HOST_VARS[i];
-        if (hostVars[name]) root.style.setProperty('--host-' + name, hostVars[name]);
-        else root.style.removeProperty('--host-' + name);
+        if (hostVars[name]) root.style.setProperty(cssName(name), hostVars[name]);
+        else root.style.removeProperty(cssName(name));
+      }
+      baseSheet(!own);
+      // The theme's background only on a page that leaves its own transparent (and follows the scheme).
+      if (paintedBg) root.style.removeProperty('background-color');
+      paintedBg = false;
+      if (!own && clear(computed(root, 'backgroundColor')) && clear(computed(document.body, 'backgroundColor'))) {
+        // In dark, the viewer's surface around it, so the page blends in.
+        root.style.setProperty('background-color', theme === 'dark' ? 'var(--host-surface, var(--host-bg, Canvas))'
+          : 'var(--host-bg, Canvas)');
+        paintedBg = true;
       }
     };
     var readHostVars = function (vars) {
