@@ -1146,7 +1146,8 @@ async def test_stop_waits_for_artifact_cleanup_without_blocking_the_loop(one_con
     try:
         async with _client() as client:
             answer = asyncio.create_task(_ask(client, conversation_id, "make an artifact"))
-            await asyncio.wait_for(model.answering.wait(), timeout=10)
+            # A loaded CI runner can take past 10 s to route the turn and reach the model.
+            await asyncio.wait_for(model.answering.wait(), timeout=30)
             held = await _take_the_only_connection(one_connection_pool)
             try:
                 model.release.set()
