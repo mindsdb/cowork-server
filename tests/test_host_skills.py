@@ -339,7 +339,7 @@ class TestInlinePagesSkill:
         # The description is folded YAML, so its line breaks are not words' ends.
         assert "Recall build-html-dashboard as well" in " ".join(inline_md.split())
         assert "Everything in `build-html-dashboard` still holds" in inline_md
-        assert "`build-html-dashboard` item 10" in inline_md
+        assert "the view helper from `build-html-dashboard`" in inline_md
 
     def test_documents_the_page_api(self, inline_md):
         for needle in ("anton.setState(obj)", "32 KB", "`state.json`", "anton.getState()", "anton.onState(cb)",

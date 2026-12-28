@@ -27,7 +27,7 @@ Register it with `create_artifact(type="html-app", primary="index.html", display
   - Keep the state a small, self-describing JSON with readable keys and labels: `{"people":[{"name":"Ana Li","picked":true}]}`, not `{"p":["u_83f2"]}`. Someone reading only the state knows what the user chose.
   - Render fully from `onState`: any valid state can be pushed from outside at any time, so every visible control follows the state it is given, not only the user's clicks.
   - Make the `submit` message short and human: "Contact Ana Li and Li Wei", not a dump of the state.
-- Example widget, a checklist in that state shape (the view helper from `build-html-dashboard` item 10 is left out for brevity; a real page still starts its view through it):
+- Example widget, a checklist in that state shape (the view helper from `build-html-dashboard` is left out for brevity; a real page still starts its view through it):
   ```html
   <h3>Who should we contact?</h3>
   <ul id="list"></ul><button id="ok">Confirm</button>

@@ -19,4 +19,4 @@ draft host (`cowork/draft_host/app.py`) allows some data hosts.
 
 anton shows the skill only where the host sets `inline_visuals`, by its name, so
 the name must stay `inline-pages`. It builds on anton's `build-html-dashboard`
-and names its item 10, the view helper.
+and names its view helper (`defineView`, `runView`).
