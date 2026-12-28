@@ -853,7 +853,7 @@ def test_content_clock_ignores_inline_snapshot_json(tmp_path: Path):
 
 def _publish_nested(tmp_path: Path, *, primary: str | None = "dist/index.html", access=None) -> Path:
     root = tmp_path / "site-art"
-    (root / "dist").mkdir(parents=True)
+    (root / "dist").mkdir(parents=True, exist_ok=True)
     page = root / "dist" / "index.html"
     page.write_text("<h1>hi</h1>", encoding="utf-8")
     (root / "metadata.json").write_text(
@@ -901,6 +901,30 @@ def test_a_touched_nested_page_heals_the_record_beside_it(tmp_path: Path):
     assert not (root / ".published.json").exists()
 
 
+def test_a_published_nested_page_is_read_without_rebuilding_its_bundle(tmp_path: Path, monkeypatch):
+    """The record is written beside the page after the publish took its mtime,
+    and a file outside the page's folder can be the newest: neither makes the
+    page look touched, so a read rebuilds nothing and writes nothing."""
+    root = tmp_path / "site-art"
+    (root / "dist").mkdir(parents=True)
+    notes = root / "notes.txt"
+    notes.write_text("x", encoding="utf-8")
+    _touch(notes, time.time() + 50)
+    root = _publish_nested(tmp_path)
+    record = root / "dist" / ".published.json"
+    _touch(record, time.time() + 100)
+    before = record.read_bytes()
+    monkeypatch.setattr(
+        publish_mod, "compute_publish_md5", lambda *_a, **_kw: pytest.fail("rebuilt the bundle")
+    )
+    with _patch_scan(tmp_path):
+        card = card_for_folder(root, scope=LOCAL_SCOPE)
+    assert card.modified is False
+    assert card.file_count == 2
+    assert card.mtime == int(notes.stat().st_mtime)
+    assert record.read_bytes() == before
+
+
 def test_a_record_at_the_root_is_not_a_nested_pages(tmp_path: Path):
     """A root record keyed by the same file name belongs to another page."""
     root = _publish_nested(tmp_path)
@@ -912,7 +936,7 @@ def test_a_record_at_the_root_is_not_a_nested_pages(tmp_path: Path):
 
 def test_the_card_and_the_publisher_agree_on_the_record(tmp_path: Path):
     """published_page is the resolver's answer without its folder walk."""
-    from cowork.services.artifacts import _pick_primary, _user_files, published_page
+    from cowork.services.artifacts import _pick_primary, _rel_in_folder, _user_files, published_page
 
     cases = {
         "static": ({"type": "html-app", "primary": "index.html"}, ["index.html"]),
@@ -924,6 +948,13 @@ def test_the_card_and_the_publisher_agree_on_the_record(tmp_path: Path):
         ),
         "doc": ({"type": "document", "primary": "plan.cdoc.json"}, ["plan.cdoc.json", "doc.html"]),
     }
+    if os.name != "nt":
+        cases["fullstack-link"] = (
+            {"type": "fullstack-stateless-app", "primary": "static/index.html"},
+            ["backend.py", "static/app.html"],
+        )
+        (tmp_path / "fullstack-link" / "static").mkdir(parents=True)
+        (tmp_path / "fullstack-link" / "static" / "index.html").symlink_to("app.html")
     for name, (meta, files) in cases.items():
         root = tmp_path / name
         for rel in files:
@@ -934,5 +965,5 @@ def test_the_card_and_the_publisher_agree_on_the_record(tmp_path: Path):
             root, container_dirs=[tmp_path]
         )
         primary = _pick_primary(root, _user_files(root), primary_hint=meta.get("primary"))
-        page = published_page(root, primary, artifact_type=meta["type"])
+        page = published_page(root, _rel_in_folder(root, primary), artifact_type=meta["type"])
         assert (page.parent, page.name) == (published_dir, key), name

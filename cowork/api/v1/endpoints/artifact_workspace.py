@@ -853,10 +853,11 @@ def _published_revision(folder: Path, metadata: ArtifactMetadata, rel_path: str 
     viewer's "Review changes": None when unpublished or unknown. Never raises,
     so the workspace still loads without it."""
     from cowork.services.artifact_revisions import published_revision
-    from cowork.services.artifacts import load_published_map, published_page
+    from cowork.services.artifacts import _rel_in_folder, load_published_map, published_page
 
     try:
-        page = published_page(folder, _artifact_primary(folder, metadata), artifact_type=metadata.type)
+        primary_rel = _rel_in_folder(folder, _artifact_primary(folder, metadata))
+        page = published_page(folder, primary_rel, artifact_type=metadata.type)
         if page is None:
             return None
         entry = load_published_map(page.parent).get(page.name)
