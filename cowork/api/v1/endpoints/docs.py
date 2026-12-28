@@ -532,7 +532,7 @@ async def doc_history(
     """The doc now and its kept versions, newest first: who made each, when, and what changed."""
     _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
     try:
-        return await run_efs(lambda: list_versions(folder, limit=limit), scope=scope)
+        return await run_efs(lambda: list_versions(folder, limit=limit, user_id=scope.user_id), scope=scope)
     except DocError as err:
         raise _doc_error(err) from err
 

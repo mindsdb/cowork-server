@@ -56,8 +56,9 @@ def _load_version(folder: Path, rev: int) -> Doc:
     return normalize_doc(doc)
 
 
-def list_versions(folder: Path, *, limit: int = LIST_LIMIT) -> dict[str, Any]:
-    """The doc now and its newest ``limit`` kept versions, newest first: who, when, and what changed."""
+def list_versions(folder: Path, *, limit: int = LIST_LIMIT, user_id: str | None = None) -> dict[str, Any]:
+    """The doc now and its newest ``limit`` kept versions, newest first: who, when, and what changed.
+    ``user_id`` is who asks: what they wrote is marked ``own``."""
     current = load_doc(folder)
     kept = [e for e in reversed(list_history(folder)) if isinstance(e.get("rev"), int) and e["rev"] < current["rev"]]
     loaded: dict[int, Doc | None] = {current["rev"]: current}
@@ -97,20 +98,26 @@ def list_versions(folder: Path, *, limit: int = LIST_LIMIT) -> dict[str, Any]:
     shown = kept[-limit:]
     for n, entry in enumerate(shown, start=len(kept) - len(shown)):
         before = kept[n - 1] if n else None
-        versions.append(_entry(entry, summary(before, entry["rev"], first=bool(entry.get("first")))))
+        versions.append(_entry(entry, summary(before, entry["rev"], first=bool(entry.get("first"))), user_id))
     session = open_session(folder) or {}
     now = {"rev": current["rev"], "at": session.get("last") or current.get("updated_at"), "by": session.get("by"),
+           "people": session.get("people"), "agent": session.get("agent"),
            **({"restored_from": session["own"]["restored_from"]} if "restored_from" in session.get("own", {}) else {})}
     return {
-        "current": _entry(now, summary(kept[-1] if kept else None, current["rev"], first=bool(session.get("first")))),
+        "current": _entry(now, summary(kept[-1] if kept else None, current["rev"], first=bool(session.get("first"))),
+                          user_id),
         "versions": list(reversed(versions)),
     }
 
 
-def _entry(entry: dict[str, Any], summary: str | None) -> dict[str, Any]:
+def _entry(entry: dict[str, Any], summary: str | None, user_id: str | None) -> dict[str, Any]:
     out = {"rev": entry["rev"], "at": entry.get("at"), "by": entry.get("by"), "summary": summary}
     if isinstance(entry.get("restored_from"), dict):
         out["restoredFrom"] = entry["restored_from"]
+    if isinstance(entry.get("people"), list):
+        out["people"] = [{"id": p, "own": p == user_id} for p in entry["people"]]
+    if entry.get("agent"):
+        out["agent"] = True  # beside the people: the agent wrote too
     return out
 
 
