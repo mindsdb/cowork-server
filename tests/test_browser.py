@@ -641,6 +641,20 @@ def test_a_desktop_turn_with_the_browser_gets_the_persons_site_lessons(monkeypat
     assert _site_lessons_config(on, object(), write=False).write is False
 
 
+def test_site_lessons_follow_the_organizations_folder(monkeypatch, tmp_path):
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.harnesses.anton_harness.harness import _site_lessons_config
+
+    monkeypatch.setattr(svc, "site_lessons_config_class", lambda: _FakeLessonsConfig)
+    monkeypatch.setenv("COWORK_SITE_LESSONS_DIR", str(tmp_path / "orgs" / "org-b" / "site_lessons"))
+    get_app_settings.cache_clear()
+    try:
+        config = _site_lessons_config(SimpleNamespace(learn_from_sites=True), object(), write=True)
+    finally:
+        get_app_settings.cache_clear()
+    assert config.dir == tmp_path / "orgs" / "org-b" / "site_lessons"
+
+
 def test_no_site_lessons_when_learning_is_off_there_is_no_browser_or_anton_lacks_them(monkeypatch):
     from cowork.harnesses.anton_harness.harness import _site_lessons_config
 

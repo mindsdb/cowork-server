@@ -2861,7 +2861,8 @@ def _site_lessons_config(user, turn_browser, *, write: bool) -> Any | None:
     config_class = site_lessons_config_class()
     if config_class is None:
         return None
-    folder = scoped_user_storage_root(cowork_home() / "site_lessons", current_settings_scope(), store="site_lessons")
+    base = Path(get_app_settings().site_lessons_dir).expanduser()
+    folder = scoped_user_storage_root(base, current_settings_scope(), store="site_lessons")
     return config_class(dir=folder, write=write)
 
 
