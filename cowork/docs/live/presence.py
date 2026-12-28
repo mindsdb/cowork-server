@@ -2,7 +2,7 @@
 
 Kept in memory for as long as the doc is open here. A replica tells the others the whole of
 what it knows at first hand, soon after a change and every BEAT_S: a message lost is made
-good by the next, and a replica that went silent is forgotten after GONE_S.
+good by the next, and a replica that went silent for GONE_S is forgotten at the next telling.
 """
 
 from __future__ import annotations

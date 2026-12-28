@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import fakeredis
 import fakeredis.aioredis
@@ -76,6 +77,25 @@ async def test_an_editor_back_on_a_new_connection_is_there_once_with_what_it_say
     assert seen(bob) == [person("ann", cursor=caret(9))]
 
 
+async def test_whoever_is_not_let_in_any_more_is_gone_whatever_they_send(folder):
+    ann, bob = await pair(folder)
+    ann.send("lock", blocks=["b_1"])
+    await until(lambda: seen(bob) == [person("ann", locked=("b_1",))])
+    ann.expire()
+    await until(lambda: ann.heard("closed"))
+    ann.send("lock", blocks=["b_2"])
+    await asyncio.sleep(0.25)
+    assert seen(bob) == []
+
+
+async def test_a_reader_is_told_at_once_who_is_there(folder):
+    await pair(folder)
+    await asyncio.sleep(0.25)
+    cat = Editor(folder, "cat", user="cat")
+    await cat.open(can_edit=False)
+    await until(lambda: len(seen(cat)) == 2)
+
+
 async def test_whoever_loses_the_right_to_edit_is_not_shown_but_sees_the_rest(folder):
     ann, bob = await pair(folder)
     assert (await ann.open(can_edit=False))["canEdit"] is False
@@ -130,12 +150,13 @@ async def test_carets_moving_fast_are_told_ten_times_a_second_and_read_no_log(fo
     reads = []
     after = watch.LiveDoc.after
     monkeypatch.setattr(watch.LiveDoc, "after", lambda self, state: reads.append(state) or after(self, state))
-    told = len(bob.heard("presence"))
+    told, began = len(bob.heard("presence")), time.monotonic()
     for at in range(15):
         ann.send("cursor", cursor=caret(at))
         await asyncio.sleep(0.01)
     await until(lambda: seen(bob) == [person("ann", cursor=caret(14))])
-    assert len(bob.heard("presence")) - told <= 4 and reads == []
+    most = (time.monotonic() - began) / presence.GAP_S + 2
+    assert len(bob.heard("presence")) - told <= most and reads == []
 
 
 async def test_a_flood_of_carets_leaves_edits_alone(folder):
