@@ -1,4 +1,4 @@
-"""Cowork's own skills that every turn can recall, and the product facts the direct answer inlines.
+"""The skills Cowork supplies to its agent, and the product facts the direct answer inlines.
 
 A turn on this server reads them from the harness's own skills (HOST_SKILLS_DIR).
 A cloud turn carries them in its skills block.
@@ -12,6 +12,7 @@ from pathlib import Path
 from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills
 
 PRODUCT_SKILL = "cowork-product"
+INLINE_PAGES_SKILL = "inline-pages"
 
 
 @cache
@@ -22,9 +23,10 @@ def _entry(slug: str) -> TurnSkillEntry:
 
 
 def with_host_skills(skills: TurnSkills) -> TurnSkills:
-    """A cloud turn's skills plus the product skill, which replaces a person's of the same name.
-    First in the block, so an oversized request drops it after every other on-demand skill."""
-    return {PRODUCT_SKILL: _entry(PRODUCT_SKILL), **{slug: entry for slug, entry in skills.items() if slug != PRODUCT_SKILL}}
+    """A cloud turn's skills plus Cowork's own: a person's `inline-pages` wins, a person's `cowork-product` never does.
+    Cowork's go first in the block, so an oversized request drops them after every other on-demand skill."""
+    ours = [PRODUCT_SKILL] if INLINE_PAGES_SKILL in skills else [PRODUCT_SKILL, INLINE_PAGES_SKILL]
+    return {slug: _entry(slug) for slug in ours} | {slug: entry for slug, entry in skills.items() if slug != PRODUCT_SKILL}
 
 
 @cache

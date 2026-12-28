@@ -788,12 +788,12 @@ def remote_turn_skills(
     (cowork.services.skills.build_turn_skills). In MindsHub mode only the
     skills ``viewer`` sees; without one (a scheduled or channel turn, or one
     whose teams couldn't be read) the fail-closed viewer's. Always with
-    Cowork's own product skill, first (with_host_skills).
+    Cowork's own skills, first (with_host_skills).
 
     Never None: the pod's anton recalls only what a block names, and falls
     back to whatever org skills tree its pod mounts for a request without
     one, which can hold every member's skills, so every turn path sends one.
-    A failure sends only the product skill, rather than failing the turn or
+    A failure sends only Cowork's own, rather than failing the turn or
     leaving the pod to fall back.
     """
     from cowork.services.skills import build_turn_skills
