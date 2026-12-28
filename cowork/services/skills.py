@@ -838,7 +838,7 @@ def build_turn_skills(
     them in the order it reads them. Who each skill is shared with is read
     from ``session``'s skill_access rows (SkillService).
 
-    With Cowork's product skill, which remote_turn_skills adds, this is every
+    With Cowork's own skills, which remote_turn_skills adds, this is every
     skill the pod's agent can recall in the turn: the pod's
     anton recalls only what a block names (its cloud turn contract's
     ``skills``), so a skill the caller doesn't see is never there to recall.
