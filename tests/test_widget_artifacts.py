@@ -6,6 +6,7 @@ leaves it out unless asked."""
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -237,6 +238,52 @@ def test_the_agents_desktop_publish_refuses_a_widget_with_a_nested_page(nested_w
 
     with pytest.raises(publish.WidgetPublishRefused):
         _publish_artifact(str(nested_widget_page))
+
+
+@pytest.mark.parametrize("inner", ["dist", "app"])
+@pytest.mark.parametrize("root_display,inner_display", [("widget", None), (None, "widget")])
+def test_only_the_artifacts_own_metadata_makes_it_a_widget(tmp_path, monkeypatch, inner, root_display, inner_display):
+    """A build can leave a metadata.json of its own beside the page or above it."""
+    folder = tmp_path / "artifacts" / "picker"
+    page = folder / inner / "index.html" if inner == "dist" else folder / inner / "dist" / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("<html></html>")
+    (folder / "metadata.json").write_text(json.dumps({"slug": "picker", "type": "html-app", "display": root_display}))
+    (folder / inner / "metadata.json").write_text(json.dumps({"title": "build", "display": inner_display}))
+
+    class PastTheWidgetCheck(Exception):
+        pass
+
+    def stop(*_a, **_kw):
+        raise PastTheWidgetCheck
+
+    monkeypatch.setattr(publish, "_a_hard_linked_file", stop)
+
+    with pytest.raises(publish.WidgetPublishRefused if root_display else PastTheWidgetCheck):
+        publish.publish_artifact(page, artifacts_base=folder.parent, api_key="k", publish_url="https://api.example")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege on Windows")
+def test_a_widget_doc_is_refused_when_its_page_links_to_another_artifact(tmp_path, monkeypatch):
+    def no_upload(*_a, **_kw):
+        raise AssertionError("a widget is never uploaded")
+
+    monkeypatch.setattr("anton.publisher.publish", no_upload)
+    base = tmp_path / "artifacts"
+    for slug, meta in (
+        ("picker", {"type": "document", "primary": "doc.cdoc.json", "display": "widget"}),
+        ("other", {"type": "html-app"}),
+    ):
+        (base / slug).mkdir(parents=True)
+        (base / slug / "metadata.json").write_text(json.dumps({"slug": slug, **meta}))
+    (base / "other" / "index.html").write_text("<html></html>")
+    (base / "picker" / "doc.cdoc.json").write_text("{}")
+    (base / "picker" / "doc.html").symlink_to(base / "other" / "index.html")
+
+    with pytest.raises(publish.WidgetPublishRefused):
+        publish.publish_artifact(
+            base / "picker", artifacts_base=base, api_key="k", publish_url="https://api.example",
+        )
 
 
 def test_autopublish_and_the_publishable_list_skip_a_widget(widget_folder, monkeypatch):

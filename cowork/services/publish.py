@@ -168,6 +168,17 @@ def is_widget_folder(folder: Path) -> bool:
     return metadata is not None and is_widget(metadata.display)
 
 
+def _in_widget_folder(published_dir: Path, artifacts_base: Path) -> bool:
+    """Whether the page's folder is in a widget: only the folder directly below
+    *artifacts_base* is an artifact. A metadata.json deeper in it, such as one
+    a build left, says nothing about the artifact."""
+    base = Path(os.path.realpath(artifacts_base))
+    folder = Path(os.path.realpath(published_dir))
+    if base not in folder.parents:
+        return is_widget_folder(published_dir)
+    return is_widget_folder(base / folder.relative_to(base).parts[0])
+
+
 class _CodedRefusal(HTTPException):
     """An HTTPException whose detail is `{"code", "message"}`: clients match on the code."""
 
@@ -2152,14 +2163,9 @@ def publish_artifact(
         raise ValueError(
             "Only web pages, Markdown, PDF, Word, Excel, PowerPoint, CSV and text artifact content can be published"
         )
-    from cowork.services.artifact_rename import artifact_root
-
-    # The page can sit in a subfolder; its metadata, its revisions and the
-    # card's mtime are the whole artifact's. A loose file has no artifact.
-    artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
     # Every publish path ends here, so this is the one place a widget is kept
     # from going live or being shared; the routes also refuse it up front.
-    if is_widget_folder(artifact_dir):
+    if _in_widget_folder(published_dir, artifacts_base):
         raise WidgetPublishRefused()
     # anton bundles files from this folder by path. A file there with a second
     # name, such as a hard link a cell made to the project's `.anton/.env`,
@@ -2208,8 +2214,12 @@ def publish_artifact(
 
     # The revision of the files about to be bundled, read before the bundle
     # is built so it names what goes live (ENG-4595). Never raises.
+    from cowork.services.artifact_rename import artifact_root
     from cowork.services.artifact_revisions import published_head_revision_id
 
+    # The page can sit in a subfolder; its revisions and the card's mtime are
+    # the whole artifact's. A loose file has no artifact.
+    artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
     published_revision_id = published_head_revision_id(artifact_dir)
 
     with publication_owner(
