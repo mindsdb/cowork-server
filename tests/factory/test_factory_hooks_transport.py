@@ -55,7 +55,8 @@ class Sidecar:
 def _socket_client(path: Path) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         base_url="http://localhost", transport=httpx.AsyncHTTPTransport(uds=str(path)),
-        headers={HOOK_TOKEN_HEADER: HOOK_TOKEN}, timeout=5,
+        # A hook that asks stays open until the test answers; each test's own asyncio.timeout bounds a hang.
+        headers={HOOK_TOKEN_HEADER: HOOK_TOKEN}, timeout=30,
     )
 
 
@@ -95,7 +96,7 @@ def sidecar(factory_home, monkeypatch, loopback_server, request):
             pointer = folder / SOCKET_POINTER
             path = Path(pointer.read_text().strip()) if pointer.exists() else folder / SOCKET_NAME
             async with loopback_server(app) as url:
-                async with httpx.AsyncClient(base_url=url, trust_env=False) as api, _socket_client(path) as hooks:
+                async with httpx.AsyncClient(base_url=url, trust_env=False, timeout=30) as api, _socket_client(path) as hooks:
                     yield Sidecar(api, hooks, app.state.hook_receiver, path)
         finally:
             await listener.stop()

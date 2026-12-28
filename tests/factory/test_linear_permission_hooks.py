@@ -102,7 +102,8 @@ async def test_one_card_answers_the_hook_and_the_call_consumes_its_exact_draft(
     output = (await pending)["hookSpecificOutput"]["decision"]
     assert output["behavior"] == ("allow" if allow else "deny")
     if allow:
-        result = await asyncio.wait_for(_tool(client, **args), 4)
+        # The wait only stops a call that hangs on a second card; a loaded CI runner can take past 4 s to answer.
+        result = await asyncio.wait_for(_tool(client, **args), 30)
         assert not result["isError"], result
         assert len(provider.created) == 1
         assert provider.created[0]["title"] == "My edit"
