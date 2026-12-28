@@ -309,6 +309,36 @@ class TestTurnNotes:
         assert "sk-proj-abcdefghijklmnopqrstuvwx" not in text
         assert text.endswith(", rotated.")
 
+    @pytest.mark.parametrize("secret, marker", [
+        ("sk-proj-abcdefghijklmnopqrstuvwxyz0123456789", "sk-proj-"),
+        ("correct-horse-battery-staple-synthetic", "correct-horse"),
+    ], ids=["key shape", "known saved value"])
+    def test_a_secret_across_the_cut_is_scrubbed_whole(self, engine, monkeypatch, secret, marker):
+        monkeypatch.setenv("DS_SUPPLY_MAIN__CLIENT_SECRET", "correct-horse-battery-staple-synthetic")
+        form = {**PROBED_FORM, "fields": [{"name": "region", "label": "Region", "type": "text",
+                                           "description": "x" * 179 + " " + secret}]}
+        _add_probed(engine, form=form)
+
+        text = _catalog(engine, LOCAL_SCOPE).turn_notes_for(["supply"])["supply"]
+
+        assert "`__REGION`: xxx" in text
+        assert marker not in text
+
+    def test_fields_under_methods_are_named_once_with_the_first_description(self, engine):
+        def method(method_id, description):
+            return {"id": method_id, "label": method_id, "fields": [
+                {"name": "account", "label": "Account", "type": "text", "description": description},
+            ]}
+        form = {"form_id": "supply-connector", "title": "Connect supply", "methods": [
+            method("key", "The account number."), method("oauth", "The account name."),
+        ]}
+        _add_probed(engine, form=form)
+
+        text = _catalog(engine, LOCAL_SCOPE).turn_notes_for(["supply"])["supply"]
+
+        assert "`__ACCOUNT`: The account number." in text
+        assert text.count("__ACCOUNT") == 1
+
     @pytest.mark.parametrize("scope, row_org, own", [
         (PERSON_A, "partition-a", True),
         (PERSON_SHARED, "partition-a", False),

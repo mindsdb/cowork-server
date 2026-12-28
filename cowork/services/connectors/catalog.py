@@ -33,7 +33,8 @@ def _field_lines(form: dict[str, Any] | None) -> str:
     Returns:
         A short section naming each field by the end of the environment
         variable the agent sees (anton writes ``<prefix>__<FIELD>``) with its
-        description, cut to _FIELD_DESCRIPTION_MAX; "" when no field has one.
+        description, scrubbed and then cut to _FIELD_DESCRIPTION_MAX; "" when
+        no field has one.
         A name used by several methods keeps the first description found,
         whichever method the saved connection used.
     """
@@ -51,7 +52,9 @@ def _field_lines(form: dict[str, Any] | None) -> str:
         if not isinstance(name, str) or name in seen or not isinstance(text, str) or not text.strip():
             continue
         seen.add(name)
-        lines.append(f"- `__{name.upper()}`: {' '.join(text.split())[:_FIELD_DESCRIPTION_MAX]}")
+        # Scrub before the cut: a credential cut short no longer looks like one.
+        text = " ".join(scrub_output(text).split())[:_FIELD_DESCRIPTION_MAX]
+        lines.append(f"- `__{name.upper()}`: {text}")
     if not lines:
         return ""
     return "What each field holds, by the end of its environment variable name:\n" + "\n".join(lines)

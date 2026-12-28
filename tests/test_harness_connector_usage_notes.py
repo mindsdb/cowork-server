@@ -195,6 +195,18 @@ async def test_a_custom_connectors_described_fields_reach_the_agents_prompt(monk
     assert "/v1/metadata" not in prompt
 
 
+async def test_a_turn_with_no_bound_scope_still_gets_the_built_in_notes(monkeypatch):
+    from cowork.harnesses.anton_harness import tools
+
+    monkeypatch.setattr(tools, "current_settings_scope", lambda: None)
+    monkeypatch.setattr(tools, "tenant_scope_required", lambda: True)
+
+    notes = await tools.scope_usage_notes(["google_drive"])
+
+    assert notes == registry.usage_notes_for(["google_drive"])
+    assert notes["google_drive"]
+
+
 async def test_drive_notes_reach_the_session_config_without_picked_files(monkeypatch, tmp_path):
     async with _session_config(monkeypatch, _drive_vault(tmp_path)) as config:
         notes = config.connector_usage_notes["google_drive"]

@@ -1290,7 +1290,15 @@ _REQUEST_CREDENTIALS_SCHEMA = {
                     },
                     "error": {"type": "string", "description": "Red per-field text — set on a retry to flag the failing field."},
                     "warning": {"type": "string"},
-                    "help": {"type": "string"},
+                    "help": {
+                        "type": "string",
+                        "description": (
+                            "Short text under the field, kept as the field's description. A field that exists "
+                            "only so the connection check has something to read says so here: for the connection "
+                            "check only, not where data is queried, and, when its value is a path, relative to "
+                            "the base address."
+                        ),
+                    },
                     "skipable": {"type": "boolean", "description": "Default true; false only for absolute requirements."},
                 },
                 "required": ["name", "label", "type"],
