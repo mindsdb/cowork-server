@@ -14,6 +14,7 @@ import ipaddress
 import json
 import logging
 import re
+import ssl
 from urllib.parse import quote, quote_plus
 
 import httpx
@@ -460,15 +461,34 @@ class TestAnApiBehindTheOperatorsOwnCertificateAuthority:
     @pytest.mark.parametrize("content", [
         b"not a certificate\n",
         b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
-        b"-----BEGIN CERTIFICATE-----\nMIIB\xe9AAAA\n-----END CERTIFICATE-----\n",
-    ], ids=["no block", "damaged block", "a stray byte inside a block"])
+    ], ids=["no block", "damaged block"])
     def test_a_shared_deployment_does_not_start_with_a_file_holding_no_usable_certificate(
         self, monkeypatch, tmp_path, personal_deployment, content,
     ):
-        """Bytes around a certificate are skipped as OpenSSL skips them; bytes
-        inside one are not dropped to make it load."""
         bundle = tmp_path / "bundle.pem"
         bundle.write_bytes(content)
+        self._start_with(monkeypatch, bundle)
+        with pytest.raises(ValueError, match="SSL_CERT_FILE names a file with no usable certificate in it"):
+            connector_test_run.check_started_certificates()
+
+    @pytest.mark.parametrize("damage", [
+        lambda pem: pem[:60] + b"\xe9" + pem[60:],
+        lambda pem: pem + b"-----BEGIN CERTIFICATE-----\nAAAA\n",
+    ], ids=["a stray byte inside", "a second block with no end"])
+    def test_a_good_certificate_damaged_as_openssl_refuses_does_not_start(
+        self, monkeypatch, tmp_path, personal_deployment, damage,
+    ):
+        """The same file starts undamaged, and OpenSSL itself refuses it damaged."""
+        _server, _client, ca = certificates(tmp_path, self.HOST)
+        bundle = tmp_path / "bundle.pem"
+        bundle.write_bytes(ca.read_bytes())
+        self._start_with(monkeypatch, bundle)
+        connector_test_run.check_started_certificates()
+
+        bundle.write_bytes(damage(ca.read_bytes()))
+        with pytest.raises(ssl.SSLError):
+            ssl.create_default_context().load_verify_locations(cafile=str(bundle))
+        connector_test_run.started_certificates.cache_clear()
         self._start_with(monkeypatch, bundle)
         with pytest.raises(ValueError, match="SSL_CERT_FILE names a file with no usable certificate in it"):
             connector_test_run.check_started_certificates()
@@ -661,6 +681,45 @@ class TestAWriteApprovalRuleHoldsATestStep:
         hold(monkeypatch, rule)
         table = {**PUBLIC, "xn--bcher-kva.example": "93.184.216.21"}
         api = await refused("needs an approval", with_url(f"https://{host}/v1/orders"), table=table)
+        assert api.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rule_host", [
+        "api.b\u00fccher.example", "api.xn--bcher-kva.example", "API.B\u00dcCHER.example.", "*.b\u00fccher.example",
+        "*.xn--bcher-kva.example", "api.b*cher.example", "api.b\u00fc*.example", "api.xn--b*.example",
+        "**.b\u00fccher.example", "api.bu\u0308cher.example", "api\u3002b\u00fccher.example", "u:p@api.b\u00fccher.example",
+        "api.b\u00fccher.example:443",
+    ])
+    @pytest.mark.parametrize("host", ["api.b\u00fccher.example", "api.xn--bcher-kva.example", "API.B\u00dcCHER.EXAMPLE."])
+    async def test_a_held_host_is_refused_whichever_label_is_not_ascii(
+        self, monkeypatch, personal_deployment, rule_host, host,
+    ):
+        """Its path too: an odd spelling on such a host is refused, not passed."""
+        hold(monkeypatch, f"POST https://{rule_host}/v1/orders")
+        table = {**PUBLIC, "api.xn--bcher-kva.example": "93.184.216.21"}
+        api = await refused("needs an approval", with_url(f"https://{host}/v1/orders"), table=table)
+        assert api.requests == []
+        api = await refused("written in a way", with_url(f"https://{host}/v1/or%64ers"), table=table)
+        assert api.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rule_host", ["api.b\u00fccher.example", "api.xn--bcher-kva.example", "*.b\u00fccher.example"])
+    async def test_a_rule_on_another_non_ascii_host_holds_nothing_here(self, monkeypatch, personal_deployment, rule_host):
+        hold(monkeypatch, f"POST https://{rule_host}/**")
+        table = {**PUBLIC, "api.xn--bcher-1ua.example": "93.184.216.21"}
+        outcome, _api = await run(with_url("https://api.b\u00f9cher.example/v1/group%2Fproject"), table=table)
+        assert outcome.preview is not None
+
+    @pytest.mark.asyncio
+    async def test_a_rule_host_that_cannot_be_converted_holds_every_host_in_its_place(self, monkeypatch, personal_deployment):
+        hold(monkeypatch, "POST https://api.b\u00fc\u2665%.com/integration/**")
+        api = await refused("needs an approval")
+        assert api.requests == []
+
+    @pytest.mark.asyncio
+    async def test_a_rule_on_an_ipv6_host_holds_it(self, monkeypatch, personal_deployment):
+        hold(monkeypatch, "POST https://[2606:4700::1111]/v1/orders")
+        api = await refused("needs an approval", with_url("https://[2606:4700::1111]/v1/orders"))
         assert api.requests == []
 
     @pytest.mark.asyncio

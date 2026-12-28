@@ -24,6 +24,7 @@ import posixpath
 import re
 import socket
 import ssl
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -159,7 +160,8 @@ def private_allowlist() -> tuple[frozenset[str], tuple[ipaddress.IPv4Network | i
 
 
 CA_FILE_ENV = "SSL_CERT_FILE"
-_CERTIFICATE_BLOCK = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
+_CERTIFICATE_BEGIN = b"-----BEGIN CERTIFICATE-----"
+_CERTIFICATE_END = b"-----END CERTIFICATE-----"
 
 
 @dataclass(frozen=True)
@@ -184,7 +186,8 @@ def started_certificates() -> StartedCertificates | None:
     The file is read as bytes and only its certificate blocks are kept, since
     OpenSSL skips a comment line or a byte-order mark around them that
     ``cadata`` as text would refuse. A block that is not ASCII is kept as it
-    is, so a damaged certificate fails to load here as it does in OpenSSL.
+    is, so a damaged certificate fails to load here as it does in OpenSSL. A
+    block that never ends makes the whole file unusable, as it does there.
     """
     path = launch_value(CA_FILE_ENV)
     if not path:
@@ -193,8 +196,13 @@ def started_certificates() -> StartedCertificates | None:
         data = Path(path).read_bytes()
     except OSError:
         return StartedCertificates(path, None)
-    blocks = _CERTIFICATE_BLOCK.findall(data)
-    return StartedCertificates(path, "\n".join(block.decode("latin-1") for block in blocks))
+    blocks = []
+    for part in data.split(_CERTIFICATE_BEGIN)[1:]:
+        body, end, _after = part.partition(_CERTIFICATE_END)
+        if not end:
+            return StartedCertificates(path, "")
+        blocks.append((_CERTIFICATE_BEGIN + body + end).decode("latin-1"))
+    return StartedCertificates(path, "\n".join(blocks))
 
 
 def _trust_context(certificates: StartedCertificates) -> ssl.SSLContext:
@@ -685,21 +693,84 @@ def _is_plain_path(path: str) -> bool:
     return all(segments[:-1]) and all(unquote(part) not in (".", "..") for part in segments)
 
 
-def _authorities(url: httpx.URL) -> list[str]:
-    """The spellings of ``url``'s scheme, host and port a rule may be written
-    against: no userinfo, with and without the default port and a trailing dot
-    on the host, the host as Unicode and in the ASCII form the request is sent to."""
+#: Characters that end a host's text or make a label a glob: a non-ASCII label
+#: holding one has no single wire spelling.
+_NOT_IN_A_LABEL = frozenset("*?#%@:[]\\ ")
+#: The dots IDNA splits a host at.
+_LABEL_DOT = re.compile("[.\u3002\uff0e\uff61]")
+_LABEL_MAX = 63
+
+
+def _any_label(label: str) -> str:
+    """The glob that stands for ``label`` when it cannot be converted, so the
+    rule holds more hosts, never fewer."""
+    return "**" if "**" in label else "*"
+
+
+def _ascii_label(label: str) -> str:
+    """One host label as httpx puts it on the wire."""
+    if label.isascii():
+        return label
+    if _NOT_IN_A_LABEL & set(label):
+        return _any_label(label)
+    try:
+        return httpx.URL(f"https://{label}").raw_host.decode("ascii")
+    except (httpx.InvalidURL, UnicodeError):
+        return _any_label(label)
+
+
+def _unicode_label(label: str) -> str:
+    """One host label with its ``xn--`` form decoded."""
+    if not label.startswith("xn--"):
+        return label
+    if _NOT_IN_A_LABEL & set(label):
+        return _any_label(label)
+    if len(label) > _LABEL_MAX:
+        return label
+    try:
+        return label.removeprefix("xn--").encode("ascii").decode("punycode")
+    except UnicodeError:
+        return label
+
+
+#: The two forms a rule and a step's host are compared in. Each converts every
+#: label, so a rule and an address never differ only in how a name is spelled.
+_HOST_FORMS: tuple[Callable[[str], str], ...] = (_ascii_label, _unicode_label)
+
+
+def _host_in_form(host: str, form: Callable[[str], str]) -> str:
+    """``host``, or a rule's host glob, with every label in ``form``, lower-cased
+    and without a trailing dot."""
+    labels = _LABEL_DOT.split(unicodedata.normalize("NFC", host.lower()))
+    return ".".join(form(label) for label in labels).rstrip(".")
+
+
+def _rule_in_form(rule: HttpWriteRule, form: Callable[[str], str]) -> HttpWriteRule:
+    """``rule`` with its host in ``form`` and no userinfo. A rule with no
+    ``://`` names no host that can be told apart, and is returned as it is."""
+    scheme, separator, rest = rule.url_glob.partition("://")
+    if not separator:
+        return rule
+    authority, slash, path = rest.partition("/")
+    authority = authority.rpartition("@")[2]
+    if not authority.startswith("["):
+        host, colon, port = authority.partition(":")
+        authority = _host_in_form(host, form) + colon + port
+    return HttpWriteRule(method=rule.method, url_glob=scheme + separator + authority + slash + path)
+
+
+def _authorities(url: httpx.URL, form: Callable[[str], str]) -> list[str]:
+    """``url``'s scheme, host in ``form`` and port, as a rule in the same form
+    may name them: no userinfo, with and without the default port, and with a
+    trailing dot for a rule whose host cannot be told apart."""
     ports = [url.port] if url.port is not None else [None, {"https": 443, "http": 80}.get(url.scheme)]
-    hosts = {url.host, url.host.rstrip("."), url_host(url), url_host(url) + "."}
-    return [
-        f"{url.scheme}://{f'[{host}]' if ':' in host else host}{f':{port}' if port else ''}"
-        for host in hosts
-        for port in ports
-    ]
+    wire = url_host(url)
+    hosts = [f"[{wire}]"] if ":" in wire else [_host_in_form(wire, form), _host_in_form(wire, form) + "."]
+    return [f"{url.scheme}://{host}{f':{port}' if port else ''}" for host in hosts for port in ports]
 
 
-def _held_urls(url: httpx.URL) -> list[str]:
-    """The spellings of ``url`` a rule may be written against.
+def _held_urls(url: httpx.URL, form: Callable[[str], str]) -> list[str]:
+    """The spellings of ``url`` a rule in ``form`` may be written against.
 
     anton matches the text it is given and says a service passes it decoded
     and normalized, without the query or fragment. So the path is tried
@@ -709,11 +780,11 @@ def _held_urls(url: httpx.URL) -> list[str]:
     written = _written_path(url)
     paths = {written, unquote(written)}
     paths |= {path.rstrip("/") if path.endswith("/") else path + "/" for path in paths}
-    return [authority + path for authority in _authorities(url) for path in paths]
+    return [authority + path for authority in _authorities(url, form) for path in paths]
 
 
-def _concerns(rule: HttpWriteRule, step: _Step) -> bool:
-    """Whether ``rule`` could hold some request of ``step``'s method to its
+def _concerns(rule: HttpWriteRule, step: _Step, form: Callable[[str], str]) -> bool:
+    """Whether ``rule``, in ``form``, could hold some request of ``step``'s method to its
     scheme, host and port, whatever the path. A rule whose authority cannot
     be read apart from its path counts as concerning every step."""
     if rule.method not in ("*", step.method.upper()):
@@ -723,7 +794,7 @@ def _concerns(rule: HttpWriteRule, step: _Step) -> bool:
     if not separator or "**" in authority_glob:
         return True
     host_rule = HttpWriteRule(method="*", url_glob=authority_glob)
-    return any(http_write_rule_matches(host_rule, method=step.method, url=a) for a in _authorities(step.url))
+    return any(http_write_rule_matches(host_rule, method=step.method, url=a) for a in _authorities(step.url, form))
 
 
 def refuse_held_step(step: _Step, rules: tuple[HttpWriteRule, ...]) -> None:
@@ -737,19 +808,23 @@ def refuse_held_step(step: _Step, rules: tuple[HttpWriteRule, ...]) -> None:
     Raises:
         ConnectorTestError: naming the step, never the URL.
     """
-    rules = tuple(rule for rule in rules if _concerns(rule, step))
-    if not rules:
+    concerned = []
+    for form in _HOST_FORMS:
+        in_form = [_rule_in_form(rule, form) for rule in rules]
+        concerned.append((form, [rule for rule in in_form if _concerns(rule, step, form)]))
+    if not any(in_form for _form, in_form in concerned):
         return
     if not _is_plain_path(_written_path(step.url)):
         raise ConnectorTestError(
             f"The {step.name} step's address is written in a way a connection test does not accept."
         )
-    for url in _held_urls(step.url):
-        if any(http_write_rule_matches(rule, method=step.method, url=url) for rule in rules):
-            raise ConnectorTestError(
-                f"The {step.name} step sends a request that needs an approval, and a connection test "
-                "cannot ask for one, so this connector cannot be connected here."
-            )
+    for form, in_form in concerned:
+        for url in _held_urls(step.url, form):
+            if any(http_write_rule_matches(rule, method=step.method, url=url) for rule in in_form):
+                raise ConnectorTestError(
+                    f"The {step.name} step sends a request that needs an approval, and a connection test "
+                    "cannot ask for one, so this connector cannot be connected here."
+                )
 
 
 async def _judge_host(
