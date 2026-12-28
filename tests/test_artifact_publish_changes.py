@@ -233,3 +233,25 @@ def test_the_workspace_load_says_which_revision_is_live(folder, monkeypatch):
 
     assert state.result["publishedRevision"]["id"] == first["id"]
     assert state.result["revision"]["id"] != first["id"]
+
+
+def test_the_workspace_load_reads_the_record_beside_a_nested_page(folder, monkeypatch):
+    _clock(monkeypatch, "2026-11-01T10:00:00+00:00", "2026-11-01T11:00:00+00:00")
+    (folder / "report.html").unlink()
+    page = folder / "dist" / "report.html"
+    page.parent.mkdir()
+    page.write_text("<html><body>v1</body></html>")
+    (folder / "metadata.json").write_text(
+        json.dumps({"slug": "rep", "type": "html-app", "primary": "dist/report.html"})
+    )
+    first = _capture(folder)
+    _published(page.parent, published_mtime=_epoch("2026-11-01T10:00:00"))
+    page.write_text("<html><body>v2</body></html>")
+    artifact_id, metadata = ensure_full_id(folder)
+
+    state = aw._workspace_state(
+        SimpleNamespace(project_id="proj-1", base=folder.parent), folder, metadata, artifact_id, None, with_export=False,
+    )
+
+    assert state.result["publishedRevision"]["id"] == first["id"]
+    assert state.result["revision"]["id"] != first["id"]

@@ -6,7 +6,10 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.schemas.artifact_access import ArtifactAccessRequest
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.artifacts import _content_mtime, _user_files_with_mtimes
 
@@ -121,7 +124,6 @@ def test_prepare_artifact_card_walks_folder_once(tmp_path: Path, monkeypatch):
         0,
         artifact_id=artifact_id,
         meta=ArtifactMetadata.model_validate(meta),
-        published_map={},
         project_id=None,
         project_name="proj",
         pinned_folder=None,
@@ -842,3 +844,95 @@ def test_content_clock_ignores_inline_snapshot_json(tmp_path: Path):
     _touch(snapshot, 6000)
     assert _content_mtime(tmp_path) == 1000
     assert content_mtime_ns(tmp_path) == 1000 * 1_000_000_000
+
+
+# ---------------------------------------------------------------------------
+# A static artifact whose page sits in a subfolder: a publish writes the record
+# beside the page, not at the artifact's root
+# ---------------------------------------------------------------------------
+
+def _publish_nested(tmp_path: Path, *, primary: str | None = "dist/index.html", access=None) -> Path:
+    root = tmp_path / "site-art"
+    (root / "dist").mkdir(parents=True)
+    page = root / "dist" / "index.html"
+    page.write_text("<h1>hi</h1>", encoding="utf-8")
+    (root / "metadata.json").write_text(
+        json.dumps({"id": "site-art", "type": "html-app", "primary": primary}), encoding="utf-8"
+    )
+    with _patched_publish(tmp_path, md5=hashlib.md5(_zip_html(page)).hexdigest()):
+        _publish(root, tmp_path, access=access)
+    assert (root / "dist" / ".published.json").is_file()
+    assert not (root / ".published.json").exists()
+    return root
+
+
+@pytest.mark.parametrize("primary", ["dist/index.html", None])
+def test_card_reads_the_record_beside_a_nested_page(tmp_path: Path, primary):
+    root = _publish_nested(
+        tmp_path, primary=primary, access=ArtifactAccessRequest(mode="password", password="pw"),
+    )
+    with _patch_scan(tmp_path):
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
+        status = artifact_status(str(root), scope=LOCAL_SCOPE)
+    for read in (card, status):
+        assert read["publishedUrl"] == "https://4nton.ai/a/uuid-1"
+        assert read["accessMode"] == "password"
+        assert read["reportId"] == "uuid-1"
+        assert read["modified"] is False
+
+
+def test_a_changed_nested_page_is_modified(tmp_path: Path):
+    root = _publish_nested(tmp_path)
+    page = root / "dist" / "index.html"
+    page.write_text("<h1>CHANGED</h1>", encoding="utf-8")
+    _touch(page, publish_mod._content_mtime(root) + 100)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["modified"] is True
+
+
+def test_a_touched_nested_page_heals_the_record_beside_it(tmp_path: Path):
+    root = _publish_nested(tmp_path)
+    record = root / "dist" / ".published.json"
+    old = json.loads(record.read_text(encoding="utf-8"))["index.html"]["published_mtime"]
+    _touch(root / "dist" / "index.html", old + 100)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["modified"] is False
+    assert json.loads(record.read_text(encoding="utf-8"))["index.html"]["published_mtime"] == old + 100
+    assert not (root / ".published.json").exists()
+
+
+def test_a_record_at_the_root_is_not_a_nested_pages(tmp_path: Path):
+    """A root record keyed by the same file name belongs to another page."""
+    root = _publish_nested(tmp_path)
+    (root / "dist" / ".published.json").unlink()
+    _record(root)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["publishedUrl"] == ""
+
+
+def test_the_card_and_the_publisher_agree_on_the_record(tmp_path: Path):
+    """published_page is the resolver's answer without its folder walk."""
+    from cowork.services.artifacts import _pick_primary, _user_files, published_page
+
+    cases = {
+        "static": ({"type": "html-app", "primary": "index.html"}, ["index.html"]),
+        "nested": ({"type": "html-app", "primary": "dist/index.html"}, ["dist/index.html"]),
+        "no-hint": ({"type": "mixed"}, ["site/a/page.html"]),
+        "fullstack": (
+            {"type": "fullstack-stateless-app", "primary": "static/index.html"},
+            ["backend.py", "static/index.html"],
+        ),
+        "doc": ({"type": "document", "primary": "plan.cdoc.json"}, ["plan.cdoc.json", "doc.html"]),
+    }
+    for name, (meta, files) in cases.items():
+        root = tmp_path / name
+        for rel in files:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("{}", encoding="utf-8")
+        (root / "metadata.json").write_text(json.dumps({"id": name, **meta}), encoding="utf-8")
+        _target, published_dir, key, _full = publish_mod._resolve_publish_target(
+            root, container_dirs=[tmp_path]
+        )
+        primary = _pick_primary(root, _user_files(root), primary_hint=meta.get("primary"))
+        page = published_page(root, primary, artifact_type=meta["type"])
+        assert (page.parent, page.name) == (published_dir, key), name
