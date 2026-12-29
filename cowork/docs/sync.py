@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.services import app_written
+from cowork.services.projects import projects_root
 
 from . import republish
 from .model import Doc
@@ -66,7 +67,7 @@ def catch_up_shared_docs() -> None:
     except Exception:  # noqa: BLE001
         logger.warning("could not list shared docs", exc_info=True)
         return
-    first = app_written.first_start()
+    first = app_written.first_start(projects_root(scope=LOCAL_SCOPE))
     for folder in folders:
         try:
             if first:

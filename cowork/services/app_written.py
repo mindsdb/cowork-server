@@ -56,9 +56,10 @@ def state(path: Path, content: bytes) -> State:
     return "ours" if kept == hashlib.sha256(content).hexdigest() else "changed"
 
 
-def first_start() -> bool:
-    """Whether no earlier start of the app kept digests. What was shared before that is taken as it is, once."""
-    mark = _folder() / "started"
+def first_start(projects: Path) -> bool:
+    """Whether no earlier start of the app on this projects folder kept digests. What was shared before that is taken
+    as it is, once. Each organization on a desktop has its own projects folder, and starts for the first time itself."""
+    mark = _folder() / f"started-{hashlib.sha256(str(projects.resolve()).encode()).hexdigest()}"
     if mark.exists():
         return False
     mark.parent.mkdir(parents=True, exist_ok=True)

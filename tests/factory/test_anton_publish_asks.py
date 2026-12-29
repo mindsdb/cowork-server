@@ -49,6 +49,7 @@ from cowork.schemas.artifact_access import ArtifactAccessRequest
 from cowork.services import agent_share, app_written, publish
 from cowork.services.artifact_access import ArtifactRule
 from cowork.services.conversations import ConversationService
+from cowork.services.projects import projects_root
 from cowork.services.publish_approval import PublishAsk
 from tests import test_harness_scratchpad_teardown as teardown
 from tests._artifact_metadata import write_artifact_metadata
@@ -733,7 +734,7 @@ async def _app_starts(monkeypatch, folder: Path) -> None:
 async def test_what_an_agents_step_wrote_past_the_card_waits_when_the_app_starts(
     artifacts, uploads, quick_republish, monkeypatch, step,
 ):
-    app_written.first_start()
+    app_written.first_start(projects_root(scope=LOCAL_SCOPE))
     folder = await _shared_doc(artifacts)
     # The page differs from what went out, as after an update of the app.
     monkeypatch.setattr(republish, "_went_out_as_it_is", lambda _folder: False)
@@ -745,7 +746,7 @@ async def test_what_an_agents_step_wrote_past_the_card_waits_when_the_app_starts
 async def test_an_edit_the_app_wrote_just_before_it_quit_goes_out_when_it_starts(
     artifacts, uploads, quick_republish, monkeypatch,
 ):
-    app_written.first_start()
+    app_written.first_start(projects_root(scope=LOCAL_SCOPE))
     folder = await _shared_doc(artifacts)
     with monkeypatch.context() as quitting:
         quitting.setattr(republish, "schedule", lambda *_args, **_kwargs: False)
@@ -765,6 +766,11 @@ async def test_a_doc_shared_before_the_app_kept_digests_is_taken_as_it_is_once(
     _step_writes_doc(folder)
     await _app_starts(monkeypatch, folder)
     assert uploads.call_count == 2
+
+
+def test_each_projects_folder_starts_for_the_first_time_itself(tmp_path):
+    ours, another = tmp_path / "ours", tmp_path / "another"
+    assert [app_written.first_start(root) for root in (ours, ours, another, another)] == [True, False, True, False]
 
 
 async def test_a_persons_edit_republishes_only_for_whom_the_app_published(artifacts, uploads, quick_republish):

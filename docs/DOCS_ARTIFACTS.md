@@ -153,6 +153,8 @@ Turns that run on a remote worker (org mode) do not get these tools yet, so they
 
 Sharing a doc publishes its page (`doc.html`) through the normal publish flow and access. From then on `cowork.docs.republish` republishes it four seconds after the last write, keeping its URL and access, so there is no "update the shared copy" step; a burst of writes (a person typing, the agent filling sections) is one republish. That is not done in org mode, where autopublish owns what a shared artifact shows. At startup (`sync.start`) each shared doc's page is re-rendered and republished if it differs from what went out, which catches an edit made just before the app quit.
 
+A republish that nobody asks about sends only what the app itself wrote. An agent's step can change `doc.cdoc.json` and `.published.json` on disk like any other file, so the app keeps a digest of its own last write of the doc and of who it last published the page for (`cowork.services.app_written`, in the app's data folder). At startup, a doc whose file or audience isn't the app's own waits for the next edit or publish, and so does a doc whose project moved. After a person's edit, a page whose audience was changed on disk waits for the next publish from Share. A doc shared before the app kept digests is taken as it is once, at the first startup that keeps them.
+
 ## Version history
 
 The editor's clock button lists the doc's versions, newest first and the doc as it is now on top, and restores one. All three routes are the owner's alone, like writing, because a version can hold what was later taken out:

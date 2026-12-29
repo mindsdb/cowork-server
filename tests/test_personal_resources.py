@@ -150,6 +150,7 @@ _ALLOWED_UNSCOPED_ROOT_READS: dict[str, str] = {
     "code-skills for legacy desktop sessions",
     "common/paths.py": "desktop_coding_root: the coding store is owner-checked and the proxy refuses coding "
     "on the shipped stack",
+    "services/app_written.py": "digests keyed by a file's full path, on a one-person server only; org mode keeps none",
     "streaming/backend.py": "turn stream buffers are owner-checked, not a per-person filesystem store",
 }
 
