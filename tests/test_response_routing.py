@@ -687,7 +687,7 @@ async def test_a_projects_files_reach_jev_as_names_instead_of_sending_the_turn_t
     (record,) = [row for row in caplog.records if getattr(row, "event", None) == "router_route"]
     assert record.reason == "jev_direct"
     # The direct answer keeps its web tools: the files no longer take them away.
-    assert "web" not in answer_kwargs
+    assert answer_kwargs["web"] is True
     # A connection turned off for the conversation is not one the turn may use.
     assert notes == [
         "Connected connectors: hubspot\n"
@@ -736,6 +736,7 @@ def test_jevs_history_makes_room_for_the_context_note():
         ([".anton/", "conversations/", "skills/", "Skills/"], []),
         (["desktop.ini", "Thumbs.db"], []),
         (["research/"], []),
+        # Files first, then one folder down, in the order the folder lists them.
         (["research/notes.md", "b.csv", "A.md"], ["A.md", "b.csv", "research/notes.md"]),
         ([".anton/", "conversations/", "notes.md"], ["notes.md"]),
     ],
@@ -751,7 +752,11 @@ def test_project_file_names_lists_only_what_there_is_to_read(tmp_path, entries, 
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x")
 
-    assert project_file_names(tmp_path) == names
+    found = project_file_names(tmp_path)
+    assert sorted(found) == sorted(names)
+    # The folder's own files come before what is one folder down.
+    nested = [n for n in found if "/" in n]
+    assert found[len(found) - len(nested):] == nested
 
 
 def test_project_file_names_stops_at_its_limit_and_a_missing_folder_has_none(tmp_path):
@@ -760,7 +765,8 @@ def test_project_file_names_stops_at_its_limit_and_a_missing_folder_has_none(tmp
     for n in range(5):
         (tmp_path / f"f{n}.md").write_text("x")
 
-    assert project_file_names(tmp_path, limit=3) == ["f0.md", "f1.md", "f2.md"]
+    found = project_file_names(tmp_path, limit=3)
+    assert len(found) == 3 and set(found) <= {f"f{n}.md" for n in range(5)}
     assert project_file_names(tmp_path / "moved-away") == []
 
 
@@ -813,12 +819,14 @@ async def test_failed_context_reads_leave_the_note_without_them(monkeypatch):
     monkeypatch.setattr(responses, "listed_connections", connections_fail)
     session = SimpleNamespace(rollback=lambda: rolled_back.append(True))
 
-    assert ResponsesHandler._reads_attached_files(session, conversation_id=uuid4()) == ()
+    assert ResponsesHandler._reads_attached_files(session, conversation_id=uuid4()) is None
     assert rolled_back == [True]
     note = await ResponsesHandler()._jev_context_note(
         project_path="/projects/p", attached_files=("deck.pdf",), disabled=None,
     )
-    assert note == "Files attached earlier in this conversation: deck.pdf"
+    assert note.text == "Files attached earlier in this conversation: deck.pdf"
+    # Parts it couldn't read: the note may not relax the files rule.
+    assert note.complete is False and note.may_have_files is True
 
 
 @pytest.mark.asyncio
@@ -3653,3 +3661,106 @@ def test_a_new_conversation_is_titled_by_what_the_person_typed():
     assert _title_text(blocks) == "Give me three tips for a good team retro."
     # Nothing typed but the context: still a title, not an empty row.
     assert _title_text(blocks[:1]).startswith("<doc-view-context>")
+
+
+async def _route_with_note(monkeypatch, *, note, needs_search, project_path="/projects/p", attached=()):
+    """`_route_request` with Jev deciding direct and the context note `note`
+    (a coroutine function, or None for one that never arrives)."""
+    import cowork.handlers.responses as responses
+    from cowork.handlers import jev_route
+
+    handler = _routing_handler(monkeypatch)
+
+    async def ask(_messages):
+        await handler._jev_note()
+        return jev_route.JevRoute(direct=True, p_direct=0.9, needs_search=needs_search)
+
+    async def turn_gate(_turn_llm):
+        return ask, None
+
+    async def no_binding():
+        return None, None
+
+    handler._turn_gate = turn_gate
+    monkeypatch.setattr(handler, "_router_binding", no_binding)
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    decision, _ = await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "when was the airplane invented"}],
+        has_attachments=False, project_path=project_path, attached_files=attached,
+    )
+    return handler, decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "read_failed"])
+async def test_a_context_note_that_cannot_be_read_keeps_the_files_rule(monkeypatch, failure):
+    """ENG-6076 review: only a note read whole may relax the rule it replaced."""
+    import cowork.handlers.responses as responses
+    from cowork.handlers.responses import _ContextNote
+
+    monkeypatch.setattr(responses, "_CONTEXT_NOTE_SECONDS", 0.05)
+
+    async def note(**_kwargs):
+        if failure == "timeout":
+            await asyncio.sleep(5)
+        return _ContextNote(text="Connected connectors: hubspot", complete=False, may_have_files=True)
+
+    handler, decision = await _route_with_note(monkeypatch, note=note, needs_search=True)
+
+    assert decision.reason == "files_present"
+    assert handler._files_fallback is True
+    # And a direct answer that needs no web still gets none there.
+    handler2, decision2 = await _route_with_note(monkeypatch, note=note, needs_search=False)
+    assert decision2.reason == "jev_direct" and handler2._files_fallback is True
+
+
+@pytest.mark.asyncio
+async def test_a_note_that_cannot_be_read_relaxes_nothing_only_when_there_can_be_no_files(monkeypatch):
+    from cowork.handlers.responses import _ContextNote
+
+    async def note(**_kwargs):
+        return _ContextNote(text="", complete=False, may_have_files=False)
+
+    handler, decision = await _route_with_note(monkeypatch, note=note, needs_search=True, project_path=None)
+
+    assert decision.reason == "jev_direct" and handler._files_fallback is False
+
+
+@pytest.mark.asyncio
+async def test_a_note_read_whole_lets_jev_route_a_web_question_direct(monkeypatch):
+    from cowork.handlers.responses import _ContextNote
+
+    async def note(**_kwargs):
+        return _ContextNote(text="Files in the current project: a.csv", complete=True, may_have_files=True)
+
+    handler, decision = await _route_with_note(monkeypatch, note=note, needs_search=True)
+
+    assert decision.reason == "jev_direct" and handler._files_fallback is False
+
+
+@pytest.mark.asyncio
+async def test_the_context_note_is_read_only_when_jev_decides(monkeypatch):
+    """The LLM gate never reads it, so a turn on another provider pays nothing for it."""
+    import cowork.handlers.responses as responses
+
+    handler = _routing_handler(monkeypatch)
+    read = []
+
+    async def note(**_kwargs):
+        read.append(True)
+
+    async def fake_decide_route(**_kwargs):
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="router_declined_direct_response")
+
+    async def no_binding():
+        return None, None
+
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    monkeypatch.setattr(handler, "_router_binding", no_binding)
+    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
+    await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False, project_path="/projects/p",
+    )
+
+    assert read == []

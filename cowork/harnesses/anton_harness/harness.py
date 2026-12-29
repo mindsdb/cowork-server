@@ -40,7 +40,7 @@ from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
 from cowork.db.units import run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
-from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
+from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, register, typed_text
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
 from cowork.harnesses.memory.policy import memory_policy, memory_reads_off
@@ -1496,7 +1496,7 @@ class AntonHarness:
                         extra=log_context(conversation_id=conv_id),
                     )
             try:
-                summaries = _turn_revision_summaries(session, turn_seed_len, prompt_text(input))
+                summaries = _turn_revision_summaries(session, turn_seed_len, typed_text(input))
                 # It waits on each touched artifact's lock and parses its
                 # journal, so it runs off the event loop the server shares.
                 changes = await run_efs(
@@ -1569,7 +1569,7 @@ class AntonHarness:
             compacted = False  # set if anton compacts or hard-truncates history mid-turn
             addon_channel = addons.open(
                 str(conv_id), session,
-                task=prompt_text(input),
+                task=typed_text(input),
                 progress=partial(_turn_progress, session=session, seed_len=seed_len),
             )
             # Forward trace annotations only if the installed anton's
@@ -1584,7 +1584,7 @@ class AntonHarness:
             if "trace_metadata" in _turn_params:
                 turn_kwargs["trace_metadata"] = trace_metadata
             yield TurnContext(
-                question=prompt_text(input),
+                question=typed_text(input),
                 files=AgentFiles.on_this_server(
                     project_path,
                     project_id=conv_project_id,

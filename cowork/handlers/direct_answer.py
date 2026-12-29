@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from cowork.build_info import surface
 from cowork.common.ui_locale import reply_language_line
 from cowork.deployment_identity import identity_for_turn
-from cowork.handlers.fast_search import WebSearch, prompt_sources
+from cowork.handlers.fast_search import UNTRUSTED_NOTE, WebSearch, prompt_sources
 from cowork.handlers.response_routing import (
     ANSWER_HISTORY_MESSAGES,
     ANSWER_MESSAGE_CHARS,
@@ -55,8 +55,9 @@ logger = logging.getLogger(__name__)
 _MAX_TOKENS = 16_384
 # The answer's opening held back and checked before anything is shown.
 _HOLD_CHARS = 300
-# The same hold on a grounded answer (with search results). Kept only while
-# the rejection rate on grounded answers does not rise.
+# The same hold on a grounded answer (with search results) that is the
+# conversation's first. Kept only while the rejection rate on grounded answers
+# does not rise.
 _GROUNDED_HOLD_CHARS = 150
 # The opening extends to the next word boundary, so a name split across the
 # hold point ("Cla" | "ude") is checked whole. Capped, for scripts written
@@ -111,7 +112,7 @@ _WEB_OFF = (
 
 _WEB_SOURCES = "the web sources listed at the end of these instructions"
 
-_SOURCES_SECTION = """WEB SOURCES (a web search made just now for the latest user message):
+_SOURCES_SECTION = """WEB SOURCES (a web search made just now for the latest user message). {untrusted}
 {sources}
 
 Write the reply from these sources where they answer it, and cite each fact you
@@ -147,7 +148,7 @@ def system_prompt(
         "general knowledge or a web search):\n" + facts,
     ]
     if sources:
-        sections.append(_SOURCES_SECTION.format(sources=sources))
+        sections.append(_SOURCES_SECTION.format(sources=sources, untrusted=UNTRUSTED_NOTE))
     # The app's language (ENG-4149), last so the sections above stay one prefix.
     line = reply_language_line(ui_locale)
     if line:
@@ -287,8 +288,8 @@ async def start_answer(
     Without `sources`, web search stays available either way; `needs_search`
     (Jev's expectation) only sets how long the answer may take to start.
     With them the answer is grounded: they are in its prompt, its native web
-    tools are off, it starts as fast as a no-search answer must, and its
-    opening hold is `_GROUNDED_HOLD_CHARS`."""
+    tools are off, it starts as fast as a no-search answer must, and, as a
+    conversation's first answer, its opening hold is `_GROUNDED_HOLD_CHARS`."""
     from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
 
     from anton.core.llm.provider import StreamReasoningDelta
@@ -307,7 +308,11 @@ async def start_answer(
         # The results are in the prompt: no search round on the gateway.
         web_tools = set()
         needs_search = False
-    hold = _GROUNDED_HOLD_CHARS if sources is not None else _HOLD_CHARS
+    # The shorter hold only on a conversation's first answer: a follow-up can
+    # be a reply to something an earlier answer offered, which the full
+    # opening is checked for.
+    first_answer = not any(m.get("role") == "assistant" for m in history)
+    hold = _GROUNDED_HOLD_CHARS if sources is not None and first_answer else _HOLD_CHARS
     try:
         events = provider.stream(
             model=binding.model,

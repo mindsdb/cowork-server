@@ -1093,11 +1093,13 @@ class TurnQueueSettings(Settings):
         ),
     )  # COWORK_TURN_FAST_SEARCH_ENABLED
     speculative_search_enabled: bool = Field(
-        default=True,
+        default=False,
         description=(
             "Start that search at the same time as Jev's decision, for a short message, rather than "
             "after Jev says the reply needs the web. Results Jev says aren't needed are dropped, "
-            "so a dropped search costs one search call. Needs fast_search_enabled."
+            "so a dropped search costs one search call, and the message reached the search provider "
+            "though the turn needed no search. Off by default; the chart turns it on for dev and PR "
+            "environments only (deployment.speculativeSearchEnabled). Needs fast_search_enabled."
         ),
     )  # COWORK_TURN_SPECULATIVE_SEARCH_ENABLED
     fast_search_timeout_seconds: float = Field(

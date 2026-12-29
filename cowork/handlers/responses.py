@@ -47,7 +47,7 @@ from cowork.db.units import (
     run_to_completion,
     run_turn_end_record,
 )
-from cowork.harnesses.base import available_harness_ids, get_harness, prompt_text
+from cowork.harnesses.base import ATTACHED_IMAGE_TAG, available_harness_ids, get_harness, prompt_text, turn_context_prefixes, typed_text
 from cowork.handlers import direct_answer, fast_search, jev_route
 from cowork.services.providers import build_llm_client, minds_chat_base_url
 from cowork.handlers.first_take import FirstTake, clears_take as first_take_clears
@@ -221,8 +221,8 @@ logger = logging.getLogger(__name__)
 # by the images' order in `attachment_ids`; this line tells the model which
 # image is which, and which attached file (by id, which is in its path in the
 # prompt's attachment list: pasted screenshots all arrive as `image.png`).
-# Context, never part of what the person typed or a title.
-ATTACHED_IMAGE_TAG = "attached-image"
+# Context, never part of what the person typed or a title. The tag
+# (ATTACHED_IMAGE_TAG) lives in cowork.harnesses.base, beside typed_text.
 
 
 def attached_image_label(n: int, filename: str, file_id: str) -> dict:
@@ -234,9 +234,7 @@ def attached_image_label(n: int, filename: str, file_id: str) -> dict:
     }
 
 
-_TURN_CONTEXT_PREFIXES = (
-    *CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>", f"<{ATTACHED_IMAGE_TAG}>", f"<{fast_search.RESULTS_TAG} ",
-)
+_TURN_CONTEXT_PREFIXES = turn_context_prefixes()
 
 
 def _with_web_results(blocks: list[dict], web: fast_search.WebHandoff | None) -> list[dict]:
@@ -261,11 +259,9 @@ def _web_rows(web: fast_search.WebHandoff | None, text: str, other_rows) -> list
 
 
 def _typed_text(blocks: list[dict]) -> str:
-    """What the person typed, without the blocks the client puts ahead of it:
-    the doc open beside the chat and the Output: Doc choice. Empty when they
-    typed nothing ("Edit with agent")."""
-    own = [b for b in blocks if b.get("type") == "text" and not str(b.get("text", "")).startswith(_TURN_CONTEXT_PREFIXES)]
-    return prompt_text(own)
+    """What the person typed, without the blocks the server puts ahead of it
+    (`cowork.harnesses.base.typed_text`)."""
+    return typed_text(blocks)
 
 
 def _pod_input_text(blocks: list[dict]) -> str:
@@ -362,14 +358,13 @@ _DIRECT_DELEGATED_METADATA = {
     "response_route_reason": "direct_answer_delegated",
 }
 
-#: How long the turn waits for its connections list (auth's, on the web) for
-#: Jev's context note. It runs beside the gate's key mint; past this the note
-#: names no connector.
-_CONTEXT_CONNECTIONS_SECONDS = 1.0
+#: How long Jev waits for its context note. Past this Jev decides without it,
+#: and the files rule the note replaced applies (`ResponsesHandler._jev_note`).
+_CONTEXT_NOTE_SECONDS = 0.3
 
-#: How long Jev waits for the context note beyond the gate's key mint, which
-#: it is read beside. Past this Jev decides without it.
-_CONTEXT_NOTE_SECONDS = 1.0
+#: On a turn the agent takes, how long after Jev decided it waits for a search
+#: still running: the agent can search itself, so it never waits long.
+_AGENT_SEARCH_WAIT_SECONDS = 0.5
 
 #: A direct answer from the routing gate runs no agent, so it reads no learned
 #: memory. It sends and saves the record an agent turn does, in the same shape
@@ -618,13 +613,26 @@ class _TurnStart:
     # (ResponsesHandler._settle_always_on). gate_rows is unread until then.
     always_on_unread: bool = False
     # Set when the gate could run: the names of the files attached on any
-    # turn, and the project's folder, whose files handle() lists after this
-    # unit, both for Jev's context note.
-    attached_files: tuple[str, ...] = ()
+    # turn (None when that read failed), and the project's folder, whose
+    # files are listed after this unit, both for Jev's context note.
+    attached_files: tuple[str, ...] | None = ()
     project_path: str | None = None
     # Set when the conversation is a contained model-comparison side: what it
     # was set up with, read here because the side row stays in the unit.
     comparison_pin: "_ComparisonPin | None" = None
+
+
+@dataclass(frozen=True)
+class _ContextNote:
+    """Jev's context note, and whether it may relax the files rule."""
+
+    text: str
+    # Every part was read, in time: only such a note lets Jev route a turn in a
+    # project with files to a direct answer that searches the web.
+    complete: bool
+    # When it is not complete: whether the turn may have files, an unread
+    # part counting as yes (the rule the note replaced).
+    may_have_files: bool
 
 
 @dataclass(frozen=True)
@@ -1087,8 +1095,12 @@ class ResponsesHandler:
     _search_text: str = ""
     # The client shows sources, so the search fetches their site icons too.
     _search_icons: bool = False
-    # Jev's context note being read beside the gate's key mint (_jev_note).
+    # Jev's context note being read once Jev decides the turn (_jev_note), what
+    # it is read from, and whether the files rule it replaced still applies
+    # because it couldn't be read whole.
     _jev_note_task: asyncio.Task | None = None
+    _note_inputs: tuple[str | None, tuple[str, ...] | None] = (None, ())
+    _files_fallback: bool = False
     # Same reason: no language line unless a request named one.
     ui_locale: str | None = None
     # Same reason: a typed message unless the request said otherwise.
@@ -1383,10 +1395,14 @@ class ResponsesHandler:
                 )
                 pending_search = None
             if route.route == DIRECT_CONTEXT:
+                # A context note that couldn't be read whole keeps the old rule:
+                # with files, the answer never comes from the web.
+                web_allowed = not self._files_fallback
                 answer_binding = self._answer_binding(
                     model=request.model, reasoning_effort=request.reasoning_effort, turn_llm=turn_llm,
+                    web=web_allowed,
                     # Under ZDR MindsHub drops native web tools; only a known answer turns them off.
-                    zdr_on=await self._direct_answer_zdr() is ZdrState.ON,
+                    zdr_on=web_allowed and await self._direct_answer_zdr() is ZdrState.ON,
                 )
                 answer_history = self.routing_history or _routing_history(
                     start.gate_rows or [], start.harness_input,
@@ -1490,18 +1506,12 @@ class ResponsesHandler:
                 async def produce(buffer: StreamBuffer):
                     # The search first: its sources are the first thing the
                     # turn shows, and the answer or the agent starts with them.
-                    try:
-                        web = await self._settle_search(
-                            pending_search, citations=citations,
-                            route="agent" if answer_binding is None else "direct", buffer=buffer,
-                        )
-                    except BaseException:
-                        # Stopped while it waited: no producer runs to end the turn.
-                        if first_take is not None:
-                            first_take.cancel()
-                        await asyncio.shield(_drop_gate_key(turn_llm))
-                        await _seal_unterminated_buffer(buffer, lifecycle, start.conversation_id)
-                        raise
+                    web = await self._wait_for_search(
+                        pending_search, citations=citations,
+                        route="agent" if answer_binding is None else "direct", buffer=buffer,
+                        lifecycle=lifecycle, conv_id=start.conversation_id, original_content=original_content,
+                        first_take=first_take, gate_key=turn_llm,
+                    )
                     if answer_binding is None:
                         return await delegated(buffer, trace_metadata, web)
                     return await self._produce_answer(
@@ -1830,11 +1840,10 @@ class ResponsesHandler:
             return None
 
     @staticmethod
-    def _reads_attached_files(session: ScopedSession, *, conversation_id: UUID) -> tuple[str, ...]:
+    def _reads_attached_files(session: ScopedSession, *, conversation_id: UUID) -> tuple[str, ...] | None:
         """The names of the files attached to the conversation on any turn,
         for Jev's context note (at most CONTEXT_FILES of them reach it). None
-        when the read fails: the note then names none, and Jev still reads
-        the conversation, where those files were sent."""
+        when the read fails: the note is then incomplete (`_ContextNote`)."""
         try:
             rows = FileService(session).list_file_rows(attachment_purpose(str(conversation_id)))
             return tuple(str(row.filename) for row in rows if getattr(row, "filename", None))
@@ -1847,47 +1856,57 @@ class ResponsesHandler:
             )
             # Rolling back loses nothing: creating or relinking above committed already.
             session.rollback()
-            return ()
+            return None
 
     async def _jev_context_note(
-        self, *, project_path: str | None, attached_files: tuple[str, ...], disabled: list[dict] | None,
-    ) -> str:
+        self, *, project_path: str | None, attached_files: tuple[str, ...] | None, disabled: list[dict] | None,
+    ) -> _ContextNote:
         """The turn's context note for Jev (`response_routing.context_note`):
         the connected connectors the turn may use, the project's files and the
         first line of its instructions, read on the file store's threads with
-        no database session held, and the files attached earlier. Each part
-        that can't be read in time is left out; the note never fails a turn."""
+        no database session held, and the files attached earlier. A part that
+        can't be read is left out and makes the note incomplete; the note
+        never fails a turn."""
 
         def read_project() -> tuple[list[str], str]:
             if not project_path:
                 return [], ""
             return project_file_names(project_path, limit=CONTEXT_FILES), project_instructions_line(project_path)
 
-        async def project() -> tuple[list[str], str]:
+        async def project() -> tuple[list[str], str, bool]:
             try:
-                return await run_efs(read_project, scope=self.scope)
+                files, instructions = await run_efs(read_project, scope=self.scope)
+                return files, instructions, True
             except Exception:
                 logger.warning("[responses] could not list the project's files for Jev", exc_info=True)
-                return [], ""
+                return [], "", False
 
-        async def connectors() -> list[str]:
+        async def connectors() -> tuple[list[str], bool]:
             off = {(d.get("engine"), d.get("name")) for d in (disabled or [])}
             try:
-                listed = await asyncio.wait_for(listed_connections(self.scope), _CONTEXT_CONNECTIONS_SECONDS)
+                listed = await listed_connections(self.scope)
             except Exception:
                 logger.info("[responses] could not list the connections for Jev", exc_info=True)
-                return []
+                return [], False
             names = []
             for item in listed:
                 engine, name = item.get("engine"), item.get("name")
                 if (engine, name) in off or not (name or engine):
                     continue
                 names.append(f"{name} ({engine})" if name and engine and engine != name else str(name or engine))
-            return names
+            return names, True
 
-        (files, instructions), names = await asyncio.gather(project(), connectors())
-        return context_note(
-            connectors=names, project_files=files, attached_files=list(attached_files), instructions=instructions,
+        (files, instructions, project_read), (names, connections_read) = await asyncio.gather(
+            project(), connectors(),
+        )
+        text = context_note(
+            connectors=names, project_files=files, attached_files=list(attached_files or ()),
+            instructions=instructions,
+        )
+        return _ContextNote(
+            text=text,
+            complete=project_read and connections_read and attached_files is not None,
+            may_have_files=bool(files) or not project_read or attached_files is None or bool(attached_files),
         )
 
     @staticmethod
@@ -1920,7 +1939,7 @@ class ResponsesHandler:
         has_attachments: bool,
         has_always_on_skills: bool = False,
         project_path: str | None = None,
-        attached_files: tuple[str, ...] = (),
+        attached_files: tuple[str, ...] | None = (),
         disabled: list[dict] | None = None,
         is_comparison_side: bool = False,
         is_pinned_schedule: bool = False,
@@ -1946,7 +1965,8 @@ class ResponsesHandler:
         `project_path`, `attached_files` and `disabled` make Jev's context
         note (`_jev_context_note`): the project's files and instructions, the
         files attached earlier and the connections the turn may use, read
-        beside the key mint and handed to Jev with its question.
+        when Jev decides the turn and handed to it with its question. A note
+        that can't be read whole keeps the old files rule (`_jev_note`).
 
         When Jev decides, the turn's web search runs beside it
         (`_start_search`). It stays on `self.pending_search` for handle()
@@ -2010,11 +2030,6 @@ class ResponsesHandler:
                     # decision <-> turn an exact join. Never
                     # turn_id: the gateway renames harness+turn_id traces to
                     # "{harness}:turn-N", which would count these as user turns.
-                    # Jev's context note is read beside the mint; Jev awaits it (_jev_note).
-                    if not has_always_on_skills:
-                        self._jev_note_task = asyncio.create_task(self._jev_context_note(
-                            project_path=project_path, attached_files=attached_files, disabled=disabled,
-                        ))
                     binding, turn_llm = await self._router_binding()
 
                     @cache
@@ -2053,6 +2068,13 @@ class ResponsesHandler:
                     ))
                     gate_started = time.monotonic()
                     jev, jev_may_fall_back = await self._turn_gate(turn_llm)
+                    self._files_fallback = False
+                    if callable(jev) and not doc_open:
+                        # Only Jev reads the note; it awaits it (_jev_note).
+                        self._note_inputs = (project_path, attached_files)
+                        self._jev_note_task = asyncio.create_task(self._jev_context_note(
+                            project_path=project_path, attached_files=attached_files, disabled=disabled,
+                        ))
                     if jev == "off":
                         # The organization opted out of Jev: no fast path on
                         # MindsHub, and no LLM gate in its place, so every
@@ -2076,6 +2098,12 @@ class ResponsesHandler:
                             jev=None if doc_open else jev,
                             jev_may_fall_back=jev_may_fall_back,
                             ui_locale=self.ui_locale,
+                        )
+                    if self._files_fallback and decision.reason == "jev_direct" and decision.needs_search:
+                        # The note couldn't be read whole: the rule it replaced.
+                        decision = RouteDecision(
+                            route=DELEGATED_AGENTIC, reason="files_present", provider="jev",
+                            model=decision.model, p_direct=decision.p_direct,
                         )
                     gate_ms = round((time.monotonic() - gate_started) * 1000)
                     search_fields = self._keep_search_for(decision)
@@ -2321,15 +2349,24 @@ class ResponsesHandler:
 
     async def _jev_note(self) -> str:
         """The context note `_route_request` started reading, or "" when there
-        is none or it isn't read within its budget."""
+        is none or it isn't read within `_CONTEXT_NOTE_SECONDS`. A note that
+        isn't complete keeps the rule it replaced (`_files_fallback`): a
+        direct route that would search the web goes to the agent when the
+        turn may have files, and a direct answer gets no web tools there."""
         task, self._jev_note_task = self._jev_note_task, None
         if task is None:
             return ""
         try:
-            return await asyncio.wait_for(task, _CONTEXT_NOTE_SECONDS)
+            note = await asyncio.wait_for(task, _CONTEXT_NOTE_SECONDS)
         except Exception:
             logger.info("[responses] Jev's context note was not read in time", exc_info=True)
-            return ""
+            project_path, attached = self._note_inputs
+            note = _ContextNote(
+                text="", complete=False,
+                may_have_files=bool(project_path) or attached is None or bool(attached),
+            )
+        self._files_fallback = not note.complete and note.may_have_files
+        return note.text
 
     def _start_search(self, *, speculative: bool) -> None:
         """Start the turn's web search on MindsHub, once: on a turn Jev decides
@@ -2399,7 +2436,7 @@ class ResponsesHandler:
         waited = not pending.done()
         if waited and buffer is not None and citations:
             await buffer.append("sse", {"sse": sse_frame("response.in_progress", fast_search.searching_step(pending.query))})
-        found = await pending.result()
+        found = await pending.result(max_wait=_AGENT_SEARCH_WAIT_SECONDS if route == "agent" else None)
         # warning, not info: deployments log at WARNING, and this line is how
         # the search's speed and use are measured. Fields, not template values.
         logger.warning(
@@ -2423,6 +2460,58 @@ class ResponsesHandler:
         if buffer is not None and event is not None:
             await buffer.append("sse", {"sse": sse_frame(fast_search.SOURCES_EVENT, event)})
         return web
+
+    async def _wait_for_search(
+        self, pending: fast_search.PendingSearch | None, *, citations: bool, route: Literal["direct", "agent"],
+        buffer, lifecycle: TurnLifecycle, conv_id: UUID, original_content, first_take: FirstTake | None,
+        gate_key: dict | None,
+    ) -> fast_search.WebHandoff | None:
+        """A streamed turn's wait for its search (`_settle_search`), before its
+        producer runs. The question is saved (pending) first, so a Stop while
+        the turn waits keeps it, as a Stop before an agent turn's first output
+        does; the producer then reuses it (``lifecycle.question_id``). A Stop
+        or a failure here ends the turn: the search, the first take and the
+        gate's key go, and the question's pending flag is cleared."""
+        if pending is None:
+            return None
+        scope = scope_from_principal(self.principal)
+        try:
+            async def save_question() -> None:
+                async with conversation_writes(conv_id):
+                    saved = await run_db(
+                        partial(
+                            _save_remote_question, lifecycle=lifecycle, conversation_id=conv_id,
+                            content=original_content, origin=self.origin,
+                        ),
+                        scope=scope,
+                    )
+                if saved is not None:
+                    await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
+
+            await run_to_completion(save_question())
+            return await self._settle_search(pending, citations=citations, route=route, buffer=buffer)
+        except BaseException as exc:
+            pending.cancel()
+            if first_take is not None:
+                first_take.cancel()
+            await asyncio.shield(_drop_gate_key(gate_key))
+            if lifecycle.question_id is not None and not lifecycle.discarded:
+                # No answer to save: the unit only clears the question's pending flag.
+                try:
+                    async with conversation_writes(conv_id):
+                        await run_to_completion(run_db(partial(
+                            _save_answer, lifecycle=lifecycle, conversation_id=conv_id,
+                            question_id=lifecycle.question_id, text="", events=(), tool_rows=(), harness=None,
+                        ), scope=scope))
+                except Exception:
+                    logger.exception(
+                        "[responses] could not finish the question of a turn stopped during its search",
+                        extra=log_context(conversation_id=conv_id),
+                    )
+            if not lifecycle.discarded and not buffer.is_closed:
+                await buffer.close("cancelled" if isinstance(exc, asyncio.CancelledError) else "error")
+            await _seal_unterminated_buffer(buffer, lifecycle, conv_id)
+            raise
 
     def _grounded_binding(self, binding: RouterBinding) -> RouterBinding:
         """`binding` at the least reasoning effort its model offers, for the
@@ -2466,7 +2555,7 @@ class ResponsesHandler:
 
     def _answer_binding(
         self, *, model: str | None, reasoning_effort: str | None = None, turn_llm: dict | None,
-        zdr_on: bool = False,
+        web: bool = True, zdr_on: bool = False,
     ) -> RouterBinding | None:
         """The model that writes a direct answer the gate routed: the
         composer's pick, else the planning model, on the planning provider,
@@ -2474,7 +2563,8 @@ class ResponsesHandler:
         effort the composer picked when the model offers it, else the one saved
         for the planning model while that model answers. A MindsHub turn uses the key the gate
         minted for it when there is one. None when no model resolves, which
-        delegates."""
+        delegates. Without `web`, it has no web tools and delegates what
+        needs them."""
         settings = get_user_settings(self.scope)
         answer_model = model or settings.resolved_planning_model
         if not answer_model:
@@ -2506,7 +2596,7 @@ class ResponsesHandler:
             return None
         return RouterBinding(
             provider=provider, model=answer_model, label=provider_kind.value,
-            reasoning_effort=reasoning_effort, web_tools=_allowed_web_tools(provider_kind, zdr_on=zdr_on),
+            reasoning_effort=reasoning_effort, web_tools=_allowed_web_tools(provider_kind, zdr_on=zdr_on) if web else frozenset(),
         )
 
     async def _router_binding(self) -> tuple[RouterBinding | None, dict | None]:
@@ -5373,7 +5463,8 @@ class ResponsesHandler:
         web: fast_search.WebHandoff | None = None,
     ) -> Response:
         collected_text: list[str] = []
-        collected_events: list[dict] = []
+        # The turn's search results event first, as the streamed producers save it.
+        collected_events: list[dict] = _web_lead_events(web)
         turn_rows: list[dict] = []
         # The answer's figure_sources event, which the response carries too.
         figure_sources: FigureSources | None = None

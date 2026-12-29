@@ -420,6 +420,36 @@ _BARE_REPLIES = frozenset({
     "do it", "please do", "yes please", "proceed", "confirm", "confirmed",
     "approve", "approved", "correct", "no", "n", "nope", "cancel", "stop",
 })
+# Wording that offers the user something to do next, with or without a
+# question mark ("Let me know if you'd like me to build a chart."), in the
+# languages the app ships. A short reply to such an answer accepts the offer,
+# which only the agent can carry out (`replies_to_router_answer`).
+_OFFER_PHRASES = (
+    "let me know if", "let me know whether", "would you like", "do you want me", "want me to",
+    "shall i", "should i", "i can do that for you", "i can build", "i can create", "i can make",
+    "i can set up", "i can prepare", "i can draft", "happy to help with", "if you'd like, i",
+    "if you want, i", "just say the word",
+    # Spanish, Portuguese, German, French, Italian.
+    "quieres que", "¿quieres", "te gustaría", "le gustaría", "si quieres", "avísame",
+    "você quer", "quer que eu", "gostaria que", "se quiser",
+    "möchtest du", "möchten sie", "soll ich", "sag bescheid",
+    "voulez-vous", "veux-tu", "souhaitez-vous", "voulez-vous que", "dites-moi si", "si vous voulez",
+    "vuoi che", "ti piacerebbe", "fammi sapere", "se vuoi",
+)
+_OFFER_RE = _whole_words(_OFFER_PHRASES)
+# Japanese, Korean and Chinese offers, which have no word boundaries.
+_OFFER_CJK_RE = re.compile(r"しましょうか|しますか|ましょうか|해 드릴까요|할까요|드릴까요|要我|需要我|我可以帮你|我可以為你")
+# Words in a reply short enough to be an acceptance of an offer.
+_OFFER_REPLY_WORDS = 6
+
+
+def offers_action(text: str) -> str | None:
+    """The offer phrase in ``text``, or None."""
+    prose = _NOT_PROSE_RE.sub(" ", text or "")
+    match = _OFFER_RE.search(prose) or _OFFER_CJK_RE.search(prose)
+    return " ".join(match.group(0).lower().split()) if match else None
+
+
 # Wording only an approval card, a confirmation question or finished work
 # would use. The router has none of the three to offer.
 _IMITATION_RE = _whole_words((
@@ -492,12 +522,16 @@ _SHORT_REPLY_WORDS = 3
 
 def replies_to_router_answer(answer: str, reply: str) -> str | None:
     """Why the latest message is a reply to the direct answer before it, or
-    None: the answer invites one (`answer_invites_reply`), or it asked
-    anything at all and the message is a few words, an answer to that
-    question in whatever language."""
+    None: the answer invites one (`answer_invites_reply`), it offered
+    something (`offers_action`, with or without a question mark) and the
+    message is at most six words, or it asked anything at all and the message
+    is a few words, an answer to that question in whatever language."""
     invited = answer_invites_reply(answer)
     if invited is not None:
         return invited
+    offered = offers_action(answer)
+    if offered is not None and len((reply or "").split()) <= _OFFER_REPLY_WORDS:
+        return offered
     question = _QUESTION_RE.search(_NOT_PROSE_RE.sub(" ", answer or ""))
     if question is not None and len((reply or "").split()) <= _SHORT_REPLY_WORDS:
         return question.group(0)

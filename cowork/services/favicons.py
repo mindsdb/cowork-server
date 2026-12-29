@@ -10,8 +10,9 @@ be public, the vetted address is the one dialed, a capped body, a redirect
 followed at most ``MAX_REDIRECTS`` times with each hop vetted the same way,
 and what comes back must be an image by its first bytes. Icons are small and
 optional: at most ``MAX_ICON_BYTES`` each, cached per host for an hour, a
-host without one cached as such too, and a caller's budget is never waited
-past (`icons_into`).
+host that has none cached as such for an hour too, one whose fetch failed or
+ran out of time (a network error, a 5xx, the budget) for five minutes, and a
+caller's budget is never waited past (`icons_into`).
 """
 from __future__ import annotations
 
@@ -25,13 +26,16 @@ import httpx
 from cowork.services.connectors import egress
 from cowork.services.image_proxy import sniff_image_type
 
-MAX_ICON_BYTES = 8 * 1024
+MAX_ICON_BYTES = 4 * 1024
 MAX_REDIRECTS = 2
 CACHE_SECONDS = 3600.0
+#: A fetch that failed for a reason that may pass (a network error, a 5xx,
+#: no answer within the budget) is not tried again for this long.
+TRANSIENT_CACHE_SECONDS = 300.0
 _CACHE_ENTRIES = 512
 _MAX_HOST_CHARS = 253
 
-#: host -> (stamp, data URI or None for a host with no usable icon).
+#: host -> (expiry, data URI or None for a host with no usable icon).
 _cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
 
 
@@ -39,24 +43,29 @@ def _cached(host: str) -> tuple[bool, str | None]:
     item = _cache.get(host)
     if item is None:
         return False, None
-    stamp, icon = item
-    if time.monotonic() - stamp > CACHE_SECONDS:
+    expiry, icon = item
+    if time.monotonic() >= expiry:
         _cache.pop(host, None)
         return False, None
     _cache.move_to_end(host)
     return True, icon
 
 
-def _remember(host: str, icon: str | None) -> None:
-    _cache[host] = (time.monotonic(), icon)
+def _remember(host: str, icon: str | None, *, seconds: float = CACHE_SECONDS) -> None:
+    _cache[host] = (time.monotonic() + seconds, icon)
     _cache.move_to_end(host)
     while len(_cache) > _CACHE_ENTRIES:
         _cache.popitem(last=False)
 
 
+class _Transient(Exception):
+    """A fetch that failed for a reason that may pass."""
+
+
 async def _fetch(host: str, total_seconds: float) -> str | None:
-    """``https://host/favicon.ico`` as a data URI, or None. Raises nothing
-    but the caller's cancel."""
+    """``https://host/favicon.ico`` as a data URI, or None when the host has
+    none we use. Raises `_Transient` for a failure that may pass, and the
+    caller's cancel."""
     url = httpx.URL(f"https://{host}/favicon.ico")
     for _hop in range(MAX_REDIRECTS + 1):
         try:
@@ -66,8 +75,10 @@ async def _fetch(host: str, total_seconds: float) -> str | None:
             )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except (egress.EgressRefused, egress.EgressHostNotPublic):
             return None
+        except Exception as exc:
+            raise _Transient() from exc
         if 300 <= answer.status_code < 400 and answer.location:
             try:
                 url = url.join(answer.location)
@@ -76,6 +87,8 @@ async def _fetch(host: str, total_seconds: float) -> str | None:
             if url.scheme != "https" or not url.host or url.userinfo:
                 return None
             continue
+        if answer.status_code >= 500:
+            raise _Transient()
         if answer.status_code != 200 or answer.truncated or not answer.body:
             return None
         media_type = sniff_image_type(answer.body)
@@ -107,18 +120,26 @@ async def icons_into(icons: dict[str, str], hosts: list[str], *, budget_seconds:
         return
     loop = asyncio.get_running_loop()
     deadline = loop.time() + budget_seconds
+    timed_out = False
     try:
         while pending:
             budget = deadline - loop.time()
             if budget <= 0:
+                timed_out = True
                 break
             done, _ = await asyncio.wait(pending, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 host = pending.pop(task)
-                icon = None if task.cancelled() or task.exception() else task.result()
+                if task.cancelled() or task.exception() is not None:
+                    _remember(host, None, seconds=TRANSIENT_CACHE_SECONDS)
+                    continue
+                icon = task.result()
                 _remember(host, icon)
                 if icon is not None:
                     icons[host] = icon
     finally:
-        for task in pending:
+        for task, host in pending.items():
+            if timed_out:
+                # Out of time: tried again only after a while.
+                _remember(host, None, seconds=TRANSIENT_CACHE_SECONDS)
             task.cancel()

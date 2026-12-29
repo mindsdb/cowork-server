@@ -1919,3 +1919,21 @@ async def test_a_pinned_desktops_jev_gate_bills_its_turn_key(monkeypatch):
     seen = await _asked(monkeypatch, ResponsesHandler())
 
     assert seen["target"].api_key == "mdb_turn_a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "reply", "reason"), [
+    ("Paris. Let me know if you'd like me to build a chart of it.", "sure, go ahead please", "follow_up_to_router_answer"),
+    ("Claro. Si quieres, preparo un resumen.", "sí, hazlo", "follow_up_to_router_answer"),
+    ("Gern. Soll ich eine Tabelle erstellen.", "ja bitte", "follow_up_to_router_answer"),
+    # A real question after the offer is Jev's to route.
+    ("Paris. Let me know if you'd like more.", "and what is the capital of Spain then, by the way?", "jev_direct"),
+])
+async def test_a_short_reply_to_an_offer_without_a_question_mark_goes_to_the_agent(answer, reply, reason):
+    decision = await decide_route(**_route_kwargs(
+        [{"role": "user", "content": "capital of France"}, {"role": "assistant", "content": answer},
+         {"role": "user", "content": reply}],
+        after_router_answer=True, jev=_jev(jev_route.JevRoute(direct=True, p_direct=0.9)),
+    ))
+
+    assert decision.reason == reason

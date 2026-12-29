@@ -1500,11 +1500,18 @@ def _offered_effort(model: str, effort: str | None, *, org_id: str | None,
 
 #: Reasoning efforts from least to most, for picking a model's lowest.
 _EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+#: The least effort a fast call takes when its model offers it. "none" turns
+#: reasoning off altogether on the families that offer it (GPT-5.x), and
+#: "minimal" there loses instruction-following a grounded answer relies on
+#: (citing only the numbered sources, delegating when they don't answer);
+#: "low" keeps that and still starts in about a second.
+_FAST_EFFORT_FLOOR = "low"
 
 
 def lowest_offered_effort(model: str, user_settings, *, org_id: str | None, user_id: str | None,
                           current: str | None) -> str | None:
-    """The least reasoning effort ``model`` advertises on MindsHub, for a call
+    """The least reasoning effort ``model`` advertises on MindsHub, but not
+    below ``_FAST_EFFORT_FLOOR`` when it offers that or more, for a call
     that must start fast (the grounded direct answer): None for a router
     (``auto``) or a model that takes no effort, and ``current`` when the
     listing doesn't know the model, as ``_offered_effort`` keeps a pick it
@@ -1526,7 +1533,11 @@ def lowest_offered_effort(model: str, user_settings, *, org_id: str | None, user
     if not offered:
         return None
     known = [level for level in offered if level in _EFFORT_ORDER]
-    return min(known, key=_EFFORT_ORDER.index) if known else offered[0]
+    if not known:
+        return offered[0]
+    floor = _EFFORT_ORDER.index(_FAST_EFFORT_FLOOR)
+    above = [level for level in known if _EFFORT_ORDER.index(level) >= floor]
+    return min(above or known, key=_EFFORT_ORDER.index)
 
 
 #: A scope that takes longer than this is logged: every web turn waits on it.
