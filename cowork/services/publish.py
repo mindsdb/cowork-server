@@ -2205,9 +2205,13 @@ def publish_artifact(
 
     # The revision of the files about to be bundled, read before the bundle
     # is built so it names what goes live (ENG-4595). Never raises.
+    from cowork.services.artifact_rename import artifact_root
     from cowork.services.artifact_revisions import published_head_revision_id
 
-    published_revision_id = published_head_revision_id(published_dir)
+    # The page can sit in a subfolder; its revisions and the card's mtime are
+    # the whole artifact's. A loose file has no artifact.
+    artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
+    published_revision_id = published_head_revision_id(artifact_dir)
 
     with publication_owner(
         publish_target, published_dir=published_dir, publish_url=publish_url, scope=scope,
@@ -2520,7 +2524,7 @@ def publish_artifact(
                 # Snapshot of the artifact's content mtime at publish time — the
                 # cheap gate for the `modified` badge (see card_for_folder). Uses
                 # the SAME basis as the card's `mtime` so the comparison is exact.
-                "published_mtime": _content_mtime(published_dir),
+                "published_mtime": _content_mtime(artifact_dir),
                 # The revision this publish put live, so the viewer can show
                 # what a later draft changed against it (ENG-4595). None for a
                 # folder with no editable source.

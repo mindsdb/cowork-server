@@ -527,3 +527,75 @@ def test_list_artifacts_opens_each_root_once_in_the_build_pass(source, monkeypat
     assert len(cards) == 80
     # One open for the collect pass, one for the build pass — not one per card.
     assert len(open_calls) == 2
+
+
+def _nested_published_site(source, **entry):
+    folder = _make_artifact(
+        source.base, "site",
+        files={"dist/index.html": "<html></html>"},
+        meta={"id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "slug": "site",
+              "primary": "dist/index.html", "type": "html-app"},
+    )
+    (folder / "dist" / ".published.json").write_text(json.dumps({"index.html": {
+        "published": True, "report_id": "rid-1", "url": "https://view.example/r/1", "mode": "restricted",
+        "published_mtime": 1, "last_md5": "before", **entry,
+    }}))
+    return folder
+
+
+@pytest.mark.parametrize("digest,modified", [("before", False), ("after", True)])
+def test_list_reads_the_record_beside_a_nested_page(source, monkeypatch, digest, modified):
+    """The pinned listing finds the record in the page's own folder, walks the
+    artifact once, and writes nothing."""
+    folder = _nested_published_site(source)
+    record = folder / "dist" / ".published.json"
+    before = _file_identity(record)
+    monkeypatch.setattr("cowork.services.publish.compute_publish_md5", lambda *_a, **_kw: digest)
+    walks = []
+    original = a._user_files_with_mtimes
+    monkeypatch.setattr(a, "_user_files_with_mtimes", lambda f: walks.append(f) or original(f))
+
+    card = a.list_artifacts([source])[0].to_json()
+
+    assert card["publishedUrl"] == "https://view.example/r/1"
+    assert card["accessMode"] == "restricted"
+    assert card["modified"] is modified
+    assert len(walks) == 1
+    assert _file_identity(record) == before
+
+
+def test_a_pinned_card_heals_the_record_beside_a_nested_page(source, monkeypatch):
+    folder = _nested_published_site(source)
+    monkeypatch.setattr("cowork.services.publish.compute_publish_md5", lambda *_a, **_kw: "before")
+
+    with (
+        artifact_identity.opened_artifact_root(source) as root,
+        artifact_identity._opened_child_directory(root, folder.name) as pinned,
+    ):
+        card = a.card_for_folder(
+            folder, scope=LOCAL_SCOPE, project_id="p-1", project_name="Proj",
+            _pinned_folder=pinned, _pinned_root=root, artifacts_base=source.base,
+        )
+
+    assert card.modified is False
+    healed = json.loads((folder / "dist" / ".published.json").read_text())["index.html"]
+    assert healed["published_mtime"] == card.mtime
+    assert not (folder / ".published.json").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no descriptor-relative opens on Windows")
+def test_a_pinned_record_read_never_follows_a_link_out_of_the_artifact(source, tmp_path):
+    """The page's folder can be swapped for a link after the primary is picked."""
+    folder = _nested_published_site(source)
+    outside = tmp_path / "outside"
+    (folder / "dist").rename(outside)
+    (folder / "dist").symlink_to(outside)
+
+    with (
+        artifact_identity.opened_artifact_root(source) as root,
+        artifact_identity._opened_child_directory(root, folder.name) as pinned,
+    ):
+        io_folder = a._pinned_directory_path(pinned)
+        page = io_folder / "dist" / "index.html"
+        assert a._load_published_map(page.parent)
+        assert a._load_page_record(page, folder=io_folder, pinned_folder=pinned) == {}

@@ -23,8 +23,8 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterable
-from contextlib import ExitStack
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -44,6 +44,7 @@ from cowork.common.paths import (
     dir_scandir,
     dir_stat,
     dir_unlink,
+    opened_subdir_nofollow,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.connectors.sealed_vault import SealedRecordError
@@ -54,6 +55,7 @@ from cowork.schemas.artifact_card import ArtifactCard
 from cowork.services.artifact_metadata import ArtifactMetadata, is_widget, lenient_text, shows_inline
 from anton.core.artifacts.internal_files import (
     NON_CONTENT_NAMES,
+    PUBLISHED_FILENAME,
     REVISIONS_DIRNAME,
     is_bytecode_name,
 )
@@ -382,9 +384,15 @@ def _user_files_with_mtimes(folder: Path) -> list[tuple[Path, int]]:
     mtime in nanoseconds, sorted by mtime desc.
 
     anton's `iter_content_files` decides what is content, so the card and
-    anton's own view of the artifact cannot disagree.
+    anton's own view of the artifact cannot disagree. It drops a publish record
+    at the top level only; one beside a nested page is left out here, or every
+    publish would make its own page look touched.
     """
-    out = [(path, st.st_mtime_ns) for path, st in iter_content_files(folder)]
+    out = [
+        (path, st.st_mtime_ns)
+        for path, st in iter_content_files(folder)
+        if path.name != PUBLISHED_FILENAME
+    ]
     out.sort(key=lambda item: item[1], reverse=True)
     return out
 
@@ -553,6 +561,63 @@ def load_published_map(folder: Path) -> dict:
     return _load_published_map(folder)
 
 
+def _rel_in_folder(folder: Path, path: Path | None) -> Path | None:
+    """*path* relative to *folder* with links resolved on both sides, since
+    macOS commonly exposes one directory through both ``/var`` and
+    ``/private/var``. None when it is outside the folder."""
+    if path is None:
+        return None
+    try:
+        return path.resolve().relative_to(folder.resolve())
+    # Python 3.12's resolve() raises RuntimeError for a symlink loop.
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def published_page(folder: Path, primary_rel: Path | None, *, artifact_type: str | None) -> Path | None:
+    """The page an artifact is published as, given its already picked primary
+    (_rel_in_folder): its parent holds ``.published.json`` and its name is the
+    key there.
+
+    publish._resolve_publish_target's answer without that function's folder
+    walk, for callers that build many cards. A full-stack app and a doc keep
+    the record at the artifact's root; anything else keeps it beside the page,
+    which can sit in a subfolder.
+    """
+    if primary_rel is None:
+        return None
+    if is_doc_primary(primary_rel.name):
+        return folder / DOC_HTML
+    if artifact_type in _fullstack_types():
+        return folder / primary_rel.name
+    return folder / primary_rel
+
+
+@contextmanager
+def _pinned_page_dir(page: Path, *, folder: Path, pinned_folder: PinnedDir) -> Iterator[PinnedDir]:
+    """The pinned folder holding *page*, a path below *folder* (the path view
+    of *pinned_folder*). Every level is opened without following a link."""
+    parts = page.parent.relative_to(folder).parts
+    if not parts:
+        yield pinned_folder
+        return
+    with opened_subdir_nofollow(folder, *parts) as page_dir:
+        yield page_dir
+
+
+def _load_page_record(page: Path | None, *, folder: Path, pinned_folder: PinnedDir | None) -> dict:
+    """The publish record beside *page* (see published_page), {} when absent."""
+    if page is None:
+        return {}
+    if pinned_folder is None:
+        return _load_published_map(page.parent)
+    try:
+        with _pinned_page_dir(page, folder=folder, pinned_folder=pinned_folder) as page_dir:
+            return _load_published_map_pinned(page_dir)
+    except OSError:
+        return {}
+
+
 def _published_url_for(
     folder: Path,
     primary: Path | None,
@@ -671,35 +736,38 @@ def _is_modified(
     content_mtime: int,
     *,
     artifacts_base: Path | None = None,
-    published_map: dict | None = None,
+    published_map: dict,
     pinned_folder: PinnedDir | None = None,
 ) -> bool:
-    """Modified badge calculation with the historical mtime self-heal."""
-    pmap = published_map if published_map is not None else _load_published_map(folder)
+    """Modified badge calculation with the historical mtime self-heal.
+
+    ``primary`` is the published page (published_page): the heal writes
+    ``published_map`` back beside it."""
     modified, should_heal = _modified_state(
         folder,
         primary,
         content_mtime,
         artifacts_base=artifacts_base,
-        published_map=pmap,
+        published_map=published_map,
     )
     if modified or not should_heal or primary is None:
         return modified
 
     # Content identical despite the bumped mtime — heal the snapshot so we
     # don't re-zip on every future listing. Best-effort.
-    entry = pmap[primary.name]
+    entry = published_map[primary.name]
     entry["published_mtime"] = content_mtime
-    pmap[primary.name] = entry
-    if pinned_folder is not None:
-        _write_published_map_pinned(pinned_folder, pmap)
-    else:
-        try:
-            (folder / ".published.json").write_text(
-                json.dumps(pmap, indent=2) + "\n", encoding="utf-8"
+    published_map[primary.name] = entry
+    try:
+        if pinned_folder is not None:
+            with _pinned_page_dir(primary, folder=folder, pinned_folder=pinned_folder) as page_dir:
+                _write_published_map_pinned(page_dir, published_map)
+        else:
+            (primary.parent / ".published.json").write_text(
+                json.dumps(published_map, indent=2) + "\n", encoding="utf-8"
             )
-        except Exception:
-            pass
+    except Exception:
+        pass
     return False
 
 
@@ -1583,7 +1651,9 @@ class _PreparedArtifactCard:
     card: ArtifactCard
     io_folder: Path
     io_root: Path | None
-    primary: Path | None
+    # The page the artifact is published as, and the record beside it.
+    page: Path | None
+    published_map: dict
     mtime_seconds: int
 
 
@@ -1593,7 +1663,6 @@ def _prepare_artifact_card(
     *,
     artifact_id: str,
     meta: ArtifactMetadata,
-    published_map: dict,
     project_id: str | None,
     project_name: str,
     pinned_folder: PinnedDir | None,
@@ -1654,7 +1723,11 @@ def _prepare_artifact_card(
     # write), so its publish state, access and "modified" badge are the page's,
     # not the JSON's.
     doc_html = io_folder / DOC_HTML if is_doc else None
-    shared_page = doc_html if doc_html is not None else primary
+    primary_rel = _rel_in_folder(io_folder, primary)
+    shared_page = doc_html if doc_html is not None else published_page(
+        io_folder, primary_rel, artifact_type=artifact_type
+    )
+    published_map = _load_page_record(shared_page, folder=io_folder, pinned_folder=pinned_folder)
     access = published_access_view(io_folder, shared_page, published_map=published_map)
     # Left out here, at the one card builder, so inline chat cards are covered
     # too. In org mode the owner reads the password and the emails from GET
@@ -1723,22 +1796,17 @@ def _prepare_artifact_card(
         card.html_path = str(logical_folder / DOC_HTML)
         if doc_html.is_file():
             primary = doc_html
+            primary_rel = _rel_in_folder(io_folder, doc_html)
     if primary is not None:
-        # macOS commonly exposes the same temporary directory through both
-        # ``/var`` and ``/private/var``. Canonicalize both sides before deriving
-        # the URL path so an absolute primary hint cannot fail on that alias.
         # A primary that resolves outside its own folder has no draft URL, and
         # one odd artifact must not take the whole list down with a ValueError:
         # this builder runs per card, and `GET /artifacts/` would 500 instead of
         # dropping the single card. `_user_files` and `_pick_primary` both keep
         # the primary inside, so reaching the warning means one of them changed.
-        try:
-            rel = primary.resolve(strict=False).relative_to(
-                io_folder.resolve(strict=False)
-            ).as_posix()
-        except ValueError:
+        if primary_rel is None:
             logger.warning("Artifact primary resolves outside its folder: %s", folder)
         else:
+            rel = primary_rel.as_posix()
             card.draft_url = draft_url_for(
                 project_id=project_id, artifact_id=artifact_id, rel_path=rel
             )
@@ -1758,7 +1826,8 @@ def _prepare_artifact_card(
         card=card,
         io_folder=io_folder,
         io_root=io_root,
-        primary=primary,
+        page=shared_page,
+        published_map=published_map,
         mtime_seconds=mtime_seconds,
     )
 
@@ -1786,13 +1855,11 @@ def card_for_folder(
     try:
         if _pinned_folder is not None:
             artifact_id, meta = ensure_full_id(folder, _pinned=_pinned_folder)
-            published_map = _load_published_map_pinned(_pinned_folder)
         else:
             meta = _load_metadata(folder)
             if meta is None:
                 return None
             artifact_id, meta = ensure_full_id(folder, meta)
-            published_map = _load_published_map(folder)
     except (OSError, ValueError) as exc:
         # No stack: this is a handled skip, and it runs on a polled list
         # endpoint. A full traceback per occurrence per poll is what buried
@@ -1805,7 +1872,6 @@ def card_for_folder(
         idx,
         artifact_id=artifact_id,
         meta=meta,
-        published_map=published_map,
         project_id=project_id,
         project_name=project_name,
         pinned_folder=_pinned_folder,
@@ -1818,10 +1884,10 @@ def card_for_folder(
         return None
     prepared.card.modified = _is_modified(
         prepared.io_folder,
-        prepared.primary,
+        prepared.page,
         prepared.mtime_seconds,
         artifacts_base=prepared.io_root,
-        published_map=published_map,
+        published_map=prepared.published_map,
         pinned_folder=_pinned_folder,
     )
     return prepared.card
@@ -1846,7 +1912,6 @@ def _listed_card_for_pinned_folder(
 
     try:
         artifact_id, meta = read_full_id(pinned_folder)
-        published_map = _load_published_map_pinned(pinned_folder)
     except (OSError, ValueError) as exc:
         # No stack: this is a handled skip, and it runs on a polled list
         # endpoint. A full traceback per occurrence per poll is what buried
@@ -1859,7 +1924,6 @@ def _listed_card_for_pinned_folder(
         idx,
         artifact_id=artifact_id,
         meta=meta,
-        published_map=published_map,
         project_id=project_id,
         project_name=project_name,
         pinned_folder=pinned_folder,
@@ -1872,10 +1936,10 @@ def _listed_card_for_pinned_folder(
         return None
     prepared.card.modified = _is_modified_read_only(
         prepared.io_folder,
-        prepared.primary,
+        prepared.page,
         prepared.mtime_seconds,
         artifacts_base=prepared.io_root,
-        published_map=published_map,
+        published_map=prepared.published_map,
     )
     return prepared.card
 
