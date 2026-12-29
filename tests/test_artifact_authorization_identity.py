@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import httpx
 from pydantic import BaseModel, Field
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from _project_sharing import share_with_org
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -822,7 +823,7 @@ def test_publish_artifact_requires_project_id_in_org_mode(scope, project_root_ar
         )
 
 
-pytestmark = pytest.mark.usefixtures("granted_product_permissions")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "granted_product_permissions")
 
 
 def test_org_publish_reports_the_lambda_echo_when_it_differs(

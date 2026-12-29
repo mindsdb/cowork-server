@@ -27,7 +27,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
-from cowork.api.v1.artifact_scope import review_artifact_for_request, scoped_project_id_for_request
+from cowork.api.v1.artifact_scope import review_artifact_for_request, scoped_project_id_for_request, shared_with_caller
 from cowork.api.v1.content_disposition import attachment_disposition
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
@@ -95,15 +95,16 @@ def _doc_error(err: DocError) -> HTTPException:
 
 
 async def _resolve(scope: TenantScope, project_ref: str, artifact_id: str, *, write: bool):
-    """(source, folder, metadata, is_own) for a doc the caller may read, or may write."""
-    source, folder, metadata, is_own = await review_artifact_for_request(scope, project_ref, artifact_id)
+    """The resolved artifact (source, folder, metadata, is_own) of a doc the caller may read, or may write."""
+    found = await review_artifact_for_request(scope, project_ref, artifact_id)
+    source, folder, _metadata, is_own = found
     if not await run_efs(partial(is_doc_folder, folder), scope=scope):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This artifact is not a doc")
     if write:
         if not is_own:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the doc's owner can edit it")
         await run_db(lambda unit: require_artifact_owner(unit, source, folder.name), scope=scope)
-    return source, folder, metadata, is_own
+    return found
 
 
 def _project_id(source) -> str | None:
@@ -253,20 +254,26 @@ async def get_doc(
     """The doc. With ``clientId`` also what that client needs to go on editing it: the
     file's ``hash``, the ``lastSeq`` of its edits the doc holds, and the newest rev among
     the clients no longer kept track of (``evictedRev``)."""
-    source, folder, metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    found = await _resolve(scope, project_ref, artifact_id, write=False)
+    source, folder, metadata, _is_own = found
     try:
         (doc, state), behind = await run_efs(lambda: (read_doc(folder), page_is_behind(folder)), scope=scope)
     except DocError as err:
         raise _doc_error(err) from err
     if behind:
         page_behind(folder, scope=scope)
-    capabilities = await current_capabilities(
-        scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
+    capabilities = await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope)
+    is_owner = capabilities["canEdit"]
+    if scope.org_mode and not is_owner:
+        # MindsHub takes a comment only from people the artifact's rule names.
+        shared = await shared_with_caller(scope, found, artifact_id=artifact_id)
+        capabilities = {**capabilities, "canComment": shared}
+    capabilities = await current_capabilities(scope, capabilities)
     # A doc's export is a download, a reader's as much as its owner's: what this deployment converts.
     # "themes": this server keeps a doc's theme and takes set_theme, so the editor may offer them.
     capabilities = {**capabilities, "exportFormats": offered_formats(org_mode=bool(scope.org_mode)), "themes": True}
     # The card carries the share's access (its password, the invited emails): the owner's alone.
-    card = await run_efs(partial(_card, scope, source, folder), scope=scope) if is_own else None
+    card = await run_efs(partial(_card, scope, source, folder), scope=scope) if is_owner else None
     return {
         "artifactId": artifact_id,
         "slug": folder.name,
