@@ -31,7 +31,8 @@ from cowork.factory.first_start import first_start_row
 from cowork.factory.handoffs import read_stage_sign_off, starts_on_their_way, wrote_closing_note
 from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
-    Action, AgentDoing, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, OpenAsk, RunningAgent, Unavailable,
+    Action, AgentDoing, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, MissingCheckout, OpenAsk,
+    RunningAgent, Unavailable,
 )
 from cowork.factory.lifecycle_receipt import (
     CleanupReceipt, FirstStart, LifecycleReceipt, ReceiptFolder, read_receipt, stored_receipt,
@@ -157,6 +158,7 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
             inventory = check.inventory
             result.uncommitted_files.extend(LocalFile(work_item_id=item_id, **f) for f in inventory.files)
             result.unpushed_branches.extend(LocalBranch(work_item_id=item_id, **b) for b in inventory.branches)
+            result.missing_checkouts.extend(MissingCheckout(work_item_id=item_id, **m) for m in inventory.missing_checkouts)
             result.unavailable.extend(Unavailable(work_item_id=item_id, reason=p) for p in inventory.unavailable)
             targets = [t.model_dump(mode="json", exclude={"held_by"}) for t in inventory.targets]
         facts.append((item_id, check.item.state, check.item.title, check.item.updated_at.isoformat(), check.item.pending_close, targets,
@@ -561,7 +563,8 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                     return LifecycleResult(kind="stale")
                 checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id)))
             result, token = _findings(checks, action, request_scope if choice.close_handoff else selection)
-            hazards = result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches
+            hazards = (result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches
+                       or result.missing_checkouts)
             stale = choice.confirm and choice.confirmation_token != token
             prompted = any(c.cleanup_only or (action == "done" and c.item.pending_close == "merge") for c in checks)
             if result.unavailable or stale or ((hazards or prompted) and not choice.confirm):
