@@ -111,9 +111,21 @@ def test_an_anton_without_the_browser_rule_gives_a_factory_turn_no_browser(monke
 
 
 @needs_anton_that_holds_writes
-def test_a_factory_turns_browser_config_asks_on_every_control(monkeypatch):
+async def test_a_factory_turns_browser_config_asks_on_every_control(monkeypatch):
+    """From the turn, through the app's own browser, to the config anton reads."""
+
+    async def organization_off() -> bool:
+        return False
+
     host = SimpleNamespace(url="http://127.0.0.1:47000", token="t" * 40)
     monkeypatch.setattr(browser, "get_browser_host", lambda: host)
-    factory = browser.desktop_browser_config(conversation_id="c", project_id="p", ask_every_control=True)
-    ordinary = browser.desktop_browser_config(conversation_id="c", project_id="p")
-    assert (factory.ask_every_control, ordinary.ask_every_control) == (True, False)
+    monkeypatch.setattr(browser, "browser_runs", lambda _user: True)
+    monkeypatch.setattr(browser, "desktop_organization_off", organization_off)
+    monkeypatch.setattr("cowork.handlers.jev_route.browser_needs_zdr", lambda _user: False)
+    monkeypatch.setattr("cowork.handlers.jev_route.own_decision_target", lambda _user: None)
+
+    async def config(**asks) -> BrowserConfig:
+        return await harness._browser_config(None, channel_context=None, conversation_id="c", project_id="p", **asks)
+
+    assert (await config(ask_every_control=True)).ask_every_control is True
+    assert (await config()).ask_every_control is False
