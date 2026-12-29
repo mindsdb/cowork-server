@@ -447,14 +447,14 @@ def test_the_pool_hands_its_pads_the_video_model(sandbox_off, monkeypatch, tmp_p
     assert call["workspace_env_overlay"]["ANTON_VIDEO_RATIO"] == "21:9"
 
 
-@pytest.mark.parametrize("state,handed", [(ZdrState.OFF, True), (ZdrState.ON, False), (ZdrState.UNKNOWN, False)])
-def test_a_remote_turn_carries_the_video_model_only_with_zdr_known_off(monkeypatch, state, handed):
+@pytest.mark.parametrize("state,held_back", [(ZdrState.OFF, False), (ZdrState.ON, True), (ZdrState.UNKNOWN, False)])
+def test_a_remote_turn_goes_without_the_video_model_only_with_zdr_known_on(monkeypatch, state, held_back):
     from cowork.services import mindshub_teams
     from cowork.turnqueue import producer
 
     monkeypatch.setattr(mindshub_teams, "recent_org_zdr_state", lambda org_id, max_age_s: state)
-    assert producer._video_zdr_off("org-a") is handed
-    assert producer._video_zdr_off(None) is False
+    assert producer._video_zdr_on("org-a") is held_back
+    assert producer._video_zdr_on(None) is False
 
 
 # ── References ───────────────────────────────────────────────────────
@@ -473,7 +473,7 @@ def test_reference_limits():
         vg.as_reference("audio", b"", "audio/mpeg")
     with pytest.raises(vg.VideoRequestRefused):
         vg.media_type_for("image", "clip.mp4")
-    assert vg.media_type_for("video", "a/b.WEBM") == "video/webm"
+    assert vg.media_type_for("video", "a/b.MOV") == "video/mp4"
     with pytest.raises(vg.VideoRequestRefused):
         vg.check_references([vg.Reference("video", "data:", 16.0), vg.Reference("video", "data:", 16.0)])
     with pytest.raises(vg.VideoRequestRefused):
@@ -533,9 +533,9 @@ def test_a_range_outside_four_to_thirty_seconds_is_refused(ffmpeg, start, end):
 
 
 def test_a_frame_is_one_png(ffmpeg):
-    assert vg.cut_frame(b"video", at=12.4, suffix=".webm") == b"cut"
+    assert vg.cut_frame(b"video", at=12.4, suffix=".m4v") == b"cut"
     (args,) = ffmpeg
-    assert args[args.index("-frames:v") + 1] == "1" and args[args.index("-f") + 1] == "matroska"
+    assert args[args.index("-frames:v") + 1] == "1" and args[args.index("-f") + 1] == "mov"
 
 
 def test_no_ffmpeg_is_a_clear_refusal(monkeypatch):
@@ -1120,3 +1120,228 @@ def test_the_clip_key_is_minted_once_and_reused(monkeypatch):
 
     assert asyncio.run(twice()) == ["key1", "key1"]
     assert len(mints) == 1 and mints[0]["ttl_seconds"] >= 600
+
+
+# ── The cross-repo review (M1-M7) ────────────────────────────────────
+
+
+@pytest.mark.parametrize("role,name,media_type", [
+    ("video", "a.mp4", "video/mp4"), ("video", "a.mov", "video/mp4"), ("video", "a.m4v", "video/mp4"),
+    ("audio", "a.mp3", "audio/mpeg"), ("audio", "a.wav", "audio/wav"), ("audio", "a.m4a", "audio/mp4"),
+    ("audio", "a.ogg", "audio/ogg"), ("image", "a.png", "image/png"), ("image", "a.jpeg", "image/jpeg"),
+    ("image", "a.jpg", "image/jpeg"), ("image", "a.webp", "image/webp"),
+])
+def test_the_one_reference_format_list(role, name, media_type):
+    assert vg.media_type_for(role, name) == media_type
+
+
+@pytest.mark.parametrize("role,name", [("video", "a.webm"), ("audio", "a.aac"), ("image", "a.gif")])
+def test_formats_off_the_list_are_refused(role, name):
+    with pytest.raises(vg.VideoRequestRefused):
+        vg.media_type_for(role, name)
+
+
+def test_the_upload_check_takes_the_same_list():
+    import io
+
+    from cowork.services.upload_types import UnsupportedFileType, checked_upload
+
+    m4v = b"\x00\x00\x00\x18ftypM4V " + b"\x00" * 64
+    assert checked_upload(io.BytesIO(m4v), "a.m4v", purpose="video_reference").read() == m4v
+    for name, data in (("a.webm", b"\x1a\x45\xdf\xa3" + b"\x00" * 64), ("a.aac", b"\xff\xf1" + b"\x00" * 64)):
+        with pytest.raises(UnsupportedFileType):
+            checked_upload(io.BytesIO(data), name, purpose="video_reference").read()
+
+
+def test_m4v_streams_as_mp4():
+    from cowork.services import artifact_video
+
+    assert artifact_video.video_media_type("clips/teaser.m4v") == "video/mp4"
+
+
+def test_a_request_past_45_mib_of_references_is_refused_with_its_code():
+    big = vg.Reference("video", "data:", 10, 30 * 1024 * 1024)
+    with pytest.raises(vg.VideoRequestRefused) as exc:
+        vg.check_references([big], previous=vg.Reference("video", "data:", 10, 16 * 1024 * 1024))
+    assert exc.value.code == "references_too_large" and "45 MiB" in str(exc.value)
+    vg.check_references([big], previous=vg.Reference("video", "data:", 10, 15 * 1024 * 1024))
+
+
+def test_the_size_cap_reaches_the_client_as_a_coded_422(client, video_settings, inference, monkeypatch, tmp_path):
+    source, folder, metadata, _ = _project(monkeypatch, tmp_path)
+    _review(monkeypatch, source, folder, metadata)
+    monkeypatch.setattr(vg, "MAX_REQUEST_REFERENCE_BYTES", 2)
+    response = client.post("/api/v1/videos/", json={"prompt": "x", "references": [
+        {"role": "image", "source": {"type": "artifact", "projectRef": "local", "artifactId": ARTIFACT, "path": "still.png"}},
+    ]})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "references_too_large"
+    assert inference.requests == []
+
+
+def test_a_deny_detail_wins_over_the_generic_code(client, video_settings, inference):
+    inference.create_status = 403
+    inference.create_answer = {"error": {"code": "forbidden", "deny_detail": "zdr_restricted", "message": "No."}}
+    response = client.post("/api/v1/videos/", json={"prompt": "x"})
+    assert response.status_code == 403 and response.json()["detail"]["code"] == "zdr_restricted"
+
+
+def test_a_zdr_blocked_video_model_is_zdr_not_no_model():
+    blocked = _with_video(enabled=json.dumps({REEL: False}), minds_model_zdr_blocked=json.dumps([REEL]))
+    assert vg.settings_reason(blocked) == "zdr_restricted"
+    everything = _with_video(
+        enabled=json.dumps({REEL: False, LOOP: False}), minds_model_zdr_blocked=json.dumps([REEL, LOOP]),
+    )
+    assert vg.settings_reason(everything) == "zdr_restricted"
+    assert vg.settings_reason(_minds()) == "no_video_model"
+
+
+def _mp4_with_duration(seconds: float) -> bytes:
+    """An MP4 head with a version-0 movie header for *seconds* (timescale 1000)."""
+    body = b"\x00" * 4 + (0).to_bytes(4, "big") * 2 + (1000).to_bytes(4, "big") + int(seconds * 1000).to_bytes(4, "big")
+    mvhd = (8 + len(body)).to_bytes(4, "big") + b"mvhd" + body
+    return b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12 + (8 + len(mvhd)).to_bytes(4, "big") + b"moov" + mvhd
+
+
+def test_the_movie_header_duration_is_read():
+    assert vg.mp4_duration(_mp4_with_duration(12.5)) == 12.5
+    assert vg.mp4_duration(b"no header here") is None
+
+
+@pytest.fixture
+def conformer(monkeypatch):
+    """ffmpeg stood in for: writes an MP4 of ``holder.seconds``."""
+    holder = SimpleNamespace(seconds=8.0, ran=[])
+
+    def run(args, **kw):
+        holder.ran.append(args)
+        with open(args[-1], "wb") as out:
+            out.write(_mp4_with_duration(holder.seconds))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(vg.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(vg.subprocess, "run", run)
+    return holder
+
+
+def test_a_whole_video_is_conformed_from_its_start(conformer):
+    data, seconds = vg.conform_video(b"video", ratio="9:16", suffix=".mov")
+    assert seconds == 8.0 and vg.mp4_duration(data) == 8.0
+    (args,) = conformer.ran
+    assert args[args.index("-ss") + 1] == "0.000" and args[args.index("-t") + 1] == "31.000"
+    assert "scale=720:1280" in args[args.index("-vf") + 1] and args[args.index("-r") + 1] == "24"
+
+
+@pytest.mark.parametrize("seconds,code", [(31.0, "reference_too_long"), (2.0, "reference_too_short")])
+def test_a_whole_video_outside_the_limits_is_a_clear_refusal(conformer, seconds, code):
+    conformer.seconds = seconds
+    with pytest.raises(vg.VideoRequestRefused) as exc:
+        vg.conform_video(b"video", ratio="16:9")
+    assert exc.value.code == code
+
+
+def _whole(where, path="promo.mp4"):
+    return {"type": "artifact", **where, "path": path}
+
+
+WHERE = {"projectRef": "local", "artifactId": ARTIFACT}
+
+
+def test_a_desktop_whole_video_reference_is_conformed(client, video_settings, inference, monkeypatch, tmp_path, conformer):
+    source, folder, metadata, _ = _project(monkeypatch, tmp_path)
+    _review(monkeypatch, source, folder, metadata)
+    response = client.post("/api/v1/videos/", json={"prompt": "x", "ratio": "4:3", "references": [
+        {"role": "video", "source": _whole(WHERE)},
+    ]})
+    assert response.status_code == 200, response.text
+    sent = json.loads(inference.requests[0].content)
+    (video,) = sent["reference_videos"]
+    assert base64.b64decode(video.split(",", 1)[1]) == _mp4_with_duration(8.0)
+    assert any("scale=960:720" in " ".join(args) for args in conformer.ran)
+
+
+def test_a_too_long_whole_video_never_reaches_inference(client, video_settings, inference, monkeypatch, tmp_path, conformer):
+    source, folder, metadata, _ = _project(monkeypatch, tmp_path)
+    _review(monkeypatch, source, folder, metadata)
+    conformer.seconds = 45.0
+    response = client.post("/api/v1/videos/", json={"prompt": "x", "references": [{"role": "video", "source": _whole(WHERE)}]})
+    assert response.status_code == 422 and response.json()["detail"]["code"] == "reference_too_long"
+    assert inference.requests == []
+
+
+def test_previous_video_from_an_artifact_is_conformed_and_sent(client, video_settings, inference, monkeypatch, tmp_path, conformer):
+    source, folder, metadata, _ = _project(monkeypatch, tmp_path)
+    _review(monkeypatch, source, folder, metadata)
+    response = client.post("/api/v1/videos/", json={"prompt": "continue", "previousVideo": _whole(WHERE)})
+    assert response.status_code == 200, response.text
+    sent = json.loads(inference.requests[0].content)
+    assert sent["previous_video"].startswith("data:video/mp4;base64,")
+    assert "reference_videos" not in sent
+
+
+def test_previous_video_from_a_range_and_by_id(client, video_settings, inference, monkeypatch, tmp_path, conformer):
+    source, folder, metadata, _ = _project(monkeypatch, tmp_path)
+    _review(monkeypatch, source, folder, metadata)
+    ranged = {"type": "range", **WHERE, "path": "promo.mp4", "start": 2, "end": 9}
+    assert client.post("/api/v1/videos/", json={"prompt": "x", "previousVideo": ranged}).status_code == 200
+    assert json.loads(inference.requests[-1].content)["previous_video"].startswith("data:video/mp4;base64,")
+    assert client.post("/api/v1/videos/", json={"prompt": "x", "previousVideo": "vid_9"}).status_code == 200
+    assert json.loads(inference.requests[-1].content)["previous_video"] == "vid_9"
+    frame = {"type": "frame", **WHERE, "path": "promo.mp4", "at": 1}
+    assert client.post("/api/v1/videos/", json={"prompt": "x", "previousVideo": frame}).status_code == 422
+
+
+@pytest.fixture
+def cloud(monkeypatch):
+    """The routes as on a multi-tenant server: no ffmpeg."""
+    monkeypatch.setattr(vg, "_org_mode", lambda: True)
+
+
+def _sidecar(folder, **video):
+    (folder / "promo.video.json").write_text(json.dumps({"scenes": [], **video}))
+
+
+def test_the_cloud_sends_an_already_conformed_video_as_it_is(
+    client, video_settings, inference, monkeypatch, tmp_path, ffmpeg, cloud,
+):
+    source, folder, metadata, _ = _project(monkeypatch, tmp_path)
+    _review(monkeypatch, source, folder, metadata)
+    _sidecar(folder, fps=24, size={"width": 1280, "height": 720}, duration=10)
+    response = client.post("/api/v1/videos/", json={"prompt": "x", "ratio": "16:9", "references": [
+        {"role": "video", "source": _whole(WHERE)},
+    ]})
+    assert response.status_code == 200, response.text
+    (video,) = json.loads(inference.requests[0].content)["reference_videos"]
+    assert base64.b64decode(video.split(",", 1)[1]) == b"SOURCEVIDEO"
+    assert ffmpeg == []
+
+
+@pytest.mark.parametrize("sidecar", [
+    None, {"fps": 30, "size": {"width": 1280, "height": 720}, "duration": 10},
+    {"fps": 24, "size": {"width": 720, "height": 1280}, "duration": 10},
+    {"fps": 24, "size": {"width": 1280, "height": 720}, "duration": 40},
+])
+def test_the_cloud_refuses_a_video_that_needs_conforming(
+    client, video_settings, inference, monkeypatch, tmp_path, ffmpeg, cloud, sidecar,
+):
+    source, folder, metadata, _ = _project(monkeypatch, tmp_path)
+    _review(monkeypatch, source, folder, metadata)
+    if sidecar is not None:
+        _sidecar(folder, **sidecar)
+    for body in (
+        {"prompt": "x", "ratio": "16:9", "references": [{"role": "video", "source": _whole(WHERE)}]},
+        {"prompt": "x", "ratio": "16:9", "previousVideo": _whole(WHERE)},
+        {"prompt": "x", "references": [{"role": "video", "source": {"type": "file", "fileId": ARTIFACT}}]},
+    ):
+        response = client.post("/api/v1/videos/", json=body)
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "reference_needs_conform"
+    assert inference.requests == [] and ffmpeg == []
+
+
+def test_keeping_a_clip_names_it_as_the_agent_sees_it(client, video_settings, inference, monkeypatch, tmp_path):
+    _project(monkeypatch, tmp_path)
+    body = client.post("/api/v1/videos/vid_123/artifact", json={
+        "projectId": "00000000-0000-0000-0000-0000000000aa", "title": "Launch teaser",
+    }).json()
+    assert body["agentPath"] == f".anton/artifacts/{body['slug']}/clip.mp4"

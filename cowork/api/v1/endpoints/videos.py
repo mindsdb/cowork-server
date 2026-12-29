@@ -40,7 +40,7 @@ import time
 import uuid
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 import httpx
@@ -79,7 +79,9 @@ _CONTENT_HEADERS = ("content-type", "content-length", "content-range", "accept-r
 
 
 def _refused(exc: vg.VideoRequestRefused) -> HTTPException:
-    return HTTPException(status_code=exc.status_code, detail=str(exc))
+    """The refusal; ``{code, message}`` for one the client acts on."""
+    detail = {"code": exc.code, "message": str(exc)} if exc.code else str(exc)
+    return HTTPException(status_code=exc.status_code, detail=detail)
 
 
 async def _settings(scope: TenantScope):
@@ -149,8 +151,10 @@ def _upstream_error(response: httpx.Response, *, creating: bool = False) -> HTTP
         logger.warning("video: inference answered %s", code_status)
         if code_status not in _MAY_HAVE_STARTED:
             code_status = status.HTTP_502_BAD_GATEWAY
+    # deny_detail first: a gateway refusal's specific reason (zdr_restricted)
+    # rides there, under a generic code.
     detail = {
-        "code": str(error.get("code") or error.get("type") or ("inference_unavailable" if code_status >= 500 else "video_refused"))[:100],
+        "code": str(error.get("deny_detail") or error.get("code") or error.get("type") or ("inference_unavailable" if code_status >= 500 else "video_refused"))[:100],
         "message": str(error.get("message") or ("Inference couldn't be reached." if code_status >= 500 else "Inference refused the video."))[:500],
     }
     if creating and code_status in _MAY_HAVE_STARTED:
@@ -233,8 +237,10 @@ class _CreateBody(BaseModel):
     ratio: Literal[VIDEO_RATIOS] | None = None  # type: ignore[valid-type]
     resolution: Literal[VIDEO_RESOLUTIONS] | None = None  # type: ignore[valid-type]
     moderation: Literal[VIDEO_MODERATIONS] | None = None  # type: ignore[valid-type]
-    # An inference video id to continue from.
-    previousVideo: str | None = Field(default=None, max_length=128)
+    # What to continue from: an inference video id, or a video of the
+    # person's as a source (artifact, file or range), conformed like a video
+    # reference and sent as previous_video.
+    previousVideo: Annotated[str, Field(max_length=128)] | _Source | None = None
     references: list[_Reference] = Field(default_factory=list, max_length=sum(vg.MAX_REFERENCES.values()))
 
 
@@ -247,13 +253,23 @@ def _read_artifact_file(artifact, *, rel_path: str, cap: int) -> bytes:
     return vg.read_artifact_file(artifact, _draft_file_parts(rel_path, artifact.metadata), cap)
 
 
-async def _artifact_bytes(scope: TenantScope, source: _Source, cap: int) -> bytes:
+def _read_artifact_video(artifact, *, rel_path: str, cap: int):
+    """``_read_artifact_file`` plus the video's sidecar, which says whether it
+    is already as inference takes it."""
+    from cowork.services import artifact_video
+
+    data = _read_artifact_file(artifact, rel_path=rel_path, cap=cap)
+    return data, artifact_video.read_sidecar(artifact.source, artifact.folder, rel_path)
+
+
+async def _artifact_bytes(scope: TenantScope, source: _Source, cap: int, *, with_sidecar: bool = False):
     from cowork.api.v1.artifact_scope import review_artifact_and_read
     from cowork.api.v1.endpoints.artifact_workspace import _draft_selectors
 
     project, artifact = _draft_selectors(source.projectRef or "", str(source.artifactId))
+    read = _read_artifact_video if with_sidecar else _read_artifact_file
     _resolved, data = await review_artifact_and_read(
-        scope, project, artifact, read=partial(_read_artifact_file, rel_path=source.path or "", cap=cap),
+        scope, project, artifact, read=partial(read, rel_path=source.path or "", cap=cap),
     )
     return data
 
@@ -269,8 +285,44 @@ async def _file_bytes(scope: TenantScope, file_id: UUID, cap: int) -> tuple[byte
     return data, stored.filename or ""
 
 
+async def _whole_video(scope: TenantScope, source: _Source, *, ratio: str) -> vg.Reference:
+    """A whole video (an artifact's file or an upload) as inference takes it.
+    On the desktop it is re-encoded like a range, from 0 to its end (4 to 30
+    seconds). The cloud never runs ffmpeg: it sends one whose sidecar says it
+    is already 24 fps at the output size, and refuses the rest with
+    ``reference_needs_conform``."""
+    cloud = vg._org_mode()
+    if source.type == "file":
+        if cloud:
+            raise vg.VideoRequestRefused(vg.NEEDS_CONFORM_MESSAGE, code="reference_needs_conform")
+        data, name = await _file_bytes(scope, source.fileId, vg.MAX_SOURCE_VIDEO_BYTES)  # type: ignore[arg-type]
+    else:
+        name = source.path or ""
+        vg.media_type_for("video", name)
+        if cloud:
+            data, sidecar = await _artifact_bytes(scope, source, vg.MAX_REFERENCE_BYTES["video"], with_sidecar=True)
+            if not vg.is_conformed(sidecar, ratio):
+                raise vg.VideoRequestRefused(vg.NEEDS_CONFORM_MESSAGE, code="reference_needs_conform")
+            return vg.as_reference("video", data, "video/mp4", seconds=sidecar.duration)
+        data = await _artifact_bytes(scope, source, vg.MAX_SOURCE_VIDEO_BYTES)
+    vg.media_type_for("video", name)
+    conformed, seconds = await run_in_threadpool(vg.conform_video, data, ratio=ratio, suffix=Path(name).suffix.lower())
+    return vg.as_reference("video", conformed, "video/mp4", seconds=seconds)
+
+
+async def _video_source(scope: TenantScope, source: _Source, *, ratio: str) -> vg.Reference:
+    """A video source (artifact, file or range) as inference takes a video."""
+    if source.type == "frame":
+        raise vg.VideoRequestRefused("A frame is an image, not a video.")
+    if source.type == "range":
+        return await _reference(scope, _Reference(role="video", source=source), ratio=ratio)
+    return await _whole_video(scope, source, ratio=ratio)
+
+
 async def _reference(scope: TenantScope, ref: _Reference, *, ratio: str) -> vg.Reference:
     source = ref.source
+    if ref.role == "video" and source.type in ("artifact", "file"):
+        return await _whole_video(scope, source, ratio=ratio)
     if source.type == "file":
         data, name = await _file_bytes(scope, source.fileId, vg.MAX_REFERENCE_BYTES[ref.role])  # type: ignore[arg-type]
         return vg.as_reference(ref.role, data, vg.media_type_for(ref.role, name))
@@ -316,20 +368,27 @@ async def create_video(body: _CreateBody, request: Request, scope: TenantScope =
     profile.update({k: v for k, v in {
         "duration": body.duration, "ratio": body.ratio, "resolution": body.resolution, "moderation": body.moderation,
     }.items() if v is not None})
-    if body.previousVideo is not None:
+    previous_video: str | None = None
+    if isinstance(body.previousVideo, str):
         try:
-            vg.check_video_id(body.previousVideo)
+            previous_video = vg.check_video_id(body.previousVideo)
         except vg.VideoRequestRefused as exc:
             raise HTTPException(status_code=422, detail="previousVideo isn't a video id.") from exc
     try:
         references = [await _reference(scope, ref, ratio=profile["ratio"]) for ref in body.references]
-        vg.check_references(references)
+        previous = (
+            await _video_source(scope, body.previousVideo, ratio=profile["ratio"])
+            if isinstance(body.previousVideo, _Source) else None
+        )
+        vg.check_references(references, previous=previous)
     except vg.VideoRequestRefused as exc:
         raise _refused(exc) from exc
+    if previous is not None:
+        previous_video = previous.data_url
     base, credential = _upstream(request)
     payload = vg.create_body(
         model=model or "", prompt=body.prompt, profile=profile, references=references,
-        previous_video=body.previousVideo,
+        previous_video=previous_video,
     )
     try:
         response = await get_proxy_client().post(
@@ -681,4 +740,14 @@ async def save_video_artifact(
     return {
         "artifactId": artifact_id, "slug": slug, "path": CLIP_FILE, "sidecar": SIDECAR_FILE,
         "projectId": str(source.project_id) if source.project_id else None,
+        # The clip as the agent's scratchpad names it, relative to the project
+        # folder it works in (a desktop turn's working folder; a cloud pod
+        # mounts the same artifacts folder): what an "insert this clip" message names.
+        "agentPath": "/".join((*_artifacts_root_parts(source), slug, CLIP_FILE)),
     }
+
+
+def _artifacts_root_parts(source) -> tuple[str, ...]:
+    """Where the project's artifacts sit in its folder: ``.anton/artifacts``."""
+    parts = tuple(getattr(source, "root_parts", None) or ())
+    return parts or (".anton", "artifacts")

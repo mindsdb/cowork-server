@@ -60,6 +60,10 @@ REASON_MESSAGES = {
 MAX_PROMPT_CHARS = 32_000
 MAX_REFERENCES = {"image": 20, "video": 5, "audio": 5}
 MAX_REFERENCE_BYTES = {"image": 10 * 1024 * 1024, "video": 50 * 1024 * 1024, "audio": 20 * 1024 * 1024}
+#: Inference caps a request body at 64 MiB and base64 grows the bytes by 4/3,
+#: so the raw reference bytes of one request (previous_video included) stay
+#: under this.
+MAX_REQUEST_REFERENCE_BYTES = 45 * 1024 * 1024
 #: Reference videos together run at most this long, each at least the minimum.
 MAX_REFERENCE_VIDEO_TOTAL_S = 30.0
 MIN_REFERENCE_VIDEO_S = 4.0
@@ -85,19 +89,25 @@ OUTPUT_SIZES_720P = {
 #: An inference job id: one URL segment of plain characters.
 _VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
+#: The one list of reference formats (the client's, upload_types' and
+#: inference's). Every video goes as video/mp4: a .mov or .m4v is the same
+#: ISO container, and on the desktop each is re-encoded to MP4 anyway.
 REFERENCE_MEDIA_TYPES = {
     "image": {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"},
-    "video": {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"},
-    "audio": {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".ogg": "audio/ogg"},
+    "video": {".mp4": "video/mp4", ".mov": "video/mp4", ".m4v": "video/mp4"},
+    "audio": {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg"},
 }
 
 
 class VideoRequestRefused(ValueError):
     """A request or reference this server won't send, with the reason to show."""
 
-    def __init__(self, message: str, *, status_code: int = 422) -> None:
+    def __init__(self, message: str, *, status_code: int = 422, code: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        # A machine-readable reason the client acts on (references_too_large,
+        # reference_needs_conform, reference_too_long); None for the others.
+        self.code = code
 
 
 def choices() -> dict[str, Any]:
@@ -118,6 +128,12 @@ def settings_reason(settings) -> str | None:
     if not settings._images_go_to_mindshub():
         return "not_on_mindshub"
     if settings.video_model_for_agent is None:
+        # Zero data retention, not "no model", when it is what ruled the
+        # model out: the resolved model, or every listed one, is ZDR-blocked.
+        blocked = settings._minds_zdr_blocked_ids()
+        listed = settings._minds_video_enabled_map()
+        if settings.resolved_video_model in blocked or (listed and set(listed) <= blocked):
+            return "zdr_restricted"
         return "no_video_model"
     return None
 
@@ -180,6 +196,8 @@ class Reference:
     role: str  # image | video | audio
     data_url: str
     seconds: float | None = None
+    # The raw bytes, before base64, which the request's size cap counts.
+    size: int = 0
 
 
 def media_type_for(role: str, name: str) -> str:
@@ -201,11 +219,18 @@ def as_reference(role: str, data: bytes, media_type: str, *, seconds: float | No
             f"A {role} reference can be at most {MAX_REFERENCE_BYTES[role] // (1024 * 1024)} MB.",
             status_code=413,
         )
-    return Reference(role, f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}", seconds)
+    return Reference(role, f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}", seconds, len(data))
 
 
-def check_references(references: list[Reference]) -> None:
-    """Inference's counts and the reference videos' total length."""
+def check_references(references: list[Reference], *, previous: Reference | None = None) -> None:
+    """Inference's counts, the reference videos' total length, and the raw
+    bytes of the whole request (``previous``, a previous_video, included)."""
+    total_bytes = sum(ref.size for ref in references) + (previous.size if previous else 0)
+    if total_bytes > MAX_REQUEST_REFERENCE_BYTES:
+        raise VideoRequestRefused(
+            f"References can be at most {MAX_REQUEST_REFERENCE_BYTES // (1024 * 1024)} MiB together in one request.",
+            code="references_too_large",
+        )
     for role, most in MAX_REFERENCES.items():
         if sum(1 for ref in references if ref.role == role) > most:
             raise VideoRequestRefused(f"At most {most} {role} references.")
@@ -257,13 +282,13 @@ def _run_ffmpeg(args: list[str]) -> None:
 #: The demuxer ffmpeg is held to per suffix, so a file named .mp4 that is
 #: really a playlist (HLS, concat) is never read as one; with the protocol
 #: allowlist it reads the one local file it was given and nothing else.
-_DEMUXERS = {".mp4": "mov", ".mov": "mov", ".m4v": "mov", ".webm": "matroska"}
+_DEMUXERS = {".mp4": "mov", ".mov": "mov", ".m4v": "mov"}
 
 
 def _input_args(source: Path) -> list[str]:
     demuxer = _DEMUXERS.get(source.suffix.lower())
     if demuxer is None:
-        raise VideoRequestRefused("Frames and ranges are cut from .mp4, .mov or .webm videos.")
+        raise VideoRequestRefused("Frames and ranges are cut from .mp4, .mov or .m4v videos.")
     return ["-protocol_whitelist", "file", "-f", demuxer, "-i", str(source)]
 
 
@@ -294,6 +319,79 @@ def cut_range(video: bytes, *, start: float, end: float, ratio: str, suffix: str
         raise VideoRequestRefused(
             f"A reference range runs {MIN_REFERENCE_VIDEO_S:g} to {MAX_REFERENCE_VIDEO_TOTAL_S:g} seconds."
         )
+    cut = _encode(video, start=start, length=length, ratio=ratio, suffix=suffix)
+    if not cut:
+        raise VideoRequestRefused("That range is past the end of the video.")
+    return cut
+
+
+#: A whole video longer than the limit by less than this still fits (container rounding).
+_DURATION_SLACK_S = 0.05
+
+
+def conform_video(video: bytes, *, ratio: str, suffix: str = ".mp4") -> tuple[bytes, float]:
+    """A whole video as inference takes a reference: re-encoded like a range
+    (24 fps at the output size), from 0 to its end. (MP4 bytes, seconds).
+    Refused with ``reference_too_long`` past 30 seconds and when under 4: a
+    range of it is the way to send part of a longer one."""
+    encoded = _encode(video, start=0.0, length=MAX_REFERENCE_VIDEO_TOTAL_S + 1, ratio=ratio, suffix=suffix)
+    seconds = mp4_duration(encoded) if encoded else None
+    if seconds is None:
+        raise VideoRequestRefused("That video couldn't be read.")
+    if seconds > MAX_REFERENCE_VIDEO_TOTAL_S + _DURATION_SLACK_S:
+        raise VideoRequestRefused(
+            f"A whole video reference runs at most {MAX_REFERENCE_VIDEO_TOTAL_S:g} seconds; pick a range of it instead.",
+            code="reference_too_long",
+        )
+    if seconds < MIN_REFERENCE_VIDEO_S - _DURATION_SLACK_S:
+        raise VideoRequestRefused(
+            f"A video reference runs at least {MIN_REFERENCE_VIDEO_S:g} seconds.", code="reference_too_short",
+        )
+    return encoded, min(seconds, MAX_REFERENCE_VIDEO_TOTAL_S)
+
+
+def mp4_duration(data: bytes) -> float | None:
+    """The duration in an MP4's movie header (``mvhd``), or None. Read only
+    from the MP4 ffmpeg just wrote here (``+faststart`` puts it first)."""
+    at = data.find(b"mvhd", 0, 1 << 20)
+    if at < 4:
+        return None
+    body = data[at + 4:]
+    try:
+        if body[0] == 1:
+            timescale = int.from_bytes(body[20:24], "big")
+            duration = int.from_bytes(body[24:32], "big")
+        else:
+            timescale = int.from_bytes(body[12:16], "big")
+            duration = int.from_bytes(body[16:20], "big")
+    except IndexError:
+        return None
+    return duration / timescale if timescale else None
+
+
+def is_conformed(sidecar, ratio: str) -> bool:
+    """Whether a video's sidecar says it is already as inference takes it:
+    24 fps at the clip's output size, 4 to 30 seconds long. The cloud sends
+    such a video as it is and refuses any other (it never runs ffmpeg)."""
+    width, height = OUTPUT_SIZES_720P[ratio]
+    duration = getattr(sidecar, "duration", None)
+    return (
+        getattr(sidecar, "fps", None) == VIDEO_FPS
+        and (getattr(sidecar, "width", None), getattr(sidecar, "height", None)) == (width, height)
+        and duration is not None
+        and MIN_REFERENCE_VIDEO_S <= duration <= MAX_REFERENCE_VIDEO_TOTAL_S
+    )
+
+
+NEEDS_CONFORM_MESSAGE = (
+    "This video isn't 24 fps at the clip's size, and it can only be converted in the desktop app. "
+    "Use a clip made for this size, or the desktop app."
+)
+
+
+def _encode(video: bytes, *, start: float, length: float, ratio: str, suffix: str) -> bytes:
+    """*video* from *start* for at most *length* seconds, at 24 fps and the
+    output size for *ratio*; b"" when nothing came out."""
     width, height = OUTPUT_SIZES_720P[ratio]
     ffmpeg = ffmpeg_path()
     scale = (
@@ -310,8 +408,8 @@ def cut_range(video: bytes, *, start: float, end: float, ratio: str, suffix: str
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
             "-y", str(cut),
         ])
-        if not cut.is_file() or cut.stat().st_size == 0:
-            raise VideoRequestRefused("That range is past the end of the video.")
+        if not cut.is_file():
+            return b""
         return cut.read_bytes()
 
 

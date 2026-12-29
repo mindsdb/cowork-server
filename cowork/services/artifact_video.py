@@ -27,6 +27,7 @@ from typing import NamedTuple
 #: Content-Type. Spelled out rather than guessed, as DOCUMENT_CONTENT_TYPES is.
 VIDEO_MEDIA_TYPES = {
     ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
     ".webm": "video/webm",
 }
 #: The sidecar's name is the video's stem plus this.
@@ -99,6 +100,11 @@ class Variant(NamedTuple):
 class Sidecar(NamedTuple):
     scenes: list[Scene]
     variants: list[Variant]
+    # What the video is, when the sidecar says: frames per second, size and length.
+    fps: float | None = None
+    width: int | None = None
+    height: int | None = None
+    duration: float | None = None
 
 
 EMPTY_SIDECAR = Sidecar([], [])
@@ -220,7 +226,24 @@ def parse_sidecar(data: bytes) -> Sidecar:
         return EMPTY_SIDECAR
     if not isinstance(value, dict):
         return EMPTY_SIDECAR
-    return Sidecar(_parse_scenes(value.get("scenes")), _parse_variants(value.get("variants")))
+    size = value.get("size") if isinstance(value.get("size"), dict) else {}
+    return Sidecar(
+        _parse_scenes(value.get("scenes")), _parse_variants(value.get("variants")),
+        fps=_positive(value.get("fps")), width=_pixels(size.get("width")), height=_pixels(size.get("height")),
+        duration=_positive(value.get("duration")),
+    )
+
+
+def _positive(value: object) -> float | None:
+    try:
+        seconds = _seconds(value, "value")
+    except TimeAnchorRefused:
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _pixels(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 16384 else None
 
 
 def parse_sidecar_scenes(data: bytes) -> list[Scene]:

@@ -51,21 +51,18 @@ _SIGNATURES: dict[str, tuple[bytes, ...]] = {
 VIDEO_REFERENCE_PURPOSE = "video_reference"
 
 #: Video and audio, taken only for VIDEO_REFERENCE_PURPOSE, and only when the
-#: leading bytes are that container's.
-_MEDIA_EXTENSIONS = frozenset({"mp4", "m4v", "mov", "webm", "mp3", "wav", "m4a", "aac", "ogg"})
+#: leading bytes are that container's: the reference formats of
+#: video_generation.REFERENCE_MEDIA_TYPES.
+_MEDIA_EXTENSIONS = frozenset({"mp4", "m4v", "mov", "mp3", "wav", "m4a", "ogg"})
 
 
 def _media_signature(ext: str, head: bytes) -> bool:
     if ext in ("mp4", "m4v", "mov", "m4a"):
         return head[4:8] == b"ftyp"
-    if ext == "webm":
-        return head.startswith(b"\x1a\x45\xdf\xa3")
     if ext == "mp3":
         return head.startswith(b"ID3") or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
     if ext == "wav":
         return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
-    if ext == "aac":
-        return head[:2] in (b"\xff\xf1", b"\xff\xf9")
     if ext == "ogg":
         return head.startswith(b"OggS")
     return False
