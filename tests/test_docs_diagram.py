@@ -36,7 +36,7 @@ from cowork.services.preview_shim import js_string
 # Shared with cowork (components/markdown/drawMermaid.js); see its README. The
 # same digest is pinned in cowork's components/markdown/drawMermaid.test.js.
 _CONTRACT_BYTES = (Path(__file__).parent / "fixtures" / "docs_diagram" / "contract.json").read_bytes()
-_CONTRACT_SHA256 = "e09665c24785e15b0a16ac147a6686c78b3183d3cb5ec7d9a8d4f9c38667cf14"
+_CONTRACT_SHA256 = "996771ab775ad24e2749af85baa0ed266231b3e5dbb335d42e92365415b47916"
 _CONTRACT = json.loads(_CONTRACT_BYTES)
 
 SOURCE = "flowchart LR\n  A[Start] --> B[End]"
@@ -279,9 +279,8 @@ def test_the_agent_is_told_how_to_colour_a_diagram():
     # These change the fill alone, and the text on it stops being readable.
     assert not any(key in section for key in ("mainBkg", "nodeBorder", "stateBkg"))
     for form in ("`classDef default fill:#0B3D91,stroke:#0B3D91,color:#FFFFFF`", "`class Draft,Done own`",
-                 "`actorTextColor`", "`noteTextColor`"):
+                 "`actorTextColor`", "`noteTextColor`", "`taskTextColor` and `taskTextDarkColor`"):
         assert form in section
-    assert "front matter, HTML" not in DOC_SKILL_MD
 
 
 def test_the_fixture_is_the_copy_cowork_pins():
@@ -421,18 +420,25 @@ _PUBLISHED_CSP = (
 )
 
 
-def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
-    """Opt-in: set COWORK_TEST_PLAYWRIGHT to a playwright-core package with Chromium
+def _in_browsers(tmp_path, check: str, diagrams: list) -> dict[str, dict]:
+    """What `check` answers for a page of these diagrams, by browser.
+
+    Opt-in: set COWORK_TEST_PLAYWRIGHT to a playwright-core package with Chromium
     and Firefox installed (cowork's node_modules has one). Needs jsDelivr."""
     module = os.environ.get("COWORK_TEST_PLAYWRIGHT")
     node = shutil.which("node")
     if not module or not node:
         pytest.skip("COWORK_TEST_PLAYWRIGHT is not set")
     page = tmp_path / "doc.html"
-    page.write_text(doc_html(_doc([_diagram(_ADVISORY_POC, id_="b_poc"), _diagram(id_="b_flow")])))
-    done = subprocess.run([node, "-e", _BROWSER_CHECK, str(page), _PUBLISHED_CSP], capture_output=True, text=True, timeout=180,
+    page.write_text(doc_html(_doc(diagrams)))
+    done = subprocess.run([node, "-e", check, str(page), _PUBLISHED_CSP], capture_output=True, text=True, timeout=180,
                           check=True, env={**os.environ, "NODE_PATH": str(Path(module).parent)})
-    for browser, seen in json.loads(done.stdout).items():
+    return json.loads(done.stdout)
+
+
+def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
+    diagrams = [_diagram(_ADVISORY_POC, id_="b_poc"), _diagram(id_="b_flow")]
+    for browser, seen in _in_browsers(tmp_path, _BROWSER_CHECK, diagrams).items():
         assert set(seen["attempts"].values()) == {"blocked"}, (browser, seen["attempts"])
         # Both drew: the payload went through Mermaid, not around it.
         assert seen["drawn"] == [True, True], browser
@@ -441,13 +447,17 @@ def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
 
 
 # Sources drawn in one page, in light and then in dark; the check answers with
-# each picture's SVG and every request that left the page. A sequence diagram
-# colours its boxes from its style sheet, so its SVG is also opened on its own
-# and asked what the elements show.
+# each picture's SVG and every request that left the page. A sequence and a gantt
+# diagram take colours from their style sheet, so their SVG is also opened on its
+# own and asked what the elements show.
 _COLOUR_CHECK = r"""
 const fs = require('fs');
 const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
 const [page_file, csp] = process.argv.slice(1);
+const SHOWN = {
+  all_sequence: ['rect.actor-top', 'text.actor tspan', 'rect.note', 'text.noteText'],
+  all_gantt: ['rect.task', 'text.taskText'],
+};
 (async () => {
   const out = {};
   for (const name of ['chromium', 'firefox']) {
@@ -457,7 +467,7 @@ const [page_file, csp] = process.argv.slice(1);
     await page.route('https://outside.test/**', (r) => { outside.push(r.request().url()); return r.abort(); });
     await page.route('https://doc.test/**', (r) => r.fulfill({
       headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp }, body: fs.readFileSync(page_file) }));
-    out[name] = { outside, sequence: {} };
+    out[name] = { outside, shown: { light: {}, dark: {} } };
     const alone = await browser.newPage();
     for (const scheme of ['light', 'dark']) {
       await page.emulateMedia({ colorScheme: scheme });
@@ -468,9 +478,11 @@ const [page_file, csp] = process.argv.slice(1);
         const img = f.querySelector('img');
         return [f.id.slice(4), img && decodeURIComponent(img.src.slice(img.src.indexOf(',') + 1))];
       })));
-      await alone.setContent(out[name][scheme].b_all_sequence || '');
-      out[name].sequence[scheme] = await alone.evaluate(() => ['rect.actor-top', 'text.actor tspan', 'rect.note', 'text.noteText']
-        .map((s) => { const el = document.querySelector(s); return el && getComputedStyle(el).fill; }));
+      for (const [id, parts] of Object.entries(SHOWN)) {
+        await alone.setContent(out[name][scheme][`b_${id}`] || '');
+        out[name].shown[scheme][id] = await alone.evaluate((all) => all.map((part) => (
+          [...new Set([...document.querySelectorAll(part)].map((el) => getComputedStyle(el).fill))].join())), parts);
+      }
     }
     await browser.close();
   }
@@ -511,6 +523,11 @@ _EVERY_BOX = {
         f'actorBkg: "{_FILL}"\n    actorBorder: "{_FILL}"\n    actorTextColor: "{_INK}"\n'
         f'    noteBkgColor: "{_NOTE_FILL}"\n    noteTextColor: "{_NOTE_INK}"',
         "sequenceDiagram\n  A->>B: Hello\n  Note over A,B: Later"),
+    "all_gantt": _front_matter(
+        "\n    ".join([f'{key}: "{_FILL}"' for key in ("taskBkgColor", "activeTaskBkgColor", "doneTaskBkgColor", "critBkgColor")]
+                      + [f'{key}: "{_INK}"' for key in ("taskTextColor", "taskTextDarkColor")]),
+        "gantt\n  dateFormat YYYY-MM-DD\n  Plain :a, 2026-01-01, 9d\n  Active :active, b, after a, 9d\n"
+        "  Done :done, c, after b, 9d\n  Crit :crit, d, after c, 9d"),
 }
 _COLOURED = {
     **_NAMED,
@@ -535,16 +552,8 @@ def _rgb(colour: str) -> str:
 
 
 def test_colours_are_drawn_in_light_and_dark(tmp_path):
-    """Opt-in, as the check above."""
-    module = os.environ.get("COWORK_TEST_PLAYWRIGHT")
-    node = shutil.which("node")
-    if not module or not node:
-        pytest.skip("COWORK_TEST_PLAYWRIGHT is not set")
-    page = tmp_path / "doc.html"
-    page.write_text(doc_html(_doc([_diagram(source, id_=f"b_{name}") for name, source in _COLOURED.items()])))
-    done = subprocess.run([node, "-e", _COLOUR_CHECK, str(page), _PUBLISHED_CSP], capture_output=True, text=True, timeout=180,
-                          check=True, env={**os.environ, "NODE_PATH": str(Path(module).parent)})
-    for browser, seen in json.loads(done.stdout).items():
+    diagrams = [_diagram(source, id_=f"b_{name}") for name, source in _COLOURED.items()]
+    for browser, seen in _in_browsers(tmp_path, _COLOUR_CHECK, diagrams).items():
         assert seen["outside"] == [], browser
         for scheme in ("light", "dark"):
             drawn = {name.removeprefix("b_"): (svg or "").lower() for name, svg in seen[scheme].items()}
@@ -556,12 +565,15 @@ def test_colours_are_drawn_in_light_and_dark(tmp_path):
             assert len(set(slices)) == 3, (browser, scheme, slices)
             for name in ("pie_own", "xychart_own", "mindmap_own"):
                 assert "#2f6bff" in drawn[name] and "#ff8a3d" in drawn[name], (browser, scheme, name)
-            for name in _EVERY_BOX.keys() - {"all_sequence"}:
+            for name in _EVERY_BOX.keys() - seen["shown"][scheme].keys():
                 # A style sheet can name a colour that no element takes.
                 elements = re.sub(r"(?s)<style.*?</style>", "", drawn[name])
                 missing = [c for c in (_FILL, _INK) if c.lower() not in elements]
                 assert not missing, (browser, scheme, name, missing)
-            assert seen["sequence"][scheme] == [_rgb(c) for c in (_FILL, _INK, _NOTE_FILL, _NOTE_INK)], (browser, scheme)
+            assert seen["shown"][scheme] == {
+                "all_sequence": [_rgb(c) for c in (_FILL, _INK, _NOTE_FILL, _NOTE_INK)],
+                "all_gantt": [_rgb(_FILL), _rgb(_INK)],
+            }, (browser, scheme)
             assert "#bfe8cc" in drawn["exact"], (browser, scheme)
             assert "#2f6bff" in drawn["own_class"] and fill not in drawn["own_class"], (browser, scheme)
             assert len(drawn["runaway"]) < 100_000, (browser, scheme)

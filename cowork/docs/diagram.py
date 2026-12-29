@@ -19,9 +19,9 @@ from cowork.services.preview_shim import js_string
 MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js"
 MERMAID_INTEGRITY = "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2"
 
-# Mermaid's settings; `secure` is Mermaid's own list, then what an `init` in the
-# source could restyle, then a number Mermaid loops up to while it draws. The
-# list holds at every depth, so inside `themeVariables` too. `gantt` is sized for
+# Mermaid's settings; `secure` is Mermaid's own list, then a number Mermaid loops
+# up to while it draws, then what an `init` in the source could restyle. The list
+# holds at every depth, so inside `themeVariables` too. `gantt` is sized for
 # the doc's column: at Mermaid's own settings its text is too small there, and its
 # dates run into each other.
 CONFIG: dict[str, Any] = {
@@ -35,7 +35,7 @@ CONFIG: dict[str, Any] = {
     "maxTextSize": 20000,
     "suppressErrorRendering": True,
     "secure": ["secure", "securityLevel", "startOnLoad", "maxTextSize", "suppressErrorRendering", "maxEdges",
-               "theme", "themeCSS", "fontFamily", "htmlLabels", "flowchart", "THEME_COLOR_LIMIT"],
+               "THEME_COLOR_LIMIT", "theme", "themeCSS", "fontFamily", "htmlLabels", "flowchart"],
 }
 
 
