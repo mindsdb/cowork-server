@@ -109,6 +109,9 @@ MAX_TEAMS_PER_RULE = 100
 # take: they answer 400 for a longer one.
 MAX_ARTIFACT_ID_CHARS = 512
 
+# The most artifacts one check-batch call asks MindsHub about.
+MAX_ARTIFACTS_PER_CHECK = 200
+
 
 def mindshub_artifact_id(key: str) -> str:
     """``key`` as MindsHub's artifact-access routes read an artifact id:
