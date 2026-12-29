@@ -704,10 +704,8 @@ _LABEL_DOT = re.compile("[.\u3002\uff0e\uff61]")
 _LABEL_MAX = 63
 
 
-def _any_label(label: str) -> str:
-    """The glob that stands for ``label`` when it cannot be converted, so the
-    rule holds more hosts, never fewer."""
-    return "**" if "**" in label else "*"
+#: The glob for a label that cannot be converted: the rule holds more hosts, never fewer.
+_ANY_LABEL = "*"
 
 
 def _ascii_label(label: str) -> str:
@@ -715,11 +713,11 @@ def _ascii_label(label: str) -> str:
     if label.isascii():
         return label
     if _NOT_IN_A_LABEL & set(label):
-        return _any_label(label)
+        return _ANY_LABEL
     try:
         return httpx.URL(f"https://{label}").raw_host.decode("ascii")
     except (httpx.InvalidURL, UnicodeError):
-        return _any_label(label)
+        return _ANY_LABEL
 
 
 def _unicode_label(label: str) -> str:
@@ -727,7 +725,7 @@ def _unicode_label(label: str) -> str:
     if not label.startswith("xn--"):
         return label
     if _NOT_IN_A_LABEL & set(label):
-        return _any_label(label)
+        return _ANY_LABEL
     if len(label) > _LABEL_MAX:
         return label
     try:
@@ -772,21 +770,30 @@ def _short_ip(host: str) -> str:
         return host
 
 
-def _rule_spellings(rule: HttpWriteRule) -> list[HttpWriteRule]:
-    """``rule`` as the operator wrote it, then its other spellings: composed
-    Unicode, the host in each form, and each of those decoded.
+def _decoded(text: str) -> str:
+    """``text`` unescaped and composed, with ``%3F`` and ``%23`` left escaped:
+    anton cuts a URL at a ``?`` or ``#``."""
+    return unicodedata.normalize("NFC", unquote(re.sub("%(?=3[Ff]|23)", "%25", text)))
 
-    A spelling may only add what is held. A rule whose host part holds ``**``
-    can reach into the path there, so its host is not rewritten.
+
+def _rule_spellings(rule: HttpWriteRule) -> list[HttpWriteRule]:
+    """``rule`` as the operator wrote it, then its other spellings: the
+    host in each form, and each of those decoded and in composed Unicode.
+
+    A spelling may only add what is held. ``**`` in the host part can reach
+    into the path, so there only the text before it is rewritten.
     """
-    composed = unicodedata.normalize("NFC", rule.url_glob)
-    globs = [rule.url_glob, composed]
-    scheme, separator, rest = composed.partition("://")
-    authority, slash, path = rest.partition("/")
-    if separator and "**" not in authority:
-        globs += [scheme + separator + _authority_in_form(authority, form) + slash + path for form in _HOST_FORMS]
+    globs = [rule.url_glob]
+    scheme, separator, rest = rule.url_glob.partition("://")
+    if separator:
+        authority = re.split(r"/|\*\*", rest, maxsplit=1)[0]
+        after = rest[len(authority):]
+        dot = "." if after.startswith("**") and authority.endswith(".") else ""
+        globs += [scheme + separator + _authority_in_form(authority, form) + dot + after for form in _HOST_FORMS]
+    # An escaped ``*`` is one character, not a wildcard.
+    globs += [_decoded(re.sub("%2[Aa]", "?", glob)) for glob in globs]
     # A rule cannot hold a space, so a decoded one matches as any character.
-    globs += [re.sub(r"\s", "?", unquote(glob)) for glob in globs]
+    globs = [re.sub(r"\s", "?", glob) for glob in globs]
     return [HttpWriteRule(method=rule.method, url_glob=glob) for glob in dict.fromkeys(globs)]
 
 
@@ -808,7 +815,7 @@ def _url_spellings(step: _Step) -> list[str]:
     and as written, with and without a trailing slash, under every spelling of
     the authority. anton matches the text it is given."""
     written = _written_path(step.url)
-    paths = {written, unquote(written)}
+    paths = {written, _decoded(written)}
     paths |= {path.rstrip("/") if path.endswith("/") else path + "/" for path in paths}
     return [step.url_text, *(authority + path for authority in _authorities(step.url) for path in paths)]
 

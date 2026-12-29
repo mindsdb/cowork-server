@@ -740,6 +740,8 @@ class TestAWriteApprovalRuleHoldsATestStep:
         ("https://api.example.com:0443/**", "https://api.example.com:0443/v1/orders"),
         ("https://api.example.com:/**", "https://api.example.com:/v1/orders"),
         ("https://api.example.com/cafe\u0301", "https://api.example.com/cafe\u0301"),
+        ("https://api.example.com/e\u0301?", "https://api.example.com/e\u0301\u0323"),
+        ("https://[2606:4700:0:0:0:0:0:*]/**", "https://[2606:4700:0:0:0:0:0:1111]/v1/orders"),
     ])
     async def test_what_anton_holds_as_written_is_refused(self, monkeypatch, personal_deployment, rule, url):
         assert self._held(f"POST {rule}", "POST", url) is True
@@ -757,6 +759,17 @@ class TestAWriteApprovalRuleHoldsATestStep:
         ("https://\uff41\uff50\uff49.example.com/**", "https://api.example.com/v1/orders"),
         ("**example.com./v1/orders", "https://api.example.com/v1/orders"),
         ("https://api.example.com/cafe\u0301", "https://api.example.com/caf\u00e9"),
+        ("https://api.example.com/caf\u00e9", "https://api.example.com/cafe\u0301"),
+        ("https://api.example.com/caf\u00e9", "https://api.example.com/cafe%CC%81"),
+        ("https://api.example.com/v1/values/*:append", "https://api.example.com/v1/values/Sheet1%23x%3Aappend"),
+        ("https://api.example.com/v1/@me/*/send", "https://api.example.com/v1/%40me/a%3Fb/send"),
+        ("https://api.example.com/v1/%40me/a%3fb", "https://api.example.com/v1/@me/a%3Fb"),
+        ("https://api.example.com/files/%2A", "https://api.example.com./files/*"),
+        ("https://\uff41\uff50\uff49.example.com**orders", "https://api.example.com/v1/orders"),
+        ("https://b\u00fccher.xn--mnchen-3ya.example**orders", "https://b\u00fccher.m\u00fcnchen.example/v1/orders"),
+        ("https://api.BU\u0308cher.example**orders", "https://api.b\u00fccher.example/v1/orders"),
+        ("https://api.example.com:0443**orders", "https://api.example.com/v1/orders"),
+        ("https://[2606:4700:0:0:0:0:0:1111]**orders", "https://[2606:4700::1111]/v1/orders"),
         ("https://api.example.com/my???orders", "https://api.example.com./my%20orders"),
     ])
     async def test_a_held_url_written_another_way_is_refused(self, monkeypatch, personal_deployment, rule, url):
@@ -773,8 +786,13 @@ class TestAWriteApprovalRuleHoldsATestStep:
         assert api.requests == []
 
     @pytest.mark.asyncio
-    async def test_a_double_star_host_is_not_cut_down_to_the_text_after_an_at_sign(self, monkeypatch, personal_deployment):
-        hold(monkeypatch, "POST https://other.example.com**@api.example.com/v1/orders")
+    @pytest.mark.parametrize("rule", [
+        "https://other.example.com**@api.example.com/v1/orders", "https://api.exam.**/v1/orders",
+        "https://api.example.com/v1/%2A", "https://xn--ab-1ca.example/**",
+    ], ids=["at sign after a double star", "dot before a double star", "escaped star", "label with a space"])
+    async def test_a_rule_for_another_address_holds_nothing_here(self, monkeypatch, personal_deployment, rule):
+        """Another spelling of a rule must not reach what its writer never named."""
+        hold(monkeypatch, f"POST {rule}")
         outcome, _api = await run(with_url("https://api.example.com/v1/orders"))
         assert outcome.preview is not None
 
