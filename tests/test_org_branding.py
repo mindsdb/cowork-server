@@ -1275,19 +1275,6 @@ def test_up_to_256_allowed_styles_whatever_the_catalogs_size():
     assert _validate({"allowed_styles": [f"style-{n}" for n in range(256)]}) == 200
 
 
-def test_without_antons_catalog_only_the_shape_is_checked(org, monkeypatch):
-    monkeypatch.setattr(org_branding, "style_catalog", lambda: None)
-    _put(org, ADMIN, house_style="s7", allowed_styles=[f"s{n}" for n in range(200)])
-    assert org.auth.calls[-1][0] == "PATCH"
-
-
-def test_the_catalog_import_is_guarded():
-    """An anton without anton.core.artifacts.styles answers None, never an
-    ImportError, so this server runs on today's anton."""
-    catalog = org_branding.style_catalog()
-    assert catalog is None or callable(catalog.is_slug)
-
-
 def _patches(org) -> list:
     return [call for call in org.auth.calls if call[0] == "PATCH"]
 

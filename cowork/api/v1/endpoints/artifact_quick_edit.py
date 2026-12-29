@@ -70,6 +70,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
+from anton.core.artifacts.internal_files import PRESENTATION_PROGRAM_FILENAME
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -343,12 +344,7 @@ def _capture_for_undo(anton: AntonQuickEdit, folder: Path, kind: str, source_pat
         except Exception:
             logger.warning("Could not list the artifact's files for the quick edit's undo", exc_info=True)
             return None
-    try:
-        from anton.core.artifacts.internal_files import PRESENTATION_PROGRAM_FILENAME
-
-        paths.append(PRESENTATION_PROGRAM_FILENAME)
-    except ImportError:
-        pass
+    paths.append(PRESENTATION_PROGRAM_FILENAME)
     return artifact_quick_edits.capture(folder, paths)
 
 
