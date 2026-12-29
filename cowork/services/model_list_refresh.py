@@ -33,6 +33,7 @@ from cowork.services.providers import (
     persist_enabled_model_map,
     persist_decision_model_map,
     persist_image_model_map,
+    persist_video_model_map,
     persist_member_restrictions,
     persist_org_model_availability,
     persist_role_defaults_map,
@@ -105,6 +106,7 @@ def persist_catalog_maps(
                 carried=carried_router_ids(prior, listing),
             )
             persist_image_model_map(raw, scope, prior.minds_image_model_enabled, listing)
+            persist_video_model_map(raw, scope, prior.minds_video_model_enabled, listing)
             persist_decision_model_map(raw, scope, prior.minds_decision_model_enabled, listing)
             persist_member_restrictions(raw, scope, prior=prior, listing=listing)
         persist_zdr_blocked(

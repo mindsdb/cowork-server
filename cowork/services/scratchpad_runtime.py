@@ -33,6 +33,10 @@ MAX_PADS = int(os.environ.get("ANTON_SERVER_MAX_PADS", "5"))
 # passes when anton sets it). Laid in through the workspace overlay, which the
 # sandbox judges by its own rule, both reach the pad.
 IMAGE_MODEL_ENV_NAMES = ("ANTON_IMAGE_MODEL", "ANTON_SCRATCHPAD_IMAGE_MODEL")
+# The video model and profile (ENG-6075) reach the pad the same way:
+# UserSettings.video_agent_env names the variables (ANTON_VIDEO_MODEL,
+# ANTON_SCRATCHPAD_VIDEO_MODEL, ANTON_VIDEO_DURATION, _RATIO, _RESOLUTION and
+# _MODERATION).
 
 
 # Keyed by resolved workspace, then by pad name. An artifact's slug names its
@@ -136,6 +140,18 @@ def _resolve_coding(
     return provider, model, api_key, base_url
 
 
+def _resolve_video_env(settings=None) -> dict[str, str]:
+    """The variables a pad's video helper reads its model and profile from;
+    empty where there is no video model (UserSettings.video_agent_env). Under
+    zero data retention MindsHub lists the video models as blocked, so none
+    resolves."""
+    from cowork.common.settings.user_settings import get_user_settings
+
+    us = settings if settings is not None else get_user_settings()
+    video_env = getattr(us, "video_agent_env", None)
+    return dict(video_env()) if callable(video_env) else {}
+
+
 def _resolve_image_model(settings=None) -> str:
     """The image model a pad's helper draws with: resolved, like the coding
     model above, so a pin MindsHub no longer serves or the wallet cannot pay for
@@ -152,6 +168,7 @@ class _PadSettings(NamedTuple):
 
     coding: tuple[str, str, str, str]  # provider, model, api key, base URL
     image_model: str
+    video_env: dict[str, str] = {}
 
 
 def _resolve_pad_settings() -> _PadSettings:
@@ -162,25 +179,31 @@ def _resolve_pad_settings() -> _PadSettings:
     coding = _resolve_coding(
         coding_provider="", coding_model="", coding_api_key="", coding_base_url="", settings=us,
     )
-    return _PadSettings(coding, _resolve_image_model(us))
+    return _PadSettings(coding, _resolve_image_model(us), _resolve_video_env(us))
 
 
-def _image_model_kwargs(runtime_cls, image_model: str) -> dict:
-    """How to hand ``image_model`` to anton's LocalScratchpadRuntime, or {}.
+def _image_model_kwargs(runtime_cls, image_model: str, video_env: dict[str, str] | None = None) -> dict:
+    """How to hand ``image_model`` (and the video variables) to anton's
+    LocalScratchpadRuntime, or {}.
 
     Its own ``image_model`` keyword when the installed anton takes one, which
     then sets the pad's variable itself. Otherwise the workspace overlay, which
-    lays the variables into the pad's environment. Neither on an anton that
-    takes neither: passing an unknown keyword would fail every pad.
+    lays the variables into the pad's environment. The video variables have no
+    keyword of their own: the overlay only. Neither on an anton that takes
+    neither: passing an unknown keyword would fail every pad.
     """
-    if not image_model:
-        return {}
     params = inspect.signature(runtime_cls).parameters
-    if "image_model" in params:
-        return {"image_model": image_model}
-    if "workspace_env_overlay" in params:
-        return {"workspace_env_overlay": dict.fromkeys(IMAGE_MODEL_ENV_NAMES, image_model)}
-    return {}
+    kwargs: dict = {}
+    overlay: dict[str, str] = {}
+    if image_model:
+        if "image_model" in params:
+            kwargs["image_model"] = image_model
+        else:
+            overlay.update(dict.fromkeys(IMAGE_MODEL_ENV_NAMES, image_model))
+    overlay.update(video_env or {})
+    if overlay and "workspace_env_overlay" in params:
+        kwargs["workspace_env_overlay"] = overlay
+    return kwargs
 
 
 def _make_runtime(
@@ -194,6 +217,7 @@ def _make_runtime(
     cell_sandbox: CellSandbox | None = None,
     image_model: str = "",
     seatbelt_sandbox: SeatbeltSandbox | None = None,
+    video_env: dict[str, str] | None = None,
 ):
     refuse_a_missing_policy(cell_sandbox, site="a backend pool's scratchpad")
     from anton.core.backends.local import LocalScratchpadRuntime
@@ -207,7 +231,7 @@ def _make_runtime(
         workspace_path=workspace,
         # Both passed only when set, so with the sandbox off and no image model
         # the call is today's.
-        **_image_model_kwargs(LocalScratchpadRuntime, image_model),
+        **_image_model_kwargs(LocalScratchpadRuntime, image_model, video_env),
         **({} if cell_sandbox is None else {"cell_sandbox": cell_sandbox}),
         **({} if seatbelt_sandbox is None else {"seatbelt_sandbox": seatbelt_sandbox}),
     )
@@ -259,6 +283,7 @@ def get_or_create(
                 coding_base_url=coding_base_url,
             ),
             _resolve_image_model(),
+            _resolve_video_env(),
         )
     provider, model, api_key, base_url = pad_settings.coding
     pad = _make_runtime(
@@ -271,6 +296,7 @@ def get_or_create(
         cell_sandbox=cell_sandbox,
         image_model=pad_settings.image_model,
         seatbelt_sandbox=seatbelt_sandbox,
+        video_env=pad_settings.video_env,
     )
     pads[name] = _CachedPad(pad, cell_sandbox, seatbelt_sandbox)
     return pad

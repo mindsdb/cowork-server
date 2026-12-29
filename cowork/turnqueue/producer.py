@@ -321,6 +321,15 @@ def turn_zdr_blocked(user_settings, org_id: str | None = None) -> frozenset[str]
     return blocked
 
 
+def _video_zdr_off(org_id: str | None) -> bool:
+    """Whether the org's last zero data retention answer, read recently in
+    this process, is off: a turn hands the pod a video model only then."""
+    from cowork.services.mindshub_teams import recent_org_zdr_state
+    from cowork.services.mindshub_zdr import LAST_ZDR_ANSWER_MAX_AGE_S
+
+    return bool(org_id) and recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S) is ZdrState.OFF
+
+
 def turn_coding_model(
     user_settings, org_id: str | None = None, blocked: frozenset[str] | None = None,
 ) -> str | None:
@@ -1813,6 +1822,11 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     image_model = getattr(user_settings, "image_model_for_agent", None)
     if image_model and "image_model" not in llm_block:
         llm_block = {**llm_block, "image_model": image_model}
+    # The video model and its profile (ENG-6075), only while the org's last
+    # zero data retention answer is off: video models are not covered by it.
+    video_model = getattr(user_settings, "video_model_for_agent", None)
+    if video_model and "video_model" not in llm_block and _video_zdr_off(org_id):
+        llm_block = {**llm_block, "video_model": video_model, "video_profile": user_settings.video_profile()}
 
     # anton fetches connector tokens with the connector key when the turn has
     # an MCP connection, else with the turn key llm_block already carries. The

@@ -254,6 +254,16 @@ def _overlay_user_settings(anton_settings, user, *, zdr: ZdrState = ZdrState.OFF
     # None where no image model can be served, so anton offers no image tool
     # (UserSettings.image_model_for_agent).
     values.append(("image_model", getattr(user, "image_model_for_agent", None)))
+    # The video model and its profile (ENG-6075), the same way. Video models are
+    # not covered by zero data retention, so none goes while ZDR is on or
+    # unknown; the profile goes only with a model.
+    video_model = getattr(user, "video_model_for_agent", None) if zdr is ZdrState.OFF else None
+    if video_model is not None:
+        values.append(("video_model", video_model))
+        values.extend(
+            (attr, getattr(user, attr, None))
+            for attr in ("video_duration", "video_ratio", "video_resolution", "video_moderation")
+        )
     for attr, db_val in values:
         if db_val is None:
             continue

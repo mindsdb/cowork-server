@@ -54,6 +54,7 @@ from cowork.services.artifact_permissions import (
 )
 from cowork.services import artifact_bundle
 from cowork.services import artifact_files
+from cowork.services import artifact_video
 from cowork.services import pdf_viewer
 from cowork.services.artifact_autopublish import (
     LIVE_PUBLISH_LOCK_TTL_S,
@@ -330,6 +331,8 @@ def _draft_stream(
     *,
     scope: TenantScope,
     extra_headers: dict[str, str] | None = None,
+    offset: int = 0,
+    status_code: int = 200,
 ):
     """Stream at most *size* bytes from the pinned descriptor and close every
     held handle, reading and closing on the file store's threads in *scope*
@@ -341,14 +344,60 @@ def _draft_stream(
     transfer sends exactly what the descriptor yields. *size* (the ``fstat``
     size at authorization) still bounds the body, so a file that keeps growing
     cannot keep the response open.
+
+    *offset* starts the read further in, for a byte range (``_video_range``).
     """
     return PinnedStreamingResponse(
-        read_bounded(fd, size),
+        _read_from(fd, offset, size),
         resources=resources,
         scope=scope,
         media_type=media_type,
+        status_code=status_code,
         headers={**_DRAFT_RESPONSE_HEADERS, **(extra_headers or {})},
     )
+
+
+def _read_from(fd: int, offset: int, size: int):
+    """``read_bounded`` from *offset*; the seek runs with the first read, on
+    the file store's threads."""
+    if offset:
+        os.lseek(fd, offset, os.SEEK_SET)
+    yield from read_bounded(fd, size)
+
+
+def _video_range(http_range: str, if_range: str, size: int) -> tuple[int, int] | None:
+    """The one byte range ``(start, end)`` (end exclusive) a video request
+    asks for, or None to send the whole file.
+
+    The whole file goes out for no Range header, for an ``If-Range`` (a draft
+    has no validator to compare it with) and for several ranges (a player asks
+    for one). Parsed as Starlette's FileResponse parses it, which the API's
+    other file routes answer with: a malformed header is a 400 and a range
+    that starts past the end is a 416 naming the size.
+    """
+    from starlette.responses import FileResponse, MalformedRangeHeader, RangeNotSatisfiable
+
+    if not http_range or if_range:
+        return None
+    try:
+        ranges = FileResponse._parse_range_header(http_range, size)
+    except MalformedRangeHeader as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=exc.content) from exc
+    except RangeNotSatisfiable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+            detail="Requested range not satisfiable",
+            headers={"Content-Range": f"bytes */{size}"},
+        ) from exc
+    return ranges[0] if len(ranges) == 1 else None
+
+
+def _video_accepts_ranges() -> bool:
+    """No ranges while content safety checks are required: those check whole
+    files only (PinnedStreamingResponse refuses a 206 then)."""
+    from cowork.services.content_safety import ContentSafetySettings
+
+    return not ContentSafetySettings().required
 
 
 def _draft_selectors(project_ref: str, artifact_id: str) -> tuple[str, str]:
@@ -429,6 +478,8 @@ def _draft_file_response(
     cors: bool = False,
     dest: str = "",
     refuse_service_files: bool = False,
+    http_range: str = "",
+    if_range: str = "",
 ):
     """Check ``rel_path`` against the artifact the lookup found
     (``_draft_file_parts``), then open the draft file there and answer with it.
@@ -447,6 +498,11 @@ def _draft_file_response(
     bundled pdf.js viewer (pdf_viewer/), and a navigation to a PDF (``dest``)
     gets the viewer page instead of the bytes. ``cors`` lets the desktop frame
     (opaque origin) read the viewer's files and the PDF.
+
+    Videos (``.mp4``, ``.webm``, ENG-6072) answer ``http_range`` (the request's
+    Range header) with ``206`` and ``Content-Range``, so a player seeks without
+    downloading the whole file, and say ``Accept-Ranges: bytes``
+    (``_video_range``). Every other file streams whole, as before.
     """
     viewer = pdf_assets is not None
     name = pdf_viewer.asset_name(rel_path) if viewer else None
@@ -467,7 +523,7 @@ def _draft_file_response(
     # while COWORK_MULTI_FILE_ARTIFACTS is on (ENG-5509).
     if bundled and artifact_bundle.draft_path_refused(artifact.metadata, rel_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact file not found")
-    media_type = (
+    media_type = artifact_video.video_media_type(parts[-1]) or (
         artifact_bundle.media_type_for(parts[-1])
         if bundled
         else mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
@@ -502,6 +558,17 @@ def _draft_file_response(
             # A file that isn't a page, opened on its own (an SVG, a script),
             # runs nothing on this origin (ENG-5509).
             extra["Content-Security-Policy"] = "sandbox"
+        if artifact_video.is_video(parts[-1]) and _video_accepts_ranges():
+            size = file_stat.st_size
+            extra["Accept-Ranges"] = "bytes"
+            byte_range = _video_range(http_range, if_range, size)
+            if byte_range is not None:
+                start, end = byte_range
+                extra |= {"Content-Range": f"bytes {start}-{end - 1}/{size}", "Content-Length": str(end - start)}
+                return _draft_stream(
+                    resources, fd, end - start, media_type, scope=scope, extra_headers=extra,
+                    offset=start, status_code=status.HTTP_206_PARTIAL_CONTENT,
+                )
         return _draft_stream(resources, fd, file_stat.st_size, media_type, scope=scope, extra_headers=extra)
     except BaseException:
         resources.close()
@@ -2816,6 +2883,8 @@ async def serve_private_draft(
     scope: TenantScope = Depends(get_tenant_scope),
     download: Annotated[bool, Query()] = False,
     sec_fetch_dest: Annotated[str, Header()] = "",
+    range_header: Annotated[str, Header(alias="range")] = "",
+    if_range: Annotated[str, Header()] = "",
 ):
     """Authenticated draft preview with project/org containment and relative assets.
 
@@ -2846,6 +2915,9 @@ async def serve_private_draft(
     drafts, which is accepted. In org mode this route serves only the legacy
     srcdoc path, where nothing is replaced: it serves no viewer files and
     answers a PDF with its bytes, as before.
+
+    A video (``.mp4``, ``.webm``) answers its ``Range`` header with the bytes
+    asked for (``_draft_file_response``), so the viewer's player can seek.
     """
     project_selector, artifact_selector = _draft_selectors(project_ref, artifact_id)
     desktop = get_app_settings().tenancy_mode != "org"
@@ -2873,6 +2945,8 @@ async def serve_private_draft(
             pdf_assets=pdf_assets,
             cors=desktop,
             dest=sec_fetch_dest.strip().lower(),
+            http_range=range_header,
+            if_range=if_range,
         ),
     )
     return response

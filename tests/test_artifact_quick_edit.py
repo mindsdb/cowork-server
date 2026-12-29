@@ -2014,3 +2014,145 @@ async def test_a_zdr_orgs_minted_quick_edit_runs_on_a_model_zdr_allows(monkeypat
 
     assert mints[0]["coding_model"] == "kimi"
     assert mints[0]["zdr_blocked"] == {MINDS_FREE_MODEL}
+
+
+# ── time-scoped changes (ENG-6072) ───────────────────────────────────────
+
+
+def test_a_time_anchor_reaches_anton_as_a_scope_line_and_as_data(client, fake_anton, artifact, monkeypatch):
+    """No sidecar on a page: the times alone. The anchor goes to anton's
+    router and editor where they take ``anchor``, and done carries the scope."""
+    _folder, _metadata, artifact_id = artifact
+    got = {}
+
+    async def route_request(message, *, anchor=None, **_):
+        got["route"] = (message, anchor)
+        return RouteDecision("edit", 0.9)
+
+    async def run_quick_edit(folder, message, *, anchor=None, **_):
+        got["edit"] = (message, anchor)
+        return QuickEditResult("noop", [], "Nothing to change.")
+
+    api = replace(fake_anton.api(), route_request=route_request, run_quick_edit=run_quick_edit)
+    monkeypatch.setattr(quick_edit_service, "anton_quick_edit", lambda: api)
+    response = post(client, artifact_id, message="Slow the caption down", anchor={"kind": "time", "start": 12.4, "end": 15})
+
+    assert response.status_code == 200, response.text
+    anchor = {"kind": "time", "start": 12.4, "end": 15.0, "scenes": []}
+    assert got["route"] == ("At 0:12–0:15\nSlow the caption down", anchor)
+    assert got["edit"] == ("At 0:12–0:15\nSlow the caption down", anchor)
+    assert events_of(response.text)[-1][1]["scope"] == {
+        "anchor": {"kind": "time", "start": 12.4, "end": 15.0},
+        "scenes": [],
+        "line": "At 0:12–0:15",
+        "message": "At 0:12–0:15\nSlow the caption down",
+    }
+
+
+def test_an_anton_without_the_anchor_keyword_still_gets_the_scope_line(client, fake_anton, artifact, monkeypatch):
+    _folder, _metadata, artifact_id = artifact
+
+    async def edit(folder, checker, on_progress):
+        return QuickEditResult("noop", [], "Nothing to change.")
+
+    fake_anton.edit = edit
+    # As anton_quick_edit finds it: a router whose signature has no `anchor`.
+    api = replace(fake_anton.api(), route_extras=quick_edit_service.ROUTE_EXTRAS - {"anchor"})
+    monkeypatch.setattr(quick_edit_service, "anton_quick_edit", lambda: api)
+    response = post(client, artifact_id, message="Brighter", anchor={"kind": "time", "start": 3})
+
+    assert response.status_code == 200, response.text
+    assert fake_anton.route_calls[0]["message"] == "At 0:03\nBrighter"
+    assert fake_anton.edit_calls[0]["message"] == "At 0:03\nBrighter"
+
+
+def test_without_an_anchor_nothing_changes(client, fake_anton, artifact):
+    _folder, _metadata, artifact_id = artifact
+
+    async def edit(folder, checker, on_progress):
+        return QuickEditResult("noop", [], "Nothing to change.")
+
+    fake_anton.edit = edit
+    response = post(client, artifact_id, message="Brighter")
+    assert fake_anton.route_calls[0]["message"] == "Brighter"
+    assert "scope" not in events_of(response.text)[-1][1]
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        {"kind": "time", "start": -1},
+        {"kind": "time", "start": 8, "end": 2},
+        {"kind": "time"},
+        {"kind": "region", "start": 1},
+        {"kind": "time", "start": "soon"},
+    ],
+)
+def test_a_bad_anchor_is_a_422_before_anything_runs(client, fake_anton, artifact, anchor):
+    _folder, _metadata, artifact_id = artifact
+    response = post(client, artifact_id, anchor=anchor)
+    assert response.status_code == 422
+    assert fake_anton.route_calls == [] and fake_anton.edit_calls == []
+    assert not quick_edit_service.quick_edit_locks._held
+
+
+def test_the_scope_line_and_the_message_share_the_cap(client, fake_anton, artifact):
+    _folder, _metadata, artifact_id = artifact
+    fits = "x" * (quick_ep.MAX_MESSAGE_CHARS - len("At 0:03\n"))
+    response = post(client, artifact_id, message=fits + "x", anchor={"kind": "time", "start": 3})
+    assert response.status_code == 422
+    assert "4000 characters" in response.json()["detail"]
+    assert not quick_edit_service.quick_edit_locks._held
+
+
+@pytest.fixture
+def video_artifact(tmp_path, monkeypatch, fake_anton):
+    """A promo video artifact with its sidecar, found through a real source so
+    the sidecar is read the pinned way."""
+    from draft_host_support import make_artifact
+
+    sidecar = {"scenes": [
+        {"id": "intro", "start": 0, "end": 4, "label": "Acme intro"},
+        {"id": "features", "start": 4, "end": 16, "label": "Features"},
+    ]}
+    source, folder, metadata = make_artifact(
+        tmp_path, files={"promo.mp4": "", "promo.video.json": json.dumps(sidecar)},
+        metadata={"type": "video", "primary": "promo.mp4"},
+    )
+    (folder / "promo.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42" * 300_000)
+    monkeypatch.setattr(quick_ep, "_owner_workspace", awaitable(lambda *_a: (source, folder, metadata, {"canEdit": True})))
+    return folder
+
+
+def test_a_video_goes_to_the_agent_with_its_scene_named(client, fake_anton, video_artifact):
+    response = post(
+        client, ARTIFACT_ID, message="This caption is too fast",
+        anchor={"kind": "time", "start": 12.4, "end": 15.0}, expectedRevisionId="anything",
+    )
+
+    assert response.status_code == 200, response.text
+    events = events_of(response.text)
+    assert [name for name, _ in events] == ["route", "done"]
+    assert events[0][1] == {"route": "agent", "confidence": 1.0, "ms": 0, "reason": "video_not_editable"}
+    done = events[1][1]
+    assert done["status"] == "agent"
+    assert done["scope"] == {
+        "anchor": {"kind": "time", "start": 12.4, "end": 15.0},
+        "scenes": [{"id": "features", "start": 4.0, "end": 16.0, "label": "Features"}],
+        "line": "At 0:12–0:15 (scene: Features)",
+        "message": "At 0:12–0:15 (scene: Features)\nThis caption is too fast",
+    }
+    # Neither Jev nor the editor ran, and no revision of the video was kept.
+    assert fake_anton.route_calls == [] and fake_anton.edit_calls == []
+    assert not (video_artifact / ".revisions").exists()
+    assert not quick_edit_service.quick_edit_locks._held
+
+
+def test_a_whole_video_change_goes_to_the_agent_unscoped(client, fake_anton, video_artifact):
+    response = post(client, ARTIFACT_ID, message="Make it more corporate", forceRoute="edit")
+    done = events_of(response.text)[-1][1]
+    assert done["status"] == "agent"
+    assert "scope" not in done
+
+
+ARTIFACT_ID = "0123456789abcdef0123456789abcdef"

@@ -21,7 +21,7 @@ from cowork.app_secret import desktop_minds_api_origin
 from cowork.build_info import supported_kwargs, surface
 from cowork.coding.inference_trace import SURFACE_TAG_PREFIX
 from cowork.common.settings import runtime_credential
-from cowork.common.settings.app_settings import CATALOG_ROLE_NAMES, IMAGE_ROLE, default_minds_api_host
+from cowork.common.settings.app_settings import CATALOG_ROLE_NAMES, IMAGE_ROLE, VIDEO_ROLE, default_minds_api_host
 from cowork.handlers.turn_errors import WORKSPACE_READ_ONLY_USER_MESSAGE, GatewayDenial, gateway_denial
 from cowork.schemas.mindshub_usage import PLAN_TIERS, is_one_of
 from cowork.services.connectors.egress import (
@@ -427,6 +427,14 @@ class MindsModelListing(NamedTuple):
     # Read-only and defaulted to an immutable empty map, so the shared-default
     # hazard above does not apply.
     decision_models: Mapping[str, bool] = MappingProxyType({})
+    # Every `kind: "video"` row (ENG-6075), in the gateway's order -> whether the
+    # caller may use it, like ``image_models``: the video picker's whole list and
+    # what the video role resolves against, never in ``ids``. Read-only and
+    # defaulted like ``decision_models``.
+    video_models: Mapping[str, bool] = MappingProxyType({})
+    # False when the optional `?kind=video` fetch failed: the listing then says
+    # nothing about video models, and the stored map is kept.
+    videos_known: bool = True
 
 
 def _empty_listing() -> MindsModelListing:
@@ -443,6 +451,11 @@ def _empty_listing() -> MindsModelListing:
 
 # The `kind` a `/v1/models` row carries for an image-generation model.
 _IMAGE_KIND = "image"
+# And for a video-generation model (ENG-6075).
+_VIDEO_KIND = "video"
+# The role each generating kind's rows may claim, and only those rows; a chat
+# row claims the chat roles.
+_KIND_ROLES = {_IMAGE_KIND: IMAGE_ROLE, _VIDEO_KIND: VIDEO_ROLE}
 # The `kind` of a decisions model (Jev, d1), asked at /v1/decisions, never for chat.
 DECISION_KIND = "decision"
 # The `kind` of a smart router (`auto`), which picks a model per request.
@@ -807,12 +820,23 @@ async def fetch_minds_models(
             _router_failed(reason="unexpected_body")
         return rows
 
+    async def _video_rows() -> list | None:
+        # Optional, like the routers: a MindsHub without the video API (ENG-6075)
+        # leaves the video models unknown rather than failing the listing.
+        try:
+            r = await _fetch(f"?kind={_VIDEO_KIND}")
+        except Exception:
+            return None
+        return _rows(r) if r.status_code < 400 else None
+
     # MindsHub lists image models only when asked for with `?kind=image`, so a
     # chat picker that predates `kind` never offers one. One listing: either half failing fails it.
     started = time.monotonic()
     fetches = [_fetch()] + ([_fetch(f"?kind={_IMAGE_KIND}")] if mindshub else [])
     router_fetch = asyncio.ensure_future(_router_rows()) if mindshub else None
+    video_fetch = asyncio.ensure_future(_video_rows()) if mindshub else None
     router_rows: list | None = None
+    video_rows: list | None = None
     try:
         # Hard TOTAL budget: httpx.Timeout is per-operation, so it alone does
         # not bound a redirect chain or a trickled response. asyncio.wait_for
@@ -837,12 +861,21 @@ async def fetch_minds_models(
                 router_rows = router_fetch.result()
             else:
                 _router_failed(reason="timeout", error_type="TimeoutError")
+        if video_fetch is not None and rejected is None and all(part is not None for part in parsed):
+            # Ran beside the others, with the routers' grace: one not answered by
+            # then leaves the video models unknown (the stored map stands).
+            elapsed = time.monotonic() - started
+            grace = min(max(_ROUTER_MODELS_GRACE_S, elapsed), max(0.0, _ROUTER_MODELS_TIMEOUT_S - elapsed))
+            await asyncio.wait({video_fetch}, timeout=grace)
+            if video_fetch.done():
+                video_rows = video_fetch.result()
     except Exception as exc:
         return _failed(reason="request_error", error_type=type(exc).__name__)
     finally:
-        # Also on CancelledError, so the router fetch never outlives the request.
-        if router_fetch is not None and not router_fetch.done():
-            router_fetch.cancel()
+        # Also on CancelledError, so the router and video fetches never outlive the request.
+        for optional in (router_fetch, video_fetch):
+            if optional is not None and not optional.done():
+                optional.cancel()
     if rejected is not None:
         return _failed(reason="http_error", status_code=rejected)
     if any(part is None for part in parsed):
@@ -860,6 +893,11 @@ async def fetch_minds_models(
             row for row in router_rows or ()
             if isinstance(row, dict) and row.get("kind") == ROUTER_KIND and str(row.get("id")).strip() not in listed
         ]
+        listed |= {str(row.get("id")).strip() for row in rows if isinstance(row, dict)}
+        rows = rows + [
+            row for row in video_rows or ()
+            if isinstance(row, dict) and row.get("kind") == _VIDEO_KIND and str(row.get("id")).strip() not in listed
+        ]
     ids: list[str] = []
     efforts: dict[str, dict] = {}
     enabled: dict[str, bool] = {}
@@ -869,6 +907,7 @@ async def fetch_minds_models(
     role_defaults: dict[str, str] = {}
     disabled_reasons: dict[str, str] = {}
     image_models: dict[str, bool] = {}
+    video_models: dict[str, bool] = {}
     decision_models: dict[str, bool] = {}
     covered_by_tier: dict[str, str] = {}
     router_models: list[str] = []
@@ -909,11 +948,12 @@ async def fetch_minds_models(
                 labels[model_id] = label
             continue
         is_image = kind == _IMAGE_KIND
+        is_video = kind == _VIDEO_KIND
         # A locked router is parsed like any locked row; the picker hides it (recommended_models).
         is_router = kind == ROUTER_KIND
         if is_router and model_id in ids:
             continue
-        if (kind and kind not in ("chat", _IMAGE_KIND, ROUTER_KIND)) or _is_embedding_row(row, model_id):
+        if (kind and kind not in ("chat", _IMAGE_KIND, _VIDEO_KIND, ROUTER_KIND)) or _is_embedding_row(row, model_id):
             continue
         if is_router:
             router_models.append(model_id)
@@ -922,6 +962,8 @@ async def fetch_minds_models(
         # enabled=false so the picker can show it as locked. Missing → available.
         if is_image:
             image_models[model_id] = bool(row.get("enabled")) if "enabled" in row else True
+        elif is_video:
+            video_models[model_id] = bool(row.get("enabled")) if "enabled" in row else True
         else:
             ids.append(model_id)
             if "enabled" in row:
@@ -930,7 +972,7 @@ async def fetch_minds_models(
         # something credits can lift, so the picker must not offer them for it.
         # Read only for a row the map marks false, so no reason outlives the
         # lock it explains.
-        locked = (image_models if is_image else enabled).get(model_id) is False
+        locked = (image_models if is_image else video_models if is_video else enabled).get(model_id) is False
         if locked and (reason := _text(row, "disabled_reason")):
             disabled_reasons[model_id] = reason
         # The tier whose allowance covers the model, whether or not
@@ -981,10 +1023,15 @@ async def fetch_minds_models(
         # Only an image model may claim the image role, and an image model may
         # claim no other: the policy gate enforces both, and a claim that slipped
         # past it would hand a chat role a model that cannot chat, or the
-        # reverse.
+        # reverse. The video role and video models, likewise.
         # A router is never a role's default: defaults must name a specific model.
+        own_role = _KIND_ROLES.get(kind) if isinstance(kind, str) else None
         for role in () if is_router else (row.get("default_for") or ()):
-            if isinstance(role, str) and role in CATALOG_ROLE_NAMES and (role == IMAGE_ROLE) == is_image:
+            if (
+                isinstance(role, str) and role in CATALOG_ROLE_NAMES
+                and (role in _KIND_ROLES.values()) == (own_role is not None)
+                and (own_role is None or role == own_role)
+            ):
                 role_defaults.setdefault(role, model_id)
     # A router alone is no chat model: it routes to chat models the listing must name.
     has_chat = bool(set(ids) - set(router_models))
@@ -993,6 +1040,8 @@ async def fetch_minds_models(
         disabled_reasons, image_models, covered_by_tier, tuple(router_models),
         routers_known=router_fetch is None or router_rows is not None,
         decision_models=decision_models,
+        video_models=video_models,
+        videos_known=video_fetch is None or video_rows is not None or bool(video_models),
     )
     if mindshub and not has_chat:
         # A readable MindsHub answer with no chat model (`{"data": []}`, or only
@@ -1138,7 +1187,7 @@ async def fetch_org_model_catalog(
 #: else — an id no provider can serve saves cleanly and only fails much later, at
 #: turn time. Router model is included: same field shape, same failure. So is the
 #: image model, checked against the catalog's image models instead of its chat ones.
-MODEL_VALUE_SETTINGS = frozenset({"planning_model", "coding_model", "router_model", "image_model"})
+MODEL_VALUE_SETTINGS = frozenset({"planning_model", "coding_model", "router_model", "image_model", "video_model"})
 
 
 #: Deprecated-but-live alias namespace. MindsHub aliases are bare (``sonnet``),
@@ -1205,11 +1254,14 @@ async def model_value_rejection(
     # no provider setting: MindsHub is the only gateway serving image models, so
     # its catalog is checked whenever there is one to fetch.
     image = key == "image_model"
+    # The video role (ENG-6075) is checked as the image role is, against its own models.
+    video = key == "video_model"
     provider_attr = {
         "planning_model": "resolved_planning_provider",
         "coding_model": "resolved_coding_provider",
         "router_model": "resolved_router_provider",
         "image_model": None,
+        "video_model": None,
     }[key]
     try:
         from cowork.common.settings.user_settings import Provider
@@ -1246,6 +1298,8 @@ async def model_value_rejection(
     # ids is None on any failure and the list is empty for a gateway that serves
     # no chat models; in both cases we hold no evidence, so we allow. An image
     # model is refused by any good catalog that lacks it, even one listing none.
+    if video:
+        return _video_model_rejection(value, listing)
     served = list(listing.image_models) if image else listing.ids
     if (
         not image
@@ -1277,6 +1331,28 @@ async def model_value_rejection(
     return (
         f"'{value}' is not {kind} this provider offers. "
         f"Pick one from the {listed} in Settings (for example: {known})."
+    )
+
+
+def _video_model_rejection(value: str, listing: MindsModelListing) -> str | None:
+    """``model_value_rejection`` for the video role: a good catalog that lists
+    video models and not this one refuses it, as does one that lists chat
+    models but no video model at all; a listing whose video fetch failed holds
+    no evidence and allows it."""
+    if not listing.videos_known or not (listing.ids or listing.enabled or listing.video_models):
+        return None
+    served = list(listing.video_models)
+    if value in served:
+        return None
+    if not served:
+        return (
+            f"'{value}' is not a video model this provider offers. "
+            "MindsHub lists no video models yet, so leave the video model unset."
+        )
+    known = ", ".join(sorted(served)[:5])
+    return (
+        f"'{value}' is not a video model this provider offers. "
+        f"Pick one from the video model list in Settings (for example: {known})."
     )
 
 
@@ -1418,6 +1494,9 @@ def persist_org_model_availability(
     changed = persist_image_model_map(
         session, scope, prior.minds_image_model_enabled, listing, member_restricted=restricted,
     ) or changed
+    changed = persist_video_model_map(
+        session, scope, prior.minds_video_model_enabled, listing, member_restricted=restricted,
+    ) or changed
     changed = persist_decision_model_map(session, scope, prior.minds_decision_model_enabled, listing) or changed
     # No member in scope (a channel turn's refresh): only the org rows are written.
     if not scope.user_id:
@@ -1526,6 +1605,26 @@ def persist_image_model_map(
     return persist_enabled_model_map(
         session, scope, prior_json, listing.image_models, list(listing.image_models),
         member_restricted=member_restricted, key="minds_image_model_enabled",
+    )
+
+
+def persist_video_model_map(
+    session, scope, prior_json: str | None, listing: MindsModelListing, *, member_restricted: Collection[str] = (),
+) -> bool:
+    """``persist_image_model_map`` for the video models' map (``minds_video_model_enabled``,
+    ENG-6075). A listing whose video fetch failed leaves the stored map alone."""
+    if not listing.videos_known:
+        return False
+    if not listing.video_models:
+        if not (listing.ids or listing.enabled) or _parsed_map(prior_json) == {}:
+            return False
+        from cowork.services.settings import SettingService
+
+        SettingService(session, scope).upsert_setting("minds_video_model_enabled", "{}")
+        return True
+    return persist_enabled_model_map(
+        session, scope, prior_json, dict(listing.video_models), list(listing.video_models),
+        member_restricted=member_restricted, key="minds_video_model_enabled",
     )
 
 

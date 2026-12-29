@@ -1006,6 +1006,9 @@ async def recommended_models(
     # ride the id-keyed maps above with the chat models'. Empty with no MindsHub
     # key, or from a MindsHub that predates `kind`.
     image_models: list[str] = []
+    # `videoModels` (ENG-6075): MindsHub's video models (`kind: "video"`), kept
+    # like `imageModels`. Empty from a MindsHub without the video API.
+    video_models: list[str] = []
 
     # `decisionModels` is MindsHub's decisions models (`kind: "decision"`: Jev,
     # and Liquid's d1 models once the catalog publishes them), in its order: the
@@ -1134,6 +1137,9 @@ async def recommended_models(
         minds_ids.update(live or ())
         minds_ids.update(listing.image_models)
         image_models = list(listing.image_models)
+        model_enabled.update(listing.video_models)
+        minds_ids.update(listing.video_models)
+        video_models = list(listing.video_models)
         model_enabled.update(listing.decision_models)
         minds_ids.update(listing.decision_models)
         decision_models = list(listing.decision_models)
@@ -1184,6 +1190,12 @@ async def recommended_models(
             # Same for the ids zero data retention rules out, so credits aren't offered for them either.
             zdr_blocked = {mid for mid in s._minds_zdr_blocked_ids() if model_enabled.get(mid) is False}
             model_disabled_reasons.update(dict.fromkeys(zdr_blocked - restricted, ZDR_RESTRICTED_REASON))
+        if not video_models and (not live or not listing.videos_known):
+            # The listing failed, or only its video fetch did: the stored map.
+            stored_videos = s._minds_video_enabled_map()
+            video_models = list(stored_videos)
+            model_enabled.update(stored_videos)
+            minds_ids.update(stored_videos)
 
     # Overlay a configured custom OpenAI-compatible endpoint the same way as
     # minds-cloud. The provider card's own baseUrl is authoritative — the
@@ -1332,6 +1344,14 @@ async def recommended_models(
     # No image picker where Anton's images won't go to MindsHub: a pick there does nothing.
     if not gate_settings._images_go_to_mindshub():
         image_models = []
+        video_models = []
+    from cowork.services.video_generation import video_availability
+
+    video = await video_availability(
+        gate_settings, scope=scope, org_bearer=caller_bearer(request), listed=bool(video_models),
+        # The answer read above when it was read, else video reads its own.
+        zdr_state=zdr_state if on_mindshub else None,
+    )
 
     return {
         "recommendedModels": recommended,
@@ -1343,6 +1363,11 @@ async def recommended_models(
         # Left out while MindsHub lists no image model (a gateway that has not
         # published them yet), so the picker has nothing to show.
         **({"imageModelDefault": gate_settings._image_model_default()} if image_models else {}),
+        "videoModels": video_models,
+        **({"videoModelDefault": default} if video_models and (default := gate_settings._video_model_default()) else {}),
+        # Whether video can be generated now and, when not, why (ENG-6075):
+        # {"available", "reason", "model", "profile", "choices"}.
+        "video": video,
         "decisionModels": decision_models,
         # What an unset or unlisted `decision_model` resolves to (Jev), left out
         # while MindsHub lists no decisions model.

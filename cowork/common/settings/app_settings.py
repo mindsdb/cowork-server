@@ -136,9 +136,23 @@ IMAGE_ROLE = "image"
 # declaration has been cached, and whenever it cannot be reached. Demoted the
 # same way the chat roles' compiled defaults are (_defaults_with_declared).
 IMAGE_MODEL_DEFAULT = "gpt-image-2.6-flare"
+# The role video generation runs on (ENG-6075): the scratchpad's video helper
+# and the app's generate-clip dialog. Like the image role, only MindsHub serves
+# video models, and only a `kind: "video"` catalog row may claim it. Unlike it,
+# there is no compiled default: every video model bills per generated second,
+# so the role starts on the catalog's `default_for: ["video"]` or on nothing.
+VIDEO_ROLE = "video"
+# The video profile's choices: Muse Video 2's, which the inference video API
+# passes through. The duration in whole seconds.
+VIDEO_DURATION_MIN_S = 4
+VIDEO_DURATION_MAX_S = 30
+VIDEO_DURATION_DEFAULT_S = 10
+VIDEO_RATIOS: tuple[str, ...] = ("16:9", "9:16", "4:3", "3:4", "1:1", "21:9")
+VIDEO_RESOLUTIONS: tuple[str, ...] = ("720p",)
+VIDEO_MODERATIONS: tuple[str, ...] = ("auto", "low")
 # Every role a catalog row's `default_for` may name, which is what the parse
 # keeps and the `minds_role_defaults` cache holds.
-CATALOG_ROLE_NAMES: frozenset[str] = AGENT_ROLE_NAMES | {IMAGE_ROLE}
+CATALOG_ROLE_NAMES: frozenset[str] = AGENT_ROLE_NAMES | {IMAGE_ROLE, VIDEO_ROLE}
 
 # The table above, pivoted: role -> provider -> model. Anything that resolves a
 # role it was handed the name of reads this, so no caller has to line a role up

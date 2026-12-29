@@ -23,6 +23,13 @@ from cowork.common.settings.app_settings import (
     PLANNING_MODEL_DEFAULTS,
     ROLE_MODEL_DEFAULTS,
     ROUTER_MODEL_DEFAULTS,
+    VIDEO_DURATION_DEFAULT_S,
+    VIDEO_DURATION_MAX_S,
+    VIDEO_DURATION_MIN_S,
+    VIDEO_MODERATIONS,
+    VIDEO_RATIOS,
+    VIDEO_RESOLUTIONS,
+    VIDEO_ROLE,
     LaunchEnvironmentSource,
     Settings,
     default_minds_url,
@@ -744,6 +751,52 @@ class UserSettings(Settings):
             "MindsHub recommends."
         ),
     )
+    # Video role (ENG-6075): the model the scratchpad's video helper and the
+    # generate-clip dialog render with. MindsHub only, like the image role, and
+    # with no compiled default: unset follows the catalog's declared video
+    # default, and with none there is no video model (video_model_for_agent).
+    video_model: Annotated[str | None, PINNED] = Field(
+        default=None,
+        title="Video Model",
+        description=(
+            "The model used to generate video clips. Video models bill per generated "
+            "second and are not covered by zero data retention. Defaults to the video "
+            "model MindsHub recommends, if any."
+        ),
+    )
+    # The video profile: what a clip is made with when the request names nothing else.
+    video_duration: Annotated[int, PINNED] = Field(
+        default=VIDEO_DURATION_DEFAULT_S,
+        ge=VIDEO_DURATION_MIN_S,
+        le=VIDEO_DURATION_MAX_S,
+        title="Video Duration",
+        description=f"Seconds per generated clip, {VIDEO_DURATION_MIN_S} to {VIDEO_DURATION_MAX_S}.",
+    )
+    video_ratio: Annotated[str, PINNED] = Field(
+        default=VIDEO_RATIOS[0],
+        title="Video Aspect Ratio",
+        description=f"The shape of a generated clip: {', '.join(VIDEO_RATIOS)}.",
+    )
+    video_resolution: Annotated[str, PINNED] = Field(
+        default=VIDEO_RESOLUTIONS[0],
+        title="Video Resolution",
+        description=f"The resolution of a generated clip: {', '.join(VIDEO_RESOLUTIONS)}.",
+    )
+    video_moderation: Annotated[str, PINNED] = Field(
+        default=VIDEO_MODERATIONS[0],
+        title="Video Moderation",
+        description=f"How strictly the video model moderates: {', '.join(VIDEO_MODERATIONS)}.",
+    )
+    # The organization's switch for video generation: off, neither the agent
+    # nor anyone in the app generates video, whatever model is set.
+    video_generation_enabled: Annotated[bool, ORG] = Field(
+        default=True,
+        title="Video Generation",
+        description=(
+            "Let people and the agent generate video clips with the video model. Clips "
+            "bill per generated second and are not covered by zero data retention."
+        ),
+    )
     harness: Annotated[str, _DynamicOptions(_harness_options), ORG] = Field(
         default="anton",
         title="Harness",
@@ -1318,6 +1371,18 @@ class UserSettings(Settings):
         ),
     )
 
+    # The video models' map (ENG-6075), kept like the image models' one.
+    minds_video_model_enabled: Annotated[str, ORG, PINNED] = Field(
+        default="{}",
+        title="MindsHub Video Model Availability",
+        description=(
+            "JSON-encoded map of MindsHub video model id → enabled flag, cached "
+            "from /v1/models whenever recommended-models fetches it live. Lets the "
+            "video model resolve off a locked or retired model without a network "
+            "call in the turn path."
+        ),
+    )
+
     # The decisions models' availability map (`kind: "decision"` rows: Jev, d1),
     # apart from the chat and image maps: the chosen `decision_model` is checked
     # against it (``jev_route.decision_model_for``). Org-wide like them.
@@ -1337,10 +1402,24 @@ class UserSettings(Settings):
     _enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
     # Same, for `minds_image_model_enabled` (see `_minds_image_enabled_map`).
     _image_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
+    # Same, for `minds_video_model_enabled` (see `_minds_video_enabled_map`).
+    _video_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
     # Same, for `minds_role_defaults` (see `_minds_role_default_map`).
     _role_default_cache: dict[str, str] | None = PrivateAttr(default=None)
     # The role models apply_model_defaults filled in, which the operator never chose.
     _prefilled_role_models: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @field_validator("video_ratio", "video_resolution", "video_moderation")
+    @classmethod
+    def _video_choice(cls, value: str, info: ValidationInfo) -> str:
+        choices = {
+            "video_ratio": VIDEO_RATIOS,
+            "video_resolution": VIDEO_RESOLUTIONS,
+            "video_moderation": VIDEO_MODERATIONS,
+        }[info.field_name]
+        if value not in choices:
+            raise ValueError(f"must be one of {', '.join(choices)}")
+        return value
 
     @field_validator("harness", "channels_harness")
     @classmethod
@@ -1401,6 +1480,12 @@ class UserSettings(Settings):
         if self._image_enabled_map_cache is None:
             self._image_enabled_map_cache = self._parse_enabled_map(self.minds_image_model_enabled)
         return self._image_enabled_map_cache
+
+    def _minds_video_enabled_map(self) -> dict[str, bool]:
+        """``_minds_image_enabled_map`` for the video models (``minds_video_model_enabled``)."""
+        if self._video_enabled_map_cache is None:
+            self._video_enabled_map_cache = self._parse_enabled_map(self.minds_video_model_enabled)
+        return self._video_enabled_map_cache
 
     def _minds_decision_enabled_map(self) -> dict[str, bool]:
         """The decisions models MindsHub last listed: id → enabled, or {} when
@@ -1769,6 +1854,76 @@ class UserSettings(Settings):
             # Only reached with nothing enabled: prefer a wallet-locked model, else none.
             return next((m for m in available if m not in restricted), None)
         return model
+
+    def _video_model_default(self) -> str | None:
+        """What an unset video role resolves to: the catalog's declared video
+        default, moved off one that is locked, retired or blocked; None when the
+        catalog declares none. Never a compiled model (ENG-6075)."""
+        declared = self._minds_role_default_map().get(VIDEO_ROLE)
+        available = self._minds_video_enabled_map()
+        if declared is None:
+            return None
+        return _availability_adjusted(declared, available, self._minds_zdr_blocked_ids()) or declared
+
+    @property
+    def resolved_video_model(self) -> str | None:
+        """The video model a clip renders with, or None: the pick while MindsHub
+        lists it and this member may use it, else the declared default."""
+        available = self._minds_video_enabled_map()
+        default = self._video_model_default()
+        pick = self.video_model or default
+        if pick is None:
+            return None
+        if available and pick not in available:
+            # Retired: the default takes over, as for the image role.
+            pick = default
+        return pick
+
+    @property
+    def video_model_for_agent(self) -> str | None:
+        """The video model to hand Anton, its scratchpads and the generate-clip
+        routes, or None for no video generation.
+
+        None while the organization's switch is off, where video calls would
+        not go to MindsHub (``_images_go_to_mindshub``: the same gateway rule),
+        while MindsHub lists no video model, and for a model this member is
+        restricted from or that zero data retention blocks. Zero data
+        retention itself is checked live where video is made (it needs a
+        MindsHub read): ``services.video_generation.video_reason``.
+        """
+        if not self.video_generation_enabled or not self._images_go_to_mindshub():
+            return None
+        available = self._minds_video_enabled_map()
+        model = self.resolved_video_model
+        if model is None or available.get(model) is not True:
+            return None
+        if model in self._minds_restricted_ids() | self._minds_zdr_blocked_ids():
+            return None
+        return model
+
+    def video_agent_env(self) -> dict[str, str]:
+        """The variables Anton's video helper reads: the model and the profile,
+        or nothing when there is no video model (``video_model_for_agent``)."""
+        model = self.video_model_for_agent
+        if model is None:
+            return {}
+        return {
+            "ANTON_VIDEO_MODEL": model,
+            "ANTON_SCRATCHPAD_VIDEO_MODEL": model,
+            "ANTON_VIDEO_DURATION": str(self.video_duration),
+            "ANTON_VIDEO_RATIO": self.video_ratio,
+            "ANTON_VIDEO_RESOLUTION": self.video_resolution,
+            "ANTON_VIDEO_MODERATION": self.video_moderation,
+        }
+
+    def video_profile(self) -> dict[str, Any]:
+        """The video profile's defaults, as a clip request names them."""
+        return {
+            "duration": self.video_duration,
+            "ratio": self.video_ratio,
+            "resolution": self.video_resolution,
+            "moderation": self.video_moderation,
+        }
 
     def _images_go_to_mindshub(self) -> bool:
         """Whether Anton sends image calls to MindsHub.

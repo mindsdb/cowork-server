@@ -227,6 +227,8 @@ async def _draft_response(request: Request, grant: _DraftGrant) -> Response:
             # location.origin, which still names this host.
             pdf_assets=f"/_t/{request.path_params['token']}/{pdf_viewer.ASSET_PREFIX}",
             dest=request.headers.get("sec-fetch-dest", "").strip().lower(),
+            http_range=request.headers.get("range", ""),
+            if_range=request.headers.get("if-range", ""),
         ),
     )
     return response

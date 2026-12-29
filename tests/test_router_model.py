@@ -80,7 +80,7 @@ def test_routers_are_asked_for_by_kind_and_listed_after_the_chat_models(monkeypa
         ]),
     })
 
-    assert sorted(asked) == ["", "?kind=image", "?kind=router"]
+    assert sorted(asked) == ["", "?kind=image", "?kind=router", "?kind=video"]
     assert listing.ids == [AIR, AUTO]
     assert listing.enabled == {AIR: True, AUTO: True}
     assert listing.router_models == (AUTO,)
