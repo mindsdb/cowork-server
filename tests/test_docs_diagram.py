@@ -269,6 +269,8 @@ def test_the_agent_is_told_about_diagrams():
 def test_the_agent_is_told_how_to_colour_a_diagram():
     (section,) = re.findall(r"(?ms)^  - Colours\b.*?(?=^- )", DOC_SKILL_MD)
     assert all(f"`{name}`" in section for name in COLOR_NAMES)
+    # Anywhere else a name or a `style` line is a parse error, and the agent can't see it.
+    assert "only in flowchart, state, class, ER, requirement and block diagrams" in section
     for form in ("`A[Paid]:::green`", "`ORDER:::green ||--o{ ITEM : has`", "`requirement r1:::green {`",
                  "`class A:::green`", "`class A green`", "`class sg green`"):
         assert form in section
