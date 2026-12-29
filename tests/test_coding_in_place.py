@@ -16,6 +16,7 @@ from tests.support.coding.service_fakes import (
     wait_for_status,
     wait_for_workspace,
 )
+from tests.support.waits import HANG_SECONDS
 
 from cowork.coding.contracts import (
     PermissionMode,
@@ -86,7 +87,7 @@ def test_an_in_place_task_works_in_the_repository_and_reviews_against_its_start(
     assert Path(session.workspace_path) == repo.resolve()
     assert session.base_revision == head(repo)
     # The path is published before the first turn opens the engine.
-    assert engine.opened.wait(timeout=3)
+    assert engine.opened.wait(timeout=HANG_SECONDS)
     assert engine.opened_workspaces[-1] == session.workspace_path
     worktrees = subprocess.run(
         ["git", "worktree", "list", "--porcelain"], cwd=repo, check=True, capture_output=True, text=True,
@@ -157,7 +158,7 @@ def test_only_one_in_place_task_runs_in_a_repository_at_a_time(tmp_path: Path) -
     service = service_with(tmp_path, engine)
     try:
         first = in_place(service, repo, "First")
-        assert engine.started.wait(timeout=3)
+        assert engine.started.wait(timeout=HANG_SECONDS)
 
         with pytest.raises(RuntimeError, match="choose Worktree"):
             in_place(service, repo / ".", "Second")
@@ -195,7 +196,7 @@ def test_a_default_local_task_on_a_busy_repository_works_in_a_worktree(tmp_path:
     service = service_with(tmp_path, engine)
     try:
         first = in_place(service, repo, "First")
-        assert engine.started.wait(timeout=3)
+        assert engine.started.wait(timeout=HANG_SECONDS)
 
         second = service.create_session(
             SessionCreateRequest(path=str(repo), prompt="Second", **mode), CREDS, "fake", "fake-model",
@@ -238,7 +239,7 @@ def test_a_busy_folder_without_git_still_refuses_a_second_local_task(tmp_path: P
     service = service_with(tmp_path, engine)
     try:
         first = in_place(service, folder, "First")
-        assert engine.started.wait(timeout=3)
+        assert engine.started.wait(timeout=HANG_SECONDS)
         with pytest.raises(RuntimeError, match="Another task is working in this folder"):
             service.create_session(SessionCreateRequest(path=str(folder), prompt="Second"), CREDS, "fake", "fake-model")
     finally:
@@ -254,7 +255,7 @@ def test_a_follow_up_waits_while_another_in_place_task_runs_in_the_repository(tm
     engine.block_until_release = True
     try:
         second = in_place(service, repo, "Second")
-        assert engine.started.wait(timeout=3)
+        assert engine.started.wait(timeout=HANG_SECONDS)
         with pytest.raises(RuntimeError, match="Another task is working in this folder"):
             service.submit_turn(first.id, "Follow up", CREDS)
     finally:
@@ -270,7 +271,7 @@ def test_discarding_a_finished_task_is_refused_while_another_works_in_the_folder
     engine.block_until_release = True
     try:
         second = in_place(service, repo, "Second")
-        assert engine.started.wait(timeout=3)
+        assert engine.started.wait(timeout=HANG_SECONDS)
         # The second task edits the file the first one's review still lists.
         (repo / "README.md").write_text("second task's work\n", encoding="utf-8")
 
@@ -334,7 +335,7 @@ def test_applying_a_worktree_task_waits_for_an_in_place_task_in_its_source(tmp_p
     engine.block_until_release = True
     try:
         active = in_place(service, repo, "In place")
-        assert engine.started.wait(timeout=3)
+        assert engine.started.wait(timeout=HANG_SECONDS)
         (repo / "README.md").write_text("in-place work\n", encoding="utf-8")
 
         with pytest.raises(RuntimeError, match="Another task is working in this folder"):
@@ -568,7 +569,7 @@ def test_a_project_task_and_a_folder_task_cannot_both_work_in_one_repository(tmp
     project, _, api = two_repo_project(service, tmp_path)
     try:
         first = start_project_task(service, project.id)
-        assert engine.started.wait(timeout=3)
+        assert engine.started.wait(timeout=HANG_SECONDS)
         with pytest.raises(RuntimeError, match="choose Worktree"):
             in_place(service, api)
     finally:
@@ -584,7 +585,7 @@ def test_a_project_default_of_local_moves_to_a_worktree_when_a_repository_is_bus
     try:
         # One busy repository is enough: the task cannot work in place in it.
         first = in_place(service, api, "First")
-        assert engine.started.wait(timeout=3)
+        assert engine.started.wait(timeout=HANG_SECONDS)
 
         second = service.create_session(SessionCreateRequest(project_id=project.id, prompt="Go"), CREDS, "fake", "fake-model")
         assert second.workspace_mode == WorkspaceMode.worktree
