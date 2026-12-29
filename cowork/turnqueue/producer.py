@@ -1437,6 +1437,13 @@ def step_stream_events(data: dict) -> list:
             values=tuple(v for v in data.get("values") or [] if isinstance(v, str)),
             text=str(data.get("text") or ""),
         ))]
+    if step == "web_sources":
+        # What one of the agent's searches found (ENG-6076); a line with no
+        # usable source is dropped.
+        from cowork.harnesses.anton_harness.web_sources import step_from_wire
+
+        found = step_from_wire(data)
+        return [found] if found is not None else []
     if step == "served_models":
         from cowork.harnesses.anton_harness.served_models import ServedModels, calls_from_wire
 

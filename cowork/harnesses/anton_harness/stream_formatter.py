@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Annotated, Any, AsyncIterator, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -57,6 +57,9 @@ from cowork.schemas.responses import (
 from cowork.schemas.artifact_card import ArtifactCard
 from cowork.streaming.addons import TurnAddon
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, model_wait_sse
+
+if TYPE_CHECKING:
+    from cowork.harnesses.anton_harness.web_sources import TurnSources
 
 logger = logging.getLogger(__name__)
 
@@ -843,6 +846,7 @@ async def format_responses_stream(
     *,
     form_blocks: bool = False,
     routers: frozenset[str] = frozenset(),
+    web_sources: "TurnSources | None" = None,
 ) -> AsyncIterator[str]:
     """Yield Responses-API SSE strings derived from ChatSession events.
 
@@ -859,6 +863,10 @@ async def format_responses_stream(
     non-streaming caller leaves it off: it has no side panel.
 
     `routers` are the router ids (`auto`) whose replies get a served-model label.
+
+    `web_sources` numbers the agent's own search results across the turn
+    (`web_sources.TurnSources`), for a client that shows them; without it
+    they are dropped.
     """
     from anton.core.llm.provider import (
         StreamAskUser,
@@ -896,6 +904,7 @@ async def format_responses_stream(
         served_models_event,
         served_models_payload,
     )
+    from cowork.harnesses.anton_harness.web_sources import WEB_SOURCE_EVENTS
 
     resp_id = f"resp-{uuid.uuid4().hex[:12]}"
     msg_id = f"msg-{uuid.uuid4().hex[:12]}"
@@ -1377,6 +1386,14 @@ async def format_responses_stream(
                 "thought_role": Role.thought_context_compacted.value,
                 "content": event.message,
             })
+
+        elif isinstance(event, WEB_SOURCE_EVENTS):
+            # What one of the agent's searches found, for the step that made
+            # it (ENG-6076). Only for a client that shows sources.
+            payload = web_sources.update_event(event) if web_sources is not None else None
+            if payload is not None:
+                seq += 1
+                yield _event("response.web_sources", {**payload, "sequence_number": seq})
 
         elif isinstance(event, StreamBrowserSession):
             # The agent opened the person's browser session: the app shows the

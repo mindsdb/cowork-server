@@ -1093,8 +1093,9 @@ class ResponsesHandler:
     pending_search: fast_search.PendingSearch | None = None
     _search_target: fast_search.SearchTarget | None = None
     _search_text: str = ""
-    # The client shows sources, so the search fetches their site icons too.
-    _search_icons: bool = False
+    # The client shows web sources (client_features): the search fetches their
+    # site icons, and the agent's own search results reach it (_formatter_sources).
+    _shows_sources: bool = False
     # Jev's context note being read once Jev decides the turn (_jev_note), what
     # it is read from, and whether the files rule it replaced still applies
     # because it couldn't be read whole.
@@ -1302,7 +1303,7 @@ class ResponsesHandler:
             memory_enabled=turn_settings.memory_enabled, memory_mode=turn_settings.memory_mode,
         )
         # Only a client that shows the sources gets their icons.
-        self._search_icons = fast_search.CLIENT_FEATURE in request.client_features
+        self._shows_sources = fast_search.CLIENT_FEATURE in request.client_features
         with use_turn_settings(self.scope, turn_settings):
             # Never raises, and its read is bounded (fetch_turn_brand).
             self.turn_brand = asyncio.create_task(self._turn_brand())
@@ -2421,7 +2422,7 @@ class ResponsesHandler:
         timeout = queue_settings.fast_search_timeout_seconds
         self.pending_search = fast_search.PendingSearch(
             lambda: fast_search.search(target, query=query, mode=mode, timeout_seconds=timeout),
-            query=query, mode=mode, speculative=speculative, budget_seconds=timeout, icons=self._search_icons,
+            query=query, mode=mode, speculative=speculative, budget_seconds=timeout, icons=self._shows_sources,
         )
 
     def _keep_search_for(self, decision: RouteDecision) -> dict:
@@ -2545,6 +2546,17 @@ class ResponsesHandler:
                 await buffer.close("cancelled" if isinstance(exc, asyncio.CancelledError) else "error")
             await _seal_unterminated_buffer(buffer, lifecycle, conv_id)
             raise
+
+    def _formatter_sources(self, web: fast_search.WebHandoff | None) -> dict:
+        """The formatter's ``web_sources`` keyword for an agent turn whose
+        client shows sources: the agent's own search results, numbered after
+        the server's search's (`web_sources.TurnSources`). Nothing for other
+        clients, so a formatter without the keyword keeps working."""
+        if not self._shows_sources:
+            return {}
+        from cowork.harnesses.anton_harness.web_sources import TurnSources
+
+        return {"web_sources": TurnSources(web.search if web is not None else None)}
 
     def _grounded_binding(self, binding: RouterBinding) -> RouterBinding:
         """`binding` at the least reasoning effort its model offers, for the
@@ -4745,6 +4757,7 @@ class ResponsesHandler:
             completed_frame: str | None = None
             async for sse in format_responses_stream(
                 replies_as_stream_events(), model or "", event_sink, routers=await self._router_ids(bound_scope=True),
+                **self._formatter_sources(web),
             ):
                 event_type = self._sse_event_type(sse)
                 if first_take is not None and first_take_clears(event_type, sse):
@@ -5114,6 +5127,7 @@ class ResponsesHandler:
             async with model_wait.running(buffer=buffer):
                 async for sse_string in harness.formatter(
                     stream, model, event_sink, form_blocks=True, routers=await self._router_ids(),
+                    **self._formatter_sources(web),
                 ):
                     if lifecycle.discarded:
                         # A frame sent after a turn delete's cancel landed, such
@@ -5518,7 +5532,9 @@ class ResponsesHandler:
                 figure_sources = FigureSources.model_validate(data)
 
         try:
-            async for _ in self._get_harness().formatter(stream, model, event_sink, routers=await self._router_ids()):
+            async for _ in self._get_harness().formatter(
+                stream, model, event_sink, routers=await self._router_ids(), **self._formatter_sources(web),
+            ):
                 pass
         except PoolTimeoutError:
             # No database connection freed in time: the app answers 503 with

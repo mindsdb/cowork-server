@@ -143,3 +143,24 @@ async def icons_into(icons: dict[str, str], hosts: list[str], *, budget_seconds:
                 # Out of time: tried again only after a while.
                 _remember(host, None, seconds=TRANSIENT_CACHE_SECONDS)
             task.cancel()
+
+
+def cached_icon(host: str) -> str | None:
+    """``host``'s icon when the cache holds one, without fetching anything."""
+    known, icon = _cached((host or "").lower())
+    return icon if known else None
+
+
+# Strong references: asyncio keeps only a weak one to a task nothing else holds.
+_warming: set[asyncio.Task] = set()
+
+
+def warm(hosts: list[str], *, budget_seconds: float) -> None:
+    """Fetch the icons of ``hosts`` the cache doesn't know into it, on a task
+    of its own, so a later event can carry them. Never waited for."""
+    unknown = [h for h in dict.fromkeys(x.lower() for x in hosts if x) if not _cached(h)[0]]
+    if not unknown:
+        return
+    task = asyncio.create_task(icons_into({}, unknown, budget_seconds=budget_seconds), name="cowork-favicons-warm")
+    _warming.add(task)
+    task.add_done_callback(_warming.discard)
