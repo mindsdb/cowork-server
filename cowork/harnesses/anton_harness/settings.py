@@ -81,6 +81,11 @@ def ask_before_outside_writes(anton_settings: "AntonSettings") -> None:
     anton_settings.write_approval = True
 
 
+#: Whether anton's write check is known to find each write outside Cowork. It reads code before it runs, and it has
+#: missed some on code nobody had shown it, so Auto leaves each Anton start to the person. True lets Auto start one.
+WRITE_CHECK_FINDS_EVERY_WRITE = False
+
+
 def anton_write_approval() -> AntonWriteApproval | None:
     """How a Factory Anton agent's turns hold a write outside Cowork for the person's card
     (``ask_before_outside_writes``). None for an anton that can't hold them, which no go starts
@@ -88,7 +93,8 @@ def anton_write_approval() -> AntonWriteApproval | None:
     such write is refused."""
     if not asks_before_outside_writes():
         return None
-    return AntonWriteApproval(on=get_app_settings().ask_user_enabled, unchecked="all")
+    return AntonWriteApproval(on=get_app_settings().ask_user_enabled,
+                              unchecked="all" if WRITE_CHECK_FINDS_EVERY_WRITE else None)
 
 
 def check_write_approval_startup(

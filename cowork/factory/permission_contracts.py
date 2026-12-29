@@ -60,14 +60,14 @@ class AntonWriteApproval(BaseModel):
 
     #: Whether each write outside Cowork waits on a card. False where the server has questions off, which refuses it.
     on: bool
-    #: Which steps whose code the write check can't read wait too. Always ``all`` for a Factory agent: a step it can't
-    #: read waits, or the scratchpad refuses what it sends.
+    #: ``all`` where each write outside Cowork is known to wait. None while anton's write check can miss one
+    #: (``anton_harness.settings.WRITE_CHECK_FINDS_EVERY_WRITE``), so the card says Cowork can't tell.
     unchecked: UncheckedMode | None
 
     @property
     def holds_every_write(self) -> bool:
-        """Whether an Anton agent asks before each write outside Cowork. Auto starts any Anton agent only then: every
-        Anton agent can run a cell that writes."""
+        """Whether an Anton agent is known to ask before each write outside Cowork. Auto starts any Anton agent only
+        then: every Anton agent can run a cell that writes."""
         return self.on and self.unchecked == "all"
 
 

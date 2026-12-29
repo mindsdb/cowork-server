@@ -245,9 +245,11 @@ def _set_anton_holds_writes(monkeypatch, *, can: bool) -> None:
 
 @pytest.fixture
 def anton_writes_ask(monkeypatch):
-    """The installed Anton can hold each write outside Cowork, whichever build the tests run on, and questions are
-    on, so each Anton agent asks before one, as Auto needs before it starts one."""
+    """The installed Anton can hold a write outside Cowork, whichever build the tests run on, its check is taken to
+    find each one, and questions are on, as Auto needs before it starts an Anton agent. As it ships, the check isn't
+    (``WRITE_APPROVALS``)."""
     _set_anton_holds_writes(monkeypatch, can=True)
+    monkeypatch.setattr(anton_settings, "WRITE_CHECK_FINDS_EVERY_WRITE", True)
 
 
 def anton_on_own_key(home) -> None:
@@ -1073,33 +1075,39 @@ async def test_a_general_work_item_in_auto_starts_answer_on_its_shipped_anton_ro
 
 
 class WriteApprovalCase(NamedTuple):
-    """Whether the installed Anton can hold a write outside Cowork, whether the server has questions on, and the
-    server's own ANTON_WRITE_APPROVAL and ANTON_WRITE_APPROVAL_UNCHECKED; then what the next-agent card carries
-    (None for an Anton that can't hold one), and whether Auto starts an Anton agent."""
+    """Whether the installed Anton can hold a write outside Cowork, whether the server has questions on, the server's
+    own ANTON_WRITE_APPROVAL and ANTON_WRITE_APPROVAL_UNCHECKED, and whether Anton's check is taken to find every
+    write; then what the next-agent card carries (None for an Anton that can't hold one), and whether Auto starts an
+    Anton agent."""
 
     case: str
     can_hold: bool
     questions_on: bool
     server_setting: tuple[str, str]
+    finds_every_write: bool
     shown: AntonWriteApproval | None
     starts: bool
 
 
-#: A Factory agent asks before each write outside Cowork whatever the server's own setting says, so only an Anton that
-#: can't hold one, or a server that can't ask, keeps Auto from starting an Anton agent.
+#: A Factory agent asks before a write outside Cowork whatever the server's own setting says. Auto leaves an Anton
+#: start to the person where Anton's check may miss one, as it ships, where Anton can't hold one, and where the server
+#: can't ask.
 WRITE_APPROVALS: list[WriteApprovalCase] = [
-    WriteApprovalCase("the server's own setting is off", True, True, ("false", "all"),
+    WriteApprovalCase("the server's own setting is off", True, True, ("false", "all"), True,
                       AntonWriteApproval(on=True, unchecked="all"), True),
-    WriteApprovalCase("the server's own setting lets some writes run", True, True, ("true", "own"),
+    WriteApprovalCase("the server's own setting lets some writes run", True, True, ("true", "own"), True,
                       AntonWriteApproval(on=True, unchecked="all"), True),
-    WriteApprovalCase("questions are off", True, False, ("true", "all"),
+    WriteApprovalCase("as it ships", True, True, ("true", "all"), anton_settings.WRITE_CHECK_FINDS_EVERY_WRITE,
+                      AntonWriteApproval(on=True, unchecked=None), False),
+    WriteApprovalCase("questions are off", True, False, ("true", "all"), True,
                       AntonWriteApproval(on=False, unchecked="all"), False),
-    WriteApprovalCase("Anton can't hold a write outside Cowork", False, True, ("true", "all"), None, False),
+    WriteApprovalCase("Anton can't hold a write outside Cowork", False, True, ("true", "all"), True, None, False),
 ]
 
 
 def _set_write_approval(monkeypatch, case: WriteApprovalCase) -> None:
     _set_anton_holds_writes(monkeypatch, can=case.can_hold)
+    monkeypatch.setattr(anton_settings, "WRITE_CHECK_FINDS_EVERY_WRITE", case.finds_every_write)
     monkeypatch.setattr(get_app_settings(), "ask_user_enabled", case.questions_on)
     monkeypatch.setenv("ANTON_WRITE_APPROVAL", case.server_setting[0])
     monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", case.server_setting[1])
@@ -1110,8 +1118,8 @@ async def test_auto_starts_an_anton_writer_only_where_each_write_outside_cowork_
     anton_go, mindshub_signed_in, api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
     case,
 ):
-    """Build, which writes code, opens on the person's own Anton picks. Auto starts it where Anton can hold each write
-    outside Cowork and the server can ask, as it starts a Codex · MindsHub writer only while its writes ask. The card
+    """Build, which writes code, opens on the person's own Anton picks. Auto starts it only where Anton is known to
+    hold each write outside Cowork and the server can ask, as it starts a Codex · MindsHub writer only while its writes ask. The card
     carries both. Otherwise the route refuses Auto's start, makes no branch and writes no line, and the person's click
     is recorded."""
     checkout = _repository(tmp_path, add_work_item_project_resources)

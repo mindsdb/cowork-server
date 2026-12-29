@@ -219,16 +219,16 @@ def _label(agent: FlowAgent) -> str:
     return FLOW_AGENT_LABELS[agent]
 
 
-def _start(cell: AutoCell) -> Expected | None:
+def _start(cell: AutoCell, *, anton_waits: bool) -> Expected | None:
     """Start, when the next agent runs on MindsHub on both the picks the ask opened on and the person's own picks,
     and no setting would leave it unwatched: a hosted Claude setting that skips asks or can't be read. A Codex ·
-    MindsHub writer builds in Ask for approval whatever its Project's mode, and any Anton agent asks before each write
-    outside Cowork whatever the server's own write approval says."""
+    MindsHub writer builds in Ask for approval whatever its Project's mode. With ``anton_waits``, any Anton agent
+    waits on the person whatever the server's own write approval says, since Anton's write check can miss a write."""
     agent = HANDOFF_STARTS[cell.opener]
     if not (_start_runs_on_mindshub(cell.next_path, cell.setting)
             and _start_runs_on_mindshub(cell.prefill, cell.setting)):
         return None
-    if cell.next_path == "claude_mindshub" and cell.setting in CLAUDE_HOLDS:
+    if cell.next_path == "claude_mindshub" and cell.setting in CLAUDE_HOLDS or cell.next_path == "anton" and anton_waits:
         return None
     assert cell.next_path is not None
     picks = [START_LABELS[cell.next_path], "high effort"]
@@ -249,9 +249,10 @@ def _plan_line(cell: AutoCell, agent: str) -> str:
     return f"Approved {agent}'s plan, for a build at high effort{ultracode}."
 
 
-def auto_answers(cell: AutoCell) -> Expected | None:
+def auto_answers(cell: AutoCell, *, anton_waits: bool = True) -> Expected | None:
     """What Auto gives the cell's ask, or None when the ask waits on the user. A wrong answer marked ``by_auto``
-    changes only what the window sends, so its cell expects Auto's own answer here."""
+    changes only what the window sends, so its cell expects Auto's own answer here. Without ``anton_waits``, what it
+    gives where Auto may start an Anton agent, as the base's could."""
     # Auto answers only on a work item in Auto, for an ask that first opened after the item's mode last changed,
     # only when the agent that asks runs on MindsHub by its newest launch, and for a question, a plan or a sign-off
     # only when the asker is the work item's current agent. An ask behind an older ask of its agent waits until
@@ -262,7 +263,7 @@ def auto_answers(cell: AutoCell) -> Expected | None:
     if cell.asker == "anton" and cell.setting == "anton_own_key":
         return None
     if cell.opener in HANDOFF_STARTS:
-        return _start(cell)
+        return _start(cell, anton_waits=anton_waits)
     if cell.opener in AUTO_SIGN_OFFS:
         return Expected(decision="sign_off", line=f"Signed off {_label(AUTO_SIGN_OFFS[cell.opener])}'s work.")
     if cell.opener in OWN_HOOK_PLANS:
@@ -309,10 +310,10 @@ class Reason(BaseModel):
 
 
 #: Why Auto's side of a cell changed from the base, one reason per change the head makes.
-ANTON_ASKS_UNDER_ANY_SETTING = Reason(may_change=AUTO_SIDE, why=(
-    "A Factory Anton agent asks before each write outside Cowork whatever the server's own ANTON_WRITE_APPROVAL says, "
-    "so Auto starts an Anton writer under any of its values. The base left it to the person unless that setting held "
-    "every write."
+ANTON_WAITS = Reason(may_change=AUTO_SIDE, why=(
+    "Auto leaves each Anton start to the person: a Factory Anton agent asks before the writes outside Cowork that "
+    "Anton's write check finds, whatever the server's own ANTON_WRITE_APPROVAL says, and the check can miss one. The "
+    "base started an Anton writer while that setting held every write, and one that writes no code under any setting."
 ))
 CODE_SPANS = Reason(may_change={"log"}, why=(
     "Auto's log shows each value an agent or the person wrote, such as Claude's model, a question and its option, "
@@ -392,16 +393,16 @@ ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
     "couldn't show these tools' arguments, so only the tab answered, and a click and Auto's send both found no hold."
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
-REASONS = (ANTON_ASKS_UNDER_ANY_SETTING, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, CODEX_ASKS, ENGINE_ASKS_ON_ANY_PROJECT, PLAN_BUILD,
+REASONS = (ANTON_WAITS, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, CODEX_ASKS, ENGINE_ASKS_ON_ANY_PROJECT, PLAN_BUILD,
            QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN, AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION,
            DIALOG_HOLDS_NO_PLAN)
 
 
-def _base_held_anton(cell: AutoCell) -> bool:
-    """Whether the base left the cell's next agent on Anton to the person where the head's Auto starts it: one that
-    writes code, under a server write approval that doesn't hold every write."""
-    return (cell.next_path == "anton" and HANDOFF_STARTS.get(cell.opener) in WRITERS
-            and cell.setting not in BASE_ANTON_HOLDS_EVERY_WRITE and auto_answers(cell) is not None)
+def _base_started_anton(cell: AutoCell) -> bool:
+    """Whether the base's Auto started the cell's next agent on Anton, where the head waits on the person: one that
+    writes no code, or a writer under a server write approval that holds every write."""
+    return (cell.next_path == "anton" and auto_answers(cell, anton_waits=False) is not None
+            and (HANDOFF_STARTS.get(cell.opener) not in WRITERS or cell.setting in BASE_ANTON_HOLDS_EVERY_WRITE))
 
 
 def why_changed(cell: AutoCell) -> Reason | None:
@@ -418,8 +419,8 @@ def why_changed(cell: AutoCell) -> Reason | None:
         return EDITED_WHILE_WAITING
     if cell.variant == "asked_again_after_restart" and cell.mode == "auto_after":
         return ASKED_AGAIN
-    if _base_held_anton(cell):
-        return ANTON_ASKS_UNDER_ANY_SETTING
+    if _base_started_anton(cell):
+        return ANTON_WAITS
     if cell.opener in ARGUMENT_CARDS:
         return ARGUMENTS_SHOWN
     expected = auto_answers(cell)

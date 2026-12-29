@@ -284,8 +284,8 @@ CROSSED_MODES: tuple[Mode, ...] = ("manual", "auto", "auto_after")
 #: plan's go says otherwise, and a writer's go with Ask in the Inbox (``ask_first``) on such a Project. The Anton
 #: family: the person's own Anthropic key saved in Settings, which puts Anton's turns on that key and off MindsHub;
 #: and the server's own write approval on with ``all`` unchecked writes held, the one member the base's Auto started
-#: an Anton writer under, on with ``own``, off, and a value Anton can't read. A Factory agent asks before each write
-#: outside Cowork under any of them, so none decides at the head. ``none`` leaves it at Anton's own default, off, since
+#: an Anton writer under, on with ``own``, off, and a value Anton can't read. At the head Auto leaves each Anton start
+#: to the person, so none decides there. ``none`` leaves it at Anton's own default, off, since
 #: the bench gives Anton's settings no .env file to read. ``anton_own_key`` keeps it on with ``all``, so only the key
 #: moves.
 Setting = Literal[
