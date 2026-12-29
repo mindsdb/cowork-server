@@ -144,6 +144,20 @@ async def test_a_failing_follow_up_does_not_undo_the_edit(made, heard):
     assert done.rev == 2 and _texts(made.folder)[0] == "Agent."
 
 
+async def test_edits_queued_behind_a_follow_up_that_could_not_start_are_written(made, heard, monkeypatch):
+    async def no_thread(fn, *, deadline=True, **kw):
+        if not deadline:  # only the follow-up waits without one
+            raise RuntimeError("can't start new thread")
+        return await run_efs(fn, deadline=deadline, **kw)
+
+    monkeypatch.setattr(writer, "run_efs", no_thread)
+    monkeypatch.setattr(writer, "MAX_BATCH", 1)
+    agents, anns = await asyncio.gather(
+        submit(made.folder, _edit(made.doc, 0, "Agent.", by="agent", on_written=lambda: None)),
+        submit(made.folder, _edit(made.doc, 1, "Ann.", scope=ANN)))
+    assert (agents.rev, anns.rev) == (2, 3) and _texts(made.folder)[:2] == ["Agent.", "Ann."]
+
+
 async def test_people_do_not_wait_for_what_follows_the_agents_edit(made, heard):
     follow_up = threading.Event()
     agents = asyncio.create_task(submit(made.folder, _edit(
