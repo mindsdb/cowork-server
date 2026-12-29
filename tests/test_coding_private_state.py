@@ -5,13 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
 import threading
 import tomllib
-from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 from pathlib import Path
@@ -28,6 +26,8 @@ from cowork.coding.private_state import deny_other_children, private_filesystem
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.project_extra_folders import _UNSUPPORTED_CHARACTERS
+from tests.codex_globs import changed as _changed, codex_denies as _codex_denies, codex_regex as _codex_regex
+from tests.codex_globs import glob_names as _glob_names
 
 
 _TASK = "e6bb1ba5-27bb-4960-9e0b-e1416901d2fe"
@@ -158,46 +158,6 @@ def test_an_extra_folders_agent_settings_and_git_store_stay_read_only(
     assert (filesystem[str(extra / ".claude")], filesystem[str(extra / ".git")]) == ("read", "read")
 
 
-@lru_cache(maxsize=None)
-def _codex_regex(pattern: str) -> str:
-    """The regex Codex 0.154 writes for a filesystem glob (``seatbelt_regex_for_glob`` in its ``seatbelt.rs``): ``**``
-    crosses folders, ``*`` and ``?`` stay inside one name, a negated class matches ``/`` too, and braces alternate."""
-    regex, index, depth = "", 0, 0
-    while index < len(pattern):
-        char = pattern[index]
-        if pattern.startswith("**", index):
-            regex, index = regex + ".*", index + 2
-            continue
-        if char in "*?":
-            regex += "[^/]*" if char == "*" else "[^/]"
-        elif char == "[":
-            end = pattern.index("]", index + 2)
-            chars = pattern[index + 1:end]
-            regex += f"[^{chars[1:]}]" if chars.startswith("!") else f"[{chars}]"
-            index = end
-        elif char == "{":
-            regex, depth = regex + "(", depth + 1
-        elif char == "}" and depth:
-            regex, depth = regex + ")", depth - 1
-        elif char == "," and depth:
-            regex += "|"
-        else:
-            regex += re.escape(char)
-        index += 1
-    return f"^{regex}$"
-
-
-def _glob_names(pattern: str, path: str) -> bool:
-    """Whether Codex's filesystem glob ``pattern`` names ``path``. macOS matches a path's bytes, not its characters."""
-    return re.search(_codex_regex(pattern).encode(), path.encode()) is not None
-
-
-def _codex_denies(filesystem: dict[str, str], path: Path) -> bool:
-    """Whether a ``none`` entry of the profile's table names ``path`` or a folder it is in."""
-    names = [str(path), *map(str, path.parents)]
-    return any(access == "none" and any(_glob_names(key, name) for name in names) for key, access in filesystem.items())
-
-
 def test_large_cache_rules_preserve_exact_ids_and_their_descendants(tmp_path: Path) -> None:
     # The aa and bb prefixes share continuation b; their column-wise combination ab needs c.
     prefix = "a" * 21
@@ -227,12 +187,6 @@ def _factory_worktrees(home: Path, *, build: bool, count: int) -> list[Path]:
         return [_session_folder(home) / _TASK / resource for resource in resources]
     return [_session_folder(home) / f"bw_{_resource_key(index + 1000)}" / resource
             for index, resource in enumerate(resources)]
-
-
-def _changed(name: str, index: int) -> str:
-    """``name`` with the one character at ``index`` changed."""
-    index %= len(name)
-    return name[:index] + ("0" if name[index] != "0" else "1") + name[index + 1:]
 
 
 def _near_misses(worktrees: list[Path], *, build: bool) -> list[Path]:
