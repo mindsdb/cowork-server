@@ -18,8 +18,9 @@ from cowork.factory.tray_contracts import TrayNoteCreate, TrayRetry, TraySendNot
 from cowork.factory.tray_reopen import record_reopen_go
 from cowork.factory.write_path import read_transaction
 from tests.factory.tray_setup import FIRST, OWNER, PROJECT, launch, note_body
+from tests.support.waits import HANG_SECONDS
 from tests.support.coding.service_fakes import (
-    CREDS, GIT_WAIT_SECONDS, FakeEngine, repository, service_with, wait_for_status, wait_for_turn_thread,
+    CREDS, FakeEngine, repository, service_with, wait_for_status, wait_for_turn_thread,
 )
 
 
@@ -30,7 +31,7 @@ def cancelled_writer(tmp_path: Path):
     created = service.create_session(
         SessionCreateRequest(path=str(repository(tmp_path)), prompt="Long turn"), CREDS, "fake", "fake-model",
     )
-    assert engine.started.wait(timeout=GIT_WAIT_SECONDS)
+    assert engine.started.wait(timeout=HANG_SECONDS)
     service.cancel(created.id)
     wait_for_status(service, created.id, SessionStatus.cancelled)
     wait_for_turn_thread(created.id)

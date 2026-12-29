@@ -11,6 +11,8 @@ from cowork.coding.questions import (
     unavailable_answers,
 )
 
+from tests.support.waits import HANG_SECONDS
+
 
 PARAMS = {"questions": [{"id": "layout", "header": "Layout", "question": "Which layout?", "isOther": True,
     "options": [{"label": "Compact", "description": "Keep it simple"}, {"label": "Spacious", "description": "More room"}]}]}
@@ -20,7 +22,7 @@ def start(broker, opened):
     result = []
     thread = threading.Thread(target=lambda: result.append(broker.request("task", PARAMS)))
     thread.start()
-    assert opened.wait(1)
+    assert opened.wait(timeout=HANG_SECONDS)
     return thread, result
 
 
@@ -170,7 +172,7 @@ def test_an_oversized_question_reaches_the_person_through_the_broker():
     result = []
     thread = threading.Thread(target=lambda: result.append(broker.request("task", params)))
     thread.start()
-    assert opened.wait(1)
+    assert opened.wait(timeout=HANG_SECONDS)
     broker.resolve("task", pending[0].id, QuestionResponse(answers={"layout": ["Compact"]}))
     thread.join(1)
     assert result == [{"answers": {"layout": {"answers": ["Compact"]}}}]

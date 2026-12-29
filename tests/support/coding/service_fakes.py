@@ -18,6 +18,7 @@ from cowork.coding.contracts import (
 from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.engines.registry import CodingEngineRegistry
 from cowork.coding.service import CodingService
+from tests.support.waits import HANG_SECONDS
 
 CREDS = EngineCredentials(minds_url="https://example.invalid", minds_api_key="test-key")
 
@@ -41,13 +42,8 @@ def repository(tmp_path: Path) -> Path:
     return repo
 
 
-# Where Git LFS is installed, as on the macOS CI runner, each Git status read
-# runs sandboxed, which adds seconds to preparing and finishing a task.
-GIT_WAIT_SECONDS = 10
-
-
 def wait_for_status(
-    service: CodingService, session_id: str, status: SessionStatus, *, timeout: float = GIT_WAIT_SECONDS,
+    service: CodingService, session_id: str, status: SessionStatus, *, timeout: float = HANG_SECONDS,
 ) -> CodingSession:
     """Wait for a task to reach ``status`` and return it as it is then."""
     deadline = time.monotonic() + timeout
@@ -80,7 +76,7 @@ def wait_for_run_to_follow(service: CodingService, session_id: str) -> CodingSes
     The run follows the session in a separate save, so a read between the two
     sees them disagree. A remote runtime owns its run's status; not for those.
     """
-    deadline = time.monotonic() + GIT_WAIT_SECONDS
+    deadline = time.monotonic() + HANG_SECONDS
     session = service.get_session(session_id)
     while time.monotonic() < deadline and session.run_status != session.status.value:
         time.sleep(0.01)
@@ -104,7 +100,7 @@ def wait_for_turn_thread(session_id: str) -> None:
 
 def wait_for_workspace(service: CodingService, session_id: str) -> CodingSession:
     """Wait for a new task's background preparation to give it a workspace."""
-    deadline = time.monotonic() + GIT_WAIT_SECONDS
+    deadline = time.monotonic() + HANG_SECONDS
     while time.monotonic() < deadline:
         session = service.get_session(session_id)
         if session.workspace_path or session.status == SessionStatus.failed:

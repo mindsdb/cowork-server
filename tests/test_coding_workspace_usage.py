@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from tests.support.coding.service_fakes import CREDS, FakeEngine, copy_folders_without_git, git, repository, service_with, wait_for_status
+from tests.support.waits import HANG_SECONDS
 
 import pytest
 
@@ -98,14 +99,14 @@ def test_asking_for_usage_answers_at_once_and_measures_in_the_background(tmp_pat
 
     def slow_ids():
         started.set()
-        assert release.wait(timeout=3)
+        assert release.wait(timeout=HANG_SECONDS)
         return ["task-1"]
 
     usage = WorkspaceUsage(lambda: roots(tmp_path), slow_ids)
 
     first = usage.snapshot()
     assert first.measured_at is None and first.measuring
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
     assert usage.snapshot().measuring  # one measurement at a time
     release.set()
     thread = usage._thread
@@ -169,12 +170,12 @@ def test_a_measurement_that_overlaps_an_invalidation_is_not_trusted(tmp_path: Pa
 
     def slow_ids():
         started.set()
-        assert release.wait(timeout=3)
+        assert release.wait(timeout=HANG_SECONDS)
         return ["task-1"]
 
     usage = WorkspaceUsage(lambda: roots(tmp_path), slow_ids, max_age=timedelta(hours=1))
     usage.snapshot()
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
     usage.invalidate()  # the workspace became ready mid-measurement
     release.set()
     join_measurement(usage)
