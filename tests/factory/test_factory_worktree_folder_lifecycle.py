@@ -1,5 +1,7 @@
 """Real Git worktrees remain attached to their creation root when either folder setting changes."""
 
+import os
+import threading
 from pathlib import Path
 from uuid import UUID
 
@@ -22,6 +24,26 @@ from tests.factory.test_start_box import PICK
 from tests.factory.test_worktrees import git, make_repository, worktree_list
 
 reader_api = test_worktrees.api
+
+
+@pytest.fixture(autouse=True)
+def _report_threads_and_descriptors():
+    """Diagnostic only: pytest shows this output when a test fails."""
+    def report(when: str) -> None:
+        names = sorted(f"{t.name}:{getattr(getattr(t, '_target', None), '__qualname__', None)}" for t in threading.enumerate())
+        print(f"[{when}] threads: {names}")
+        if os.path.isdir("/proc/self/fd"):
+            links = []
+            for fd in sorted(os.listdir("/proc/self/fd"), key=int):
+                try:
+                    links.append(f"{fd}->{os.readlink(f'/proc/self/fd/{fd}')}")
+                except OSError:
+                    pass
+            print(f"[{when}] fds: {links}")
+
+    report("setup")
+    yield
+    report("teardown")
 writer_api = test_start_box.api
 body = test_start_box.body
 
