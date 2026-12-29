@@ -11,12 +11,14 @@ import asyncio
 import io
 import json
 import os
+import threading
 import urllib.error
 from pathlib import Path
 from uuid import UUID
 
 import pytest
 
+from cowork.common.paths import pinned_dir
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.services import artifacts as a
 from cowork.services import artifact_identity
@@ -602,6 +604,29 @@ def test_a_pinned_record_read_never_follows_a_link_out_of_the_artifact(source, t
         page = io_folder / "dist" / "index.html"
         assert a._load_published_map(page.parent)
         assert a._load_page_record(page, folder=io_folder, pinned_folder=pinned) == {}
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs require POSIX")
+def test_a_fifo_in_place_of_the_publish_record_reads_as_no_record(tmp_path):
+    record = tmp_path / ".published.json"
+    os.mkfifo(record)
+    read: list[dict] = []
+
+    def load():
+        with pinned_dir(tmp_path) as pinned:
+            read.append(a._load_published_map_pinned(pinned))
+
+    reader = threading.Thread(target=load, daemon=True)
+    reader.start()
+    reader.join(timeout=5)
+    waited = reader.is_alive()
+    if waited:
+        # Opening the other end releases a reader blocked in open().
+        os.close(os.open(record, os.O_RDWR | os.O_NONBLOCK))
+        reader.join(timeout=5)
+
+    assert not waited
+    assert read == [{}]
 
 
 # -- deleting an artifact whose live pages sit in subfolders -------------------

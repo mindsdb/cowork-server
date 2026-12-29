@@ -165,8 +165,9 @@ def main() -> None:
                 f"Closing: {reason}. The bot proposes again when there is something to lock.")
         return
 
-    title = (f"fix(deps): lock anton-agent's final {version} instead of {locked} (ENG-4355)" if final
-             else f"fix(deps): lock anton-agent's release candidate {version} instead of {locked} (ENG-5048)")
+    # No ticket IDs in titles or bodies: Linear would link every bot PR and reopen the ticket.
+    title = (f"fix(deps): lock anton-agent's final {version} instead of {locked}" if final
+             else f"fix(deps): lock anton-agent's release candidate {version} instead of {locked}")
     # A person who closed this exact proposal without merging declined it, for
     # example because the final lacks the candidate's code. Don't reopen it.
     # A newer final or a newly locked candidate changes the title and is proposed.
@@ -227,7 +228,7 @@ def main() -> None:
 
 def final_body(locked: str, version: str) -> str:
     return (
-        f"Staging locks `{locked}`. This proposes final `{version}` for ENG-4355, sets "
+        f"Staging locks `{locked}`. This proposes final `{version}`, sets "
         "a release-candidate `anton-agent` floor in `pyproject.toml` to it, and removes "
         "anton-agent's production pre-release allowance.\n\n"
         "Before merging, check that the final contains the anton changes staging needs, "
@@ -252,7 +253,7 @@ def candidate_body(locked: str, version: str, others: list[str]) -> str:
                  + "\n".join(f"- {line}" for line in others))
     return (
         f"Staging locks `{locked}`. This locks anton's newest release candidate, `{version}`, "
-        "so staging tests the agent code that ships next (ENG-5048). It leaves the "
+        "so staging tests the agent code that ships next. It leaves the "
         "`anton-agent` floor alone and removes an anton-agent pre-release allowance that "
         "doesn't name the new lock.\n\n"
         f"{merge}\n\n"

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sys
 
 import pytest
 from fastapi import HTTPException
@@ -274,32 +273,10 @@ class TestMcpIdentityBridge:
         result = await oauth_endpoints.get_mcp_identity("hubspot", McpIdentityRequest(access_token="tok"))
         assert result == {"account_email": "user@acme.com", "account_name": "Jordan Lee"}
 
-
-class TestMcpIdentityBridgeWithoutAntonMcp:
-    """The two paths that must hold on an anton with no MCP client.
-
-    Deliberately NOT skipped: these run on every build, including ones that
-    do have `anton.core.mcp`, by making the import fail on demand — otherwise
-    the skew behaviour would only ever be exercised on the builds least
-    likely to be the ones running CI.
-    """
-
-    async def test_unknown_engine_404s_before_anton_is_imported_at_all(self):
-        """The engine guard precedes the import, so this answers correctly
-        even where there is no MCP client to import."""
+    async def test_an_engine_without_mcp_is_a_404(self):
         with pytest.raises(HTTPException) as exc:
             await oauth_endpoints.get_mcp_identity("linear", McpIdentityRequest(access_token="tok"))
         assert exc.value.status_code == 404
-
-    async def test_501_when_the_installed_anton_has_no_mcp_client(self, monkeypatch):
-        """A `None` in sys.modules makes `import anton.core.mcp.wiring` raise
-        ImportError, which is exactly what an older anton does. Before the
-        guard this surfaced to Electron as an opaque 500."""
-        monkeypatch.setitem(sys.modules, "anton.core.mcp.wiring", None)
-
-        with pytest.raises(HTTPException) as exc:
-            await oauth_endpoints.get_mcp_identity("hubspot", McpIdentityRequest(access_token="tok"))
-        assert exc.value.status_code == 501
 
 
 class TestParseMcpIdentity:

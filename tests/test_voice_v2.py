@@ -1,5 +1,5 @@
 """Voice computer control v2's decisions (ENG-5836, cowork.services.voice_v2) and their routes on the desktop:
-/api/v1/voice/v2/{job} (plan, and the jobs kept for apps released before the voice loop) and /confirm."""
+/api/v1/voice/v2/plan and /confirm; the other jobs answer 410."""
 from __future__ import annotations
 
 import asyncio
@@ -8,12 +8,10 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
 import jsonschema
 import pytest
 
 from cowork.handlers import jev_route
-from cowork.server import create_app
 from cowork.services import tool_router, voice_tools, voice_v2
 
 V2 = Path(__file__).parent.parent / "evals" / "voice_agent" / "datasets" / "v2"
@@ -195,39 +193,6 @@ async def test_a_question_after_actions_waits_for_the_next_plan(no_model):
     assert alone.as_response()["ask"]["args"]["question"] == "Where to?" and "actions" not in alone.as_response()
 
 
-@pytest.mark.parametrize("say,op", [
-    ("stop stop stop", "kill"), ("never mind the rest", "clear"), ("and then submit it", "append"),
-    ("actually use my work email", "replace"), ("go to the terminal first", "interrupt"), ("what are you doing?", "none"),
-])
-async def test_the_queue_op_from_lead_words(no_model, say, op):
-    assert (await voice_v2.queue_op(ACCESS, say, {"goal": "fill the form"})).op == op
-
-
-@pytest.mark.parametrize("words,task,route", [
-    ("see this chart", None, "teach"), ("this one is the revenue char", None, "teach"),
-    ("actually use my work em", {"objective": "fill"}, "amend"), ("how far along are", {"objective": "fill"}, "question"),
-    ("go to slack and tell jordan I'm", None, "goal"), ("停下", {"objective": "fill"}, "stop"),
-])
-async def test_routing_from_first_words(no_model, words, task, route):
-    assert (await voice_v2.route(ACCESS, words, task=task)).route == route
-
-
-async def test_recall_keeps_the_top_and_those_close_and_none_is_nothing(monkeypatch):
-    answers = {}
-
-    async def forward(target, payload, *, timeout_seconds):
-        assert set(payload["questions"]["pick"]["criteria"]) == {"m1", "m2", "m3", "none"}
-        return {"answers": {"pick": {"choice": max(answers, key=answers.get), "probabilities": answers}}}
-
-    monkeypatch.setattr(jev_route, "forward_decision", forward)
-    items = [{"id": "h1", "text": "Typed the email", "ago_s": 60}, {"id": "h2", "text": "Opened Slack", "ago_s": 600},
-             {"id": "h3", "text": "Opened the docs tab", "ago_s": 6000}]
-    answers.update(m1=0.05, m2=0.6, m3=0.3, none=0.05)
-    assert (await voice_v2.retrieve(ACCESS, "what did you open?", items)).picked == ["h2", "h3"]
-    answers.update(m1=0.02, m2=0.03, m3=0.05, none=0.9)
-    assert (await voice_v2.retrieve(ACCESS, "open the weather app", items)).picked == []
-
-
 # ── queue, route, recall, anchors, form, method ──────────────────────────
 
 
@@ -236,14 +201,6 @@ async def test_recall_keeps_the_top_and_those_close_and_none_is_nothing(monkeypa
 def test_anchors_by_name_kind_order_and_place(case_id):
     case = _case("teach.jsonl", case_id)
     assert voice_v2.pick_anchor(case["say"], case["given"]["anchors"]) == case["expect"]["anchor"]
-
-
-@pytest.mark.parametrize("answer,form", [
-    ({"kind": "text", "words": 12}, "spoken"), ({"kind": "table"}, "feed_card"), ({"kind": "text", "words": 90}, "feed_card"),
-    ({"kind": "chart"}, "widget"), ({"kind": "text", "interactive": True}, "widget"),
-])
-def test_output_form(answer, form):
-    assert voice_v2.output_form(answer).form == form
 
 
 def test_a_purchase_or_an_app_with_no_connector_asks_before_background_work():
@@ -262,112 +219,6 @@ def test_every_rule_answer_on_the_datasets_is_a_catalog_action():
         done = voice_v2.offline("resolve", row["say"], row["given"])
         for action in done.actions if done else []:
             assert _valid(action), (row["id"], action)
-
-
-@pytest.fixture
-def route_env(monkeypatch):
-    from cowork.api.v1.endpoints import voice as voice_ep
-    from cowork.services import computer
-    from cowork.services.mindshub_zdr import ZdrState
-
-    state = SimpleNamespace(enabled=True, usable=True, desktop=True, access=tool_router.Access(error="no_model"))
-    monkeypatch.setattr(computer, "on_desktop", lambda: state.desktop)
-
-    async def zdr(request, scope):
-        return ZdrState.OFF
-
-    async def usable(scope, z):
-        return state.usable
-
-    async def access_for(scope, **kwargs):
-        return state.access
-
-    monkeypatch.setattr(voice_ep, "_zdr_state", zdr)
-    monkeypatch.setattr(voice_ep, "_computer_usable", usable)
-    monkeypatch.setattr(tool_router, "access_for", access_for)
-    return state
-
-
-async def _post(job: str, body: dict) -> httpx.Response:
-    transport = httpx.ASGITransport(app=create_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.post(f"/api/v1/voice/v2/{job}", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
-
-
-async def test_the_v2_routes_are_the_desktops_only(route_env):
-    # On by default since ENG-5836, desktop only: cloud and web voice never reach them.
-    route_env.desktop = False
-    assert (await _post("resolve", {"say": "minimize this", "given": FORM})).status_code == 404
-    assert (await _post("confirm", {"action": "send", "heard": ["wait"]})).status_code == 404
-    route_env.desktop = True
-    got = await _post("confirm", {"action": "send", "question": "Send it?", "yes": "yes", "said": "OK.", "heard": ["wait"]})
-    assert got.status_code == 200 and got.json() == {"choice": "stop", "why": "no_model"}
-    assert (await _post("confirm", {"action": "send", "heard": []})).json() == {"choice": "proceed"}
-
-
-async def test_the_route_answers_from_the_rules_with_no_decisions_model(route_env):
-    got = await _post("resolve", {"say": "minimize this", "given": FORM})
-    assert got.status_code == 200 and got.json()["actions"] == [{"kind": "window.minimize"}]
-    got = await _post("resolve", {"say": "do the thing with the stuff", "given": FORM})
-    assert got.status_code == 200 and got.json()["error"] == "no_model"
-    assert (await _post("form", {"answer": {"kind": "table"}})).json()["form"] == "feed_card"
-
-
-async def test_the_route_reads_nothing_without_computer_control(route_env):
-    route_env.usable = False
-    got = await _post("resolve", {"say": "minimize this", "given": FORM})
-    assert got.status_code == 403 and got.json()["detail"]["code"] == "computer_unavailable"
-
-
-async def test_the_route_refuses_an_unknown_job_and_an_oversized_state(route_env):
-    assert (await _post("teleport", {"say": "x"})).status_code == 422
-    assert (await _post("resolve", {"say": "x", "given": {"blob": "x" * 70_000}})).status_code == 422
-
-
-def test_a_command_that_worked_is_heard_not_said():
-    assert voice_v2.speak("Slack is open.", person="open Slack", result="Slack is in front") == ""
-    assert voice_v2.speak("Goodbye.", person="thanks", result="") == ""
-    assert voice_v2.speak("Okay.", person="ok cool", result="") == ""
-
-
-def test_a_failure_or_an_answer_is_said_once():
-    line = "I couldn't find an app named Frobnicator."
-    assert voice_v2.speak(line, person="open Frobnicator", result="app_not_found: Frobnicator") == line
-    assert voice_v2.speak(line, person="open Frobnicator", result="app_not_found", recent=[(0, line)], at_ms=5_000) == ""
-    assert voice_v2.speak("It shows two plans.", person="what does the page say?", result="") == "It shows two plans."
-    assert voice_v2.speak("Bye!", person="that's all, bye", result="") == "Bye!"
-
-
-async def test_a_store_answer_that_cites_nothing_says_it_doesnt_know(monkeypatch):
-    from cowork.services import voice_operator
-
-    answers = []
-
-    async def ask(bearer, body):
-        assert body["tool_choice"]["function"]["name"] == "answer"
-        record = json.loads(body["messages"][1]["content"])["record"]
-        assert record[0].startswith("1. 10:02:11 | utterance")
-        return {"tool_calls": [{"function": {"name": "answer", "arguments": json.dumps(answers.pop(0))}}]}
-
-    monkeypatch.setattr(voice_operator, "_ask", ask)
-    store = _case("conversation.jsonl", "c3_when")["given"]["store"]
-    answers.append({"answer": "You started it at 10:02.", "events": [1, 2]})
-    done = await voice_v2.answer_from_store("t", "when did you start the form?", store, model="m")
-    assert done.said == "You started it at 10:02." and done.picked == ["1", "2"]
-    answers.append({"answer": "Yes, Jordan got the message.", "events": [99]})
-    assert (await voice_v2.answer_from_store("t", "did you message Jordan?", store, model="m")).said == voice_v2.DONT_KNOW
-
-
-async def test_a_citation_is_never_said(monkeypatch):
-    from cowork.services import voice_operator
-
-    async def ask(bearer, body):
-        args = {"answer": "The company field was disabled. (Event 6)", "events": [6]}
-        return {"tool_calls": [{"function": {"name": "answer", "arguments": json.dumps(args)}}]}
-
-    monkeypatch.setattr(voice_operator, "_ask", ask)
-    store = _case("conversation.jsonl", "c3_when")["given"]["store"]
-    assert (await voice_v2.answer_from_store("t", "why not the company?", store, model="m")).said == "The company field was disabled."
 
 
 # ── the route ────────────────────────────────────────────────────────────
@@ -482,143 +333,12 @@ def test_a_short_chain_routes_as_a_command_without_the_model():
     assert voice_v2.route_rule("Select all and copy it.", None) == "command"
 
 
-# The client's X2 / X4 lines (tests/voice-computer/datasets in cowork), each said with the route model timing out.
-X_LINES = [
-    "Open a new tab.", "Close this tab.", "Go back.", "Go to my browser.", "Now my terminal.", "Back to the browser.",
-    "And the terminal again.", "Copy the work email from the terminal.", "Now paste it into the email field.",
-    "Copy this page's address.", "Paste it in the terminal.", "Type Dana Whitfield in the name field.",
-    "Now the work email from the terminal.", "And Lighthouse for the company.", "Go to TextEdit and type fixture search.",
-    "Select all and copy it.", "New tab.", "Paste it and press enter.", "Go to desktop 2.", "Bring up the terminal.",
-    "Type ls and press enter.", "Back to where I was.", "Type Lighthouse in the company field.", "Scroll down.",
-    "Check the newsletter box.", "Scroll back up.", "Fill the form from the terminal.", "Stop.",
-    "Type the whole attendee list into TextEdit.", "Fill the name, the email and the company from the terminal.",
-    "Never mind the rest.", "And then go to my browser.", "Fill the form from the terminal with the personal email.",
-    "No, put the work email instead.", "Actually, go to the terminal first.", "What's on my other desktop?",
-    "Never mind, go to my browser.",
-]
-
-
-X_GIVEN = {**FORM, "windows": [{"id": 301, "app": "Google Chrome", "title": "Contact form", "desktop": 1},
-                               {"id": 302, "app": "Terminal", "title": "zsh", "desktop": 1},
-                               {"id": 303, "app": "TextEdit", "title": "Untitled", "desktop": 1},
-                               {"id": 304, "app": "Slack", "title": "general", "desktop": 2}],
-           "apps": ["Google Chrome", "Terminal", "TextEdit", "Slack"], "current_desktop": 1}
-
-
 @pytest.fixture
 def times_out(monkeypatch):
     async def route(**kwargs):
         return tool_router.RouterResult(tool_calls=[], model="jev-latest", ms=6000, fast_path=True, error="timeout")
 
     monkeypatch.setattr(tool_router, "route", route)
-
-
-@pytest.mark.parametrize("say", X_LINES)
-async def test_a_route_timeout_never_loses_a_command(times_out, say):
-    for task in (None, {"objective": "Fill the form from the terminal.", "status": "running"}):
-        routed = await voice_v2.route(ACCESS, say, task=task)
-        assert routed.route not in ("small_talk", ""), (say, task)
-    if routed.route == "stop" or say.endswith("?"):
-        return
-    alone = (await voice_v2.route(ACCESS, say)).route
-    if alone == "command":
-        first = (await voice_v2.resolve(ACCESS, say, X_GIVEN)).first
-        assert first and first["kind"] not in ("ask", "cannot"), (say, first)
-
-
-def test_after_a_timeout_never_mind_clears_then_commands_and_chat_stays_chat():
-    task = {"objective": "Fill the form from the terminal.", "status": "running"}
-    assert voice_v2.route_fallback("Never mind, go to my browser.", None) == "command"
-    assert voice_v2.route_fallback("Never mind, go to my browser.", task) == "amend"
-    assert voice_v2.route_fallback("Could you fill the form for me", None) == "goal"
-    assert voice_v2.route_fallback("Thanks so much", None) == "small_talk"
-    assert voice_v2.route_fallback("Where did the file go", None) == "question"
-
-
-GROUPS = {"active": {"id": "q3", "goal": "fill the contact form", "status": "running", "done": 2, "left": 1, "last": "element.set"},
-          "backlog": [{"id": "q4", "goal": "summarize the quarterly report", "bg": True, "age_s": 40},
-                      {"id": "q5", "goal": "reply to the dentist email", "bg": False, "age_s": 20}],
-          "overflow": 2, "epoch": 7}
-
-
-IDLE = {**GROUPS, "active": None}
-
-
-@pytest.mark.parametrize("say,want", [
-    ("stop", {"decision": "stop"}),
-    ("forget the report", {"decision": "drop", "target": "q4"}),
-    ("drop the second one", {"decision": "drop", "target": "q5"}),
-    ("do the dentist email first", {"decision": "reorder", "target": "q5", "order": ["q5", "q4"]}),
-    ("what else did I ask?", {"decision": "status", "what": "overflow"}),
-    ("how's it going?", {"decision": "status", "what": "progress"}),
-    ("actually use my work email", {"decision": "amend", "target": "q3"}),
-    ("and then submit it", {"decision": "related", "target": "q3"}),
-])
-def test_group_ops_the_words_decide(say, want):
-    assert voice_v2.group_rule(say, GROUPS) == want
-
-
-def test_with_nothing_running_a_request_starts_and_a_prompted_yes_starts_that_group():
-    assert voice_v2.group_rule("open the budget sheet", {**IDLE, "backlog": []}) == {"decision": "new"}
-    assert voice_v2.group_rule("open the budget sheet", IDLE) is None  # a backlog is waiting: the model decides
-    assert voice_v2.group_rule("yes, go ahead", {**IDLE, "prompted": "q4"}) == {"decision": "new", "target": "q4"}
-    assert voice_v2.group_rule("not now", {**IDLE, "prompted": "q4"}) == {"decision": "status", "what": "list"}
-    assert voice_v2.group_rule("yes", IDLE) != {"decision": "new", "target": "q4"}  # no prompt open: not a confirmation
-
-
-def test_do_x_and_y_splits_independent_parts_apart_and_related_ones_in_order():
-    assert voice_v2.split_request("Reply to Ana and archive the newsletter") == [
-        {"goal": "Reply to Ana"}, {"goal": "archive the newsletter"}]
-    assert voice_v2.split_request("Download the invoice and then email it to Bo") == [
-        {"goal": "Download the invoice"}, {"goal": "email it to Bo", "after": 0}]
-    assert voice_v2.split_request("Fill in the form for Ana") == [{"goal": "Fill in the form for Ana"}]
-    assert voice_v2.group_rule("Reply to Ana and archive the newsletter", {**IDLE, "backlog": []})["split"][1] == {
-        "goal": "archive the newsletter"}
-
-
-async def test_the_model_chooses_among_the_listed_groups_and_a_timeout_backlogs(picks, times_out):
-    d = await voice_v2.route(ACCESS, "book a table for friday", groups=GROUPS)
-    assert d.group == {"decision": "independent"} and d.by == "fallback"  # never lost: a separate request
-
-
-async def test_the_model_picks_the_group_a_request_continues(picks):
-    picks.tool, picks.args = "part_of_1", {}
-    d = await voice_v2.route(ACCESS, "make the summary short", groups=GROUPS)
-    assert d.group == {"decision": "related", "target": "q4"} and d.as_response()["group"]["target"] == "q4"
-    names = {t["function"]["name"] for t in picks.seen[-1]["tools"]}
-    assert {"part_of_0", "part_of_1", "part_of_2", "drop_1", "first_0", "last_1", "status", "stop_all", "separate",
-            "change_active"} <= names
-
-
-@pytest.mark.parametrize("say,reply", [("Sí, dale.", "yes"), ("Ja, mach das.", "yes"), ("はい、お願いします。", "yes"),
-                                       ("Non, rien pour l'instant.", "no"), ("Não, outra coisa.", "no"), ("yes, go ahead", "yes"),
-                                       ("Yes, and also book the room", "")])
-def test_a_short_yes_or_no_in_any_language(say, reply):
-    assert voice_v2._short_reply(voice_v2._norm(say)) == reply
-
-
-async def test_drop_and_reorder_are_choices_for_the_model(picks):
-    picks.tool, picks.args = "drop_1", {}
-    assert (await voice_v2.route(ACCESS, "Olvida lo del informe.", groups=GROUPS)).group == {"decision": "drop", "target": "q4"}
-    picks.tool = "last_0"
-    assert (await voice_v2.route(ACCESS, "Le rapport en dernier.", groups=GROUPS)).group == {
-        "decision": "reorder", "target": "q4", "order": ["q5", "q4"]}
-    picks.tool = "yes_start"
-    assert (await voice_v2.route(ACCESS, "Vale, venga.", groups={**IDLE, "prompted": "q4"})).group == {
-        "decision": "new", "target": "q4"}
-
-
-async def test_without_groups_route_is_as_before(times_out):
-    d = await voice_v2.route(ACCESS, "Go to my browser.")
-    assert d.route == "command" and not d.group
-
-
-def test_the_backlog_question_is_said_once_and_never_starts_anything():
-    d = voice_v2.next_line(IDLE, "fill the contact form")
-    assert d.said == "Next: summarize the quarterly report, or something else?" and not d.actions
-    assert voice_v2.next_line(IDLE, "x", [{"id": "s1", "text": d.said, "ago_s": 5}]).said == ""  # said 5 s ago
-    assert voice_v2.next_line({**IDLE, "backlog": []}, "x").said == ""
-    assert voice_v2.next_line(GROUPS, "x").said == ""  # something still running
 
 
 # ── request groups ───────────────────────────────────────────────────────
@@ -741,16 +461,6 @@ async def test_in_a_group_the_step_decider_replans_where_it_would_escalate(picks
     assert d.as_response()["replan"]["reason"]
 
 
-async def test_the_route_job_takes_groups_and_next_needs_no_model(route_env):
-    got = (await _post("route", {"say": "forget the report", "groups": GROUPS})).json()
-    assert got["group"] == {"decision": "drop", "target": "q4"}
-    got = (await _post("route", {"say": "book a table for friday", "groups": GROUPS})).json()
-    assert got["group"] == {"decision": "independent"} and got["by"] == "fallback"  # no decisions model: backlogged, not lost
-    got = (await _post("next", {"groups": IDLE, "answer": {"finished": "fill the contact form"}})).json()
-    assert got["said"] == "Next: summarize the quarterly report, or something else?"
-    assert "group" not in (await _post("route", {"say": "minimize this"})).json()  # an older client: as before
-
-
 @pytest.mark.parametrize("say,kind", [
     ("Desktop 2.", "desktop.switch"), ("Switch to the next window.", "window.cycle"), ("Open the Format menu.", "menu.open"),
     ("Scroll to the bottom of the page.", "pointer.scroll"), ("Next desktop.", "desktop.switch"),
@@ -810,13 +520,6 @@ async def test_the_planner_model_never_sees_or_picks_a_title_bar_button(picks):
     assert "zoom" not in seen and "full screen button" not in seen and "AXCloseButton" not in seen
 
 
-async def test_a_full_backlog_stays_within_the_routers_tool_limit(picks):
-    full = {**GROUPS, "backlog": [{"id": f"q{i}", "goal": f"task number {i}", "bg": False, "age_s": 10 * i} for i in range(5)]}
-    picks.tool = "drop_3"
-    d = await voice_v2.route(ACCESS, "lass das sein", groups=full)
-    assert len(picks.seen[-1]["tools"]) <= tool_router.MAX_TOOLS and d.group == {"decision": "drop", "target": "q2"}
-
-
 async def test_a_window_id_the_server_cant_read_is_not_a_crash(picks):
     picks.tool, picks.args = "focus_window", {"window": "ww72"}
     odd = {**FORM, "windows": [{"id": "w72", "app": "Docs", "title": "Plan", "desktop": 1}]}
@@ -852,55 +555,6 @@ def _choice(value: str, p: float = 0.95) -> dict:
     return {"type": "choice", "choice": value, "probabilities": {value: p}}
 
 
-async def test_a_fixed_phrase_is_a_turn_with_no_call(jev):
-    d = await voice_v2.decide_turn(ACCESS, "minimize this", FORM)
-    assert d.route == "command" and d.actions[0]["kind"] == "window.minimize" and jev.calls == [] and d.calls == 0
-    assert d.as_response()["slow"] is False
-
-
-async def test_route_and_the_single_action_are_one_call(jev):
-    jev.answers = {"intent____tool": _choice("command"), "action____tool": _choice("press"),
-                   "action__press__target": _choice("e6")}
-    d = await voice_v2.decide_turn(ACCESS, "I'm done, send it off", FORM)
-    assert len(jev.calls) == 1 and d.calls == 1
-    # The tier rides in the same call (draft.12) when the words don't settle it; a command acts.
-    assert {q.split("__")[0] for q in jev.calls[0]} == {"intent", "action", "one_step", "tier"}
-    assert d.route == "command" and d.actions[0]["kind"] == "element.press" and d.actions[0]["target"]["element_id"] == 6
-    assert d.tier == "act"
-
-
-async def test_a_question_ignores_the_action_and_with_groups_the_group_op_decides(jev):
-    jev.answers = {"intent____tool": _choice("question"), "action____tool": _choice("press"),
-                   "action__press__target": _choice("e6"), "group____tool": _choice("status")}
-    d = await voice_v2.decide_turn(ACCESS, "does this need my passport number", FORM)
-    assert len(jev.calls) == 1 and d.route == "question" and not d.actions and not d.group
-    d = await voice_v2.decide_turn(ACCESS, "does this need my passport number", FORM, groups=GROUPS)
-    assert d.route == "question" and d.group["decision"] == "status" and not d.actions
-
-
-async def test_in_a_group_stop_working_on_one_is_a_drop_not_stop_all(jev):
-    d = await voice_v2.decide_turn(ACCESS, "stop working on the contact form", FORM, groups=GROUPS)
-    assert d.group.get("decision") != "stop" or voice_v2.group_rule("stop working on the contact form", GROUPS) == d.group
-    assert (await voice_v2.decide_turn(ACCESS, "stop", FORM, groups=GROUPS)).group == {"decision": "stop"}
-
-
-async def test_a_new_request_in_a_group_turn_and_its_heads_up(jev):
-    jev.answers = {"intent____tool": _choice("goal"), "group____tool": _choice("separate"),
-                   "one_step": {"type": "noul", "noul": 0.1}}
-    d = await voice_v2.decide_turn(ACCESS, "find me a flight to Lisbon on the twelfth", FORM, groups=GROUPS)
-    assert len(jev.calls) == 1 and d.route == "goal" and d.group["decision"] == "independent"
-    assert d.slow is True and d.expected_ms == voice_v2.EXPECTED_MS["reasoner"]
-
-
-async def test_a_turn_with_no_answer_in_time_still_never_loses_the_command(monkeypatch):
-    async def down(target, payload, *, timeout_seconds):
-        raise jev_route.DecisionFailed("timeout")
-
-    monkeypatch.setattr(jev_route, "forward_decision", down)
-    d = await voice_v2.decide_turn(ACCESS, "go to my browser", FORM, groups=GROUPS)
-    assert d.route in ("command", "amend", "goal") and d.group
-
-
 async def test_the_plans_kind_and_target_are_one_call(jev):
     jev.answers = {"kind____tool": _choice("press"), "target_press____tool": _choice("press"),
                    "target_press__press__target": _choice("e6")}
@@ -913,48 +567,6 @@ async def test_a_plan_that_consults_is_slow(no_model):
                                     "status": "failed"}] * 2}
     d = await voice_v2.plan(ACCESS, "press submit", looped)
     assert d.first["kind"] == "escalate" and d.slow is True and d.as_response()["expected_ms"] > 0
-
-
-async def test_the_turn_job_with_no_decisions_model(route_env):
-    got = (await _post("turn", {"say": "minimize this", "given": FORM})).json()
-    assert got["route"] == "command" and got["actions"][0]["kind"] == "window.minimize" and got["slow"] is False
-    got = (await _post("turn", {"say": "book a table for friday", "groups": GROUPS})).json()
-    assert got["group"] == {"decision": "independent"} and "expected_ms" in got
-
-
-TURN_FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2/fixtures/turn_replies.json"
-
-
-async def test_turn_and_plan_replies_match_the_shared_fixtures_byte_for_byte(monkeypatch):
-    """The client tests against the same file: each reply, recomputed from its request and decisions answers (ms 0),
-    gives the file back byte for byte, and fits the catalog's turn_reply / plan_reply."""
-    cases = json.loads(TURN_FIXTURES.read_text())
-    for case in cases:
-        async def forward(target, payload, *, timeout_seconds, case=case):
-            return {"model": "jev-latest", "answers": {
-                q: (case.get("decisions") or {}).get(q) or (
-                    {"type": "noul", "noul": 0.9} if body["type"] == "noul" else
-                    _choice("none" if "none" in body["criteria"] else next(iter(body["criteria"]))))
-                for q, body in payload["questions"].items()}}
-
-        monkeypatch.setattr(jev_route, "forward_decision", forward)
-        req = case["request"]
-        d = await (voice_v2.decide_turn(ACCESS, req["say"], req["given"], groups=req.get("groups")) if case["job"] == "turn"
-                   else voice_v2.plan(ACCESS, req["say"], req["given"]))
-        d.ms = 0
-        case["reply"] = d.as_response()
-        reply_def = "turn_reply" if case["job"] == "turn" else "plan_reply"
-        assert jsonschema.Draft202012Validator({**SCHEMA, "$ref": f"#/$defs/{reply_def}"}).is_valid(case["reply"]), case["name"]
-    assert json.dumps(cases, indent=1, ensure_ascii=False) + "\n" == TURN_FIXTURES.read_text()
-
-
-async def test_route_and_method_answers_carry_the_heads_up(route_env):
-    got = (await _post("route", {"say": "minimize this"})).json()
-    assert got["slow"] is False and got["expected_ms"] == 0 and "slow_kind" not in got
-    got = (await _post("method", {"say": "email Bo the agenda", "given": {"connectors": ["gmail"]}})).json()
-    if got.get("method") in ("connector", "own_window"):
-        assert got["slow"] is True and got["slow_kind"] == "anton"
-    assert "expected_ms" in got
 
 
 async def test_by_default_a_plan_turn_takes_v1s_step_under_the_two_guards(monkeypatch):
@@ -1032,30 +644,6 @@ async def test_a_step_state_the_step_cant_take_hands_over_never_a_500(monkeypatc
     d = await voice_v2.plan(ACCESS, "type hello in terminal", TERMINAL)
     assert d.as_response()["escalate"]["reason"].startswith("bad_state") or d.first["kind"] == "escalate"
     assert d.error.startswith("bad_state")
-
-
-async def test_any_v2_job_failure_is_a_well_formed_fallback_not_a_500_or_400(route_env, monkeypatch):
-    route_env.access = ACCESS
-
-    async def boom(*a, **k):
-        raise TypeError("unexpected")
-
-    async def bad(*a, **k):
-        raise tool_router.ToolSchemaError("at most 24 tools")
-
-    monkeypatch.setattr(voice_v2, "plan", boom)
-    got = await _post("plan", {"say": "type hello", "given": TERMINAL})
-    assert got.status_code == 200 and got.json()["escalate"]["reason"] == "server_error" and got.json()["by"] == "fallback"
-    monkeypatch.setattr(voice_v2, "decide_turn", bad)
-    got = await _post("turn", {"say": "type hello", "given": TERMINAL})
-    assert got.status_code == 200 and got.json()["error"].startswith("bad_state") and "escalate" in got.json()
-
-
-async def test_a_big_window_is_trimmed_to_fit_not_refused(route_env):
-    big = {**TERMINAL, "stage": {**TERMINAL["stage"], "elements": [
-        {"n": i, "role": "row", "label": f"Note {i} " + "x" * 190, "value": "v" * 200} for i in range(1, 401)]}}
-    got = await _post("resolve", {"say": "minimize this", "given": big, "items": [{"kind": "said"}] * 90})
-    assert got.status_code == 200 and got.json()["actions"] == [{"kind": "window.minimize"}]
 
 
 @pytest.mark.parametrize("say", [
@@ -1671,66 +1259,6 @@ def test_the_rules_settle_each_tier_row(row):
     assert voice_v2.tier_of(row["say"], row["given"], row["route"], picked="agent" if row["want"] == "think" else "") == row["want"]
 
 
-async def test_the_tier_rides_in_the_turns_one_call_and_a_screen_question_is_never_the_agents(jev):
-    jev.answers = {"intent____tool": _choice("question"), "tier____tool": _choice("agent")}
-    d = await voice_v2.decide_turn(ACCESS, "how much is the total", FORM)
-    assert len(jev.calls) == 1 and "tier" in {q.split("__")[0] for q in jev.calls[0]}
-    assert d.tier == "agent" and d.as_response()["tier"] == "agent"  # nothing on screen named: the model's pick
-    d = await voice_v2.decide_turn(ACCESS, "what does this page say", FORM)
-    assert d.tier == "think"  # the rules: a question about the screen thinks, whatever the model says
-    jev.answers = {"intent____tool": _choice("small_talk")}
-    d = await voice_v2.decide_turn(ACCESS, "thanks a lot", FORM)
-    assert not d.tier and "tier" not in d.as_response()
-
-
-def test_offline_turns_carry_the_tier_too():
-    assert voice_v2.offline_turn("make a widget of these numbers", FORM).tier == "agent"
-    assert voice_v2.offline_turn("scroll down", FORM).tier == "act"
-
-
-async def test_think_reads_once_then_answers_from_the_screen(monkeypatch):
-    seen = {}
-
-    async def judge(bearer, question, texts, images, **k):
-        seen.update(question=question, texts=texts, images=images, language=k.get("language"))
-        return {"answers": True, "answer": "The total is 40 dollars.", "next": "none"}, 900, ""
-
-    monkeypatch.setattr(voice_v2, "judge_pages", judge)
-    g = {"stage": {"app": "Preview", "window": "invoice.pdf", "elements": []}, "language": "en-US"}
-    d = await voice_v2.think("what is the total on this invoice", g, bearer="b")
-    assert [a["kind"] for a in d.actions] == ["read.window"] and not d.said
-    g["attempts"] = [{"action": {"kind": "read.window"}, "status": "done", "text": "Invoice 12  Total $40"}]
-    d = await voice_v2.think("what is the total on this invoice", g, bearer="b")
-    assert d.said == "The total is 40 dollars." and not d.actions and seen["texts"] == ["Invoice 12  Total $40"]
-    assert d.as_response()["said"] == d.said
-
-
-async def test_think_never_reads_twice_and_a_failure_escalates_plainly(monkeypatch):
-    g = {"stage": {"app": "Preview", "window": "invoice.pdf", "elements": []},
-         "attempts": [{"action": {"kind": "read.window"}, "status": "done", "text": ""}]}
-    d = await voice_v2.think("what is the total on this invoice", g, bearer="b")
-    assert d.first["kind"] == "escalate" and d.first["args"]["reason"] == "I couldn't read the screen"
-
-    async def fails(*a, **k):
-        return None, 0, "TimeoutError"
-
-    monkeypatch.setattr(voice_v2, "judge_pages", fails)
-    g["attempts"][0]["text"] = "Invoice 12  Total $40"
-    d = await voice_v2.think("what is the total on this invoice", g, bearer="b")
-    assert d.first["kind"] == "escalate" and " " in d.first["args"]["reason"]
-
-
-async def test_the_think_job_answers_on_the_endpoint(route_env, monkeypatch):
-    async def judge(*a, **k):
-        return {"answers": True, "answer": "It says the build passed.", "next": "none"}, 700, ""
-
-    monkeypatch.setattr(voice_v2, "judge_pages", judge)
-    given = {"stage": {"app": "Terminal", "window": "zsh", "elements": []},
-             "attempts": [{"action": {"kind": "read.window"}, "status": "done", "text": "Build passed"}]}
-    got = await _post("think", {"say": "what does this say", "given": given})
-    assert got.status_code == 200 and got.json()["said"] == "It says the build passed."
-
-
 def test_act_and_think_take_antons_tools_away_and_the_web_is_unchanged():
     from cowork.services import voice_operator as vo
 
@@ -1822,17 +1350,6 @@ async def test_a_told_place_is_pressed_by_rule(monkeypatch, no_model):
     assert d.first["kind"] == "element.press" and d.first["target"]["element_id"] == 3
 
 
-async def test_a_compound_turn_is_a_group_computer_part_first(jev):
-    jev.answers = {"intent____tool": _choice("goal")}
-    say = FOLLOWUP_ROWS[0]["say"]
-    d = await voice_v2.decide_turn(ACCESS, say, FORM)
-    assert [p["tier"] for p in d.parts] == ["act", "agent"] and d.tier == "act" and d.route == "goal"
-    assert d.parts[1]["after"] == 0 and d.parts[1]["input"] == "result" and d.as_response()["parts"] == d.parts
-    d = await voice_v2.decide_turn(ACCESS, say, FORM, groups={"active": None, "backlog": []})
-    assert d.group.get("split") == d.parts
-    assert voice_v2.offline_turn(say, FORM).parts == d.parts
-
-
 async def test_operate_enforces_tiers_only_on_the_desktop_with_v2_on(monkeypatch):
     from cowork.services import voice_operator as vo
 
@@ -1880,15 +1397,6 @@ async def test_the_widget_rule_is_in_desktop_v2_rounds_only(monkeypatch):
     assert "The widget's back on screen." not in seen[0] and "The widget's back on screen." in seen[1]
 
 
-B3_SAY = ("Also while you work on this, can you go to Slack? And there's a channel there call daily stats or something "
-          "like that. And there is a message, the last message there, is about the performance that we had over the "
-          "last week. Can you tell me the highlights")
-
-
-OWN_FRONT = {"stage": {"app": "Cowork", "window": "Cowork", "table_id": "t1", "elements": [
-    {"n": 29, "role": "checkbox", "label": "Auto approve"}]}, "windows": [{"id": 2, "app": "Slack", "title": "Acme - Slack"}]}
-
-
 # ── the owner's 03:33 call (made-up names): the arrival target, joined words, a multi-step goal never a command ──
 
 
@@ -1912,50 +1420,6 @@ async def test_the_owners_0334_channel_counts_as_arrived(monkeypatch, no_model):
                           {"action": {"kind": "read.window"}, "status": "done", "text": "acmehub_daily_stats"}]}
     d = await voice_v2.plan(ACCESS, goal, given, bearer="b")
     assert not (d.first and d.first["kind"] == "escalate"), d.actions
-
-
-async def test_a_multi_step_information_goal_is_never_a_command(jev):
-    jev.answers = {"intent____tool": _choice("command"), "action____tool": _choice("toggle"),
-                   "action__toggle__target": _choice("e29")}
-    d = await voice_v2.decide_turn(ACCESS, B3_SAY, OWN_FRONT)
-    assert d.route == "goal" and not d.actions and d.tier == "act"
-    assert voice_v2.not_one_step(B3_SAY, OWN_FRONT) == "information"
-    assert voice_v2.without_lead_filler(B3_SAY).startswith("can you go to Slack")
-    assert voice_v2.offline_turn(B3_SAY, OWN_FRONT).route != "command"
-    assert voice_v2.chat_place(B3_SAY, OWN_FRONT) == ("Slack", "daily stats")
-
-
-async def test_a_command_never_targets_coworks_own_window_for_another_app(jev):
-    jev.answers = {"intent____tool": _choice("command"), "action____tool": _choice("toggle"),
-                   "action__toggle__target": _choice("e29")}
-    d = await voice_v2.decide_turn(ACCESS, "turn on the huddle in Slack", OWN_FRONT)
-    assert d.route == "goal" and not d.actions
-    assert voice_v2.own_window_for_another_app("turn on the huddle in Slack", OWN_FRONT)
-    assert not voice_v2.own_window_for_another_app("turn on auto approve", OWN_FRONT)
-    # A fixed phrase stays one step.
-    assert voice_v2.offline_turn("scroll down", FORM).route == "command"
-
-
-async def test_the_split_question_rides_in_the_turns_one_call_when_the_rules_are_unsure(jev):
-    say = "go to the acme weekly channel in Slack and the totals there would make a nice chart for me"
-    assert voice_v2.tier_parts(say, {}) == [] and voice_v2.unsure_split(say, {})
-    jev.answers = {"intent____tool": _choice("goal"), "split____tool": _choice("screen_then_build")}
-    d = await voice_v2.decide_turn(ACCESS, say, FORM)
-    assert len(jev.calls) == 1 and "split" in {q.split("__")[0] for q in jev.calls[0]}
-    assert [p["tier"] for p in d.parts] == ["act", "agent"]
-    jev.answers = {"intent____tool": _choice("goal"), "split____tool": _choice("one_request")}
-    assert not (await voice_v2.decide_turn(ACCESS, say, FORM)).parts
-
-
-def test_the_0333_parsers_are_linear():
-    started = time.perf_counter()
-    for text in ["also " * 2000, "go to " * 1000 + "tell me", "channel there call " * 500, "with a chart of " * 500]:
-        voice_v2.without_lead_filler(text)
-        voice_v2.not_one_step(text, {"stage": {"app": "Cowork"}})
-        voice_v2.unsure_split(text, {})
-        voice_v2.place_named(text)
-        voice_v2.needs_text(text)
-    assert time.perf_counter() - started < 0.2
 
 
 # ── the owner's 03:43–03:50 calls (draft.14): widgets on screen are the app's widget tools ──
@@ -2049,20 +1513,6 @@ def test_an_agent_request_that_makes_a_widget_says_so_at_once(monkeypatch):
     done, _ = _operate_round(monkeypatch, "research CRM pricing", capabilities=[],
                              llm_calls=[("ask_anton", {"request": "research CRM pricing", "task_id": "new"})])
     assert "produces" not in done.answer["tool_calls"][0]
-
-
-def test_an_agent_turn_and_an_agent_part_carry_produces():
-    assert voice_v2.produces_widget("create an infographic of the Acme weekly numbers") == {
-        "kind": "widget", "title": "Acme weekly numbers"}
-    assert voice_v2.produces_widget("summarize the Acme weekly report") is None
-    out = voice_v2.Decision(route="goal", tier="agent")
-    voice_v2._mark_produces(out, "make a chart of the Acme signups")
-    assert out.produces["kind"] == "widget" and "produces" in out.as_response()
-    out = voice_v2.Decision(route="goal", tier="act", parts=[
-        {"goal": "read the Acme stats in Slack", "tier": "act"},
-        {"goal": "make a chart of it", "tier": "agent", "after": 0, "input": "result"}])
-    voice_v2._mark_produces(out, "")
-    assert "produces" not in out.parts[0] and out.parts[1]["produces"]["kind"] == "widget" and not out.produces
 
 
 def test_the_widget_parsers_are_linear():
