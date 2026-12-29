@@ -116,18 +116,22 @@ def artifact_name(root: Path) -> str | None:
         return None
 
 
-def artifact_link_title(root: Path, published_dir: Path, published_key: str, artifacts_base: Path) -> str | None:
-    """The artifact's name as its link title, when (*published_dir*,
-    *published_key*) is the page the artifact at *root* publishes (a doc's is
-    doc.html, a primary in a subfolder lives in that subfolder); None for
-    another page in it or a loose file, which keep their page title."""
+def is_artifacts_page(root: Path, published_dir: Path, published_key: str, artifacts_base: Path) -> bool:
+    """Whether (*published_dir*, *published_key*) is the page the artifact at
+    *root* publishes (a doc's is doc.html, a primary in a subfolder lives in
+    that subfolder), not another file in its folder."""
     from cowork.services.publish import _resolve_publish_target
 
-    title = link_title(artifact_name(root))
-    if title is None:
-        return None
     _target, own_dir, own_key, _fullstack = _resolve_publish_target(root, container_dirs=[artifacts_base])
-    if own_key != published_key or os.path.realpath(own_dir) != os.path.realpath(published_dir):
+    return own_key == published_key and os.path.realpath(own_dir) == os.path.realpath(published_dir)
+
+
+def artifact_link_title(root: Path, published_dir: Path, published_key: str, artifacts_base: Path) -> str | None:
+    """The artifact's name as its link title, when (*published_dir*,
+    *published_key*) is the artifact's own page (is_artifacts_page); None for
+    another page in it or a loose file, which keep their page title."""
+    title = link_title(artifact_name(root))
+    if title is None or not is_artifacts_page(root, published_dir, published_key, artifacts_base):
         return None
     return title
 
@@ -261,7 +265,7 @@ def sync_published_title(
             if title is None:
                 return "none"
             # Never the entry's own key: the pod can write .published.json.
-            artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+            artifact_key = _authorization_key(published_dir, published_key, artifacts_base, project_id, scope)
             titles.send(
                 report_id, title, timeout=max(1, int(timeout_s)), artifact_key=artifact_key,
                 api_key=api_key, publish_url=publish_url, ssl_verify=publisher_request_ssl_verify(),
