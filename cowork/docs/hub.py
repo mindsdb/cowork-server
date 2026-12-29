@@ -86,6 +86,11 @@ class DocHub:
             if self._relay == relay:
                 self._relay = None
 
+    @property
+    def relayed(self) -> bool:
+        """Whether the other replicas hear of this one's events."""
+        return self._relay is not None
+
     def subscribe(self, topic: str, *, replay: bool = False) -> asyncio.Queue:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=_QUEUE_MAX)

@@ -12,7 +12,8 @@ from importlib.metadata import PackageNotFoundError, version
 from starlette.websockets import WebSocketDisconnect
 
 from cowork.common.settings.app_settings import AppSettings, get_app_settings
-from cowork.realtime.connection import Connection
+from cowork.realtime import dispatch
+from cowork.realtime.connection import Connection, send_ended
 from cowork.realtime.hub import get_connection_hub
 from cowork.realtime.limits import CLIENT_HEARTBEAT_S, WS_MAX_MESSAGE_BYTES
 from cowork.realtime.tickets import TicketClaims
@@ -47,17 +48,6 @@ def _is_ping(text: str) -> bool:
     except ValueError:
         return False
     return isinstance(message, dict) and message.get("type") == "ping"
-
-
-def _send_ended(exc: Exception, connection: Connection) -> bool:
-    """The send failed because the socket is closing, not because of a bug."""
-    # WebSocketDisconnect: the peer is gone. RuntimeError after our own close:
-    # Starlette refuses every send once a close message has gone out. uvicorn
-    # closes on its own after a keepalive timeout without telling Starlette,
-    # and then refuses the send with a message naming 'websocket.close'.
-    if isinstance(exc, WebSocketDisconnect):
-        return True
-    return isinstance(exc, RuntimeError) and (connection.close_code is not None or "'websocket.close'" in str(exc))
 
 
 async def _end_lease(connection: Connection, seconds: float) -> None:
@@ -99,7 +89,7 @@ async def serve_connection(websocket, claims: TicketClaims) -> None:
                 "max_message_bytes": WS_MAX_MESSAGE_BYTES,
             }))
         except (WebSocketDisconnect, RuntimeError) as exc:
-            if not _send_ended(exc, connection):
+            if not send_ended(exc, connection):
                 raise
             can_send = False
         else:
@@ -120,7 +110,7 @@ async def serve_connection(websocket, claims: TicketClaims) -> None:
                 else:
                     await hub.dispatch(connection, text if text is not None else message.get("bytes", b""))
             except Exception as exc:
-                if _send_ended(exc, connection):
+                if send_ended(exc, connection):
                     can_send = False
                     continue
                 logger.exception("realtime handler failed", extra={"event": "ws_handler_failed"})
@@ -129,6 +119,7 @@ async def serve_connection(websocket, claims: TicketClaims) -> None:
     finally:
         lease_task.cancel()
         hub.unregister(connection)
+        dispatch.closed(connection)
         code = connection.close_code if connection.close_code is not None else peer_code
         # Normal ends are INFO (debugging only: deployments log WARNING and up).
         level = logging.INFO if code in _NORMAL_CLOSE_CODES else logging.WARNING

@@ -32,10 +32,10 @@ def test_the_image_starts_uvicorn_with_the_same_websocket_limits_as_the_cli():
 
 def test_the_cli_options_build_a_uvicorn_config():
     config = uvicorn.Config("cowork.server:app", **limits.uvicorn_ws_options())
-    assert (config.ws, config.ws_max_size) == ("websockets-sansio", 1024 * 1024)
+    assert (config.ws, config.ws_max_size) == (limits.WS_IMPLEMENTATION, 1024 * 1024)
     assert (config.ws_ping_interval, config.ws_ping_timeout) == (20.0, 20.0)
 
 
 def test_the_websocket_implementation_is_installed():
     """uvicorn answers an upgrade as plain HTTP when its WebSocket library is missing."""
-    import_from_string(WS_PROTOCOLS[limits.WS_IMPLEMENTATION])
+    assert issubclass(import_from_string(limits.WS_IMPLEMENTATION), import_from_string(WS_PROTOCOLS["websockets-sansio"]))
