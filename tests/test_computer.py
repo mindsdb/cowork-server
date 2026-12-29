@@ -285,6 +285,18 @@ def test_a_windows_helper_registers_as_win32(handoff_held):
     assert computer_platform.current() == "win32" and computer_platform.words().computer == "PC"
 
 
+def test_a_bridge_says_it_serves_the_desktop_tool_in_a_body_every_server_takes(handoff_held):
+    """An app that answers Anton's desktop tool sets permissions.voice_anton; the contract fixture (an older app's
+    body) doesn't. No new field: an older server refuses unknown ones, and a newer app must still register there."""
+    from cowork.services import voice_desktop
+
+    client = _loopback_client(headers=_proof_headers())
+    assert client.put(ROUTE, json=REGISTRATION).status_code == 200 and not voice_desktop.bridge_serves()
+    serving = {**REGISTRATION, "permissions": {**REGISTRATION["permissions"], "voice_anton": True}}
+    assert client.put(ROUTE, json=serving).status_code == 200 and voice_desktop.bridge_serves()
+    assert client.put(ROUTE, json={**REGISTRATION, "features": ["voice_anton"]}).status_code == 422  # body is closed
+
+
 def test_the_key_is_never_logged(handoff_held, caplog):
     with caplog.at_level(logging.DEBUG):
         assert _loopback_client(headers=_proof_headers()).put(ROUTE, json=REGISTRATION).status_code == 200
@@ -881,6 +893,8 @@ async def test_a_built_turn_hands_anton_the_computer_with_its_prompt_note(monkey
         _chat_session_config_with_computer(monkeypatch)
     else:
         _chat_session_config_without_computer(monkeypatch)
+    # anton's own computer tool: BRIDGE is an app's without the desktop tool, which a turn would get instead
+    # (tests/test_voice_desktop.py).
     runtime_credential.set_computer_bridge(BRIDGE)
     async with built_turn(
         monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, settings={"computer_control_enabled": True},

@@ -1,6 +1,6 @@
 """The MindsHub credential the desktop app hands over instead of storing.
 
-The overlay lives in ``SettingService._raw_data``, which every reader of
+The overlay lives in ``SettingService._with_runtime_key``, which every reader of
 ``get_user_settings()`` goes through, so these tests exercise the resolved
 ``UserSettings`` rather than the holder alone: that is what the harnesses, the
 publish path and the readiness gate actually read.
