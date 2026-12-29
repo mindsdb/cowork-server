@@ -39,6 +39,8 @@ from tests.factory.conftest import FactoryHome, LineageCopy
 pytestmark = pytest.mark.usefixtures("empty_factory_database")
 
 FINDINGS_TABLES = {"factory_findings_sync", "factory_findings_handoffs"}
+#: Columns that a revision above the branch volumes' adds, so a rollback of an older branch drops them with it.
+ABOVE_BRANCH_VOLUMES_COLUMNS = {("asks", "replace_start")}
 HARNESS_MEASUREMENT_TABLES = {
     "factory_anton_gateway_dispatches", "factory_codex_observations", "factory_codex_telemetry_gaps",
 }
@@ -1651,7 +1653,7 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             before = {
                 (table, column) for table, column in all_columns(connection)
                 if table not in MESSAGE_SESSION_TABLES | FINDINGS_TABLES | {"factory_branch_volumes"}
-            } - MESSAGE_SESSION_MAIL_COLUMNS | {("factory_session_rows", "coordinator_first_started_at")}
+            } - MESSAGE_SESSION_MAIL_COLUMNS - ABOVE_BRANCH_VOLUMES_COLUMNS | {("factory_session_rows", "coordinator_first_started_at")}
             command.downgrade(config, f"{CLAUDE_TRUST_REVISION}@f9385735928f")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
@@ -1719,7 +1721,7 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             assert all_columns(connection) == {
                 (table, column) for table, column in head_columns
                 if table not in {"factory_project_claude_trust", "factory_branch_volumes", *MESSAGE_SESSION_TABLES, *FINDINGS_TABLES}
-            } - MESSAGE_SESSION_MAIL_COLUMNS - {
+            } - MESSAGE_SESSION_MAIL_COLUMNS - ABOVE_BRANCH_VOLUMES_COLUMNS - {
                 ("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
                 ("asks", "launch_failure_folder"), ("asks", "skill_step_id"), ("factory_events", "turn_index"),
                 ("factory_work_items", "title_from"),
@@ -1763,7 +1765,9 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
             before = all_columns(connection)
             # The revisions of the turn index, of who a title came from and of the branch volumes sit above this one, so
             # what they add goes and comes back with it.
-            dropped = MESSAGE_SESSION_MAIL_COLUMNS | {("factory_events", "turn_index"), ("factory_work_items", "title_from")}
+            dropped = MESSAGE_SESSION_MAIL_COLUMNS | ABOVE_BRANCH_VOLUMES_COLUMNS | {
+                ("factory_events", "turn_index"), ("factory_work_items", "title_from"),
+            }
             assert before == {col for col in head_columns
                               if col[0] not in MESSAGE_SESSION_TABLES | {"factory_branch_volumes"}} - dropped
             connection.exec_driver_sql(

@@ -41,7 +41,7 @@ def _old_store(store, ask_id):
         engine.dispose()
 
 
-@pytest.mark.parametrize("stage", ["offer", "writing", "review", "answered"])
+@pytest.mark.parametrize("stage", ["offer", "writing", "starting", "answered"])
 async def test_upgrade_retires_only_unanswered_timer_offers(store, factory_home, monkeypatch, stage):
     monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
     async with _client() as client:
@@ -49,10 +49,10 @@ async def test_upgrade_retires_only_unanswered_timer_offers(store, factory_home,
         scope = dict(db_uri=store.db_uri, owner=OWNER, project_id=store.project_id, session_id=agent.session_id)
         ask_id = propose_replacement(**scope)
         opened = await card(client, store)
-        if stage in ("writing", "review"):
+        if stage in ("writing", "starting"):
             accepted = await answer(client, store, opened, "replace")
             assert accepted.status_code == 200
-            if stage == "review":
+            if stage == "starting":
                 stop, = accepted.json()["commands"]
                 for outcome in ("authorized", "dispatched"):
                     receipt = await client.post(STOP_OBSERVATION_PATH, headers=DESKTOP, json={
@@ -84,13 +84,13 @@ async def test_upgrade_retires_only_unanswered_timer_offers(store, factory_home,
             SELECT json_extract(data, '$.proposal.replace_reason')
             FROM factory_events WHERE seq = (SELECT opened_seq FROM asks WHERE ask_id = ?)
         """, parameters=(ask_id,)) == [("four_hours",)]
-        if stage in ("writing", "review"):
+        if stage in ("writing", "starting"):
             pending, = (ask for ask in snapshot.open_asks if ask.ask_id == ask_id)
             assert pending.coordinator_writing == (stage == "writing")
             assert pending.proposal.replace_reason is None
             retained = await card(client, store)
             assert (retained["ask_id"], retained["stage"]) == (ask_id, stage)
-            if stage == "review":
+            if stage == "starting":
                 assert retained["note"]["markdown"] == "Handoff"
             assert ask_id not in {ask.ask_id for ask in history.asks}
         else:

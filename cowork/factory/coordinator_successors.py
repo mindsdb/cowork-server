@@ -101,7 +101,7 @@ class ReplacementChanged(ValueError):
 
 def confirm_replacement_spawn(*, session: Session, launch: FactoryEventRow, agent_spawned: bool) -> tuple[str, list[str]]:
     """Publish the successor, close the previous coordinator and redirect mail in one write."""
-    from cowork.factory.coordinator_lifecycle import finish_replacement
+    from cowork.factory.coordinator_lifecycle import ReplaceNoteRefused, finish_replacement
     from cowork.factory.go_records import GoPick
     from cowork.factory.library import LibraryError
     from cowork.factory.mail import hand_off_mail
@@ -120,7 +120,7 @@ def confirm_replacement_spawn(*, session: Session, launch: FactoryEventRow, agen
         raise ReplacementChanged
     try:
         reviewed, _, _ = consume_continuation(session=session, row=claim, pick=GoPick.model_validate(claim.go_pick))
-    except (ResumeError, LibraryError) as exc:
+    except (ResumeError, LibraryError, ReplaceNoteRefused) as exc:
         raise ReplacementChanged from exc
     if reviewed != predecessor:
         raise ReplacementChanged

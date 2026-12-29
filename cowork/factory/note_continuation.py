@@ -12,6 +12,7 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.factory.ask_broker import reopen_launch_ask, withdraw_in_transaction
 from cowork.factory.ask_records import Proposal
 from cowork.factory.branch_worktrees import authority, branch_leases
+from cowork.factory.coordinator_lifecycle import ReplaceNoteRefused, refuse_replacement
 from cowork.factory.coordinator_successors import AbandonedReplacement, replacement_reservation
 from cowork.factory.contract import HOSTED_HARNESSES, SESSION_RESUME_CONTINUATION_PATH, SessionIdText
 from cowork.factory.events import SessionLaunchingData
@@ -42,6 +43,10 @@ class ContinuationRequest(BaseModel):
     target_session_id: SessionIdText
     missing_transcript: bool = False
     replacement_ask_id: str | None = Field(default=None, min_length=1, max_length=255)
+    #: With ``replacement_ask_id``: the version of the old coordinator's resume page to start its successor
+    #: from (``coordinator_lifecycle.bound_note``), and never a start line, which that version supplies.
+    note_page_id: str | None = Field(default=None, min_length=1, max_length=255)
+    note_version: int | None = Field(default=None, ge=1)
     start_line: str | None = None
 
 
@@ -57,6 +62,10 @@ class ContinuationOpening(BaseModel):
     trust_session_id: SessionIdText | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+#: The answer to a start from a Replace's note while that Replace's own launch still holds the reservation.
+REPLACEMENT_PENDING = "replacement_pending"
+
+
 def _changed() -> HTTPException:
     return HTTPException(status_code=409, detail="resume_changed")
 
@@ -69,15 +78,20 @@ def _reviewed_target(*, session: Session, owner: str, subject: str, body: Contin
     if preview.revision != body.revision or target is None or target.session_id != body.target_session_id:
         raise ResumeError("resume_changed")
     if body.replacement_ask_id is not None:
-        from cowork.factory.coordinator_lifecycle import reviewing_replacement
+        from cowork.factory.coordinator_lifecycle import CoordinatorChanged, bound_note
 
         if (body.missing_transcript or subject != target.session_id or target.flow_agent != "coordinator"
                 or target.harness not in HOSTED_HARNESSES or target.state != "stopped" or target.note is None
-                or body.start_line is None or not body.start_line.strip()
-                or not reviewing_replacement(session=session, owner=owner, project_id=target.project_id,
-                                             session_id=subject, ask_id=body.replacement_ask_id)):
+                or body.start_line is not None or body.note_page_id is None or body.note_version is None):
             raise ResumeError("resume_changed")
-        return target, body.start_line
+        try:
+            note = bound_note(session=session, owner=owner, project_id=target.project_id, session_id=subject,
+                              ask_id=body.replacement_ask_id, page_id=body.note_page_id, version=body.note_version)
+        except CoordinatorChanged:
+            raise ResumeError("resume_changed") from None
+        return target, note.markdown
+    if body.note_page_id is not None or body.note_version is not None:
+        raise ResumeError("resume_changed")
     missing = body.missing_transcript and target.session_id == subject and target.harness == "claude_code"
     if (target.harness not in HOSTED_HARNESSES
             or (missing and (target.conversation_empty or not target.harness_session_id))
@@ -100,6 +114,8 @@ def _reviewed_target(*, session: Session, owner: str, subject: str, body: Contin
 def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: ContinuationRequest) -> ContinuationOpening:
     target, line = _reviewed_target(session=session, owner=owner, subject=session_id, body=body)
     if target.harness == "claude_code" and claude_command_line(start_line=line):
+        if body.replacement_ask_id:
+            raise ReplaceNoteRefused("note_invalid")
         raise HTTPException(status_code=422, detail="invalid_start_line")
     binding = {**body.model_dump(exclude_none=True), "subject": session_id}
     if body.replacement_ask_id:
@@ -113,6 +129,10 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
                     flow_agent="coordinator", harness="codex_tab", expected_holder=None, part_label=None,
                     trust_session_id=reservation.trust_session_id,
                 )
+            if claim.note_continuation == binding:
+                # This Replace's own launch holds the reservation, as after a reply that never came back. It
+                # registers or fails within the reservation's time, so the caller waits rather than starting again.
+                raise HTTPException(status_code=409, detail=REPLACEMENT_PENDING)
             raise _changed()
     previous = session.exec(select(AskRow).where(
         AskRow.launch_session_id == target.session_id, AskRow.user_id == owner, AskRow.project_id == target.project_id,
@@ -185,6 +205,8 @@ def _open(*, session: Session, db_uri: str, owner: str, session_id: str, body: C
             record_go_in_transaction(db=session, ask_id=row.ask_id, pick=pick, start_line=line, go_by="click",
                                      memory_level=previous.memory_level)
         except GoNotRecorded as exc:
+            if body.replacement_ask_id:
+                raise ReplaceNoteRefused("note_invalid") from exc
             raise HTTPException(status_code=422, detail="invalid_start_line") from exc
     return ContinuationOpening(ask_id=row.ask_id, opened_seq=row.opened_seq, work_item_id=target.work_item_id, work_kind=proposal.work_kind,
                                flow_agent=pick.flow_agent, harness=pick.harness, expected_holder=expected_holder, part_label=part)
@@ -236,6 +258,11 @@ def start_from_note(*, session_id: SessionIdText, db_uri: RegistrationStore, own
                 fail_launch(db_uri=db_uri, session_id=abandoned.session_id, ask_id=abandoned.ask_id,
                             reason="spawn_failed", abandoned_replacement=True)
                 result = open_reviewed()
+    except ReplaceNoteRefused as refused:
+        with write_transaction(db_uri=db_uri) as session:
+            refuse_replacement(session=session, ask_id=body.replacement_ask_id, reason=refused.reason)
+        notifier_for(db_uri=db_uri).publish_state_change()
+        raise HTTPException(status_code=409, detail=refused.reason) from None
     except (AbandonedReplacement, WorkItemNotFound):
         raise _changed() from None
     except ResumeError as exc:

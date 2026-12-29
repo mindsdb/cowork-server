@@ -12,11 +12,14 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_answers import AskError
 from cowork.factory.contract import (
-    FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, FACTORY_MODEL_MENU_PATH, FACTORY_SIGNED_IN_HEADER,
+    FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, FACTORY_COORDINATOR_REPLACEMENT_HOLD_PATH,
+    FACTORY_COORDINATOR_REPLACEMENTS_PATH, FACTORY_MODEL_MENU_PATH, FACTORY_SIGNED_IN_HEADER,
     FACTORY_WORK_ITEMS_PATH,
 )
 from cowork.factory.coordinator import FactoryCoordinator, read_coordinator
-from cowork.factory.coordinator_lifecycle import CoordinatorChanged, LifecycleAction, act
+from cowork.factory.coordinator_lifecycle import (
+    CoordinatorChanged, FactoryReadyReplacements, HoldRequest, LifecycleAction, act, hold_replacement, ready_replacements,
+)
 from cowork.factory.stop_commands import StopBatch
 from cowork.factory.caller import in_org_mode
 from cowork.factory.environment import factory_owner_user_id, require_factory_owner, require_signed_in_owner
@@ -153,6 +156,30 @@ def answer_coordinator_card(*, request: Request, body: LifecycleAction) -> StopB
         return act(db_uri=get_app_settings().database.uri, owner=start_owner(request=request), request=body)
     except CoordinatorChanged:
         raise HTTPException(status_code=409, detail="coordinator_changed") from None
+
+
+@router.get(
+    FACTORY_COORDINATOR_REPLACEMENTS_PATH.removeprefix("/api/v1/factory"), dependencies=[Depends(require_single_user)],
+    response_model=FactoryReadyReplacements,
+)
+def read_ready_replacements() -> FactoryReadyReplacements:
+    """Desktop main's read of the successors it should start now. It writes nothing, so it needs no window proof."""
+    owner = factory_owner_user_id()
+    if owner is None:
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    return FactoryReadyReplacements(replacements=ready_replacements(db_uri=get_app_settings().database.uri, owner=owner))
+
+
+@router.post(
+    FACTORY_COORDINATOR_REPLACEMENT_HOLD_PATH.removeprefix("/api/v1/factory"), dependencies=[Depends(require(WindowProof))],
+    status_code=204,
+)
+def hold_coordinator_replacement(*, request: Request, body: HoldRequest) -> Response:
+    try:
+        hold_replacement(db_uri=get_app_settings().database.uri, owner=start_owner(request=request), request=body)
+    except CoordinatorChanged:
+        raise HTTPException(status_code=409, detail="coordinator_changed") from None
+    return Response(status_code=204)
 
 
 @router.put(
