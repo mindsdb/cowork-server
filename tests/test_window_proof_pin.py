@@ -773,6 +773,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         PUBLISH_IN_THE_PERSONS_NAME
     ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/ops", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/docs/{project_ref}/{artifact_id}/live", ("POST",)): (
+        "a token that edits a doc over the realtime connection, as its ops route does"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/history/{rev}/restore", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     # Anton: the person's own doc themes, which the agent is never given (set_theme is the person's alone).
     ("/api/v1/doc-themes/", ("POST",)): "save a doc theme in the person's list, which only the person's editor writes",

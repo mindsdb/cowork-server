@@ -109,3 +109,8 @@ async def test_an_unreadable_record_is_unavailable_not_a_crash(fake_redis, raw):
     await fake_redis.set(keys[0], raw)
     with pytest.raises(TicketStoreUnavailable):
         await store.take(ticket)
+
+
+async def test_one_kind_of_ticket_is_not_taken_as_another(fake_redis):
+    ticket = await RedisTicketStore(client=fake_redis).put(TicketClaims(principal=ALICE, issued_at=1.0), ttl_s=60)
+    assert await RedisTicketStore(client=fake_redis, prefix="other:").take(ticket) is None

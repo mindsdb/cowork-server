@@ -467,8 +467,7 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.docs import store
     from cowork.docs.hub import doc_topic
-    from cowork.docs.ops import apply_ops
-    from cowork.docs.service import announce_doc, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc, ops_change
 
     monkeypatch.setattr(docs, "_POLL_S", 0.02)
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -488,8 +487,8 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
         doc, result = apply(made.folder, [{"op": "edit_text", "find": "Hi", "replace": "Hello"}], by="user")
         announce_doc(made.folder, doc, by="user", client_id="tab-1", touched=result["touched"])
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
-        store.mutate_doc(made.folder, lambda d: apply_ops(d, [{"op": "update", "id": lead, "set": {"text": "Remote."}}],
-                                                          by="agent"), by="agent")
+        store.mutate_doc(made.folder, ops_change([{"op": "update", "id": lead, "set": {"text": "Remote."}}], by="agent"),
+                         by="agent")
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
         await stream.aclose()
         return frames
@@ -949,6 +948,32 @@ def test_a_nudge_for_the_write_on_disk_sends_the_doc_with_the_writers_client_id(
     assert f["doc"]["tabs"][0]["blocks"][0]["text"] == "Agent."
 
 
+def test_a_nudge_names_the_agents_blocks_when_a_person_wrote_last_in_its_batch(tmp_path):
+    import asyncio
+
+    from cowork.api.v1.endpoints import docs
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.docs.hub import NUDGE
+    from cowork.docs.service import create_doc, ops_change
+    from cowork.docs.store import Write, mutate_batch
+
+    made = create_doc(tmp_path, title="Plan", markdown="One.\n\nTwo.", by="user")
+    first, second = (b["id"] for b in made.doc["tabs"][0]["blocks"])
+    mutate_batch(made.folder, [Write(ops_change([{"op": "update", "id": i, "set": {"text": by}}], by=by), by)
+                               for i, by in ((first, "agent"), (second, "user"))])
+    wrote = {"by": "agent", "touched": {made.doc["tabs"][0]["id"]: [first]}}
+
+    def frame(event):
+        sent, *_marks = asyncio.run(docs._nudged(made.folder, event, last_rev=0, last_mtime=0, pending_rev=-1,
+                                                 scope=LOCAL_SCOPE))
+        return _sse_frame(sent)[1]
+
+    told = frame({"type": NUDGE, "rev": 3, "wrote": wrote})
+    assert (told["by"], told["touched"]) == ("agent", wrote["touched"])
+    # An older replica doesn't say: the file's last write is shown.
+    assert frame({"type": NUDGE, "rev": 3})["by"] == "user"
+
+
 def test_two_nudges_after_both_writes_send_one_frame_without_the_first_writers_client_id(monkeypatch, tmp_path):
     """The client's own write N went through another replica, then the agent wrote
     N+1. The nudge for N already reads N+1 and sends nothing (with the client's
@@ -1036,7 +1061,7 @@ def test_a_read_older_than_the_nudge_keeps_both_marks(monkeypatch, tmp_path):
     from cowork.docs.service import create_doc
 
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 999)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 999)
     nudge = {"type": NUDGE, "rev": made.doc["rev"] + 1, "clientId": "tab-1"}
     result = asyncio.run(docs._nudged(made.folder, nudge, last_rev=0, last_mtime=7, pending_rev=-1,
                                       scope=LOCAL_SCOPE))
@@ -1067,7 +1092,7 @@ def test_after_a_lagging_read_the_mtime_poll_still_sends_the_write(monkeypatch, 
         stale, seen["stale"] = seen["stale"], None
         return stale if stale is not None else load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: seen["mtime"])
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: seen["mtime"])
     monkeypatch.setattr(docs, "load_doc", lagging_load)
 
     async def scenario():
@@ -1110,7 +1135,7 @@ def test_a_lagging_read_is_read_again_even_when_the_mtime_never_moves(monkeypatc
         doc, stale["doc"] = stale["doc"], None
         return doc if doc is not None else load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 1)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 1)
     monkeypatch.setattr(docs, "load_doc", lagging_load)
 
     async def scenario():
@@ -1148,7 +1173,7 @@ def test_an_event_without_a_doc_leaves_the_mtime_poll_to_send_a_write_nobody_ann
     topic = doc_topic(made.folder)
     lead = made.doc["tabs"][0]["blocks"][0]["id"]
     seen = {"mtime": 1}
-    monkeypatch.setattr(docs, "_mtime", lambda folder: seen["mtime"])
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: seen["mtime"])
 
     async def scenario():
         stream = docs._sse(_Open(), topic, initial=made.folder, scope=LOCAL_SCOPE).body_iterator
@@ -1188,7 +1213,7 @@ def test_a_nudged_rev_the_file_never_reaches_stops_the_rereads_after_a_few_polls
         loads.append(1)
         return load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 1)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 1)
     monkeypatch.setattr(docs, "load_doc", counting_load)
 
     async def scenario():
@@ -1587,7 +1612,7 @@ def test_the_api_never_sends_who_sent_which_edit(client, doc, monkeypatch):
     sent = []
     monkeypatch.setattr(service.hub, "publish", lambda topic, event, **kw: sent.append(event))
 
-    def note(current):
+    def note(current, trail):
         new = {**current, "rev": current["rev"] + 1}
         applied.record(new, "ann", "tab-1", seq=1, rev=new["rev"])
         return new, None
