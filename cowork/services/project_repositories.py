@@ -344,12 +344,15 @@ class ProjectRepositoryService:
             refuse_local_data_on_shared_deployments(item)
             old = existing.get(item.id)
             if not importing and isinstance(item, RepositoryResource) and old and old.kind == "repository":
-                # Preserve import metadata when an older client replaces the list.
-                # Editing the source or base branch opts back into manual branch resolution.
-                same_source = all(old.resource.get(key) == getattr(item, key) for key in _BRANCH_SOURCE_FIELDS)
-                item = item.model_copy(update={
-                    "default_branch_remote": old.resource.get("default_branch_remote") if same_source else None,
-                })
+                # A pick in project settings names the remote its base branch comes from, and that holds
+                # while the row keeps its source. Without one, an unchanged row keeps the stored remote,
+                # which an older client leaves out, and any other edit opts back into manual branch resolution.
+                unchanged = {key for key in _BRANCH_SOURCE_FIELDS if old.resource.get(key) == getattr(item, key)}
+                same_source = unchanged >= {"source_url", "local_path"}
+                remote = item.default_branch_remote if same_source else None
+                if remote is None and unchanged == set(_BRANCH_SOURCE_FIELDS):
+                    remote = old.resource.get("default_branch_remote")
+                item = item.model_copy(update={"default_branch_remote": remote})
             if isinstance(item, RepositoryResource) and item.resume_connector_for_clone:
                 previous = old.resource if old and old.kind == "repository" else {}
                 preferred = previous.get("source_url") == item.source_url and (
