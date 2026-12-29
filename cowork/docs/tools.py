@@ -45,6 +45,7 @@ from cowork.docs.service import announce, apply, create_doc
 from cowork.docs.store import NewDoc, find_doc_folder, list_doc_folders, load_doc
 from cowork.docs.sync import after_write
 from cowork.services.artifacts import card_for_folder
+from cowork.services.publish_approval import PublishApproval, PublishAsk
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,22 @@ T = TypeVar("T")
 EmitStep = Callable[[str], Awaitable[None]]
 OnWritten = Callable[[str, str], None]
 RunInThread = Callable[[Callable[[], T]], Awaitable[T]]
+# Asks the person to allow an edit of a shared doc, by its title and the publish
+# that follows the edit (None when that can't be worked out). Answers
+# "confirmed", or a key of _EDIT_NOT_ALLOWED.
+AskToEdit = Callable[[str, PublishAsk | None], Awaitable[str]]
+
+_EDIT_NOT_ALLOWED = {
+    "cancelled": (
+        "The user didn't allow this edit to a shared doc, so the doc wasn't changed. "
+        "Don't edit it another way; ask what they'd like to change."
+    ),
+    "timeout": "This doc is shared and the user didn't answer in time, so the doc wasn't changed.",
+    "unavailable": (
+        "This doc is shared and confirmation isn't available in this conversation, so the doc wasn't changed."
+    ),
+    "error": "This doc is shared and the confirmation card failed, so the doc wasn't changed.",
+}
 
 
 @dataclass(frozen=True)
@@ -318,7 +335,7 @@ def _open_doc(artifacts_dir: Path, ref: str) -> tuple[Path, Doc]:
 
 
 async def _create(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, artifacts_dir: Path,
-                  on_written: OnWritten | None) -> DocToolResult:
+                  on_written: OnWritten | None, ask_to_edit: AskToEdit | None) -> DocToolResult:
     await emit_step(f"Creating doc “{render.clip(tc_input.get('title') or 'Untitled')}”")
 
     def create() -> tuple[NewDoc, dict[str, Any] | None, str]:
@@ -350,14 +367,16 @@ async def _create(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, a
         return _refusal(err)
     announce(made.artifact_id, made.doc, None, folder=made.folder, by="agent",
              conversation_id=ctx.conversation_id, created=True, card=card)
-    # Not after_write: the announce above already told the editors.
+    # Not after_write: the announce above already told the editors. Nobody was
+    # asked about a new doc, which isn't shared.
     republish.schedule(made.folder, scope=current_settings_scope() or LOCAL_SCOPE,
-                       project_id=ctx.project_id, artifact_id=made.artifact_id)
+                       project_id=ctx.project_id, artifact_id=made.artifact_id,
+                       approval=PublishApproval() if ask_to_edit is not None else None)
     return DocToolResult(text, touched_slug=made.slug)
 
 
 async def _read(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, artifacts_dir: Path,
-                on_written: OnWritten | None) -> DocToolResult:
+                on_written: OnWritten | None, ask_to_edit: AskToEdit | None) -> DocToolResult:
     try:
         _folder, doc = await ctx.run_in_thread(partial(_open_doc, artifacts_dir, str(tc_input.get("doc") or "")))
     except DocError as err:
@@ -388,7 +407,7 @@ async def _read(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, art
 
 
 async def _edit(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, artifacts_dir: Path,
-                on_written: OnWritten | None) -> DocToolResult:
+                on_written: OnWritten | None, ask_to_edit: AskToEdit | None) -> DocToolResult:
     try:
         if_rev = _if_rev(tc_input.get("if_rev"))
         folder, before = await ctx.run_in_thread(partial(_open_doc, artifacts_dir, str(tc_input.get("doc") or "")))
@@ -397,10 +416,23 @@ async def _edit(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, art
         return _refusal(err)
     ops = tc_input.get("ops")
     await emit_step(edit_label(ops, before["title"]))
+    scope = current_settings_scope() or LOCAL_SCOPE
+    sharing: republish.Sharing | None = None
+    if ask_to_edit is not None:
+        # The edit republishes a shared doc's page by itself, so the person is
+        # asked before the doc changes.
+        sharing = await ctx.run_in_thread(partial(republish.sharing_now, folder, scope=scope))
+        if sharing.edit_needs_card:
+            answer = await ask_to_edit(before["title"], sharing.publish)
+            if answer != "confirmed":
+                return _refusal(DocError("not_allowed", _EDIT_NOT_ALLOWED[answer]))
 
     def edit() -> tuple[Doc, dict[str, Any], str]:
         if ctx.owner_check is not None:
             ctx.owner_check(folder)
+        if sharing is not None and republish.sharing_now(folder, scope=scope) != sharing:
+            raise DocError("sharing_changed", "Who can open this doc changed since the user was asked, so the doc "
+                                              "wasn't changed. Call edit_doc again.")
         local_ops, images = localize_images(ops, ctx.may_use_image, reader=ctx.image_reader)
         write_images(folder, images)
         # The report compares against the doc the ops replaced, read under the
@@ -422,13 +454,14 @@ async def _edit(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, art
             except Exception:  # noqa: BLE001 - nothing was written; the refusal stands without the block's text
                 logger.debug("could not reread %s for a stale refusal", folder, exc_info=True)
         return _refusal(err, current)
-    after_write(folder, doc, result, by="agent", scope=current_settings_scope() or LOCAL_SCOPE,
-                conversation_id=ctx.conversation_id, project_id=ctx.project_id)
+    after_write(folder, doc, result, by="agent", scope=scope, conversation_id=ctx.conversation_id,
+                project_id=ctx.project_id,
+                approval=PublishApproval(allowed=sharing.publish, follows_edit=True) if sharing is not None else None)
     return DocToolResult(text, touched_slug=folder.name)
 
 
 async def _list(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, artifacts_dir: Path,
-                on_written: OnWritten | None) -> DocToolResult:
+                on_written: OnWritten | None, ask_to_edit: AskToEdit | None) -> DocToolResult:
     await emit_step("Looking for docs")
     docs = await ctx.run_in_thread(partial(list_doc_folders, artifacts_dir))
     if not docs:
@@ -451,12 +484,15 @@ async def run_doc_tool(
     *,
     artifacts_dir: Path | None = None,
     on_written: OnWritten | None = None,
+    ask_to_edit: AskToEdit | None = None,
 ) -> DocToolResult:
     """Run one doc tool call. ``emit_step`` gets the label the chat shows for it,
     before the work; ``on_written`` runs in the worker thread right after a
     write, so whatever must follow the write happens even when the caller's
     task is cancelled (the thread runs on). ``artifacts_dir`` defaults to
-    ``ctx.artifacts_base``. A refused call answers ``Refused (<code>): …``."""
+    ``ctx.artifacts_base``. With ``ask_to_edit``, a Factory agent's turn, an
+    edit of a doc that someone other than the person can open waits for their
+    answer. A refused call answers ``Refused (<code>): …``."""
     handler = _HANDLERS.get(name)
     if handler is None:
         return DocToolResult(f"No doc tool named {name!r}; the doc tools are {', '.join(DOC_TOOL_NAMES)}.", ok=False)
@@ -466,6 +502,7 @@ async def run_doc_tool(
         emit_step,
         artifacts_dir=Path(artifacts_dir) if artifacts_dir is not None else ctx.artifacts_base,
         on_written=on_written,
+        ask_to_edit=ask_to_edit,
     )
 
 
@@ -486,6 +523,6 @@ def remote_doc_tool_specs(*, timeout_s: int = DOC_TOOL_TIMEOUT_S) -> list[dict[s
 
 
 __all__ = [
-    "DOC_TOOL_NAMES", "DOC_TOOL_SPECS", "DOC_WRITE_TOOL_NAMES", "DOC_TOOL_TIMEOUT_S", "MAX_READ_BYTES", "READ_LIMIT_BYTES", "TOO_BIG_TEXT", "DocToolContext", "DocToolResult",
+    "DOC_TOOL_NAMES", "DOC_TOOL_SPECS", "DOC_WRITE_TOOL_NAMES", "DOC_TOOL_TIMEOUT_S", "MAX_READ_BYTES", "READ_LIMIT_BYTES", "TOO_BIG_TEXT", "AskToEdit", "DocToolContext", "DocToolResult",
     "EmitStep", "OnWritten", "RunInThread", "edit_label", "remote_doc_tool_specs", "run_doc_tool",
 ]

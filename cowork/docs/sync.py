@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope, tenant_scope_required
+from cowork.services.publish_approval import PublishApproval
 
 from . import republish
 from .model import Doc
@@ -32,9 +33,10 @@ def after_write(
     client_id: str | None = None,
     conversation_id: str | None = None,
     project_id: str | None = None,
+    approval: PublishApproval | None = None,
 ) -> None:
     announce(doc["id"], doc, result, folder=folder, by=by, client_id=client_id, conversation_id=conversation_id)
-    republish.schedule(folder, scope=scope, project_id=project_id, artifact_id=doc["id"])
+    republish.schedule(folder, scope=scope, project_id=project_id, artifact_id=doc["id"], approval=approval)
 
 
 def catch_up_shared_docs() -> None:

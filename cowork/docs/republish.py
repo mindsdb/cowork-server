@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import NamedTuple
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope
 from cowork.services.artifacts import load_published_map
-from cowork.services.publish import compute_publish_md5, desktop_publish_credential, update_artifact
+from cowork.services.publish import compute_publish_md5, desktop_publish_credential, update_artifact, update_ask
+from cowork.services.publish_approval import PublishApproval, PublishAsk
 from cowork.services.published_page_ownership import publication_owner
 
 from .debounce import Debouncer
@@ -31,9 +33,33 @@ DELAY_S = 4.0
 _republishes = Debouncer(DELAY_S, what="republishing a shared doc")
 
 
+class Sharing(NamedTuple):
+    """How a doc is shared: ``publish`` is what republishing its page would do now, None when the doc isn't shared or
+    that can't be worked out, such as while the person is signed out of MindsHub."""
+
+    shared: bool
+    publish: PublishAsk | None
+
+    @property
+    def edit_needs_card(self) -> bool:
+        """Whether someone other than the person might see an edit once the page republishes."""
+        return self.shared and (self.publish is None or self.publish.needs_card)
+
+
+def sharing_now(folder: Path, *, scope: TenantScope | None) -> Sharing:
+    """Read under the page's publish lock, as the republish after an edit reads it. Nothing is uploaded."""
+    if not is_shared(folder):
+        return Sharing(shared=False, publish=None)
+    try:
+        return Sharing(shared=True, publish=update_ask(str(folder / DOC_HTML), scope=scope))
+    except Exception:  # noqa: BLE001 - whatever stopped the read, the caller treats the page as open to others
+        logger.warning("could not work out who can open shared doc %s", folder, exc_info=True)
+        return Sharing(shared=True, publish=None)
+
+
 def schedule(
     folder: Path, *, scope: TenantScope | None = None, project_id: str | None = None,
-    artifact_id: str | None = None,
+    artifact_id: str | None = None, approval: PublishApproval | None = None,
 ) -> bool:
     """Publish ``folder``'s page again once the burst of writes to it settles.
 
@@ -41,6 +67,10 @@ def schedule(
     (cowork.docs.publish_queue), shared or not: an unshared doc is published
     for its owner alone. Elsewhere a shared page republishes DELAY_S after the
     last write, in this process; an unshared one's wait ends with nothing sent.
+
+    ``approval`` comes with a Factory agent's write, which only happens on a
+    desktop. A page that by then is open to anyone it doesn't cover isn't
+    republished, and the page keeps its last content.
     """
     if get_app_settings().tenancy_mode == "org":
         return _schedule_org(folder, scope=scope, project_id=project_id, artifact_id=artifact_id)
@@ -60,7 +90,7 @@ def schedule(
         _api_key, publish_url = desktop_publish_credential()
         with publication_owner(folder / DOC_HTML, published_dir=folder, publish_url=publish_url, scope=scope):
             if is_shared(folder):
-                update_artifact(page, scope=scope)
+                update_artifact(page, scope=scope, approval=approval)
 
     _republishes.schedule(page, republish)
     return True

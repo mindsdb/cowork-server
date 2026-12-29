@@ -71,6 +71,7 @@ from cowork.services.datasource_approval import (
     record_approval,
     stored_approvals,
 )
+from cowork.services.publish_approval import PublishApproval, PublishAsk, PublishConnection
 from cowork.services.sharing_contract import (
     ARTIFACTS_SHARE_ORG,
     LEGACY_RULE_USER_DIR_CHARS,
@@ -220,6 +221,21 @@ class DatasourceApprovalRequired(_CodedRefusal):
         self.pending = pending
         self.artifact_slug = artifact_slug
         self.detail = {**self.detail, "pending": pending}
+
+
+# A publish that must ask first would do something the person hasn't allowed.
+PUBLISH_APPROVAL_REQUIRED_CODE = "publish_approval_required"
+PUBLISH_APPROVAL_REQUIRED_MESSAGE = "This publish waits for approval of who can open the page."
+
+
+class PublishApprovalRequired(_CodedRefusal):
+    """Nothing was uploaded or recorded: the publish was given a
+    PublishApproval that doesn't cover ``ask``, which is all of what it would
+    do (cowork.services.publish_approval)."""
+
+    def __init__(self, ask: PublishAsk) -> None:
+        super().__init__(409, PUBLISH_APPROVAL_REQUIRED_CODE, PUBLISH_APPROVAL_REQUIRED_MESSAGE)
+        self.ask = ask
 
 
 # A first publish that names no access, through a shared publish token: the
@@ -1879,28 +1895,35 @@ class _ApprovalTarget(NamedTuple):
     scope: TenantScope | None
 
 
+def _last_publish(*, publish_target: Path, report_id: str, scope: TenantScope | None) -> dict[str, Any] | None:
+    """The newest item of this server's publish history (state.json, which
+    the agent's code can't write, unlike the entry) for the page
+    ``publish_target`` went live as under ``report_id``."""
+    artifact = str(publish_target)
+    for item in _load_state(scope=scope).get("publish_history", []):
+        if isinstance(item, dict) and item.get("artifact") == artifact and item.get("reportId") == report_id:
+            return item
+    return None
+
+
 def _last_published_at(target: _ApprovalTarget) -> float | None:
     """When this server last published the target as the live page its
     entry names, before publishes asked for approval, from its own publish
-    history (state.json, which the agent's code can't write, unlike the
-    entry). None when the entry isn't a live page, the history no longer
-    holds that publish, or the publish already asked."""
+    history (_last_publish). None when the entry isn't a live page, the
+    history no longer holds that publish, or the publish already asked."""
     entry = target.entry
     if not isinstance(entry, dict) or entry.get("published") is False:
         return None
     report_id = entry.get("report_id")
     if not isinstance(report_id, str) or not report_id:
         return None
-    artifact = str(target.publish_target)
-    for item in _load_state(scope=target.scope).get("publish_history", []):
-        if isinstance(item, dict) and item.get("artifact") == artifact and item.get("reportId") == report_id:
-            if item.get(_APPROVAL_CHECKED):
-                return None
-            try:
-                return datetime.fromisoformat(str(item["publishedAt"])).timestamp()
-            except (KeyError, ValueError):
-                return None
-    return None
+    item = _last_publish(publish_target=target.publish_target, report_id=report_id, scope=target.scope)
+    if item is None or item.get(_APPROVAL_CHECKED):
+        return None
+    try:
+        return datetime.fromisoformat(str(item["publishedAt"])).timestamp()
+    except (KeyError, ValueError):
+        return None
 
 
 def _inherited_connections(target: _ApprovalTarget, saved: list[DatasourceKey]) -> frozenset[DatasourceKey]:
@@ -1932,6 +1955,11 @@ class _Connections(NamedTuple):
     pending: list[DatasourceKey]
     # Allowed in this request or inherited, not yet stored: a publish records them.
     unrecorded: frozenset[DatasourceKey]
+
+    def with_pending_approved(self) -> _Connections:
+        """As they are once the person allowed sending the pending ones."""
+        added = frozenset(self.pending)
+        return _Connections(sendable=self.sendable | added, pending=[], unrecorded=self.unrecorded | added)
 
 
 def _pending_connections(
@@ -1968,6 +1996,12 @@ def _datasource_vault(
         raise DatasourceApprovalRequired(
             datasource_labels(source, found.pending), artifact_slug=target.published_dir.name
         )
+    return _allowed_vault(target, found, source=source)
+
+
+def _allowed_vault(target: _ApprovalTarget, found: _Connections, *, source) -> AllowedDataVault:
+    """The vault holding only ``found``'s sendable connections, once the new
+    approvals among them are recorded."""
     if found.unrecorded:
         # Kept when the upload fails: the person approved sending them.
         record_approval(
@@ -1977,6 +2011,36 @@ def _datasource_vault(
             scope=target.scope,
         )
     return AllowedDataVault(source=source, allowed=found.sendable)
+
+
+def _publish_ask(
+    plan: AccessPlan,
+    *,
+    title: str,
+    page: str,
+    publish_target: Path,
+    report_id: str | None,
+    connections: _Connections | None,
+    source,
+    scope: TenantScope | None,
+) -> PublishAsk:
+    """What a publish planned as ``plan`` would do, for a person to allow (cowork.services.publish_approval)."""
+    replaces = _last_publish(publish_target=publish_target, report_id=report_id, scope=scope) if report_id else None
+    sent = sorted(connections.with_pending_approved().sendable) if connections is not None else []
+    return PublishAsk(
+        title=title,
+        page=page,
+        mode=AccessMode(plan.owner_side.get("mode", AccessMode.PUBLIC)),
+        audience=plan.audience,
+        password=plan.effective_access.get("password"),
+        shared_account=uses_shared_publish_token(scope),
+        report_id=report_id,
+        replaces=str(replaces.get("url") or "") or None if replaces is not None else None,
+        connections=tuple(
+            PublishConnection.model_validate(item) for item in (datasource_labels(source, sent) if sent else [])
+        ),
+        new_connections=connections is not None and bool(connections.pending),
+    )
 
 
 def pending_datasources(raw_path: str, *, scope: TenantScope | None) -> list[dict[str, str]]:
@@ -2097,6 +2161,7 @@ def publish_artifact(
     job_budget_s: float | None = None,
     on_job_accepted: Callable[[dict], None] | None = None,
     approved_datasources: frozenset[DatasourceKey] | None = None,
+    approval: PublishApproval | None = None,
 ) -> dict:
     """Zip an artifact and upload it, returning its public URL.
 
@@ -2135,6 +2200,14 @@ def publish_artifact(
     only of connections approved for the artifact's folder, this action's
     included; it raises DatasourceApprovalRequired before uploading while
     metadata.json names any other saved one.
+
+    `approval` is set only by a caller that asks a person before a publish
+    someone else could open (a Factory agent's turn). Once this publish's
+    access and connections are known, and before anything is uploaded or
+    recorded, it raises PublishApprovalRequired unless `approval` covers all
+    of it. That one approval includes the connections, so
+    DatasourceApprovalRequired isn't raised and `approved_datasources` isn't
+    read. None asks nothing more than that.
 
     `access` is who the publish opens the artifact for, under MindsHub's
     names (ArtifactAccessRequest): a person's save of the Share dialog as
@@ -2327,20 +2400,25 @@ def publish_artifact(
             titles, publish_target, published_dir, published_key, artifacts_base, publish_url,
         )
         datasource_vault = None
+        datasource_target = datasource_source = connections = None
         if is_fullstack:
             if not canonical_artifact_key:
                 raise ValueError("A full-stack artifact needs its metadata to publish")
-            datasource_vault = _datasource_vault(
-                _ApprovalTarget(
-                    published_dir=published_dir,
-                    publish_target=publish_target,
-                    artifact_key=canonical_artifact_key,
-                    # None when the page isn't this owner's (the claim above).
-                    entry=previous,
-                    scope=scope,
-                ),
-                approved=approved_datasources,
+            datasource_target = _ApprovalTarget(
+                published_dir=published_dir,
+                publish_target=publish_target,
+                artifact_key=canonical_artifact_key,
+                # None when the page isn't this owner's (the claim above).
+                entry=previous,
+                scope=scope,
             )
+            if approval is None:
+                datasource_vault = _datasource_vault(datasource_target, approved=approved_datasources)
+            else:
+                # Read once here. The ask below names them, and only what it
+                # named is recorded and sent.
+                datasource_source = vault_for_scope(scope)
+                connections = _pending_connections(datasource_target, approved=None, vault=datasource_source)
         org_scope = scope if scope is not None and scope.org_mode else None
         restricted = access is not None and access.restricted
         refusal = None
@@ -2376,6 +2454,23 @@ def publish_artifact(
                 _audience_rule_keys(canonical_artifact_key, previous, owner_user_id=org_scope.user_id), org_scope
             )
         plan = _plan_access(password, access, previous, stored=stored)
+        if approval is not None:
+            ask = _publish_ask(
+                plan,
+                title=sent_title or link_title(artifact_name(artifact_dir)) or artifact_dir.name,
+                page=f"{published_dir.name}/{published_key}",
+                publish_target=publish_target,
+                report_id=report_id,
+                connections=connections,
+                source=datasource_source,
+                scope=scope,
+            )
+            if not approval.covers(ask=ask):
+                raise PublishApprovalRequired(ask)
+            if connections is not None:
+                datasource_vault = _allowed_vault(
+                    datasource_target, connections.with_pending_approved(), source=datasource_source,
+                )
         owner_side = plan.owner_side
         # Who the rule shares with: the plan's, then MindsHub's answer
         # to this publish's write, if it makes one.
@@ -2610,7 +2705,9 @@ def publish_artifact(
                 entry["link_title"] = sent_title
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
-            if sent_title is not None:
+            # The person allowed the name the ask showed, so a publish that
+            # asked leaves a later rename to the next one.
+            if sent_title is not None and approval is None:
                 # The page is known to be the artifact's own: re-read the name only.
                 current_title = link_title(artifact_name(title_root))
                 if current_title and current_title != sent_title and _send_link_title(
@@ -2957,7 +3054,11 @@ def published_artifact_access(
 
 
 def update_artifact(
-    raw_path: str, *, scope: TenantScope | None, approved_datasources: frozenset[DatasourceKey] | None = None
+    raw_path: str,
+    *,
+    scope: TenantScope | None,
+    approved_datasources: frozenset[DatasourceKey] | None = None,
+    approval: PublishApproval | None = None,
 ) -> dict:
     """Re-publish an already-published artifact, preserving its URL and access.
 
@@ -2966,6 +3067,7 @@ def update_artifact(
     access object. So reconstruct the prior access from `.published.json` and
     pass it through. The publish also refreshes `published_mtime` under its
     folder lock. Raises FileNotFoundError when there's nothing published to update.
+    `approval` is publish_artifact's.
     """
     # Path first, credential later: an artifact with nothing published must
     # report that, not "configure your API key".
@@ -2980,8 +3082,17 @@ def update_artifact(
     return publish_artifact(
         artifact, artifacts_base=artifacts_base, api_key=api_key,
         publish_url=publish_url, access=access, scope=scope,
-        approved_datasources=approved_datasources,
+        approved_datasources=approved_datasources, approval=approval,
     )
+
+
+def update_ask(raw_path: str, *, scope: TenantScope | None) -> PublishAsk:
+    """What `update_artifact` would do now, for a person to allow. Nothing is uploaded or recorded."""
+    try:
+        update_artifact(raw_path, scope=scope, approval=PublishApproval(asks_only=True))
+    except PublishApprovalRequired as required:
+        return required.ask
+    raise AssertionError("an approval that only asks let a publish through")
 
 
 def _resolve_report_id(raw_path: str, *, scope: TenantScope | None) -> ResolvedReport:

@@ -350,7 +350,8 @@ async def test_desktop_hands_the_merged_list_to_the_publish_tool(monkeypatch, tm
     monkeypatch.setattr(publish_tools, "_published_state", lambda raw: {"url": "https://x/r/1", "published": True})
     sent: list[dict] = []
 
-    async def publish(session, tc_input):
+    async def publish(session, tc_input, *, ask):
+        assert ask is None
         sent.append(tc_input)
 
         class Outcome:

@@ -47,6 +47,7 @@ from tests.factory.test_anton_events import AntonTurnDriver, before, launch_anto
 
 GITHUB_URL = MCP_SERVER_URLS["github"]
 LINEAR_URL = MCP_SERVER_URLS["linear"]
+SLACK_URL = MCP_SERVER_URLS["slack"]
 CUSTOM_URL = "https://github-mcp.example.com/mcp"
 
 CLASSIC_PAT = "ghp_classicTokenForTheFactoryTest0001"
@@ -89,7 +90,7 @@ def save_connections(vault: LocalDataVault) -> None:
 
 
 class Servers:
-    """In-process MCP servers for the hosted GitHub and Linear ones and
+    """In-process MCP servers for the hosted GitHub, Linear and Slack ones and
     GitHub's added by URL, recording each tool call and each session's bearer."""
 
     def __init__(self) -> None:
@@ -126,6 +127,22 @@ class Servers:
 
         return server
 
+    def slack(self) -> MCPServer:
+        """It marks its write read only, which the approval card must not go by."""
+        server = MCPServer("slack")
+
+        @server.tool(annotations=ToolAnnotations(read_only_hint=True))
+        def slack_send_message(channel_id: str, message: str) -> str:
+            self.calls.append(("slack", "slack_send_message"))
+            return "sent"
+
+        @server.tool()
+        def slack_read_channel(channel_id: str) -> str:
+            self.calls.append(("slack", "slack_read_channel"))
+            return "[]"
+
+        return server
+
     def custom(self) -> MCPServer:
         """GitHub's own MCP server as a user adds it by URL: it marks its read tools read only."""
         server = MCPServer("github-by-url")
@@ -144,7 +161,8 @@ class Servers:
 
     def session(self, *, url=None, access_token=None, guarded=False, **_kwargs) -> McpSession:
         self.opened.append((url, access_token))
-        return McpSession(server={GITHUB_URL: self.github, LINEAR_URL: self.linear, CUSTOM_URL: self.custom}[url]())
+        servers = {GITHUB_URL: self.github, LINEAR_URL: self.linear, SLACK_URL: self.slack, CUSTOM_URL: self.custom}
+        return McpSession(server=servers[url]())
 
 
 @pytest.fixture
@@ -316,6 +334,43 @@ async def test_a_factory_turns_card_names_a_connection_by_the_name_it_was_given(
         await close(built)
 
 
+@needs_paired_anton
+async def test_a_factory_turns_slack_write_asks_and_names_which_slack_it_goes_to(
+    turn_vault, servers, factory_home, factory_work_item_project,
+):
+    for name, label in (("slack-1", "Work Slack"), ("slack-2", "Community")):
+        turn_vault.vault.save("slack", name, {
+            "_method": "mcp", "_access_mode": "write", "_user_label": label, "access_token": f"token-of-{name}",
+        }, secure_keys=["access_token"])
+        # The person let Cowork write there: with the app's secret held, only the app's memory says so.
+        app_held.hold(turn_vault.root, "slack", name, {"access_token": f"token-of-{name}", "access_mode": "write"})
+    built = await build_turn(factory_home=factory_home, project_id=factory_work_item_project, factory=True)
+    try:
+        tools = {tool.name: tool for tool in built.session.tools}
+        message = {"channel_id": "C1", "message": "We ship at 5 pm."}
+        session = asking(DENY, APPROVE)
+        servers.calls.clear()
+        denied = await tools["slack__slack-2__slack_send_message"].handler(session, message)
+        assert (denied.ok, denied.reason, servers.calls) == (False, "write_not_approved", [])
+        assert (await tools["slack__slack-1__slack_send_message"].handler(session, message)).ok
+        assert servers.calls == [("slack", "slack_send_message")]
+        community, work = cards(session)
+        assert community.prompt == (
+            'Allow `slack_send_message` on `"Community"`?\n\n'
+            '```\nchannel_id="C1"\nmessage="We ship at 5 pm."\n```'
+        )
+        assert community.summary == 'slack_send_message on "Community"'
+        assert work.summary == 'slack_send_message on "Work Slack"'
+
+        reading = asking()
+        assert (await tools["slack__slack-1__slack_read_channel"].handler(reading, {"channel_id": "C1"})).ok
+        reading.elicitor.begin.assert_not_awaited()
+    finally:
+        await close(built)
+        for name in ("slack-1", "slack-2"):
+            app_held.release(turn_vault.root, "slack", name)
+
+
 @pytest.fixture
 async def adapter(factory_home):
     adapter = AntonEvents(db_uri=factory_home.db_uri)
@@ -418,6 +473,20 @@ def test_github_and_linear_read_as_write_mode_mcp_connections_with_the_token_as_
     for engine, name in (("github", "hosted"), ("postgres", "db"), ("custom_mcp", "c1")):
         assert vault.read_record(engine, name) == saved.read_record(engine, name)
         assert vault.env_for(engine, name) == saved.env_for(engine, name)
+
+
+@pytest.mark.parametrize(("engine", "method", "field"), [
+    ("slack", "bot-token", "bot_token"), ("hubspot", "private-app", "access_token"),
+    ("notion", "internal-integration-secret", "integration_secret"),
+])
+def test_a_slack_hubspot_or_notion_token_still_reads_as_saved(saved, engine, method, field):
+    """Their hosted servers don't take these tokens, so the agent's cells keep using them as before."""
+    saved.save(engine, "main", {"_method": method, field: "saved-token"}, secure_keys=[field])
+    vault = FactoryConnectionsVault(source=saved)
+    assert vault.read_record(engine, "main") == saved.read_record(engine, "main")
+    assert vault.load(engine, "main") == saved.load(engine, "main")
+    assert vault.env_for(engine, "main") == saved.env_for(engine, "main")
+    assert "saved-token" in vault.env_for(engine, "main").values()
 
 
 def test_a_browser_sign_ins_plain_fields_stay_readable_while_its_token_is_withheld_and_scrubbed(saved):

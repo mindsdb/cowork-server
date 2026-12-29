@@ -169,7 +169,7 @@ def test_a_republish_asks_whether_the_doc_is_still_shared_under_the_pages_publis
             events.append("shared?")
         return True
 
-    def update_artifact(target, *, scope):
+    def update_artifact(target, *, scope, approval):
         if target == page:
             events.append("upload")
 

@@ -1867,14 +1867,16 @@ class AntonHarness:
         if turn_history is not None:
             yield turn_history
         # Last, once everything the person waits for is out: a rename the
-        # agent made shows on the artifact's shared link too.
-        from cowork.services.artifact_rename import sync_turn_link_titles
+        # agent made shows on the artifact's shared link too. A Factory agent's
+        # rename waits for the next publish the person allows, whose card names it.
+        if factory_workspace is None:
+            from cowork.services.artifact_rename import sync_turn_link_titles
 
-        await sync_turn_link_titles(
-            artifacts_base, turn_scope or _units_scope(),
-            project_id=str(conv_project_id) if conv_project_id else None,
-            tracked=set(getattr(session, "artifacts_touched", None) or ()),
-        )
+            await sync_turn_link_titles(
+                artifacts_base, turn_scope or _units_scope(),
+                project_id=str(conv_project_id) if conv_project_id else None,
+                tracked=set(getattr(session, "artifacts_touched", None) or ()),
+            )
 
     @staticmethod
     def _stamp_message(m) -> dict:
@@ -2184,7 +2186,10 @@ class AntonHarness:
         from .view_tools import build_view_tool
         from .images_tool import AttachedImages, build_images_tool
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
-        PUBLISH_TOOL = build_cowork_publish_tool()
+        # A Factory agent asks on a card before a publish, a share or an edit to
+        # a shared doc that someone other than the person could see.
+        ask_first = factory_workspace is not None
+        PUBLISH_TOOL = build_cowork_publish_tool(ask_first=ask_first)
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
         REQUEST_CREDENTIALS_TOOL = build_cowork_request_credentials_tool()
         LABEL_CONNECTION_TOOL = build_cowork_label_connection_tool()
@@ -2197,7 +2202,7 @@ class AntonHarness:
             project_name=conversation.project.name,
             project_label=display_label(conversation.project),
         ) if docs else None
-        DOC_TOOLS = build_doc_tools(doc_tool_ctx) if doc_tool_ctx is not None else []
+        DOC_TOOLS = build_doc_tools(doc_tool_ctx, ask_first=ask_first) if doc_tool_ctx is not None else []
 
         try:
             from anton.core.datasources.data_vault import LocalDataVault
@@ -2286,7 +2291,7 @@ class AntonHarness:
         )
         # Sharing an artifact from chat waits on a card the same way (ENG-5386).
         if interactive and elicitor is not None and channel_context is None:
-            schedule_tools.append(build_share_tool())
+            schedule_tools.append(build_share_tool(ask_first=ask_first))
         # Looking at an artifact as the preview shows it, and the word that
         # online images are fine in Cowork (ENG-5493): for a turn in the app.
         # The conversation's attached images, filled once they are read below
@@ -2588,8 +2593,9 @@ class AntonHarness:
                     raise
             if factory_workspace is not None:
                 # A work-item chat reaches GitHub and Linear through their hosted
-                # MCP servers, whose writes ask first (confirm_connector_writes
-                # below), never with a token in a cell's environment.
+                # MCP servers, never with a token in a cell's environment. Each
+                # connector tool that isn't a known read asks first, whatever
+                # its service (confirm_connector_writes below).
                 from .factory_tools import FactoryConnectionsVault
 
                 data_vault = FactoryConnectionsVault(source=data_vault)

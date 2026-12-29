@@ -18,8 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from cowork.common.logger import get_logger
+from cowork.harnesses.anton_harness.confirm_card import Decision
+from cowork.harnesses.anton_harness.publish_card import ask_to_publish
 from cowork.services import agent_share
 from cowork.services.agent_share import CurrentAccess, SharePlan, ShareRefused
+from cowork.services.publish_approval import PublishAsk
 
 logger = get_logger(__name__)
 
@@ -35,11 +38,15 @@ def _title(file_path: Path, fallback: str) -> str:
 
 
 class DesktopShareBackend:
+    """``ask_first`` is for a Factory agent's turn: the save asks with the publish tool's own card (publish_card),
+    which names everyone who could open the artifact, not only the people this share adds."""
+
     org_mode = False
     can_notify = False
 
-    def __init__(self, session: Any):
+    def __init__(self, session: Any, *, ask_first: bool = False):
         self.session = session
+        self.ask_first = ask_first
 
     def _path(self, artifact: str) -> Path:
         from .tools import _resolve_publish_path
@@ -87,6 +94,12 @@ class DesktopShareBackend:
         from .tools import _cowork_publish_or_preview, _published_state
 
         path = self._path(artifact)
+        decisions: list[Decision] = []
+
+        async def ask(publish: PublishAsk) -> Decision:
+            decisions.append(await ask_to_publish(self.session, publish))
+            return decisions[-1]
+
         outcome = await _cowork_publish_or_preview(self.session, {
             "file_path": str(path),
             "title": current.title,
@@ -95,7 +108,9 @@ class DesktopShareBackend:
             "emails": list(plan.access.allowed_emails or []),
             "org_allowed": bool(plan.access.org_allowed),
             "owner_only": False,
-        })
+        }, ask=ask if self.ask_first else None)
+        if decisions and decisions[-1] != "confirmed":
+            return agent_share.NOT_CONFIRMED[decisions[-1]]
         # A string is one of the publish tool's refusals; a failed outcome says why.
         if isinstance(outcome, str) or getattr(outcome, "ok", True) is False:
             return outcome
@@ -127,13 +142,20 @@ async def _confirm(session: Any, prompt: str) -> str:
     return "error"
 
 
-def build_share_tool():
-    """The tool for an in-process turn someone can answer a card in."""
+async def _asked_by_the_save(_prompt: str) -> str:
+    """No card of the share's own: the save shows the publish's (DesktopShareBackend.ask_first)."""
+    return "confirmed"
+
+
+def build_share_tool(*, ask_first: bool = False):
+    """The tool for an in-process turn someone can answer a card in. With ``ask_first``, a Factory agent's turn, the
+    one card is the publish's."""
     from anton.core.tools.tool_defs import ToolDef
 
     async def handle(session: Any, tc_input: dict) -> Any:
         return await agent_share.run_share_tool(
-            tc_input, DesktopShareBackend(session), lambda prompt: _confirm(session, prompt),
+            tc_input, DesktopShareBackend(session, ask_first=ask_first),
+            _asked_by_the_save if ask_first else lambda prompt: _confirm(session, prompt),
         )
 
     return ToolDef(
