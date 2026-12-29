@@ -953,12 +953,15 @@ def _protected_revision_ids(folder: Path, manifest: Manifest) -> set[str]:
         if repair.status in {"queued", "ready"}:
             protected.update(i for i in (repair.base_revision_id, repair.revision_id) if i)
     # The journal doesn't know which file is the primary, so each live entry
-    # protects its revision on every path it could name.
-    for published in load_published_map(folder).values():
-        for path in {r.path for r in manifest.revisions}:
-            revision = _published_entry_revision(manifest, published, path)
-            if revision is not None:
-                protected.add(revision.id)
+    # protects its revision on every path it could name. A record sits at the
+    # root or beside its page.
+    paths = {r.path for r in manifest.revisions}
+    for record_dir in {folder, *((folder / path).parent for path in paths)}:
+        for published in load_published_map(record_dir).values():
+            for path in paths:
+                revision = _published_entry_revision(manifest, published, path)
+                if revision is not None:
+                    protected.add(revision.id)
     return protected
 
 
@@ -2431,6 +2434,10 @@ def _published_entry_revision(manifest: Manifest, entry: object, rel_path: str) 
     """published_revision's choice, from a manifest already read: also what
     the byte budget keeps (_protected_revision_ids)."""
     if not isinstance(entry, dict) or not entry.get("report_id") or entry.get("published") is False:
+        return None
+    if "published_revision_id" in entry and entry["published_revision_id"] is None:
+        # The publish looked and could not tell: a guess by time could name
+        # the wrong version.
         return None
     recorded = manifest.revision(entry.get("published_revision_id"))
     if recorded is not None and recorded.path == rel_path:
