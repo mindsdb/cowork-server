@@ -210,7 +210,7 @@ def test_a_failed_change_writes_nothing(made):
 def test_a_change_that_would_write_an_unloadable_doc_is_refused(made):
     before = (made.folder / DOC_FILENAME).read_bytes()
 
-    def breaks_it(doc):
+    def breaks_it(doc, trail):
         doc = {**doc, "tabs": [{**doc["tabs"][0], "title": "t" * 20_001}]}
         return doc, None
 
@@ -299,7 +299,7 @@ def test_history_is_never_written_through_a_link_planted_at_its_folder(made, tmp
 def test_a_write_racing_the_docs_deletion_does_not_bring_its_folder_back(made):
     import shutil
 
-    def delete_then_change(doc):
+    def delete_then_change(doc, trail):
         shutil.rmtree(made.folder)
         return apply_ops(doc, [{"op": "insert", "position": "end", "markdown": "Late."}], by="user")
 
@@ -338,7 +338,7 @@ def test_a_write_to_a_doc_whose_file_is_a_link_makes_nothing_where_it_points(mad
     (made.folder / DOC_FILENAME).unlink()
     (made.folder / DOC_FILENAME).symlink_to(elsewhere / DOC_FILENAME)
     with pytest.raises(DocError):
-        mutate_doc(made.folder, lambda d: apply_ops(d, [{"op": "rename_doc", "title": "x"}]), by="user")
+        mutate_doc(made.folder, lambda d, trail: apply_ops(d, [{"op": "rename_doc", "title": "x"}]), by="user")
     assert sorted(p.name for p in elsewhere.iterdir()) == [DOC_FILENAME]
 
 
@@ -351,7 +351,7 @@ def test_a_doc_folder_that_is_a_link_is_not_locked_through(made, tmp_path):
     link = made.folder.parent / "linked-doc"
     link.symlink_to(target, target_is_directory=True)
     with pytest.raises(DocError):
-        mutate_doc(link, lambda d: apply_ops(d, [{"op": "rename_doc", "title": "x"}]), by="user")
+        mutate_doc(link, lambda d, trail: apply_ops(d, [{"op": "rename_doc", "title": "x"}]), by="user")
     assert list(target.iterdir()) == []
 
 

@@ -67,8 +67,12 @@ from cowork.services.artifact_journal import (
 from cowork.services.artifact_lock import artifact_lock
 from cowork.services.artifact_metadata import ArtifactMetadata
 
+from . import doc_diff
 from .applied import without_applied
-from .model import Doc, DocError, normalize_doc
+from .changelog import ChangeLog, LogUnavailable, State, Timed, file_hash, new_batch
+from .hub import doc_topic
+from .model import Doc, DocError, normalize_doc, same_ids
+from .rebase import Trail
 from .render import doc_html
 
 logger = logging.getLogger(__name__)
@@ -97,6 +101,12 @@ SESSION_SAVE_S = 10
 # Agent replies whose doc-before is already kept. Two agents may take turns, so
 # the last one alone is not enough.
 TURNS_KEPT = 50
+# A batch ends once the docs its edits made pass this: each is held whole until it is answered.
+MAX_BATCH_DOC_BYTES = 64 * 1024 * 1024
+# The log's share of one hold of the doc's lock.
+LOG_BUDGET_S = 1.0
+# How long a file older than the log is read again, before its rev is given up on.
+LAG_WAIT_S = 1.0
 MAX_DOC_BYTES = 8 * 1024 * 1024
 _MAX_DOC_MB = MAX_DOC_BYTES // (1024 * 1024)
 _MAX_METADATA_BYTES = 1024 * 1024
@@ -115,16 +125,20 @@ class NewDoc(NamedTuple):
 
 
 class Write(NamedTuple):
-    """One change to a doc. ``change`` returns (new doc, result), or the doc it was
-    given when there is nothing to write. ``turn`` names the agent reply it is
-    part of. ``own_version``: a version of its own (a restore), kept with these
-    fields."""
+    """One change to a doc. ``change`` takes the doc and the edits before it (``Trail``)
+    and returns (new doc, result), or the doc it was given when there is nothing to
+    write. A result's "changes" is what the log records of it; without one the docs are
+    compared. ``turn`` names the agent reply it is part of. ``own_version``: a version
+    of its own (a restore), kept with these fields. ``client_id`` and ``seq`` are its
+    client's name and number for it."""
 
-    change: Callable[[Doc], tuple[Doc, Any]]
+    change: Callable[[Doc, Trail], tuple[Doc, Any]]
     by: str
     turn: str | None = None
     user_id: str | None = None
     own_version: dict[str, Any] | None = None
+    client_id: str | None = None
+    seq: int | None = None
 
 
 class Wrote(NamedTuple):
@@ -365,12 +379,12 @@ def is_doc_folder(folder: Path) -> bool:
     return _doc_meta(folder) is not None
 
 
-def _read_json(folder: Path, *, missing: DocError) -> Any:
-    """The doc file in ``folder``, parsed; ``missing`` when there is none."""
+def _read_bytes(folder: Path, *, missing: DocError) -> bytes:
+    """The doc file in ``folder``; ``missing`` when there is none."""
     name = doc_file(folder).name
     try:
         with doc_subfolder(folder) as d:
-            raw = read_child(d, name, max_bytes=MAX_DOC_BYTES)
+            return read_child(d, name, max_bytes=MAX_DOC_BYTES)
     except FileNotFoundError as exc:
         raise missing from exc
     except DocError as exc:
@@ -379,16 +393,29 @@ def _read_json(folder: Path, *, missing: DocError) -> Any:
         if exc.code == "too_big":
             raise DocError("too_big", f"this doc is larger than {_MAX_DOC_MB} MB and cannot be opened.") from exc
         raise
+
+
+def _parse(raw: bytes) -> Any:
     try:
         return json.loads(raw.decode("utf-8"))
     except ValueError as exc:
-        raise DocError("bad_doc", f"{name} is not valid JSON ({exc}).") from exc
+        raise DocError("bad_doc", f"the doc file is not valid JSON ({exc}).") from exc
     except RecursionError as exc:
-        raise DocError("bad_doc", f"{name} is nested too deeply to read.") from exc
+        raise DocError("bad_doc", "the doc file is nested too deeply to read.") from exc
+
+
+def read_doc(folder: Path) -> tuple[Doc, State]:
+    """The doc and which state of the file it is, from one read."""
+    raw = _read_bytes(folder, missing=DocError("no_doc", f"this artifact is not a doc (no {DOC_FILENAME})."))
+    found = file_hash(raw)
+    # Blocks written by hand may have no id: whoever reads this file must give them the same ones.
+    with same_ids(found):
+        doc = normalize_doc(_parse(raw))
+    return doc, State(doc["rev"], found)
 
 
 def load_doc(folder: Path) -> Doc:
-    return normalize_doc(_read_json(folder, missing=DocError("no_doc", f"this artifact is not a doc (no {DOC_FILENAME}).")))
+    return read_doc(folder)[0]
 
 
 def _encode(doc: Doc) -> bytes:
@@ -663,9 +690,10 @@ def with_doc(folder: Path, fn: Callable[[Doc], T], *, give_up: Callable[[], bool
         return fn(load_doc(folder))
 
 
-def _apply_one(current: Doc, write: Write, session: _Session, folder: Path) -> tuple[Wrote, bytes | None]:
+def _apply_one(current: Doc, write: Write, trail: Trail, session: _Session, folder: Path) -> tuple[Wrote, bytes | None]:
     """Run one change on ``current``; the doc file's new bytes, or None when nothing changed."""
-    new_doc, result = write.change(current)
+    new_doc, result = write.change(current, trail)
+    made = result.pop("changes", None) if isinstance(result, dict) else None
     if new_doc is current:
         return Wrote(current, current, result), None
     new_doc["updated_at"] = now_iso()
@@ -681,7 +709,45 @@ def _apply_one(current: Doc, write: Write, session: _Session, folder: Path) -> t
                            "try again in a moment.") from exc
         # History is a safety net; never fail the edit over it.
         logger.warning("could not keep a version of %s", folder, exc_info=True)
+    if trail.recording:
+        if made is None and write.own_version is None:
+            made = doc_diff.changes(current, new_doc)
+        trail.add(doc_diff.entry(made, rev=new_doc["rev"], by=write.by, user_id=write.user_id,
+                                 client_id=write.client_id, seq=write.seq))
+    else:
+        trail.add(None)
     return Wrote(current, new_doc, result), payload
+
+
+def _with_log(folder: Path, log: Timed, give_up: Callable[[], bool] | None) -> tuple[Doc, State, bool]:
+    """The doc to write on, its state, and whether the log's chain ends elsewhere, so a new
+    one has to start. Raises LogUnavailable, and "busy" once ``give_up`` says so."""
+    last = log.last()
+    give_up_at = time.monotonic() + LAG_WAIT_S
+    while True:
+        doc, state = read_doc(folder)
+        if last is None or last["hash"] == state.hash:
+            return doc, state, False
+        if last["rev"] <= doc["rev"]:
+            return doc, state, True
+        if time.monotonic() >= give_up_at:
+            # The file went back to an older copy. A rev is never used twice, so go on from the log's.
+            logger.warning("doc file is older than its log", extra={
+                "event": "doc_log_ahead", "artifact_slug": folder.name})
+            return {**doc, "rev": last["rev"]}, state, True
+        if give_up is not None and give_up():
+            raise DocError("busy", "the doc couldn't be saved right now; try again in a moment.")
+        time.sleep(0.1)  # this host's view of the file may lag
+
+
+def _log_batch(folder: Path, log: Timed, before: State, after: State, edits: list[dict[str, Any]], *,
+               clear: bool) -> None:
+    try:
+        log.append(new_batch(before, after, edits), clear=clear)
+    except LogUnavailable as exc:
+        # The edits are saved. Whoever needs this batch finds the chain broken and reads the doc again.
+        logger.warning("doc batch not logged", extra={
+            "event": "doc_log_failed", "artifact_slug": folder.name, "reason": str(exc), "count": len(edits)})
 
 
 def mutate_batch(
@@ -691,6 +757,8 @@ def mutate_batch(
     budget_s: float | None = None,
     give_up: Callable[[], bool] | None = None,
     after: Callable[[Doc], None] | None = None,
+    log: ChangeLog | None = None,
+    log_budget_s: float = LOG_BUDGET_S,
 ) -> list[Wrote | Exception]:
     """Apply ``writes`` in order under one hold of the doc's lock and write the file once.
 
@@ -703,13 +771,29 @@ def mutate_batch(
     at all was written: the lock or the file could not be had, or the lock was
     taken over meanwhile. ``after`` runs on the new doc once it is written, still
     under the lock: the page rendered from it can't be overtaken by an older one.
-    A lock found lost after the write leaves the history and ``after`` alone.
+    A lock found lost after the write leaves the log, the history and ``after`` alone.
+
+    ``log``: the batch is added to it under the same hold, and a late edit is carried
+    over what it holds. Without the log, or when it doesn't answer within
+    ``log_budget_s``, edits of the newest doc are written all the same.
     """
     name = doc_file(folder).name
     lock = _lock_for(folder)
     with lock.unless(give_up):
         started = time.monotonic()
-        current = load_doc(folder)
+        timed = Timed(log, doc_topic(folder), log_budget_s) if log is not None else None
+        clear = False
+        try:
+            if timed is None:
+                current, state = read_doc(folder)
+            else:
+                current, state, clear = _with_log(folder, timed, give_up)
+            trail = Trail(state, timed)
+        except LogUnavailable as exc:
+            logger.warning("doc log not read", extra={
+                "event": "doc_log_failed", "artifact_slug": folder.name, "reason": str(exc)})
+            current, state = read_doc(folder)
+            trail = Trail(state, timed, readable=False)
 
         def still_ours() -> None:
             if lock.held():
@@ -724,19 +808,23 @@ def mutate_batch(
         session = _Session(folder, current, still_ours)
         payload: bytes | None = None
         out: list[Wrote | Exception] = []
+        held_bytes = 0
         for write in writes:
             if out and budget_s is not None and time.monotonic() - started >= budget_s:
+                break
+            if held_bytes >= MAX_BATCH_DOC_BYTES:
                 break
             if payload is not None and write.own_version is not None:
                 break
             try:
-                wrote, written = _apply_one(current, write, session, folder)
+                wrote, written = _apply_one(current, write, trail, session, folder)
             except Exception as exc:  # noqa: BLE001 - this write's answer; the others stand
                 out.append(exc)
                 continue
             out.append(wrote)
             if written is not None:
                 current, payload = wrote.doc, written
+                held_bytes += len(written)
         if payload is None:
             return out
         still_ours()
@@ -747,6 +835,8 @@ def mutate_batch(
                 "event": "doc_lock_lost", "artifact_slug": folder.name,
                 "duration_ms": int((time.monotonic() - started) * 1000)})
             return out
+        if timed is not None and trail.readable:
+            _log_batch(folder, timed, state, State(current["rev"], file_hash(payload)), trail.added, clear=clear)
         try:
             session.save()
         except Exception:  # noqa: BLE001 - history is a safety net; the edits are saved
@@ -761,7 +851,7 @@ def mutate_batch(
 
 def mutate_doc(
     folder: Path,
-    change: Callable[[Doc], tuple[Doc, T]],
+    change: Callable[[Doc, Trail], tuple[Doc, T]],
     *,
     by: str,
     turn: str | None = None,
@@ -796,7 +886,7 @@ def create_doc_folder(artifacts_dir: Path, *, title: str, description: str, doc:
         raise
     try:
         turns = [turn] if by == "agent" else []
-        _write_session(folder, {**_new_session(Write(lambda d: (d, None), by, turn), stamp, turns), "first": True})
+        _write_session(folder, {**_new_session(Write(lambda d, _trail: (d, None), by, turn), stamp, turns), "first": True})
     except OSError:
         logger.warning("could not record who wrote %s", folder, exc_info=True)
     return NewDoc(folder, artifact.slug, artifact.id, written)
@@ -874,7 +964,7 @@ def list_doc_folders(artifacts_dir: Path) -> list[dict[str, Any]]:
     base = Path(artifacts_dir)
     for folder, meta in _doc_folders(base, _listed_names(base)):
         try:
-            raw = _read_json(folder, missing=DocError("no_doc", ""))
+            raw = _parse(_read_bytes(folder, missing=DocError("no_doc", "")))
         except DocError:
             continue
         if not isinstance(raw, dict) or not isinstance(raw.get("tabs"), list):

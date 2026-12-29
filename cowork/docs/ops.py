@@ -29,6 +29,13 @@ Tabs and doc:
   rename_doc {title}
   set_theme  {theme: {…} | null}  the person's editor only; null puts back the default look
 
+Text that several people may change at once (the person's editor only). Positions count
+code points, and an edit is read as cowork.docs.text_ot says:
+  text   {id, field: "text" | "title" | "code", edit}
+  split  {id, at, block: {id, type, …}}    the text from ``at`` on moves to the new block below
+  merge  {from, to, at, len, tail?}        the text of ``from`` (``len`` long) goes into ``to`` at ``at``,
+                                           with ``tail`` characters of ``to`` left after it
+
 Positions: "start" | "end" | {"after": id} | {"before": id} | {"end_of_section": heading id}.
 ``index`` counts from 1; left out (or 0) it means the end.
 """
@@ -39,6 +46,7 @@ import re
 from typing import Any
 
 from . import markdown as mdmod
+from . import steps as steps_mod
 from .model import (
     COLUMN_KINDS,
     MAX_BLOCKS_PER_TAB,
@@ -111,6 +119,9 @@ class _Ctx:
         self.touched: dict[str, set[str]] = {}  # tab id -> block ids written
         self.removed: dict[str, set[str]] = {}
         self.charted: set[str] = set()  # charts whose source or numbers an op wrote
+        # tab id -> what text, split, merge, insert and delete did, as steps
+        # (cowork.docs.steps); what other ops did is found by comparing the docs.
+        self.steps: dict[str, list[dict[str, Any]]] = {}
 
     def tab(self, op: dict[str, Any]) -> dict[str, Any]:
         return find_tab(self.doc, op.get("tab") or self.default_tab)
@@ -133,6 +144,9 @@ class _Ctx:
         b["v"] = self.rev
         b["by"] = self.by
         self.touched.setdefault(tab["id"], set()).add(b["id"])
+
+    def step(self, tab: dict[str, Any], step: dict[str, Any]) -> None:
+        self.steps.setdefault(tab["id"], []).append(step)
 
     def wrote(self, tab: dict[str, Any], b: dict[str, Any]) -> None:
         """Mark a block an op wrote whole."""
@@ -233,9 +247,13 @@ def _op_insert(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
     at = _block_position(tab, op.get("position"))
     blocks = _blocks_from(op, ctx, "insert")
     resolve_chart_sources(tab, blocks, at)
+    before = tab["blocks"][at - 1]["id"] if at else None
     tab["blocks"][at:at] = blocks
     for b in blocks:
         ctx.wrote(tab, b)
+        # A copy: a later op of the call may write into the block.
+        ctx.step(tab, {"add": b["id"], "block": clone(b), "after": before})
+        before = b["id"]
     _check_size(tab)
     return {"tab": tab["id"], "ids": [b["id"] for b in blocks]}
 
@@ -452,7 +470,43 @@ def _op_delete(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
         removed = tab["blocks"].pop(i)
         ids.append(removed["id"])
         ctx.removed.setdefault(tab["id"], set()).add(removed["id"])
+        ctx.step(tab, {"rm": removed["id"], "after": tab["blocks"][i - 1]["id"] if i else None})
     return {"tab": tab["id"], "deleted": list(reversed(ids))}
+
+
+def _op_step(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
+    """text, split and merge: the steps other people's edits are carried over."""
+    tab = ctx.tab(op)
+    step = steps_mod.from_op(op)
+    if op["op"] == "split":
+        step["block"] = _split_off(step["block"], ctx)
+    elif op["op"] == "merge" and any(b["id"] == step["merge"] and b.get("title") for b in tab["blocks"]):
+        raise DocError("bad_op", "a callout with a title can't be joined to another block; its title would be lost.")
+    steps_mod.run(tab, [step])
+    ids = steps_mod.touched(step)
+    if op["op"] == "merge":
+        ids.discard(step["merge"])
+        ctx.removed.setdefault(tab["id"], set()).add(step["merge"])
+    for b in tab["blocks"]:
+        if b["id"] in ids:
+            for field in steps_mod.EDIT_FIELDS:
+                clean_text(b.get(field), "the edited text")
+            ctx.mark(tab, b)
+    _check_size(tab)
+    ctx.step(tab, step)
+    return {"tab": tab["id"], "ids": sorted(ids)}
+
+
+def _split_off(raw: Block, ctx: _Ctx) -> Block:
+    """The block a split makes, without its text. Its id is the editor's: the edits it makes
+    next name it, so one that can't be used is refused, not replaced."""
+    if not _CLIENT_ID.match(raw["id"]) or any(b["id"] == raw["id"] for t in ctx.doc["tabs"] for b in t["blocks"]):
+        raise DocError("bad_op", f"split needs a new block id; {raw['id']!r} is taken or malformed.")
+    if raw.get("type") not in TEXT_TYPES:
+        raise DocError("bad_op", "split makes a block that holds text.")
+    block = normalize_block({**raw, "text": "", "by": ctx.by, "v": ctx.rev}, ctx.rev)
+    del block["text"]
+    return block
 
 
 def _op_move(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
@@ -865,6 +919,7 @@ def _op_delete_tab(op: dict[str, Any], ctx: _Ctx) -> dict[str, Any]:
     # Writes earlier in the batch went with the tab: nothing is left to link or report.
     ctx.touched.pop(tab["id"], None)
     ctx.removed.pop(tab["id"], None)
+    ctx.steps.pop(tab["id"], None)
     return {"tab": tab["id"], "deleted_tab": True}
 
 
@@ -927,6 +982,9 @@ _AGENT_OPS = {
 # and an agent call sending one is refused as an unknown op.
 _USER_ONLY_OPS = {
     "set_theme": _op_set_theme,
+    "text": _op_step,
+    "split": _op_step,
+    "merge": _op_step,
 }
 _OPS = {**_AGENT_OPS, **_USER_ONLY_OPS}
 OP_NAMES = tuple(_OPS)
@@ -945,7 +1003,7 @@ def apply_ops(
 
     The result is ``{"rev", "results": [per-op dict], "touched": {tab id: [ids]},
     "removed": {tab id: [ids]}, "unlinked": [ids of charts that lost their table and
-    kept its numbers]}``. Raises DocError (with ``op`` = the failing
+    kept its numbers], "steps": {tab id: [what the ops recorded as steps]}}``. Raises DocError (with ``op`` = the failing
     index) and leaves ``doc`` untouched when any op is refused.
     """
     if not isinstance(ops, list) or not ops:
@@ -986,6 +1044,7 @@ def apply_ops(
         "touched": {k: sorted(v) for k, v in ctx.touched.items()},
         "removed": {k: sorted(v) for k, v in ctx.removed.items()},
         "unlinked": unlinked,
+        "steps": ctx.steps,
     }
 
 
