@@ -170,6 +170,17 @@ def is_widget_folder(folder: Path) -> bool:
     return metadata is not None and is_widget(metadata.display)
 
 
+def _in_widget_folder(published_dir: Path, artifacts_base: Path) -> bool:
+    """Whether the page's folder is in a widget: only the folder directly below
+    *artifacts_base* is an artifact. A metadata.json deeper in it, such as one
+    a build left, says nothing about the artifact."""
+    base = Path(os.path.realpath(artifacts_base))
+    folder = Path(os.path.realpath(published_dir))
+    if base not in folder.parents:
+        return is_widget_folder(published_dir)
+    return is_widget_folder(base / folder.relative_to(base).parts[0])
+
+
 class _CodedRefusal(HTTPException):
     """An HTTPException whose detail is `{"code", "message"}`: clients match on the code."""
 
@@ -2222,7 +2233,7 @@ def publish_artifact(
     artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
     # Every publish path ends here, so this is the one place a widget is kept
     # from going live or being shared; the routes also refuse it up front.
-    if is_widget_folder(published_dir):
+    if _in_widget_folder(published_dir, artifacts_base):
         raise WidgetPublishRefused()
     # anton bundles files from this folder by path. A file there with a second
     # name, such as a hard link a cell made to the project's `.anton/.env`,
