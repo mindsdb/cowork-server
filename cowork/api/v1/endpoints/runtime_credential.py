@@ -32,7 +32,6 @@ from cowork.common.settings.runtime_credential import (
     missing_minds_key_message,
     set_browser_host,
     set_computer_bridge,
-    set_minds_credential,
 )
 from cowork.services.inference_key import (
     refresh_inference_key,
@@ -80,18 +79,16 @@ def put_minds_credential(body: MindsCredentialBody) -> dict[str, bool]:
     if body.value.startswith("mdb_") and outgoing and not outgoing.startswith("mdb_"):
         # The key takes over unpinned first, so turns never see no credential and returning
         # to the organization mints afresh; then revoke with the outgoing session token.
-        set_minds_credential(body.value)
-        runtime_credential.set_organization(None)
+        runtime_credential.hand_over(body.value, None)
         runtime_credential.set_inference_key(None)
         revoke_all_inference_keys(outgoing)
-    # Repeated after a swap on purpose: one path for every hand-over.
-    set_minds_credential(body.value)
     # A hand-entered mdb_ key already names its organization, and auth won't mint with one.
     # A token with no organization keeps the pin; only sign-out or an mdb_ key clears it.
     organization_id = (
         None if body.value.startswith("mdb_") else body.organization_id or runtime_credential.get_organization()
     )
-    runtime_credential.set_organization(organization_id)
+    # Repeated after a swap on purpose: one path for every hand-over.
+    runtime_credential.hand_over(body.value, organization_id)
     if organization_id:
         refresh_inference_key(body.value, organization_id)
     return {"ok": True}
@@ -139,11 +136,11 @@ async def get_minds_credential_organization() -> MindsCredentialOrganization:
     to, so the sign-in's organization is not always the one that acted."""
     from cowork.services.mindshub_teams import fetch_mindshub_permissions
 
-    credential = get_minds_credential()
+    credential, pinned = runtime_credential.get_hand_over()
     if not credential:
         return MindsCredentialOrganization()
     # A pinned desktop bills its mounted organization, whatever Keycloak has active.
-    if pinned := runtime_credential.get_organization():
+    if pinned:
         return MindsCredentialOrganization(organization_id=pinned)
     permissions = await fetch_mindshub_permissions(bearer_token=credential, org_id="", user_id="")
     return MindsCredentialOrganization(organization_id=permissions.organization_id)
