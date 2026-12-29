@@ -1,17 +1,5 @@
 """The voice agent eval's datasets (ENG-5770).
 
-**Intent set** (``datasets/intent.jsonl``): one labelled utterance per line,
-in its call context::
-
-    {"id": "i001", "utterance": "Stop.", "recent": ["earlier words", ...],
-     "task": "<a key of datasets/tasks.json, or null: no computer task>",
-     "expect": {"tool": "<an intent tool, or none>", "args": {...}},
-     "accept": ["<tools also counted right>"], "ambiguous": true, "note": "..."}
-
-``expect.tool`` is one of ``voice_tools.INTENT_TOOLS``'s names or ``none``.
-``args`` are checked where they are a choice or a yes/no (confirm's ``yes``);
-free text (``text``) is recorded, not graded.
-
 **Step set** (``datasets/steps/*.jsonl``): the desktop client's recordings
 (cowork, ``COWORK_VOICE_RECORD_DIR``), one executor step per line, format
 ``voice_agent.step/1``::
@@ -33,7 +21,7 @@ free text (``text``) is recorded, not graded.
 Only labelled steps (``expected`` set by a person) are cases. The state is
 rebuilt with ``voice_tools.step_state`` (``history`` as ``last_steps``) and
 the tools by the server, ``voice_tools.tools_for("voice_step", state)``, as
-``POST /decide`` builds them. ``"synthetic": true`` lines are hand-written,
+v2's plan builds them. ``"synthetic": true`` lines are hand-written,
 left out of reported numbers. ``"platform": "win32"`` (ENG-5822) is a step on
 a PC: its tools offer the PC's keys (``voice_tools.keys_for``); a row
 without it is a Mac's.
@@ -45,33 +33,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from cowork.services import computer_platform, voice_tools
+from cowork.services import computer_platform, tool_router, voice_tools
 
 HERE = Path(__file__).parent / "datasets"
-INTENT_CHOICES = voice_tools.INTENT_NAMES | {voice_tools.NONE}
 MAX_CANDIDATES = 25
 
 
 class DatasetError(ValueError):
     pass
-
-
-@dataclass(frozen=True)
-class IntentCase:
-    id: str
-    utterance: str
-    recent: list[str]
-    task: dict | None
-    tool: str
-    args: dict[str, Any]
-    accept: frozenset[str]
-    ambiguous: bool
-    #: The apps running, front first (ENG-5822): a client that lists them is offered switch_to.
-    apps: tuple[str, ...] = ()
-    purpose = voice_tools.VOICE_INTENT
-
-    def state(self) -> dict:
-        return voice_tools.intent_state(utterance=self.utterance, recent=self.recent, task=self.task, apps=list(self.apps))
 
 
 @dataclass(frozen=True)
@@ -92,7 +61,7 @@ class StepCase:
     #: is one of them, tool and arguments.
     also_right: tuple[dict, ...] = ()
     #: A step/2 row's observe answer (redacted, no picture): the state is
-    #: built from it with the server's own ranking and cut, as POST /decide
+    #: built from it with the server's own ranking and cut, as the server
     #: builds it (``step_state_from_observe``).
     observe: dict | None = None
     #: The computer the step ran on (ENG-5822): its press_key keys.
@@ -194,32 +163,6 @@ def load_routes(path: Path | None = None) -> list[RouteCase]:
     return cases
 
 
-def load_intents(path: Path | None = None, tasks_path: Path | None = None) -> list[IntentCase]:
-    tasks = json.loads((tasks_path or HERE / "tasks.json").read_text())
-    cases: list[IntentCase] = []
-    seen: set[str] = set()
-    for n, line in enumerate((path or HERE / "intent.jsonl").read_text().splitlines(), 1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        where = f"intent.jsonl:{n}"
-        if row["id"] in seen:
-            raise DatasetError(f"{where}: duplicate id {row['id']}")
-        seen.add(row["id"])
-        tool = row["expect"]["tool"]
-        accept = frozenset(row.get("accept") or ()) | {tool}
-        if not accept <= INTENT_CHOICES:
-            raise DatasetError(f"{where}: unknown tool in {sorted(accept)}")
-        if row.get("task") is not None and row["task"] not in tasks:
-            raise DatasetError(f"{where}: unknown task {row['task']!r}")
-        cases.append(IntentCase(
-            id=row["id"], utterance=row["utterance"], recent=list(row.get("recent") or ()),
-            task=tasks[row["task"]] if row.get("task") else None, tool=tool, args=row["expect"].get("args") or {},
-            accept=accept, ambiguous=bool(row.get("ambiguous")), apps=tuple(row.get("apps") or ()),
-        ))
-    return cases
-
-
 STEP_FORMAT = "voice_agent.step/1"
 #: The recorder's rows with the step's raw observe answer (cowork scripts/voice-eval/record-steps.ts).
 STEP_FORMAT_OBSERVE = "voice_agent.step/2"
@@ -273,10 +216,10 @@ def load_steps(directory: Path | None = None, *, include_synthetic: bool = False
                 tools = {t["function"]["name"] for t in voice_tools.tools_for(case.purpose, case.state(), platform=case.platform)}
             except ValueError as exc:
                 raise DatasetError(f"{where}: {exc}") from None
-            if not case.accept <= tools | {voice_tools.NONE}:
+            if not case.accept <= tools | {tool_router.NO_TOOL}:
                 raise DatasetError(f"{where}: {sorted(case.accept)} aren't all among this step's tools {sorted(tools)}")
             for call in ({"name": case.tool, "arguments": case.args}, *case.also_right):
-                if call["name"] not in tools | {voice_tools.NONE}:
+                if call["name"] not in tools | {tool_router.NO_TOOL}:
                     raise DatasetError(f"{where}: {call['name']!r} isn't one of this step's tools {sorted(tools)}")
                 key = call["arguments"].get("key")
                 if call["name"] == voice_tools.PRESS_KEY and key not in voice_tools.keys_for(

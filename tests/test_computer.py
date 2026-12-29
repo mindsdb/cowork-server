@@ -893,10 +893,8 @@ async def test_a_built_turn_hands_anton_the_computer_with_its_prompt_note(monkey
         _chat_session_config_with_computer(monkeypatch)
     else:
         _chat_session_config_without_computer(monkeypatch)
-    # anton's own computer tool: with the desktop tool (on by default, ENG-5836) the turn gets that one instead
+    # anton's own computer tool: BRIDGE is an app's without the desktop tool, which a turn would get instead
     # (tests/test_voice_desktop.py).
-    monkeypatch.setenv("COWORK_VOICE_ANTON_DESKTOP_TOOL", "false")
-    get_app_settings.cache_clear()
     runtime_credential.set_computer_bridge(BRIDGE)
     async with built_turn(
         monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None, settings={"computer_control_enabled": True},

@@ -1,5 +1,5 @@
-"""Voice computer control v2's decisions (ENG-5836, cowork.services.voice_v2)
-and their route, /api/v1/voice/v2/{job}, behind ``voice_v2_enabled``."""
+"""Voice computer control v2's decisions (ENG-5836, cowork.services.voice_v2) and their routes on the desktop:
+/api/v1/voice/v2/{job} (plan, and the jobs kept for apps released before the voice loop) and /confirm."""
 from __future__ import annotations
 
 import asyncio
@@ -35,12 +35,6 @@ def _valid(action: dict) -> bool:
 
 
 FORM = _case("resolver.jsonl", "r2_submit")["given"]
-
-
-@pytest.fixture(autouse=True)
-def v2_planner(monkeypatch):
-    """These tests check v2's planner; the default plan path (v1's step) has its own test."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v2")
 
 
 @pytest.fixture
@@ -194,35 +188,12 @@ async def test_the_last_failed_action_is_never_repeated(picks, monkeypatch):
     assert done.by == "reasoner" and done.first["kind"] == "element.set"
 
 
-async def test_a_form_fills_from_named_inputs_then_submits_in_order(no_model):
-    done = await voice_v2.plan(ACCESS, "fill in the form with my details and submit it", {**FORM, "inputs": ["name", "email", "company"]})
-    kinds = [(a["kind"], (a.get("args") or {}).get("input"), a["target"]["element_id"]) for a in done.actions]
-    assert kinds == [("element.set", "name", 1), ("element.set", "email", 2), ("element.set", "company", 3), ("element.press", None, 6)]
-    assert [a.get("after") for a in done.actions] == [None, ["a1"], ["a2"], ["a3"]]
-    assert all(_valid(a) and a["lane"] == "fg" for a in done.actions)
-
-
-async def test_read_here_then_go_to_the_form(no_model):
-    case = _case("planner.jsonl", "p2_terminal_to_form")
-    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
-    assert [a["kind"] for a in done.actions] == ["read.window", "app.front"]
-
-
-async def test_a_demonstration_repeats_on_the_rest_skipping_the_done(no_model):
-    case = _case("teach.jsonl", "t4_note")
-    done = await voice_v2.plan(ACCESS, case["say"], case["given"])
-    assert [(a["kind"], a["args"]["text"], a["target"]["element_id"]) for a in done.actions] == [
-        ("element.set", "reviewed", 4), ("element.set", "reviewed", 6), ("element.set", "reviewed", 8)]
-
-
 async def test_a_question_after_actions_waits_for_the_next_plan(no_model):
     out = voice_v2._planned([voice_v2._act("tab.new"), voice_v2.ask("Where to?")], voice_v2.Decision(), 0.0)
     assert [a["kind"] for a in out.actions] == ["tab.new"]
     alone = voice_v2._planned([voice_v2.ask("Where to?")], voice_v2.Decision(), 0.0)
     assert alone.as_response()["ask"]["args"]["question"] == "Where to?" and "actions" not in alone.as_response()
 
-
-# ── queue, route, recall, anchors, form, method ──────────────────────────
 
 @pytest.mark.parametrize("say,op", [
     ("stop stop stop", "kill"), ("never mind the rest", "clear"), ("and then submit it", "append"),
@@ -255,6 +226,9 @@ async def test_recall_keeps_the_top_and_those_close_and_none_is_nothing(monkeypa
     assert (await voice_v2.retrieve(ACCESS, "what did you open?", items)).picked == ["h2", "h3"]
     answers.update(m1=0.02, m2=0.03, m3=0.05, none=0.9)
     assert (await voice_v2.retrieve(ACCESS, "open the weather app", items)).picked == []
+
+
+# ── queue, route, recall, anchors, form, method ──────────────────────────
 
 
 @pytest.mark.parametrize("case_id", ["t2_revenue", "t2_that_table", "t2_first_chart", "t2_that_chart_recent", "t2_unknown",
@@ -290,14 +264,11 @@ def test_every_rule_answer_on_the_datasets_is_a_catalog_action():
             assert _valid(action), (row["id"], action)
 
 
-# ── the route ────────────────────────────────────────────────────────────
-
 @pytest.fixture
 def route_env(monkeypatch):
     from cowork.api.v1.endpoints import voice as voice_ep
-    from cowork.services.mindshub_zdr import ZdrState
-
     from cowork.services import computer
+    from cowork.services.mindshub_zdr import ZdrState
 
     state = SimpleNamespace(enabled=True, usable=True, desktop=True, access=tool_router.Access(error="no_model"))
     monkeypatch.setattr(computer, "on_desktop", lambda: state.desktop)
@@ -313,7 +284,6 @@ def route_env(monkeypatch):
 
     monkeypatch.setattr(voice_ep, "_zdr_state", zdr)
     monkeypatch.setattr(voice_ep, "_computer_usable", usable)
-    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=state.enabled))
     monkeypatch.setattr(tool_router, "access_for", access_for)
     return state
 
@@ -322,11 +292,6 @@ async def _post(job: str, body: dict) -> httpx.Response:
     transport = httpx.ASGITransport(app=create_app())
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.post(f"/api/v1/voice/v2/{job}", headers={"X-MindsHub-Authorization": "Bearer t"}, json=body)
-
-
-async def test_the_route_is_404_with_the_flag_off(route_env):
-    route_env.enabled = False
-    assert (await _post("resolve", {"say": "minimize this", "given": FORM})).status_code == 404
 
 
 async def test_the_v2_routes_are_the_desktops_only(route_env):
@@ -358,8 +323,6 @@ async def test_the_route_refuses_an_unknown_job_and_an_oversized_state(route_env
     assert (await _post("teleport", {"say": "x"})).status_code == 422
     assert (await _post("resolve", {"say": "x", "given": {"blob": "x" * 70_000}})).status_code == 422
 
-
-# ── what is said, and answers from the store ─────────────────────────────
 
 def test_a_command_that_worked_is_heard_not_said():
     assert voice_v2.speak("Slack is open.", person="open Slack", result="Slack is in front") == ""
@@ -407,6 +370,12 @@ async def test_a_citation_is_never_said(monkeypatch):
     assert (await voice_v2.answer_from_store("t", "why not the company?", store, model="m")).said == "The company field was disabled."
 
 
+# ── the route ────────────────────────────────────────────────────────────
+
+
+# ── what is said, and answers from the store ─────────────────────────────
+
+
 # ── typed words, short chains, cut-off stops, the repeat on the reasoner ─
 
 @pytest.mark.parametrize("say,span", [
@@ -450,27 +419,6 @@ async def test_a_short_chain_of_fixed_steps_needs_no_model(no_model):
 ])
 def test_a_stop_cut_off_mid_word_in_any_language(words, stop):
     assert voice_v2.is_stop(words) is stop
-
-
-async def test_the_rest_after_a_demonstration_the_rule_cant_map_goes_to_the_reasoner(no_model, monkeypatch):
-    from cowork.services import voice_operator
-
-    given = {"stage": {"app": "Sheets", "window": "Rota", "table_id": "t", "elements": [
-        {"n": 1, "role": "button", "label": "Assign", "path": "Mon"}, {"n": 2, "role": "button", "label": "Assign", "path": "Tue"},
-        {"n": 3, "role": "button", "label": "Assign", "path": "Wed"}]},
-        "demonstration": {"events": [{"kind": "say", "text": "like this"}, {"kind": "key", "combo": "cmd+k"}]}}
-
-    async def ask(bearer, body):
-        assert body["tool_choice"]["function"]["name"] == "plan"
-        steps = [{"kind": "element.press", "element": "e2"}, {"kind": "element.press", "element": "e9"},
-                 {"kind": "element.set", "element": "e3", "text": "made up"}, {"kind": "element.press", "element": "e3"}]
-        return {"tool_calls": [{"function": {"name": "plan", "arguments": json.dumps({"actions": steps})}}]}
-
-    monkeypatch.setattr(voice_operator, "_ask", ask)
-    done = await voice_v2.plan(ACCESS, "now do the rest", given, bearer="t")
-    assert done.by == "reasoner"
-    assert [(a["kind"], a["target"]["element_id"]) for a in done.actions] == [("element.press", 2), ("element.press", 3)]
-    assert done.actions[1]["after"] == ["a1"] and all(_valid(a) for a in done.actions)
 
 
 async def test_a_window_op_can_name_another_window_and_a_pointed_control_takes_any_verb(no_model):
@@ -529,25 +477,6 @@ def test_every_stop_row_is_a_stop_and_no_other_row_is():
     assert wrong == []
 
 
-async def test_a_goal_with_no_shape_goes_to_the_reasoner_and_each_step_is_checked(picks, monkeypatch):
-    from cowork.services import voice_operator
-
-    picks.tool, picks.args = "cannot", {}
-
-    async def ask(bearer, body):
-        assert body["tool_choice"]["function"]["name"] == "plan"
-        steps = [{"kind": "element.set", "element": "e2", "text": "ana@example.com"},
-                 {"kind": "element.set", "element": "e1", "text": "made up"}, {"kind": "element.press", "element": "e6"}]
-        return {"tool_calls": [{"function": {"name": "plan", "arguments": json.dumps({"actions": steps})}}]}
-
-    monkeypatch.setattr(voice_operator, "_ask", ask)
-    done = await voice_v2.plan(ACCESS, "sign me up as ana@example.com somehow", FORM, bearer="t")
-    assert done.by == "reasoner"
-    assert done.actions == [{"kind": "element.set", "target": {"element_id": 2, "table_id": "t-form"}, "args": {"text": "ana@example.com"},
-                             "id": "a1", "lane": "fg", "source": "planner"}]
-    assert (await voice_v2.plan(ACCESS, "sign me up somehow", FORM)).by != "reasoner"  # no credential: no reasoner
-
-
 def test_a_short_chain_routes_as_a_command_without_the_model():
     assert voice_v2.route_rule("Paste it and press enter.", None) == "command"
     assert voice_v2.route_rule("Select all and copy it.", None) == "command"
@@ -567,6 +496,8 @@ X_LINES = [
     "No, put the work email instead.", "Actually, go to the terminal first.", "What's on my other desktop?",
     "Never mind, go to my browser.",
 ]
+
+
 X_GIVEN = {**FORM, "windows": [{"id": 301, "app": "Google Chrome", "title": "Contact form", "desktop": 1},
                                {"id": 302, "app": "Terminal", "title": "zsh", "desktop": 1},
                                {"id": 303, "app": "TextEdit", "title": "Untitled", "desktop": 1},
@@ -604,12 +535,12 @@ def test_after_a_timeout_never_mind_clears_then_commands_and_chat_stays_chat():
     assert voice_v2.route_fallback("Where did the file go", None) == "question"
 
 
-# ── request groups ───────────────────────────────────────────────────────
-
 GROUPS = {"active": {"id": "q3", "goal": "fill the contact form", "status": "running", "done": 2, "left": 1, "last": "element.set"},
           "backlog": [{"id": "q4", "goal": "summarize the quarterly report", "bg": True, "age_s": 40},
                       {"id": "q5", "goal": "reply to the dentist email", "bg": False, "age_s": 20}],
           "overflow": 2, "epoch": 7}
+
+
 IDLE = {**GROUPS, "active": None}
 
 
@@ -688,6 +619,9 @@ def test_the_backlog_question_is_said_once_and_never_starts_anything():
     assert voice_v2.next_line(IDLE, "x", [{"id": "s1", "text": d.said, "ago_s": 5}]).said == ""  # said 5 s ago
     assert voice_v2.next_line({**IDLE, "backlog": []}, "x").said == ""
     assert voice_v2.next_line(GROUPS, "x").said == ""  # something still running
+
+
+# ── request groups ───────────────────────────────────────────────────────
 
 
 async def test_a_replan_revises_only_whats_left(no_model):
@@ -857,7 +791,6 @@ TEXTEDIT_BUTTONS = {**FORM, "stage": {"app": "TextEdit", "window": "notes.txt", 
 async def test_window_intents_are_window_actions_never_its_title_bar_buttons(picks, say, kind):
     assert voice_v2.route_rule(say, None) == "command"
     assert (await voice_v2.resolve(ACCESS, say, TEXTEDIT_BUTTONS)).first["kind"] == kind
-    assert (await voice_v2.plan(ACCESS, say, TEXTEDIT_BUTTONS)).first["kind"] == kind  # routed to plan anyway
 
 
 def test_title_bar_buttons_never_reach_a_candidate_list():
@@ -1024,57 +957,7 @@ async def test_route_and_method_answers_carry_the_heads_up(route_env):
     assert "expected_ms" in got
 
 
-@pytest.fixture
-def multi_step(monkeypatch):
-    """A goal no single step answers (the decisions model's generic ask), with the kind-then-target step at
-    ``state.p``, the planning model answering after ``state.wait`` seconds, and v1's step pressing e3."""
-    state = SimpleNamespace(p=0.95, wait=0.0, asked=[])
-
-    async def vague(access, part, given, **kwargs):
-        return voice_v2.Decision(by="model", actions=[voice_v2.ask(voice_v2.GENERIC_ASKS[0])])
-
-    async def stepped(access, goal, given, **kwargs):
-        state.asked.append("step")
-        return voice_v2.Decision(by="model", p=state.p, actions=[voice_v2._act("element.press", {"element_id": 1, "table_id": "t-form"})])
-
-    async def reasoner(bearer, goal, given, **kwargs):
-        state.asked.append("reasoner")
-        await asyncio.sleep(state.wait)
-        return voice_v2.Decision(by="reasoner", actions=[voice_v2._act("element.press", {"element_id": 2, "table_id": "t-form"})])
-
-    async def v1_step(access, goal, given, box, **kwargs):
-        return voice_v2._planned([voice_v2._act("element.press", {"element_id": 3, "table_id": "t-form"})],
-                                 voice_v2.Decision(by="model"), kwargs["started"])
-
-    monkeypatch.setattr(voice_v2, "resolve", vague)
-    monkeypatch.setattr(voice_v2, "step_by_kind", stepped)
-    monkeypatch.setattr(voice_v2, "plan_with_reasoner", reasoner)
-    monkeypatch.setattr(voice_v2, "_recover", v1_step)
-    return state
-
-
-async def test_a_multi_step_goal_goes_to_the_planning_model(multi_step):
-    d = await voice_v2.plan(ACCESS, "sort out the quarterly vendor renewals", FORM, bearer="k")
-    assert d.by == "reasoner" and multi_step.asked == ["reasoner"] and d.slow is True and d.slow_kind == "plan"
-
-
-async def test_a_known_flow_with_a_sure_kind_and_target_skips_the_planning_model(multi_step):
-    d = await voice_v2.plan(ACCESS, "reply to the newest note about invoices", FORM, bearer="k")
-    assert d.first["target"]["element_id"] == 1 and multi_step.asked == ["step"]
-    multi_step.p, multi_step.asked[:] = 0.6, []  # unsure: the planning model plans it
-    d = await voice_v2.plan(ACCESS, "reply to the newest note about invoices", FORM, bearer="k")
-    assert d.by == "reasoner" and multi_step.asked == ["step", "reasoner"]
-
-
-async def test_a_plan_past_its_budget_takes_v1s_single_step(multi_step, monkeypatch):
-    monkeypatch.setattr(voice_v2, "REPLAN_BUDGET_S", 0.05)
-    multi_step.wait = 1.0
-    d = await voice_v2.plan(ACCESS, "sort out the quarterly vendor renewals", FORM, bearer="k")
-    assert [a["target"]["element_id"] for a in d.actions] == [3] and d.error == "plan_over_budget"
-
-
 async def test_by_default_a_plan_turn_takes_v1s_step_under_the_two_guards(monkeypatch):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     seen = []
 
     async def v1_step(access, goal, given, box, **kwargs):
@@ -1141,7 +1024,6 @@ def test_the_v1_step_state_stays_within_the_steps_bounds():
 
 
 async def test_a_step_state_the_step_cant_take_hands_over_never_a_500(monkeypatch):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
 
     async def broken(*a, **k):
         raise tool_router.ToolSchemaError("state.controls is a list of at most 25 strings")
@@ -1197,7 +1079,6 @@ def test_dictated_words_stay_spans(say):
 async def test_typing_a_composed_message_at_a_terminal_prompt_types_it_and_sends_it(monkeypatch, picks, composer):
     """09:48:45 and 09:49:22: a Terminal with no field to set planned to 0 actions. v1's step places the text (the
     keyboard, no target); the person's LLM writes it, started beside the decision."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool, picks.args = voice_tools.TYPE, {"input": voice_v2.COMPOSED_INPUT}
     say = "In Terminal, type a message to Claude asking whether it started the post-merge work and send it"
     d = await voice_v2.plan(ACCESS, say, {**TERMINAL, "stage": {**TERMINAL["stage"], "elements": []}}, bearer="b")
@@ -1210,7 +1091,6 @@ async def test_typing_a_composed_message_at_a_terminal_prompt_types_it_and_sends
 
 
 async def test_composed_text_that_couldnt_be_written_is_asked_for_never_made_up(monkeypatch, picks, composer):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool, picks.args, composer.text = voice_tools.TYPE, {"input": voice_v2.COMPOSED_INPUT}, None
     d = await voice_v2.plan(ACCESS, "write an incident note in Notes I can copy", TERMINAL, bearer="b")
     assert d.first == {**d.first, "kind": "ask"} and d.error.startswith("compose")
@@ -1235,7 +1115,6 @@ async def test_a_composed_text_nobody_types_is_cancelled(picks, composer):
 
 async def test_a_goal_never_gets_zero_actions_with_nothing_else(monkeypatch, picks):
     """09:47:36: a round answered with no actions, no ask, no escalate; the client took it as done."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool = ""
     d = await voice_v2.plan(ACCESS, "type hello in terminal", TERMINAL)
     assert d.as_response()["escalate"]["reason"] == "I couldn't find a way to do that here"  # never "no step fits"
@@ -1245,7 +1124,6 @@ async def test_a_goal_never_gets_zero_actions_with_nothing_else(monkeypatch, pic
 
 
 async def test_done_after_steps_that_worked_is_done(monkeypatch, picks):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool, picks.args = voice_tools.DONE, {}
     ran = {**TERMINAL, "attempts": [{"action": {"kind": "key.type", "args": {"text": "hi"}}, "status": "done"}]}
     assert (await voice_v2.plan(ACCESS, "type hi in terminal", ran)).as_response().get("actions") is None
@@ -1254,7 +1132,6 @@ async def test_done_after_steps_that_worked_is_done(monkeypatch, picks):
 
 async def test_the_same_read_again_counts_as_no_change_and_isnt_repeated(monkeypatch, picks):
     """09:49:35-39: the same read ten rounds running."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool, picks.args = voice_tools.READ, {}
     read = {"action": {"kind": "read.window"}, "status": "done"}
     assert voice_v2.reads_as_no_change({"attempts": [read, read]})["attempts"][1]["changed"] == "nothing"
@@ -1268,7 +1145,6 @@ def test_a_slow_compose_says_so_in_the_heads_up():
 
 async def test_dictated_words_are_typed_as_said_on_the_v1_step_path(monkeypatch, picks):
     """v1's type takes only named inputs: the words the person dictated are one, typed as said (no LLM)."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool, picks.args = voice_tools.TYPE, {"input": voice_v2.DICTATED_INPUT}
     d = await voice_v2.plan(ACCESS, "type git status and run it", {**TERMINAL, "stage": {**TERMINAL["stage"], "elements": []}})
     assert [(a["kind"], a.get("args")) for a in d.actions] == [("key.type", {"text": "git status"}),
@@ -1331,7 +1207,6 @@ def test_composed_text_with_no_single_place_is_left_to_the_decision(given):
 
 async def test_a_draft_in_a_chat_is_placed_by_the_rule_and_never_sent(monkeypatch, picks, composer):
     """Placement needs no decision; typing a draft never presses send outside a terminal, even when told to send."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool = "none"  # the decision isn't asked
     g = _stage("Slack", [{"n": 4, "role": "textfield", "label": "Message #general", "value": ""}])
     d = await voice_v2.plan(ACCESS, "write a message to the team saying the build is green and send it", g, bearer="b")
@@ -1351,7 +1226,6 @@ def test_a_new_note_is_the_apps_shortcut_not_a_toolbar_guess(say, app, want):
 
 
 async def test_a_new_note_on_the_v1_plan_path_is_its_shortcut(monkeypatch, picks):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     d = await voice_v2.plan(ACCESS, "please create a new note", _stage("Notes", [{"n": 1, "role": "button", "label": "Share"}]))
     assert [(a["kind"], a["args"]) for a in d.actions] == [("key.press", {"combo": "cmd+n"})] and not picks.seen
 
@@ -1368,7 +1242,6 @@ def test_quoted_dictation_is_typed_without_its_quotes(say, first):
 
 async def test_words_only_typed_when_the_goal_says_type(monkeypatch, picks):
     """A rename's new name isn't dictation: the step isn't offered a type tool for it."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool = "none"
     await voice_v2.plan(ACCESS, "rename draft-v2.txt to final.txt", _stage("Finder", [{"n": 1, "role": "row", "label": "draft-v2.txt"}]))
     assert voice_tools.TYPE not in {t["function"]["name"] for t in picks.seen[0]["tools"]}
@@ -1395,7 +1268,6 @@ def test_a_password_value_never_goes_to_the_compose_model():
 async def test_with_nowhere_to_type_the_composed_text_isnt_offered(monkeypatch, picks, composer):
     """"reply to this saying thanks" on a message with only buttons: the step opens the reply (Reply), so the
     written text isn't offered yet (it drew the step away from Reply on the regression rows)."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool = "none"
     g = _stage("Mail", [{"n": 1, "role": "button", "label": "Reply"}, {"n": 2, "role": "button", "label": "Archive"}])
     await voice_v2.plan(ACCESS, "reply to this saying thanks, got it", g, bearer="b")
@@ -1406,7 +1278,6 @@ async def test_with_nowhere_to_type_the_composed_text_isnt_offered(monkeypatch, 
 @pytest.mark.parametrize("say", ["fill in the signup form with my details", "add a dentist appointment tomorrow",
                                  "put the file in the trash", "write an email to Dana"])
 async def test_only_words_to_type_are_dictation(monkeypatch, picks, say):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool = "none"
     await voice_v2.plan(ACCESS, say, _stage("Safari", [{"n": 1, "role": "textfield", "label": "Name"}]))
     assert voice_v2.DICTATED_INPUT not in json.dumps(picks.seen[0]["tools"])
@@ -1420,20 +1291,7 @@ SWITCHED = [{"action": {"kind": "key.shortcut", "args": {"name": "quick_switcher
             {"action": {"kind": "key.press", "args": {"combo": "return"}}, "status": "done"}]
 
 
-@pytest.mark.parametrize("row", ["sm_slack_channel_from_browser", "sm_slack_channel_150_controls", "sm_slack_place_no_channel_word", "sm_slack_place_heard_words",
-                                 "sm_slack_channel_sidebar_row", "sm_pick_team_plan_menu", "sm_click_second_link"])
-async def test_smoke_rows_on_the_v1_plan_path_by_rule(monkeypatch, no_model, row):
-    """Each was an escalate, a click then a failed pick, or a question on staging; now one rule, no model."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
-    case = _case("smoke.jsonl", row)
-    d = await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0])
-    from evals.voice_agent.v2_eval import any_match
-    assert any_match(d.first, case["expect"]["first_any"], case["given"]["stage"]["app"]), d.actions
-    assert all(_valid(a) for a in d.actions)
-
-
 async def test_a_channel_opened_is_read_then_answered_from_the_read_text_only(monkeypatch, no_model):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     noise = [{"n": 100 + i, "role": "button", "label": f"b{i}"} for i in range(150)]
     opened = {**_stage("Slack", noise), "attempts": SWITCHED}
     opened["stage"]["window"] = "daily-stats (Channel) - Acme - Slack"
@@ -1456,7 +1314,6 @@ async def test_a_channel_opened_is_read_then_answered_from_the_read_text_only(mo
 
 
 async def test_no_answer_is_never_a_made_up_summary(monkeypatch, no_model):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
 
     async def judge(*a, **k):
         return None, 10, "TimeoutError"
@@ -1492,7 +1349,6 @@ def test_the_help_target_is_the_goals_never_a_key(goal, target):
 
 async def test_an_escalate_carries_the_goals_target(monkeypatch, picks):
     """The client asked "I can't get to "return" in Slack": the last step's key. The reply names the goal's target."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool = "none"
     d = await voice_v2.plan(ACCESS, "find the quarterly report in Slack", _stage("Slack", [{"n": 1, "role": "button", "label": "Home"}]))
     reply = d.as_response()
@@ -1579,7 +1435,6 @@ def _scrolled(direction):
 
 
 async def test_gather_scrolls_up_for_older_then_reads_then_answers(monkeypatch, no_model):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     calls = _judging(monkeypatch, {"answers": False, "answer": "Only today shows.", "next": "older"},
                      {"answers": True, "answer": "Last week signups rose 8%.", "next": "none"})
     here = {**_stage("Slack", []), "attempts": SWITCHED + [_read("today: 430 signups")]}
@@ -1595,7 +1450,6 @@ async def test_gather_scrolls_up_for_older_then_reads_then_answers(monkeypatch, 
 
 
 async def test_gather_stops_at_its_pages_and_says_what_it_found(monkeypatch, no_model):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     _judging(monkeypatch, {"answers": False, "answer": "I looked further back and found nothing from last week.", "next": "older"})
     pages = [_read(f"page {i}") if i % 2 == 0 else _scrolled("up") for i in range(2 * voice_v2.GATHER_PAGES - 1)]
     here = {**_stage("Slack", []), "attempts": SWITCHED + pages}
@@ -1605,7 +1459,6 @@ async def test_gather_stops_at_its_pages_and_says_what_it_found(monkeypatch, no_
 
 
 async def test_gather_takes_a_screenshot_when_the_text_is_thin(monkeypatch, no_model):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     calls = _judging(monkeypatch, {"answers": False, "answer": "The table isn't in the text.", "next": "look"},
                      {"answers": True, "answer": "The table shows 2,950 signups last week.", "next": "none"})
     here = {**_stage("Slack", []), "attempts": SWITCHED + [_read("daily-stats", cut=True)]}
@@ -1619,7 +1472,6 @@ async def test_gather_takes_a_screenshot_when_the_text_is_thin(monkeypatch, no_m
 
 async def test_a_follow_up_keeps_the_pending_question_and_answers_it_after_its_action(monkeypatch, no_model):
     """ "scroll up a bit, it'll say exactly that": the scroll, a read, then the pending question's answer, not "Done". """
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     calls = _judging(monkeypatch, {"answers": True, "answer": "It says week of Dec 14: a record week.", "next": "none"})
     pending = {"goal": LAST_WEEK, "said": "I can't tell those numbers are for last week."}
     say = "If you scroll up a little bit, it'll say exactly that"
@@ -1633,7 +1485,6 @@ async def test_a_follow_up_keeps_the_pending_question_and_answers_it_after_its_a
 
 
 async def test_another_command_while_a_question_is_pending_isnt_a_follow_up(monkeypatch, picks):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     _judging(monkeypatch, {"answers": True, "answer": "should not be asked", "next": "none"})
     picks.tool = "none"
     here = {**_stage("Notes", []), "pending": {"goal": LAST_WEEK, "said": ""},
@@ -1680,18 +1531,6 @@ def test_the_place_resolver_matches_the_shared_fixtures(case):
     assert voice_v2.resolve_place(case["spoken"], case["labels"]) == (case.get("want", ""), case.get("ask", []))
 
 
-@pytest.mark.parametrize("row", ROWS_1833)
-@pytest.mark.parametrize("path", ["v1", "v2"])
-async def test_1833_rows_by_rule_on_both_plan_paths(monkeypatch, no_model, row, path):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: path)
-    case = _case("smoke.jsonl", row)
-    d = await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0], bearer="b")
-    from evals.voice_agent.v2_eval import any_match
-    assert any_match(d.first, case["expect"]["first_any"], "Slack"), d.actions
-    if d.first and d.first["kind"] == "key.shortcut":
-        assert d.first["target"] == {"app": "Slack"}
-
-
 def test_the_chat_apps_own_name_is_never_the_place():
     assert voice_v2.chat_place("Read the Slack channel and summarize it", _stage("Slack", [])) == ("", "")
     assert voice_v2.chat_place("Open the Slack channel named daily stats", _stage("Slack", []))[1] == "daily stats"
@@ -1706,7 +1545,6 @@ def test_arrival_is_the_resolved_name_in_the_title_never_the_app():
 
 
 async def test_nothing_outside_the_clients_capabilities_is_planned(monkeypatch, picks):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     caps = {"kinds": ["element.press", "read.window"], "keys": []}
     picks.tool, picks.args = voice_tools.PRESS_KEY, {"key": "cmd+k"}
     d = await voice_v2.plan(ACCESS, "find the reports", {**_stage("Slack", [{"n": 1, "role": "button", "label": "Home"}]),
@@ -1718,7 +1556,6 @@ async def test_nothing_outside_the_clients_capabilities_is_planned(monkeypatch, 
 
 
 async def test_a_step_that_failed_is_never_planned_again(monkeypatch, picks):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool, picks.args = voice_tools.CLICK, {"target": "c1"}
     failed = {"action": {"kind": "element.press", "target": {"element_id": 1, "table_id": "t"}}, "status": "failed", "error": "x"}
     other = {"action": {"kind": "read.window"}, "status": "done"}
@@ -1762,7 +1599,6 @@ async def test_questions_are_said_in_the_calls_language(monkeypatch):
 
 async def test_a_place_not_found_escalates_naming_the_place_alone(monkeypatch, no_model):
     """The client asks "I can't get to <target> in <app>": the target never repeats the app."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     case = _case("smoke.jsonl", "sm1833_no_switcher_no_row_escalates")
     reply = (await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0])).as_response()
     assert reply["escalate"]["target"] == "daily stats" and "Slack" in reply["escalate"]["reason"]
@@ -1771,17 +1607,6 @@ async def test_a_place_not_found_escalates_naming_the_place_alone(monkeypatch, n
 # ── the owner's 19:42 call: every chat-app goal or answer naming a place takes the flow; nothing ends unverified ──
 
 ROWS_1942 = [r["id"] for r in _rows("smoke.jsonl") if {"1942", "2048"} & set(r.get("tags", []))]
-
-
-@pytest.mark.parametrize("row", ROWS_1942)
-@pytest.mark.parametrize("path", ["v1", "v2"])
-async def test_1942_rows_by_rule_on_both_plan_paths(monkeypatch, no_model, row, path):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: path)
-    case = _case("smoke.jsonl", row)
-    d = await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0], bearer="b")
-    from evals.voice_agent.v2_eval import any_match
-    assert any_match(d.first, case["expect"]["first_any"], "Slack"), d.actions
-    assert d.actions and not (d.first["kind"] == "escalate" and "no step" in d.first["args"].get("reason", ""))
 
 
 @pytest.mark.parametrize(("goal", "name"), [
@@ -1796,7 +1621,6 @@ def test_place_names_up_to_five_words_and_back_references(goal, name):
 
 async def test_a_navigation_goal_never_ends_unverified(monkeypatch, picks):
     """Round 1 with nothing to do after a press: read to check, then one escalate naming the place, never "Done"."""
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
 
     async def says_done(*a, **k):  # Jev's "done" after the press, as at 19:43:59
         return tool_router.RouterResult(tool_calls=[{"function": {"name": voice_tools.DONE, "arguments": "{}"}}],
@@ -1816,7 +1640,6 @@ async def test_a_navigation_goal_never_ends_unverified(monkeypatch, picks):
 
 
 async def test_a_help_answer_that_is_an_instruction_replans_with_it(monkeypatch, picks):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     picks.tool, picks.args = voice_tools.CLICK, {"target": "c2"}
     g = {**_stage("Finder", [{"n": 1, "role": "row", "label": "Desktop"}, {"n": 2, "role": "row", "label": "Invoices"}]),
          "help": {"question": "Where should I go?", "answer": "open the invoices folder"}}
@@ -1927,16 +1750,13 @@ def test_act_and_think_take_antons_tools_away_and_the_web_is_unchanged():
     assert vo.request_body(msgs, "", "UTC", None) == vo.request_body(msgs, "", "UTC", None, hidden=vo.hidden_for("agent"))
 
 
-def test_the_operate_tier_counts_only_on_the_desktop_with_v2_on(monkeypatch):
+def test_the_operate_tier_counts_only_on_the_desktop(monkeypatch):
     from cowork.api.v1.endpoints import voice as voice_ep
     from cowork.services import computer
 
     monkeypatch.setattr(computer, "on_desktop", lambda: False)
     assert voice_ep.voice_tier("think") is None  # web voice: unchanged
     monkeypatch.setattr(computer, "on_desktop", lambda: True)
-    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=False))
-    assert voice_ep.voice_tier("think") is None
-    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=True))
     assert voice_ep.voice_tier("think") == "think" and voice_ep.voice_tier(None) is None
 
 
@@ -1994,7 +1814,6 @@ def test_the_22_01_followup_rows(row):
 
 
 async def test_a_told_place_is_pressed_by_rule(monkeypatch, no_model):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     rows = [{"n": 1, "role": "row", "label": "general"}, {"n": 3, "role": "row", "label": "acme_stats"}]
     given = {"stage": {"app": "Slack", "window": "general - Acme - Slack", "table_id": "t", "elements": rows}}
     items = [{"kind": "utterance", "text": "go to Slack, there is a channel about acme stats, and tell me what's new"},
@@ -2061,13 +1880,16 @@ async def test_the_widget_rule_is_in_desktop_v2_rounds_only(monkeypatch):
     assert "The widget's back on screen." not in seen[0] and "The widget's back on screen." in seen[1]
 
 
-# ── the owner's 03:33 call (made-up names): the arrival target, joined words, a multi-step goal never a command ──
-
 B3_SAY = ("Also while you work on this, can you go to Slack? And there's a channel there call daily stats or something "
           "like that. And there is a message, the last message there, is about the performance that we had over the "
           "last week. Can you tell me the highlights")
+
+
 OWN_FRONT = {"stage": {"app": "Cowork", "window": "Cowork", "table_id": "t1", "elements": [
     {"n": 29, "role": "checkbox", "label": "Auto approve"}]}, "windows": [{"id": 2, "app": "Slack", "title": "Acme - Slack"}]}
+
+
+# ── the owner's 03:33 call (made-up names): the arrival target, joined words, a multi-step goal never a command ──
 
 
 @pytest.mark.parametrize("case", json.loads(PLACE_FIXTURES.read_text())["arrived"], ids=lambda c: c["window"][:20] + c["spoken"])
@@ -2083,7 +1905,6 @@ def test_the_arrival_target_is_the_channel_never_the_app():
 
 
 async def test_the_owners_0334_channel_counts_as_arrived(monkeypatch, no_model):
-    monkeypatch.setattr(voice_v2, "plan_path", lambda: "v1")
     goal = "Open the Slack channel called Acme Hub daily stats. Acme Hub daily stats"
     rows = [{"n": 3, "role": "row", "label": "acmehub_daily_stats"}, {"n": 4, "role": "row", "label": "acmehub_payments"}]
     given = {"stage": {"app": "Slack", "window": "acmehub_daily_stats (Channel) - Acme - Slack", "table_id": "t", "elements": rows},
@@ -2306,7 +2127,6 @@ def test_answers_and_silence_that_claim_nothing_stay():
     assert vo.no_unbacked_done({"content": "Done.", "tool_calls": []}, after_tool)["content"] == "Done."
 
 
-
 @pytest.mark.parametrize("say", ["connect Gmail", "make a widget that checks my email", "connect Slack first",
                                  "go to connected apps and data and connect Google Calendar"])
 def test_cowork_work_stays_with_anton_even_when_an_app_here_has_the_name(say):
@@ -2347,7 +2167,6 @@ def test_a_request_handed_back_as_not_screen_work_is_asked_not_bounced():
     later = [*messages, vo.OperatorMessage(role="assistant", content="Anton's connecting Gmail."),
              vo.OperatorMessage(role="user", content="now open Slack")]
     assert vo.not_screen_twice(again, later) == again
-
 
 
 def _confirm_router(monkeypatch, name="", p=0.9, error=None, raises=None):
@@ -2405,3 +2224,113 @@ def test_the_confirm_route_is_its_own_before_the_v2_jobs(monkeypatch):
     assert body.heard == ["wait"] * 6
     with pytest.raises(ValueError):
         endpoint.VoiceConfirmRequest(heard=["x"] * 7)
+
+
+# ── the plan's first action, scored as the catalog spells it (from the retired Phase 0 eval) ──
+
+#: A Mac combo as the named shortcut it presses.
+MAC_COMBOS = {
+    "cmd+t": "new_tab", "cmd+w": "close_tab", "cmd+shift+t": "reopen_tab", "cmd+[": "back", "cmd+]": "forward",
+    "cmd+opt+right": "next_tab", "cmd+opt+left": "previous_tab", "cmd+r": "reload", "cmd+l": "address_bar",
+    "cmd+f": "find", "cmd+k": "quick_switcher", "cmd+p": "quick_open", "cmd+z": "undo", "cmd+shift+z": "redo",
+    "cmd+x": "cut", "cmd+c": "copy", "cmd+v": "paste", "cmd+a": "select_all", "cmd+s": "save", "cmd+n": "new_window",
+    "cmd+`": "next_window", "cmd+space": "spotlight", "escape": "escape", "return": "return", "enter": "return",
+    "tab": "tab", "cmd+m": "minimize", "cmd+h": "hide_app", "ctrl+cmd+f": "fullscreen",
+}
+#: A named shortcut as the catalog kind it is the same as.
+SHORTCUT_KINDS = {
+    "new_tab": "tab.new", "close_tab": "tab.close", "reopen_tab": "tab.reopen", "back": "tab.back",
+    "forward": "tab.forward", "next_window": "window.cycle", "copy": "clip.copy", "paste": "clip.paste",
+    "minimize": "window.minimize", "hide_app": "app.hide", "fullscreen": "window.fullscreen",
+}
+NO_ACTION = ("ask", "cannot", "none", "escalate")
+
+
+def _canon(action: dict | None) -> dict:
+    """*action* in one spelling: a combo as its shortcut, a shortcut as the kind it is the same as, a plain click on
+    an element as a press."""
+    if not action:
+        return {"kind": "none"}
+    kind, args, target = action.get("kind"), dict(action.get("args") or {}), dict(action.get("target") or {})
+    if kind == "key.press" and str(args.get("combo", "")).lower() in MAC_COMBOS:
+        kind, args = "key.shortcut", {"name": MAC_COMBOS[str(args["combo"]).lower()]}
+    if kind == "key.shortcut" and args.get("name") in SHORTCUT_KINDS:
+        kind, args = SHORTCUT_KINDS[args["name"]], {}
+    if kind == "key.shortcut" and args.get("name") in ("escape", "return"):
+        kind, args = "key.press", {"combo": args["name"]}
+    if kind == "pointer.click" and args.get("button", "left") == "left" and args.get("count", 1) == 1 and "element_id" in target:
+        kind, args = "element.press", {}
+    return {"kind": kind, "args": args, "target": target}
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, str) and isinstance(b, str):
+        return a.strip().casefold() == b.strip().casefold()
+    return a == b
+
+
+def _norm_item(item) -> str:
+    return str(item).replace("…", "").replace("...", "").strip().casefold()
+
+
+def _matches(predicted: dict | None, expected: dict, front: str = "") -> bool:
+    """Whether *predicted* does what *expected* does: the same kind, every expected target key and argument (a
+    question's or reason's words are free). A shortcut acts on the *front* app, so it names that app."""
+    p, e = _canon(predicted), _canon(expected)
+    if p["kind"] != e["kind"]:
+        return False
+    if e["kind"] in NO_ACTION:
+        return True
+    for key, want in e["target"].items():
+        if key in ("label", "role", "table_id") or (key == "app" and _same(p["args"].get("name"), want)):
+            continue
+        if not _same(p["target"].get(key), want):
+            return False
+    for key, want in e["args"].items():
+        got = p["args"].get(key)
+        if key == "name" and got is None:
+            got = p["target"].get("app") or front or None
+        if key in ("text", "url", "reason", "question"):
+            continue
+        if key == "path" and isinstance(got, list) and isinstance(want, list):
+            if [_norm_item(x) for x in got] != [_norm_item(x) for x in want]:
+                return False
+            continue
+        if key == "title" and isinstance(got, str) and isinstance(want, str):
+            if want.casefold().split(" – ")[0] not in got.casefold():
+                return False
+            continue
+        if not _same(got, want):
+            return False
+    return True
+
+
+def any_match(predicted: dict | None, expected: list[dict], front: str = "") -> bool:
+    return any(_matches(predicted, e, front) for e in expected)
+
+
+@pytest.mark.parametrize("row", ["sm_slack_channel_from_browser", "sm_slack_channel_150_controls", "sm_slack_place_no_channel_word", "sm_slack_place_heard_words",
+                                 "sm_slack_channel_sidebar_row", "sm_pick_team_plan_menu", "sm_click_second_link"])
+async def test_smoke_rows_on_the_plan_path_by_rule(no_model, row):
+    """Each was an escalate, a click then a failed pick, or a question on staging; now one rule, no model."""
+    case = _case("smoke.jsonl", row)
+    d = await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0])
+    assert any_match(d.first, case["expect"]["first_any"], case["given"]["stage"]["app"]), d.actions
+    assert all(_valid(a) for a in d.actions)
+
+
+@pytest.mark.parametrize("row", ROWS_1833)
+async def test_1833_rows_by_rule_on_the_plan_path(no_model, row):
+    case = _case("smoke.jsonl", row)
+    d = await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0], bearer="b")
+    assert any_match(d.first, case["expect"]["first_any"], "Slack"), d.actions
+    if d.first and d.first["kind"] == "key.shortcut":
+        assert d.first["target"] == {"app": "Slack"}
+
+
+@pytest.mark.parametrize("row", ROWS_1942)
+async def test_1942_rows_by_rule_on_the_plan_path(no_model, row):
+    case = _case("smoke.jsonl", row)
+    d = await voice_v2.plan(ACCESS, case["say"], voice_v2.clean_given(case["given"])[0], bearer="b")
+    assert any_match(d.first, case["expect"]["first_any"], "Slack"), d.actions
+    assert d.actions and not (d.first["kind"] == "escalate" and "no step" in d.first["args"].get("reason", ""))
