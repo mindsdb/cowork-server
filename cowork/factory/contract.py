@@ -1548,7 +1548,7 @@ GIT_PUSH_COMMAND = ("git", "push")
 GH_ASK_GROUPS = (
     "api", "repo", "release", "label", "secret", "variable", "gist", "project", "codespace", "cs", "ssh-key", "gpg-key",
     "cache", "extension", "extensions", "ext", "discussion", "agent-task", "agent-tasks", "agent", "agents", "skill",
-    "skills", "alias", "copilot", "auth", "stack",
+    "skills", "alias", "copilot", "auth",
 )
 GH_WRITE_COMMANDS = (
     ("pr", "close"), ("pr", "comment"), ("pr", "create"), ("pr", "new"), ("pr", "edit"), ("pr", "lock"),
@@ -1562,6 +1562,8 @@ GH_WRITE_COMMANDS = (
     ("workflow", "disable"), ("workflow", "enable"), ("workflow", "run"),
     ("run", "cancel"), ("run", "delete"), ("run", "rerun"),
     ("event", "subscription", "create"), ("event", "subscription", "delete"),
+    ("stack", "submit"), ("stack", "push"), ("stack", "sync"), ("stack", "merge"), ("stack", "link"),
+    ("stack", "unstack"),
 )
 ASKED_COMMANDS = (
     GIT_PUSH_COMMAND, *(("gh", group) for group in GH_ASK_GROUPS), *(("gh", *words) for words in GH_WRITE_COMMANDS),

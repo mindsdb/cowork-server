@@ -74,8 +74,9 @@ class FactoryStartPick(BaseModel):
         A Claude Code agent takes its permission mode from its work item's mode, whatever the window sent as
         ``ask_first`` (``claude_permission``). The coordinator holds no work item, so its go records Manual here and
         takes its project's Mode at the launch (``launches.coordinator_go_pick``). Every Codex agent starts with Ask
-        in the Inbox in either mode, whatever the window sent (``go_records.codex_asks_first``): desktop main starts a Codex tab with its Codex recommendation,
-        and the go records the Code Project's mode as the engine's ask showed it."""
+        in the Inbox in either mode, whatever the window sent (``go_records.codex_asks_first``): desktop main starts a
+        Codex tab with its Codex recommendation, and the go records the Code Project's mode as the engine's ask showed
+        it."""
         if self.harness == "claude_code":
             claude = claude_permission(mode=mode or "manual", model=self.model)
             permission_mode, ask_first = claude.permission_mode, claude.ask_first

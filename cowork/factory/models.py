@@ -179,7 +179,8 @@ class FactorySessionSendDecision(FactoryModel, table=True):
 
 class FactoryProjectMode(FactoryModel, table=True):
     """The Mode the Start box's Mode pill last picked in the Project, which the Project's next work item and
-    coordinator start in while the person's mode for new work items is Manual (``cowork.factory.project_modes``). A Project with no row never had a pick."""
+    coordinator start in while the person's mode for new work items is Manual (``cowork.factory.project_modes``).
+    A Project with no row never had a pick."""
 
     __tablename__ = "factory_project_modes"
 
