@@ -219,32 +219,6 @@ async def screen_allowed(scope: Any) -> bool:
         return False
 
 
-async def voice_handoff_computer(scope: Any) -> bool:
-    """Whether a voice call's hand-off to Anton (a turn with origin "voice")
-    asks for the computer, as the floating widget's turns do with
-    ``computer: true`` (``voice_anton_computer``, off by default: the voice
-    call keeps the computer, and Anton gets the agent tier's work). Only on voice v2 (``voice_v2_enabled``): a v1 voice
-    call's hand-off is unchanged. Only while the computer is usable by the local
-    checks (``unavailable_reason``): on the desktop, with the person's
-    computer control on and a bridge registered. The turn's own check
-    (harness._computer_config) still adds the organization's switch and ZDR.
-    With ``voice_anton_desktop_tool`` on (the default), the turn gets the
-    desktop tool instead, which doesn't need anton's tool. Never raises."""
-    from cowork.common.settings.user_settings import get_user_settings
-    from cowork.db.units import run_on_unit_threads
-
-    settings = get_app_settings()
-    if not settings.voice_anton_computer or not settings.voice_v2_enabled or not on_desktop() \
-            or get_computer_bridge() is None:
-        return False
-    try:
-        user = await run_on_unit_threads(partial(get_user_settings, scope))
-    except Exception:
-        logger.warning("computer: couldn't tell whether a voice hand-off gets the computer", exc_info=True)
-        return False
-    return unavailable_reason(user, agent=not settings.voice_anton_desktop_tool) is None
-
-
 def attached_decisions_model(user_settings: "UserSettings", *, zdr: ZdrState | None) -> Literal["mindshub", "own"] | None:
     """What a turn would attach as ``ComputerConfig.decisions``, named as
     /browse/status names the browser's: from ``computer_decisions`` itself,

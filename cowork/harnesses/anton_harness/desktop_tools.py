@@ -1,7 +1,6 @@
 """The `desktop` tool of an in-process turn that asked for the computer (ENG-5836).
 
-Offered instead of anton's `computer` tool (one driver) while
-``voice_anton_desktop_tool`` is on; the requests, replies, stop and epoch are
+Offered instead of anton's `computer` tool (one driver); the requests, replies, stop and epoch are
 cowork.services.voice_desktop's. A look's picture comes back as an image
 block after the reply's text, as view_artifact's screenshot does.
 """
@@ -94,7 +93,7 @@ async def run_desktop(tc_input: dict, *, conversation_id: str, owner: voice_desk
             from cowork.db.units import run_on_unit_threads
 
             user_settings = await run_on_unit_threads(get_user_settings)
-        off = voice_desktop.unavailable(user_settings, request["op"])
+        off = voice_desktop.unavailable(user_settings)
         reply = (
             voice_desktop.error(request["id"], request["op"], *off) if off is not None
             else await voice_desktop.send(owner, request)
