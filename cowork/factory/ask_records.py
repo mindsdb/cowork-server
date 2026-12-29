@@ -910,11 +910,12 @@ class AcceptedChecks(BaseModel):
 class ReplaceHold(BaseModel):
     """Why desktop main started no successor for an accepted Replace. ``checks`` when a launch check refused,
     waited, or warned with a warning the click didn't accept, with those checks; otherwise the launcher's own
-    refusal code, such as ``go_refused`` with its ``go``."""
+    refusal code, such as ``go_refused`` with its ``go``, or ``launch_failed`` with its ``reason``."""
 
     model_config = ConfigDict(extra="forbid")
     code: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
     go: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
+    reason: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
     checks: list[LaunchCheck] = Field(default_factory=list, max_length=LAUNCH_CHECKS_MAX)
 
 

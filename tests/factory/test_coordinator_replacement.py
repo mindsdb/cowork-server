@@ -436,7 +436,7 @@ async def test_a_held_start_shows_why_and_starts_again_only_on_its_own_answer(wi
 
     assert (await hold(code="checks", checks=[warning])).status_code == 204
     held = (await panel(window, store))["lifecycle"]
-    assert (held["stage"], held["hold"]) == ("held", {"code": "checks", "go": None, "checks": [warning]})
+    assert (held["stage"], held["hold"]) == ("held", {"code": "checks", "go": None, "reason": None, "checks": [warning]})
     # The Inbox row reads the same hold from the snapshot's open ask.
     row, = [ask for ask in read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks if ask.ask_id == held["ask_id"]]
     assert row.model_dump(mode="json")["replace_hold"] == held["hold"] and not (row.coordinator_writing or row.coordinator_starting)
@@ -458,6 +458,11 @@ async def test_a_held_start_shows_why_and_starts_again_only_on_its_own_answer(wi
     # Retry starts again from the same page and version, with what the click accepted.
     assert (ready["page_id"], ready["version"], ready["accepted"]) == (body["note_page_id"], body["note_version"], accepted)
     assert (await lifecycle("retry")).status_code == 200
+    # A failed launch keeps its reason, for the row's line, and a reason that is no code is refused.
+    assert (await hold(code="launch_failed", reason="spawn_failed")).status_code == 204
+    assert (await panel(window, store))["lifecycle"]["hold"] == {"code": "launch_failed", "go": None, "reason": "spawn_failed", "checks": []}
+    assert (await lifecycle("retry")).status_code == 200
+    assert (await hold(code="launch_failed", reason="Claude isn't signed in")).status_code == 422
 
 
 @pytest.mark.parametrize("accepted", [
