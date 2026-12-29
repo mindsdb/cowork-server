@@ -83,10 +83,11 @@ OPERATOR_PROMPT = (
     "what they asked for, from their speech transcript, so it can be misheard. Do it with the tools, then "
     "answer in one or two short spoken sentences: no lists, links, ids or markdown.\n\n"
     "- Projects hold tasks. A task is a conversation with Anton.\n"
-    "- Work (data, files, research, writing, connected apps, websites) goes to Anton with ask_anton, in the "
-    "task on screen when it is about that task's work, and in a new task (task_id 'new') when they ask for a new "
-    "task or it is separate work, such as something unrelated while the task on screen is running (then also "
-    "separate: true). To see or act "
+    "- Work (data, files, research, writing, connected apps, websites) goes to Anton with ask_anton. With a task "
+    "on screen it goes to that task, by its id: a follow-up (\"make it shorter\", \"add a chart\") is about it. "
+    "A new task (task_id 'new', with separate: true) only when they ask for one (\"start a new task to…\", \"in "
+    "a separate task\") or the work is clearly unrelated to the task on screen; when unsure, the task on screen. "
+    "With no task on screen (Home), work starts a new task (task_id 'new'). To see or act "
     "on the browser, ask Anton in the task that uses it, and call show_browser so they can watch.\n"
     "- Before starting a new task, know what it is for. When they ask for a new task without saying what it "
     "should do (\"start a new task\", \"open a task for me\"), don't call ask_anton: ask in one short question "
@@ -983,6 +984,25 @@ def with_produces(answer: dict[str, Any]) -> dict[str, Any]:
             call["name"] in ANTON_TOOLS) else None
         calls.append({**call, "produces": made} if made else call)
     return {**answer, "tool_calls": calls} if calls else answer
+
+
+#: The person asking for a task of its own ("start a new task to …", "in a separate chat").
+_ASKS_NEW_TASK = re.compile(r"(?i)\b(?:new|separate|another|different|fresh)\s+(?:task|chat|conversation)\b|"
+                            r"\b(?:nueva|otra)\s+(?:tarea|conversación|conversacion)\b")
+
+
+def separate_when_asked(answer: dict[str, Any], messages: list[OperatorMessage]) -> dict[str, Any]:
+    """An ask_anton call for a new task (task_id 'new') that the person asked for in words is marked separate: true
+    (ENG-6038): the app keeps a bare 'new' in the task open on screen, so a task they asked for is never folded into it."""
+    calls = answer.get("tool_calls") or []
+    if not any(c["name"] == "ask_anton" and (c.get("arguments") or {}).get("task_id") == "new"
+               and (c.get("arguments") or {}).get("separate") is not True for c in calls):
+        return answer
+    if not _ASKS_NEW_TASK.search(_person_request(messages)[:MAX_MESSAGE_CHARS]):
+        return answer
+    return {**answer, "tool_calls": [
+        {**c, "arguments": {**c["arguments"], "separate": True}}
+        if c["name"] == "ask_anton" and (c.get("arguments") or {}).get("task_id") == "new" else c for c in calls]}
 
 
 def handover(messages: list[OperatorMessage], apps: list[str]) -> dict[str, Any] | None:
@@ -2182,6 +2202,7 @@ async def run_round(
     def finish(status: str, answer: dict[str, Any] | None = None, route: str = LLM_ROUTE) -> OperatorRound:
         if answer:
             answer = not_screen_twice(answer, messages)
+            answer = separate_when_asked(answer, messages)
             answer = done_stays_done(answer, messages)
             answer = loop_goal(answer, messages) if VOICE_LOOP in (client_caps or ()) else typed_goal(answer)
         done = OperatorRound(
