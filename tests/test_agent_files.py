@@ -346,6 +346,19 @@ class TestATurnACloudPodRuns:
             path=".anton/artifacts/report/data.csv",
         )
 
+    @pytest.mark.parametrize("name", ["observed-data.json", "metadata.json", ".revisions/r1.md"])
+    def test_an_artifacts_housekeeping_the_pod_reads_names_nothing(self, project: Path, artifacts: Path, name: str):
+        # The project files routes answer 404 for it, so the UI could not open it.
+        conversation_id = uuid4()
+        (project / "conversations" / str(conversation_id)).mkdir(parents=True)
+        (artifacts / "report" / name).parent.mkdir(exist_ok=True)
+        (artifacts / "report" / name).write_text("{}")
+
+        assert _in_pod(project, conversation_id).named_file(f"/project-artifacts/report/{name}") is None
+        assert AgentFiles.on_this_server(project).named_file(f".anton/artifacts/report/{name}") == NamedFile(
+            path=f".anton/artifacts/report/{name}",
+        )
+
     def test_it_names_the_path_a_turn_this_server_runs_names_for_the_same_artifact(
         self, project: Path, artifacts: Path,
     ):

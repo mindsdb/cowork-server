@@ -272,7 +272,6 @@ async def test_a_stuck_help_takes_three_pictures_and_says_why(llm):
     assert (await _consult(_body("help", stuck="x" * 2001))).status_code == 422
 
 
-
 async def test_a_bare_tool_call_is_confident_and_empty_fields_are_listed(llm):
     """A model that answers with only the call is sure of it; the prompt
     names the empty text fields a named input could fill."""
@@ -297,11 +296,9 @@ async def test_a_bare_tool_call_is_confident_and_empty_fields_are_listed(llm):
 @pytest.fixture
 def step_mode(monkeypatch, llm):
     """Voice v2 on the desktop, and a person whose selected planning model is set."""
-    from cowork.api.v1.endpoints import voice as voice_ep
     from cowork.services import computer, quick_edit
 
     state = SimpleNamespace(planning="the-planning-model", resolved=0, enabled=True)
-    monkeypatch.setattr(voice_ep, "get_app_settings", lambda: SimpleNamespace(voice_v2_enabled=state.enabled))
     monkeypatch.setattr(computer, "on_desktop", lambda: True)
 
     async def settings(scope):
@@ -447,14 +444,6 @@ async def test_no_selected_planning_model_is_cant_and_asks_no_other(step_mode, l
     assert step_mode.resolved == 0 and llm.llm.seen == []
 
 
-async def test_step_consult_is_where_voice_step_is(step_mode, llm):
-    step_mode.enabled = False
-    assert (await _consult(_step_body(instruction="i-off"))).status_code == 404
-    # The step loop's consult is unchanged.
-    llm.llm = FakeLLM(content='{"plan": ["Open Sound"], "confident": false}')
-    assert (await _consult(_body())).status_code == 200
-
-
 async def test_a_recovery_that_looks_for_something_on_screen_clicks_its_full_label(step_mode, llm):
     chip = "11:30am to 12pm, Acme Standup, Dana Example, Accepted, December 22, 2026"
     calendar = {"front_app": "Google Chrome", "front_window": "Google Calendar - Week of December 21, 2026",
@@ -517,11 +506,6 @@ async def test_compose_without_a_planning_model_or_in_time_is_cant(step_mode, ll
     slow = FakeLLM(calls=[_call("write_text", text="x")], delay=1.0)
     done = await voice_consult.compose(say="tell her I'm running late", context={}, llm=slow, timeout=0.05)
     assert done.text == "" and done.error == "timeout" and done.as_response()["cant"] is True
-
-
-async def test_compose_is_where_voice_step_is(step_mode, llm):
-    step_mode.enabled = False
-    assert (await _consult(_compose_body())).status_code == 404
 
 
 async def test_a_recovery_never_types_a_description_and_reply_only_opens_a_draft(step_mode, llm):
