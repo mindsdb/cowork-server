@@ -144,9 +144,9 @@ class FactoryStartRequest(BaseModel):
     )
     #: The mode the Start box's Mode pill picked, which the project keeps for its next work items
     #: (``project_modes.remember_mode``). None starts the work item in the mode ``kind_of_work.starting_mode``
-    #: reads: the project's last pick, else its kind's row's, else the person's mode for new work items. Only the
-    #: window sends it: the route takes the window proof, so an agent's call can't turn Auto on. A to-do that waits
-    #: on its card starts in its own mode instead (``_unpicked_mode``).
+    #: reads: Auto while the person's mode for new work items is Auto, else the project's last pick, else its
+    #: kind's row's. Only the window sends it: the route takes the window proof, so an agent's call can't turn Auto
+    #: on. A to-do that waits on its card starts in its own mode instead (``_unpicked_mode``).
     mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The mode the Mode pill showed, sent when the person picked none. When the work item would start in another
     #: mode (``_unpicked_mode``), as after a pick in another Start box of the project, the Start

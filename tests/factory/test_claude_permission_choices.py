@@ -161,13 +161,19 @@ def test_plan_mode_offers_no_auto_mode():
      [PermissionChoice(decision="allow_edits_folder", keeps=["/outside"])]),
     (_request("mcp__probe__ping_note", {"text": "hello"}, None, mode="plan"),
      [PermissionChoice(decision="allow_rule", keeps=["mcp__probe__ping_note"])]),
-    # An ask rule forced these: Bash offers only Yes and No, and an MCP tool still offers its rule.
+    # A Linear or GitHub tool that asks in plan mode is a write, and a saved allow changes nothing for it.
+    (_request("mcp__linear__UpdateDocument", {"id": "x"}, None, mode="plan"), []),
+    (_request("mcp__claude_ai_My_GitHub__issue_write", {"title": "x"}, None, mode="plan"), []),
+    (_request("mcp__probe__linear_note", {"text": "x"}, None, mode="plan"),
+     [PermissionChoice(decision="allow_rule", keeps=["mcp__probe__linear_note"])]),
+    # An ask rule or a hook forced these, so nothing the user saves would change the next one.
     (_request("Bash", {"command": "git push origin main"}, None), []),
-    (_request("mcp__claude_ai_Linear__save_issue", {"title": "x"}, None),
-     [PermissionChoice(decision="allow_rule", keeps=["mcp__claude_ai_Linear__save_issue"])]),
+    (_request("mcp__claude_ai_Linear__save_issue", {"title": "x"}, None), []),
+    (_request("mcp__linear__UpdateDocument", {"id": "x"}, None, mode="auto"), []),
+    (_request("mcp__tracker__CreateIssue", {"title": "x"}, None), []),
     (_request("Write", {"file_path": "/work/new.txt", "content": "hi"}, None), []),
 ])
-def test_a_request_with_no_suggestions_offers_the_rows_its_prompt_still_shows(request_, choices):
+def test_a_request_with_no_suggestions_offers_only_the_rows_that_change_something(request_, choices):
     assert _choices(request_) == choices
 
 

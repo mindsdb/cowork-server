@@ -177,25 +177,29 @@ async def test_a_start_with_no_pick_keeps_nothing_for_the_project(api, body, fac
 PERMISSION_MODES = {"manual": "default", "auto": "auto"}
 
 
+@pytest.mark.parametrize("work_kind", [None, "small_fix"])
 @pytest.mark.parametrize(("setting", "pick"), [("auto", "manual"), ("manual", "auto")])
-async def test_a_start_with_no_kind_takes_the_projects_last_pick_over_the_mode_for_new_work_items(
-    api, body, factory_home, add_factory_project, work_settings_store, setting, pick,
+async def test_auto_for_new_work_items_wins_over_the_projects_last_pick_and_manual_leaves_it_to_the_pick(
+    api, body, factory_home, add_factory_project, work_settings_store, setting, pick, work_kind,
 ):
-    """A work item started with no kind of work starts in the person's mode for new work items until the project's
-    Start box keeps a pick, and from then on in that pick. Another project with no pick still starts in the
-    setting."""
+    """With the person's mode for new work items on Auto, a pick of Manual counts for its own work item, and the
+    project's next one starts in Auto again, whatever its kind's row holds. With it on Manual, the project's next
+    work items start in its last pick. Another project with no pick starts in the setting."""
     other = add_factory_project(name="beta")
     async with api as client:
         await put_work_settings(client, new_work_item_mode=setting)
-        before = await _start(client, body, work_kind=None, mode=None)
-        await _start(client, body, work_kind=None, mode=pick)
-        after = await _start(client, body, work_kind=None, mode=None)
-        shown = [await _starts_in(client, body, project_id=project, work_kind=None)
+        before = await _start(client, body, work_kind=work_kind, mode=None)
+        picked = await _start(client, body, work_kind=work_kind, mode=pick)
+        after = await _start(client, body, work_kind=work_kind, mode=None)
+        shown = [await _starts_in(client, body, project_id=project, work_kind=work_kind)
                  for project in (body["project_id"], other)]
-    assert [_mode(factory_home, item["id"]) for item in (before, after)] == [setting, pick]
-    assert [_proposal(factory_home, item["proposal_ask_id"]).go_pick["permission_mode"] for item in (before, after)] \
-        == [PERMISSION_MODES[setting], PERMISSION_MODES[pick]]
-    assert shown == [pick, setting]
+    # Each case holds one Auto, in the setting or in the pick, and it decides the project's next work item.
+    modes = [setting, pick, "auto"]
+    items = (before, picked, after)
+    assert [_mode(factory_home, item["id"]) for item in items] == modes
+    assert [_proposal(factory_home, item["proposal_ask_id"]).go_pick["permission_mode"] for item in items] \
+        == [PERMISSION_MODES[mode] for mode in modes]
+    assert shown == ["auto", setting]
 
 
 async def test_a_start_whose_shown_mode_is_not_the_projects_mode_refuses_and_creates_nothing(api, body, factory_home):

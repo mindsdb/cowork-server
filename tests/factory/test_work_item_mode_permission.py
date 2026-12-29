@@ -22,9 +22,10 @@ def test_a_claude_code_agent_of_a_work_item_starts_in_the_permission_mode_its_mo
 
 
 @pytest.mark.parametrize("sent_ask_first", [False, True])
-def test_the_coordinator_starts_as_manual_starts_an_agent(sent_ask_first):
-    """The project's coordinator runs on no work item, so it starts in ``default`` with Ask in the Inbox, as Manual
-    starts an agent, whatever the window sent."""
+def test_the_coordinators_go_records_manual_until_its_launch(sent_ask_first):
+    """The project's coordinator runs on no work item, so its go records ``default`` with Ask in the Inbox, whatever
+    the window sent. Its launch gives it the project's Mode (``launches.coordinator_go_pick``,
+    ``test_mode_coordinator``)."""
     go = FactoryStartPick(**PICK, ask_first=sent_ask_first).go_pick(flow_agent="coordinator", mode=None)
     assert (go.permission_mode, go.ask_first) == ("default", True)
 

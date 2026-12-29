@@ -105,7 +105,7 @@ from cowork.factory.go_records import (
     recorded_pick,
 )
 from cowork.factory.hook_listener import install_mcp_shim
-from cowork.factory.kind_of_work import resolve_start_prefill
+from cowork.factory.kind_of_work import resolve_start_prefill, starting_mode
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.launch_frame import factory_frame, names_split_part, with_frame
 from cowork.factory.launch_memory import FactoryLaunchMemory, memory_project_path
@@ -740,16 +740,17 @@ def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> No
     _publish_auto_log(db_uri=db_uri, page_id=auto_log_page_id)
 
 
-def coordinator_go_pick(*, pick: GoPick) -> GoPick:
-    """The pick a coordinator's go launches. The coordinator holds no work item, so on Claude Code it starts as
-    Manual starts an agent (``first_start.claude_permission``), whatever its go holds: a replacement's go copies the
-    pick of the go it replaces (``note_continuation``), and a go an older build recorded can hold Ask in the Inbox
-    off. A Codex pick stays as it is, since ``approved_launch`` gave it Ask in the Inbox."""
+def coordinator_go_pick(*, session: Session, row: AskRow, pick: GoPick) -> GoPick:
+    """The pick a coordinator's go launches. The coordinator holds no work item, so on Claude Code it starts in the
+    Mode the project's next work item with no kind would (``kind_of_work.starting_mode``), read at the launch and
+    whatever its go holds: a replacement's go copies the pick of the go it replaces (``note_continuation``). A Codex
+    pick stays as it is, since ``approved_launch`` gave it Ask in the Inbox."""
     if pick.harness != "claude_code":
         return pick
-    manual = claude_permission(mode="manual", model=pick.model)
+    mode = starting_mode(session=session, owner=row.user_id, project_id=row.project_id, work_kind=None)
+    claude = claude_permission(mode=mode, model=pick.model)
     return GoPick.model_validate({
-        **pick.model_dump(), "permission_mode": manual.permission_mode, "ask_first": manual.ask_first,
+        **pick.model_dump(), "mode": mode, "permission_mode": claude.permission_mode, "ask_first": claude.ask_first,
     })
 
 
@@ -1003,8 +1004,7 @@ def go_write_in_transaction(
     as well; the other two harnesses read theirs where their runtime opens."""
     row, pick, work_item = approved_launch(session=session, request=request)
     if pick.flow_agent == "coordinator":
-        # A coordinator, a replacement included, starts as Manual starts an agent.
-        pick = coordinator_go_pick(pick=pick)
+        pick = coordinator_go_pick(session=session, row=row, pick=pick)
     if pick != recorded_pick(go=row):
         # The go keeps the pick it launches, which each relaunch and the next replacement read.
         row.go_pick = pick.model_dump(mode="json")

@@ -161,20 +161,22 @@ def list_kind_of_work(
 def starting_mode(
     *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind | None,
 ) -> WorkItemMode:
-    """The mode a new work item starts in: the Mode the Start box last picked in its project
-    (``project_modes.remembered_mode``), else its kind's row's, the project's row over the user's. A work item with
-    no pick in its project and no kind, or a kind whose row the user removed, starts in the person's mode for new
-    work items. ``project_id`` is a Project's id as text: ``start_box.start_work_item`` and
+    """The mode a new work item starts in, and a coordinator with no kind (``launches.coordinator_go_pick``).
+
+    The person's mode for new work items set to Auto wins, so a pick of Manual in the Start box then counts for its
+    own work item only. Else it is the Mode the Start box last picked in the project
+    (``project_modes.remembered_mode``), else its kind's row's, the project's row over the user's, else Manual.
+    ``project_id`` is a Project's id as text: ``start_box.start_work_item`` and
     ``kind_of_work_routes.start_prefill`` write it from their request's UUID."""
+    if work_settings_in_transaction(session=session).new_work_item_mode == "auto":
+        return "auto"
     remembered = None if project_id is None else remembered_mode(session=session, project_id=UUID(project_id))
     if remembered is not None:
         return remembered
     rows = [] if work_kind is None else list_kind_of_work(
         session=session, owner=owner, project_id=project_id, work_kind=work_kind,
     )
-    if rows:
-        return rows[-1].mode
-    return work_settings_in_transaction(session=session).new_work_item_mode
+    return rows[-1].mode if rows else "manual"
 
 
 class EngineStartEfforts:

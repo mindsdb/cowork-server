@@ -1,15 +1,18 @@
 """The lasting choices Claude Code's own prompt offers for one permission request, and the hook answer each sends.
 
 Claude Code 2.1.348 hands a PermissionRequest hook ``permission_suggestions``, the changes its prompt would make
-beside Yes. The card offers the same choices, each for the agent's session only: Claude Code writes every other
-destination to a settings file, which a card never does. The payload doesn't cover every row of the prompt:
+beside Yes. The card offers the same choices, less one that would change nothing, each for the agent's session
+only: Claude Code writes every other destination to a settings file, which a card never does. The payload doesn't
+cover every row of the prompt:
 
 - Each Bash prompt that no ask rule forced also offers auto mode, in the manual and accept edits modes, when the
   agent's model runs auto mode. No suggestion names it.
 - In plan mode, a Write, an Edit or an MCP tool comes with no suggestions, and its prompt still offers accept edits
   or "don't ask again" for the tool.
-- When an ask rule forces the prompt, the payload carries no suggestions. Bash then offers only Yes and No. An MCP
-  tool still offers "don't ask again", whose rule Claude Code ignores, because an ask rule wins over an allow rule.
+- When an ask rule or a PreToolUse hook's ask forces the prompt, the payload carries no suggestions. Bash then
+  offers only Yes and No. An MCP tool still offers "don't ask again", whose rule Claude Code ignores, because the ask
+  wins over an allow rule, so the card leaves it out. That covers each Linear and GitHub write, which desktop main's
+  ask rules and read gate force (cowork's ``src/main/factory/ask-rules.ts``).
 - For ``touch`` and other file commands, the suggestions also turn on accept edits, and the prompt offers only the
   folder.
 - A Bash prompt keeps its own rule, which the payload doesn't carry (``claude_bash_rules``). It offers a folder and
@@ -162,12 +165,25 @@ def _inside(path: str, folder: str | None) -> bool:
         path == posixpath.normpath(folder) or path.startswith(posixpath.normpath(folder).rstrip("/") + "/"))
 
 
+def _names_linear_or_github(tool_name: str) -> bool:
+    """Whether an MCP tool's server is a Linear or GitHub one by its name."""
+    server = tool_name.removeprefix("mcp__").split("__")[0].lower()
+    return "linear" in server or "github" in server
+
+
 def _without_suggestions(payload: PermissionRequest, *, home: str) -> list[OfferedChoice]:
-    """The rows a prompt shows when its payload carries no suggestions: plan mode's, and an ask rule's MCP row."""
+    """The rows that change something when the payload carries no suggestions, all plan mode's. In any other mode an
+    ask rule or a hook forced the prompt. Plan mode's payload doesn't say what forced it, so a Linear or GitHub tool
+    offers none there: both servers mark their reads read-only, which plan mode runs with no ask, so the tool is a
+    write that asks each time."""
+    if payload.permission_mode != "plan":
+        return []
     if payload.tool_name.startswith("mcp__"):
+        if _names_linear_or_github(payload.tool_name):
+            return []
         return _rules_choices([AllowedRule(tool_name=payload.tool_name)], home=home)
     path = _file_path(payload)
-    if payload.permission_mode != "plan" or path is None:
+    if path is None:
         return []
     if _inside(path, payload.cwd):
         return [_choice("allow_edits", [], [SetMode(mode="acceptEdits")], [])]
