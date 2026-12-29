@@ -47,6 +47,7 @@ from cowork.factory.ask_records import (
 )
 from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, AnswerHistoryWithdrawal
+from cowork.factory.ask_records import ReplaceStart
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
 from cowork.factory.coordinator_suggestions import window_suggestions
 from cowork.factory.deleted_projects import StoredProjects, stored_projects
@@ -574,6 +575,10 @@ def _open_asks(
                 row.kind == "coordinator_replace" and row.sent_at is not None and not reviewing_replacement(
                     session=session, owner=row.user_id, project_id=row.project_id, session_id=row.session_id, ask_id=row.ask_id,
                 )
+            ),
+            replace_hold=(
+                ReplaceStart.model_validate(row.replace_start).hold
+                if row.kind == "coordinator_replace" and row.replace_start else None
             ),
             rule_publication_pending=save_pending(row=row), queue_blocked=queue_blocked,
             queue_blocked_by=queue_blocked_by, repeatedly_asking=agent in fold_deadlines,

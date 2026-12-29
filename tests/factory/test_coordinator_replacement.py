@@ -433,6 +433,9 @@ async def test_a_held_start_shows_why_and_starts_again_only_on_its_own_answer(wi
     assert (await hold(code="checks", checks=[warning])).status_code == 204
     held = (await panel(window, store))["lifecycle"]
     assert (held["stage"], held["hold"]) == ("held", {"code": "checks", "go": None, "checks": [warning]})
+    # The Inbox row reads the same hold from the snapshot's open ask.
+    row, = [ask for ask in read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks if ask.ask_id == held["ask_id"]]
+    assert row.model_dump(mode="json")["replace_hold"] == held["hold"] and not row.coordinator_writing
     assert (await window.get(FACTORY_COORDINATOR_REPLACEMENTS_PATH, headers=BEARER)).json()["replacements"] == []
     # A second report keeps the first reason, and Retry can't skip a warning nobody accepted.
     assert (await hold(code="spawn_failed")).status_code == 204

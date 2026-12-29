@@ -4,14 +4,16 @@ import asyncio
 import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any, Literal, NamedTuple
+from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import finish_in_transaction, record_opening_in_transaction, withdraw_in_transaction
-from cowork.factory.ask_records import Ask, Proposal, ReplaceReason
+from cowork.factory.ask_records import (  # noqa: F401  (LaunchCheck and CodexCheckout are part of this module's contract)
+    AcceptedChecks, Ask, CodexCheckout, LaunchCheck, Proposal, ReplaceHold, ReplaceReason, ReplaceStart,
+)
 from cowork.factory.contract import HostedHarness
 from cowork.factory.coordinator_successors import visible_coordinator
 from cowork.factory.dialect import on_postgresql
@@ -36,90 +38,6 @@ LifecycleKind = Literal["coordinator_replace", "coordinator_restart"]
 
 class CoordinatorChanged(ValueError):
     """The user's card no longer names the current coordinator or its open offer."""
-
-
-#: The most a stored launch check may hold once encoded, its detail included.
-LAUNCH_CHECK_MAX_BYTES = 4096
-#: The most launch checks one accepted Replace or one hold keeps.
-LAUNCH_CHECKS_MAX = 32
-
-
-class LaunchCheck(BaseModel):
-    """One of desktop main's launch checks as the window showed it. Mirrors cowork's ``LaunchCheck`` in
-    src/shared/factory-launch-checks.ts, whose every variant carries a code, a level and, for some, a detail.
-    Desktop main compares an accepted warning with a fresh one field by field, so the detail comes back as sent."""
-
-    model_config = ConfigDict(extra="forbid")
-    code: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
-    level: Literal["refusal", "wait", "warning"]
-    detail: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
-
-    @model_validator(mode="after")
-    def _fits(self) -> "LaunchCheck":
-        # Encoding also refuses a value the store's own write couldn't encode.
-        if len(self.model_dump_json().encode()) > LAUNCH_CHECK_MAX_BYTES:
-            raise ValueError("launch_check_too_large")
-        return self
-
-
-#: The most repository checkouts one accepted Replace keeps, and the longest path. Mirrors cowork's
-#: ``CODEX_CHECKOUTS_MAX`` and ``CHECKOUT_PATH_MAX_CHARS`` in src/shared/factory-launch.ts.
-CODEX_CHECKOUTS_MAX = 64
-CHECKOUT_PATH_MAX_CHARS = 4096
-
-
-class CodexCheckout(BaseModel):
-    """A repository checkout a Codex tab's checks read, as the Replace click checked it. Mirrors cowork's
-    ``CodexCheckout`` in src/shared/factory-launch.ts, whose ``isCheckoutPath`` this path passes too."""
-
-    model_config = ConfigDict(extra="forbid")
-    path: str = Field(min_length=1, max_length=CHECKOUT_PATH_MAX_CHARS)
-    base_ref: str | None = Field(default=None, min_length=1, max_length=1024)
-    include_copy: bool = False
-
-    @model_validator(mode="after")
-    def _checkout_path(self) -> "CodexCheckout":
-        path = self.path
-        if "\0" in path or not (path.startswith("/") or path == "~" or path.startswith("~/")) or ".." in path.split("/"):
-            raise ValueError("invalid_checkout_path")
-        return self
-
-
-class AcceptedChecks(BaseModel):
-    """What a Replace click accepted: the warnings it showed, the skill graph's warning revision, and on a Codex
-    tab the checkouts its checks read. Desktop main launches the successor with exactly these (cowork's
-    ``LaunchOptions.acknowledgedWarnings``, ``skillWarningRevision`` and ``codexCheckouts``), so a warning the click
-    never showed holds the start."""
-
-    model_config = ConfigDict(extra="forbid")
-    acknowledged_warnings: list[LaunchCheck] = Field(default_factory=list, max_length=LAUNCH_CHECKS_MAX)
-    skill_warning_revision: str | None = Field(default=None, min_length=1, max_length=128)
-    codex_checkouts: list[CodexCheckout] = Field(default_factory=list, max_length=CODEX_CHECKOUTS_MAX)
-
-    @model_validator(mode="after")
-    def _warnings_only(self) -> "AcceptedChecks":
-        if any(check.level != "warning" for check in self.acknowledged_warnings):
-            raise ValueError("only_warnings_are_accepted")
-        return self
-
-
-class ReplaceHold(BaseModel):
-    """Why desktop main started no successor for an accepted Replace. ``checks`` when a launch check refused,
-    waited, or warned with a warning the click didn't accept, with those checks; otherwise the launcher's own
-    refusal code, such as ``go_refused`` with its ``go``."""
-
-    model_config = ConfigDict(extra="forbid")
-    code: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
-    go: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
-    checks: list[LaunchCheck] = Field(default_factory=list, max_length=LAUNCH_CHECKS_MAX)
-
-
-class ReplaceStart(BaseModel):
-    """``AskRow.replace_start`` on an accepted Replace."""
-
-    accepted: AcceptedChecks
-    hold: ReplaceHold | None = None
-    held_at: AwareDatetime | None = None
 
 
 #: Why a Replace closed without a successor, on the Restart card that follows it: its note changed after the
