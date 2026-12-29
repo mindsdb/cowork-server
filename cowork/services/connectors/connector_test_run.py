@@ -770,10 +770,11 @@ def _short_ip(host: str) -> str:
         return host
 
 
-def _decoded(text: str) -> str:
-    """``text`` unescaped and composed, with ``%3F`` and ``%23`` left escaped:
-    anton cuts a URL at a ``?`` or ``#``."""
-    return unicodedata.normalize("NFC", unquote(re.sub("%(?=3[Ff]|23)", "%25", text)))
+def _decoded(text: str) -> list[str]:
+    """``text`` unescaped, in full and with ``%3F`` and ``%23`` left escaped,
+    since anton cuts a URL at a ``?`` or ``#``; each as decoded and composed."""
+    plain = [unquote(text), unquote(re.sub("%(?=3[Ff]|23)", "%25", text))]
+    return plain + [unicodedata.normalize("NFC", each) for each in plain]
 
 
 def _rule_spellings(rule: HttpWriteRule) -> list[HttpWriteRule]:
@@ -788,10 +789,11 @@ def _rule_spellings(rule: HttpWriteRule) -> list[HttpWriteRule]:
     if separator:
         authority = re.split(r"/|\*\*", rest, maxsplit=1)[0]
         after = rest[len(authority):]
-        dot = "." if after.startswith("**") and authority.endswith(".") else ""
-        globs += [scheme + separator + _authority_in_form(authority, form) + dot + after for form in _HOST_FORMS]
+        # What the host ends with before ``**`` is not a trailing dot or an empty port.
+        end = authority[-1:] if after.startswith("**") and authority.endswith((".", ":")) else ""
+        globs += [scheme + separator + _authority_in_form(authority, form) + end + after for form in _HOST_FORMS]
     # An escaped ``*`` is one character, not a wildcard.
-    globs += [_decoded(re.sub("%2[Aa]", "?", glob)) for glob in globs]
+    globs += [decoded for glob in globs for decoded in _decoded(re.sub("%2[Aa]", "?", glob))]
     # A rule cannot hold a space, so a decoded one matches as any character.
     globs = [re.sub(r"\s", "?", glob) for glob in globs]
     return [HttpWriteRule(method=rule.method, url_glob=glob) for glob in dict.fromkeys(globs)]
@@ -815,7 +817,7 @@ def _url_spellings(step: _Step) -> list[str]:
     and as written, with and without a trailing slash, under every spelling of
     the authority. anton matches the text it is given."""
     written = _written_path(step.url)
-    paths = {written, _decoded(written)}
+    paths = {written, *_decoded(written)}
     paths |= {path.rstrip("/") if path.endswith("/") else path + "/" for path in paths}
     return [step.url_text, *(authority + path for authority in _authorities(step.url) for path in paths)]
 

@@ -763,6 +763,10 @@ class TestAWriteApprovalRuleHoldsATestStep:
         ("https://api.example.com/caf\u00e9", "https://api.example.com/cafe%CC%81"),
         ("https://api.example.com/v1/values/*:append", "https://api.example.com/v1/values/Sheet1%23x%3Aappend"),
         ("https://api.example.com/v1/@me/*/send", "https://api.example.com/v1/%40me/a%3Fb/send"),
+        ("https://api.example.com/v1/cafe?", "https://api.example.com/v1/cafe%CC%81"),
+        ("https://api.example.com/v1/orders", "https://api.example.com/v1/orders%3Fx"),
+        ("https://api.example.com/v1/orders", "https://api.example.com/v1/orders%23"),
+        ("https://xn--b*.m?nchen.example/v1/orders", "https://b\u00fccher.m\u00fcnchen.example/v1/orders"),
         ("https://api.example.com/v1/%40me/a%3fb", "https://api.example.com/v1/@me/a%3Fb"),
         ("https://api.example.com/files/%2A", "https://api.example.com./files/*"),
         ("https://\uff41\uff50\uff49.example.com**orders", "https://api.example.com/v1/orders"),
@@ -788,8 +792,12 @@ class TestAWriteApprovalRuleHoldsATestStep:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("rule", [
         "https://other.example.com**@api.example.com/v1/orders", "https://api.exam.**/v1/orders",
-        "https://api.example.com/v1/%2A", "https://xn--ab-1ca.example/**",
-    ], ids=["at sign after a double star", "dot before a double star", "escaped star", "label with a space"])
+        "https://api.example.com/v1/%2A", "https://api.example.com/v1/%2a", "https://xn--ab-1ca.example/**",
+        "https://api.example.co:**", "https://b\u00fc*/orders", "https://api.exa\u0308mple.com/v1/orders",
+    ], ids=[
+        "at sign after a double star", "dot before a double star", "escaped star", "lower-case escaped star",
+        "label with a space", "colon before a double star", "one label with a star", "decomposed host",
+    ])
     async def test_a_rule_for_another_address_holds_nothing_here(self, monkeypatch, personal_deployment, rule):
         """Another spelling of a rule must not reach what its writer never named."""
         hold(monkeypatch, f"POST {rule}")
