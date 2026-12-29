@@ -3764,3 +3764,91 @@ async def test_the_context_note_is_read_only_when_jev_decides(monkeypatch):
     )
 
     assert read == []
+
+
+@pytest.mark.asyncio
+async def test_a_slow_context_note_delays_jev_no_longer_than_its_cap_from_its_own_start(monkeypatch):
+    """The note is read beside the gate's key mint, so a slow mint uses its
+    cap up; Jev then waits only what is left of it, and decides with the old
+    files rule (`_jev_note`)."""
+    import time as _time
+
+    import cowork.handlers.responses as responses
+    from cowork.handlers import jev_route
+    from cowork.handlers.responses import _ContextNote
+
+    monkeypatch.setattr(responses, "_CONTEXT_NOTE_SECONDS", 0.2)
+    handler = _routing_handler(monkeypatch)
+    asked_at = []
+
+    async def note(**_kwargs):
+        await asyncio.sleep(5)
+        return _ContextNote(text="never", complete=True, may_have_files=True)
+
+    async def may_decide():
+        return True
+
+    async def slow_mint():
+        await asyncio.sleep(0.15)
+        return None, None
+
+    async def ask(_messages):
+        waited = _time.monotonic()
+        await handler._jev_note()
+        asked_at.append(_time.monotonic() - waited)
+        return jev_route.JevRoute(direct=True, p_direct=0.9, needs_search=True)
+
+    async def turn_gate(_turn_llm):
+        return ask, None
+
+    handler._turn_gate = turn_gate
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    monkeypatch.setattr(handler, "_decision_model_may_decide", may_decide)
+    monkeypatch.setattr(handler, "_router_binding", slow_mint)
+    started = _time.monotonic()
+    decision, _ = await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "when was the airplane invented"}],
+        has_attachments=False, project_path="/projects/p",
+    )
+
+    # 0.15 s of the 0.2 s cap went by during the mint: Jev waited the rest only.
+    assert asked_at[0] < 0.15
+    assert _time.monotonic() - started < 0.5
+    assert decision.reason == "files_present"
+
+
+@pytest.mark.asyncio
+async def test_a_note_started_beside_the_mint_is_dropped_when_no_decision_model_decides(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    handler = _routing_handler(monkeypatch)
+    cancelled = asyncio.Event()
+
+    async def note(**_kwargs):
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def may_decide():
+        return True
+
+    async def no_binding():
+        await asyncio.sleep(0)
+        return None, None
+
+    async def fake_decide_route(**_kwargs):
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="router_declined_direct_response")
+
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    monkeypatch.setattr(handler, "_decision_model_may_decide", may_decide)
+    monkeypatch.setattr(handler, "_router_binding", no_binding)
+    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
+    await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False, project_path="/projects/p",
+    )
+
+    await asyncio.wait_for(cancelled.wait(), 1)
+    assert handler._jev_note_task is None

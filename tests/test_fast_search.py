@@ -368,6 +368,7 @@ async def test_jev_asks_with_the_context_note_while_the_search_runs(monkeypatch)
     async def note():
         return _ContextNote(text="Files in the current project: q3_pipeline.csv", complete=True, may_have_files=True)
 
+    handler._note_started = __import__("time").monotonic()
     handler._jev_note_task = asyncio.create_task(note())
     result = await ask([{"role": "user", "content": "when was the airplane invented"}])
 

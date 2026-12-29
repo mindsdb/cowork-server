@@ -1100,6 +1100,7 @@ class ResponsesHandler:
     # because it couldn't be read whole.
     _jev_note_task: asyncio.Task | None = None
     _note_inputs: tuple[str | None, tuple[str, ...] | None] = (None, ())
+    _note_started: float = 0.0
     _files_fallback: bool = False
     # Same reason: no language line unless a request named one.
     ui_locale: str | None = None
@@ -2030,6 +2031,11 @@ class ResponsesHandler:
                     # decision <-> turn an exact join. Never
                     # turn_id: the gateway renames harness+turn_id traces to
                     # "{harness}:turn-N", which would count these as user turns.
+                    # Jev's context note is read beside the mint when a
+                    # decision model may decide; dropped below when none does.
+                    self._files_fallback = False
+                    if not has_always_on_skills and not doc_open and await self._decision_model_may_decide():
+                        self._start_jev_note(project_path=project_path, attached_files=attached_files, disabled=disabled)
                     binding, turn_llm = await self._router_binding()
 
                     @cache
@@ -2068,13 +2074,15 @@ class ResponsesHandler:
                     ))
                     gate_started = time.monotonic()
                     jev, jev_may_fall_back = await self._turn_gate(turn_llm)
-                    self._files_fallback = False
                     if callable(jev) and not doc_open:
-                        # Only Jev reads the note; it awaits it (_jev_note).
-                        self._note_inputs = (project_path, attached_files)
-                        self._jev_note_task = asyncio.create_task(self._jev_context_note(
-                            project_path=project_path, attached_files=attached_files, disabled=disabled,
-                        ))
+                        # Only a decision model reads the note; it awaits it (_jev_note).
+                        if self._jev_note_task is None:
+                            self._start_jev_note(
+                                project_path=project_path, attached_files=attached_files, disabled=disabled,
+                            )
+                    elif self._jev_note_task is not None:
+                        self._jev_note_task.cancel()
+                        self._jev_note_task = None
                     if jev == "off":
                         # The organization opted out of Jev: no fast path on
                         # MindsHub, and no LLM gate in its place, so every
@@ -2347,6 +2355,29 @@ class ResponsesHandler:
 
         return ask
 
+    def _start_jev_note(
+        self, *, project_path: str | None, attached_files: tuple[str, ...] | None, disabled: list[dict] | None,
+    ) -> None:
+        """Start reading Jev's context note (`_jev_context_note`)."""
+        self._note_inputs = (project_path, attached_files)
+        self._note_started = time.monotonic()
+        self._jev_note_task = asyncio.create_task(self._jev_context_note(
+            project_path=project_path, attached_files=attached_files, disabled=disabled,
+        ))
+
+    async def _decision_model_may_decide(self) -> bool:
+        """Whether a decision model (Jev, or the organization's own) gates
+        this turn by its settings, so its context note is worth starting
+        before the gate's key mint. Never raises: on doubt it says no, and
+        the note starts once the gate is known."""
+        try:
+            settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
+            return jev_route.gate_mode(settings) in ("jev", "own")
+        except PoolTimeoutError:
+            raise
+        except Exception:
+            return False
+
     async def _jev_note(self) -> str:
         """The context note `_route_request` started reading, or "" when there
         is none or it isn't read within `_CONTEXT_NOTE_SECONDS`. A note that
@@ -2357,7 +2388,9 @@ class ResponsesHandler:
         if task is None:
             return ""
         try:
-            note = await asyncio.wait_for(task, _CONTEXT_NOTE_SECONDS)
+            # The cap runs from the read's own start, beside the key mint.
+            budget = max(0.0, self._note_started + _CONTEXT_NOTE_SECONDS - time.monotonic())
+            note = task.result() if task.done() else await asyncio.wait_for(task, budget)
         except Exception:
             logger.info("[responses] Jev's context note was not read in time", exc_info=True)
             project_path, attached = self._note_inputs
