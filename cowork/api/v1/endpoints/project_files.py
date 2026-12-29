@@ -161,6 +161,15 @@ def _workspaces_private(scope: TenantScope) -> bool:
     )
 
 
+def _workspace_segment(rel_posix: str) -> str | None:
+    """The `<id>` of a `conversations/<id>` path, or None for a shared project file.
+    Case-folded: a case-insensitive disk opens the same folder for any spelling."""
+    parts = rel_posix.split("/", 2)
+    if len(parts) < 2 or parts[0].casefold() != CONVERSATIONS_DIRNAME:
+        return None
+    return parts[1]
+
+
 @dataclass(frozen=True)
 class _PreviewMount:
     """A directory one preview token may read, and who may read it.
@@ -243,10 +252,8 @@ class _PreviewMount:
             rel = target.relative_to(self.project_base).as_posix()
         except ValueError:
             return False
-        parts = rel.split("/", 2)
-        if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
-            return True  # shared project file
-        return parts[1] == self.workspace
+        segment = _workspace_segment(rel)
+        return segment is None or segment == self.workspace
 
 
 _PROJECT_PREVIEW_MOUNTS: dict[str, _PreviewMount] = {}
@@ -260,10 +267,7 @@ def _mount_workspace(target: Path, base: Path) -> str | None:
         rel = target.relative_to(base.resolve()).as_posix()
     except (ValueError, OSError):
         return None
-    parts = rel.split("/", 2)
-    if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
-        return None
-    return parts[1]
+    return _workspace_segment(rel)
 
 
 def _register_preview_mount(
@@ -742,10 +746,9 @@ def _conversation_workspace_ok(
     scope = scoped.scope
     if not _workspaces_private(scope):
         return True
-    parts = rel_posix.split("/", 2)
-    if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
+    seg = _workspace_segment(rel_posix)
+    if seg is None:
         return True  # shared project file
-    seg = parts[1]
     if cache is not None and seg in cache:
         return cache[seg]
     try:
