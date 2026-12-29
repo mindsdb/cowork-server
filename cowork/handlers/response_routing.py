@@ -323,6 +323,34 @@ def asks_user_question(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+# Told to both direct-answer prompts on a scheduled run.
+UNATTENDED_NOTE = (
+    "This is a scheduled run: nobody is there to reply. Never ask the user anything or offer a "
+    "follow-up. When something you need is missing, or you would decline the request, call the delegate tool."
+)
+# Asking without a question mark, or declining. Wide on purpose: a wrong match
+# only sends the task to the agent, which records how such a run ended.
+_TASK_LEFT_OPEN_RE = re.compile(
+    r"\b(?:please|kindly|bitte|por favor|merci de)\b|\blet (?:me|us) know\b"
+    r"|\b(?:tell|give|send|show) (?:me|us)\b|\bI(?:['’]d| would| will|['’]ll)? need\b"
+    r"|\bif you(?:['’]d like| (?:share|provide|send|paste|tell|give|upload|want|like|would like))\b"
+    r"|(?:^|[.!:]\s+)(?:share|paste|send|upload|provide|specify|attach|enter)\b"
+    r"|\bI (?:can['’]?t|cannot|can not|won['’]?t|don['’]t have|do not have)\b|\bI(?:['’]m| am) (?:unable|not able)\b"
+    # Japanese か and ください, Chinese 请, Korean 주세요, and the Greek question mark, typed as a semicolon.
+    r"|か(?:[。．！!]|\s*$)|ください|[请請]|주세요|[\u0370-\u03ff\u1f00-\u1fff][;\u037e]",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def leaves_task_open(text: str) -> str | None:
+    """What in ``text`` asks the user for anything or declines, at any length, or None.
+
+    For a scheduled run, which would otherwise be recorded as finished."""
+    prose = _NOT_PROSE_RE.sub(" ", text or "")
+    match = _QUESTION_RE.search(prose) or _TASK_LEFT_OPEN_RE.search(prose)
+    return match.group(0) if match else None
+
+
 class _RejectedAnswer(Exception):
     """The gate produced an answer we will not ship; delegate instead.
 
@@ -548,7 +576,8 @@ def answer_rejection(
     scrubber has seen, so callers log only the reason.
 
     The gate also delegates a long answer that asks the user a question
-    (`asks_user_question`); the direct answer does not, see `_gate`.
+    (`asks_user_question`); the direct answer does not, see `_gate`. On a
+    scheduled run both delegate any that asks or declines (`leaves_task_open`).
     """
     if names_gate_tool(answer) is not None:
         return _RejectedAnswer("router_answer_named_gate_tool", "gate tool")
@@ -564,7 +593,9 @@ def answer_rejection(
     return None
 
 
-async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str | None = None) -> str | None:
+async def _gate(
+    binding: RouterBinding, *, history: list[dict], ui_locale: str | None = None, unattended: bool = False,
+) -> str | None:
     """One gating call on the router role, streamed, decided when it ends.
 
     Returns the direct answer, or None to delegate — on a tool call (as an
@@ -575,7 +606,8 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     delegations, but raised rather than returned as None so the decision can
     carry its own reason instead of reporting that the model declined, which it
     did not. An answer naming the gate's own tool, or a long one asking the
-    user a question, raises it the same way.
+    user a question, raises it the same way; when ``unattended``, so does one
+    of any length that asks for anything or declines.
 
     Streaming is what makes the budget meetable: the delegate decision is the
     first event, so the ~100% delegate path pays only
@@ -591,9 +623,12 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     """
     from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
 
+    system = with_deployment_identity(_SYSTEM_PROMPT)
+    if unattended:
+        system = f"{system}\n\n{UNATTENDED_NOTE}"
     events = binding.provider.stream(
         model=binding.model,
-        system=with_reply_language(with_deployment_identity(_SYSTEM_PROMPT), ui_locale),
+        system=with_reply_language(system, ui_locale),
         messages=history,
         tools=[_DELEGATE_TOOL],
         max_tokens=_DIRECT_MAX_TOKENS,
@@ -646,9 +681,11 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     # The question check is the gate's own, not in `answer_rejection`: the
     # direct answer on the user's own model checks a 300-character opening,
     # and a question there can be fine.
-    question = asks_user_question(answer) if rejection is None else None
+    open_check = leaves_task_open if unattended else asks_user_question
+    question = open_check(answer) if rejection is None else None
     if question is not None:
-        rejection = _RejectedAnswer("router_answer_asked_question", question)
+        reason = "router_answer_left_task_open" if unattended else "router_answer_asked_question"
+        rejection = _RejectedAnswer(reason, question)
     if rejection is not None:
         logger.info("[gate] discarding a direct answer; delegating", extra={"reason": rejection.reason})
         raise rejection
@@ -947,6 +984,8 @@ async def decide_route(
     jev: Callable[[list[dict]], Awaitable[JevRoute]] | None = None,
     jev_may_fall_back: Callable[[], Awaitable[bool]] | None = None,
     ui_locale: str | None = None,
+    typed_text: str | None = None,
+    unattended: bool = False,
 ) -> RouteDecision:
     """Choose a direct answer or safe delegation.
 
@@ -966,6 +1005,13 @@ async def decide_route(
     attachment on any turn, or the project's own. When Jev routes such a turn
     direct but expects a web search, it goes to the agent, which reads the
     files first: the web would answer a question the files may hold.
+
+    `typed_text` is the latest message without the notes the server puts ahead
+    of it, whose own words ("scheduled run") are not a request. None reads the
+    history's latest message.
+
+    `unattended` says nobody is there to reply (a scheduled run), so an answer
+    that asks anything or declines goes to the agent.
 
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
@@ -999,7 +1045,8 @@ async def decide_route(
     if after_router_answer:
         return RouteDecision(route=DELEGATED_AGENTIC, reason="follow_up_to_router_answer")
 
-    if names_change_or_approval(_latest_text(history, "user")) is not None:
+    request_text = _latest_text(history, "user") if typed_text is None else typed_text
+    if names_change_or_approval(request_text) is not None:
         return RouteDecision(route=DELEGATED_AGENTIC, reason="write_or_approval_request")
 
     messages = _text_history(history)
@@ -1050,7 +1097,7 @@ async def decide_route(
                 route=DELEGATED_AGENTIC, reason="router_model_unavailable", fallback=True
             )
         try:
-            text = await _gate(binding, history=messages, ui_locale=ui_locale)
+            text = await _gate(binding, history=messages, ui_locale=ui_locale, unattended=unattended)
         except TimeoutError:
             return RouteDecision(
                 route=DELEGATED_AGENTIC,

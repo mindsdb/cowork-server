@@ -1347,6 +1347,7 @@ class ResponsesHandler:
                     try:
                         completed = await direct_answer.complete_answer(
                             answer_binding, history=answer_history, needs_search=route.needs_search,
+                            unattended=self.schedule_id is not None,
                         )
                     finally:
                         reset_trace_context(token)
@@ -1946,6 +1947,8 @@ class ResponsesHandler:
                             jev=None if doc_open else jev,
                             jev_may_fall_back=jev_may_fall_back,
                             ui_locale=self.ui_locale,
+                            typed_text=_typed_text(harness_input),
+                            unattended=self.schedule_id is not None,
                         )
                     gate_ms = round((time.monotonic() - gate_started) * 1000)
                     # warning, not info: this deployment's LOG_LEVEL defaults to
@@ -2568,9 +2571,11 @@ class ResponsesHandler:
         it. Nothing is shown until the answer starts with text
         (`direct_answer.start_answer`): a delegation, a timeout or a failure
         before then runs `delegate`, whose producer reuses that question
-        (`TurnLifecycle.question_id`). Once text has started the text streams,
-        and the answer is saved with the pending flag cleared in one commit
-        (`_save_answer`), before the completed frame reports it. A Stop saves
+        (`TurnLifecycle.question_id`). A scheduled run's answer is read whole
+        first (`direct_answer.complete_answer`), so a Stop meanwhile saves none.
+        Once text has started the text streams, and the answer is saved with the
+        pending flag cleared in one commit (`_save_answer`), before the
+        completed frame reports it. A Stop saves
         the answer as it stands; a failure saves it and reports the error.
         A Stop before the answer starts leaves the question with no answer,
         as an agent turn stopped before its first output does.
@@ -2689,9 +2694,17 @@ class ResponsesHandler:
                 metadata={**trace_metadata, "correlation_id": corr},
             ))
             try:
-                answer = await direct_answer.start_answer(
-                    binding, history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
-                )
+                if self.schedule_id is not None:
+                    # Nobody watches it stream, and a question at its end must still reach the agent.
+                    whole = await direct_answer.complete_answer(
+                        binding, history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
+                        unattended=True,
+                    )
+                    answer = None if whole is None else whole.as_opening()
+                else:
+                    answer = await direct_answer.start_answer(
+                        binding, history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
+                    )
             finally:
                 reset_trace_context(token)
             if answer is None:
