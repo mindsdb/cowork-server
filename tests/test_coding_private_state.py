@@ -282,19 +282,26 @@ def test_factory_rules_check_every_character_while_macos_has_room(build: bool, c
                 assert _codex_denies(rules, name.with_name(name.name[:index])), index
 
 
-def test_a_build_past_macos_s_room_checks_the_start_and_end_of_random_ids() -> None:
+# 37 is the smallest Build whose rules take the shorter check.
+@pytest.mark.parametrize("count", [37, MAX_PROJECT_RESOURCES])
+def test_a_build_past_macos_s_room_checks_the_start_and_end_of_random_ids(count: int) -> None:
     """The exact rules for 64 Build worktrees need about 90 KB, and macOS takes 64 KB. The names are digests, so
     Cowork makes one that differs from a granted name only after its first 20 characters by a collision alone."""
     home = Path("/Users/someone/.cowork")
-    worktrees = _factory_worktrees(home, build=True, count=MAX_PROJECT_RESOURCES)
+    worktrees = _factory_worktrees(home, build=True, count=count)
     rules = _factory_rules(home, worktrees)
 
     key = worktrees[0].parent
     for index in (*range(20), -2, -1):
         assert _codex_denies(rules, key.with_name(_changed(key.name, index)) / "file"), index
+    # A name that ends in the first 20 characters, or one or two before the end, is denied as well as what it holds.
+    for name in (key, worktrees[0]):
+        for length in (*range(1, 20), len(name.name) - 2, len(name.name) - 1):
+            assert _codex_denies(rules, name.with_name(name.name[:length])), (name.name, length)
     # What the shorter check gives up, and all it gives up: a read. Only the managed worktrees are written.
     for index in range(20, len(key.name) - 2):
         assert not _codex_denies(rules, key.with_name(_changed(key.name, index)) / "file"), index
+        assert not _codex_denies(rules, key.with_name(key.name[:index])), index
     assert "write" not in rules.values()
 
 

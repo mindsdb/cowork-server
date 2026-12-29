@@ -121,8 +121,8 @@ def deny_other_children(folder: Path, names: set[str], *, shorten_ids: bool = Fa
 
     A sibling's name either differs from a granted name at some character, goes on past its end, or ends before it.
     With ``shorten_ids``, a folder of random IDs checks only the first characters and the last two of each. A sibling
-    that differs from a granted ID, or ends, in between can then be read. Cowork makes such a name only by a collision,
-    and nothing here makes it writable.
+    that differs from a granted ID, or ends, in its first characters or its last two is still denied. One that does so
+    in between can be read. Cowork makes such a name only by a collision, and nothing here makes it writable.
     """
     if any(not all(char.isprintable() and char not in '*?[]!"^\\' for char in name) for name in names):
         raise ValueError("Codex cannot safely represent this private workspace path")
@@ -146,8 +146,7 @@ def deny_other_children(folder: Path, names: set[str], *, shorten_ids: bool = Fa
     else:
         shorter = [
             prefix for prefix in prefixes
-            if prefix and prefix not in names and prefix not in {".", ".."}
-            and (not shorten or len(prefix) == longest - 1)
+            if prefix and prefix not in names and prefix not in {".", ".."} and checked(prefix)
         ]
         # macOS matches bytes, so a class can't stand for a character outside ASCII. Name those paths whole.
         patterns += [_literal(prefix) for prefix in shorter if not prefix[-1].isascii()]
