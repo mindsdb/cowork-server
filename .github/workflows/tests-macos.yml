@@ -38,7 +38,7 @@ jobs:
     # check, but a draft can't merge, and marking it ready starts a run.
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -66,7 +66,8 @@ jobs:
           fi
 
       - name: Run the unit tests on macOS
-        timeout-minutes: 55
+        # Most nightly runs take 30 to 50 minutes. The slowest was 99% done at 55.
+        timeout-minutes: 90
         shell: bash
         run: |
           report_dir="$RUNNER_TEMP/macos-unit"
@@ -74,9 +75,11 @@ jobs:
           while IFS= read -r path; do
             selection+=("$path")
           done < "$report_dir/selection.txt"
+          # The runner has three CPUs. With a fourth worker, about three times as
+          # many quick tests stall for seconds, and the run takes about as long.
           # A timed-out case fails and the worker continues. If it cannot handle
           # a signal, dump its stacks and let xdist replace the stuck worker.
-          uv run --locked python -m pytest "${selection[@]}" --ignore=tests/integration -n 4 -v -rs --tb=short \
+          uv run --locked python -m pytest "${selection[@]}" --ignore=tests/integration -n 3 -v -rs --tb=short \
             --timeout=180 --timeout-method=signal \
             -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true \
             -p scripts.pytest_inventory --test-cohort=macos-unit \
