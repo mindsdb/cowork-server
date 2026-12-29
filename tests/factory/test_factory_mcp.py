@@ -57,6 +57,7 @@ from cowork.server import create_app
 from cowork.services.connectors.connections import ConnectionsService
 from tests._launch_handoff import TOKEN
 from tests.factory.test_coordinator import _row, _set_state
+from tests.support.waits import HANG_SECONDS
 
 
 #: Every agent's tools, but the coordinator has none of NOT_THE_COORDINATORS
@@ -754,7 +755,7 @@ async def test_library_window_lists_filters_and_reads_database_head(
     assert (await library_call(mcp, writer, "library_read", address=page_id))["markdown"] == "v2"
     _sign_in_the_window(monkeypatch=monkeypatch, scope=scope)
     url = "/api/v1/factory/library/pages"
-    async with loopback_server(create_app()) as base_url, httpx.AsyncClient(base_url=base_url, trust_env=False) as window:
+    async with loopback_server(create_app()) as base_url, httpx.AsyncClient(base_url=base_url, trust_env=False, timeout=HANG_SECONDS) as window:
         assert (await window.get(url)).status_code == 401
         window.headers["Authorization"] = f"Bearer {TOKEN}"
         async def pages(**filters):
@@ -886,7 +887,7 @@ async def test_library_window_reads_each_version_and_404s_the_rest(
     assert raced["concurrent_with"] == 2
     _sign_in_the_window(monkeypatch=monkeypatch, scope=scope)
     url = f"/api/v1/factory/library/pages/{page_id}/versions"
-    async with loopback_server(create_app()) as base_url, httpx.AsyncClient(base_url=base_url, trust_env=False) as window:
+    async with loopback_server(create_app()) as base_url, httpx.AsyncClient(base_url=base_url, trust_env=False, timeout=HANG_SECONDS) as window:
         assert (await window.get(f"{url}/2")).status_code == 401
         window.headers["Authorization"] = f"Bearer {TOKEN}"
         bodies = {}
@@ -921,7 +922,7 @@ async def test_library_window_open_keeps_an_outside_edit_and_serves_it(
     _sign_in_the_window(monkeypatch=monkeypatch, scope=scope)
     url = f"/api/v1/factory/library/pages/{page_id}"
     async with loopback_server(create_app()) as base_url, httpx.AsyncClient(
-        base_url=base_url, trust_env=False, headers={"Authorization": f"Bearer {TOKEN}"},
+        base_url=base_url, trust_env=False, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=HANG_SECONDS,
     ) as window:
         opened = await window.get(url)
         assert opened.status_code == 200
