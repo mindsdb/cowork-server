@@ -44,6 +44,7 @@ from cowork.docs.changelog import State, get_changelog
 from cowork.docs.history import LIST_LIMIT, LIST_MAX, list_versions, read_version, restore_change
 from cowork.docs.hub import NUDGE, conv_topic, doc_topic, hub
 from cowork.docs.images import MAX_IMAGE_BYTES, store_image
+from cowork.docs.listing import record_new_doc
 from cowork.docs.live.tokens import TOKEN_TTL_S, LiveClaims, get_token_store
 from cowork.docs.model import MAX_BLOCKS_PER_TAB, DocError
 from cowork.docs.ops import MAX_OPS
@@ -176,6 +177,11 @@ async def create_blank_doc(body: _CreateBody, scope: TenantScope = Depends(get_t
     await run_db(
         lambda unit: record_artifact_owner(unit, source.project_id, made.slug, scope.user_id, action="create"),
         scope=scope,
+    )
+    await run_efs(
+        partial(record_new_doc, scope=scope, project_id=_project_id(source), artifacts_base=Path(source.base),
+                slug=made.slug),
+        scope=scope, deadline=False,
     )
     # After the owner is recorded: the publish resolves the owner to key it.
     republish.schedule(made.folder, scope=scope,

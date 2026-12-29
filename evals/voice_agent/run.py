@@ -1,7 +1,7 @@
 """Run the voice agent eval (ENG-5770) against a MindsHub decisions endpoint.
 
-Each case is asked by its purpose (``voice_intent`` or ``voice_step``) the
-way POST /decide asks it: the server's tools for that purpose built from the
+Each case is asked by its purpose (``voice_step`` or ``voice_route``) the
+way the server asks it: the server's tools for that purpose built from the
 case's state (``voice_tools.tools_for``), the purpose's threshold, and the
 production router (``tool_router.route``), one decisions call per case, with
 no LLM fill: free-text arguments are left unanswered and aren't graded. Prints a table per set and model, and writes the full results
@@ -11,7 +11,7 @@ Usage (from cowork-server/):
 
     MINDS_API_KEY=... uv run python -m evals.voice_agent.run
     MINDS_API_KEY=... MINDS_URL=$MINDSHUB_API_URL \\
-        uv run python -m evals.voice_agent.run --set intent --models jev-latest,jev-preview --repeat 2 \\
+        uv run python -m evals.voice_agent.run --set route --models jev-latest,jev-preview --repeat 2 \\
         --out /tmp/voice_eval.json --record
 
 ``--provider liquid`` (eval only, until d1 is served through MindsHub) sends
@@ -54,7 +54,7 @@ LIQUID_URL = "https://api.liquid.ai/decisions/v1/systemone"
 HELD_OUT = 0.3
 #: The accuracy at threshold each set aims for (ARCHITECTURE.md, Eval).
 #: Route: no wrong pick on dev, since a pick acts without the LLM.
-TARGET_ACCURACY = {"intent": 0.95, "steps": 0.90, "route": 1.0}
+TARGET_ACCURACY = {"steps": 0.90, "route": 1.0}
 RESULTS = Path(__file__).parent / "RESULTS.md"
 
 
@@ -214,7 +214,7 @@ async def run_set(name, cases, *, target, model, timeout, concurrency, repeat, f
     steps = name == "steps"
     dev = [o for o in outcomes if not held_out(o.case_id)]
     test = [o for o in outcomes if held_out(o.case_id)]
-    tuned = metrics.best_threshold(dev, SWEEP, accuracy=TARGET_ACCURACY[name if name in TARGET_ACCURACY else "route" if name.startswith("route") else "intent"])
+    tuned = metrics.best_threshold(dev, SWEEP, accuracy=TARGET_ACCURACY["steps" if name == "steps" else "route"])
     return {
         "set": name, "model": model,
         "summary": metrics.summarize(outcomes, threshold=threshold, steps=steps),
@@ -289,7 +289,7 @@ def _row(r: dict, slice_: str, s: dict) -> str:
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--set", choices=("intent", "steps", "route", "all"), default="all")
+    parser.add_argument("--set", choices=("steps", "route", "all"), default="all")
     parser.add_argument("--models", default="jev-latest", help="comma-separated decisions models")
     parser.add_argument("--provider", choices=("mindshub", "liquid"), default="mindshub",
                         help="liquid: straight to Liquid with LIQUID_API_KEY (eval only)")
@@ -297,7 +297,6 @@ async def main() -> None:
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=5.0)
     parser.add_argument("--route-file", help="another route set, e.g. datasets/route_fresh.jsonl (never tuned on)")
-    parser.add_argument("--intent-file", help="another intent set, e.g. datasets/intent_fresh.jsonl (never tuned on)")
     parser.add_argument("--frames", help="steps: a directory of frames (<episode>/<n>.jpg); a step below the "
                         "model's threshold, or with no controls, is re-asked with its frame, as production does")
     parser.add_argument("--frame-first", action="store_true",
@@ -314,9 +313,6 @@ async def main() -> None:
 
     target, url = target_for(args.provider, args.env_file)
     sets = []
-    if args.set in ("intent", "all"):
-        path = Path(args.intent_file) if args.intent_file else None
-        sets.append((path.stem if path else "intent", datasets.load_intents(path)))
     if args.set in ("route", "all"):
         route_path = Path(args.route_file) if args.route_file else None
         sets.append((route_path.stem if route_path else "route", datasets.load_routes(route_path)))
