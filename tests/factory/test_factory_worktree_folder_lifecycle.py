@@ -26,24 +26,50 @@ from tests.factory.test_worktrees import git, make_repository, worktree_list
 reader_api = test_worktrees.api
 
 
-@pytest.fixture(autouse=True)
-def _report_threads_and_descriptors():
-    """Diagnostic only: pytest shows this output when a test fails."""
-    def report(when: str) -> None:
-        names = sorted(f"{t.name}:{getattr(getattr(t, '_target', None), '__qualname__', None)}" for t in threading.enumerate())
-        print(f"[{when}] threads: {names}")
-        if os.path.isdir("/proc/self/fd"):
-            links = []
-            for fd in sorted(os.listdir("/proc/self/fd"), key=int):
+_SIGHTINGS: list[str] = []
+_WATCHED: list[Path] = []
+
+
+def _watch_ancestors() -> None:
+    """Diagnostic only: note each time a .git appears in a folder above this worker's temp root."""
+    import time
+
+    seen: set[Path] = set()
+    while True:
+        for folder in list(_WATCHED):
+            entry = folder / ".git"
+            present = os.path.lexists(entry)
+            if present and entry not in seen:
+                seen.add(entry)
                 try:
-                    links.append(f"{fd}->{os.readlink(f'/proc/self/fd/{fd}')}")
+                    inside = sorted(os.listdir(entry))[:30] if entry.is_dir() else entry.read_text()[:300]
+                except OSError as exc:
+                    inside = repr(exc)
+                try:
+                    beside = sorted(os.listdir(folder))[:60]
+                except OSError as exc:
+                    beside = repr(exc)
+                config = ""
+                try:
+                    config = (entry / "config").read_text()[:400] if entry.is_dir() else ""
                 except OSError:
                     pass
-            print(f"[{when}] fds: {links}")
+                _SIGHTINGS.append(f"{time.time():.3f} {entry} inside={inside} config={config!r} beside={beside}")
+            elif not present and entry in seen:
+                seen.discard(entry)
+                _SIGHTINGS.append(f"{time.time():.3f} {entry} gone")
+        time.sleep(0.005)
 
-    report("setup")
+
+@pytest.fixture(autouse=True)
+def _report_git_above_the_temp_root(tmp_path):
+    """Diagnostic only: pytest shows this output when a test fails."""
+    if not _WATCHED:
+        _WATCHED.extend(tmp_path.parents)
+        threading.Thread(target=_watch_ancestors, name="diagnostic-git-watch", daemon=True).start()
+    print(f"[setup] watching {[str(p) for p in _WATCHED]}; sightings so far: {_SIGHTINGS}")
     yield
-    report("teardown")
+    print(f"[teardown] sightings: {_SIGHTINGS}")
 writer_api = test_start_box.api
 body = test_start_box.body
 
