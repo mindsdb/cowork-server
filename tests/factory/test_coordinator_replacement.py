@@ -100,12 +100,13 @@ async def accepted_replacement(client, store, *, codex=False):
     await record(events.TurnEnded(**scope, data=events.TurnEndedData(turn_index=2, reason="stop")))
     assert (await panel(client, store))["lifecycle"]["stage"] == "starting"
     starting, = [ask for ask in read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
-                 if ask.kind == "coordinator_replace"]
+                 if ask.ask_id == card["ask_id"]]
     assert (starting.coordinator_writing, starting.coordinator_starting, starting.replace_hold) == (False, True, None)
     listed = await client.get(FACTORY_COORDINATOR_REPLACEMENTS_PATH, headers=BEARER)
     assert listed.status_code == 200, listed.text
-    ready, = listed.json()["replacements"]
-    assert (ready["ask_id"], ready["session_id"], ready["project_id"]) == (card["ask_id"], old_id, store.project_id)
+    # The list holds the owner's Replaces in every project, so pick this one's.
+    ready, = [row for row in listed.json()["replacements"] if row["ask_id"] == card["ask_id"]]
+    assert (ready["session_id"], ready["project_id"]) == (old_id, store.project_id)
     shown = await preview(client=client, session_id=old_id)
     assert shown.status_code == 200, shown.text
     body = {"revision": shown.json()["revision"], "replacement_ask_id": card["ask_id"], "target_session_id": old_id,

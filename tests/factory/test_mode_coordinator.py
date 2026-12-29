@@ -10,7 +10,7 @@ from cowork.factory.models import AskRow
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_codex_tab import codex_check
 from tests.factory.test_coordinator import _start
-from tests.factory.test_coordinator_replacement import post_review, reviewed_replacement, window  # noqa: F401
+from tests.factory.test_coordinator_replacement import post_review, accepted_replacement, window  # noqa: F401
 from tests.factory.test_launch_go import START_HEADERS, check, store  # noqa: F401
 
 
@@ -24,7 +24,7 @@ async def test_a_coordinators_replacement_takes_manuals_permission_whatever_the_
     recorded holds them. The replacement's go copies that pick, and the go check still launches the replacement in
     ``default`` with Ask in the Inbox and keeps that pick on its go, which its relaunches and the next replacement
     read."""
-    body = await reviewed_replacement(window, store)
+    body = await accepted_replacement(window, store)
     previous = launch_go_of(store.db_uri, body["target_session_id"])
     held = GoPick.model_validate({**previous.go_pick, "permission_mode": None, "ask_first": False})
     with write_transaction(db_uri=store.db_uri) as db:
@@ -47,7 +47,7 @@ async def test_a_coordinators_replacement_takes_manuals_permission_whatever_the_
 async def test_a_codex_coordinators_replacement_starts_with_ask_in_the_inbox(window, store):  # noqa: F811
     """The replaced coordinator's go holds Ask in the Inbox off, as a go an older build recorded can. The replacement's
     go sets it when it copies that pick."""
-    body = await reviewed_replacement(window, store, codex=True)
+    body = await accepted_replacement(window, store, codex=True)
     previous = launch_go_of(store.db_uri, body["target_session_id"])
     held = GoPick.model_validate({**previous.go_pick, "ask_first": False})
     with write_transaction(db_uri=store.db_uri) as db:
