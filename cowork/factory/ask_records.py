@@ -933,6 +933,8 @@ AutoStartHold = Literal["kind_own_login", "kind_anton_outside_mindshub"]
 class OpenAsk(Ask):
     #: A replacement waiting for the incumbent's handoff has no action for the user yet.
     coordinator_writing: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: An accepted Replace whose note is written and whose successor desktop main starts: no action for the user.
+    coordinator_starting: bool = Field(default=False, exclude_if=lambda value: not value)
     #: An accepted Replace whose successor's start desktop main held, and why, for the Inbox row.
     replace_hold: ReplaceHold | None = Field(default=None, exclude_if=lambda value: value is None)
     rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)

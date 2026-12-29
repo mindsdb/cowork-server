@@ -99,6 +99,9 @@ async def accepted_replacement(client, store, *, codex=False):
                             markdown=NOTE)
     await record(events.TurnEnded(**scope, data=events.TurnEndedData(turn_index=2, reason="stop")))
     assert (await panel(client, store))["lifecycle"]["stage"] == "starting"
+    starting, = [ask for ask in read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
+                 if ask.kind == "coordinator_replace"]
+    assert (starting.coordinator_writing, starting.coordinator_starting, starting.replace_hold) == (False, True, None)
     listed = await client.get(FACTORY_COORDINATOR_REPLACEMENTS_PATH, headers=BEARER)
     assert listed.status_code == 200, listed.text
     ready, = listed.json()["replacements"]
@@ -435,7 +438,7 @@ async def test_a_held_start_shows_why_and_starts_again_only_on_its_own_answer(wi
     assert (held["stage"], held["hold"]) == ("held", {"code": "checks", "go": None, "checks": [warning]})
     # The Inbox row reads the same hold from the snapshot's open ask.
     row, = [ask for ask in read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks if ask.ask_id == held["ask_id"]]
-    assert row.model_dump(mode="json")["replace_hold"] == held["hold"] and not row.coordinator_writing
+    assert row.model_dump(mode="json")["replace_hold"] == held["hold"] and not (row.coordinator_writing or row.coordinator_starting)
     assert (await window.get(FACTORY_COORDINATOR_REPLACEMENTS_PATH, headers=BEARER)).json()["replacements"] == []
     # A second report keeps the first reason, and Retry can't skip a warning nobody accepted.
     assert (await hold(code="spawn_failed")).status_code == 204

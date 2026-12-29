@@ -568,18 +568,17 @@ def _open_asks(
         kept = row.kept
         if kept is not None and row.ask_id in send_holds:
             kept = {**kept, "send_hold": send_holds[row.ask_id]}
+        accepted_replace = row.kind == "coordinator_replace" and row.sent_at is not None
+        written = accepted_replace and reviewing_replacement(
+            session=session, owner=row.user_id, project_id=row.project_id, session_id=row.session_id, ask_id=row.ask_id,
+        )
+        replace_hold = ReplaceStart.model_validate(row.replace_start).hold if accepted_replace and row.replace_start else None
         result.append(OpenAsk(
             **(row.model_dump() | {"proposal": proposal, "handoff": handoff, "kept": kept}),
             terminal_reason=terminal_reason(row=row), agent_name=name,
-            coordinator_writing=(
-                row.kind == "coordinator_replace" and row.sent_at is not None and not reviewing_replacement(
-                    session=session, owner=row.user_id, project_id=row.project_id, session_id=row.session_id, ask_id=row.ask_id,
-                )
-            ),
-            replace_hold=(
-                ReplaceStart.model_validate(row.replace_start).hold
-                if row.kind == "coordinator_replace" and row.replace_start else None
-            ),
+            coordinator_writing=accepted_replace and not written,
+            coordinator_starting=written and replace_hold is None,
+            replace_hold=replace_hold,
             rule_publication_pending=save_pending(row=row), queue_blocked=queue_blocked,
             queue_blocked_by=queue_blocked_by, repeatedly_asking=agent in fold_deadlines,
             repeatedly_asking_until=fold_deadlines.get(agent),
