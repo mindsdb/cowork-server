@@ -113,6 +113,11 @@ SIGN_OFF_STOP_TEXT = ('After your checks, call `step_done` with agent_step "sign
 #: next agent: the Sign off line starts the turn that pushes through the tool, and the hand-off comes after.
 AFTER_DRAFT_PR_SIGN_OFF_TEXT = f"{_LINE_STARTS_NEXT_TURN}. Only after Sign off, {DRAFT_PR_CALL} Then "
 
+#: What Review does about the PR's open threads. The fix plan's approval and an Allow once on a push cover no reply.
+REVIEW_THREADS_TEXT = ("Before the sign-off, and once any fix it names is pushed, reply to an open PR thread or resolve "
+                       "it only with the person's approval through the GitHub tool's own Reaches other people ask, one "
+                       "ask for each. Keep it pending if declined or unavailable.")
+
 #: Each work-item agent's stops and hand-off. Every step id is one the sidecar's step table holds.
 AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
     "start_work": AgentFrame(
@@ -129,7 +134,7 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
         hand_off_carries="the exact reproduction for Review to repeat",
     ),
     "review": AgentFrame(
-        stops=(_plan_stop("review", "Fix plan approval"), _SIGN_OFF, Stop(step="ask_for_reviews", name="Ask for reviews")),
+        stops=(_plan_stop("review", "Fix plan approval"), _SIGN_OFF),
         hand_off_carries="what the fixes and checks found",
     ),
     "pr_review": AgentFrame(
@@ -288,10 +293,6 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
                "existing Linear source. When you run again and `work_item_get` already shows your sign_off answered "
                "with decision sign_off, submit no new draft: report this step and create the ticket from its "
                "signed_draft.")
-    elif stop.step == "ask_for_reviews":
-        how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
-               "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "
-               "Present the message to reviewers as a Reaches other people ask, and respect Not now.")
     elif stop.step == "post":
         how = "After Sign off, post only the approved comments, each through its tool's own ask."
     else:
@@ -430,8 +431,10 @@ def agent_frame(
                 lines.append(_skill_stops_text(skill_stops))
         else:
             lines.append("You have no stops.")
-        if flow_agent == "review" and DRAFT_PR_TOOL in served:
-            lines.append(f"At Push fixes, after the fix plan approval and before the sign-off, {DRAFT_PR_CALL}")
+        if flow_agent == "review":
+            if DRAFT_PR_TOOL in served:
+                lines.append(f"At Push fixes, after the fix plan approval and before the sign-off, {DRAFT_PR_CALL}")
+            lines.append(REVIEW_THREADS_TEXT)
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     if flow_agent == "start_work":
         lines.append("Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page.")

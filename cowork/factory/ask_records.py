@@ -293,7 +293,7 @@ class SuggestedPicks(BaseModel):
 SentBack = Literal["starts", "waits"]
 
 #: The agent's own work that a Sign off leads to when it opens no next agent (``SignOffThen.goes_on``): its draft PR
-#: requests, Plan's Linear ticket, or the agent's own next step, such as Review's Ask for reviews. Mirrored in
+#: requests, Plan's Linear ticket, or the agent's own next step, such as PR review's Post or Review's closing note. Mirrored in
 #: cowork's ``src/renderer/cowork/factory/asks/types.ts``.
 SignOffGoesOn = Literal["draft_pr", "linear_ticket", "own_work"]
 

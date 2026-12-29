@@ -17,12 +17,12 @@ if TYPE_CHECKING:
 DEFAULT_STEP_IDS: dict[FlowAgent, tuple[str, ...]] = {
     "start_work": ("draft", "ticket_draft", "sign_off", "create_ticket"),
     "build": ("plan", "code", "sign_off"),
-    "review": ("fix_plan", "push_fixes", "sign_off", "ask_for_reviews"),
+    "review": ("fix_plan", "push_fixes", "sign_off"),
     "debug": ("reproduce", "find_cause", "plan_fix", "fix", "sign_off"),
     "pr_review": ("read_ask", "review", "reconcile", "draft_comments", "sign_off", "post"),
     "answer": ("answer",),
 }
-FACTORY_STOPS = frozenset({"plan", "fix_plan", "plan_fix", "sign_off", "create_ticket", "ask_for_reviews", "post"})
+FACTORY_STOPS = frozenset({"plan", "fix_plan", "plan_fix", "sign_off", "create_ticket", "post"})
 CUSTOMIZABLE_STAGES: frozenset[FlowAgent] = frozenset({"start_work", "build", "review"})
 #: The metadata key of a stage skill's own declaration, and the keys a kind of work's skill declares the steps of its
 #: stages under. A kind's key replaces the stage skill's declaration for that kind alone.
@@ -32,8 +32,9 @@ KIND_STEP_KEYS: dict[FlowAgent, str] = {
 }
 # The ids a skill can't give its own step. An id of a Factory stop stays reserved even where the stop belongs to an
 # agent that takes no declaration, such as ``post``. A step shown under that id then always means the gate that
-# Factory enforces, never a skill's own step.
-_RESERVED = FACTORY_STOPS | {"picks", "draft_pr", "pr_create_draft", "verify"} | {
+# Factory enforces, never a skill's own step. ``picks`` and ``ask_for_reviews`` are ids of steps Factory no longer has:
+# a saved declaration can still name one, and so can the steps an older launch pinned.
+_RESERVED = FACTORY_STOPS | {"picks", "ask_for_reviews", "draft_pr", "pr_create_draft", "verify"} | {
     step for stage in CUSTOMIZABLE_STAGES for step in DEFAULT_STEP_IDS[stage]
 }
 _ID = re.compile(r"[a-z][a-z0-9_-]{0,47}")

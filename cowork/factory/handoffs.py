@@ -174,9 +174,9 @@ AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
     agent: frozenset(ids) for agent, ids in DEFAULT_STEP_IDS.items()
 }
 
-#: The last step of each agent that can end its kind's flow. Its closing note moves the work item's step there
-#: (``finish_final_handoff``), since a weaker model can skip the step report before it.
-LAST_STEPS: dict[FlowAgent, str] = {"review": "ask_for_reviews", "pr_review": "post", "answer": "answer"}
+#: The agents that can end their kind's flow. The closing note of one moves the work item's step to the last of its
+#: session's steps (``finish_final_handoff``), since a weaker model can skip the step report before it.
+FLOW_ENDING_AGENTS: frozenset[FlowAgent] = frozenset({"review", "pr_review", "answer"})
 
 
 @dataclass(frozen=True)
@@ -1263,15 +1263,17 @@ def finish_final_handoff(*, session: Session, item: WorkItem, row: AskRow) -> Wo
     No agent follows, so nothing is left to answer: the note closes as ``withdrawn`` with ``FINAL_HANDOFF_WITHDRAWAL``
     and stays in History, so the work item leaves Needs you. Every reader of a final hand-off reads it whatever its
     state (``hand_off_due_after_sign_off``, ``carried_start_draft``, and the window's ``externalWriteDue``). The step
-    moves to the agent's last step (``LAST_STEPS``) when the agent has no Sign-off step or its newest sign-off was
-    answered Sign off, so a Review that skipped its Ask for reviews report no longer reads Sign-off."""
+    moves to the last of the session's own steps when the agent has no Sign-off step or its newest sign-off was
+    answered Sign off, so a PR review that skipped its Post report no longer reads Sign-off."""
     finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
     handoff = Handoff.model_validate(row.handoff)
     assert row.session_id is not None
     record_document_handoff(session=session, item=item, stage=handoff.flow_agent, session_id=row.session_id,
                             summary=row.summary)
-    last = LAST_STEPS.get(handoff.flow_agent)
-    if last is None or item.agent_step == last or item.flow_step != handoff.flow_agent:
+    if handoff.flow_agent not in FLOW_ENDING_AGENTS or item.flow_step != handoff.flow_agent:
+        return item
+    last = skill_stops.stage_steps(db=session, item=item, session_id=row.session_id)[-1].id
+    if item.agent_step == last:
         return item
     if handoff.flow_agent in _SIGN_OFF_AGENTS:
         assert row.session_id is not None
@@ -1820,7 +1822,7 @@ def _hands_off_in_chat(*, item: WorkItem, harness: Harness) -> bool:
     (``launch_frame.signs_off_in_chat``): an Anton agent that ends its work item's flow."""
     from cowork.factory.launch_frame import signs_off_in_chat
 
-    return (harness == "anton" and item.flow_step in LAST_STEPS
+    return (harness == "anton" and item.flow_step in FLOW_ENDING_AGENTS
             and signs_off_in_chat(item=item, flow_agent=item.flow_step, harness=harness))
 
 
@@ -1842,8 +1844,9 @@ def close_chat_handoff(*, session: Session, item: WorkItem, subject_session_id: 
     record_document_handoff(session=session, item=item, stage=item.flow_step, session_id=subject_session_id,
                             summary=row.summary)
     finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
-    if item.agent_step != LAST_STEPS[item.flow_step]:
-        report_agent_step(session=session, item=item, agent_step=LAST_STEPS[item.flow_step])
+    last = skill_stops.stage_steps(db=session, item=item, session_id=subject_session_id)[-1].id
+    if item.agent_step != last:
+        report_agent_step(session=session, item=item, agent_step=last)
 
 
 def end_leaves_answer(*, session: Session, item: WorkItem, session_id: str, flow_agent: FlowAgent, harness: Harness) -> bool:

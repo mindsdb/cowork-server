@@ -47,7 +47,7 @@ def test_role_and_kind_keep_their_conditional_steps():
 @pytest.mark.parametrize("kind", KINDS)
 def test_an_anchor_places_a_stop_the_same_way_on_a_kind_without_that_step(kind):
     verify = ["verify"] if kind == "debug" else []
-    rest = ["push_fixes", "sign_off", "ask_for_reviews"]
+    rest = ["push_fixes", "sign_off"]
     for declaration, expected in [
         ("scope: Confirm scope (stop), verify", ["scope", *verify, "fix_plan", *rest]),
         ("verify, scope: Confirm scope (stop)", [*verify, "scope", "fix_plan", *rest]),
