@@ -21,8 +21,9 @@ MERMAID_INTEGRITY = "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Q
 
 # Mermaid's settings; `secure` is Mermaid's own list, then what an `init` in the
 # source could restyle, then a number Mermaid loops up to while it draws. The
-# list holds at every depth, so inside `themeVariables` too. `gantt` is sized for the doc's column: at Mermaid's own
-# settings its text is too small there, and its dates run into each other.
+# list holds at every depth, so inside `themeVariables` too. `gantt` is sized for
+# the doc's column: at Mermaid's own settings its text is too small there, and its
+# dates run into each other.
 CONFIG: dict[str, Any] = {
     "startOnLoad": False,
     "securityLevel": "strict",
@@ -243,6 +244,12 @@ code=fetch(SRC,{integrity:INTEGRITY,mode:'cors',credentials:'omit'})
 draw();night.addEventListener('change',draw)}
 if(d.readyState==='complete')load();else addEventListener('load',load);
 })()</script>"""
-for _name, _value in (("CONFIG", CONFIG), ("TOKENS", THEME_TOKENS), ("NAMES", COLOR_NAMES), ("FRAME", FRAME_HTML), ("SRC", MERMAID_URL),
-                      ("INTEGRITY", MERMAID_INTEGRITY)):
+for _name, _value in (
+    ("CONFIG", CONFIG),
+    ("TOKENS", THEME_TOKENS),
+    ("NAMES", COLOR_NAMES),
+    ("FRAME", FRAME_HTML),
+    ("SRC", MERMAID_URL),
+    ("INTEGRITY", MERMAID_INTEGRITY),
+):
     DIAGRAM_JS = DIAGRAM_JS.replace(f"__{_name}__", js_string(_value))

@@ -14,8 +14,8 @@ from cowork.docs.theme import BUILTIN_THEMES
 
 from tests.test_docs_page_typography import _parse
 
-# PAGE_CSS's palettes as they were written by hand before PAGE_PALETTES
-# generated them.
+# PAGE_CSS's palettes, written out by hand to check what PAGE_PALETTES
+# generates.
 _LIGHT_AS_WRITTEN = (
     "color-scheme:light dark;--bg:#fafafa;--surface:#fff;--surface-2:#f4f4f4;--line:#e4e4e1;--ink:#0e0f10;"
     "--ink-2:#3a3d40;--ink-3:#6b6f73;--accent:#1f9cb0;--accent-ink:#115562;--gray-bg:#eeeff0;--gray:#4a4f55;"

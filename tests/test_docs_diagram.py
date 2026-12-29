@@ -276,6 +276,11 @@ def test_the_agent_is_told_how_to_colour_a_diagram():
         assert form in section
     # Unquoted, a hex colour is a YAML comment.
     assert 'pie1: "#2F6BFF"' in section and not re.search(r"pie1: #", section)
+    # These change the fill alone, and the text on it stops being readable.
+    assert not any(key in section for key in ("mainBkg", "nodeBorder", "stateBkg"))
+    for form in ("`classDef default fill:#0B3D91,stroke:#0B3D91,color:#FFFFFF`", "`class Draft,Done own`",
+                 "`actorTextColor`", "`noteTextColor`"):
+        assert form in section
     assert "front matter, HTML" not in DOC_SKILL_MD
 
 
@@ -436,7 +441,9 @@ def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
 
 
 # Sources drawn in one page, in light and then in dark; the check answers with
-# each picture's SVG and every request that left the page.
+# each picture's SVG and every request that left the page. A sequence diagram
+# colours its boxes from its style sheet, so its SVG is also opened on its own
+# and asked what the elements show.
 _COLOUR_CHECK = r"""
 const fs = require('fs');
 const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
@@ -450,7 +457,8 @@ const [page_file, csp] = process.argv.slice(1);
     await page.route('https://outside.test/**', (r) => { outside.push(r.request().url()); return r.abort(); });
     await page.route('https://doc.test/**', (r) => r.fulfill({
       headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp }, body: fs.readFileSync(page_file) }));
-    out[name] = { outside };
+    out[name] = { outside, sequence: {} };
+    const alone = await browser.newPage();
     for (const scheme of ['light', 'dark']) {
       await page.emulateMedia({ colorScheme: scheme });
       await page.goto('https://doc.test/doc.html');
@@ -460,6 +468,9 @@ const [page_file, csp] = process.argv.slice(1);
         const img = f.querySelector('img');
         return [f.id.slice(4), img && decodeURIComponent(img.src.slice(img.src.indexOf(',') + 1))];
       })));
+      await alone.setContent(out[name][scheme].b_all_sequence || '');
+      out[name].sequence[scheme] = await alone.evaluate(() => ['rect.actor-top', 'text.actor tspan', 'rect.note', 'text.noteText']
+        .map((s) => { const el = document.querySelector(s); return el && getComputedStyle(el).fill; }));
     }
     await browser.close();
   }
@@ -483,8 +494,27 @@ def _front_matter(variables: str, body: str) -> str:
     return f"---\nconfig:\n  themeVariables:\n    {variables}\n---\n{body}"
 
 
+# The skill's forms for every box at once. No diagram has these colours of its own.
+_FILL, _INK = "#0B3D91", "#FFEEDD"
+_NOTE_FILL, _NOTE_INK = "#4A1D6B", "#DDFFEE"
+_DEFAULT = f"\n  classDef default fill:{_FILL},stroke:{_FILL},color:{_INK}"
+_OWN = f"\n  classDef own fill:{_FILL},stroke:{_FILL},color:{_INK}"
+_EVERY_BOX = {
+    "all_flow": "flowchart LR\n  A[Paid] --> B[Ship]" + _DEFAULT,
+    "all_class": "classDiagram\n  class A\n  A <|-- B" + _DEFAULT,
+    "all_er": "erDiagram\n  ORDER ||--o{ ITEM : has" + _DEFAULT,
+    "all_requirement": "requirementDiagram\n  requirement r1 {\n    id: 1\n    text: Fast\n  }" + _DEFAULT,
+    # A block diagram ignores `classDef default`.
+    "all_block": "block-beta\n  A B" + _OWN + "\n  class A,B own",
+    "all_state": "stateDiagram-v2\n  Draft --> Done" + _OWN + "\n  class Draft,Done own",
+    "all_sequence": _front_matter(
+        f'actorBkg: "{_FILL}"\n    actorBorder: "{_FILL}"\n    actorTextColor: "{_INK}"\n'
+        f'    noteBkgColor: "{_NOTE_FILL}"\n    noteTextColor: "{_NOTE_INK}"',
+        "sequenceDiagram\n  A->>B: Hello\n  Note over A,B: Later"),
+}
 _COLOURED = {
     **_NAMED,
+    **_EVERY_BOX,
     "pie": _PIE,
     "pie_own": _front_matter('pie1: "#2F6BFF"\n    pie2: "#FF8A3D"', _PIE),
     "xychart_own": _front_matter('xyChart:\n      plotColorPalette: "#2F6BFF, #FF8A3D"',
@@ -498,6 +528,10 @@ _COLOURED = {
     # Mermaid would loop up to this number: a frozen tab.
     "runaway": _front_matter("THEME_COLOR_LIMIT: 1000000", "gitGraph\n  commit"),
 }
+
+
+def _rgb(colour: str) -> str:
+    return f"rgb({', '.join(str(byte) for byte in bytes.fromhex(colour[1:]))})"
 
 
 def test_colours_are_drawn_in_light_and_dark(tmp_path):
@@ -522,6 +556,14 @@ def test_colours_are_drawn_in_light_and_dark(tmp_path):
             assert len(set(slices)) == 3, (browser, scheme, slices)
             for name in ("pie_own", "xychart_own", "mindmap_own"):
                 assert "#2f6bff" in drawn[name] and "#ff8a3d" in drawn[name], (browser, scheme, name)
+            for name in _EVERY_BOX.keys() - {"all_sequence"}:
+                # A style sheet can name a colour that no element takes.
+                elements = re.sub(r"(?s)<style.*?</style>", "", drawn[name])
+                missing = [c for c in (_FILL, _INK) if c.lower() not in elements]
+                assert not missing, (browser, scheme, name, missing)
+            assert seen["sequence"][scheme] == [_rgb(c) for c in (_FILL, _INK, _NOTE_FILL, _NOTE_INK)], (browser, scheme)
             assert "#bfe8cc" in drawn["exact"], (browser, scheme)
             assert "#2f6bff" in drawn["own_class"] and fill not in drawn["own_class"], (browser, scheme)
             assert len(drawn["runaway"]) < 100_000, (browser, scheme)
+            # The address got into the drawing, so nothing fetching it means something.
+            assert "outside.test" in drawn["address"], (browser, scheme)

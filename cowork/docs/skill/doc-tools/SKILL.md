@@ -52,7 +52,8 @@ Doc Markdown, used in `create_doc`, `insert` and `replace`:
       ```
 
     - Its keys: pie `pie1`, `pie2`… in the order of the rows, not by size; timeline `cScale0`, `cScale1`…, one for each section, or for each period when it has no sections; mindmap `git0` for the root and `cScale1`… for its branches; git graph `git0`…; journey `fillType0`…, one for each section; gantt `taskBkgColor`, `activeTaskBkgColor`, `doneTaskBkgColor`, `critBkgColor`. An xychart's key is nested: `xyChart:`, then under it `plotColorPalette: "#2F6BFF, #FF8A3D"`.
-    - `primaryColor` does nothing. For every box at once: `mainBkg` and `nodeBorder` in a flowchart, class or ER diagram, `stateBkg` in a state diagram, `actorBkg` and `actorBorder` in a sequence diagram (`noteBkgColor` for its notes).
+    - Text keeps the page's colour unless you set it. With a very dark or very light colour set the text's too: `pieSectionTextColor`, `cScaleLabel0`…, `gitBranchLabel0`…, `taskTextColor`.
+    - `primaryColor` does nothing. For every box at once, in a flowchart, class, ER or requirement diagram: the line `classDef default fill:#0B3D91,stroke:#0B3D91,color:#FFFFFF`. In a state or block diagram: `classDef own fill:#0B3D91,stroke:#0B3D91,color:#FFFFFF`, then `class Draft,Done own` with every box's name. In a sequence diagram, in front matter: `actorBkg`, `actorBorder` and `actorTextColor`; for its notes `noteBkgColor` and `noteTextColor`.
   - Leave out `theme`, `themeCSS`, `look`, fonts, HTML, `click` and image shapes.
   - You can't see whether it drew. Keep the syntax simple, and fix it if the user says it doesn't show.
 - Headline numbers are a fenced `metrics` block holding a JSON list (up to 8 tiles): `[{"label":"ARR","value":"$4.2M","delta":"+12% QoQ","tone":"good"}]`. `tone` is `good` or `bad` and colours the delta. Leave it out for a neutral delta.
