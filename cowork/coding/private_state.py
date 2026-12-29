@@ -13,16 +13,33 @@ import os
 import re
 import sys
 from collections.abc import Iterable
-from itertools import batched
 from pathlib import Path
 
 from cowork.common.paths import cowork_data_by_prefix, cowork_data_locations, cowork_home, shared_cowork_home
 
 
-# Preserve the original deny patterns for projects at or below the former repository limit.
-_LEGACY_PROJECT_SIZE = 24
-# Leave room for the absolute path and anchors in each macOS sandbox regex.
-_CACHE_ALTERNATIVES_BUDGET = 512
+# The limits below are macOS's own. None is documented, and each was measured with sandbox-exec on macOS 27.3.
+# Past any of them the sandbox doesn't start, so the agent can't run one command. The cases in
+# tests/test_coding_private_state.py run the largest profiles through the bundled Codex.
+
+# The longest regex a rule may hold is 1,022 characters. Keep room for its anchors.
+_PATTERN_CHARS = 1000
+# macOS compiles every regex of a profile into one object of at most 65,535 bytes, whatever rules hold them. Past this
+# estimate, which 37 Build worktrees reach, folders of random IDs get the shorter check. The rest is room for Codex's
+# own regexes: with exact rules, a profile of 42 Build worktrees started and one of 45 didn't.
+_COMPILED_BYTES = 61_000
+# What one character of a granted name adds to that object, for the names that differ at it and for the name that
+# ends before it.
+_MISMATCH_BYTES = 11
+_SHORTER_BYTES = 6
+# A run of one-character wildcards for each shorter length fails with "too many levels of backtracking" at 40 lengths.
+_WILDCARD_WIDTH = 36
+# Factory's worktree keys, repository caches and resource IDs. Each is a digest or a random ID, so two that Cowork
+# makes share this many first characters only by a collision.
+_RANDOM_ID = re.compile(r"(bw_)?[0-9a-f]{24,}")
+_RANDOM_ID_HEAD = 20
+# Stems share their first characters in groups of these sizes. sandbox-exec crashes past about ten nested groups.
+_STEM_GROUPS = (4, 16)
 
 
 def private_roots(*, platform: str | None = None) -> list[Path]:
@@ -65,6 +82,7 @@ def private_filesystem(roots: Iterable[Path], granted: Iterable[Path], protected
         if any(char in str(path) for char in '*?[]"\\'):
             raise ValueError("Codex cannot safely represent this private storage path")
     rules = {}
+    folders: dict[Path, set[str]] = {}
     for root in roots:
         if any(root.is_relative_to(store) for store in private):
             continue
@@ -80,8 +98,10 @@ def private_filesystem(roots: Iterable[Path], granted: Iterable[Path], protected
             rules.update(_deny_tree(root))
             continue
         rules[str(root)] = "read"
-        for folder, names in children.items():
-            rules.update(deny_other_children(folder, names))
+        folders.update(children)
+    shorten = sum(map(_compiled_bytes, folders.values())) > _COMPILED_BYTES
+    for folder, names in folders.items():
+        rules.update(deny_other_children(folder, names, shorten_ids=shorten))
     for path in private:
         rules.update(_deny_tree(path))
     return rules
@@ -96,129 +116,131 @@ def _deny_tree(path: Path) -> dict[str, str]:
     return {str(path): "none", str(path / "**"): "none"}
 
 
-def deny_other_children(folder: Path, names: set[str]) -> dict[str, str]:
-    cache_keys = len(names) > 2 and all(re.fullmatch(r"[0-9a-f]{24}", name) for name in names)
-    large_cache = cache_keys and len(names) > _LEGACY_PROJECT_SIZE
-    patterns = _other_child_patterns(names, large_cache=large_cache)
-    if cache_keys:
-        patterns = _cache_patterns(patterns, large_cache=large_cache)
-    return {str(folder / pattern): "none" for pattern in patterns}
+def deny_other_children(folder: Path, names: set[str], *, shorten_ids: bool = False) -> dict[str, str]:
+    """Deny every child of ``folder`` except ``names``, with everything under it, in Codex's macOS deny globs.
 
-
-def _bounded_cache_batches(stems: Iterable[str]) -> Iterable[list[str]]:
-    batch = []
-    size = 0
-    for stem in stems:
-        # Codex expands a single-character wildcard into a non-separator character class.
-        width = len(stem) + 3 * stem.count("?")
-        if batch and size + width > _CACHE_ALTERNATIVES_BUDGET:
-            yield batch
-            batch = []
-            size = 0
-        batch.append(stem)
-        size += width + 1  # Include the comma before the next alternative.
-    if batch:
-        yield batch
-
-
-def _cache_patterns(patterns: Iterable[str], *, large_cache: bool = False) -> Iterable[str]:
-    """Keep large repository caches within macOS's command argument limit.
-
-    Codex 0.154 emits ancestor rules for every glob. Batch the many hash
-    prefix mismatches, leaving the recursive suffix outside the alternatives.
-    Keep exact names and length checks separate.
-    """
-    mismatches = []
-    for pattern in patterns:
-        if pattern.endswith("]**"):
-            mismatches.append(pattern[:-2])
-        else:
-            yield pattern
-    stems = sorted(mismatches)
-    groups = _bounded_cache_batches(stems) if large_cache else batched(stems, 12)
-    for group in groups:
-        prefix = "{" + ",".join(group) + "}" if len(group) > 1 else group[0]
-        yield prefix + "**"
-
-
-def _class_chars(chars: set[str]) -> str:
-    # A leading hyphen is literal in the Seatbelt regex character class.
-    return ("-" if "-" in chars else "") + "".join(sorted(chars - {"-"}))
-
-
-def _column_pattern(columns: list[set[str]]) -> str:
-    return "".join(
-        next(iter(chars)) if len(chars) == 1 else f"[{_class_chars(chars)}]"
-        for chars in columns
-    )
-
-
-def _other_child_patterns(names: set[str], *, large_cache: bool = False) -> Iterable[str]:
-    """Compile 'all children except these names' to Codex's macOS deny globs.
-
-    A sibling name is either a proper prefix of an allowed name or differs
-    at some character. The trailing double star also covers its descendants.
-    At a complete allowed name the separator must remain traversable.
+    A sibling's name either differs from a granted name at some character, goes on past its end, or ends before it.
+    With ``shorten_ids``, a folder of random IDs checks only the first characters and the last two of each. A sibling
+    that differs from a granted ID, or ends, in between can then be read. Cowork makes such a name only by a collision,
+    and nothing here makes it writable.
     """
     if any(not all(char.isprintable() and char not in '*?[]!"^\\' for char in name) for name in names):
         raise ValueError("Codex cannot safely represent this private workspace path")
+    room = _PATTERN_CHARS - _regex_width(f"{folder}/")
+    shorten = shorten_ids and _one_width(names) and all(_RANDOM_ID.fullmatch(name) for name in names)
+    longest = max(map(len, names))
+    prefixes = _prefixes(names)
+
+    def checked(prefix: str) -> bool:
+        return not shorten or len(prefix) < _RANDOM_ID_HEAD or len(prefix) >= longest - 2
+
+    # Keep the recursive suffix outside the braces. Inside a group, macOS matches names a class excludes.
+    mismatches = [
+        (prefix, f"[!{_class_chars(following)}{'/' if prefix in names else ''}]" if following else "?")
+        for prefix, following in prefixes.items() if checked(prefix)
+    ]
+    patterns = [pattern + "**" for pattern in _pack(mismatches, room - 2)]
+    if _shorter_by_length(names):
+        # No granted name is shorter, so every shorter child is private.
+        patterns += ["?" * length for length in range(1, longest)]
+    else:
+        shorter = [
+            prefix for prefix in prefixes
+            if prefix and prefix not in names and prefix not in {".", ".."}
+            and (not shorten or len(prefix) == longest - 1)
+        ]
+        # macOS matches bytes, so a class can't stand for a character outside ASCII. Name those paths whole.
+        patterns += [_literal(prefix) for prefix in shorter if not prefix[-1].isascii()]
+        stems = [(prefix[:-1], _literal(prefix[-1])) for prefix in shorter if prefix[-1].isascii()]
+        patterns += [_as_glob(pattern) for pattern in _pack(stems, room - 2)]
+    return {str(folder / pattern): "none" for pattern in patterns}
+
+
+def _prefixes(names: set[str]) -> dict[str, set[str]]:
+    """Each prefix of the names, whole names included, with the characters that may follow it."""
     prefixes: dict[str, set[str]] = {}
     for name in sorted(names):
         for index, char in enumerate(name):
             prefixes.setdefault(name[:index], set()).add(char)
         prefixes.setdefault(name, set())
-    lengths = {len(name) for name in names}
-    for length in range(1, max(lengths)):
-        if large_cache:
-            # Every cache key has the same width, so every shorter child is private.
-            yield "?" * length
-            continue
-        shorter = [
-            prefix for prefix in prefixes
-            if len(prefix) == length and prefix not in names and prefix not in {".", ".."}
-        ]
-        if length in lengths or len(shorter) < 2:
-            yield from shorter
-        else:
-            # No grant has this length, so one pattern can cover all its prefixes.
-            yield _column_pattern([set(column) for column in zip(*shorter)])
+    return prefixes
 
-    # A separate mismatch rule at every prefix of every cache key can make
-    # the Seatbelt profile too large to launch a command. Share a rule among
-    # equal-length prefixes with the same allowed continuations.
-    by_length: dict[int, dict[str, list[str]]] = {}
-    for prefix, next_chars in prefixes.items():
-        excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
-        tail = f"[!{excluded}]**" if next_chars else "?**"
-        if len(names) <= _LEGACY_PROJECT_SIZE:
-            # Keep the recorded rules for the previously supported project sizes.
-            yield prefix + tail
-        else:
-            by_length.setdefault(len(prefix), {}).setdefault(tail, []).append(prefix)
-    for length, groups in by_length.items():
-        for tail, group in groups.items():
-            if large_cache and tail == "?**":
-                # Every overlength child is also private. The extra '?' requires a non-separator.
-                yield "?" * (length + 1) + "**"
-                continue
-            if len(group) == 1:
-                yield group[0] + tail
-                continue
-            columns = [set(column) for column in zip(*group)]
-            competing = [
-                prefix for other_tail, other_group in groups.items() if other_tail != tail for prefix in other_group
-            ]
-            # An unknown prefix is already denied at its first mismatch. Once all selected prefixes with
-            # different continuations are ruled out, '?' can stand for each remaining character.
-            used = 0
-            while used < length and (competing or not large_cache):
-                competing = [prefix for prefix in competing if prefix[used] in columns[used]]
-                used += 1
-            stem = _column_pattern(columns[:used]) + "?" * (length - used)
-            if competing:
-                yield from (prefix + tail for prefix in group)
-            else:
-                yield stem + tail
+
+def _one_width(names: set[str]) -> bool:
+    return len({len(name) for name in names}) == 1
+
+
+def _shorter_by_length(names: set[str]) -> bool:
+    """Whether one wildcard rule per shorter length can stand for every shorter name."""
+    return (
+        len(names) > 1 and _one_width(names) and max(map(len, names)) <= _WILDCARD_WIDTH
+        and all(name.isascii() for name in names)
+    )
+
+
+def _compiled_bytes(names: set[str]) -> int:
+    """About how much of macOS's regex object the exact rules for one folder take."""
+    return len(_prefixes(names)) * (_MISMATCH_BYTES + (0 if _shorter_by_length(names) else _SHORTER_BYTES))
+
+
+def _pack(stems: Iterable[tuple[str, str]], room: int) -> Iterable[str]:
+    """Join (prefix, ending) stems into as few brace patterns as ``room`` allows.
+
+    Codex adds a rule per ancestor folder to every pattern, so many short patterns pass macOS's command argument limit.
+    """
+    terms = list(stems)
+    for size in _STEM_GROUPS:
+        groups: dict[str, list[str]] = {}
+        for prefix, ending in terms:
+            cut = len(prefix) // size * size
+            groups.setdefault(prefix[:cut], []).append(_literal(prefix[cut:]) + ending)
+        terms = [
+            (prefix, joined) for prefix, endings in groups.items()
+            for joined in _alternatives(endings, room - _regex_width(_literal(prefix)))
+        ]
+    return _alternatives([_literal(prefix) + ending for prefix, ending in terms], room)
+
+
+def _alternatives(items: Iterable[str], room: int) -> Iterable[str]:
+    batch: list[str] = []
+    size = 2  # The braces.
+    for item in items:
+        width = _regex_width(item) + 1  # The comma.
+        if batch and size + width > room:
+            yield _braced(batch)
+            batch, size = [], 2
+        batch.append(item)
+        size += width
+    if batch:
+        yield _braced(batch)
+
+
+def _braced(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else "{" + ",".join(items) + "}"
+
+
+def _regex_width(glob: str) -> int:
+    """How many bytes the glob takes once Codex writes it as a regex: ``?`` becomes ``[^/]``, and marks get escaped."""
+    return len(glob.encode()) + 3 * glob.count("?") + len(re.findall(r"[-.+()|$#&~]", glob))
+
+
+def _literal(text: str) -> str:
+    # Codex reads these as alternation, so each goes in a class of its own.
+    return "".join(f"[{char}]" if char in "{}," else char for char in text)
+
+
+def _as_glob(pattern: str) -> str:
+    """Codex takes a path as a glob only when it holds one of ``*?[]``. It would read bare braces as a file's name and
+    deny nothing, so put one character in a class."""
+    if any(char in pattern for char in "*?["):
+        return pattern
+    index = next(index for index, char in enumerate(pattern) if char.isascii() and char not in "{},")
+    return f"{pattern[:index]}[{pattern[index]}]{pattern[index + 1:]}"
+
+
+def _class_chars(chars: set[str]) -> str:
+    # A leading hyphen is literal in the Seatbelt regex character class.
+    return ("-" if "-" in chars else "") + "".join(sorted(chars - {"-"}))
 
 
 def _real(path: Path) -> Path:

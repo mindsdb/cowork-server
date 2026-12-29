@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import tomllib
-from fnmatch import fnmatchcase
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import product
 from pathlib import Path
@@ -24,7 +24,7 @@ from cowork.coding.approvals import ApprovalBroker
 from cowork.coding.contracts import ChangedFile, GrantedPath, PermissionMode, TaskWorkspace, WorkspaceKind
 from cowork.coding.engines import codex_config
 from cowork.coding.engines.base import EngineMcpServer, EngineSessionConfig
-from cowork.coding.private_state import deny_other_children
+from cowork.coding.private_state import deny_other_children, private_filesystem
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.project_extra_folders import _UNSUPPORTED_CHARACTERS
@@ -134,13 +134,13 @@ def test_sibling_denials_preserve_the_exact_granted_names(tmp_path: Path, grants
     assert set(rules.values()) == {"none"}
     patterns = [Path(path).relative_to(tmp_path).as_posix() for path in rules]
     for name in grants:
-        assert not any(fnmatchcase(name, pattern) for pattern in patterns)
+        assert not any(_glob_names(pattern, name) for pattern in patterns)
     for length in range(1, 6):
         for letters in product("abc.-", repeat=length):
             name = "".join(letters)
             if name in {".", ".."}:
                 continue
-            denied = any(fnmatchcase(name, pattern) for pattern in patterns)
+            denied = any(_glob_names(pattern, name) for pattern in patterns)
             assert denied == (name not in grants), name
 
 
@@ -158,23 +158,38 @@ def test_an_extra_folders_agent_settings_and_git_store_stay_read_only(
     assert (filesystem[str(extra / ".claude")], filesystem[str(extra / ".git")]) == ("read", "read")
 
 
-def _glob_names(pattern: str, path: str) -> bool:
-    """Whether Codex's filesystem glob ``pattern`` names ``path``: ``**`` crosses folders, and ``*``, ``?`` and a
-    character class each stay inside one name."""
-    regex, index = "", 0
+@lru_cache(maxsize=None)
+def _codex_regex(pattern: str) -> str:
+    """The regex Codex 0.154 writes for a filesystem glob (``seatbelt_regex_for_glob`` in its ``seatbelt.rs``): ``**``
+    crosses folders, ``*`` and ``?`` stay inside one name, a negated class matches ``/`` too, and braces alternate."""
+    regex, index, depth = "", 0, 0
     while index < len(pattern):
+        char = pattern[index]
         if pattern.startswith("**", index):
             regex, index = regex + ".*", index + 2
-        elif pattern[index] in "*?":
-            regex, index = regex + ("[^/]*" if pattern[index] == "*" else "[^/]"), index + 1
-        elif pattern[index] == "[":
+            continue
+        if char in "*?":
+            regex += "[^/]*" if char == "*" else "[^/]"
+        elif char == "[":
             end = pattern.index("]", index + 2)
             chars = pattern[index + 1:end]
-            regex += f"[^/{re.escape(chars[1:])}]" if chars.startswith("!") else f"[{re.escape(chars)}]"
-            index = end + 1
+            regex += f"[^{chars[1:]}]" if chars.startswith("!") else f"[{chars}]"
+            index = end
+        elif char == "{":
+            regex, depth = regex + "(", depth + 1
+        elif char == "}" and depth:
+            regex, depth = regex + ")", depth - 1
+        elif char == "," and depth:
+            regex += "|"
         else:
-            regex, index = regex + re.escape(pattern[index]), index + 1
-    return re.fullmatch(regex, path) is not None
+            regex += re.escape(char)
+        index += 1
+    return f"^{regex}$"
+
+
+def _glob_names(pattern: str, path: str) -> bool:
+    """Whether Codex's filesystem glob ``pattern`` names ``path``. macOS matches a path's bytes, not its characters."""
+    return re.search(_codex_regex(pattern).encode(), path.encode()) is not None
 
 
 def _codex_denies(filesystem: dict[str, str], path: Path) -> bool:
@@ -187,16 +202,9 @@ def test_large_cache_rules_preserve_exact_ids_and_their_descendants(tmp_path: Pa
     # The aa and bb prefixes share continuation b; their column-wise combination ab needs c.
     prefix = "a" * 21
     names = {f"{i:024x}" for i in range(24)} | {prefix + ending for ending in ("aab", "bbb", "abc")}
-    patterns = []
-    for key, access in deny_other_children(tmp_path, names).items():
-        assert access == "none"
-        pattern = Path(key).relative_to(tmp_path).as_posix()
-        before, brace, rest = pattern.partition("{")
-        if brace:
-            alternatives, after = rest.split("}")
-            patterns.extend(before + part + after for part in alternatives.split(","))
-        else:
-            patterns.append(pattern)
+    rules = deny_other_children(tmp_path, names)
+    assert set(rules.values()) == {"none"}
+    patterns = [Path(key).relative_to(tmp_path).as_posix() for key in rules]
 
     candidates = names | {prefix + "".join(ending) for ending in product("abc", repeat=3)}
     candidates.update({prefix[:1], prefix + "ab", prefix + "abcd", prefix + "ab-"})
@@ -205,6 +213,146 @@ def test_large_cache_rules_preserve_exact_ids_and_their_descendants(tmp_path: Pa
         for path in (name, name + "/.git", name + "/.git/marker"):
             denied = denied or any(_glob_names(pattern, path) for pattern in patterns)
             assert denied == (name not in names), path
+
+
+def _session_folder(home: Path) -> Path:
+    return home / "factory" / "worktrees" / "workspaces"
+
+
+def _factory_worktrees(home: Path, *, build: bool, count: int) -> list[Path]:
+    """The folders Factory gives an agent: a Build's ``bw_<64 hex>/<resource id>``, one per repository
+    (``branch_worktrees._checkout``), or a read-only agent's ``<session id>/<resource id>``."""
+    resources = [_resource_key(index)[:32] for index in range(count)]
+    if not build:
+        return [_session_folder(home) / _TASK / resource for resource in resources]
+    return [_session_folder(home) / f"bw_{_resource_key(index + 1000)}" / resource
+            for index, resource in enumerate(resources)]
+
+
+def _changed(name: str, index: int) -> str:
+    """``name`` with the one character at ``index`` changed."""
+    index %= len(name)
+    return name[:index] + ("0" if name[index] != "0" else "1") + name[index + 1:]
+
+
+def _near_misses(worktrees: list[Path], *, build: bool) -> list[Path]:
+    """Folders beside the granted ones: the last character changed, one character shorter and one longer, and
+    another work item's worktree. Up to 36 Build worktrees, a character changed in the middle too."""
+    granted = [worktree.parent if build else worktree for worktree in (worktrees[0], worktrees[-1])]
+    beside = [folder.with_name(name) for folder in dict.fromkeys(granted)
+              for name in (_changed(folder.name, -1), folder.name[:-1], folder.name + "0")]
+    if not build or len(worktrees) <= 36:
+        beside += [folder.with_name(_changed(folder.name, len(folder.name) // 2)) for folder in dict.fromkeys(granted)]
+    workspaces = worktrees[0].parents[1]
+    return [*beside, workspaces / f"bw_{_resource_key(5000)}" / _resource_key(0)[:32]]
+
+
+def _factory_rules(home: Path, worktrees: list[Path]) -> dict[str, str]:
+    return private_filesystem([home], worktrees, [])
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 24, 25, MAX_PROJECT_RESOURCES])
+@pytest.mark.parametrize("build", [True, False], ids=["build", "read_only"])
+def test_factory_rules_open_only_the_granted_worktrees(build: bool, count: int) -> None:
+    home = Path("/Users/someone/.cowork")
+    worktrees = _factory_worktrees(home, build=build, count=count)
+    rules = _factory_rules(home, worktrees)
+
+    for worktree in worktrees:
+        for path in (worktree.parent, worktree, worktree / ".git", worktree / "src" / "main.py"):
+            assert not _codex_denies(rules, path), path
+    for folder in _near_misses(worktrees, build=build):
+        for path in (folder, folder / "file"):
+            assert _codex_denies(rules, path), path
+    for path in (home / ".master_key", home / "cowork.db", worktrees[0].with_name("another-repo") / "file"):
+        assert _codex_denies(rules, path), path
+
+
+@pytest.mark.parametrize("build, count", [(True, 1), (True, 3), (True, 36), (False, MAX_PROJECT_RESOURCES)])
+def test_factory_rules_check_every_character_while_macos_has_room(build: bool, count: int) -> None:
+    home = Path("/Users/someone/.cowork")
+    worktrees = _factory_worktrees(home, build=build, count=count)
+    rules = _factory_rules(home, worktrees)
+
+    for name in {worktrees[0], worktrees[0].parent} if build else {worktrees[0]}:
+        for index in range(len(name.name)):
+            changed = name.with_name(_changed(name.name, index))
+            assert _codex_denies(rules, changed / "file"), changed
+            if index:
+                assert _codex_denies(rules, name.with_name(name.name[:index])), index
+
+
+def test_a_build_past_macos_s_room_checks_the_start_and_end_of_random_ids() -> None:
+    """The exact rules for 64 Build worktrees need about 90 KB, and macOS takes 64 KB. The names are digests, so
+    Cowork makes one that differs from a granted name only after its first 20 characters by a collision alone."""
+    home = Path("/Users/someone/.cowork")
+    worktrees = _factory_worktrees(home, build=True, count=MAX_PROJECT_RESOURCES)
+    rules = _factory_rules(home, worktrees)
+
+    key = worktrees[0].parent
+    for index in (*range(20), -2, -1):
+        assert _codex_denies(rules, key.with_name(_changed(key.name, index)) / "file"), index
+    # What the shorter check gives up, and all it gives up: a read. Only the managed worktrees are written.
+    for index in range(20, len(key.name) - 2):
+        assert not _codex_denies(rules, key.with_name(_changed(key.name, index)) / "file"), index
+    assert "write" not in rules.values()
+
+
+@pytest.mark.parametrize("names", [
+    {"payments-service-frontend-eu-1a2b3c4d", "payments-service-frontend-us-1a2b3c4d"},
+    {"a" * 32, "payments-service-frontend-us-1a2b"},
+    {"a" * 32, "b" * 31},
+], ids=["readable", "one_readable", "two_widths"])
+def test_only_folders_of_random_ids_get_the_shorter_check(tmp_path: Path, names: set[str]) -> None:
+    """The desktop also names a repository ``<its name>-<8 hex>``, and two of those can differ in the middle alone."""
+    patterns = list(deny_other_children(tmp_path, names, shorten_ids=True))
+    for name in names:
+        assert not any(_glob_names(pattern, str(tmp_path / name)) for pattern in patterns)
+        for index in range(len(name)):
+            changed = str(tmp_path / _changed(name, index))
+            assert any(_glob_names(pattern, changed) for pattern in patterns), changed
+
+
+@pytest.mark.parametrize("build, count", [(True, 25), (True, MAX_PROJECT_RESOURCES), (False, MAX_PROJECT_RESOURCES)])
+def test_factory_rules_leave_room_in_macos_s_command(build: bool, count: int) -> None:
+    """Codex passes the profile to sandbox-exec in one argument. For each glob it writes a read rule, a write rule and a
+    rule of about 80 characters and a path for each folder above it. macOS takes 1 MiB for every argument and the
+    environment together."""
+    home = Path("/Users/someone/.cowork")
+    rules = _factory_rules(home, _factory_worktrees(home, build=build, count=count))
+    size = 0
+    for glob in (key for key in rules if any(char in key for char in "*?[")):
+        size += 2 * len(_codex_regex(glob)) + sum(80 + len(str(folder)) for folder in Path(glob).parents)
+    assert size < 448 * 1024
+
+
+@pytest.mark.parametrize("char", list('*?[]!"^\\\n'))
+def test_a_name_the_rules_cannot_write_is_refused(tmp_path: Path, char: str) -> None:
+    with pytest.raises(ValueError, match="cannot safely represent"):
+        deny_other_children(tmp_path, {"repo", f"re{char}po"})
+
+
+@pytest.mark.parametrize("names", [
+    {"repo"}, {"repo", "repo-2", "repo.old"}, {"x{1},y", "x{2},y", "x"}, {"é", "é-one", "日本語"},
+    {"é-one", "web-1"},
+    {f"bw_{_resource_key(index)}" for index in range(MAX_PROJECT_RESOURCES)},
+    {_resource_key(index)[:24] for index in range(MAX_PROJECT_RESOURCES)},
+], ids=["one", "nested_names", "brace_names", "non_ascii", "non_ascii_one_width", "build_keys", "cache_keys"])
+def test_every_deny_rule_is_one_codex_and_macos_can_read(names: set[str]) -> None:
+    """Codex reads a path as a glob only when it holds one of ``*?[]``: bare braces name a file, and deny nothing.
+    macOS refuses a regex past 1,022 characters."""
+    folder = Path("/Users/someone/.cowork/factory/worktrees/workspaces")
+    patterns = list(deny_other_children(folder, names))
+    for pattern in patterns:
+        assert "{" not in pattern or any(char in pattern for char in "*?["), pattern
+        assert len(_codex_regex(pattern).encode()) <= 1022, pattern
+        # A suffix inside a group makes macOS match names the class excludes.
+        assert "**" not in pattern[:-2], pattern
+    for name in names:
+        assert not any(_glob_names(pattern, str(folder / name / "file")) for pattern in patterns), name
+        for sibling in {name[:length] for length in range(1, len(name))} | {name + "0"}:
+            denied = any(_glob_names(pattern, str(folder / sibling)) for pattern in patterns)
+            assert denied == (sibling not in names), sibling
 
 
 @pytest.mark.parametrize("mode", [PermissionMode.read_only, PermissionMode.supervised, PermissionMode.workspace])
@@ -566,6 +714,73 @@ def test_factory_repository_is_read_only_and_other_prepared_folders_stay_private
     assert (workspace / "tracked").read_text() == "selected\n"
     for path in denied:
         assert f"{path}: Operation not permitted" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The profile is applied on macOS only")
+@pytest.mark.parametrize(("build", "count"), [
+    # 36 is the largest Build whose rules check every character.
+    *((True, count) for count in (1, 2, 3, 24, 25, 36, MAX_PROJECT_RESOURCES)),
+    *((False, count) for count in (2, 3, 16, MAX_PROJECT_RESOURCES)),
+])
+def test_codex_runs_a_factory_agent_in_every_worktree_and_in_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: bool, count: int,
+) -> None:
+    """Runs the bundled Codex with a Factory agent's own folder names. Past one of macOS's limits its sandbox never
+    starts, so the agent can't run one command."""
+    from openai_codex.client import CodexClient, CodexConfig
+    from openai_codex.generated.v2_all import CommandExecResponse
+
+    home = _home(tmp_path)
+    monkeypatch.setenv("COWORK_HOME", str(home))
+    get_app_settings.cache_clear()
+    monkeypatch.setattr(codex_config, "private_roots", lambda *, platform=None: [home])
+    worktrees = _factory_worktrees(home, build=build, count=count)
+    others = _near_misses(worktrees, build=build)
+    for folder in (*worktrees, *others):
+        folder.mkdir(parents=True)
+        (folder / "file").write_text(f"{folder.name}\n")
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(
+            model="fixture", permission_mode=PermissionMode.workspace if build else PermissionMode.read_only,
+            session_id=_TASK, cowork_root=str(home / "coding"), skill_roots=(),
+            additional_dirs=tuple(map(str, worktrees[1:])), factory_workspaces=tuple(map(str, worktrees)),
+            factory_mcp=EngineMcpServer(name="cowork", command="/usr/bin/false", args=()),
+        ),
+        worktrees[0], "http://127.0.0.1:1", platform="darwin",
+    )
+    # The agent's own MCP server isn't part of what the sandbox lets a command do.
+    profile = tuple(item for item in launch.config_overrides if item.startswith(("default_permissions", "permissions.")))
+    refused = [*(folder / "file" for folder in others), home / ".master_key", home / "cowork.db"]
+    planted = [folder / "planted" for folder in (others if build else [*worktrees, *others])]
+    script = "\n".join([
+        *(f"cat {quote(str(worktree / 'file'))}" for worktree in worktrees),
+        *(f"echo w > {quote(str(worktree / 'written'))}" for worktree in worktrees if build),
+        *(f"cat {quote(str(path))}" for path in refused),
+        *(f"ls {quote(str(folder))}" for folder in others),
+        *(f"echo x > {quote(str(path))}" for path in planted),
+    ])
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    client = CodexClient(config=CodexConfig(
+        cwd=str(worktrees[0]), env={"CODEX_HOME": str(codex_home)}, config_overrides=profile,
+        client_name="test", client_title="test",
+    ))
+    client.start()
+    try:
+        client.initialize()
+        result = client.request(
+            "command/exec",
+            {"command": ["/bin/sh", "-c", script], "cwd": str(worktrees[0]), "timeoutMs": COMMAND_TIMEOUT_MS},
+            response_model=CommandExecResponse,
+        )
+    finally:
+        client.close()
+
+    assert result.stdout.splitlines() == [worktree.name for worktree in worktrees], result.stderr
+    assert all((worktree / "written").exists() == build for worktree in worktrees)
+    for path in (*refused, *others, *planted):
+        assert f"{path}: Operation not permitted" in result.stderr, path
+    assert not any(path.exists() for path in planted)
 
 
 def test_a_case_variant_of_a_private_root_is_inside_private_storage(tmp_path, monkeypatch):
