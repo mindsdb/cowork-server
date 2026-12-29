@@ -460,8 +460,11 @@ def answers_in_any_order(*, row: AskRow) -> bool:
     A Codex tab's hook ask does: each held ``permission_request`` call is its own MCP call
     (``cowork.factory.codex_permission_asks``), and Codex shows no prompt while it waits. A Claude Code tab's
     permission dialog does too: each PermissionRequest hook holds its own tool call, and Claude Code applies the
-    hook's answer to that call, whichever dialog shows. Its twin is the exception (``ask_holders``)."""
-    return (row.harness == "codex_tab" and row.source == "hook") or claude_permission_dialog(row=row)
+    hook's answer to that call, whichever dialog shows. Its twin is the exception (``ask_holders``). An Anton
+    approval does as well: Anton takes each answer by its question, and refuses the write when the card's minutes
+    run out, which a sign-off that waits ahead of it would only use up."""
+    return ((row.harness == "codex_tab" and row.source == "hook") or claude_permission_dialog(row=row)
+            or (row.source == "anton_stream" and row.expiry_effect == "deny"))
 
 
 def queues_inbox_answers(*, row: AskRow) -> bool:

@@ -363,12 +363,21 @@ def test_the_snapshot_names_the_holder_the_answer_route_refuses_by(broker, monke
     _open(broker=broker, ask=later.model_copy(update={"opened_at": at(2)}), hold=Hold(), source="engine")
     _open(broker=broker, ask=_ask(ask_id="approval", session_id="engine", harness="codex_engine", expiry_effect="deny",
                                   opened_at=at(3)), hold=Hold(), source="engine")
+    # An Anton agent: its sign-off, then a write's approval, which waits behind nothing and holds nothing, and a
+    # question of its own.
+    for number, (ask_id, kind, effect) in enumerate([
+            ("anton-sign-off", "sign_off", None), ("anton-approval", "question", "deny"),
+            ("anton-question", "question", "model_told")]):
+        _open(broker=broker, ask=_agent_question(ask_id=ask_id).model_copy(update={
+            "kind": kind, "session_id": "anton", "harness": "anton", "expiry_effect": effect,
+            "opened_at": at(number)}), hold=Hold(), source="sidecar" if kind == "sign_off" else "anton_stream")
     shown = {ask_id: blocked_by for ask_id, _, blocked_by in _queue(broker=broker)}
     assert shown == {
         "question": None, "test": None, "test-twin": "test", "lint": None, "lint-twin": None, "plan": "question",
         # A tab-only ask shows its place in the queue, and its tab answers it.
         "tab-only": "question",
         "stopped": None, "sent": None, "engine-question": None, "approval": "engine-question",
+        "anton-sign-off": None, "anton-approval": None, "anton-question": "anton-sign-off",
     }
     named: list[dict[str, str]] = []
     holders = broker_module.ask_holders
@@ -393,8 +402,9 @@ def test_the_snapshot_names_the_holder_the_answer_route_refuses_by(broker, monke
         if named:
             checked.add(ask_id)
             assert named[-1].get(ask_id) == holder, ask_id
-    # The route checks every ask but the one its tab alone answers and the engine question whose answer went out.
-    assert checked == set(shown) - {"tab-only", "sent"}
+    # The route checks every ask but the one its tab alone answers, the engine question whose answer went out and
+    # Anton's approval, which it takes in any order.
+    assert checked == set(shown) - {"tab-only", "sent", "anton-approval"}
 
 
 @pytest.mark.parametrize("closed", ["sent", "answered", "withdrawn"])
