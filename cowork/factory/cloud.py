@@ -10,11 +10,15 @@ it by name in ``CLOUD_ROUTES``. ``FactoryCaller`` guards every Factory route. In
 It then binds the caller for the rest of the request (``cowork.factory.caller``). ``serves_factory`` is the first
 and third of these, which ``GET /api/v1/capabilities`` reports.
 
+``CLOUD_ROUTES`` also names who each route answers inside the organization (``cowork.factory.access``). The gate
+checks the rule that a record's author alone changes it. A route with another rule makes that check in its own
+transaction.
+
 The gate runs once FastAPI has matched the route and parsed the body. So a wrong method (405), a trailing slash (307)
 and a body that isn't JSON (400 or 422) get FastAPI's own answer, the same for every organization. It shows that this
 build has the route, and nothing else.
 
-A route added to ``CLOUD_ROUTES`` must read cowork's own tables, such as ``projects``, under
+A route added to ``CLOUD_ROUTES`` must keep the rule it names there, read cowork's own tables, such as ``projects``, under
 ``caller.caller_scope``, since the policies cover only the Factory's. It must keep its hands off the server's disk
 and its process-wide state, which every organization shares, and do its blocking work through ``run_factory_read`` or
 ``run_factory_write``.
@@ -25,13 +29,15 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from uuid import UUID
 
 import anyio
 import sqlalchemy as sa
 from anyio.lowlevel import RunVar
 from fastapi import Depends, HTTPException, Request, status
+from pydantic import JsonValue
 from sqlalchemy.exc import OperationalError
 from starlette.concurrency import run_in_threadpool
 
@@ -40,21 +46,41 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import scope_from_principal
 from cowork.db.session import get_engine
 from cowork.db.units import DatabaseBusy, run_on_unit_threads
+from cowork.factory.access import (
+    ANSWERS_ASK,
+    EDITS_WORK_ITEM,
+    NOT_AUTHOR,
+    SENDS_TEXT,
+    AudienceReads,
+    AuthorWrites,
+    CheckedInItsWrite,
+    RecordAsk,
+    RecordOwner,
+    RouteRule,
+    readable_owner,
+)
 from cowork.factory.caller import bind_caller, caller_scope, in_org_mode
 from cowork.factory.dialect import is_postgresql_uri, sqlite_code
 from cowork.factory.models import FACTORY_METADATA
 from cowork.factory.organization_schema import SHARED_TABLES
-from cowork.factory.write_path import READER_POOL_SIZE
+from cowork.factory.write_path import READER_POOL_SIZE, read_transaction
 from cowork.principal import Principal, get_principal
 from cowork.services.project_access import learn_teams
 
 logger = logging.getLogger(__name__)
 
-#: The Factory routes org mode answers, each by method and full path.
-CLOUD_ROUTES: frozenset[tuple[str, str]] = frozenset({
-    ("GET", "/api/v1/factory/state"),
-    ("POST", "/api/v1/factory/work-items/todos"),
-    ("DELETE", "/api/v1/factory/work-items/{work_item_id}"),
+#: The Factory routes org mode opens, each by method and full path, with who it answers in the caller's organization.
+CLOUD_ROUTES: Mapping[tuple[str, str], RouteRule] = MappingProxyType({
+    ("GET", "/api/v1/factory/state"): AudienceReads(),
+    ("POST", "/api/v1/factory/work-items/todos"): CheckedInItsWrite(by="todos._require_editor"),
+    ("DELETE", "/api/v1/factory/work-items/{work_item_id}"): EDITS_WORK_ITEM,
+    ("PATCH", "/api/v1/factory/work-items/{work_item_id}"): EDITS_WORK_ITEM,
+    ("GET", "/api/v1/factory/work-items/{work_item_id}/events"): AudienceReads(),
+    ("GET", "/api/v1/factory/sessions/{session_id}/events"): AudienceReads(),
+    ("POST", "/api/v1/factory/sessions/{session_id}/stop"): CheckedInItsWrite(by="cloud_stops._stoppable"),
+    ("GET", "/api/v1/search/factory"): AudienceReads(),
+    ("POST", "/api/v1/factory/asks/{ask_id}/answer"): ANSWERS_ASK,
+    ("PUT", "/api/v1/factory/send-records/{record_id}"): SENDS_TEXT,
 })
 
 #: How many Factory reads, and how many Factory writes, one server process works on at a time in org mode. A write can
@@ -127,8 +153,9 @@ class FactoryCaller:
     Factory serves, on a route ``CLOUD_ROUTES`` opens.
 
     A refusal in org mode is the 404 an unknown path answers, and the log alone says why (``factory_route_closed`` or
-    ``factory_not_served``). Only a missing identity answers 401, as it does on every route. The module's docstring
-    names the malformed requests FastAPI answers first.
+    ``factory_not_served``). A missing identity answers 401, as it does on every route, and a record the caller isn't
+    the author of has answers of its own (``_require_author``). The module's docstring names the malformed requests
+    FastAPI answers first.
 
     Declare it before a route's other checks. Every other Factory check, such as ``require_single_user``, assumes the
     desktop and answers 403 in org mode, which would tell the two apart.
@@ -145,11 +172,43 @@ class FactoryCaller:
         if principal is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
         route = getattr(request.scope.get("route"), "path", None)
-        if (request.method, route) not in CLOUD_ROUTES:
+        rule = CLOUD_ROUTES.get((request.method, route))
+        if rule is None:
             raise _not_found(request=request, reason="factory_route_closed")
         if not await serves_factory(principal=principal):
             raise _not_found(request=request, reason="factory_not_served")
         bind_caller(scope_from_principal(principal))
+        if isinstance(rule, AuthorWrites):
+            await _require_author(request=request, rule=rule)
+
+
+async def _require_author(*, request: Request, rule: AuthorWrites) -> None:
+    """Refuse a caller who isn't the author of the record ``request`` names, as ``rule`` says."""
+    asked = RecordAsk(
+        path=request.path_params, query=request.query_params, body=await _json(request) if rule.by_body else None,
+    )
+    db_uri, reader = get_app_settings().database.uri, str(caller_scope().user_id)
+
+    def look() -> RecordOwner | None:
+        with read_transaction(db_uri=db_uri) as session:
+            return readable_owner(session=session, owner=rule.record(session, asked), reader=reader)
+
+    await learn_callers_teams()
+    owner = await run_factory_read(look)
+    if owner is not None and owner.author != reader:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NOT_AUTHOR)
+    if not rule.served:
+        raise _not_found(request=request, reason="factory_route_closed")
+    if owner is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=rule.missing)
+
+
+async def _json(request: Request) -> JsonValue:
+    """The request's JSON, or None when it isn't JSON, which the route's own check refuses after the gate."""
+    try:
+        return await request.json()
+    except (ValueError, RecursionError):
+        return None
 
 
 def _not_found(*, request: Request, reason: str) -> HTTPException:

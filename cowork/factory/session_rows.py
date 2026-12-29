@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 from datetime import datetime
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pydantic import BaseModel
 from sqlalchemy import ColumnElement, ScalarSelect
@@ -22,6 +22,9 @@ from cowork.factory.session_stops import confirmation, forget_stop, signal_attem
 from cowork.factory.session_wrap_up import confirmation as wrap_up_confirmation
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
+
+if TYPE_CHECKING:
+    from cowork.factory.access import Audience
 
 #: How many of a project's ended agents ``session_list`` returns at most: the
 #: most recently launched. Every agent with an open launch is listed.
@@ -191,7 +194,7 @@ def project_session_event(*, session: Session, row: FactoryEventRow) -> SessionE
     if (row.kind == "stopped" and current is not None and current.flow_agent == "coordinator"
             and current.harness == "claude_code"
             and not row.data.get("next_prompt") and not row.data.get("preserve_current_turn")
-            and _process_may_run(session=session, row=current)):
+            and not row.data.get("no_process") and _process_may_run(session=session, row=current)):
         # The row is reduced from its events alone, so the event says what the tab's row says now. A Codex tab keeps
         # its process: its Resume after an exit opens the conversation with nothing typed. A stop that a newer turn
         # outlived leaves the coordinator running.
@@ -259,16 +262,20 @@ def _public_rows(*, session: Session, stored: Iterable[FactorySessionRow]) -> li
     return list(rows.values())
 
 
-def read_session_rows(*, session: Session) -> list[SessionRow]:
+def read_session_rows(*, session: Session, audience: "Audience | None" = None) -> list[SessionRow]:
     """Read the agents at the caller's snapshot cursor, including ended agents, each with its last finding. A deleted
-    project's coordinator is left out."""
+    project's coordinator is left out, and so is an agent ``audience`` doesn't see."""
     from cowork.factory.findings_document import session_report_summaries
     from cowork.factory.library import page_summary_lines
 
     projects = stored_projects(session=session)
-    stored = [row for row in session.exec(select(FactorySessionRow).where(
-        visible_coordinator(col(FactorySessionRow.session_id)),
-    ).order_by(FactorySessionRow.session_id)) if not is_deleted_projects_coordinator(row=row, projects=projects)]
+    listed = select(FactorySessionRow).where(visible_coordinator(col(FactorySessionRow.session_id)))
+    if audience is not None:
+        listed = listed.where(audience.clause(
+            author=col(FactorySessionRow.user_id), project_id=col(FactorySessionRow.project_id),
+        ))
+    stored = [row for row in session.exec(listed.order_by(FactorySessionRow.session_id))
+              if not is_deleted_projects_coordinator(row=row, projects=projects)]
     by_project: dict[tuple[str, str], list[str]] = {}
     for row in stored:
         by_project.setdefault((row.user_id, row.project_id), []).append(row.session_id)
@@ -285,6 +292,13 @@ def read_session_rows(*, session: Session) -> list[SessionRow]:
         if row.session_id in pages else row
         for row in _public_rows(session=session, stored=stored)
     ]
+
+
+def read_session_authors(*, session: Session, session_ids: list[str]) -> dict[str, str]:
+    """The person whose agent each session is, by session id."""
+    return dict(session.exec(select(FactorySessionRow.session_id, FactorySessionRow.user_id).where(
+        col(FactorySessionRow.session_id).in_(session_ids),
+    )).all())
 
 
 def read_deleted_projects_coordinators(*, session: Session, projects: StoredProjects) -> list[SessionRow]:

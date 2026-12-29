@@ -139,7 +139,7 @@ def stored_work_item_id(*, session: Session, work_item_id: str) -> str | None:
 
 
 class ListedWorkItem(WorkItem):
-    """A work item as ``read_owner_work_items`` lists it."""
+    """A work item as ``read_listed_work_items`` lists it."""
 
     #: The work item's repositories, or None when the read left them unread. An empty list means the work item has
     #: no repository.
@@ -237,16 +237,16 @@ def _agent_runs() -> ColumnElement[bool]:
     )
 
 
-def read_owner_work_items(
-    *, session: Session, owner_user_id: str, with_repositories: bool, with_dropped: bool, only: str | None = None,
+def read_listed_work_items(
+    *, session: Session, belongs: ColumnElement[bool], with_repositories: bool, with_dropped: bool, only: str | None = None,
 ) -> list[ListedWorkItem]:
-    """The owner's work items, oldest first by creation time and then by ID, read in the caller's transaction.
+    """The work items ``belongs`` picks, oldest first by creation time and then by ID, read in the caller's transaction.
     Without ``with_dropped`` it leaves out each work item whose ``closed_reason`` is ``dropped``, whose
     ``pending_close`` is null and none of whose agents still runs. A dropped item with a ``pending_close`` stays,
     since the window finishes that close from it, and so does one whose agent still runs, which the Inbox keeps In
     progress until the close ends that agent. Without ``with_repositories`` each record's ``repositories`` is None,
     since the read left them unread (``_read_many``). ``only`` reads the one work item with that ID."""
-    query = select(FactoryWorkItemRow).where(FactoryWorkItemRow.owner_user_id == owner_user_id)
+    query = select(FactoryWorkItemRow).where(belongs)
     if only is not None:
         query = query.where(FactoryWorkItemRow.id == only)
     if not with_dropped:

@@ -27,7 +27,10 @@ from cowork.factory.agents_preferences import router as agents_preferences_route
 from cowork.factory.ask_routes import router as ask_router
 from cowork.factory.branch_routes import router as branch_router
 from cowork.factory.checkout import read_checkout_revision
-from cowork.factory.cloud import FactoryCaller, learn_callers_teams, run_factory_read
+from cowork.factory.access import Whose
+from cowork.factory.caller import in_org_mode
+from cowork.factory.cloud import FactoryCaller, learn_callers_teams, run_factory_read, run_factory_write
+from cowork.factory.cloud_stop_routes import router as cloud_stop_router
 from cowork.factory.contract import (
     CLAUDE_TRUST_SESSION_UNKNOWN,
     CONTINUE_NOT_DUE,
@@ -170,6 +173,7 @@ router.include_router(launch_router)
 router.include_router(branch_router)
 router.include_router(work_settings_router)
 router.include_router(session_end_router)
+router.include_router(cloud_stop_router)
 router.include_router(session_resume_router)
 router.include_router(agent_view_router)
 router.include_router(records_delete_router)
@@ -326,19 +330,28 @@ def edit_project_claude_trust(
         ) from None
 
 
-@router.patch("/work-items/{work_item_id}", dependencies=[Depends(require(WindowProof))], response_model=WorkItem)
-def edit_work_item(
-    work_item_id: str,
-    patch: WorkItemPatch,
-    request: Request,
-    signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
-) -> WorkItem | JSONResponse:
+def _work_item_editor(
+    *, request: Request, signed_in: str | None = Header(default=None, alias=FACTORY_SIGNED_IN_HEADER),
+) -> str:
+    """Who edits a work item: the caller in org mode, whom the gate proved, and else the desktop's signed-in window."""
+    if in_org_mode():
+        return require_factory_owner()
     # Outside a v2 desktop launch WindowProof has no handoff to validate.
     if app_secret.held_handoff() is None:
         raise HTTPException(status_code=401, detail=SIGNED_IN_ACCOUNT_REQUIRED)
-    owner = require_signed_in_owner(request=request, signed_in=signed_in)
+    return require_signed_in_owner(request=request, signed_in=signed_in)
+
+
+@router.patch("/work-items/{work_item_id}", dependencies=[Depends(require(WindowProof))], response_model=WorkItem)
+async def edit_work_item(
+    *, work_item_id: str, patch: WorkItemPatch, owner: Annotated[str, Depends(_work_item_editor)],
+) -> WorkItem | JSONResponse:
+    # A change of repositories looks the Project up.
+    await learn_callers_teams()
     try:
-        return patch_work_item(db_uri=_db_uri(), owner_user_id=owner, work_item_id=work_item_id, patch=patch)
+        return await run_factory_write(lambda: patch_work_item(
+            db_uri=_db_uri(), owner_user_id=owner, work_item_id=work_item_id, patch=patch,
+        ))
     except (WorkItemNotFound, WorkItemProjectNotFound):
         raise HTTPException(status_code=404, detail="work_item_not_found") from None
     except WorkItemRepositoryError as error:
@@ -359,17 +372,22 @@ async def get_factory_version() -> FactoryVersion:
 
 
 @router.get("/state", response_model=FactoryState)
-async def get_factory_state(*, include: list[FactoryStateInclude] = Query(default=[])) -> FactoryState:
+async def get_factory_state(
+    *, include: list[FactoryStateInclude] = Query(default=[]), whose: Whose = Query(default="me"),
+) -> FactoryState:
     """The snapshot a consumer loads before it follows the stream.
 
     It is lean unless ``?include=`` names more (``FactoryStateInclude``): each work item's ``repositories`` is null
     without ``include=repositories``, and dropped work items with no pending close are left out without
     ``include=dropped``. The parameter repeats, and an unknown value gets **422**. ``included`` names what was sent.
+
+    In org mode it holds the caller's own agents, asks and work items in the projects they see. ``?whose=everyone``
+    adds everyone else's there, each with its person's id and without the words that person typed, or anything a
+    window acts on by itself (``snapshot``). On the desktop it changes nothing.
     """
-    if "repositories" in include:
-        await learn_callers_teams()
+    await learn_callers_teams()
     return await run_factory_read(lambda: read_factory_state(
-        db_uri=_db_uri(), owner_user_id=factory_owner_user_id(), include=frozenset(include),
+        db_uri=_db_uri(), owner_user_id=factory_owner_user_id(), include=frozenset(include), whose=whose,
     ))
 
 
@@ -403,18 +421,31 @@ async def stream_factory_events(
     )
 
 
+def _events_reader() -> str | None:
+    """Who reads an agent's events: the caller in org mode, the signed-in account in the Factory desktop, and nobody
+    by name outside both, where one person's own install reads every event."""
+    if in_org_mode():
+        return require_factory_owner()
+    require_single_user()
+    reader = factory_desktop_owner()
+    if reader == "":
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    return reader
+
+
 @router.get(
-    factory_route(SESSION_EVENTS_PATH), dependencies=[Depends(require_single_user)],
+    factory_route(SESSION_EVENTS_PATH),
     responses={
         200: {"model": SessionEventsPage},
         401: {"description": "signed_in_account_required: the Factory desktop's window is signed out"},
-        403: {"description": "not available on shared deployments yet"},
-        404: {"description": "session_not_found: the session isn't one of the signed-in account's agents"},
+        403: {"description": "not available on shared deployments yet: a server that trusts identity headers"},
+        404: {"description": "session_not_found: the session isn't an agent the signed-in account may read"},
     },
 )
 async def get_session_events(
     *,
     session_id: SessionIdText,
+    reader: Annotated[str | None, Depends(_events_reader)],
     # SQLite can't bind a larger integer, and no seq passes it.
     after: int = Query(default=0, ge=0, le=SQLITE_MAX),
     limit: int = Query(default=SESSION_EVENTS_DEFAULT_LIMIT, ge=1, le=SESSION_EVENTS_MAX_LIMIT),
@@ -424,23 +455,21 @@ async def get_session_events(
     needs no window proof.
 
     In the Factory desktop it serves only the signed-in account's own agent,
-    and only that account's events of it. Outside the desktop, with no owner
-    in the launch environment, it serves every event of the session, as the
-    stream sends every event in full there. The page's JSON is built on a
-    worker thread, so a page of large tool steps never holds the event loop
+    and only that account's events of it. In org mode it serves an agent of
+    any project the caller sees, without the words typed to someone else's
+    agent. Outside both, with no owner in the launch environment, it serves
+    every event of the session, as the stream sends every event in full
+    there. The page's JSON is built on a worker thread, so a page of large tool steps never holds the event loop
     that serves the stream.
     """
-    owner = factory_desktop_owner()
-    if owner == "":
-        raise HTTPException(status_code=401, detail="signed_in_account_required")
-
     def page_json() -> str:
         return read_session_events(
-            db_uri=_db_uri(), session_id=session_id, owner=owner, after=after, limit=limit,
+            db_uri=_db_uri(), session_id=session_id, reader=reader, after=after, limit=limit,
         ).model_dump_json()
 
+    await learn_callers_teams()
     try:
-        body = await asyncio.to_thread(page_json)
+        body = await run_factory_read(page_json)
     except UnknownSession:
         raise HTTPException(status_code=404, detail="session_not_found") from None
     return Response(body, media_type="application/json")

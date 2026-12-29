@@ -893,7 +893,7 @@ Every route declares its permission at its own definition, and `create_app()` re
 | `Authenticated` | a verified `Principal` |
 | `AuthenticatedInOrgMode` | a verified `Principal`, in MindsHub mode only; a no-op on desktop |
 | `AuthenticatedOrgAdmin` | ... plus org-admin standing |
-| `FactoryCaller` | on the desktop, the caller being on this machine, as `LoopbackDesktopOnly` checks; in MindsHub mode, a verified `Principal` of an organization `COWORK_FACTORY_CLOUD_ORG_IDS` names, on a route `CLOUD_ROUTES` opens there, and 404 to any other (`cowork.factory.cloud`). Every Factory route's class |
+| `FactoryCaller` | on the desktop, the caller being on this machine, as `LoopbackDesktopOnly` checks; in MindsHub mode, a verified `Principal` of an organization `COWORK_FACTORY_CLOUD_ORG_IDS` names, on a route `CLOUD_ROUTES` opens there, and 404 to any other (`cowork.factory.cloud`). There it also refuses a change to another person's record with 403 `not_author` (`cowork.factory.access`). Every Factory route's class |
 | `WindowProof` | the launch hand-off's window proof in `X-Cowork-Window-Proof`, declared after the route's own class, or alone on a route that is open by design where no hand-off is held. A no-op without the hand-off ([The desktop launch](#the-desktop-launch)). Pinned route by route, with a written reason, in `tests/test_window_proof_pin.py` |
 
 ```python
