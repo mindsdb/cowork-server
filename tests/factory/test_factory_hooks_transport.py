@@ -42,6 +42,10 @@ HOOK_TOKEN = "synthetic-session-hook-token"
 MCP_TOKEN = "synthetic-session-mcp-token"
 HASHES = {name: hashlib.sha256(token.encode()).hexdigest() for name, token in (("hooks", HOOK_TOKEN), ("mcp", MCP_TOKEN))}
 STOP = {"session_id": "harness-id", "hook_event_name": "Stop"}
+# On a loaded CI runner one of these tests can take 9 s that takes under 1 s locally, so the
+# waits leave it room. Each still fails on a real hang, only later.
+TEST_LIMIT = 60
+POLL_LIMIT = 30
 
 
 @dataclass
@@ -55,8 +59,8 @@ class Sidecar:
 def _socket_client(path: Path) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         base_url="http://localhost", transport=httpx.AsyncHTTPTransport(uds=str(path)),
-        # A hook that asks stays open until the test answers; each test's own asyncio.timeout bounds a hang.
-        headers={HOOK_TOKEN_HEADER: HOOK_TOKEN}, timeout=30,
+        # A hook that asks stays open until the test answers; each test's TEST_LIMIT bounds a hang.
+        headers={HOOK_TOKEN_HEADER: HOOK_TOKEN}, timeout=POLL_LIMIT,
     )
 
 
@@ -96,7 +100,7 @@ def sidecar(factory_home, monkeypatch, loopback_server, request):
             pointer = folder / SOCKET_POINTER
             path = Path(pointer.read_text().strip()) if pointer.exists() else folder / SOCKET_NAME
             async with loopback_server(app) as url:
-                async with httpx.AsyncClient(base_url=url, trust_env=False, timeout=30) as api, _socket_client(path) as hooks:
+                async with httpx.AsyncClient(base_url=url, trust_env=False, timeout=POLL_LIMIT) as api, _socket_client(path) as hooks:
                     yield Sidecar(api, hooks, app.state.hook_receiver, path)
         finally:
             await listener.stop()
@@ -158,7 +162,7 @@ async def test_retries_body_limit_and_independent_permission_responses(sidecar, 
         yield b" " * MAX_HOOK_BYTES
         yield b" "
 
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         too_large = await server.hooks.post(HOOKS_PATH, content=oversized())
         assert too_large.request.headers["Transfer-Encoding"] == "chunked"
@@ -213,7 +217,7 @@ async def test_restart_reclaims_a_stale_socket_and_requires_reregistration(sidec
 
 
 async def _open_asks(server, count):
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(POLL_LIMIT):
         while True:
             snapshot = await server.api.get("/api/v1/factory/state", headers=BEARER)
             snapshot.raise_for_status()
@@ -350,7 +354,7 @@ async def test_permission_hook_through_window_and_native_dialog(
     path = tmp_path / "claude" / "projects" / "-work" / "harness-id.jsonl"
     path.parent.mkdir(parents=True)
     located = {"transcript_path": str(path)} if transcript is not None else {}
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
@@ -442,7 +446,7 @@ async def test_a_sent_answer_waiting_for_its_transcript_holds_no_queue_and_settl
 ):
     """A delivered answer no longer holds its agent, and the next hook of any kind reads the transcript again."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             first_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -479,7 +483,7 @@ async def test_a_later_run_allowed_by_the_saved_rule_cannot_take_over_the_answer
     sidecar, factory_home, transcript_path,
 ):
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
@@ -511,7 +515,7 @@ async def test_the_next_prompt_settles_an_answer_its_turn_left_waiting(
 ):
     """Escape ends a turn with no Stop. The next prompt means every result of the last one is written."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -534,7 +538,7 @@ async def test_the_next_prompt_settles_an_answer_its_turn_left_waiting(
 
 async def test_a_subagents_report_cannot_take_a_main_thread_answer(sidecar, factory_home, transcript_path):
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -560,7 +564,7 @@ async def test_a_subagents_inbox_answer_stays_unconfirmed(sidecar, factory_home,
     path = tmp_path / "claude" / "projects" / "-work" / "harness-id.jsonl"
     path.parent.mkdir(parents=True)
     located = {"transcript_path": str(path), "agent_id": "helper"}
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -581,7 +585,7 @@ async def test_a_teammates_sent_answer_outlives_the_leads_next_prompt(sidecar, f
     """An in-process teammate's dialog outlives the lead's turns, so only the teammate's own hooks settle its answer."""
     located = {"transcript_path": str(transcript_path)}
     teammate = {"agent_id": "aworker-1", "agent_type": "worker"}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located, **teammate)))
@@ -605,7 +609,7 @@ async def test_an_earlier_run_of_a_denied_command_cannot_settle_its_card(sidecar
     """The terminal answered the command's first dialog, and the Inbox denies its second. Another tool reports while
     Claude Code still holds the denial's lines, so the card waits for them and then ends as the user's denial."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             first_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -638,7 +642,7 @@ async def test_a_later_run_of_a_denied_command_cannot_take_its_card(sidecar, fac
     """After the Inbox denial applied, the agent runs the same command again with no dialog, because a rule or
     the mode now allows it. That run's report isn't the denied call's."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -662,7 +666,7 @@ async def test_a_subagents_answer_closing_first_leaves_the_main_threads_answer_w
     """Two answers wait in one conversation. The subagent's closes first, and the main thread's still settles
     at a later hook that changes no ask, which comes in only while the conversation has an answer to watch."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             main_request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -696,7 +700,7 @@ async def test_a_prompt_typed_while_the_turn_runs_leaves_a_sent_answer_waiting(
     """A prompt typed while the turn runs carries the turn's prompt ID, and Claude Code hasn't written the
     tool's result yet, so the card waits for the transcript."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -721,7 +725,7 @@ async def test_a_prompt_typed_while_the_turn_runs_leaves_a_sent_answer_waiting(
 async def test_an_esc_on_a_sent_denials_dialog_marks_it_interrupted(sidecar, factory_home, transcript_path):
     """The user's Esc rejects the dialog beside a sent deny. The card is the tab's, and no key in the tab answered it."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -745,7 +749,7 @@ async def test_a_sent_plain_deny_stops_the_agent_and_its_own_interrupt_settles_t
     """A Deny with no note stops the agent, as the terminal's No does. Claude Code 2.1.348 then writes the same lines
     as for its own No, with no hook decision, and pins the Interrupt on ``system`` where the tab's Esc pins ``user``."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -771,7 +775,7 @@ async def test_a_stop_pinned_on_system_is_not_the_stop_of_a_deny_that_lets_the_a
     """A Deny with a note, and a subagent's Deny, let the agent go on, so neither stops it. A stop that Claude Code
     pins on ``system`` after one is not that Deny's own, so it doesn't confirm the card's answer."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located, **fields)))
@@ -808,7 +812,7 @@ async def test_a_delivered_answer_ends_the_agents_wait_before_its_card_settles(s
         assert response.status_code == 200, response.text
         return response.json()["recorded"]
 
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         prompt = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "run it", "prompt_id": "prompt"}
         assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
@@ -837,7 +841,7 @@ async def test_an_answer_settled_at_a_later_hook_counts_in_the_turn_it_was_sent(
 ):
     """Stop stores the turn's end, and the next prompt the next turn's start, before either settles the answer."""
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         prompt = {**STOP, **located, "hook_event_name": "UserPromptSubmit", "prompt": "run it", "prompt_id": "prompt"}
         assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
@@ -870,7 +874,7 @@ async def test_a_restart_leaves_a_sent_answer_for_its_transcript(sidecar, factor
     from cowork.factory.ask_broker import get_ask_broker
 
     located = {"transcript_path": str(transcript_path)}
-    async with sidecar() as server, asyncio.timeout(15):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest", **located)))
@@ -906,7 +910,7 @@ async def test_unverified_release_and_terminal_only_tools(sidecar, monkeypatch, 
 
     if payload.get("tool_name") != "Bash":
         monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         assert (await server.hooks.post(HOOKS_PATH, json=payload)).json() == {}
         ask, = await _open_asks(server, 1)
@@ -922,7 +926,7 @@ async def test_unverified_release_and_terminal_only_tools(sidecar, monkeypatch, 
 
 
 async def test_tool_report_settles_only_oldest_matching_ask_in_its_conversation(sidecar, factory_home):
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         for _ in range(2):
             assert (await server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest"))).json() == {}
@@ -934,7 +938,7 @@ async def test_tool_report_settles_only_oldest_matching_ask_in_its_conversation(
         assert (await server.hooks.post(HOOKS_PATH, json=post)).json() == {}
         assert [row["ask_id"] for row in await _open_asks(server, 1)] == [second[0]]
     # A new receiver sees the previous tool-use id again after a restart.
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         assert (await server.hooks.post(HOOKS_PATH, json=post)).json() == {}
         assert [row["ask_id"] for row in await _open_asks(server, 1)] == [second[0]]
@@ -949,7 +953,7 @@ async def test_session_exit_withdraws_live_hold_without_recording_a_user_answer(
     from cowork.factory import claude_permission_asks
 
     monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook("PermissionRequest")))
@@ -1120,7 +1124,7 @@ async def test_credential_argument_is_absent_from_permission_storage(sidecar, fa
     monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
     fixture_value = "example-test-value-4520"
     request = _tool_hook("PermissionRequest", tool_input={"command": command.format(value=fixture_value)})
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         assert (await server.hooks.post(HOOKS_PATH, json=request)).json() == {}
         ask, = await _open_asks(server, 1)
@@ -1332,7 +1336,7 @@ async def test_a_dialogs_own_reminder_leaves_no_card_once_its_tool_reports(
     report = {**_LIVE_CALL, "hook_event_name": "PostToolUse", "tool_use_id": "toolu_01NL4g2mmPTePHfrgGiCQDSS",
               "tool_response": {"stdout": "", "stderr": "", "interrupted": False, "isImage": False, "noOutputExpected": True}}
     stop = {**_LIVE_TURN, "hook_event_name": "Stop", "last_assistant_message": "Ran `touch probe.txt` and it succeeded with no output."}
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         assert (await server.hooks.post(HOOKS_PATH, json=prompt)).json() == {}
         async with asyncio.TaskGroup() as group:
@@ -1364,7 +1368,7 @@ async def test_an_inbox_allow_leaves_no_terminal_card_for_its_permission_notific
     # Models a release whose asks the Inbox answers. Claude Code's agent list opens a card for any dialog that still waits.
     monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
     notice = {**STOP, "hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Waiting"}
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         if notice_first:
             assert (await server.hooks.post(HOOKS_PATH, json=notice)).json() == {}
@@ -1492,7 +1496,7 @@ async def test_a_plans_keep_planning_goes_to_its_hook_not_to_a_hand_off(sidecar,
 
     monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
     plan = {"plan": "# Plan\n\n1. Split the parser."}
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         async with asyncio.TaskGroup() as group:
             request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
@@ -1553,7 +1557,7 @@ async def test_approve_plan_reaches_its_hook_with_the_plan_and_the_mode_after_th
 
     monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
     plan = {"plan": "# Plan\n\n1. Split the parser."}
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         # A go that asks first in the Inbox launches with --permission-mode default, which the spawn stores as the
         # tab's permission_pick. That stored flag alone sets the writer's mode after the go.
@@ -1637,7 +1641,7 @@ async def test_the_users_plan_approval_adds_the_writers_worktree_rules_and_recor
     cwd.mkdir()
     extra.mkdir()
     plan = {"plan": "# Plan\n\n1. Fix slugify."}
-    async with sidecar() as server, asyncio.timeout(10):
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
         assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
         _ask_first_go(factory_home, ask_first=ask_first)
         _worktree_tab(factory_home, cwd=cwd, extra=extra, worktree=worktree)
