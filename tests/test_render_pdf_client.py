@@ -67,7 +67,7 @@ class _PageCount:
 def page_counts(monkeypatch) -> list[_PageCount]:
     """Each page count of the test, watched through its stop hook.
 
-    A CI runner can freeze the whole process for seconds, and a garbage
+    A busy CI runner can stall the process for seconds, and a garbage
     collection of the test session's heap can land in the count, so neither
     wall time nor CPU time shows whether the count stopped.
     """
@@ -100,7 +100,7 @@ def _assert_the_count_stopped(counts: list[_PageCount], *, pdf: bytes, within: f
     """The count of ``pdf`` had at most ``within`` seconds, and pypdf did
     nothing more once they had passed.
 
-    A freeze can use up the budget before the count starts. Then there is no
+    A stall can use up the budget before the count starts. Then there is no
     count of ``pdf`` to stop.
     """
     for count in counts:
