@@ -610,7 +610,7 @@ def test_both_codex_harnesses_measure_full_valid_notes_in_code_points(*, harness
     assert "tray_read" not in _text(message=over)
 
 
-@pytest.mark.parametrize("count", [20, 100])
+@pytest.mark.parametrize("count", [9, 100])
 def test_a_codex_tab_reopen_counts_prompt_bytes_but_a_live_tab_keeps_the_message_inline(count):
     notes = [
         TrayMessageNote(anchor=_anchor(quote="The clock drifts."), note="時" * 4_000, line=3, number=i)
@@ -626,7 +626,7 @@ def test_a_codex_tab_reopen_counts_prompt_bytes_but_a_live_tab_keeps_the_message
     live = message(None)
     assert live.inline and live.formatted_length < TRAY_CODEX_TAB_MAX_CHARS
     full = _text(message=live)
-    if count == 20:
+    if count == 9:
         # The whole message fits at the exact byte limit, even with three bytes per note character.
         budget = len(full.encode())
         assert len(full) < budget < TRAY_CODEX_TAB_PROMPT_MAX_BYTES

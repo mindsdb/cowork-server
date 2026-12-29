@@ -639,8 +639,10 @@ TRAY_TYPED_MAX_CHARS = 16_000
 TRAY_CODEX_ENGINE_MAX_CHARS = 200_000
 TRAY_CODEX_TAB_MAX_CHARS = 1_048_576
 
-#: UTF-8 bytes in the single prompt argument to a Codex tab reopen.
-TRAY_CODEX_TAB_PROMPT_MAX_BYTES = 262_144
+#: UTF-8 bytes in the single prompt argument to a Codex tab reopen. Linux takes
+#: at most 131,071 bytes in one argument, so the limit stays below that on every
+#: platform. Mirrored in cowork's src/shared/factory-contract.ts.
+TRAY_CODEX_TAB_PROMPT_MAX_BYTES = 120_000
 
 #: The most code points in one note's text. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
