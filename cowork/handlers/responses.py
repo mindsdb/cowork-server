@@ -2075,7 +2075,7 @@ class ResponsesHandler:
         try:
             has_credential = (
                 (self.scope.org_mode and getattr(self, "mindshub_bearer", None))
-                or ((turn_llm or {}).get("llm") or {}).get("api_key")
+                or _gate_block(turn_llm).get("api_key")
             )
             if not has_credential:
                 return None
@@ -2113,7 +2113,7 @@ class ResponsesHandler:
             bearer = self.mindshub_bearer
         else:
             # A remote turn's minted key, else the stored key (on the desktop, the held credential).
-            bearer = ((turn_llm or {}).get("llm") or {}).get("api_key")
+            bearer = _gate_block(turn_llm).get("api_key")
             if not bearer:
                 if settings is None:
                     settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
