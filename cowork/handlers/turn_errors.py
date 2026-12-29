@@ -33,21 +33,11 @@ from urllib.parse import urlparse
 
 from anton.core.llm.provider import (
     AllowanceExhaustedError,
+    BudgetExceededError,
     FreeServingPausedError,
+    ModelCallTimeoutError,
     WalletEmptyError,
 )
-
-try:
-    from anton.core.llm.provider import BudgetExceededError
-except ImportError:  # TODO(ENG-1585): import it above once uv.lock pins an anton that has it.
-
-    class BudgetExceededError(Exception):  # type: ignore[no-redef]
-        """Stand-in for an anton without the type, with anton's signature; anton never raises it."""
-
-        def __init__(self, message: str, *, reason: str = "", status_code: int | None = None, **_: object):
-            super().__init__(message)
-            self.reason = reason
-            self.status_code = status_code
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from cowork.coding.context import (
@@ -852,11 +842,9 @@ def is_model_timeout_error(exc: Exception) -> bool:
     """Whether ``exc`` is anton's ``ModelCallTimeoutError``: a model call sent
     no output within its deadline.
 
-    Typed check first, imported lazily because the installed anton can predate
-    the class; it keeps matching if anton ever changes the class's wire code.
-    The duck-typed fallback, for an anton that predates or moved the class,
-    keys on the structured ``code`` and excludes anything carrying
-    ``.response`` or ``.request``. An SDK error fills ``.code`` from a body a
+    Typed check first; it keeps matching if anton ever changes the class's
+    wire code. The duck-typed fallback keys on the structured ``code`` and
+    excludes anything carrying ``.response`` or ``.request``. An SDK error fills ``.code`` from a body a
     BYOK endpoint controls, and the OpenAI and Anthropic SDKs set ``.request``
     on every error, including the bare ``APIError`` that a mid-stream SSE
     error frame raises with no ``.response``. anton also wraps that bare error
@@ -864,13 +852,8 @@ def is_model_timeout_error(exc: Exception) -> bool:
     ``OpenAIProvider``'s stream readers), so it should never arrive here
     unwrapped.
     """
-    try:
-        from anton.core.llm.provider import ModelCallTimeoutError
-
-        if isinstance(exc, ModelCallTimeoutError):
-            return True
-    except ImportError:
-        pass
+    if isinstance(exc, ModelCallTimeoutError):
+        return True
     return (
         getattr(exc, "code", None) == MODEL_TIMEOUT_CODE
         and not hasattr(exc, "response")

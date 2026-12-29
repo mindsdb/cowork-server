@@ -564,11 +564,8 @@ def test_styles_answer_antons_catalog_summary(monkeypatch):
     assert styles.list_styles() == SUMMARY
 
 
-def test_styles_are_empty_on_an_anton_without_the_catalog(monkeypatch):
+def test_styles_are_empty_when_the_catalog_cant_be_read(monkeypatch):
     from cowork.api.v1.endpoints import styles
-
-    monkeypatch.setattr(styles, "style_catalog", lambda: None)
-    assert styles.list_styles() == []
 
     def broken():
         raise RuntimeError("bad catalog")
