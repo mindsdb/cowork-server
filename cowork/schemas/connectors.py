@@ -643,7 +643,7 @@ class ConnectionToolContext(BaseModel):
 
 class ToolContextResponse(BaseModel):
     """The tool-context answer: the caller's MCP connections left on, in turn
-    order; empty in org mode or with an anton that has no helper."""
+    order; empty with an anton that has no helper."""
 
     connections: list[ConnectionToolContext]
 

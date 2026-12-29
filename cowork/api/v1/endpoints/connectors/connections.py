@@ -24,7 +24,7 @@ from cowork.schemas.connectors import (
     ToolContextRequest,
     ToolContextResponse,
 )
-from cowork.services.connectors import app_held, slack_rest
+from cowork.services.connectors import app_held, org_tool_context, slack_rest
 from cowork.services.connectors.catalog import ConnectorCatalog
 from cowork.services.connectors.connections import ConnectionsService
 from cowork.services.connectors.custom_mcp import CUSTOM_MCP_ENGINE, is_connection_id, is_custom_mcp
@@ -168,6 +168,14 @@ def _display_description(text: str) -> str:
     return text[:TOOL_CONTEXT_DESCRIPTION_CHARS] + "…"
 
 
+def _tool_context_response(rows: list[dict]) -> ToolContextResponse:
+    """The route's answer for anton's rows, each description cut for display."""
+    for row in rows:
+        for tool in row["tools"]:
+            tool["description"] = _display_description(tool["description"])
+    return ToolContextResponse(connections=rows)
+
+
 # AuthenticatedInOrgMode, and the app secret where the server holds one: the
 # route opens a live session to each MCP server with its stored token, which
 # other code on the desktop must not trigger (as the custom MCP routes).
@@ -176,20 +184,21 @@ def _display_description(text: str) -> str:
     response_model=ToolContextResponse,
     dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require_app_secret)],
 )
-async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep):
+async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep, request: Request):
     """The MCP tools each of the caller's connections would send with a
     message, with estimated sizes, leaving out the chat's turned-off ones.
 
     Input: the chat's turned-off connections (at most
     MAX_TOOL_CONTEXT_DISABLED). Output: one entry per MCP connection, in turn
     order, with tool names as the turn registers them. Opens and closes one
-    MCP session per connection. Org mode, whose turns run in a pod, and an
-    anton without the helper answer an empty list.
+    MCP session per connection. An anton without the helper answers an empty list.
     """
     describe = _anton_tool_context()
-    if scope.org_mode or describe is None:
+    if describe is None:
         return ToolContextResponse(connections=[])
     hidden = frozenset((item.engine, item.name) for item in body.disabled_connections)
+    if scope.org_mode:
+        return _tool_context_response(await org_tool_context.member_tool_context(request, hidden, describe))
 
     def _read() -> tuple[object, list[dict]]:
         """The scope's turn vault without the hidden connections, and its
@@ -198,11 +207,7 @@ async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep):
         return vault, vault.list_connections()
 
     vault, connections = await run_efs(_read, scope=scope)
-    rows = await describe(vault, connections)
-    for row in rows:
-        for tool in row["tools"]:
-            tool["description"] = _display_description(tool["description"])
-    return ToolContextResponse(connections=rows)
+    return _tool_context_response(await describe(vault, connections))
 
 
 # Non-secret fields surfaced from auth's connection-detail response —
