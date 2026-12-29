@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 from cowork.docs.diagram import (
+    CLASSDEF_TYPES,
+    COLOR_NAMES,
     CONFIG,
     DIAGRAM_JS,
     FRAME_HTML,
@@ -28,13 +30,13 @@ from cowork.docs.export import _document, clipboard, export_bytes
 from cowork.docs.markdown import parse_markdown
 from cowork.docs.model import SCHEMA, normalize_doc
 from cowork.docs.prompt import DOC_PROMPT, DOC_SKILL_MD
-from cowork.docs.render import PAGE_CSS, doc_html
+from cowork.docs.render import PAGE_CSS, PAGE_PALETTES, doc_html
 from cowork.services.preview_shim import js_string
 
 # Shared with cowork (components/markdown/drawMermaid.js); see its README. The
 # same digest is pinned in cowork's components/markdown/drawMermaid.test.js.
 _CONTRACT_BYTES = (Path(__file__).parent / "fixtures" / "docs_diagram" / "contract.json").read_bytes()
-_CONTRACT_SHA256 = "94e899e431a72bca69e70a86cb6662a0947781aef5c590a0225b874d2436d992"
+_CONTRACT_SHA256 = "e09665c24785e15b0a16ac147a6686c78b3183d3cb5ec7d9a8d4f9c38667cf14"
 _CONTRACT = json.loads(_CONTRACT_BYTES)
 
 SOURCE = "flowchart LR\n  A[Start] --> B[End]"
@@ -156,6 +158,75 @@ def test_the_frame_answers_its_parent_only(tmp_path):
     ]
 
 
+# The same frame, asked to draw one source with the light colour names; it answers
+# with the source Mermaid would get.
+_NAMES_HARNESS = r"""
+const [asked, names] = JSON.parse(process.argv[1]);
+const handlers = [], head = { appendChild: (s) => eval(s.textContent) };
+const document = { head, createElement: () => ({}) }, window = globalThis;
+const parent = { postMessage: (m) => console.log(JSON.stringify(m.svg)) };
+function addEventListener(type, f) { handlers.push(f); }
+const send = (data) => handlers.forEach((f) => f({ source: parent, data }));
+__FRAME__
+let ready = false;
+globalThis.stub = { initialize: () => { ready = true; }, render: async (id, s) => ({ svg: s }),
+  detectType: () => { if (!ready || !asked.type) throw new Error('unknown'); return asked.type; } };
+send({ code: 'window.mermaid = globalThis.stub', config: { maxTextSize: 20000 }, names });
+send({ id: 1, source: asked.source });
+"""
+
+
+def _drawn_source(source: str, type_: str | None) -> str:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    done = subprocess.run([node, "-e", _NAMES_HARNESS.replace("__FRAME__", _frame_script()),
+                           json.dumps([{"source": source, "type": type_}, _CONTRACT["tones"]["light"]])],
+                          capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(done.stdout)
+
+
+@pytest.mark.parametrize("case", _CONTRACT["name_cases"], ids=lambda c: c["why"])
+def test_a_colour_name_becomes_a_class_unless_the_source_defines_it(case):
+    source = case["source"].ljust(case.get("fill_to", 0), "x")
+    lines = "".join(f"\nclassDef {n} fill:{fill},stroke:{ink},color:{ink}"
+                    for n, (fill, ink) in _CONTRACT["tones"]["light"].items() if n in case["added"])
+    assert _drawn_source(source, case["type"]) == source + lines
+
+
+def test_a_source_of_no_known_type_is_drawn_as_it_is():
+    assert _drawn_source("A:::green", None) == "A:::green"
+
+
+# The page's own half: `look()` under node, where a token computes to `rgb()` and a
+# mix to `color(srgb …)`, as in a browser.
+_LOOK_HARNESS = r"""
+const probe = { style: {}, remove() {} }, root = {};
+const document = { documentElement: root, createElement: () => probe, body: { appendChild: (el) => el },
+  querySelectorAll: () => [] };
+const matchMedia = () => ({ matches: false }), addEventListener = () => {};
+const getComputedStyle = (el) => el === root ? { colorScheme: 'light' }
+  : { color: el.style.color.startsWith('color-mix(') ? 'color(srgb 0.2 0.4 0.6)' : 'rgb(1, 2, 255)' };
+"""
+
+
+def test_the_page_resolves_every_colour_before_mermaid_gets_it():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    script = DIAGRAM_JS.removeprefix("<script>").removesuffix("</script>")
+    script = script.replace("async function draw(){", "console.log(JSON.stringify(look()));async function draw(){", 1)
+    done = subprocess.run([node, "-e", _LOOK_HARNESS + script], capture_output=True, text=True, timeout=30, check=True)
+    seen = json.loads(done.stdout)
+    assert seen["names"] == {name: ["#0102ff", "#0102ff"] for name in COLOR_NAMES}
+    variables = seen["config"]["themeVariables"]
+    assert variables["pie1"] == "rgb(51, 102, 153)"
+    assert variables["pieSectionTextColor"] == variables["xyChart"]["titleColor"] == "rgb(1, 2, 255)"
+    assert variables["pieOpacity"] == "1"
+    # Mermaid splits this one at commas.
+    assert variables["xyChart"]["plotColorPalette"] == ", ".join(["#0102ff"] * 8)
+
+
 def test_the_page_script_parses(tmp_path):
     node = shutil.which("node")
     if not node:
@@ -203,6 +274,14 @@ def test_the_version_settings_and_colours_are_the_contracts():
     assert MERMAID_URL == f"https://cdn.jsdelivr.net/npm/mermaid@{_CONTRACT['mermaid_version']}/dist/mermaid.min.js"
     assert CONFIG == _CONTRACT["config"]
     assert THEME_TOKENS == _CONTRACT["theme_variables"]
+    assert CLASSDEF_TYPES == _CONTRACT["classdef_types"]
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_palette_is_the_contracts(scheme):
+    page = PAGE_PALETTES[scheme]
+    assert [page[f"--series-{i}"] for i in range(1, 9)] == _CONTRACT["series"][scheme]
+    assert {name: [page[t] for t in tokens] for name, tokens in COLOR_NAMES.items()} == _CONTRACT["tones"][scheme]
 
 
 def test_the_frame_takes_no_room_and_never_prints():
