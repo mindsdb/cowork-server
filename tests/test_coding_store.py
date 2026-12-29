@@ -17,6 +17,8 @@ from cowork.coding.contracts import (
 )
 from cowork.coding.store import CodingStore
 
+from tests.support.waits import HANG_SECONDS
+
 
 def session(session_id: str = "session-1") -> CodingSession:
     return CodingSession(
@@ -304,7 +306,7 @@ def test_listing_sessions_takes_no_session_lock(tmp_path: Path) -> None:
     holder = threading.Thread(target=store.update_session, args=("first", hold_lock))
     holder.start()
     try:
-        assert holding.wait(timeout=2)
+        assert holding.wait(timeout=HANG_SECONDS)
         listed: list[list[CodingSession]] = []
         lister = threading.Thread(target=lambda: listed.append(store.list_sessions()))
         lister.start()
@@ -334,7 +336,7 @@ def test_an_append_does_not_wait_for_a_running_list(tmp_path: Path, monkeypatch:
     lister = threading.Thread(target=store.list_sessions, name="lister")
     lister.start()
     try:
-        assert reading.wait(timeout=2)
+        assert reading.wait(timeout=HANG_SECONDS)
         appended: list[CodingEvent] = []
         appender = threading.Thread(target=lambda: appended.append(store.append_event("first", message("hello"))))
         appender.start()
