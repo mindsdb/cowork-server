@@ -32,7 +32,27 @@ Doc Markdown, used in `create_doc`, `insert` and `replace`:
   - No quotes in a sequence diagram's messages, a state's transition labels or a gantt task's name. Keep semicolons out of messages and colons out of a task's name.
   - A gantt diagram's axis shows month and day. When it runs for more than a year, add the line `axisFormat %Y-%m`.
   - Keep it to about 30 nodes, so it stays readable in the page's column. Split a bigger one.
-  - The app sets the colours and fonts. Leave out `%%{init}%%`, front matter, HTML, `click` and image shapes.
+  - Colours: leave them out by default; the app sets colours that suit the page. Set them when a colour means something (a status, an owner, a risk) or the user asks.
+    - Colour boxes with these names, which stay readable in light and dark: `green`, `red`, `yellow`, `blue`, `purple`, `gray`. Don't write a `classDef` for them.
+    - Each diagram has its own form, and another one can break it. Flowchart: `A[Paid]:::green`. ER: `ORDER:::green ||--o{ ITEM : has`. Requirement: `requirement r1:::green {`. Class diagram: `class A:::green`, where the class is declared. State and block: `class A green`, on a line of its own. For a flowchart's subgraph put `class sg green` on the last line.
+    - When the user names an exact colour, set all three: `style A fill:#BFE8CC,stroke:#1C6236,color:#0F3A1F`. For a flowchart's arrow: `linkStyle 0 stroke:#C0392B`.
+    - The other diagrams take their colours from front matter, above the diagram's first line. Put each colour in double quotes, or it is ignored:
+
+      ```
+      ---
+      config:
+        themeVariables:
+          pie1: "#2F6BFF"
+          pie2: "#FF8A3D"
+      ---
+      pie showData
+        "Tea" : 40
+        "Coffee" : 35
+      ```
+
+    - Its keys: pie `pie1`, `pie2`… in the order of the rows, not by size; timeline `cScale0`, `cScale1`…; mindmap `git0` for the root and `cScale1`… for its branches; git graph `git0`…; journey `fillType0`…, one for each section; gantt `taskBkgColor`, `activeTaskBkgColor`, `doneTaskBkgColor`, `critBkgColor`. An xychart's key is nested: `xyChart:`, then under it `plotColorPalette: "#2F6BFF, #FF8A3D"`.
+    - `primaryColor` does nothing. For every box at once: `mainBkg` and `nodeBorder` in a flowchart or class diagram, `stateBkg` in a state diagram, `actorBkg` and `actorBorder` in a sequence diagram (`noteBkgColor` for its notes).
+  - Leave out `theme`, `themeCSS`, `look`, fonts, HTML, `click` and image shapes.
   - You can't see whether it drew. Keep the syntax simple, and fix it if the user says it doesn't show.
 - Headline numbers are a fenced `metrics` block holding a JSON list (up to 8 tiles): `[{"label":"ARR","value":"$4.2M","delta":"+12% QoQ","tone":"good"}]`. `tone` is `good` or `bad` and colours the delta. Leave it out for a neutral delta.
 

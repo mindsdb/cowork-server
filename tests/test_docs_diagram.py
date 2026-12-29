@@ -266,6 +266,17 @@ def test_the_agent_is_told_about_diagrams():
     assert '`state "In review" as R`' in DOC_SKILL_MD
 
 
+def test_the_agent_is_told_how_to_colour_a_diagram():
+    (section,) = re.findall(r"(?ms)^  - Colours\b.*?(?=^- )", DOC_SKILL_MD)
+    assert all(f"`{name}`" in section for name in COLOR_NAMES)
+    for form in ("`A[Paid]:::green`", "`ORDER:::green ||--o{ ITEM : has`", "`requirement r1:::green {`",
+                 "`class A:::green`", "`class A green`", "`class sg green`"):
+        assert form in section
+    # Unquoted, a hex colour is a YAML comment.
+    assert 'pie1: "#2F6BFF"' in section and not re.search(r"pie1: #", section)
+    assert "front matter, HTML" not in DOC_SKILL_MD
+
+
 def test_the_fixture_is_the_copy_cowork_pins():
     assert hashlib.sha256(_CONTRACT_BYTES).hexdigest() == _CONTRACT_SHA256
 
