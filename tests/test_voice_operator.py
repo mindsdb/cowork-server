@@ -2194,6 +2194,35 @@ def test_ask_anton_marks_separate_work_without_changing_new():
     assert "separate: true" in operator.OPERATOR_PROMPT and "task_id 'new'" in operator.OPERATOR_PROMPT
 
 
+def test_work_goes_to_the_task_on_screen_unless_they_ask_for_a_new_one():
+    """ENG-6038: with a task on screen, work goes on in it (a follow-up is about it); a new task only when asked for,
+    or clearly unrelated, marked separate; on Home, a new task."""
+    prompt = operator.OPERATOR_PROMPT
+    assert "With a task on screen it goes to that task, by its id" in prompt
+    assert "(task_id 'new', with separate: true) only when they ask for one" in prompt
+    assert "With no task on screen (Home), work starts a new task (task_id 'new')." in prompt
+
+
+@pytest.mark.parametrize("said,args,separate", [
+    # Asked for in words: separate, whatever the model said.
+    ("Start a new task to plan the offsite.", {"task_id": "new"}, True),
+    ("Do that in a separate chat.", {"task_id": "new"}, True),
+    ("Hazlo en una nueva tarea.", {"task_id": "new"}, True),
+    # A follow-up: as the model said; the app keeps a bare 'new' in the task on screen.
+    ("Make it shorter.", {"task_id": "new"}, None),
+    ("Add a chart.", {"task_id": "t1"}, None),
+])
+async def test_a_new_task_asked_for_in_words_is_marked_separate(inference, said, args, separate):
+    call = {"id": "c1", "type": "function", "function": {"name": "ask_anton", "arguments": json.dumps({"request": said, **args})}}
+    inference.answer = httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [call]}}]})
+
+    answered = await _ask(said)
+
+    [made] = answered.json()["tool_calls"]
+    assert made["arguments"]["task_id"] == args["task_id"]
+    assert made["arguments"].get("separate") is separate
+
+
 async def test_a_tier_takes_antons_tools_only_on_the_desktop_with_v2_on(inference, monkeypatch):
     """ENG-5836 draft.12: a desktop v2 turn whose tier is act or think is never offered ask_anton or queue_for_anton,
     and an ask_anton the model makes anyway is dropped; the web (no tier, or off the desktop) is as before."""
