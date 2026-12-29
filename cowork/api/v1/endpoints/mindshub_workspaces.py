@@ -103,7 +103,7 @@ async def _forget_view_only_pick(scope: TenantScope, stored: str) -> None:
         await run_db(
             lambda session: clear_pick_if_still(unit_setting_service(session), stored), scope=scope
         )
-        token, organization_id = runtime_credential.get_minds_credential(), runtime_credential.get_organization()
+        token, organization_id = runtime_credential.get_hand_over()
         if token and organization_id:
             await asyncio.to_thread(refresh_inference_key, token, organization_id)
     except Exception:
@@ -182,7 +182,7 @@ async def set_active_mindshub_workspace(
     )
     # On a desktop, bill the new workspace from the next LLM call, not the next re-mint.
     # Both are None in org mode, where every turn mints its own key.
-    token, organization_id = runtime_credential.get_minds_credential(), runtime_credential.get_organization()
+    token, organization_id = runtime_credential.get_hand_over()
     if token and organization_id:
         await asyncio.to_thread(refresh_inference_key, token, organization_id)
     return await _build_view(request, scope)

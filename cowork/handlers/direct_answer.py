@@ -38,7 +38,7 @@ from cowork.handlers.response_routing import (
     answer_rejection,
     products_named,
 )
-from cowork.product_skill import product_facts
+from cowork.host_skills import product_facts
 
 logger = logging.getLogger(__name__)
 

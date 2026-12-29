@@ -1,20 +1,33 @@
-"""The `cowork-product` skill comes from this server on desktop, in cloud turns and in direct answers."""
+"""Cowork's own skills come from this server on desktop, in cloud turns and in direct answers."""
 
 import re
+from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from anton.cloud_turn.session import _stage_skills
+from anton.core.artifacts.preview_policy import fill_hosts, parse_preview_policy
 from anton.core.llm.identity import product_lines
+from anton.core.llm.prompt_builder import DIRECT_REPORTS_SKILL_NOTE
 from anton.core.memory import skills as anton_skills
 from anton.core.memory.skills import SkillStore
+from anton.core.tools import tool_handlers
+from anton.core.tools.generate_artifact import prompts
+from anton.core.tools.recall_skill import handle_recall_skill
 
 from cowork.handlers import direct_answer
 from cowork.handlers.responses import remote_turn_skills
-from cowork.product_skill import PRODUCT_SKILL, product_facts, with_product_skill
+from cowork.harnesses.anton_harness.harness import HOST_SKILLS_DIR
+from cowork.host_skills import DASHBOARD_SKILL, INLINE_PAGES_SKILL, PRODUCT_SKILL, product_facts, with_host_skills
+from cowork.preview_policy import preview_policy
 from cowork.schemas.turn_skills import TurnSkillEntry, turn_skills_wire
 from cowork.turnqueue.producer import _request_wire_size, _shed_skills
 from tests._turns import built_turn
+
+
+# Cowork's skills for a page written by hand, in the order a cloud turn sends them.
+PAGE_SKILLS = [DASHBOARD_SKILL, INLINE_PAGES_SKILL]
 
 
 @pytest.fixture()
@@ -29,34 +42,68 @@ def _skill(text: str) -> TurnSkillEntry:
     return TurnSkillEntry(files={"SKILL.md": f"---\nname: x\ndescription: d\n---\n{text}"})
 
 
-async def test_a_turn_on_this_server_recalls_it(anton_without_skills, tmp_path, monkeypatch):
+async def test_a_turn_on_this_server_recalls_them_all(anton_without_skills, tmp_path, monkeypatch):
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None) as turn:
         settings = turn.config.settings
         store = SkillStore(root=settings.skills_root, extra_roots=settings.skills_extra_roots)
-        skill = store.load(PRODUCT_SKILL)
+        skill, pages = store.load(PRODUCT_SKILL), [store.load(slug) for slug in PAGE_SKILLS]
     assert skill is not None and skill.label == PRODUCT_SKILL
     assert skill.declarative_md.strip() == product_facts()
+    assert [(page.label, page.provenance) for page in pages] == [(slug, "host") for slug in PAGE_SKILLS]
 
 
-def test_a_cloud_turn_recalls_it_and_never_a_persons_own(anton_without_skills):
-    block = with_product_skill({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
-    assert list(block) == [PRODUCT_SKILL, "notes"]
+def test_a_cloud_turn_recalls_the_product_skill_and_never_a_persons_own(anton_without_skills):
+    block = with_host_skills({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
+    assert list(block) == [PRODUCT_SKILL, *PAGE_SKILLS, "notes"]
     skill = SkillStore(root=_stage_skills(block)).load(PRODUCT_SKILL)
     assert skill.label == PRODUCT_SKILL and skill.declarative_md.strip() == product_facts()
 
 
-def test_a_cloud_turn_whose_skills_cant_be_read_still_has_it():
+@pytest.mark.parametrize("slug, text", [(DASHBOARD_SKILL, "HOST CONTRACT"), (INLINE_PAGES_SKILL, "INLINE AND WIDGET")])
+def test_a_cloud_turn_recalls_the_page_skills(anton_without_skills, slug, text):
+    skill = SkillStore(root=_stage_skills(with_host_skills({}))).load(slug)
+    assert skill.label == slug and text in skill.declarative_md
+
+
+@pytest.mark.parametrize("slug", PAGE_SKILLS)
+def test_a_persons_own_page_skill_wins_on_this_server(tmp_path, slug):
+    own = tmp_path / "skills" / slug
+    own.mkdir(parents=True)
+    (own / "SKILL.md").write_text(_skill("Mine.").files["SKILL.md"], encoding="utf-8")
+    store = SkillStore(root=own.parent, extra_roots=[HOST_SKILLS_DIR])
+    assert store.load(slug).declarative_md.strip() == "Mine."
+
+
+@pytest.mark.parametrize("slug", PAGE_SKILLS)
+def test_a_persons_own_page_skill_wins_in_a_cloud_turn(anton_without_skills, slug):
+    block = with_host_skills({"alpha": _skill("a"), slug: _skill("Mine.")})
+    assert list(block) == [PRODUCT_SKILL, *(s for s in PAGE_SKILLS if s != slug), "alpha", slug]
+    assert SkillStore(root=_stage_skills(block)).load(slug).declarative_md.strip() == "Mine."
+
+
+@pytest.mark.parametrize("inline_visuals", [True, False])
+async def test_inline_pages_is_recalled_only_where_the_chat_shows_them(anton_without_skills, inline_visuals):
+    store = SkillStore(root=_stage_skills(with_host_skills({})))
+    session = SimpleNamespace(_skill_store=store, history=[], inline_visuals=inline_visuals)
+    outcome = await handle_recall_skill(session, {"label": INLINE_PAGES_SKILL})
+    text = outcome if isinstance(outcome, str) else outcome.content
+    assert ("INLINE AND WIDGET" in text) is inline_visuals
+
+
+def test_a_cloud_turn_whose_skills_cant_be_read_still_has_them():
     # No session at all: reading the conversation raises.
-    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL]
+    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL, *PAGE_SKILLS]
 
 
-def test_an_oversized_request_drops_it_after_the_other_on_demand_skills():
-    params = {"skills": turn_skills_wire(with_product_skill({"alpha": _skill("a"), "beta": _skill("b")}))}
+def test_an_oversized_request_drops_them_after_the_other_on_demand_skills():
+    params = {"skills": turn_skills_wire(with_host_skills({"alpha": _skill("a"), "beta": _skill("b")}))}
     full = _request_wire_size(params)
     size = _shed_skills(params, size=full, budget=full - 1, always_on=False)
-    assert list(params["skills"]) == [PRODUCT_SKILL, "alpha"] and size == _request_wire_size(params)
+    assert list(params["skills"]) == [PRODUCT_SKILL, *PAGE_SKILLS, "alpha"] and size == _request_wire_size(params)
+    size = _shed_skills(params, size=size, budget=size - 1, always_on=False)
+    assert list(params["skills"]) == [PRODUCT_SKILL, *PAGE_SKILLS]
     _shed_skills(params, size=size, budget=size - 1, always_on=False)
-    assert list(params["skills"]) == [PRODUCT_SKILL]
+    assert list(params["skills"]) == [PRODUCT_SKILL, DASHBOARD_SKILL]
 
 
 def test_a_direct_answer_carries_it(anton_without_skills):
@@ -287,3 +334,108 @@ class TestHermesIsNotStatedAsFact:
         Nous Research binary. Being wrong in the other direction is no better."""
         for wrong in ("nous research", "third-party harness", "external agent"):
             assert wrong not in body.lower()
+
+
+@pytest.fixture(scope="module")
+def inline_md() -> str:
+    return (HOST_SKILLS_DIR / INLINE_PAGES_SKILL / "SKILL.md").read_text(encoding="utf-8")
+
+
+class TestInlinePagesSkill:
+    """The rules a page inside a reply must follow, as the app that shows it works."""
+
+    def test_has_the_inline_contract(self, inline_md):
+        for needle in ('data-theme="dark"', ':root[data-theme="dark"]', "600 px", "100vh",
+                       "NO NETWORK", "fetch", "echarts@5.5.1", "MutationObserver"):
+            assert needle in inline_md, needle
+
+    def test_sends_the_model_to_the_dashboard_contract_too(self, inline_md):
+        # The description is folded YAML, so its line breaks are not words' ends.
+        assert "Recall build-html-dashboard as well" in " ".join(inline_md.split())
+        assert "Everything in `build-html-dashboard` still holds" in inline_md
+        assert "the view helper from `build-html-dashboard`" in inline_md
+
+    def test_documents_the_page_api(self, inline_md):
+        for needle in ("anton.setState(obj)", "32 KB", "`state.json`", "anton.getState()", "anton.onState(cb)",
+                       "anton.submit(obj, message)", "if (window.anton)", "Render from the data in the page first",
+                       "same slug", "captures the page's form controls", "`<label for>`",
+                       "use `anton.setState` for any choice that is not a form control"):
+            assert needle in inline_md, needle
+
+    def test_teaches_widgets_and_voice(self, inline_md):
+        for needle in ('display="widget"', "not a deliverable", "no Share", "Artifacts list",
+                       'update_artifact(slug=..., display="inline")', "VOICE", "voice call",
+                       '{"people":[{"name":"Ana Li","picked":true}]}', "Render fully from `onState`",
+                       "pushed from outside at any time", "short and human"):
+            assert needle in inline_md, needle
+
+    def test_the_example_uses_the_readable_state_shape_and_no_html_strings(self, inline_md):
+        example = inline_md.split("```html", 1)[1].split("```", 1)[0]
+        for needle in ("people:", "name:", "picked:", "api.onState(apply)", "api.submit(", "Contact "):
+            assert needle in example, needle
+        assert "innerHTML" not in example
+
+    def test_names_only_tokens_the_preview_sets(self, inline_md):
+        shim = Path(direct_answer.__file__).parents[1] / "services" / "preview_shim.js"
+        names = re.search(r"var HOST_VARS = \[(.*?)\];", shim.read_text(encoding="utf-8"), re.S).group(1)
+        host = {"--host-" + re.sub(r"[A-Z]", lambda m: "-" + m.group().lower(), n) for n in re.findall(r"'(\w+)'", names)}
+        used = set(re.findall(r"--host-[a-z-]*[a-z]", inline_md))
+        assert used and used <= host, used - host
+
+
+@pytest.fixture(scope="module")
+def dashboard():
+    return SkillStore(root=Path("/nonexistent/skills"), extra_roots=[HOST_SKILLS_DIR]).load(DASHBOARD_SKILL)
+
+
+class TestDashboardSkill:
+    """The rules for a page written by hand match what anton checks and what the preview loads."""
+
+    def test_names_exactly_the_hosts_the_preview_allows(self, dashboard):
+        static = parse_preview_policy(preview_policy()).static
+        assert set(re.findall(r"https://([a-z0-9-]+\.[a-z0-9.-]+)/", dashboard.declarative_md)) == set(static.hosts)
+        assert not re.search(r"\{(library_base|data_\w+|more_\w+)\}", dashboard.declarative_md)
+
+    def test_matches_antons_copy_while_anton_ships_one(self, dashboard):
+        """Fails when an anton update changes its copy: make the same change here."""
+        path = anton_skills._BUILTIN_SKILLS_ROOT / DASHBOARD_SKILL / "SKILL.md"
+        if not path.is_file():
+            pytest.skip("anton no longer ships it")
+        theirs = SkillStore(root=Path("/nonexistent/skills")).load(DASHBOARD_SKILL)
+        assert dashboard.description == theirs.description
+        assert dashboard.declarative_md == fill_hosts(theirs.declarative_md, parse_preview_policy(preview_policy()))
+
+    def test_carries_antons_view_helper_word_for_word(self, dashboard):
+        assert prompts.VIEW_HELPER_JS in dashboard.declarative_md
+
+    def test_pins_the_library_versions_antons_generator_uses(self, dashboard):
+        pinned = r"((?:@tailwindcss/browser|echarts|d3|topojson-client|world-atlas|globe\.gl)@\d+\.\d+\.\d+)"
+        generator = prompts.build_subagent_system_prompt(Path("/tmp/a"))
+        ours = set(re.findall(pinned, dashboard.declarative_md))
+        assert len(ours) == 6 and ours <= set(re.findall(pinned, generator))
+
+    @pytest.mark.parametrize("rule", [
+        "<body>", 'name="viewport"', "No absolute URL in any `fetch()`", "No root-relative path", 'target="_blank"',
+        "window.__antonCommentsLayer", "!important", "z-index", "stable `id` attributes", "Chart type by purpose",
+        "names the measure AND its unit", "never a raw float", "BROWSER STORAGE", "data-view-failed",
+        "helper alone in the page's first inline `<script>`",
+        "Give each view an inline `<script>` of its own that holds only its setup",
+        "Await or return every promise the setup starts", "stays silent or uses `console.warn`",
+    ])
+    def test_states_the_rules_anton_gives_its_generator(self, dashboard, rule):
+        assert rule in dashboard.declarative_md
+        assert rule in "\n".join(value for value in vars(prompts).values() if isinstance(value, str))
+
+    def test_quotes_the_line_anton_prints_without_a_browser_check(self, dashboard):
+        assert f"`{tool_handlers._NO_PAGE_CHECK.split('. ')[0]}`" in dashboard.declarative_md
+
+    def test_the_description_steers_to_the_generator_first(self, dashboard):
+        text = dashboard.description
+        assert text.startswith("ONLY for writing dashboard/chart HTML BY HAND") and len(text) <= 1024
+        assert "NOT needed with generate_artifact" in text and "browser_check_failed" in text
+        # anton cuts this note where direct reports are off.
+        assert DIRECT_REPORTS_SKILL_NOTE.search(text)
+
+    def test_leaves_inline_pages_to_their_own_skill(self, dashboard):
+        for word in ("widget", 'display="inline"', "window.anton", "setState"):
+            assert word not in dashboard.declarative_md

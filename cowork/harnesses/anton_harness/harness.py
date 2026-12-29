@@ -105,27 +105,6 @@ _MESSAGE_TIME_CONTEXT = (
 )
 
 
-def _anton_mcp_wiring():
-    """anton's MCP wiring module, or ``None`` when the installed anton predates it.
-
-    Every anton this server can start with has the ``anton.core.mcp`` package
-    (the MCP client, ENG-1816): it predates the
-    ``anton.core.artifacts.internal_files`` constants the server imports at
-    startup. So the ``None`` branch serves only an anton too old to start this
-    server. Same shape as ``services/providers.py``'s ``router_provider`` gate:
-    a missing capability degrades the feature instead of raising.
-    """
-    try:
-        from anton.core.mcp import wiring
-    except ImportError:
-        logger.info(
-            "Installed anton has no anton.core.mcp — MCP-based connectors are "
-            "inactive for this build; every other connector is unaffected."
-        )
-        return None
-    return wiring
-
-
 #: Skills this harness ships for its own tools, read-only: the first of
 #: anton's extra skill roots on every turn.
 HOST_SKILLS_DIR = Path(__file__).parent / "skills"
@@ -2450,19 +2429,14 @@ class AntonHarness:
         # vars already are. discover_mcp_tools_async itself skips every
         # connection whose `_method` isn't "mcp" — safe to pass the full,
         # unfiltered connection list for every other connector.
-        #
-        # Capability-gated on the installed anton, the same way
-        # services/providers.py gates ENG-648's router kwargs. Every anton
-        # this server can start with ships the MCP client (ENG-1816): it
-        # predates the anton.core.artifacts.internal_files constants the
-        # server imports at startup. So the gate serves only an anton too old
-        # to start this server.
+
         # This turn's connections, listed once for MCP discovery and the usage notes.
         vault_connections = data_vault.list_connections() if data_vault is not None else []
         mcp_tool_defs: list = []
         mcp_sessions: list = []
-        mcp_wiring = _anton_mcp_wiring() if data_vault is not None else None
-        if mcp_wiring is not None:
+        if data_vault is not None:
+            from anton.core.mcp import wiring as mcp_wiring
+
             mcp_tool_defs, mcp_sessions = await mcp_wiring.discover_mcp_tools_async(
                 data_vault, vault_connections
             )
@@ -2809,12 +2783,7 @@ class AntonHarness:
                     *schedule_tools,
                     *mcp_tool_defs,
                 ],
-                # Same gate as the discovery call above, not a second one:
-                # `ChatSessionConfig.mcp_sessions` and `anton.core.mcp` ship
-                # together (anton#478), so an anton without the wiring module
-                # also rejects this kwarg — passing it there is a TypeError
-                # that takes down every turn.
-                **({"mcp_sessions": mcp_sessions} if mcp_wiring is not None else {}),
+                mcp_sessions=mcp_sessions,
                 # Passed directly, never through supported_kwargs: create_app
                 # refuses the sandbox on an anton without the field, and a
                 # dropped policy would run every cell unlocked.
@@ -2852,8 +2821,6 @@ class AntonHarness:
             # every MCP transport this turn opened (found in review: the
             # original narrower try/except here missed _seed_history() raising
             # before build_chat_session is ever called).
-            # A non-empty mcp_sessions implies mcp_wiring resolved above, so
-            # no second import and no second capability check is needed here.
             if mcp_sessions:
                 await mcp_wiring.close_mcp_sessions(mcp_sessions)
             raise

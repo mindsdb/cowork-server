@@ -98,7 +98,8 @@ EVENT_FIELDS = frozenset(
         "in_flight",
         "limiter",
         # The key of the file store share a refused request waited for
-        # (cowork.db.units._efs_share_key): a user id, or org:<org id>.
+        # (cowork.db.units._efs_share_key): a user id, org:<org id>, or a name
+        # work for several people goes by, such as doc:<slug>.
         "share",
         "step",
         "steps",

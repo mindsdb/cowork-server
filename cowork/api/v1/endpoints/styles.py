@@ -3,8 +3,8 @@
 and the style gallery.
 
 Each entry is ``{slug, name, family, tier, page_kinds, one_line}``, in the
-catalog's order (``anton.core.artifacts.styles.catalog.summary``). An anton
-that predates the catalog answers an empty list, which the app shows as no
+catalog's order (``anton.core.artifacts.styles.catalog.summary``). A
+catalog that can't be read answers an empty list, which the app shows as no
 choice to make.
 """
 
@@ -26,8 +26,6 @@ router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
 @router.get("")
 def list_styles() -> list[dict[str, Any]]:
     catalog = style_catalog()
-    if catalog is None:
-        return []
     try:
         return list(catalog.summary())
     except Exception:
