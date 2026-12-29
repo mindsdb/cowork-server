@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -645,6 +646,52 @@ async def test_start_answer_waits_less_when_jev_expects_no_web_search(monkeypatc
     searching = _Provider([_text("Sunny, 21C."), _complete()], delay=0.05)
     answer = await direct_answer.start_answer(_binding(searching), history=_RECALL, needs_search=True)
     assert answer.first_text == "Sunny, 21C."
+
+
+@dataclass
+class _WebToolsDropped:
+    tools: frozenset[str]
+
+
+@pytest.fixture
+def web_tools_dropped(monkeypatch):
+    """Anton's event for web tools the gateway dropped, which the locked anton may predate."""
+    from anton.core.llm import provider
+
+    monkeypatch.setattr(provider, "StreamWebToolsDropped", _WebToolsDropped, raising=False)
+    return lambda *tools: _WebToolsDropped(tools=frozenset(tools))
+
+
+@pytest.mark.asyncio
+async def test_start_answer_delegates_when_the_search_it_needs_was_dropped(web_tools_dropped):
+    provider = _Provider([web_tools_dropped("web_search"), _text("From memory."), _complete()])
+
+    assert await direct_answer.start_answer(_binding(provider), history=_RECALL, needs_search=True) is None
+    assert provider.closed and len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_start_answer_asks_again_without_a_dropped_search_it_does_not_need(web_tools_dropped):
+    """The second prompt no longer promises a search, so current facts delegate."""
+    provider = _Provider([web_tools_dropped("web_search", "web_fetch"), _text("$4.81M."), _complete()])
+
+    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL, needs_search=False)
+
+    assert answer.first_text == "$4.81M."
+    first, second = provider.calls
+    assert first["native_web_tools"] == {"web_search", "web_fetch"}
+    assert second["native_web_tools"] == {"web_fetch"}
+    assert direct_answer._WEB_ON in first["system"]
+    assert direct_answer._WEB_OFF in second["system"]
+
+
+@pytest.mark.asyncio
+async def test_start_answer_ignores_a_dropped_fetch_alone(web_tools_dropped):
+    provider = _Provider([web_tools_dropped("web_fetch"), _text("$4.81M."), _complete()])
+
+    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL)
+
+    assert answer.first_text == "$4.81M." and len(provider.calls) == 1
 
 
 def test_first_event_budget_is_shorter_without_a_search():
