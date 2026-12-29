@@ -2336,7 +2336,7 @@ class AntonHarness:
         # vars already are. discover_mcp_tools_async itself skips every
         # connection whose `_method` isn't "mcp" — safe to pass the full,
         # unfiltered connection list for every other connector.
-        #
+
         # This turn's connections, listed once for MCP discovery and the usage notes.
         vault_connections = data_vault.list_connections() if data_vault is not None else []
         mcp_tool_defs: list = []

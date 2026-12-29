@@ -284,7 +284,7 @@ def own_model_reaches_browser() -> bool:
     (``decisions_proxy.proxy_url``) and an anton whose browser config takes
     one (``_decisions_proxy_block``). On the desktop the in-process anton
     takes the model itself, as ``DecisionsTarget`` (``_decisions_block``).
-    Where it can't, the browser asks Jev on MindsHub or the LLM, so status
+    Where the model can't reach it, the browser asks Jev on MindsHub or the LLM, so status
     and Settings don't name the organization's model
     (``jev_route.decisions_model``)."""
     if on_web():

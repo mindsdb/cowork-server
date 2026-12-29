@@ -843,8 +843,8 @@ def is_model_timeout_error(exc: Exception) -> bool:
     no output within its deadline.
 
     Typed check first; it keeps matching if anton ever changes the class's
-    wire code. The duck-typed fallback keys on the structured ``code`` and excludes anything carrying
-    ``.response`` or ``.request``. An SDK error fills ``.code`` from a body a
+    wire code. The duck-typed fallback keys on the structured ``code`` and
+    excludes anything carrying ``.response`` or ``.request``. An SDK error fills ``.code`` from a body a
     BYOK endpoint controls, and the OpenAI and Anthropic SDKs set ``.request``
     on every error, including the bare ``APIError`` that a mid-stream SSE
     error frame raises with no ``.response``. anton also wraps that bare error

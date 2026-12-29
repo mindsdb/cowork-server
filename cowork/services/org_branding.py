@@ -421,8 +421,8 @@ async def check_style_changes(
     changes: dict[str, Any], *, bearer_token: str, org_id: str, user_id: str
 ) -> None:
     """Refuse (AuthAppearanceError 422) style changes the catalog doesn't
-    know, and a house style outside the
-    allowed styles as they will be saved: these ``changes`` over the org's
+    know, and a house style outside the allowed styles as they will be
+    saved: these ``changes`` over the org's
     current look (fetch_auth_branding). With the current look unknown, only
     the changes themselves are checked; auth keeps the shape."""
     if "house_style" not in changes and "allowed_styles" not in changes:

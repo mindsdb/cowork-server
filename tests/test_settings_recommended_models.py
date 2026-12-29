@@ -998,9 +998,10 @@ def test_an_unknown_refresh_scope_refreshes_everything(monkeypatch):
     assert forced == {"https://api.mindshub.ai": (True, True), "https://llm.local/v1": (True, False)}
 
 
-def test_settings_say_the_organizations_model_picks_browser_steps_on_the_desktop(monkeypatch):
+def test_settings_say_the_organizations_model_picks_browser_steps_only_where_it_reaches_them(monkeypatch):
     """`routing.decisions` follows what the browser asks, and `routing.mode`
-    what the turn gate asks: the organization's model for both."""
+    what the turn gate asks. Where the organization's model can't reach the
+    browser, as on the web with no proxy URL, only the gate asks it."""
     from cowork.api.v1.endpoints import settings as settings_endpoint
     from cowork.api.v1.endpoints.settings import recommended_models
     from cowork.db.session import get_open_session
@@ -1020,6 +1021,10 @@ def test_settings_say_the_organizations_model_picks_browser_steps_on_the_desktop
 
         routing = asyncio.run(recommended_models(FakeRequest(), LOCAL_SCOPE))["routing"]
         assert (routing["mode"], routing["decisions"]) == ("own", "own")
+
+        monkeypatch.setattr("cowork.services.browser.own_model_reaches_browser", lambda: False)
+        routing = asyncio.run(recommended_models(FakeRequest(), LOCAL_SCOPE))["routing"]
+        assert (routing["mode"], routing["decisions"]) == ("own", "mindshub")
     finally:
         _delete_settings(
             session, "minds_api_key", "minds_url", "minds_model_enabled", "decision_model_url", "decision_model_api_key",

@@ -333,7 +333,7 @@ def _side_effect_stub():
     return stub
 
 
-def test_tool_publish_returns_envelope_on_new_anton(tmp_path: Path):
+def test_tool_publish_returns_envelope(tmp_path: Path):
     import sys
 
     root = _make_fullstack(tmp_path)

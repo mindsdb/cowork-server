@@ -673,10 +673,6 @@ def test_the_web_offers_the_browser_only_on_mindshub(web, decisions):
 def test_the_harness_hands_anton_the_organizations_own_decision_model(app_browser, decisions):
     """It picks the browser's steps, in this process only, as the launch key
     stays: the model name is the organization's, or the gate's default."""
-    from anton.core.browser import config as anton_config
-
-    if not hasattr(anton_config, "DecisionsTarget"):
-        pytest.skip("the installed anton predates the host's own decision model")
     from cowork.handlers.jev_route import JevTarget
     from cowork.harnesses.anton_harness.harness import _browser_config
 
