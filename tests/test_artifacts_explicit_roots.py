@@ -7,8 +7,11 @@ artifact's project from its filesystem path.
 """
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
+import urllib.error
 from pathlib import Path
 from uuid import UUID
 
@@ -701,6 +704,60 @@ def test_delete_takes_down_the_static_page_of_an_artifact_now_fullstack(source, 
     _delete(folder, source)
 
     assert taken_down == ["rid-1"]
+    assert not folder.exists()
+
+
+def test_a_failed_delete_does_not_ask_for_a_finished_page_again(source, monkeypatch):
+    folder = _nested_published_site(source)
+    (folder / "metadata.json").write_text(json.dumps(
+        {"slug": "site", "type": "fullstack-stateless-app", "primary": "dist/index.html"}
+    ))
+    _record(folder / "old", "rid-old")
+    asked, failing = [], {"rid-old"}
+
+    def unpublish(identifier, entry, **kw):
+        asked.append(identifier)
+        if identifier in failing:
+            raise RuntimeError("remote unavailable")
+
+    monkeypatch.setattr("cowork.services.publish.unpublish_identifier", unpublish)
+    with pytest.raises(RuntimeError):
+        _delete(folder, source)
+    failing.clear()
+    _delete(folder, source)
+
+    assert asked == ["rid-1", "rid-old", "rid-old"]
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("origin", ["https://api.staging.mindshub.ai", None])
+def test_desktop_deletes_an_artifact_with_a_stale_copy_of_a_record(source, monkeypatch, pinned, origin):
+    """The build folder was copied while its page was live, then the page was
+    unshared: the publisher no longer has the page the copy names."""
+    publish_url = "https://api.staging.mindshub.ai"
+    folder = _nested_published_site(source, published=False)
+    _record(folder / "dist-copy", "rid-1", publisher_origin=origin)
+    (folder / "dist-copy" / "index.html").write_text("<html></html>")
+
+    def gone(identifier, **_kwargs):
+        raise urllib.error.HTTPError(
+            f"{publish_url}/delete/{identifier}", 404, "Not Found", {},
+            io.BytesIO(json.dumps({"error": "report not found", "code": "report_not_found"}).encode()),
+        )
+
+    monkeypatch.setattr("cowork.services.publish.app_secret.held_handoff", lambda: object())
+    monkeypatch.setattr("cowork.services.publish.desktop_publish_url", lambda: publish_url)
+    monkeypatch.setattr("anton.publisher.unpublish", gone)
+    monkeypatch.setattr("anton.publisher.list_published", lambda **_kwargs: [])
+
+    if pinned:
+        asyncio.run(a.delete_artifact_from_source(
+            source=source, folder_name=folder.name, expected_artifact_id=None,
+            api_key="k", publish_url=publish_url, scope=LOCAL_SCOPE,
+        ))
+    else:
+        _delete(folder, source)
     assert not folder.exists()
 
 
