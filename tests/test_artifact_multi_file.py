@@ -756,6 +756,22 @@ def test_a_shared_multi_file_page_goes_as_its_link(tmp_path):
     assert files == [TurnLink(text="Deck: https://pages.example/r/1")]
 
 
+def test_a_shared_multi_file_page_in_a_subfolder_goes_as_its_link(tmp_path):
+    from cowork.channels.runtime import TurnLink, read_turn_files
+
+    project, folder = _channel_project(tmp_path, {"dist/index.html": PAGE, "dist/assets/logo.svg": LOGO_V1})
+    (folder / "metadata.json").write_text(
+        json.dumps({"type": "html-app", "primary": "dist/index.html", "slug": "deck", "name": "Deck"})
+    )
+    # A root record keyed by the same file name is another page's.
+    for record_dir, link in ((folder, "https://pages.example/r/old"), (folder / "dist", "https://pages.example/r/1")):
+        (record_dir / ".published.json").write_text(json.dumps({"index.html": {"url": link, "report_id": "1"}}))
+    files = read_turn_files(
+        project_path=str(project), paths=[str(folder / "dist" / "index.html")], max_bytes=10 * 1024 * 1024
+    )
+    assert files == [TurnLink(text="Deck: https://pages.example/r/1")]
+
+
 def test_a_planted_non_https_link_is_not_sent(tmp_path):
     from cowork.channels.runtime import TurnFile, read_turn_files
 

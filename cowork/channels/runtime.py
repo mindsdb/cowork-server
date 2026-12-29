@@ -27,7 +27,15 @@ from cowork.build_info import build_trace_metadata
 from cowork.channels.registry import PluginRegistry, get_registry
 from cowork.channels.sharing import shared_state
 from cowork.common.logger import log_context
-from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, dir_open, is_child_name, opened_subdir_nofollow, read_bounded
+from cowork.common.paths import (
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    PinnedDir,
+    dir_open,
+    is_child_name,
+    opened_subdir_nofollow,
+    read_bounded,
+)
 from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.scoped import (
     LOCAL_SCOPE,
@@ -207,13 +215,15 @@ class _TurnSetup(NamedTuple):
     settings: UserSettings
 
 
-def _shared_link(folder: Path, page_rel: str) -> str:
-    """The live link of the page at *page_rel*, or "" when it isn't shared.
-    The record sits in the agent-writable folder, so only an https URL
+def _shared_link(folder: Path, page_rel: str, *, pinned: PinnedDir) -> str:
+    """The live link of the static page at *page_rel*, or "" when it isn't
+    shared. The record sits beside the page in the agent-writable folder, so
+    it is read below *pinned* with no link followed, and only an https URL
     counts."""
-    from cowork.services.artifacts import _published_url_for, load_published_map
+    from cowork.services.artifacts import _published_url_for, load_record_below
 
-    url = _published_url_for(folder, folder / page_rel, published_map=load_published_map(folder))
+    record = load_record_below(pinned, PurePosixPath(page_rel).parent.parts)
+    url = _published_url_for(folder, folder / page_rel, published_map=record)
     return url if url.startswith("https://") and not any(ch.isspace() for ch in url) else ""
 
 
@@ -238,10 +248,12 @@ def _bundled_turn_item(
     # Opened from the project with no link followed at any component, and
     # held: every bundle read below checks it is still this folder.
     with opened_subdir_nofollow(project, *folder_parts) as pinned, artifact_bundle.holding(folder, pinned):
-        return _bundled_turn_item_in(folder, page_rel, max_bytes)
+        return _bundled_turn_item_in(folder, page_rel, max_bytes, pinned=pinned)
 
 
-def _bundled_turn_item_in(folder: Path, page_rel: str, max_bytes: int) -> TurnFile | TurnLink | None:
+def _bundled_turn_item_in(
+    folder: Path, page_rel: str, max_bytes: int, *, pinned: PinnedDir
+) -> TurnFile | TurnLink | None:
     from cowork.services import artifact_bundle
     from cowork.services.artifacts import _load_metadata
 
@@ -252,7 +264,7 @@ def _bundled_turn_item_in(folder: Path, page_rel: str, max_bytes: int) -> TurnFi
         files = artifact_bundle.bundle_listing(folder, page_rel)
     except (artifact_bundle.BundleTooLargeError, artifact_bundle.BundleUnavailable):
         files = None
-    link = _shared_link(folder, page_rel)
+    link = _shared_link(folder, page_rel, pinned=pinned)
     if files is not None and len(files) <= 1:
         return None
     if link:

@@ -2754,8 +2754,11 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
     return hashlib.md5(zipped).hexdigest()
 
 
-def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: str, api_key: str) -> bool:
-    """Check the publisher. Return True if its current account lists this exact link."""
+def _verify_desktop_publication(
+    entry: dict, *, identifier: str, publish_url: str, api_key: str, known_down: bool = False
+) -> bool:
+    """Check the publisher. Return True if its current account lists this exact link,
+    or, for a ``known_down`` page, if it answers with its list at all."""
     if publish_url != desktop_publish_url():
         raise ValueError("The publisher does not match the desktop launch.")
     recorded_origin = entry.get("publisher_origin")
@@ -2773,16 +2776,20 @@ def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: st
             raise RuntimeError("Could not verify this share with the current publisher.") from exc
         except (OSError, ValueError) as exc:
             raise RuntimeError("Could not verify this share with the current publisher.") from exc
-        if isinstance(pages, list) and any(
+        if isinstance(pages, list) and (known_down or any(
             isinstance(page, dict) and page.get("report_id") == identifier and page.get("view_url") == entry["url"]
             for page in pages
-        ):
+        )):
             return True
     raise ValueError("Could not confirm this share belongs to the current publisher. Its link may still be live.")
 
 
-def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
-    """Take down a recorded page before Stop sharing or deleting its local files."""
+def unpublish_identifier(
+    identifier: str, entry: dict, *, api_key: str, publish_url: str, known_down: bool = False
+) -> None:
+    """Take down a recorded page before Stop sharing or deleting its local files.
+    ``known_down``: another record says this page was taken down already, so a
+    publisher that no longer has it is no error."""
     if not publish_url:
         raise PublishUrlMissing()
     if not api_key:
@@ -2793,7 +2800,7 @@ def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_
         if entry.get("published") is False:
             return
         account_listed_page = _verify_desktop_publication(
-            entry, identifier=identifier, publish_url=publish_url, api_key=api_key,
+            entry, identifier=identifier, publish_url=publish_url, api_key=api_key, known_down=known_down,
         )
     try:
         from anton.publisher import unpublish
@@ -2810,7 +2817,7 @@ def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_
         if desktop:
             # A report 404 is scoped to the account. Without proof that this
             # account owned the link it may still be live under another owner.
-            if account_listed_page and (
+            if (account_listed_page or known_down) and (
                 isinstance(exc, urllib.error.HTTPError) and exc.geturl() == f"{publish_url}/{route}"
                 and failure is not None and failure.status == 404
                 and (failure.code in {"report_not_found", "artifact_not_found"}
