@@ -38,8 +38,7 @@ from cowork.services.projects import ProjectService
 #: Whose records a list answers with: the caller's own, or everyone's in the projects the caller sees.
 Whose = Literal["me", "everyone"]
 
-#: The refusal's code when someone who can read a record asks to change it. cowork's src/shared/factory-contract.ts
-#: mirrors it.
+#: The refusal's code when someone who can read a record asks to change it.
 NOT_AUTHOR = "not_author"
 
 

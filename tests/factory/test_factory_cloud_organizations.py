@@ -432,7 +432,7 @@ def test_deleting_a_project_clears_its_factory_settings_and_no_other_organizatio
     # One table project_id has a foreign key in, and three the delete clears by hand.
     for organization, project in projects.items():
         factory_cloud.everything(f"""
-            INSERT INTO factory_project_modes (org_id, project_id, mode) VALUES ('{organization}', '{project}', 'auto');
+            INSERT INTO factory_project_modes (org_id, person_id, project_id, mode) VALUES ('{organization}', '{ANA}', '{project}', 'auto');
             INSERT INTO factory_memory_folders (org_id, owner_user_id, project_key, path)
                 VALUES ('{organization}', '{ANA}', '{project}', 'm');
             INSERT INTO library_unlisted_files (org_id, project_id, path_key, path, unlisted_at)
