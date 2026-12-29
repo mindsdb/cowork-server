@@ -330,7 +330,9 @@ class TestFindLaunchOnlyLines:
         python-dotenv keeps: Python's ssl takes SSLKEYLOGFILE="  " as a file
         name."""
         empty = _env_file(
-            folder=tmp_path / "empty", text="ENV=\nAUTH_SERVICE_BASE_URL=\nHTTPS_PROXY=\nSSLKEYLOGFILE=\nSSL_CERT_FILE=\n"
+            folder=tmp_path / "empty",
+            text="ENV=\nAUTH_SERVICE_BASE_URL=\nHTTPS_PROXY=\nSSLKEYLOGFILE=\n"
+            "COWORK_CONNECTOR_TEST_PRIVATE_ALLOWLIST=\nSSL_CERT_FILE=\n",
         )
         blanks = _env_file(folder=tmp_path / "blanks", text='SSLKEYLOGFILE="  "\n')
 

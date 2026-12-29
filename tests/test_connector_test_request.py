@@ -13,6 +13,7 @@ import copy
 import ipaddress
 import json
 import logging
+import random
 import re
 import ssl
 from urllib.parse import quote, quote_plus
@@ -497,6 +498,8 @@ class TestAnApiBehindTheOperatorsOwnCertificateAuthority:
     def test_an_org_deployment_starts_with_a_file_it_never_uses(
         self, monkeypatch, tmp_path, org_deployment, bad,
     ):
+        monkeypatch.setenv("COWORK_TRUST_IDENTITY_HEADERS", "true")
+        connector_test_run.get_app_settings.cache_clear()
         path = tmp_path / "bad.pem"
         if bad == "empty":
             path.write_text("not a certificate\n", encoding="ascii")
@@ -717,10 +720,89 @@ class TestAWriteApprovalRuleHoldsATestStep:
         assert api.requests == []
 
     @pytest.mark.asyncio
-    async def test_a_rule_on_an_ipv6_host_holds_it(self, monkeypatch, personal_deployment):
-        hold(monkeypatch, "POST https://[2606:4700::1111]/v1/orders")
-        api = await refused("needs an approval", with_url("https://[2606:4700::1111]/v1/orders"))
+    @pytest.mark.parametrize("rule_host", ["2606:4700::1111", "2606:4700:0:0:0:0:0:1111", "2606:4700::*"])
+    @pytest.mark.parametrize("host", ["2606:4700::1111", "2606:4700:0:0:0:0:0:1111", "2606:4700::0:1111"])
+    async def test_a_rule_on_an_ipv6_host_holds_every_spelling_of_it(
+        self, monkeypatch, personal_deployment, rule_host, host,
+    ):
+        hold(monkeypatch, f"POST https://[{rule_host}]/v1/orders")
+        api = await refused("needs an approval", with_url(f"https://[{host}]/v1/orders"))
         assert api.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("rule", "url"), [
+        ("https://api.example.com**@me/orders", "https://api.example.com/users/@me/orders"),
+        ("https://api.example.com**@me", "https://api.example.com/users/@me"),
+        ("https://**@me/orders", "https://api.example.com/users/@me/orders"),
+        ("https://api.example.com**v1.", "https://api.example.com/x/v1."),
+        ("https://api.example.com/my%20caf\u00e9/orders", "https://api.example.com/my%20caf\u00e9/orders"),
+        ("https://api.example.com/v1/caf%C3%A9/na\u00efve", "https://api.example.com/v1/caf%C3%A9/na\u00efve"),
+        ("https://api.example.com:0443/**", "https://api.example.com:0443/v1/orders"),
+        ("https://api.example.com:/**", "https://api.example.com:/v1/orders"),
+        ("https://api.example.com/cafe\u0301", "https://api.example.com/cafe\u0301"),
+    ])
+    async def test_what_anton_holds_as_written_is_refused(self, monkeypatch, personal_deployment, rule, url):
+        assert self._held(f"POST {rule}", "POST", url) is True
+        hold(monkeypatch, f"POST {rule}")
+        api = await refused("needs an approval", with_url(url))
+        assert api.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("rule", "url"), [
+        ("https://api.example.com/v1/%40me", "https://api.example.com/v1/@me"),
+        ("https://api.example.com/v1/x%3Aappend", "https://api.example.com/v1/x:append"),
+        ("https://api.example.com/my%20caf\u00e9", "https://api.example.com/my%20caf%C3%A9"),
+        ("https://api.example.com:0443/v1/orders", "https://api.example.com/v1/orders"),
+        ("https://api.example.com/v1/orders", "https://api.example.com:0443/v1/orders"),
+        ("https://\uff41\uff50\uff49.example.com/**", "https://api.example.com/v1/orders"),
+        ("**example.com./v1/orders", "https://api.example.com/v1/orders"),
+        ("https://api.example.com/cafe\u0301", "https://api.example.com/caf\u00e9"),
+        ("https://api.example.com/my???orders", "https://api.example.com./my%20orders"),
+    ])
+    async def test_a_held_url_written_another_way_is_refused(self, monkeypatch, personal_deployment, rule, url):
+        assert self._held(f"POST {rule}", "POST", url) is False
+        hold(monkeypatch, f"POST {rule}")
+        api = await refused("needs an approval", with_url(url))
+        assert api.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rule", ["https://api.example.com**v1/orders", "https*api.example.com/v1/orders"])
+    async def test_a_rule_with_no_readable_host_makes_the_spelling_matter(self, monkeypatch, personal_deployment, rule):
+        hold(monkeypatch, f"POST {rule}")
+        api = await refused("written in a way", with_url("https://api.example.com/v1/x/%2e%2e/orders"))
+        assert api.requests == []
+
+    @pytest.mark.asyncio
+    async def test_a_double_star_host_is_not_cut_down_to_the_text_after_an_at_sign(self, monkeypatch, personal_deployment):
+        hold(monkeypatch, "POST https://other.example.com**@api.example.com/v1/orders")
+        outcome, _api = await run(with_url("https://api.example.com/v1/orders"))
+        assert outcome.preview is not None
+
+    def test_no_combination_anton_holds_is_ever_let_through(self):
+        """Rules and URLs are put together from the same pieces, so many match.
+        anton's own matcher says which, on the text as written."""
+        pick = random.Random(4545).choice
+        hosts = ["api.example.com", "API.example.com.", "api.b\u00fccher.example", "api.xn--bcher-kva.example",
+                 "u:p@api.example.com", "[2606:4700::1111]", "[2606:4700:0:0:0:0:0:1111]"]
+        ports = ["", "", ":443", ":0443", ":", ":8443"]
+        parts = ["v1", "orders", "@me", "v1.", "caf\u00e9", "caf%C3%A9", "my%20caf\u00e9", "x:append", "%40me", "or%64ers", "a;b", ""]
+        globs = ["*", "**", "?rders", "**me", "v*", "*.example.com", "api.**", "**.example"]
+        held = 0
+        for _ in range(6000):
+            host, port, path = pick(hosts), pick(ports), [pick(parts) for _ in range(pick([0, 1, 2, 3]))]
+            url = "https://" + "/".join([host + port, *path])
+            rule_host = pick([host, host, host, pick(globs)])
+            rule_path = [pick([part, part, pick(globs)]) for part in path]
+            joined = pick(["/", "/", "/", "**"]).join([rule_host + pick([port, port, pick(ports)]), "/".join(rule_path)])
+            [rule] = parse_http_write_rules(f"POST https://{joined if path else rule_host + port}")
+            if not http_write_rule_matches(rule, method="POST", url=url):
+                continue
+            held += 1
+            step = connector_test_run._build_step("data", {"method": "POST", "url": url}, {})
+            with pytest.raises(ConnectorTestError):
+                connector_test_run.refuse_held_step(step, (rule,))
+                pytest.fail(f"let through: {rule.url_glob} {url}")
+        assert held > 1000
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("rule", [

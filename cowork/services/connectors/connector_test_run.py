@@ -346,9 +346,9 @@ def _fill_json(value: Any, values: Mapping[str, str]) -> Any:
     return value
 
 
-def _fill_url(url: str, values: Mapping[str, str]) -> httpx.URL:
-    """The step's URL with path and query values percent-encoded, parsed once."""
-    return httpx.URL(_fill(url, values, encode=lambda v: quote(v, safe="")))
+def _fill_url(url: str, values: Mapping[str, str]) -> str:
+    """The text of the step's URL with path and query values percent-encoded."""
+    return _fill(url, values, encode=lambda v: quote(v, safe=""))
 
 
 def placeholder_names(step: Mapping[str, Any]) -> set[str]:
@@ -397,6 +397,8 @@ class _Step:
     name: str
     method: str
     url: httpx.URL
+    #: The URL's text before httpx rewrites it, which a write rule is matched against.
+    url_text: str
     #: The path as the form wrote it, placeholders kept: what the member is shown.
     shown_path: str
     headers: dict[str, str]
@@ -425,14 +427,15 @@ def _build_step(name: str, step: Mapping[str, Any], values: Mapping[str, str]) -
     form = {k: _fill(v, values) for k, v in step["form"].items()} if step.get("form") is not None else None
     body = _fill_json(step.get("json_body"), values) if step.get("json_body") is not None else None
     try:
-        url = _fill_url(step["url"], values)
+        url_text = _fill_url(step["url"], values)
+        url = httpx.URL(url_text)
         url_host(url)
     except (httpx.InvalidURL, UnicodeError) as exc:
         raise ConnectorTestError(f"The {name} step's url is not a valid URL.") from exc
     if url.port is not None and not 1 <= url.port <= 65535:
         raise ConnectorTestError(f"The {name} step's url has a port outside 1 to 65535.")
     shown_path = urlsplit(PLACEHOLDER.sub(lambda m: f"{{{{{m.group(1)}}}}}", str(step["url"]))).path or "/"
-    return _Step(name, step["method"], url, shown_path, headers, auth, form, body)
+    return _Step(name, step["method"], url, url_text, shown_path, headers, auth, form, body)
 
 
 def _encodings(value: str) -> set[str]:
@@ -745,46 +748,73 @@ def _host_in_form(host: str, form: Callable[[str], str]) -> str:
     return ".".join(form(label) for label in labels).rstrip(".")
 
 
-def _rule_in_form(rule: HttpWriteRule, form: Callable[[str], str]) -> HttpWriteRule:
-    """``rule`` with its host in ``form`` and no userinfo. A rule with no
-    ``://`` names no host that can be told apart, and is returned as it is."""
-    scheme, separator, rest = rule.url_glob.partition("://")
-    if not separator:
-        return rule
-    authority, slash, path = rest.partition("/")
+def _authority_in_form(authority: str, form: Callable[[str], str]) -> str:
+    """A rule's host and port with the host in ``form``, an IPv6 host in its
+    short form, a port without leading zeros, and no userinfo."""
     authority = authority.rpartition("@")[2]
-    if not authority.startswith("["):
-        host, colon, port = authority.partition(":")
-        authority = _host_in_form(host, form) + colon + port
-    return HttpWriteRule(method=rule.method, url_glob=scheme + separator + authority + slash + path)
+    if authority.startswith("["):
+        host, bracket, port = authority.partition("]")
+        host = f"[{_short_ip(host.removeprefix('['))}{bracket}"
+    else:
+        host, _colon, port = authority.partition(":")
+        host = _host_in_form(host, form)
+    port = port.removeprefix(":")
+    if port.isdecimal():
+        port = str(int(port))
+    return f"{host}:{port}" if port else host
 
 
-def _authorities(url: httpx.URL, form: Callable[[str], str]) -> list[str]:
-    """``url``'s scheme, host in ``form`` and port, as a rule in the same form
-    may name them: no userinfo, with and without the default port, and with a
-    trailing dot for a rule whose host cannot be told apart."""
+def _short_ip(host: str) -> str:
+    """An IPv6 address in its short form; any other text as it is."""
+    try:
+        return ipaddress.IPv6Address(host).compressed
+    except ValueError:
+        return host
+
+
+def _rule_spellings(rule: HttpWriteRule) -> list[HttpWriteRule]:
+    """``rule`` as the operator wrote it, then its other spellings: composed
+    Unicode, the host in each form, and each of those decoded.
+
+    A spelling may only add what is held. A rule whose host part holds ``**``
+    can reach into the path there, so its host is not rewritten.
+    """
+    composed = unicodedata.normalize("NFC", rule.url_glob)
+    globs = [rule.url_glob, composed]
+    scheme, separator, rest = composed.partition("://")
+    authority, slash, path = rest.partition("/")
+    if separator and "**" not in authority:
+        globs += [scheme + separator + _authority_in_form(authority, form) + slash + path for form in _HOST_FORMS]
+    # A rule cannot hold a space, so a decoded one matches as any character.
+    globs += [re.sub(r"\s", "?", unquote(glob)) for glob in globs]
+    return [HttpWriteRule(method=rule.method, url_glob=glob) for glob in dict.fromkeys(globs)]
+
+
+def _authorities(url: httpx.URL) -> list[str]:
+    """``url``'s scheme, host and port as a rule may name them: the host in
+    each form with and without a trailing dot, no userinfo, and with and
+    without the default port."""
     ports = [url.port] if url.port is not None else [None, {"https": 443, "http": 80}.get(url.scheme)]
     wire = url_host(url)
-    hosts = [f"[{wire}]"] if ":" in wire else [_host_in_form(wire, form), _host_in_form(wire, form) + "."]
+    if ":" in wire:
+        hosts = [f"[{_short_ip(wire)}]"]
+    else:
+        hosts = [_host_in_form(wire, form) + dot for form in _HOST_FORMS for dot in ("", ".")]
     return [f"{url.scheme}://{host}{f':{port}' if port else ''}" for host in hosts for port in ports]
 
 
-def _held_urls(url: httpx.URL, form: Callable[[str], str]) -> list[str]:
-    """The spellings of ``url`` a rule in ``form`` may be written against.
-
-    anton matches the text it is given and says a service passes it decoded
-    and normalized, without the query or fragment. So the path is tried
-    decoded and as written, with and without a trailing slash, under every
-    spelling of the authority (``_authorities``).
-    """
-    written = _written_path(url)
+def _url_spellings(step: _Step) -> list[str]:
+    """The step's URL as written, then its other spellings: the path decoded
+    and as written, with and without a trailing slash, under every spelling of
+    the authority. anton matches the text it is given."""
+    written = _written_path(step.url)
     paths = {written, unquote(written)}
     paths |= {path.rstrip("/") if path.endswith("/") else path + "/" for path in paths}
-    return [authority + path for authority in _authorities(url, form) for path in paths]
+    return [step.url_text, *(authority + path for authority in _authorities(step.url) for path in paths)]
 
 
-def _concerns(rule: HttpWriteRule, step: _Step, form: Callable[[str], str]) -> bool:
-    """Whether ``rule``, in ``form``, could hold some request of ``step``'s method to its
+def _concerns(rule: HttpWriteRule, step: _Step) -> bool:
+    """Whether ``rule`` could hold some request of ``step``'s method to its
     scheme, host and port, whatever the path. A rule whose authority cannot
     be read apart from its path counts as concerning every step."""
     if rule.method not in ("*", step.method.upper()):
@@ -794,37 +824,37 @@ def _concerns(rule: HttpWriteRule, step: _Step, form: Callable[[str], str]) -> b
     if not separator or "**" in authority_glob:
         return True
     host_rule = HttpWriteRule(method="*", url_glob=authority_glob)
-    return any(http_write_rule_matches(host_rule, method=step.method, url=a) for a in _authorities(step.url, form))
+    return any(http_write_rule_matches(host_rule, method=step.method, url=a) for a in _authorities(step.url))
 
 
 def refuse_held_step(step: _Step, rules: tuple[HttpWriteRule, ...]) -> None:
     """Refuse a step a write-approval rule would hold: a connection test shows
     no approval card, so it cannot send what needs one.
 
-    An address must be written plainly only where a rule could hold a request
-    of this method to this host: elsewhere there is nothing to slip past, and
-    an API may want an escaped ``/`` in its path.
+    Whatever anton holds for the rule and the URL as written is refused; the
+    other spellings of both only add to that. An address must be written
+    plainly only where a rule could hold a request of this method to this
+    host: elsewhere there is nothing to slip past, and an API may want an
+    escaped ``/`` in its path.
 
     Raises:
         ConnectorTestError: naming the step, never the URL.
     """
-    concerned = []
-    for form in _HOST_FORMS:
-        in_form = [_rule_in_form(rule, form) for rule in rules]
-        concerned.append((form, [rule for rule in in_form if _concerns(rule, step, form)]))
-    if not any(in_form for _form, in_form in concerned):
+    spelled = [spelling for rule in rules for spelling in _rule_spellings(rule)]
+    held = any(
+        http_write_rule_matches(rule, method=step.method, url=url) for url in _url_spellings(step) for rule in spelled
+    )
+    if not held and not any(_concerns(rule, step) for rule in spelled):
         return
     if not _is_plain_path(_written_path(step.url)):
         raise ConnectorTestError(
             f"The {step.name} step's address is written in a way a connection test does not accept."
         )
-    for form, in_form in concerned:
-        for url in _held_urls(step.url, form):
-            if any(http_write_rule_matches(rule, method=step.method, url=url) for rule in in_form):
-                raise ConnectorTestError(
-                    f"The {step.name} step sends a request that needs an approval, and a connection test "
-                    "cannot ask for one, so this connector cannot be connected here."
-                )
+    if held:
+        raise ConnectorTestError(
+            f"The {step.name} step sends a request that needs an approval, and a connection test "
+            "cannot ask for one, so this connector cannot be connected here."
+        )
 
 
 async def _judge_host(
