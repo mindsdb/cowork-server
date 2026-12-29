@@ -1,6 +1,6 @@
 # Claude Code 2.1.355 recordings
 
-TLDR; This folder holds two sets of Claude Code 2.1.355 runs: permission prompts (`bash`, `connector_read`, `connector_write`, `requires_user_interaction`) and messages between sessions (`idle`, `midturn`, `dialog`, `sends`, `held_then_denied`, `teammate`, `rewritten`). Each set's section says how it was recorded.
+TLDR; This folder holds three sets of Claude Code 2.1.355 runs: permission prompts (`bash`, `connector_read`, `connector_write`, `requires_user_interaction`), messages between sessions (`idle`, `midturn`, `dialog`, `sends`, `held_then_denied`, `teammate`, `rewritten`) and turns Claude Code opens by itself (`scheduled`, `cron_due_midturn`, `task_ends_midturn`, `autonomous_loop`). Each set's section says how it was recorded.
 
 ## Permission prompts: one per run
 
@@ -30,3 +30,14 @@ Each `<run>.jsonl` holds the hook inputs of one session in the order Claude Code
 - `held_then_denied`: a message the other session held, whose user then denied it, with the notice of each.
 - `teammate`: a message to the session's own teammate, whose response has a `routing` part.
 - `rewritten`: a message whose recipient a PreToolUse hook changed to the session's socket, which the PostToolUse hook then reports.
+
+## Turns Claude Code opens by itself
+
+Claude Code submits a prompt of its own when a background task ends and when a scheduled wakeup or cron comes due, and fires UserPromptSubmit for it as for a prompt the user types. A background task's prompt starts with `<task-notification>`. A scheduled prompt is the scheduled text alone, and only the `session_crons` list of the Stop before it says that it was scheduled. Each such prompt has a new `prompt_id`, except a notice of a task that ends while a turn runs, which carries that turn's.
+
+The probe ran each session in a pty with project hooks for SessionStart, UserPromptSubmit, PostToolUse and Stop, and typed one prompt. The files have the format and the scrub of the messages between sessions above, and the folder of the background tasks' output is scrubbed to `/probe/tmp`.
+
+- `scheduled`: a background command, a one-shot wakeup and a cron that repeats each minute, set in the first turn. The task ends first, then the cron, the wakeup and the cron twice more come due.
+- `cron_due_midturn`: a cron that comes due while the first turn runs. Its prompt follows that turn's Stop at once, and the Stop lists it.
+- `task_ends_midturn`: a background command that ends between two steps of the running turn.
+- `autonomous_loop`: a wakeup whose prompt is `<<autonomous-loop-dynamic>>`, set again at each firing. Claude Code puts a text of its own in its place, whose first line is `# Autonomous loop check` at the first firing and `# Autonomous loop tick (dynamic pacing)` at each later one. The files keep only that first line.

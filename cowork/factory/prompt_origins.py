@@ -2,8 +2,10 @@
 
 import hashlib
 import hmac
+import json
 import logging
 import secrets
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -24,6 +26,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 # Receipts from a previous sidecar cannot authorize a hook after a restart.
 _RECEIPT_KEY = secrets.token_bytes(32)
+
+
+#: How Claude Code starts the prompt it writes when a background task ends.
+TASK_NOTIFICATION_TAG = "<task-notification>"
+#: The receipt of the prompts a launch's newest turn end listed as scheduled (``remember_scheduled_prompts``).
+_SCHEDULED = "scheduled"
+#: The prompts that schedule an autonomous loop. Claude Code puts its own text in their place when one comes due.
+_AUTONOMOUS_LOOP_MARKERS = ("<<autonomous-loop-dynamic>>", "<<autonomous-loop>>")
+#: How that text starts in Claude Code 2.1.355, at the loop's first turn (``check``) and each later one (``tick``).
+_AUTONOMOUS_LOOP_TEXT = "# Autonomous loop "
 
 
 def _digest(*, sha256: str) -> str:
@@ -113,9 +125,41 @@ def typed_in_window(*, db: Session, launch_seq: int, native_turn: str, prompt: s
     return receipt is not None and _receipt_proves(receipt=receipt, native_turn=native_turn, prompt=prompt, at=at)
 
 
+def _scheduled_digest(prompt: str) -> str:
+    return hashlib.sha256(prompt.strip().encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def remember_scheduled_prompts(
+    *, db: Session, launch_seq: int, conversation: str, prompts: Iterable[str], at: datetime,
+) -> None:
+    """Keep digests of the prompts Claude Code will submit by itself, as the hook of a turn's end lists its scheduled
+    wakeups and crons, in place of what the launch's last turn end listed. A prompt that comes due while a turn runs is
+    still in that turn's list."""
+    digests = sorted({_scheduled_digest(prompt) for prompt in prompts if prompt.strip()})
+    known = db.get(FactoryPromptSubmission, (launch_seq, _SCHEDULED))
+    if digests:
+        db.merge(FactoryPromptSubmission(launch_seq=launch_seq, id=_SCHEDULED, kind=_SCHEDULED, native_turn=conversation,
+                                         at=at, prompt=json.dumps(digests), spans=[]))
+    elif known is not None:
+        db.delete(known)
+
+
+def reads_as_scheduled_prompt(*, db: Session, launch_seq: int, prompt: str) -> bool:
+    """Whether ``prompt`` reads as one of the launch's scheduled prompts (``remember_scheduled_prompts``). Claude Code
+    submits a due wakeup's or cron's text with nothing that marks it, so the user's own prompt can read the same."""
+    known = db.get(FactoryPromptSubmission, (launch_seq, _SCHEDULED))
+    if known is None:
+        return False
+    digests = json.loads(known.prompt)
+    return _scheduled_digest(prompt) in digests or (
+        prompt.startswith(_AUTONOMOUS_LOOP_TEXT)
+        and any(_scheduled_digest(marker) in digests for marker in _AUTONOMOUS_LOOP_MARKERS)
+    )
+
+
 def move_receipt_past_turn(*, db: Session, launch_seq: int, conversation: str, turn_index: int) -> None:
-    """Bind the window's receipt of the prompt that was to open ``turn_index`` to the turn after it, once another
-    session's message opened ``turn_index`` first."""
+    """Bind the window's receipt of the prompt that was to open ``turn_index`` to the turn after it, once a prompt the
+    user didn't submit opened ``turn_index`` first."""
     receipt = db.get(FactoryPromptSubmission, (launch_seq, "next"))
     if receipt is not None and receipt.native_turn == f"{conversation}:{turn_index}":
         receipt.native_turn = f"{conversation}:{turn_index + 1}"

@@ -496,12 +496,96 @@ async def test_a_mail_from_a_user_turn_starts_a_chain_and_a_mail_turn_continues_
     _, joined = await mailroom.send("start-13", "start-15", "reply after the message")
     assert mailroom.row(joined["id"]).chain_id == second.chain_id
 
-    # Any other opener starts a new chain.
-    for opener in ("start_line", "resume", "peer_message", "task_notification", "wrap_up"):
+    # A turn Claude Code opened by itself continues the chain too. Each turn the user opened starts a new one.
+    seen = {first.chain_id, second.chain_id}
+    chain = second.chain_id
+    for opener in ("peer_message", "task_notification", "start_line", "task_notification", "resume", "peer_message", "wrap_up"):
         mailroom.turn("start-13", opened_by=opener)
         mailroom.clock.advance(1)
-        _, sent = await mailroom.send("start-13", "start-15", f"after {opener}")
-        assert mailroom.row(sent["id"]).chain_id not in {first.chain_id, second.chain_id}
+        _, sent = await mailroom.send("start-13", "start-15", f"after {opener} {len(seen)}")
+        found = mailroom.row(sent["id"]).chain_id
+        if opener in ("peer_message", "task_notification"):
+            assert found == chain
+        else:
+            assert found not in seen
+        chain = found
+        seen.add(found)
+
+
+def _answered(mailroom, name, *, answered_in, line=False):
+    agent = mailroom.agents[name]
+    append_event(db_uri=agent.scope.db_uri, event=events.AskAnswered(
+        user_id=agent.scope.user_id, project_id=agent.scope.project_id, session_id=agent.session_id,
+        harness=agent.scope.harness, work_item_id=agent.scope.work_item_id, source="sidecar",
+        data=events.AskAnsweredData(ask_id="ask", decision="sign_off", answered_in=answered_in, continue_line=line),
+    ))
+
+
+async def _chain(mailroom, sender="start-12", to="start-13"):
+    mailroom.clock.advance(3)
+    _, sent = await mailroom.send(sender, to, f"message at {mailroom.clock.seconds}")
+    return mailroom.row(sent["id"]).chain_id
+
+
+async def test_each_recipient_of_one_turn_has_a_chain_of_its_own(mailroom):
+    mailroom.turn("start-12", opened_by="user")
+    to_13, to_15 = await _chain(mailroom), await _chain(mailroom, to="start-15")
+    assert to_13 != to_15
+    assert (await _chain(mailroom), await _chain(mailroom, to="start-15")) == (to_13, to_15)
+
+
+@pytest.mark.parametrize("name", ["start-12", "start-13"])
+async def test_only_the_users_act_on_either_agent_starts_a_new_chain(mailroom, name):
+    mailroom.turn("start-12", opened_by="user")
+    chain = await _chain(mailroom)
+    # Auto's answer, a turn only the agent list saw and the user's act on a third agent change nothing.
+    _answered(mailroom, name, answered_in="auto")
+    mailroom.turn(name, opened_by="user", source="agent_view")
+    mailroom.turn("start-15", opened_by="user")
+    assert await _chain(mailroom) == chain
+    for act in (lambda: mailroom.turn(name, opened_by="user"), lambda: _answered(mailroom, name, answered_in="inbox"),
+                lambda: _answered(mailroom, name, answered_in="tab")):
+        act()
+        after = await _chain(mailroom)
+        assert after != chain and await _chain(mailroom) == after
+        chain = after
+
+
+async def test_the_users_act_ends_the_chain_a_wake_opened_the_turn_on(mailroom):
+    mailroom.turn("start-12", opened_by="user")
+    mail_id = (await mailroom.send("start-12", "start-13", "hello"))[1]["id"]
+    mailroom.announce(mail_id, at=START)
+    mailroom.turn("start-13", opened_by="mail", source="sidecar")
+    # A turn only the agent list saw says nothing of who opened it.
+    mailroom.turn("start-13", opened_by="user", source="agent_view")
+    woken = await _chain(mailroom, "start-13", "start-12")
+    assert woken == mailroom.row(mail_id).chain_id
+    _answered(mailroom, "start-12", answered_in="inbox")
+    assert await _chain(mailroom, "start-13", "start-12") != woken
+
+
+async def test_a_relaunch_alone_starts_no_new_chain(mailroom):
+    mailroom.turn("start-12", opened_by="user")
+    chain = await _chain(mailroom)
+    mailroom.start("start-12")
+    assert await _chain(mailroom) == chain
+    mailroom.turn("start-12", opened_by="resume")
+    assert await _chain(mailroom) != chain
+
+
+@pytest.mark.parametrize(("answered_in", "same"), [("auto", True), ("inbox", False)])
+async def test_an_engine_agents_turn_on_its_sign_off_line_is_no_act_of_the_users(mailroom, answered_in, same):
+    # An engine's turns hold no prompt, so only the answer before one says that it ran Cowork's line.
+    mailroom.start("engine", harness="codex_engine")
+    mailroom.turn("engine", opened_by="user", source="engine")
+    chain = await _chain(mailroom, "engine")
+    _answered(mailroom, "engine", answered_in=answered_in, line=True)
+    mailroom.turn("engine", opened_by="user", source="engine")
+    after = await _chain(mailroom, "engine")
+    assert (after == chain) is same
+    # The turn after it is the user's.
+    mailroom.turn("engine", opened_by="user", source="engine")
+    assert await _chain(mailroom, "engine") != after
 
 
 async def test_one_wake_with_several_chains_continues_the_one_with_most_passes(mailroom):

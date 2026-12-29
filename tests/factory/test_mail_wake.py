@@ -500,7 +500,25 @@ async def test_a_mail_wake_keeps_other_prompt_submissions(mailroom, tmp_path, mo
         [new] = db.exec(select(FactoryEventRow).where(
             FactoryEventRow.session_id == agent.session_id, FactoryEventRow.prompt_id == "next",
         )).all()
-        assert new.kind == "turn.started" and new.data["opened_by"] == "user"
+        # The transcript says that the user typed the one, and that Claude Code wrote the other.
+        assert (new.kind, new.data["opened_by"]) == ("turn.started", "user" if source == "typed" else "task_notification")
+
+
+@pytest.mark.parametrize(("system", "opener"), [(False, "user"), (True, "task_notification")])
+async def test_the_transcript_says_who_submitted_a_task_notice_with_no_wake_waiting(mailroom, tmp_path, monkeypatch, system, opener):
+    agent = mailroom.agents["start-13"]
+    token = CapabilityRecord(purpose="hooks", session_id=agent.session_id, scope=agent.scope)
+    conversation = str(uuid4())
+    _tab(agent=agent, mode="default", available=False)
+    send_hook(token, "SessionStart", conversation=conversation, source="startup")
+    prompt = "<task-notification>\n<status>completed</status>\n</task-notification>"
+    path = _transcript(tmp_path, monkeypatch, conversation, prompt_id="next", prompt=prompt, system=system)
+    send_hook(token, "UserPromptSubmit", conversation=conversation, prompt_id="next", prompt=prompt, transcript_path=str(path))
+    with read_transaction(db_uri=agent.scope.db_uri) as db:
+        [new] = db.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == agent.session_id, FactoryEventRow.prompt_id == "next",
+        )).all()
+        assert (new.kind, new.data["opened_by"]) == ("turn.started", opener)
 
 
 async def test_a_stop_ends_the_old_wait_and_mail_stays_held_for_a_late_stop_hook(mailroom):

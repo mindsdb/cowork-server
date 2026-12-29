@@ -89,9 +89,10 @@ INACTIVE_SESSION_STATES = frozenset({"stopped", "failed", "interrupted", "done"}
 #: waiting mid-turn on an ask or a usage limit.
 _TURN_STATES = frozenset({"working", "stopping", "needs_you", "limit_reached"})
 #: The openers whose turn puts a stopped, failed or interrupted agent, or one at its usage limit, back to work. Claude
-#: Code runs a message from another Claude Code session at an idle agent as it runs the user's prompt. A limit that
-#: still holds refuses that turn's request, and its ``limit.reached`` puts the row back.
-_REVIVING_OPENERS = frozenset({"user", "resume", "peer_message"})
+#: Code runs a message from another Claude Code session at an idle agent as it runs the user's prompt, and a finished
+#: background task's notice too. A limit that still holds refuses that turn's request, and its ``limit.reached`` puts
+#: the row back. A background task's turn leaves an agent at its limit waiting (``_turn``).
+_REVIVING_OPENERS = frozenset({"user", "resume", "peer_message", "task_notification"})
 _ENGINE_TASK_END_LINES: dict[str, LineCode] = {"archived": "archived", "deleted": "task_deleted", "task_deleted": "task_deleted"}
 #: The ask kinds that hold their agent until answered, so the Agents row shows it needs you. The sub-issues' card,
 #: which opens before Build waits on it, holds nothing (``ask_records.opened_ahead``) until a part's hook or call waits
@@ -946,6 +947,8 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
                 return _transition(row, "needs_you", "needs_you", event.at)
         if row.state in {"failed", "stopped", "interrupted", "limit_reached"} and opened_by not in _REVIVING_OPENERS:
             return row
+        if row.state == "limit_reached" and opened_by == "task_notification":
+            return row
         return _transition(row, "working", "working", event.at)
     if row.harness in STREAM_SOURCES and row.blocking_asks and row.turn_index is not None and index != row.turn_index:
         # A terminal for another turn cannot settle the current approval.
@@ -1044,8 +1047,9 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
             and row.harness_session_id != event.harness_session_id):
         return row
     reduced = _reduce_signal(row=row, event=event, claude=claude, harness_source=harness_source, fallback=fallback)
-    # The user's turn ends the offer to continue a cut step, and so does another session's message. So does any turn
-    # of a restored agent at its prompt, since the conversation then moved past the cut step.
+    # The user's turn ends the offer to continue a cut step, and so does another session's message or a finished
+    # background task's notice. So does any turn of a restored agent at its prompt, since the conversation then moved
+    # past the cut step.
     if (row.interrupted_step_at is not None and kind == "turn.started" and reduced.state == "working"
             and source == harness_source and (data.get("opened_by") in _REVIVING_OPENERS or row.awaits_continue)):
         reduced = reduced.model_copy(update={"interrupted_step_at": None})

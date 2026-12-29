@@ -27,7 +27,8 @@ from cowork.factory.models import (
 )
 from cowork.factory.peer_sends import apply_delivery_notice, reads_as_peer_prompt, record_send
 from cowork.factory.prompt_origins import (
-    consume_terminal_spans, move_receipt_past_turn, opens_with_start_line, start_line_spans, typed_in_window,
+    TASK_NOTIFICATION_TAG, consume_terminal_spans, move_receipt_past_turn, opens_with_start_line,
+    reads_as_scheduled_prompt, remember_scheduled_prompts, start_line_spans, typed_in_window,
 )
 from cowork.factory.resume_effort import observe_stop_effort
 from cowork.factory.send_records import sent_from_cowork
@@ -42,6 +43,10 @@ if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
 
 logger = logging.getLogger(__name__)
+
+#: The openers of a turn whose prompt Claude Code submitted by itself. Such a turn leaves the receipt of what the user
+#: submits next.
+_UNATTENDED_OPENERS = frozenset({"peer_message", "task_notification"})
 
 
 def _ended_by_agent_list(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:
@@ -264,21 +269,32 @@ def _joined_turn(
 
 def _opened_by(
     *, db: Session, hook: ReceivedHook, state: FactoryClaudeHookState, launch: FactoryEventRow,
-    payload: hook_inputs.UserPromptSubmit,
+    payload: hook_inputs.UserPromptSubmit, origin: Literal["native", "human", "unknown"],
 ) -> events.TurnOpener:
-    """Who opens the turn of the prompt ``payload``. A prompt that reads as another session's is the user's only when
-    the window's receipt shows that the user submitted it, or Cowork's record shows that the user sent it from Chat or
-    the coordinator's panel, since the user's turns can grant what no session's may."""
+    """Who opens the turn of the prompt ``payload``. A prompt that reads as another session's, as a finished background
+    task's or as a scheduled one is the user's only when the window's receipt shows that the user submitted it, or
+    Cowork's record shows that the user sent it from Chat or the coordinator's panel, since the user's turns can grant
+    what no other turn may. ``origin`` is what the transcript says of a prompt that reads as a background task's, and
+    ``human`` makes it the user's too. A scheduled prompt's turn reads ``task_notification``, as a background task's
+    does: Claude Code opened both by itself."""
     if opens_with_start_line(db=db, session_id=state.session_id, prompt=payload.prompt):
         return "start_line"
     if payload.prompt == WRAP_UP_TEXT and text_typed(db=db, session_id=state.session_id):
         return "wrap_up"
-    if reads_as_peer_prompt(payload.prompt) and not typed_in_window(
+    unattended: events.TurnOpener
+    if reads_as_peer_prompt(payload.prompt):
+        unattended = "peer_message"
+    elif (payload.prompt.startswith(TASK_NOTIFICATION_TAG) and origin != "human") or reads_as_scheduled_prompt(
+        db=db, launch_seq=state.launch_seq, prompt=payload.prompt,
+    ):
+        unattended = "task_notification"
+    else:
+        return "user"
+    by_user = typed_in_window(
         db=db, launch_seq=state.launch_seq, native_turn=f"{payload.session_id}:{state.turn_index + 1}",
         prompt=payload.prompt, at=hook.received_at,
-    ) and not sent_from_cowork(session=db, launch=launch, prompt=payload.prompt, at=hook.received_at):
-        return "peer_message"
-    return "user"
+    ) or sent_from_cowork(session=db, launch=launch, prompt=payload.prompt, at=hook.received_at)
+    return "user" if by_user else unattended
 
 
 def _turn_end_recorded(*, db: Session, session_id: str, turn_index: int) -> bool:
@@ -359,18 +375,24 @@ def feedback_candidate(hook: ReceivedHook) -> str | None:
 
 
 def feedback_origin(hook: ReceivedHook) -> Literal["native", "human", "unknown"]:
-    line = feedback_candidate(hook)
-    if line is None:
-        return "unknown"
+    """What the transcript says of a prompt that starts as a background task's: ``human`` when the user submitted it,
+    ``native`` when it is a mail wake Cowork still waits on, and ``unknown`` for anything else. Claude Code can write
+    the prompt's line after the hook's answer, so ``unknown`` never says that the user didn't submit it."""
     payload = hook.payload
+    if (not isinstance(payload, hook_inputs.UserPromptSubmit) or payload.agent_id or payload.agent_type
+            or not payload.prompt.startswith(TASK_NOTIFICATION_TAG)):
+        return "unknown"
+    line = feedback_candidate(hook)
     scope = hook.capability.scope
     with read_transaction(db_uri=scope.db_uri) as db:
         tab = feedback_tab(db, hook)
-        if tab is None or settled_feedback(db, hook) or not outstanding_feedback(db, hook, line):
+        if tab is None:
             return "unknown"
+        wake = line is not None and not settled_feedback(db, hook) and outstanding_feedback(db, hook, line)
         config_dir = tab.claude_config_dir
-    return mail_prompt_origin(path=feedback_transcript(payload), conversation=payload.session_id, prompt_id=payload.prompt_id,
-                              prompt=payload.prompt, config_dir=config_dir)
+    origin = mail_prompt_origin(path=feedback_transcript(payload), conversation=payload.session_id, prompt_id=payload.prompt_id,
+                                prompt=payload.prompt, config_dir=config_dir)
+    return origin if wake or origin == "human" else "unknown"
 
 
 def outstanding_feedback(db: Session, hook: ReceivedHook, line: str) -> bool:
@@ -443,7 +465,9 @@ def store_hook_with_permissions(
                     return False, None
                 if admission is not None:
                     db.delete(admission)
-            current, stored = _store_in_transaction(db, hook, permissions, changes, wake_line=line if origin == "native" else None)
+            current, stored = _store_in_transaction(
+                db, hook, permissions, changes, wake_line=line if origin == "native" else None, origin=origin,
+            )
         changes.after_commit(scope.db_uri, observed=stored)
     return current, changes.wait or changes.settled
 
@@ -459,7 +483,8 @@ def _dropped(*, hook: ReceivedHook, reason: str) -> None:
 
 
 def _store_in_transaction(
-    db: Session, hook: ReceivedHook, permissions: ClaudePermissions | None, changes: PermissionChanges, *, wake_line: str | None = None,
+    db: Session, hook: ReceivedHook, permissions: ClaudePermissions | None, changes: PermissionChanges, *,
+    wake_line: str | None = None, origin: Literal["native", "human", "unknown"] = "unknown",
 ) -> tuple[bool, bool]:
     scope = hook.capability.scope
     session_id = hook.capability.session_id
@@ -565,6 +590,11 @@ def _store_in_transaction(
             notify_mail_permission_change(db, session_id=session_id)
     if current and tab is not None:
         observe_stop_effort(db=db, tab=tab, payload=payload, launch_seq=scope.launch_seq, turn_index=turn_index)
+    if current and not agents_turn and isinstance(payload, hook_inputs.Stop):
+        prompts = [prompt for cron in payload.session_crons if isinstance(prompt := cron.get("prompt"), str)]
+        remember_scheduled_prompts(
+            db=db, launch_seq=scope.launch_seq, conversation=payload.session_id, prompts=prompts, at=hook.received_at,
+        )
     observations: list[HookObservation]
     opened_by: events.TurnOpener = "user"
     if isinstance(payload, (hook_inputs.SessionStart, hook_inputs.SessionEnd)):
@@ -579,11 +609,11 @@ def _store_in_transaction(
         observations = [HookObservation(feedback)]
     else:
         if isinstance(payload, hook_inputs.UserPromptSubmit):
-            opened_by = _opened_by(db=db, hook=hook, state=state, launch=latest[0], payload=payload)
+            opened_by = _opened_by(db=db, hook=hook, state=state, launch=latest[0], payload=payload, origin=origin)
             joined = _joined_turn(db=db, hook=hook, state=state, launch=latest[0]) if opened_by == "peer_message" else None
             if joined is None:
                 state.turn_index += 1
-                if opened_by == "peer_message":
+                if opened_by in _UNATTENDED_OPENERS:
                     move_receipt_past_turn(
                         db=db, launch_seq=scope.launch_seq, conversation=payload.session_id, turn_index=state.turn_index,
                     )
@@ -609,9 +639,9 @@ def _store_in_transaction(
             # as restored: the writer settled at that end.
             stale_turn = True
         if isinstance(event, events.TurnStarted):
-            # Another session's message leaves the receipt of what the user submits next, which moved on by one turn if
-            # the message opened the turn it was bound to (``move_receipt_past_turn``).
-            spans = [] if opened_by == "peer_message" else consume_terminal_spans(db=db, launch_seq=latest[0].seq, event=event)
+            # A prompt Claude Code submitted by itself leaves the receipt of what the user submits next, which moved on by
+            # one turn if that prompt opened the turn it was bound to (``move_receipt_past_turn``).
+            spans = [] if opened_by in _UNATTENDED_OPENERS else consume_terminal_spans(db=db, launch_seq=latest[0].seq, event=event)
             if payload.agent_id or payload.agent_type:
                 spans = []
             if opened_by == "start_line" and event.data.prompt:

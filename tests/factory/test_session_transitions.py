@@ -1830,7 +1830,8 @@ def test_a_restored_cut_step_reads_idle_after_each_restore_until_the_users_turn(
     ("failed", "hook", {"reason": "overloaded"}), ("interrupted", "launcher", {"exit_code": 137}),
     ("stopped", "window", {"attempt_id": "one", "how": "now", "turn_index": 1}),
 ])
-def test_another_sessions_message_puts_an_agent_that_stopped_back_to_work(ending):
+@pytest.mark.parametrize("opened_by", ["peer_message", "task_notification"])
+def test_another_sessions_message_puts_an_agent_that_stopped_back_to_work(ending, opened_by):
     agent = Agent()
     agent.apply("turn.started", turn_index=1, opened_by="user")
     kind, source, data = ending
@@ -1838,8 +1839,7 @@ def test_another_sessions_message_puts_an_agent_that_stopped_back_to_work(ending
         _stop_dispatched(agent)
     before = agent.apply(kind, source, **data).state
     assert before in {"failed", "interrupted", "stopped"}
-    assert agent.apply("turn.started", turn_index=2, opened_by="task_notification").state == before
-    row = agent.apply("turn.started", turn_index=3, opened_by="peer_message")
+    row = agent.apply("turn.started", turn_index=2, opened_by=opened_by)
     assert (row.state, row.line_code) == ("working", "working")
 
 
@@ -1909,6 +1909,24 @@ def test_another_sessions_message_after_a_stop_never_reads_as_the_users_next_mes
     assert (row.state, row.line_code) == ("working", "stopped_then_peer_message")
 
 
+def test_a_background_tasks_turn_after_a_stop_confirms_the_stop_and_names_no_message():
+    agent = Agent()
+    agent.apply("turn.started", turn_index=1, opened_by="user")
+    attempt = _stop_dispatched(agent).stop_attempt
+    started = FactoryEventRow(
+        seq=99, event_id="99", at=START + timedelta(seconds=99), received_at=START, schema_version=1, user_id="user",
+        project_id="project", session_id="session", harness="claude_code", kind="turn.started", source="hook",
+        data={"turn_index": 2, "opened_by": "task_notification"},
+    )
+    confirmed = confirmation(current=agent.row, reduced=reduce_session(agent.row, started), event=started, attempt=attempt)
+    assert (confirmed.kind, confirmed.data.turn_index, confirmed.data.next_prompt) == ("stopped", 1, True)
+    assert (confirmed.data.next_task_notification, confirmed.data.next_peer_message) == (True, False)
+    agent.apply("turn.started", turn_index=2, opened_by="task_notification")
+    row = agent.apply("stopped", "window", **confirmed.data.model_dump())
+    assert (row.state, row.line_code, row.stop_attempt) == ("working", "working", None)
+    assert agent.apply("turn.ended", turn_index=2, reason="stop").state == "idle"
+
+
 def test_another_sessions_message_entered_before_the_stop_confirmation_is_not_the_users():
     agent = Agent()
     agent.apply("turn.started", turn_index=1, opened_by="user")
@@ -1918,14 +1936,14 @@ def test_another_sessions_message_entered_before_the_stop_confirmation_is_not_th
     assert (row.state, row.line_code) == ("working", "working")
 
 
-def test_another_sessions_message_ends_the_offer_to_continue_and_the_records_deleted_mark():
+@pytest.mark.parametrize("opened_by", ["peer_message", "task_notification"])
+def test_another_sessions_message_ends_the_offer_to_continue_and_the_records_deleted_mark(opened_by):
     agent = Agent()
     agent.working()
     agent.apply("turn.started", turn_index=1, opened_by="user")
-    agent.row = agent.row.model_copy(update={"interrupted_step_at": START, "records_deleted": True, "state": "idle"})
-    assert agent.apply("turn.started", turn_index=2, opened_by="task_notification").records_deleted
-    row = agent.apply("turn.started", turn_index=3, opened_by="peer_message")
-    assert (row.interrupted_step_at, row.records_deleted) == (None, False)
+    agent.row = agent.row.model_copy(update={"interrupted_step_at": START, "records_deleted": True, "state": "stopped"})
+    row = agent.apply("turn.started", turn_index=2, opened_by=opened_by)
+    assert (row.state, row.interrupted_step_at, row.records_deleted) == ("working", None, False)
 
 
 def test_a_message_that_joins_a_running_turn_leaves_its_state_its_stop_and_who_woke_it():
