@@ -20,7 +20,7 @@ import pytest
 from anton.core.browser.config import BrowserConfig
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
 
 from cowork.api.v1.router import api_router
 from cowork.common.settings import runtime_credential
@@ -673,10 +673,6 @@ def test_the_web_offers_the_browser_only_on_mindshub(web, decisions):
 def test_the_harness_hands_anton_the_organizations_own_decision_model(app_browser, decisions):
     """It picks the browser's steps, in this process only, as the launch key
     stays: the model name is the organization's, or the gate's default."""
-    from anton.core.browser import config as anton_config
-
-    if not hasattr(anton_config, "DecisionsTarget"):
-        pytest.skip("the installed anton predates the host's own decision model")
     from cowork.handlers.jev_route import JevTarget
     from cowork.harnesses.anton_harness.harness import _browser_config
 
@@ -693,38 +689,6 @@ def test_the_harness_hands_anton_the_organizations_own_decision_model(app_browse
 
 
 # ── where the organization's own decision model reaches the browser ───────
-
-
-class _StandInDecisionsTarget(BaseModel):
-    """anton's ``anton.core.browser.config.DecisionsTarget``, for an installed
-    anton that predates it, with the same check on the URL. The tests use
-    anton's own wherever it has one."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
-
-    url: str
-    api_key: SecretStr
-    model: str = "jev"
-
-    @field_validator("url")
-    @classmethod
-    def _url_is_http(cls, value: str) -> str:
-        from urllib.parse import urlsplit
-
-        url = urlsplit(value)
-        if url.scheme not in ("http", "https") or not url.hostname or "@" in url.netloc:
-            raise ValueError("the decision endpoint must be an http(s) URL with a host and no user")
-        return value
-
-
-def _anton_takes_own_model(monkeypatch, takes: bool) -> None:
-    """The in-process anton takes the host's own decision model, or predates it."""
-    from anton.core.browser import config as anton_config
-
-    if not takes:
-        monkeypatch.delattr(anton_config, "DecisionsTarget", raising=False)
-    elif not hasattr(anton_config, "DecisionsTarget"):
-        monkeypatch.setattr(anton_config, "DecisionsTarget", _StandInDecisionsTarget, raising=False)
 
 
 def _anton_takes_proxy(monkeypatch, takes: bool) -> None:
@@ -758,21 +722,18 @@ PROXY = "https://cowork.example.test/api/v1/browse/decisions"
 
 
 def test_on_the_web_the_organizations_model_reaches_the_browser_only_through_the_proxy(web, proxy_url, monkeypatch):
-    _anton_takes_own_model(monkeypatch, True)
     for url, takes, reaches in (("", True, False), (PROXY, False, False), (PROXY, True, True)):
         proxy_url(url)
         _anton_takes_proxy(monkeypatch, takes)
         assert svc.own_model_reaches_browser() is reaches, (url, takes)
 
 
-def test_on_the_desktop_the_organizations_model_reaches_the_browser_only_through_anton(proxy_url, monkeypatch):
-    # The proxy is the web's: its URL changes nothing here.
-    proxy_url(PROXY)
-    _anton_takes_proxy(monkeypatch, True)
-    _anton_takes_own_model(monkeypatch, False)
-    assert svc.own_model_reaches_browser() is False
-    _anton_takes_own_model(monkeypatch, True)
-    assert svc.own_model_reaches_browser() is True
+def test_on_the_desktop_the_organizations_model_reaches_the_browser_without_the_proxy(proxy_url, monkeypatch):
+    # The proxy is the web's: neither its URL nor anton's field for it matters here.
+    for url, takes in (("", False), (PROXY, True)):
+        proxy_url(url)
+        _anton_takes_proxy(monkeypatch, takes)
+        assert svc.own_model_reaches_browser() is True, (url, takes)
 
 
 @pytest.fixture
@@ -821,26 +782,17 @@ def test_web_status_says_own_only_where_the_proxy_reaches_the_browser(router, mi
     assert (answer.decisions_model, answer.enabled, answer.own_decisions_unused) == ("own", True, False)
 
 
-def test_desktop_status_says_own_only_where_anton_takes_the_organizations_model(app_browser, own_model, monkeypatch):
-    _anton_takes_own_model(monkeypatch, False)
-    answer = _status(_on_mindshub())
-    assert (answer.decisions_model, answer.own_decisions_unused) == ("mindshub", True)
-    answer = _status(_on_mindshub(jev=False))
-    assert (answer.decisions_model, answer.enabled, answer.available, answer.own_decisions_unused) == (
-        None, False, True, True,
-    )
-    _anton_takes_own_model(monkeypatch, True)
+def test_desktop_status_says_own_where_the_organization_set_up_a_model(app_browser, own_model):
     answer = _status(_on_mindshub(jev=False))
     assert (answer.decisions_model, answer.enabled, answer.own_decisions_unused) == ("own", True, False)
 
 
-def test_a_decisions_target_anton_refuses_leaves_the_desktop_browser_running(app_browser, monkeypatch, caplog):
+def test_a_decisions_target_anton_refuses_leaves_the_desktop_browser_running(app_browser, caplog):
     """A URL stored without its scheme, from before Settings checked it: the
     turn keeps its browser, without the organization's model, and the log
     names neither the URL nor the key."""
     from cowork.handlers.jev_route import JevTarget
 
-    _anton_takes_own_model(monkeypatch, True)
     stored = JevTarget(url="decisions.example.test/v1", api_key="own-key-secret")
     with caplog.at_level(logging.WARNING, logger="cowork.services.browser"):
         config = svc.desktop_browser_config(conversation_id="c", project_id=None, decisions=(stored, "jev-own"))

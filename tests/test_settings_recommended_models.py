@@ -999,12 +999,9 @@ def test_an_unknown_refresh_scope_refreshes_everything(monkeypatch):
 
 
 def test_settings_say_the_organizations_model_picks_browser_steps_only_where_it_reaches_them(monkeypatch):
-    """`routing.decisions` follows what the browser asks: Jev on MindsHub on a
-    desktop whose anton predates the host's own decision model, and the
-    organization's model once anton takes it. `routing.mode`, the turn
-    gate's, is the organization's model either way."""
-    from anton.core.browser import config as anton_config
-
+    """`routing.decisions` follows what the browser asks, and `routing.mode`
+    what the turn gate asks. Where the organization's model can't reach the
+    browser, as on the web with no proxy URL, only the gate asks it."""
     from cowork.api.v1.endpoints import settings as settings_endpoint
     from cowork.api.v1.endpoints.settings import recommended_models
     from cowork.db.session import get_open_session
@@ -1022,14 +1019,12 @@ def test_settings_say_the_organizations_model_picks_browser_steps_only_where_it_
         )
         _delete_settings(session, "providers_json", "jev_decisions_enabled")
 
-        monkeypatch.delattr(anton_config, "DecisionsTarget", raising=False)
-        routing = asyncio.run(recommended_models(FakeRequest(), LOCAL_SCOPE))["routing"]
-        assert (routing["mode"], routing["decisions"]) == ("own", "mindshub")
-
-        # Only whether anton has it matters to this check.
-        monkeypatch.setattr(anton_config, "DecisionsTarget", object, raising=False)
         routing = asyncio.run(recommended_models(FakeRequest(), LOCAL_SCOPE))["routing"]
         assert (routing["mode"], routing["decisions"]) == ("own", "own")
+
+        monkeypatch.setattr("cowork.services.browser.own_model_reaches_browser", lambda: False)
+        routing = asyncio.run(recommended_models(FakeRequest(), LOCAL_SCOPE))["routing"]
+        assert (routing["mode"], routing["decisions"]) == ("own", "mindshub")
     finally:
         _delete_settings(
             session, "minds_api_key", "minds_url", "minds_model_enabled", "decision_model_url", "decision_model_api_key",
