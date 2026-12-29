@@ -169,7 +169,9 @@ def test_the_skills_block_holds_only_coworks_own_skills_when_it_cant_be_built(mo
             raise RuntimeError("no conversation")
 
     monkeypatch.setattr(responses_mod, "ConversationService", _Broken)
-    assert list(responses_mod.remote_turn_skills(_FakeSession(), uuid4())) == ["cowork-product", "inline-pages"]
+    assert list(responses_mod.remote_turn_skills(_FakeSession(), uuid4())) == [
+        "cowork-product", "build-html-dashboard", "inline-pages",
+    ]
 
 
 @pytest.mark.asyncio
