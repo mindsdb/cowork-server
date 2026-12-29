@@ -939,6 +939,7 @@ def test_a_failed_steer_count_keeps_the_steer_and_logs_it(engine_task, store, mo
 
 @pytest.mark.parametrize(("next_opener", "line"), [
     (None, "stopped"), ("user", "stopped_then_sent"), ("peer_message", "stopped_then_peer_message"),
+    ("task_notification", "working"),
 ])
 def test_one_stop_intervention_and_turn_boundary_at_the_harness_confirmation(store, project, next_opener, line):
     _launch(store=store, project=project, session_id="tab", work_item_id=None)

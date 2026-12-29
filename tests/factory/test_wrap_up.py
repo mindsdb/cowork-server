@@ -479,12 +479,16 @@ def _typed_not_sent(client, uri: str, name: str) -> dict:
     return scope
 
 
+@pytest.mark.parametrize("opener", ["peer_message", "task_notification"])
 @pytest.mark.parametrize(("opened", "ended"), [
     (None, None), ("claimed", None), ("claimed", "authorized"), ("authorized", None), ("authorized", "authorized"),
 ])
-def test_another_sessions_turn_leaves_a_text_typed_but_not_sent_waiting_for_its_enter(desktop, factory_home, opened, ended):
-    """The message sent none of the text, so the agent wasn't asked for its note yet. The message's first turn starts
-    after the receipt, or while desktop main holds the grant (``opened``), and can end before the receipt (``ended``)."""
+def test_another_sessions_turn_leaves_a_text_typed_but_not_sent_waiting_for_its_enter(
+    desktop, factory_home, opened, ended, opener,
+):
+    """Another session's message, or a finished background task's notice, sent none of the text, so the agent wasn't
+    asked for its note yet. Its first turn starts after the receipt, or while desktop main holds the grant
+    (``opened``), and can end before the receipt (``ended``)."""
     uri = factory_home.db_uri
     scope = agent(uri, "build")
     _stop(desktop, "build")
@@ -494,13 +498,13 @@ def test_another_sessions_turn_leaves_a_text_typed_but_not_sent_waiting_for_its_
         if phase != "claimed":
             assert observe(desktop, command, phase).status_code == 204
         if phase == opened:
-            _turn(uri, scope, 2, opened_by="peer_message", prompt="hi")
+            _turn(uri, scope, 2, opened_by=opener, prompt="hi")
         if phase == ended:
             _end(uri, scope, 2)
     waiting = ("stopping", "stop_wrap_up_typed_not_sent", "stop_now")
     for index in (2, 3):
         if index == 3 or opened is None:
-            _turn(uri, scope, index, opened_by="peer_message", prompt="hi")
+            _turn(uri, scope, index, opened_by=opener, prompt="hi")
         row = _row(uri, "build")
         assert (row["state"], row["line_code"], row["action_code"]) == waiting
         if index == 3 or ended is None:
@@ -546,11 +550,12 @@ def test_another_sessions_turn_during_a_typing_that_wrote_nothing_makes_the_text
     assert (command["how"], command["turn_index"]) == ("wrap_up", 2)
 
 
+@pytest.mark.parametrize("opener", ["peer_message", "task_notification"])
 @pytest.mark.parametrize("running", [True, False])
-def test_stop_now_stops_an_agent_whose_unsent_wrap_up_text_another_sessions_turn_left(desktop, factory_home, running):
+def test_stop_now_stops_an_agent_whose_unsent_wrap_up_text_another_sessions_turn_left(desktop, factory_home, running, opener):
     uri = factory_home.db_uri
     scope = _typed_not_sent(desktop, uri, "build")
-    _turn(uri, scope, 2, opened_by="peer_message", prompt="hi")
+    _turn(uri, scope, 2, opened_by=opener, prompt="hi")
     if not running:
         _end(uri, scope, 2)
     commands = _stop(desktop, "build", how="now")["commands"]

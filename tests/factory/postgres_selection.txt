@@ -78,6 +78,7 @@ tests/factory/test_library_threads.py
 tests/factory/test_library_unread_pages.py
 tests/factory/test_library_versions.py
 tests/factory/test_lifecycle_receipt.py
+tests/factory/test_mail_loops_both_ways.py
 tests/factory/test_mail_wake.py
 tests/factory/test_managed_hook_watch.py
 tests/factory/test_managed_settings_store.py
@@ -126,6 +127,7 @@ tests/factory/test_tray_native.py
 tests/factory/test_tray_reopen.py
 tests/factory/test_tray_routes.py
 tests/factory/test_tray_send_queue.py
+tests/factory/test_unattended_turns.py
 tests/factory/test_usage_summary.py
 tests/factory/test_work_item_close_ends.py
 tests/factory/test_work_item_cost.py

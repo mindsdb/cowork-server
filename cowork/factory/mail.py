@@ -17,10 +17,12 @@ every ``SEND_INTERVAL_SECONDS``; no repeat of the sender's last body to that
 recipient within ``REPEAT_WINDOW``; and no more than ``UNREAD_LIMIT`` unread
 messages per receiving agent. A refusal stores nothing.
 
-The server sets each message's chain from the turn that sends it. A turn that
-a message opened (``turn.started`` with ``opened_by`` ``mail``) continues the
-chain of the messages its wake announced; any other turn, or none yet, starts
-a new chain.
+The server sets each message's chain as it is sent (``_sending_chain``). A
+turn that a message opened (``turn.started`` with ``opened_by`` ``mail``)
+continues the chain of the messages its wake announced, and any other message
+continues the sender's last chain to that recipient. Only the user's own act on
+either agent, a prompt or an answered ask, starts a new chain between them, so
+``mail_wake`` stops two agents however the sender's turns were opened.
 """
 
 import asyncio
@@ -34,6 +36,7 @@ from typing import NamedTuple, NotRequired, TypedDict
 from uuid import uuid4
 
 from sqlalchemy import and_, case, func, or_, update
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from cowork.capability_tokens import SessionScope
@@ -41,10 +44,11 @@ from cowork.common.reference_data import PEER_SESSION_MESSAGE
 from cowork.factory.coordinator_successors import successor_id
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import MailRead, MailReadData, MailSent, MailSentData
-from cowork.factory.measurement_boundaries import turn_opener
+from cowork.factory.measurement_contracts import UNATTENDED_OPENERS
 from cowork.factory.message_sessions import names_a_listed_session, project_message_sessions
 from cowork.factory.models import FactoryEventRow, MailKind, MailMessage
 from cowork.factory.notifier import notifier_for
+from cowork.factory.send_record_contracts import PLAN_LINES, SIGN_OFF_LINE, SKILL_STEP_LINE
 from cowork.factory.session_launches import (
     OpenAgent,
     active_launch_named_in_transaction,
@@ -71,6 +75,8 @@ REPEAT_WINDOW = timedelta(seconds=30)
 UNREAD_LIMIT = 50
 #: The longest a ``mail_wait`` holds, whatever timeout it asks for.
 MAX_WAIT_SECONDS = 50.0
+#: The fixed lines that carry an answer on to an agent's tab.
+_ANSWER_LINES = (SIGN_OFF_LINE, SKILL_STEP_LINE, *PLAN_LINES.values())
 #: How many messages a read of all messages, read ones included, returns at most.
 READ_ALL_LIMIT = 100
 
@@ -260,7 +266,7 @@ def _deliver(
     mail = MailMessage(
         id=f"mail_{uuid4().hex}", user_id=scope.user_id, project_id=scope.project_id, from_session=session_id,
         to_session=recipient, subject=subject, body=body, in_reply_to=in_reply_to, kind="mail",
-        chain_id=_sending_chain(session=session, scope=scope, session_id=session_id), created_at=now,
+        chain_id=_sending_chain(session=session, scope=scope, session_id=session_id, recipient=recipient), created_at=now,
     )
     session.add(mail)
     append_in_transaction(session=session, event=MailSent(
@@ -301,35 +307,94 @@ def _check_repeat_and_queue(
         )
 
 
-def _sending_chain(*, session: Session, scope: SessionScope, session_id: str) -> str:
-    """The chain of a message the caller's current turn sends."""
+def _by_answer_line():
+    """Whether a turn recorded as the user's carries only the line Cowork types after an answer, such as
+    ``SIGN_OFF_LINE``. A hosted tab's turn holds that line as its prompt. An engine's turn holds no prompt, so there it is
+    the first such turn after an answer Auto gave that carries a line. The answer is the user's act, when the user gave
+    it."""
+    answered, between = aliased(FactoryEventRow), aliased(FactoryEventRow)
+    prompt = col(FactoryEventRow.data)["prompt"].as_string()
+    after_auto = select(answered.seq).where(
+        answered.session_id == FactoryEventRow.session_id, answered.seq < FactoryEventRow.seq,
+        answered.kind == "ask.answered", col(answered.data)["answered_in"].as_string() == "auto",
+        col(answered.data)["continue_line"].as_boolean().is_(True),
+        ~select(between.seq).where(
+            between.session_id == FactoryEventRow.session_id, between.kind == "turn.started",
+            between.seq > answered.seq, between.seq < FactoryEventRow.seq,
+            col(between.data)["opened_by"].as_string() == "user",
+        ).exists(),
+    ).exists()
+    return or_(func.coalesce(prompt, "").in_(_ANSWER_LINES), and_(prompt.is_(None), after_auto))
+
+
+def _user_acted_seq(*, session: Session, user_id: str, session_ids: Sequence[str]) -> int:
+    """The stream ``seq`` of the user's newest act on any of the agents, or 0: a turn the user opened, or an ask the
+    user answered in the Inbox or the tab. An answer Auto gave is none, and neither is a turn only the agent list saw,
+    which can't tell who opened it."""
+    data = col(FactoryEventRow.data)
+    opener = data["opened_by"].as_string()
+    turn = and_(
+        FactoryEventRow.kind == "turn.started", FactoryEventRow.source != "agent_view",
+        or_(opener.in_(("start_line", "resume", "wrap_up")), and_(opener == "user", ~_by_answer_line())),
+    )
+    answer = and_(FactoryEventRow.kind == "ask.answered", data["answered_in"].as_string().in_(("inbox", "tab")))
+    return session.exec(select(func.max(FactoryEventRow.seq)).where(
+        FactoryEventRow.user_id == user_id, col(FactoryEventRow.session_id).in_(session_ids), or_(turn, answer),
+    )).one() or 0
+
+
+def _wake_chain(*, session: Session, scope: SessionScope, session_id: str, turn: FactoryEventRow) -> str | None:
+    """The chain that ``turn``, which a wake opened, continues, or None when that wake announced no chain."""
+    inbox = (
+        MailMessage.user_id == scope.user_id, MailMessage.project_id == scope.project_id,
+        MailMessage.to_session == session_id, col(MailMessage.kind).in_(("mail", "peer_message")),
+    )
+    # One wake stamps every message it announces with the same time.
+    woken_at = session.exec(select(func.max(MailMessage.announced_at)).where(
+        *inbox, col(MailMessage.announced_at) <= turn.received_at,
+    )).one()
+    if woken_at is None:
+        return None
+    woken = select(MailMessage.chain_id).where(*inbox, MailMessage.announced_at == woken_at)
+    # Across the chains one wake announced, continue the one that has
+    # passed through this agent most, so interleaving can't reset a loop.
+    return session.exec(select(MailMessage.chain_id).where(
+        *inbox, col(MailMessage.chain_id).in_(woken), col(MailMessage.announced_at).is_not(None),
+    ).group_by(MailMessage.chain_id).order_by(
+        func.count(func.distinct(MailMessage.announced_at)).desc(), MailMessage.chain_id,
+    ).limit(1)).first()
+
+
+def _sending_chain(*, session: Session, scope: SessionScope, session_id: str, recipient: str) -> str:
+    """The chain of a message the caller sends ``recipient`` now, which only the user's act on either agent ends.
+
+    When mail opened the caller's turn and the user did nothing since, the message continues that wake's chain. A turn
+    Claude Code opened by itself, as for a finished background task or another session's message, says nothing of who
+    acted, so the turn before it counts. Any other message continues the chain of the caller's last one to this
+    recipient since the user's act, or starts one. Each recipient has its own, so a caller that messages many agents
+    uses up none of the wakes their replies need."""
+    acted = _user_acted_seq(session=session, user_id=scope.user_id, session_ids=(session_id, recipient))
     turn = session.exec(select(FactoryEventRow).where(
         FactoryEventRow.session_id == session_id, FactoryEventRow.user_id == scope.user_id,
-        FactoryEventRow.kind == "turn.started", FactoryEventRow.seq > (scope.launch_seq or 0),
+        FactoryEventRow.kind == "turn.started", FactoryEventRow.source != "agent_view",
+        FactoryEventRow.seq > (scope.launch_seq or 0),
+        col(FactoryEventRow.data)["opened_by"].as_string().not_in(UNATTENDED_OPENERS),
     ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
-    if turn is not None:
-        turn = turn_opener(session, turn, after_seq=scope.launch_seq or 0)
-    if turn is not None and turn.data.get("opened_by") == "mail":
-        inbox = (
-            MailMessage.user_id == scope.user_id, MailMessage.project_id == scope.project_id,
-            MailMessage.to_session == session_id, col(MailMessage.kind).in_(("mail", "peer_message")),
-        )
-        # One wake stamps every message it announces with the same time.
-        woken_at = session.exec(select(func.max(MailMessage.announced_at)).where(
-            *inbox, col(MailMessage.announced_at) <= turn.received_at,
-        )).one()
-        if woken_at is not None:
-            woken = select(MailMessage.chain_id).where(*inbox, MailMessage.announced_at == woken_at)
-            # Across the chains one wake announced, continue the one that has
-            # passed through this agent most, so interleaving can't reset a loop.
-            chain = session.exec(select(MailMessage.chain_id).where(
-                *inbox, col(MailMessage.chain_id).in_(woken), col(MailMessage.announced_at).is_not(None),
-            ).group_by(MailMessage.chain_id).order_by(
-                func.count(func.distinct(MailMessage.announced_at)).desc(), MailMessage.chain_id,
-            ).limit(1)).first()
-            if chain is not None:
-                return chain
-    return f"chain_{uuid4().hex}"
+    if turn is not None and turn.data.get("opened_by") == "mail" and turn.seq > acted:
+        chain = _wake_chain(session=session, scope=scope, session_id=session_id, turn=turn)
+        if chain is not None:
+            return chain
+        # A wake that announced no chain can't borrow an earlier one's, so only this turn's own messages share a chain.
+        acted = turn.seq
+    sent = col(FactoryEventRow.data)
+    last = session.exec(select(MailMessage.chain_id).join(
+        FactoryEventRow, sent["mail_id"].as_string() == MailMessage.id,
+    ).where(
+        FactoryEventRow.session_id == session_id, FactoryEventRow.user_id == scope.user_id,
+        FactoryEventRow.kind == "mail.sent", FactoryEventRow.seq > acted,
+        sent["to_session_id"].as_string() == recipient, col(MailMessage.chain_id).is_not(None),
+    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+    return last or f"chain_{uuid4().hex}"
 
 
 def wake_turn_ends(
