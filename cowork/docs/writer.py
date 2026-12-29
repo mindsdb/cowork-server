@@ -318,6 +318,9 @@ class DocWriter:
             try:
                 await run_efs(partial(self._follow_up, follow_ups), scope=follow_ups[0].edit.scope, deadline=False,
                               share_as=self._share)
+            except Exception:  # noqa: BLE001 - the edits are saved, and others may be queued
+                logger.warning("what follows a batch of doc edits could not run", exc_info=True,
+                               extra={"artifact_slug": self._folder.name})
             finally:
                 self._answer(batch, outcomes, written, latest)
         refused = [o.code if isinstance(o, DocError) else type(o).__name__ for o in outcomes
