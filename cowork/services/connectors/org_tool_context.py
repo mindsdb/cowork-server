@@ -137,6 +137,9 @@ def _custom_row(item: dict) -> dict:
     from anton.core.tools.registry import ToolRegistry
 
     definitions = [json.loads(text) for text in item["definitions"]]
+    for definition in definitions:
+        # Refused here, where the caller handles it: text that is not UTF-8 would fail the whole answer later.
+        "".join((definition["name"], definition["description"])).encode()
     connection = CustomMcpConnectionV1(
         connection_id=item["id"], name=item["name"], label=None, credential_version=1,
         tools=tuple(CustomMcpToolV1(d["name"], d["description"], d["input_schema"]) for d in definitions),

@@ -451,7 +451,7 @@ def test_org_mode_passes_on_auths_refusal_of_the_list(auth, server):
     assert _ask_org().status_code == 401
 
 
-def _definition(name: str, description: str = "Reads things.") -> str:
+def _definition(name: str, description: str | int | None = "Reads things.") -> str:
     """One definition as auth stores it: compact JSON with sorted keys."""
     schema = {"type": "object", "properties": {"q": {"type": "string"}}}
     return json.dumps(
@@ -522,8 +522,15 @@ def test_org_mode_reads_every_custom_server_in_one_call(custom, server, count):
     httpx.Response(200, json={"items": [_custom_item(1, None)]}),
     httpx.Response(200, json={"items": [_custom_item(1, ["{"])]}),
     httpx.Response(200, json={"items": [_custom_item(1, ["[]"])]}),
+    httpx.Response(200, json={"items": [_custom_item(1, [_definition("read", None)])]}),
+    httpx.Response(200, json={"items": [_custom_item(1, [_definition("read", 5)])]}),
+    httpx.Response(200, json={"items": [_custom_item(1, ['{"name":"a","description":"\\ud800","input_schema":{}}'])]}),
+    httpx.Response(200, json={"items": [{**_custom_item(1, [_definition("read")]), "name": "not-an-id"}]}),
     httpx.Response(200, json={}),
-], ids=["switched_off", "rate_limited", "older_auth", "not_json", "not_a_definition", "no_list"])
+], ids=[
+    "switched_off", "rate_limited", "older_auth", "not_json", "not_a_definition", "no_description",
+    "number_description", "not_utf8", "not_a_connection_id", "no_list",
+])
 def test_org_mode_a_failed_custom_listing_leaves_the_apps_sized(custom, server, answer):
     custom.add("hubspot", "team")
     custom.custom = answer
