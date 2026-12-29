@@ -18,6 +18,10 @@ from dataclasses import dataclass
 from markdown_it import MarkdownIt
 
 SECTION_HEADING = "## Needs your word"
+#: The section that holds the draft the person signed. Cowork writes it, and keeps its own text over an agent's.
+SCOPE_HEADING = "## Scope"
+#: The sections where each stage writes under its own level-three heading.
+STAGE_SECTIONS = ("## Findings", "## Decisions", "## How I checked", "## TLDR and the combined answer")
 #: The line Cowork writes under an item when the user answers it in the Inbox.
 ANSWER_PREFIX = "  **Answer (user):**"
 
@@ -137,7 +141,7 @@ def section_headings(*, lines: list[str], stages: bool = False) -> Iterator[tupl
             previous = -2
         elif index == previous + 1 and _SETEXT.fullmatch(line) and not lines[previous].startswith(("    ", "\t")):
             label = _label(lines[previous].strip())
-            if label in ("Signed plan", "Change log", "Findings", "Decisions", "Earlier findings", "Needs your word"):
+            if label in ("Scope", "Signed plan", "Change log", "Findings", "Decisions", "Earlier findings", "Needs your word"):
                 yield index, f"## {label}"
             previous = -2
         else:
@@ -158,6 +162,36 @@ def sections(*, markdown: str, stages: bool = False) -> Iterator[tuple[str, str]
         start = 2 * index
         heading = name
     yield heading, "".join(parts[start:])
+
+
+#: The heading of ``SCOPE_HEADING``'s section before the first stage was called Scope.
+SIGNED_PLAN_HEADING = "## Signed plan"
+#: A page's own Scope section makes way, since Cowork writes the section of that name.
+_SCOPE_SECTION_NAMES = {SCOPE_HEADING: "## Scope notes", SIGNED_PLAN_HEADING: SCOPE_HEADING}
+
+
+def with_scope_headings(markdown: str) -> str:
+    """``markdown`` with the first stage's older headings renamed and every other byte kept. A heading inside a
+    quote, a code fence or an HTML comment is text, so it stays."""
+    # The captured line breaks occupy the odd indexes, so a line sits at twice its index.
+    parts = _LINE_BREAK.split(markdown)
+    lines = parts[::2]
+    section = ""
+    for index, name in section_headings(lines=lines, stages=True):
+        if name.startswith("### "):
+            if name == "### Plan" and section in STAGE_SECTIONS:
+                parts[2 * index] = "### Scope"
+            continue
+        section = name
+        renamed = _SCOPE_SECTION_NAMES.get(name)
+        if renamed is None:
+            continue
+        if _SETEXT.fullmatch(lines[index]):
+            # An underlined heading keeps its line of dashes, and its words sit on the line above.
+            parts[2 * (index - 1)] = renamed.removeprefix("## ")
+        else:
+            parts[2 * index] = renamed
+    return "".join(parts)
 
 
 def section_body(text: str) -> str:

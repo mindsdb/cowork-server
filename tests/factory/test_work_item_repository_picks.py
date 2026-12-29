@@ -261,7 +261,7 @@ async def test_plans_sign_off_adds_the_repositories_its_plan_names(caller, facto
     ))
     # Only the sign-off carries them, and an unknown name is refused with the project's names.
     early = await mcp.library_call(client, token, "step_done", agent_step="draft", repositories=["cowork"])
-    assert early == ("invalid_argument: Send repositories only with the Plan agent's sign-off. To work in another"
+    assert early == ("invalid_argument: Send repositories only with the Scope agent's sign-off. To work in another"
                      " repository later, ask for it with repository_add.")
     unknown = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Fix it",
                                      repositories=["mindshub_frontend"])

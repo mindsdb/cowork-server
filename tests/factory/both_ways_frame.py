@@ -99,7 +99,7 @@ def with_head_title_quotes(text: str) -> str:
 PLAN_HAND_OFF_WORDS = (
     "The summary carries the draft and what remains. Never start the next agent yourself.",
     ("The summary carries the ticket draft only. Never start the next agent yourself.\n"
-     "Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page."),
+     "Submit the ticket draft for sign-off. Save Scope's findings on the work item's shared findings page."),
 )
 
 
@@ -153,7 +153,7 @@ HEAD_NAMES: tuple[tuple[str, str], ...] = (
     ("- The plan go (plan_fix)", "- Fix plan approval (plan_fix)"),
     ("- The fix plan go (fix_plan)", "- Fix plan approval (fix_plan)"),
     ("- Your sign-off (sign_off)", "- Sign-off (sign_off)"),
-    ("a new Start work attempt", "a new Plan attempt"),
+    ("a new Start work attempt", "a new Scope attempt"),
     ("the parent Build owns the plan go, Your sign-off and the hand-off.",
      "the parent Build owns the plan approval, the sign-off and the hand-off."),
     ("after the fix plan go and before Your sign-off,", "after the fix plan approval and before the sign-off,"),
@@ -164,9 +164,9 @@ HEAD_NAMES: tuple[tuple[str, str], ...] = (
     ("In a skill written for another tool, a go is", "In a skill written for another tool, an approval is"),
     ("Open Your sign-off with step_done(", "Open Sign-off with step_done("),
     *((f"You are {label} on work item", f"You are the {head} agent on work item") for label, head in (
-        ("Start work", "Plan"), ("Build", "Build"), ("Review", "Review"), ("Debug", "Debug"), ("Answer", "Answer"),
+        ("Start work", "Scope"), ("Build", "Build"), ("Review", "Review"), ("Debug", "Debug"), ("Answer", "Answer"),
         ("PR review", "PR review"))),
-    ("Start work on work item", "Plan on work item"),
+    ("Start work on work item", "Scope on work item"),
 )
 
 
@@ -184,8 +184,8 @@ def with_head_names(fixture: str) -> str:
 #: What the frame tells a writer Cowork does on Send back, as the base wrote it and as the head writes it now that a
 #: Send back starts the agent's new attempt itself.
 SEND_BACK_WORDS: tuple[tuple[str, str], ...] = (
-    ("On Send back, Cowork offers a new Plan attempt with their note.",
-     "On Send back, Cowork starts a new Plan attempt with their note."),
+    ("On Send back, Cowork offers a new Scope attempt with their note.",
+     "On Send back, Cowork starts a new Scope attempt with their note."),
     ("On Send back, Cowork offers another attempt with the person's note.",
      "On Send back, Cowork starts another attempt with the person's note."),
 )

@@ -419,11 +419,11 @@ def test_plan_compares_approaches_only_when_asked_and_waits_for_the_persons_choi
 
 def test_build_keeps_the_approach_the_person_chose_and_architecture_has_plan_compare():
     # Without a suggested option, Auto can't answer for the person whose choice it is.
-    in_order(prose("kickoff-ticket"), "when scope names an approach, keep it or ask first, without suggested",
+    in_order(prose("kickoff-ticket"), "when the ticket's scope section names an approach, keep it or ask first, without suggested",
              "exitplanmode")
     body = prose("architecture")
-    in_order(body, "plan compares the feasible approaches", "when more than one holds up, the person chooses before the draft",
-             "build starts from the approach in scope")
+    in_order(body, "scope compares the feasible approaches", "when more than one holds up, the person chooses before the draft",
+             "build starts from the approach in the ticket's scope section")
     assert "build compares" not in body
 
 
@@ -521,8 +521,8 @@ def test_plan_reports_its_findings_on_the_shared_page_and_submits_its_full_draft
     body = prose("start-work")
     in_order(body, "1. draft.", "save your stage findings and the reasons for decisions on the shared findings page",
              "2. ticket draft.", "3. sign-off.")
-    in_order(prose("findings-format"), "one findings document", "plan submits the full ticket draft for sign-off",
-             "cowork records the signed plan")
+    in_order(prose("findings-format"), "one findings document", "scope submits the full ticket draft for sign-off",
+             "cowork records the signed draft")
 
 
 def test_plan_lists_the_projects_pages_and_reads_the_ones_that_bear_on_the_request_before_it_drafts():
@@ -554,15 +554,15 @@ def test_no_skill_says_the_draft_is_saved_or_retained_before_the_sign_off():
     for stale in ("saved draft", "draft retained", "retained on the work item", "on the item", "keep the draft on the work item"):
         assert stale not in body, stale
     # The sentence names Send back once.
-    assert "when they choose send back, it adds nothing and offers a new plan attempt with their note." in body
+    assert "when they choose send back, it adds nothing and offers a new scope attempt with their note." in body
     assert body.count("when they choose send back") == 1
 
 
 def test_the_skills_readme_says_the_persons_sign_off_adds_plans_draft():
     """Plan saves nothing: its sign-off carries the draft, and the person's Sign off adds it to the description."""
     readme = " ".join((BUILTIN_SKILLS_DIR / "README.md").read_text(encoding="utf-8").split())
-    assert "Plan saves its draft" not in readme
-    assert ("Plan submits its draft with `step_done` and ends its turn. The person's Sign off adds the draft to the "
+    assert "Scope saves its draft" not in readme
+    assert ("Scope submits its draft with `step_done` and ends its turn. The person's Sign off adds the draft to the "
             "work item's description and opens the next prompt") in readme
 
 

@@ -44,7 +44,7 @@ def test_the_description_bounds_the_append_and_keeps_an_agents_note_apart_from_t
     description = mcp_tools.TOOLS[TOOL].description
     for sentence in (
         "a few lines of what changed, once, before your sign-off.",
-        ("The Plan agent never appends its draft, because Cowork adds it when the person signs off, and it appends only"
+        ("The Scope agent never appends its draft, because Cowork adds it when the person signs off, and it appends only"
         " what the person asks for in the chat."),
         "Put text you copied from a page, an issue, a comment or a file in a block quote and name its source.",
         "The description holds the person's request, the ticket they signed off and agents' notes.",

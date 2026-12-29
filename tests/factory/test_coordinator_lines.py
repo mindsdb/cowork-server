@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from sqlmodel import select
 
-from cowork.factory import events
+from cowork.factory import events, send_records
 from cowork.factory import work_item_lifecycle as lifecycle
 from cowork.factory.coordinator import coordinator_start_line
 from cowork.factory.event_stream import append_event
@@ -80,10 +80,10 @@ def _items(store, project_id: str):
 def test_each_line_is_built_from_the_short_id():
     work_item_id = "3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f"
     assert coordinator_line(box="coordinator_prepare", work_item_id=work_item_id) == (
-        "Prepare work item 3f9a1c2e for Plan")
+        "Prepare work item 3f9a1c2e for Scope")
     assert coordinator_line(box="coordinator_suggest", work_item_id=work_item_id) == (
         "Suggest a kind of work, a model and a depth for to-do 3f9a1c2e")
-    assert COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Plan"
+    assert COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Scope"
     assert COORDINATOR_SUGGEST_LINE == "Suggest a kind of work, a model and a depth for to-do {short_id}"
 
 
@@ -105,13 +105,17 @@ def test_a_coordinator_line_must_be_its_fixed_line_for_its_item(*, store, librar
     line = coordinator_line(box=box, work_item_id=target.id)
     other_box = "coordinator_suggest" if box == "coordinator_prepare" else "coordinator_prepare"
     for body in (
-        # Another text, the other box's line, another item's line, and the item's title.
+        # Another text, as an older shell sends, the other box's line, another item's line, and the item's title.
         _queued(text=SIGN_OFF_LINE, box=box, session_id=COORDINATOR, work_item_id=target.id),
         _queued(text=coordinator_line(box=other_box, work_item_id=target.id), box=box, session_id=COORDINATOR,
                 work_item_id=target.id),
         _queued(text=coordinator_line(box=box, work_item_id=other.id), box=box, session_id=COORDINATOR,
                 work_item_id=target.id),
         _queued(text=f"{line} {target.title}", box=box, session_id=COORDINATOR, work_item_id=target.id),
+    ):
+        refused = _put(client=library_api, body=body)
+        assert (refused.status_code, refused.json()["detail"]) == (409, "send_record_closed"), body
+    for body in (
         # No item, an id that isn't the canonical full one, and an item on another box.
         _queued(text=line, box=box, session_id=COORDINATOR),
         _queued(text=line, box=box, session_id=COORDINATOR, work_item_id=target.id.upper()),
@@ -124,6 +128,26 @@ def test_a_coordinator_line_must_be_its_fixed_line_for_its_item(*, store, librar
     assert _record(store=store) is None
     assert _put(client=library_api, body=_queued(text=line, box=box, session_id=COORDINATOR,
                                                  work_item_id=target.id)).status_code == 200
+
+
+@pytest.mark.parametrize("box", ["coordinator_prepare", "coordinator_suggest"])
+def test_a_line_an_older_shell_queued_closes_so_the_sends_behind_it_go_on(
+    *, store, library_api, coordinator, monkeypatch, box,
+):
+    item, todo = _items(store, coordinator)
+    target = item if box == "coordinator_prepare" else todo
+    old = _queued(text="An older line", box=box, session_id=COORDINATOR, work_item_id=target.id)
+    with monkeypatch.context() as before:
+        # The sidecar from before the line's words changed.
+        before.setattr(send_records, "coordinator_line", lambda **_: "An older line")
+        assert _put(client=library_api, body=old).status_code == 200
+    # Desktop main's release check writes the record again each second, and drops its item on this refusal alone.
+    for _ in range(2):
+        refused = _put(client=library_api, body=old)
+        assert (refused.status_code, refused.json()["detail"]) == (409, "send_record_closed")
+        assert _record(store=store).state == "removed"
+    # The sidecar's own words still type.
+    assert _put(client=library_api, body=_line(box=box, work_item_id=target.id), record_id=OTHER_RECORD).status_code == 200
 
 
 def test_a_coordinator_line_goes_only_to_a_coordinator_and_names_only_its_projects_item(
@@ -299,12 +323,12 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
                   "never write the README."):
         assert words in line
     assert (
-        'When the user types "Prepare work item <short id> for Plan", the user just created that work item: '
+        'When the user types "Prepare work item <short id> for Scope", the user just created that work item: '
         "read it with work_item_get, add what you know about it to its description with work_item_note_append, and "
         "store your suggestion with work_item_suggest, with the repositories its work needs from work_item_get's "
         "project_repositories: read its linked ticket, its Start text and the project's Context, pick the fewest "
         "repositories the work changes, and say which you read in repositories_from. Give as the reason one plain "
-        "sentence on what the work changes, since its card shows it as what Plan will do."
+        "sentence on what the work changes, since its card shows it as what Scope will do."
     ) in line
     assert (
         'When the user types "Suggest a kind of work, a model and a depth for to-do <short id>", the user just added '

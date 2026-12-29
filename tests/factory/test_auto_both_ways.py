@@ -281,7 +281,7 @@ def auto_answers(cell: AutoCell) -> Expected | None:
     if cell.opener == "ask_user_suggested":
         # The question and its option go into the line as code spans.
         return Expected(decision="answer", option=OPTIONS[1], line=(
-            f'Answered Plan\'s question "`{QUESTION}`" with its suggested option, "`{OPTIONS[1]}`".'))
+            f'Answered Scope\'s question "`{QUESTION}`" with its suggested option, "`{OPTIONS[1]}`".'))
     return None
 
 
@@ -457,8 +457,16 @@ def _why(cell: AutoCell) -> str:
     return reason.why if reason is not None else "UNEXPLAINED"
 
 
+#: The first stage in Auto's log lines, as the base named it and as the head names it.
+HEAD_LOG_NAMES = (("as Plan suggested.", "as Scope suggested."), ("Answered Plan's question", "Answered Scope's question"))
+
+
 def _fixture() -> dict[AutoCell, AutoOutcome]:
-    captured = AutoOutcomes.model_validate(json.loads(FIXTURE.read_text(encoding="utf-8")))
+    text = FIXTURE.read_text(encoding="utf-8")
+    for base, head in HEAD_LOG_NAMES:
+        assert base in text, f"the base no longer holds the words this substitution replaces: {base}"
+        text = text.replace(base, head)
+    captured = AutoOutcomes.model_validate(json.loads(text))
     assert captured.commit == BASE_COMMIT
     return {outcome.cell: outcome for outcome in captured.outcomes}
 

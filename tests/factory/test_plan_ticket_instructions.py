@@ -100,7 +100,7 @@ def test_the_skill_the_frame_and_the_tool_send_a_plan_to_signed_draft():
         assert "Read the signed draft in signed_draft from `work_item_get`" in stop, harness
         assert "create the ticket from its signed_draft." in stop, harness
 
-    assert ("While the ticket the person signed off waits to be created, the Plan agent also gets signed_draft: send"
+    assert ("While the ticket the person signed off waits to be created, the Scope agent also gets signed_draft: send"
             " that text as the ticket's description.") in TOOLS["work_item_get"].description
     assert "the full signed_draft from work_item_get as description" in CREATE
 
@@ -119,6 +119,6 @@ def test_a_go_changed_that_names_an_earlier_issue_is_reported_not_retried():
 def test_only_plans_ticket_holds_the_work_item_back():
     """Not now or no answer on Build's sub-issues leaves the work item's ticket in place and the next agent free."""
     assert "The work item then waits for its ticket" not in CREATE
-    assert ("Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. As Plan, the"
+    assert ("Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. As Scope, the"
             " work item then waits for its ticket, and the next agent can't start without it.") in CREATE
     assert "say in the chat that the ticket, or as Build the sub-issue, still waits" in CREATE

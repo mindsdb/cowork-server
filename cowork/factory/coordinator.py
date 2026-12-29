@@ -214,7 +214,7 @@ def coordinator_start_line(*, label: str) -> str:
         "work_item_suggest, with the repositories its work needs from work_item_get's project_repositories: read "
         "its linked ticket, its Start text and the project's Context, pick the fewest repositories the work changes, "
         "and say which you read in repositories_from. Give as the reason one plain sentence on what the work changes, "
-        "since its card shows it as what Plan will do. "
+        "since its card shows it as what Scope will do. "
         f'When the user types "{suggest}", the user just added that to-do: read it with '
         "work_item_get and store your suggestion with work_item_suggest, with its repositories and its reason as for "
         "a work item. Each line names the item by its short id, "

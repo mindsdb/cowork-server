@@ -15,7 +15,7 @@ FlowAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_revi
 #: Each flow agent's label, as the Inbox shows it. Mirrored in cowork's
 #: factoryInbox ``agents.<flow_agent>`` strings.
 FLOW_AGENT_LABELS: dict[FlowAgent, str] = {
-    "start_work": "Plan", "build": "Build", "review": "Review", "debug": "Debug", "answer": "Answer",
+    "start_work": "Scope", "build": "Build", "review": "Review", "debug": "Debug", "answer": "Answer",
     "pr_review": "PR review", "coordinator": "Coordinator",
 }
 #: The agents that write no code: each starts in a detached worktree, so its session has no branch.
@@ -245,7 +245,7 @@ class CoordinatorSuggestion(WorkItemFields):
     model: str | None
     #: None where its effort and Ultracode equal the kind's row's.
     depth: Depth | None
-    #: One plain sentence on what the work changes, which the card shows as what Plan will do.
+    #: One plain sentence on what the work changes, which the card shows as what Scope will do.
     reason: str
     #: The coordinator's name, as Agents shows it, such as ``coord-auth``.
     coordinator_name: str

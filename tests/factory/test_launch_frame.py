@@ -310,7 +310,7 @@ def test_start_work_submits_one_draft_and_stops(kind, harness):
 
     assert '`step_done` with agent_step "sign_off", the full draft as summary and no next' in line
     assert "then end your turn" in line
-    assert "Send back" in line and "new Plan attempt" in line
+    assert "Send back" in line and "new Scope attempt" in line
     assert "ask_user" not in line
 
 

@@ -361,20 +361,20 @@ class WorkItemSuggestInput(ToolInput):
         "A model from the default harness's model menu, only where the kind's row sets another one."
     ))
     depth: Depth | None = Field(default=None, description=(
-        "lean runs Plan at the lowest effort the model takes, from low up, with Ultracode off. thorough runs it"
+        "lean runs Scope at the lowest effort the model takes, from low up, with Ultracode off. thorough runs it"
         " at the kind's row's effort with the row's Ultracode. Leave it out where the row's effort and Ultracode fit."
     ))
     reason: str = Field(
         min_length=1, max_length=SUGGESTION_REASON_MAX_CHARS,
         description=(
-            "One plain sentence on what the work changes. The card shows it as what Plan will do. Line breaks become"
+            "One plain sentence on what the work changes. The card shows it as what Scope will do. Line breaks become"
             " spaces."
         ),
     )
     repositories: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
         default=None, min_length=1, max_length=24, description=(
             "The repositories the work needs, for a work item or a to-do, each named as work_item_get's"
-            " project_repositories lists it, by name or owner/name. Plan and each later agent get folders only there."
+            " project_repositories lists it, by name or owner/name. Scope and each later agent get folders only there."
         ),
     )
     repositories_from: RepositoriesFrom | None = Field(default=None, description=(
@@ -1386,11 +1386,11 @@ WORK_ITEM_GET = Tool(
     description=(
         "Read your work item, or a work item in the project you coordinate. Its note is the description."
         f" {_TITLE_GUIDANCE}"
-        f" {_DESCRIPTION_GUIDANCE} When the person sent the Plan agent's"
-        " draft back, or an earlier Plan agent ended while its draft waited for their answer, the Plan agent also gets"
+        f" {_DESCRIPTION_GUIDANCE} When the person sent the Scope agent's"
+        " draft back, or an earlier Scope agent ended while its draft waited for their answer, the Scope agent also gets"
         " sent_back_draft: that draft, and the note the person sent it back with, which is null for a draft"
         " they never answered. When the note reads as reference data, signed_draft holds the ticket the person signed"
-        " off last, which is their word. While the ticket the person signed off waits to be created, the Plan agent"
+        " off last, which is their word. While the ticket the person signed off waits to be created, the Scope agent"
         " also gets signed_draft: send that text as the ticket's description."
         " A long note or draft comes in parts: while next is not null, call again with"
         " cursor set to next, and join the parts of note's markdown and of each draft in order."
@@ -1437,13 +1437,13 @@ STEP_DONE = Tool(
     description=(
         "Report a work step with agent_step alone. For a declared stop, send its agent_step and summary only, "
         "then end your turn. While that stop is open, a new summary replaces it. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
-        "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
+        "without next. The Scope agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
         "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "
-        "item's description and opens the next prompt, or sends the Plan agent on to Create the ticket when a Linear "
-        "ticket is due. On a work item with no kind of work, the Plan agent also "
+        "item's description and opens the next prompt, or sends the Scope agent on to Create the ticket when a Linear "
+        "ticket is due. On a work item with no kind of work, the Scope agent also "
         "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
-        "changes nothing. When the Plan agent's plan names a repository the work item lacks, it also sends "
+        "changes nothing. When the Scope agent's draft names a repository the work item lacks, it also sends "
         "repositories with that sign-off, each named as work_item_get's project_repositories lists it: Cowork adds "
         "them, so Build and every later agent get folders there too. Build and Debug also end their turn at sign-off "
         "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
@@ -1538,7 +1538,7 @@ WORK_ITEM_NOTE_APPEND = Tool(
     name="work_item_note_append",
     description=(
         "Add Markdown to the end of your work item's description, or of a work item's in the project you"
-        " coordinate: a few lines of what changed, once, before your sign-off. The Plan agent never appends its"
+        " coordinate: a few lines of what changed, once, before your sign-off. The Scope agent never appends its"
         " draft, because Cowork adds it when the person signs off, and it appends only what the person asks for in"
         " the chat."
         f" {_DESCRIPTION_GUIDANCE} Each call saves one new version that keeps"
@@ -1560,14 +1560,14 @@ WORK_ITEM_SUGGEST = Tool(
     description=(
         "Store your suggestion for a work item or a to-do in the project you coordinate: a kind of work, a model from"
         " the default harness's model menu and a depth, with one plain sentence on what the work changes as the reason,"
-        " which the card shows as what Plan will do. The kind's row already sets Plan's model, effort and Ultracode,"
+        " which the card shows as what Scope will do. The kind's row already sets Scope's model, effort and Ultracode,"
         " for the kind the user picked or else the kind you suggest, and work_item_get's kind_rows lists each kind's"
         " row, and its model_menu each model you can suggest. Leave out each pick that equals that row: work_kind when"
         " the item has a kind, model when the row's model fits, and depth when the row's effort and Ultracode fit."
         " Send only the reason when every pick fits. Pick"
         " thorough for a change across several modules, a security change, or work you can't size, and"
         " lean otherwise. Also pick the repositories the work needs from the ticket, the Start text"
-        " and the project's Context, with repositories_from naming which: Plan and each later agent get folders only"
+        " and the project's Context, with repositories_from naming which: Scope and each later agent get folders only"
         " in them, so pick the fewest the work needs, and an agent can ask to add one later. A newer call replaces"
         " your older suggestion. Your repositories become the work item's or the to-do's at once while the user hasn't"
         " changed its list or started it, and its card lists them. The answer's repositories says applied, or why its"
@@ -1590,7 +1590,7 @@ WORK_ITEM_CREATE = Tool(
         " work too: add it as a work item. The user's ask is the go. When you find new work yourself, at a hand-off, in"
         " an agent's message or in the Log, ask the user with ask_user whether to add it, never only in your reply, and"
         " call this only after the user says yes. The work item is a Draft with the project's repositories and no kind of work,"
-        " marked as added by you, and its Plan card waits in Needs you for the user's Start: adding it starts no"
+        " marked as added by you, and its Scope card waits in Needs you for the user's Start: adding it starts no"
         " agent. After it's added, store your suggestion for it with work_item_suggest, which fills in the card's"
         " picks and can pick its repositories. With source_url, the work item takes that ticket's, issue's or PR's own"
         " title once Cowork can read it, and yours until then. Returns its work_item_id and short_id."
@@ -1740,13 +1740,13 @@ _LINEAR_REFUSALS = (
 #: Each call changes an outside system, so neither tool declares destructiveHint or openWorldHint false.
 LINEAR_WRITES = (
     Tool(name=LINEAR_CREATE_TOOL, description=(
-        "Create the work item's Linear ticket as Plan, at Create the ticket after the person signs off the draft: send"
+        "Create the work item's Linear ticket as Scope, at Create the ticket after the person signs off the draft: send"
         " a title, the full signed_draft from work_item_get as description, and null parent and part_label. As Build,"
         " create a split part's sub-issue once the approved split has written its parts: send parent, the work item's"
         " own ticket such as ENG-12, and part_label together. A split's parts share one card, and each sub-issue gets"
         " the text it shows. The person sees the complete text in Cowork and may edit a ticket's title and description"
         " there. Nothing reaches Linear before they approve it. Returns id and url."
-        " Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. As Plan, the work"
+        " Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. As Scope, the work"
         " item then waits for its ticket, and the next agent can't start without it. Returns no_answer when nobody"
         " answers in time or the call is cut. Nothing was written: say in the chat that the ticket, or as Build the"
         " sub-issue, still waits, end your turn, and call again when the person returns. Returns go_changed when the"
@@ -1820,7 +1820,7 @@ REPOSITORY_ADD = Tool(
     description=(
         "Ask to add one of the project's repositories to your work item when the work needs a repository the work"
         " item lacks: work_item_get lists the work item's repositories and every repository of the project in"
-        " project_repositories. The Plan agent names the repositories its plan needs at its sign-off, so call this"
+        " project_repositories. The Scope agent names the repositories its draft needs at its sign-off, so call this"
         " only for one that the work turns out to need later. Send the repository and a one-sentence reason. The"
         " person sees both in Cowork's Inbox and answers Allow once or Deny, and the call waits for the answer."
         " Allow once adds the repository to the work item, so every later agent gets a folder there, and gives you"

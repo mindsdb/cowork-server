@@ -1365,7 +1365,7 @@ def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput)
         return item
     if args.agent_step != "sign_off" or args.summary is None or item.flow_step != "start_work":
         raise HandoffError("invalid_argument", hint=(
-            "Send repositories only with the Plan agent's sign-off. To work in another repository later, ask for it"
+            "Send repositories only with the Scope agent's sign-off. To work in another repository later, ask for it"
             " with repository_add."
         ))
     try:
@@ -1522,7 +1522,7 @@ def _submit(
             hint = None
             if existing.kind == "plan_review" and item.flow_step in PLAN_STEPS:
                 # A Codex tab's /new or /resume leaves an agent that may never have seen the plan it holds.
-                hint = ("Your Plan ask still waits for the person in Cowork's Inbox, so hand off after they approve it. "
+                hint = ("Your plan approval still waits for the person in Cowork's Inbox, so hand off after they approve it. "
                         "If this conversation never reported that plan, report it again with "
                         f'step_done(agent_step="{PLAN_STEPS[item.flow_step]}", summary=...), omitting next.')
             raise HandoffError("gate_open", hint=hint)

@@ -2,19 +2,19 @@
 name: findings-format
 description: Record stage findings and decisions on the work item's shared Library page. Use when reporting findings, asking the user's open questions or replying to notes.
 metadata:
-  version: "8"
+  version: "9"
   cowork.builtin: "findings-format"
 ---
 
 # Record findings on the work item
 
-Each work item has one findings document. Plan, Build, Review and any other stage contribute to the same Library page with `library_write`, kind `findings`. Sync shares edits with the linked Linear ticket when enabled. Without a ticket the page stays local.
+Each work item has one findings document. Scope, Build, Review and any other stage contribute to the same Library page with `library_write`, kind `findings`. Sync shares edits with the linked Linear ticket when enabled. Without a ticket the page stays local.
 
-Plan submits the full ticket draft for sign-off. Cowork records the signed plan and adds the change log entry for each completed hand-off. Every stage saves its findings and the reasons for its decisions before hand-off. Keep ticket drafts, requested artifacts and resume cards where their steps require. When updating a different page, link it from your findings.
+Scope submits the full ticket draft for sign-off. Cowork records the signed draft and adds the change log entry for each completed hand-off. Every stage saves its findings and the reasons for its decisions before hand-off. Keep ticket drafts, requested artifacts and resume cards where their steps require. When updating a different page, link it from your findings.
 
 ## The page
 
-Cowork maintains `## Signed plan` and `## Change log`. Record decisions and reasons under `## Decisions`. Under `## Findings`, add a stage heading such as `### Build` with results, evidence, uncertainties and recommendations. Label checks by stage under `## How I checked`. Keep earlier contributions and user edits.
+Cowork owns `## Scope`, which holds the signed draft, and `## Change log`. Text you put in either section isn't kept, so write your own notes on scope under `## Findings`. Record decisions and reasons under `## Decisions`. Under `## Findings`, add a stage heading such as `### Build` with results, evidence, uncertainties and recommendations. Label checks by stage under `## How I checked`. Keep earlier contributions and user edits.
 
 ## Saving and updating
 
@@ -94,5 +94,5 @@ Build: Yes. Staging's session store restarts nightly, so the header comes back e
 - Number each passage as the message numbers it. With `tray_read`, use each note's `number`.
 - Link the send's thread with the address on the message's `Thread:` line.
 - Quote the passage's text with `>` at the start of each line.
-- Put the user's note after `You:` and your answer after the agent name your start line opens with, such as `Plan:`, `Build:` or `Review:`, even for a Debug or General work item.
+- Put the user's note after `You:` and your answer after the agent name your start line opens with, such as `Scope:`, `Build:` or `Review:`, even for a Debug or General work item.
 - If the notes came from a different Library page, keep their thread address in the shared findings document so the user can follow the reply to the original passage.

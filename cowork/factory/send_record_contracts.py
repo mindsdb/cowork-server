@@ -74,7 +74,7 @@ KEPT_LINEAR_ASK_AGAIN_LINE = (
 #: The fixed line the Start box's Start types into the project's coordinator, box ``coordinator_prepare``, with the
 #: work item's short id (``work_item_contracts.short_work_item_id``). Mirrored in cowork's
 #: src/shared/factory-send-queue.ts.
-COORDINATOR_PREPARE_LINE = "Prepare work item {short_id} for Plan"
+COORDINATOR_PREPARE_LINE = "Prepare work item {short_id} for Scope"
 #: The fixed line Capture's Add and Start work type into the project's coordinator, box ``coordinator_suggest``, with
 #: the to-do's short id. Mirrored in cowork's src/shared/factory-send-queue.ts.
 COORDINATOR_SUGGEST_LINE = "Suggest a kind of work, a model and a depth for to-do {short_id}"
@@ -265,8 +265,6 @@ class SendRecordWrite(BaseModel):
             assert self.work_item_id is not None
             if canonical_work_item_id(work_item_id=self.work_item_id) is None:
                 raise ValueError("a coordinator line names its work item by its full id")
-            if self.text != coordinator_line(box=self.box, work_item_id=self.work_item_id):
-                raise ValueError("a coordinator line requires its fixed line for its work item")
         if (self.state == "removed") != (self.reason is not None):
             raise ValueError("a reason comes with a removed write, and only with it")
         if self.reason is not None and self.reason not in _REMOVED_REASONS:

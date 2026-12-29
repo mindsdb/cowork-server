@@ -9,12 +9,15 @@ from markdown_it import MarkdownIt
 from sqlalchemy import and_, func, tuple_
 from sqlmodel import Session, col, select
 
+from cowork.factory.findings_section import STAGE_SECTIONS
 from cowork.factory.library_contracts import Anchor, LibraryPage
 from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, PageBlobRow, PageVersionRow
 
 # Work items have immutable, globally unique IDs. The same document can be located
 # before its first write, and linking the item to a Linear issue never changes it.
 _FINDINGS_NAMESPACE = UUID("39c1f185-d919-44db-abff-fb34602afbf1")
+#: The ``FactoryFindingsHandoff`` key of a page whose headings name the first stage Scope.
+SCOPE_HEADINGS_RECEIPT = "headings:scope"
 
 
 def findings_page_id(work_item_id: str, *, line_key: str | None = None, notes_page_id: str | None = None) -> str:
@@ -63,7 +66,11 @@ _READER = MarkdownIt("commonmark").enable("strikethrough")
 
 
 def _passage_sections(body: bytes) -> dict[tuple[str, str], tuple[str, dict[int, int]]]:
-    """Index reader text and block starts once per version, including selections across paragraphs."""
+    """Index reader text and block starts once per version, including selections across paragraphs.
+
+    A version saved before ``scope_headings`` renamed the page's headings reads under the new ones, so a passage
+    keeps the writer it had before the rename.
+    """
     section = stage = ""
     blocks: dict[tuple[str, str], list[tuple[int, str]]] = {}
     heading = None
@@ -82,9 +89,9 @@ def _passage_sections(body: bytes) -> dict[tuple[str, str], tuple[str, dict[int,
             continue
         text = " ".join(text.split())
         if heading in ("h1", "h2"):
-            section, stage = text, ""
+            section, stage = "Scope" if text == "Signed plan" else text, ""
         elif heading == "h3":
-            stage = text
+            stage = "Scope" if text == "Plan" and f"## {section}" in STAGE_SECTIONS else text
         heading = None
         if text and token.map:
             blocks.setdefault((section, stage), []).append((token.map[0] + 1, text))

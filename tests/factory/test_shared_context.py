@@ -337,6 +337,6 @@ async def test_an_anton_agents_first_message_carries_the_line_before_its_start_l
     assert (SHARED_CONTEXT_INSTRUCTION in parts) is enabled
     assert (PLAN_SHARED_CONTEXT_INSTRUCTION in parts) is enabled
     if enabled:
-        assert parts[0].startswith("You are the Plan agent on work item ")
+        assert parts[0].startswith("You are the Scope agent on work item ")
         # The line, Plan's sentence, and then the start line.
         assert parts[-3:-1] == [SHARED_CONTEXT_INSTRUCTION, PLAN_SHARED_CONTEXT_INSTRUCTION]

@@ -86,6 +86,7 @@ from cowork.factory.send_record_contracts import (
     SendRecordRefusal,
     SendRecordRow,
     SendRecordWrite,
+    coordinator_line,
 )
 from cowork.factory.session_launches import (
     active_agent_launch_in_transaction, agent_names, last_launch_state_in_transaction, stored_projection,
@@ -250,13 +251,23 @@ def _acknowledge_written_mail(*, session: Session, record: FactorySendRecordRow)
     refresh_mail(session=session, session_id=record.session_id, user_id=record.owner_user_id, project_id=record.project_id)
 
 
+def _outdated_coordinator_line(*, write: SendRecordWrite) -> bool:
+    """Whether ``write`` queues a coordinator line whose text isn't the box's line for its item. Desktop main holds its
+    own copy of each line, so a shell from before a line's words changed sends the old ones until it relaunches. The
+    refusal is ``send_record_closed``, which every shell answers by dropping the item, so the sends behind it go on."""
+    if write.state != "queued" or write.box not in COORDINATOR_LINE_BOXES:
+        return False
+    assert write.work_item_id is not None
+    return write.text != coordinator_line(box=write.box, work_item_id=write.work_item_id)
+
+
 def _check_coordinator_line(*, session: Session, owner: str, launch: FactoryEventRow, write: SendRecordWrite) -> None:
     """Refuse a coordinator line (``COORDINATOR_LINE_BOXES``) for another tab than a coordinator's, with
     ``invalid_argument``. Refuse with ``not_found`` a coordinator that isn't the project's current one, the session
     of its newest open coordinator launch, so a coordinator a replacement took over from gets no line; and an item
     that isn't an open one of the owner's in the coordinator's project, of the type the box names: a work item for
-    ``coordinator_prepare`` and a to-do for ``coordinator_suggest``. ``SendRecordWrite`` checked that the text is the
-    box's line for that id. Every write that sets a record's text runs it, so desktop main's release check drops a
+    ``coordinator_prepare`` and a to-do for ``coordinator_suggest``. ``_outdated_coordinator_line`` checked that the
+    text is the box's line for that id. Every write that sets a record's text runs it, so desktop main's release check drops a
     queued line whose coordinator or item changed since it queued, such as a to-do a Start made a work item."""
     assert write.work_item_id is not None
     if SessionLaunchingData.model_validate(launch.data).flow_agent != "coordinator":
@@ -328,7 +339,8 @@ def write_send_record(
     is ``harness_not_supported``; and a write that names another session or
     box than the record's is ``invalid_argument``. Each ``queued`` write of a
     coordinator line checks its coordinator and its item again
-    (``_check_coordinator_line``). A plan's line, a Sign off's line and a
+    (``_check_coordinator_line``), and one whose words aren't this sidecar's closes the record ``removed`` and is
+    refused with ``send_record_closed`` (``_outdated_coordinator_line``). A plan's line, a Sign off's line and a
     declared stop's line must still be due before they type
     (``plan_line.line_still_due``, ``sign_off_line.queued_line_still_due``),
     or the record closes ``removed`` as ``not_due``. A write
@@ -343,7 +355,7 @@ def write_send_record(
     redirect_at: datetime | None = None
     changes: list[SendRecordChanged] = []
     kept_changed = False
-    card_closed = False
+    line_closed = False
     with write_transaction(db_uri=db_uri) as session:
         record = session.get(FactorySendRecordRow, record_id)
         if record is not None and record.owner_user_id != owner_user_id:
@@ -370,6 +382,8 @@ def write_send_record(
                 if not claim_typed_line(session=session, owner=owner_user_id, project_id=launch.project_id,
                                         ask_id=write.ask_id, session_id=write.session_id, text=write.text):
                     raise SendRecordError(code="send_record_closed")
+            if _outdated_coordinator_line(write=write):
+                raise SendRecordError(code="send_record_closed")
             if write.box == "plan_delivery":
                 assert write.ask_id is not None and write.text is not None
                 if not claim_plan_line(session=session, owner=owner_user_id, project_id=launch.project_id,
@@ -425,7 +439,11 @@ def write_send_record(
               and not card_holds_record(session=session, record=record)):
             # The card closed after the click, so its line never types. The close commits before the refusal.
             _close(record=record, state="removed", reason=None)
-            card_closed = True
+            line_closed = True
+        elif _outdated_coordinator_line(write=write):
+            # An older shell queued these words before this sidecar started. The close commits before the refusal.
+            _close(record=record, state="removed", reason=None)
+            line_closed = True
         elif write.state == "queued":
             if write.box in COORDINATOR_LINE_BOXES:
                 # The create, a release check and a Retry each set the text, so each checks the line's item again.
@@ -503,7 +521,7 @@ def write_send_record(
         for change in changes:
             append_in_transaction(session=session, event=change)
         answered = _answer(record=record, delivered=delivered, reads=reads)
-    if card_closed:
+    if line_closed:
         raise SendRecordError(code="send_record_closed")
     if changes:
         notifier_for(db_uri=db_uri).publish()

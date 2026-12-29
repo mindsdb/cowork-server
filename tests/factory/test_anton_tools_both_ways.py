@@ -199,7 +199,7 @@ def test_no_anton_chat_changes_a_page_or_a_denial_a_claude_code_agent_left(run):
         key = f"<findings:{chat}>"
         title = f"Findings · {item_title}"
         expected[key] = PageState(page=key, kind="findings", title=title, writer=None, head_version=1, trashed=False,
-                                  markdown=f"# {title}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n")
+                                  markdown=f"# {title}\n\n## Scope\n\n## Decisions\n\n## Findings\n\n## Change log\n")
     assert without_anton(run) == expected
     assert [denial for denial in run.denials if not (denial.session or "").startswith("<session:anton")] == BASE.denials
     assert run.claude_code_page_after == _shared_answer(BASE.claude_code_page_after)

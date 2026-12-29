@@ -112,8 +112,8 @@ def test_launcher_event_without_a_session_record_keeps_the_ordinary_chat(
         assert [row.id for row in service.list_conversations(all_projects=True)] == [chat.id]
 
 
-HEAD = "Plan on work item 3f9a1c2e (feature). Read it with work_item_get for 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f."
-FRAME = "You are Plan.\n\nNever print a secret."
+HEAD = "Scope on work item 3f9a1c2e (feature). Read it with work_item_get for 3f9a1c2e-7b4d-4c1a-9e2f-5a6b7c8d9e0f."
+FRAME = "You are Scope.\n\nNever print a secret."
 
 
 @pytest.fixture
@@ -128,7 +128,7 @@ def anton_chat(factory_home, factory_work_item_project, monkeypatch):
         with write_transaction(db_uri=factory_home.db_uri) as db:
             db.add(AskRow(
                 ask_id=str(uuid4()), user_id="owner", project_id=factory_work_item_project, source="cowork",
-                kind="next_agent", summary="Start Plan", questions=[], parts=[], secret=False, rules=[],
+                kind="next_agent", summary="Start Scope", questions=[], parts=[], secret=False, rules=[],
                 messages_unchecked=False, changes=[], files=[], answerable_in=["inbox"], state="answered",
                 opened_at=datetime.now(UTC), launch_session_id=agent, go_start_line=start_line,
             ))

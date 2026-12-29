@@ -84,7 +84,7 @@ APPROVAL_LINE = {
 
 
 @pytest.mark.parametrize(("kind", "agent", "label", "skills"), [
-    ("small_fix", "start_work", "Plan", ["small-fix", "start-work", "findings-format"]),
+    ("small_fix", "start_work", "Scope", ["small-fix", "start-work", "findings-format"]),
     ("pr_review", "pr_review", "PR review", ["pr-review", "findings-format"]),
 ])
 async def test_one_click_records_the_source_and_launches_once(api, body, factory_home, kind, agent, label, skills):
@@ -501,7 +501,7 @@ async def test_the_first_start_line_names_each_image_the_description_links_on_ev
         assert launch.status_code == 200, launch.text
     sentence = f" Its description links an image: '{chart}'. Open it with your file tools."
     assert launch.json()["start_line"] == (
-        f"Plan on work item {short_work_item_id(receipt['id'])} (small fix). "
+        f"Scope on work item {short_work_item_id(receipt['id'])} (small fix). "
         f"Read it with work_item_get for {receipt['id']}, {SKILLS_LINE['small_fix']}.{sentence} "
         f"Then prepare the ticket draft.{APPROVAL_LINE['small_fix']}"
     )
@@ -749,7 +749,7 @@ async def test_a_start_that_names_a_page_lets_its_first_agent_update_that_page(a
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
     # The start line sends the agent to the page, so it saves a version there rather than a new page.
-    label = "PR review" if kind == "pr_review" else "Plan"
+    label = "PR review" if kind == "pr_review" else "Scope"
     assert launch.json()["start_line"] == (
         f"{label} on work item {short_work_item_id(receipt['id'])} ({kind.replace('_', ' ')}). "
         f"Read it with work_item_get for {receipt['id']}, {SKILLS_LINE[kind]}. "
@@ -1012,7 +1012,7 @@ async def test_start_on_a_todo_makes_it_the_work_item_in_place(api, body, factor
         assert (stage["state"], stage["flow_agent"], stage["work_kind"]) == ("approved", "start_work", "small_fix")
         launch = await check(client, session_id=session_id, ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
-        assert launch.json()["start_line"].startswith(f"Plan on work item {short_work_item_id(todo['id'])}")
+        assert launch.json()["start_line"].startswith(f"Scope on work item {short_work_item_id(todo['id'])}")
         again = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={**request, "request_id": str(uuid4())})
         assert (again.status_code, again.json()) == (409, {"reason": "not_a_draft_todo"})
         comments = await client.get(f"{FACTORY_WORK_ITEMS_PATH}/{todo['id']}/comments", headers=START)

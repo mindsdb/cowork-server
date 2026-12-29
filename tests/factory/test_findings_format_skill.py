@@ -21,7 +21,7 @@ KEY = re.compile(r"q[1-9][0-9]*")
 ANSWER = "  **Answer (user):**"
 CLOSING_LINE = "Each of these needs you in the Inbox, and your answer is written back here."
 SECTION_HEADINGS = (
-    "## Signed plan", "## Decisions", "## Change log", "## Findings",
+    "## Scope", "## Decisions", "## Change log", "## Findings",
 )
 
 
@@ -110,7 +110,7 @@ def test_all_stages_edit_the_same_findings_page_at_its_current_version():
     body = skill_body()
     for heading in SECTION_HEADINGS:
         assert f"`{heading}`" in body
-    assert "Plan, Build, Review and any other stage contribute to the same Library page" in body
+    assert "Scope, Build, Review and any other stage contribute to the same Library page" in body
     assert "`library_write`, kind `findings`" in body
     assert "`findings_page_id` from `work_item_get`" in body
     assert "read the page with `library_read` immediately before saving" in body

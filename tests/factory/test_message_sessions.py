@@ -334,5 +334,5 @@ async def test_an_anton_agents_first_message_names_no_session(
         go = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=_go(receipt, session_id))
     assert go.status_code == 200, go.text
     (message,) = sent
-    assert message.startswith("You are the Plan agent on work item ")
+    assert message.startswith("You are the Scope agent on work item ")
     assert "infra-*" not in message and "SendMessage" not in message

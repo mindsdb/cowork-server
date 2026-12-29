@@ -102,11 +102,11 @@ async def test_one_record_survives_three_stages_and_retried_handoffs(
         route = f"/api/v1/factory/work-items/{item_id}/findings-sync"
         state = await web.get(route, headers=start.START)
         assert state.status_code == 200 and state.json()["state"] == "local"
-        await save_stage(client, plan_token, item_id, page_id, "Plan", "The retry loses the cursor.",
+        await save_stage(client, plan_token, item_id, page_id, "Scope", "The retry loses the cursor.",
                          "Preserve the cursor because the initial attempt advanced it.")
         await sign_off(web, client, plan_token, factory_home, linear.DRAFT)
         signed = await mcp.library_call(client, plan_token, "library_read", address=page_id)
-        assert linear.DRAFT in signed["markdown"].split("## Signed plan\n", 1)[1].split("\n## ", 1)[0]
+        assert linear.DRAFT in signed["markdown"].split("## Scope\n", 1)[1].split("\n## ", 1)[0]
 
         if linked:
             ticket = await linear.create_ticket(web, client, scope=scope, token=plan_token)
@@ -166,7 +166,7 @@ async def test_one_record_survives_three_stages_and_retried_handoffs(
         log = markdown.split("## Change log\n", 1)[1].split("\n## ", 1)[0]
         entries = [line for line in log.splitlines() if line.strip()]
         assert len(entries) == 3
-        for label in ("Plan", "Build", "Review"):
+        for label in ("Scope", "Build", "Review"):
             assert sum(f"· {label}:" in line for line in entries) == 1
 
         if linked:

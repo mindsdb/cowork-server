@@ -93,7 +93,7 @@ def test_signed_plan_auto_and_three_handoffs_survive_duplicate_delivery(store):
 
 @pytest.mark.parametrize("plan, log", [
     pytest.param("", "", id="omitted"),
-    pytest.param("## Signed plan\n\n> Short draft.\n\n",
+    pytest.param("## Scope\n\n> Short draft.\n\n",
                  "## Change log\n\n**2026-12-23 11:2x** · Build: Agent entry.\n", id="rewritten"),
 ])
 def test_current_build_save_keeps_the_signed_plan_and_one_log_entry_per_handoff(store, plan, log):
@@ -121,11 +121,11 @@ def test_current_build_save_keeps_the_signed_plan_and_one_log_entry_per_handoff(
     handoff(stage="review", summary="Approved.")
 
     text = library.get_page(**scope, page_id=page_id).body_markdown
-    assert text.count("## Signed plan") == text.count("## Change log") == 1
+    assert text.splitlines().count("## Scope") == text.count("## Change log") == 1
     assert "> ## Story\n> \n> Keep both columns." in text
     assert "Short draft." not in text
     assert changes in text
-    assert text.count("· Plan: Ready to build.") == 1
+    assert text.count("· Scope: Ready to build.") == 1
     assert text.count("· Build: Export verified.") == 1
     assert text.count("· Review: Approved.") == 1
     assert "Agent entry." not in text
@@ -142,11 +142,11 @@ def test_agent_save_preserves_the_persons_plan_notes_and_log_entry(store, writer
     page_id = findings_page_id(item.id)
     join_work_item(**scope, work_item_id=item.id, session_id="build")
     head = library.get_page(**scope, page_id=page_id)
-    plan = "## Signed plan\n\n> Edited by the user.\n\n### Notes\n\nKeep the heading."
+    plan = "## Scope\n\n> Edited by the user.\n\n### Notes\n\nKeep the heading."
     log = "## Change log\n\nUser added a column."
     library.save_page_version(
         **scope, page_id=page_id, base_version=head.version,
-        markdown=f"{plan}\n\n## Findings\n\n### Plan\n\nEarlier finding.\n\n{log}\n",
+        markdown=f"{plan}\n\n## Findings\n\n### Scope\n\nEarlier finding.\n\n{log}\n",
         summary=None, save_id=str(uuid4()),
     )
     current = library.get_page(**scope, page_id=page_id)
@@ -166,14 +166,14 @@ def test_agent_save_preserves_the_persons_plan_notes_and_log_entry(store, writer
         **scope, project_id=project, session_id="updater" if writer == "library-update" else "build",
         work_item_id=work_item_id, flow_agent="build", harness="claude_code",
         kind="findings", title=current.title, **target,
-        markdown="## Signed plan\n\n> Agent draft.\n\n## Findings\n\nExtra column exported.\n\n## Change log\n\nAgent log.\n",
+        markdown="## Scope\n\n> Agent draft.\n\n## Findings\n\nExtra column exported.\n\n## Change log\n\nAgent log.\n",
     )
     assert saved.page_id == page_id
     text = library.get_page(**scope, page_id=page_id).body_markdown
     assert plan in text and log in text
-    assert text.count("## Signed plan") == text.count("## Change log") == 1
+    assert text.splitlines().count("## Scope") == text.count("## Change log") == 1
     assert "Extra column exported." in text
-    assert "### Plan\n\nEarlier finding." in text
+    assert "### Scope\n\nEarlier finding." in text
     assert "Agent draft." not in text and "Agent log." not in text
 
 
@@ -183,10 +183,10 @@ def test_agent_save_keeps_examples_and_sections_beside_the_log(store):
     page_id = findings_page_id(item.id)
     join_work_item(**scope, work_item_id=item.id, session_id="build")
     head = library.get_page(**scope, page_id=page_id)
-    examples = ("---\r\n## Signed plan\r\n---\r\n## Findings\r\n\r\n### Build\r\n"
+    examples = ("---\r\n## Scope\r\n---\r\n## Findings\r\n\r\n### Build\r\n"
                 "~~~md\r\n## Change log\r\nExample\r\n~~~\r\n<!--\r\n## Change log\r\n-->\r\n")
     earlier = "## Earlier findings\r\n\r\nKeep this link."
-    signed = "## Signed plan\r\n\r\n> ## Change log\r\n> A heading in the accepted draft.\r\n"
+    signed = "## Scope\r\n\r\n> ## Change log\r\n> A heading in the accepted draft.\r\n"
     log = "## Change log\r\n\r\nOriginal entry.\r\n"
     library.save_page_version(
         **scope, page_id=page_id, base_version=head.version, markdown=examples + signed + log + earlier,
@@ -262,7 +262,7 @@ def shared_build(store):
 def test_second_standalone_save_revises_only_build_and_keeps_answered_questions(shared_build):
     _, read, edit, save = shared_build
     decisions = "## Decisions\n\n- Keep the old field for compatibility."
-    plan = "### Plan\n\nPrevious checks."
+    plan = "### Scope\n\nPrevious checks."
     questions = "## Needs your word\n\n- [q1] Keep the archive?\n  **Answer (user):** Yes."
     links = "## Earlier findings\n\n- [Earlier](library:pg_prior)"
     edit(f"{decisions}\n\n## Findings\n\n{plan}\n\n{questions}\n\n{links}\n")
@@ -279,7 +279,7 @@ def test_second_standalone_save_revises_only_build_and_keeps_answered_questions(
     assert all(revised.count(part) == 1 for part in (decisions, plan, questions, links))
 
 
-@pytest.mark.parametrize("heading", ["## **Signed plan**", "Signed plan\n---"])
+@pytest.mark.parametrize("heading", ["## **Scope**", "Scope\n---"])
 def test_formatting_cannot_remove_plan_protection_or_change_where_a_handoff_goes(store, shared_build, heading):
     scope, _ = store
     item, read, edit, save = shared_build
@@ -287,7 +287,7 @@ def test_formatting_cannot_remove_plan_protection_or_change_where_a_handoff_goes
     edit(f"{heading}\n\n> Approved.\n\n## Findings\n\n{log}")
     old = read()
     proposed = old.body_markdown.replace("Approved.", "Shortened.").replace("Earlier entry.", "Edited.")
-    proposed = proposed.replace("## Findings", "## Signed plan\n\n> Duplicate.\n\n## Findings\n\n### Build\n\nPassed.")
+    proposed = proposed.replace("## Findings", "## Scope\n\n> Duplicate.\n\n## Findings\n\n### Build\n\nPassed.")
     save(proposed, old.version)
     text = read().body_markdown
     assert f"{heading}\n\n> Approved." in text and log in text and "Passed." in text

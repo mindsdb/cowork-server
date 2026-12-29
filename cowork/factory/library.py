@@ -73,9 +73,19 @@ from cowork.factory.library_contracts import (
     summary_line,
 )
 from cowork.factory.findings_asks import same_question, sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
-from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
+from cowork.factory.findings_document import (
+    SCOPE_HEADINGS_RECEIPT,
+    contributed_lines,
+    findings_page_id,
+    item_findings_id,
+    latest_contributors,
+    shared_findings,
+)
 from cowork.factory.findings_section import (
-    _visible_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
+    SCOPE_HEADING,
+    SIGNED_PLAN_HEADING,
+    STAGE_SECTIONS,
+    _visible_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer, with_scope_headings,
 )
 from cowork.factory.library_linear_state import Ticket, page_syncs
 from cowork.factory.library_listing import folder_tree_page, listed
@@ -2176,7 +2186,7 @@ def _findings_heading(title: str) -> str:
 
 
 def _findings_template(title: str) -> str:
-    return f"{_findings_heading(title)}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n"
+    return f"{_findings_heading(title)}\n\n{SCOPE_HEADING}\n\n## Decisions\n\n## Findings\n\n## Change log\n"
 
 
 def ensure_findings_page(
@@ -2201,6 +2211,7 @@ def ensure_findings_page(
             # An older or reopened work item may still have its page in Archive.
             # A hand-off must wait for the same Restore as a member's report.
             raise LibraryError("not_found", page_id=page.page_id, action="Restore the work item's findings from Archived.")
+        rename_scope_headings(session=session, page=page, at=at)
         return page
     title = f"Findings · {item.title}"
     page = _new_page(
@@ -2224,6 +2235,8 @@ def ensure_findings_page(
         actor=PageActor(kind="user", id=item.owner_user_id), base_version=None, at=at,
         summary="Created the work item's findings document",
     )
+    # A new page opens with today's headings, so rename_scope_headings has nothing to do on it.
+    session.add(FactoryFindingsHandoff(page_id=page.page_id, handoff_id=SCOPE_HEADINGS_RECEIPT))
     return page
 
 
@@ -2253,7 +2266,7 @@ def _insert_findings_text(*, body: str, heading: str, text: str) -> str:
 
 
 _HANDOFF_LINE = re.compile(r"^ {0,3}\*\*\d{4}-\d\d-\d\d [^*\r\n]+\*\* · [^:\r\n]+:")
-_MANAGED_FINDINGS = {"## Signed plan", "## Change log"}
+_MANAGED_FINDINGS = {SCOPE_HEADING, "## Change log"}
 
 
 def _after_log(extra: str) -> str:
@@ -2360,7 +2373,7 @@ def _agent_findings_markdown(*, head: str, markdown: str, stage: str, same_write
                     raise LibraryError("invalid_argument", action="Keep the change log intact and write under Findings.")
             text = original
         elif original is not None and original != text:
-            if heading in ("## Findings", "## Decisions", "## How I checked", "## TLDR and the combined answer"):
+            if heading in STAGE_SECTIONS:
                 text = _keep_other_stages(original=original, proposed=text, stage=stage)
             if heading in ("## Earlier findings", "## Needs your word", "## Decisions"):
                 # Do not silently erase existing links, keyed questions, answers or decision lists.
@@ -2411,15 +2424,15 @@ def _agent_findings_markdown(*, head: str, markdown: str, stage: str, same_write
     return body
 
 
-def _signed_block(body: str) -> tuple[int, int] | None:
-    """The opening blockquote under Signed plan, with the surrounding text left untouched."""
+def _signed_block(*, body: str, heading: str) -> tuple[int, int] | None:
+    """The opening blockquote under ``heading``, with the surrounding text left untouched."""
     from cowork.factory.library_folder import heading_line
 
     lines = body.splitlines(keepends=True)
-    heading = heading_line(lines=[line.rstrip("\r\n") for line in lines], heading="## Signed plan")
-    if heading is None:
+    anchor = heading_line(lines=[line.rstrip("\r\n") for line in lines], heading=heading)
+    if anchor is None:
         return None
-    start = heading + 1
+    start = anchor + 1
     while start < len(lines) and not lines[start].strip():
         start += 1
     end = start
@@ -2431,26 +2444,69 @@ def _signed_block(body: str) -> tuple[int, int] | None:
     return offset, offset + len("".join(lines[start:end]).rstrip("\r\n"))
 
 
-def _with_signed_plan(*, session: Session, page: LibraryPageRow, body: str, quoted: str) -> str:
-    """Replace our previous signed block only if the person left its text intact."""
-    current = _signed_block(body)
-    prior = session.exec(select(FactoryFindingsHandoff.signed_plan_version).where(
+def _last_signed_version(*, session: Session, page: LibraryPageRow) -> int | None:
+    """The newest version that holds the signed draft exactly as Cowork wrote it."""
+    return session.exec(select(FactoryFindingsHandoff.signed_plan_version).where(
         FactoryFindingsHandoff.page_id == page.page_id,
         col(FactoryFindingsHandoff.signed_plan_version).is_not(None),
     ).order_by(col(FactoryFindingsHandoff.signed_plan_version).desc()).limit(1)).first()
-    if current is not None and prior is not None:
-        previous = _version_body(session=session, page_id=page.page_id, version=prior)
-        earlier = _markdown(body=previous) if previous is not None else ""
-        original = _signed_block(earlier)
-        start, end = current
-        if original and body[start:end].splitlines() == earlier[original[0]:original[1]].splitlines():
+
+
+def _signed_draft_untouched(*, session: Session, page: LibraryPageRow, body: str, heading: str) -> bool:
+    """Whether the block under ``heading`` is still the signed draft Cowork last wrote there."""
+    prior = _last_signed_version(session=session, page=page)
+    current = _signed_block(body=body, heading=heading)
+    if prior is None or current is None:
+        return False
+    previous = _version_body(session=session, page_id=page.page_id, version=prior)
+    earlier = _markdown(body=previous) if previous is not None else ""
+    original = _signed_block(body=earlier, heading=heading)
+    return original is not None and (
+        body[slice(*current)].splitlines() == earlier[slice(*original)].splitlines()
+    )
+
+
+def _with_signed_plan(*, session: Session, page: LibraryPageRow, body: str, quoted: str) -> str:
+    """Replace our previous signed block only if the person left its text intact."""
+    current = _signed_block(body=body, heading=SCOPE_HEADING)
+    if current is not None and _last_signed_version(session=session, page=page) is not None:
+        if _signed_draft_untouched(session=session, page=page, body=body, heading=SCOPE_HEADING):
+            start, end = current
             return body[:start] + quoted + body[end:]
-        quoted += "\n\n**Earlier plan notes**"
-    return _insert_findings_text(body=body, heading="## Signed plan", text=quoted)
+        quoted += "\n\n**Earlier scope notes**"
+    return _insert_findings_text(body=body, heading=SCOPE_HEADING, text=quoted)
 
 
 def _findings_receipt(*, session: Session, page: LibraryPageRow, key: str) -> bool:
     return session.get(FactoryFindingsHandoff, (page.page_id, key)) is not None
+
+
+def rename_scope_headings(*, session: Session, page: LibraryPageRow, at: datetime) -> None:
+    """Give a work item's findings page from before the first stage was called Scope today's headings, once.
+
+    ``cowork.factory.scope_headings`` runs it on every page at start, and ``ensure_findings_page`` runs it before a
+    save, for a page the start couldn't read. The receipt goes in the same write as the renamed version.
+    """
+    if _findings_receipt(session=session, page=page, key=SCOPE_HEADINGS_RECEIPT):
+        return
+    _keep_outside_edit_before_save(session=session, page=page, at=at)
+    body = _markdown(body=_head_body(session=session, page=page))
+    renamed = with_scope_headings(body)
+    signed_version = None
+    if renamed != body:
+        # The next sign-off replaces the draft that ``signed_plan_version`` names, so an edited one stays unnamed.
+        untouched = _signed_draft_untouched(session=session, page=page, body=body, heading=SIGNED_PLAN_HEADING)
+        updated_at = page.updated_at
+        saved = _save_version(
+            session=session, page=page, body=_body_bytes(markdown=renamed), actor=PageActor(kind="auto", id=None),
+            base_version=page.head_version, at=at, summary="Renamed the Plan stage to Scope",
+        )
+        # The rename is no one's work on the page, so the Library's newest-first list keeps its order.
+        page.updated_at = updated_at
+        signed_version = saved.version if untouched else None
+    session.add(FactoryFindingsHandoff(
+        page_id=page.page_id, handoff_id=SCOPE_HEADINGS_RECEIPT, signed_plan_version=signed_version,
+    ))
 
 
 def save_findings_plan(
@@ -2469,7 +2525,7 @@ def save_findings_plan(
     saved = _save_version(
         session=session, page=page, body=_body_bytes(markdown=body),
         actor=PageActor(kind="session", id=session_id), base_version=page.head_version,
-        at=at, summary="Plan signed off",
+        at=at, summary="Scope signed off",
     )
     session.add(FactoryFindingsHandoff(page_id=page.page_id, handoff_id=sign_off_id, signed_plan_version=saved.version))
     publish_library_page_after_commit(session=session, page_id=page.page_id)

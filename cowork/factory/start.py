@@ -61,6 +61,7 @@ from cowork.factory.memory_versions import recover_pending_rule_slots
 from cowork.factory.measurement_rollups import recover_unassigned_runs
 from cowork.factory.migrated_copy import remove_cut_off_copy
 from cowork.factory.memory_watch import capture_outside_slots
+from cowork.factory.scope_headings import rename_scope_headings_at_start
 from cowork.factory.worktree_ports import recover_code_ports
 
 logger = logging.getLogger(__name__)
@@ -443,6 +444,7 @@ def after_public_migrations(*, db_uri: str) -> None:
     from cowork.factory.work_items import adopt_existing_findings
 
     adopt_existing_findings(db_uri=db_uri)
+    rename_scope_headings_at_start(db_uri=db_uri)
     recover_pending_pages(db_uri=db_uri)
     remove_leftover_files_at_start(db_uri=db_uri)
     recover_pending_rule_slots(db_uri=db_uri)

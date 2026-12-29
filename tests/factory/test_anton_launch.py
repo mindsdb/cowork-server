@@ -622,7 +622,7 @@ async def test_first_send_that_ends_before_its_question_reopens_start_for_one_ex
             assert (opening.json()["state"], opening.json()["session_id"]) == ("used", retry)
             with Session(get_engine(db_uri)) as db:
                 saved = db.exec(select(Message.content).where(Message.conversation_id == UUID(retry))).one()
-                assert saved.startswith("You are the Plan agent ")
+                assert saved.startswith("You are the Scope agent ")
                 assert saved.endswith(answer.json()["start_line"])
         finally:
             finish.set()

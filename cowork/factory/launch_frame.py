@@ -274,7 +274,7 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
     elif stop.step == "sign_off" and flow_agent == "start_work":
         how = ('Call `step_done` with agent_step "sign_off", the full draft as summary and no next, then end '
                "your turn. The draft stays in the Inbox until the person decides. On Send back, Cowork starts "
-               "a new Plan attempt with their note.")
+               "a new Scope attempt with their note.")
     elif stop.step == "sign_off" and flow_agent in ("build", "debug"):
         how = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
                "your turn. On Send back, Cowork starts another attempt with the person's note.")
@@ -434,7 +434,7 @@ def agent_frame(
             lines.append(f"At Push fixes, after the fix plan approval and before the sign-off, {DRAFT_PR_CALL}")
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     if flow_agent == "start_work":
-        lines.append("Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page.")
+        lines.append("Submit the ticket draft for sign-off. Save Scope's findings on the work item's shared findings page.")
     if harness == "anton":
         asks = "an approval or a sign-off" if in_chat else "an approval"
         # A skill stop's answer comes from the Inbox, so an ask_user question at one would leave it unanswered.

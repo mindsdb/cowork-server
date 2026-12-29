@@ -526,7 +526,7 @@ def test_the_send_record_literals_and_bodies():
         "Keep planning. Read the note in plan_review with work_item_get, then report your revised plan.")
     assert records.PLAN_LINES == {
         "approve_review_edits": records.PLAN_APPROVED_LINE, "send_back": records.KEEP_PLANNING_LINE}
-    assert records.COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Plan"
+    assert records.COORDINATOR_PREPARE_LINE == "Prepare work item {short_id} for Scope"
     assert records.COORDINATOR_SUGGEST_LINE == "Suggest a kind of work, a model and a depth for to-do {short_id}"
     assert get_args(records.SendRecordState) == (
         "queued", "written", "tab_gone", "removed", "read", "answered", "needs_attention", "finished_unanswered",

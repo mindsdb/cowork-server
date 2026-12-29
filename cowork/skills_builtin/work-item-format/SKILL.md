@@ -2,7 +2,7 @@
 name: work-item-format
 description: The team's shape for a ticket and a PR. Fixed sections in a fixed order, acceptance criteria with a negative case, and what a ticket or a PR never carries.
 metadata:
-  version: "3"
+  version: "4"
   cowork.builtin: "work-item-format"
 ---
 
@@ -46,7 +46,7 @@ Leave out the ticket's Scope, since the diff is the scope. Leave out machine nam
 
 ## Draft a ticket from rough notes
 
-Read the request, the work item's linked sources, the relevant Library design, and the affected code and configuration. Cite the revisions that establish today's behavior. If the request and design disagree about the outcome, ask the user which to follow. Record any missing prerequisite and its owner in Scope. Give each required mechanism a check that would fail if it were missing.
+Read the request, the work item's linked sources, the relevant Library design, and the affected code and configuration. Cite the revisions that establish today's behavior. If the request and design disagree about the outcome, ask the user which to follow. Record any missing prerequisite and its owner in the ticket's Scope section. Give each required mechanism a check that would fail if it were missing.
 
 Check the work item's Linear sources first. Use `search_work` with the symptom, error text, or proposed behavior to find matching issues and PRs. Read a candidate before treating it as a match. Reuse a linked issue and propose an update when work already covers the request. Check `unavailable_providers` even on a successful response with empty `items`. If Linear or another relevant provider did not answer, retry that provider when available or disclose the pending duplicate check before asking to create an issue.
 
@@ -54,11 +54,11 @@ For a new issue, draft the full text in the ticket shape above. When the request
 
 | Request | Outcome |
 | --- | --- |
-| Draft only | Plan submits the full draft through Sign-off and revises that draft on Send back. Other roles, including Debug, show it under their stage on the work item's shared findings page. Hand back the draft with no tracker write. |
-| File or update | Show the target and relations. For a new Plan issue, wait for the separate Create the ticket decision. Use the connector's approval for each applicable write. Report each returned issue link, relations set and writes still pending. |
+| Draft only | Scope submits the full draft through Sign-off and revises that draft on Send back. Other roles, including Debug, show it under their stage on the work item's shared findings page. Hand back the draft with no tracker write. |
+| File or update | Show the target and relations. For a new Scope issue, wait for the separate Create the ticket decision. Use the connector's approval for each applicable write. Report each returned issue link, relations set and writes still pending. |
 
-Plan's signed-off draft becomes the work-item description. Keep that as the single ticket draft. Save a separately requested design or plan in the Library.
+Scope's signed-off draft becomes the work-item description. Keep that as the single ticket draft. Save a separately requested design or plan in the Library.
 
 ## Filing and moving a ticket
 
-File a ticket, or move its status, with the Linear tools you have through the user's Linear connector, each write after that tool's ask (Allow once), and write the ticket in the shape above. When you have no Linear write tool, hand back the signed-off draft from Plan or the work item's findings page with the other role's draft for the user to file. Never say a ticket was filed or moved unless the tool returned it.
+File a ticket, or move its status, with the Linear tools you have through the user's Linear connector, each write after that tool's ask (Allow once), and write the ticket in the shape above. When you have no Linear write tool, hand back the signed-off draft from Scope or the work item's findings page with the other role's draft for the user to file. Never say a ticket was filed or moved unless the tool returned it.

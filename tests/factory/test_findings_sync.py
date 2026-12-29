@@ -359,7 +359,7 @@ def test_rejected_duplicate_create_does_not_prove_ancestry_on_readoption(world):
 def test_stage_save_keeps_plan_and_log_edits_from_linear_and_the_library(world, factory_work_item_project):
     world.allow()
     doc, = world.service.documents.values()
-    doc["content"] = doc["content"].replace("## Signed plan", "## Signed plan\n\n> Confirmed in Linear.")
+    doc["content"] = doc["content"].replace("## Scope", "## Scope\n\n> Confirmed in Linear.")
     world.reconcile()
     world.write(world.read().body_markdown + "\nAdded in the Library.\n")
     world.reconcile()

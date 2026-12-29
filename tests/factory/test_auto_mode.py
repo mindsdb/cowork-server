@@ -253,7 +253,7 @@ def anton_on_own_key(home) -> None:
 
 
 #: The line Auto's start of ``_auto_next_ask``'s ask writes, which names Start work's suggestion.
-STARTED_ANSWER = "Started Answer on Claude · MindsHub, high effort, as Plan suggested."
+STARTED_ANSWER = "Started Answer on Claude · MindsHub, high effort, as Scope suggested."
 
 
 async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, body, factory_home):
@@ -278,7 +278,7 @@ async def test_auto_starts_the_next_agent_on_the_picks_the_ask_opened_on(api, bo
         with read_transaction(db_uri=factory_home.db_uri) as db:
             row = db.get(AskRow, ask_id)
             assert (row.state, row.decision, row.go_by, row.answered_in) == ("answered", "start", "auto", "auto")
-        assert _log(factory_home, item_id) == ["Started Answer on Claude · MindsHub, high effort, as Plan suggested."]
+        assert _log(factory_home, item_id) == ["Started Answer on Claude · MindsHub, high effort, as Scope suggested."]
         launched = await check(client, session_id=str(uuid4()), ask_id=ask_id, expected_opened_seq=card.opened_seq)
         assert launched.status_code == 200, launched.text
 
@@ -936,7 +936,7 @@ async def test_auto_starts_a_writer_on_codex_mindshub_whatever_its_projects_mode
         with read_transaction(db_uri=factory_home.db_uri) as db:
             row = db.get(AskRow, ask_id)
             assert (row.go_by, row.answered_in, row.go_pick["ask_first"]) == ("auto", "auto", True)
-        assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Plan suggested."]
+        assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Scope suggested."]
 
 
 @pytest.fixture
@@ -967,9 +967,9 @@ async def _launch_on_anton(client, *, item_id: str, ask_id: str, flow_agent: str
 
 
 #: The line Auto's start of Answer on Anton writes, after Start work suggested high effort.
-STARTED_ANSWER_ON_ANTON = "Started Answer on Anton, high effort, as Plan suggested."
+STARTED_ANSWER_ON_ANTON = "Started Answer on Anton, high effort, as Scope suggested."
 #: The line Auto's start of Build on Anton writes, after Start work suggested high effort.
-STARTED_BUILD_ON_ANTON = "Started Build on Anton, high effort, as Plan suggested."
+STARTED_BUILD_ON_ANTON = "Started Build on Anton, high effort, as Scope suggested."
 
 #: Auto's start of an Answer whose ask opened on Anton, as the window sends it, and each change to it that Auto
 #: never sends: the change to the pick, the fields the body adds, and whether the route takes the start.
@@ -1619,7 +1619,7 @@ async def test_auto_runs_the_tickets_chain_from_start_work_to_reviews_sign_off(
         "Signed off Review's work.", "Approved Review's plan, for a build with Ultracode off.",
         "Started Review on Claude · MindsHub.", "Signed off Build's work.",
         "Approved Build's plan, for a build at high effort.",
-        "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
+        "Started Build on Codex · MindsHub, high effort, as Scope suggested.",
     ]
 
 
@@ -1645,7 +1645,7 @@ async def test_auto_starts_the_build_on_codex_mindshub_a_hand_off_suggests(
         pick = {**_opened_on(card), "engine_permission_mode": project_mode.value}
         answered = await _branch_start(client, card, pick=pick, by_auto=True)
         assert answered.status_code == 200, answered.text
-        assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Plan suggested."]
+        assert _log(factory_home, item_id) == ["Started Build on Codex · MindsHub, high effort, as Scope suggested."]
 
 
 async def test_a_codex_builds_plan_shows_no_rows_and_its_approval_leaves_ultracode_off(
@@ -1716,7 +1716,7 @@ async def test_auto_approves_a_codex_mindshub_writers_plan_unless_its_project_is
             assert (await _send_auto(client, plan)).status_code == 200
     approval = ["Approved Build's plan, for a build at high effort."] if approves else []
     assert _log(factory_home, item_id) == [
-        *approval, "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
+        *approval, "Started Build on Codex · MindsHub, high effort, as Scope suggested.",
     ]
 
 
