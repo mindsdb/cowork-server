@@ -169,10 +169,8 @@ def _without_suggestions(payload: PermissionRequest, *, home: str) -> list[Offer
     """The rows that change something when the payload carries no suggestions, all plan mode's. In any other mode an
     ask rule or a hook forced the prompt. Plan mode asks before each MCP tool its server doesn't mark read-only, and
     a saved allow doesn't lift that while the agent plans, so an MCP tool offers none there either."""
-    if payload.permission_mode != "plan" or payload.tool_name.startswith("mcp__"):
-        return []
     path = _file_path(payload)
-    if path is None:
+    if payload.permission_mode != "plan" or path is None:
         return []
     if _inside(path, payload.cwd):
         return [_choice("allow_edits", [], [SetMode(mode="acceptEdits")], [])]

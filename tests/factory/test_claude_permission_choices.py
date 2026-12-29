@@ -121,6 +121,8 @@ def test_a_choice_wider_than_its_words_carries_a_warning(suggestion, warning):
     "gh pr create --draft --repo acme/alpha --base main --head work/feature --body-file /tmp/body.md",
     "gh -R acme/alpha pr merge 5", "gh pr --repo=acme/alpha comment 5 --body-file /tmp/reply.md", "gh api user",
     "gh issue artifact create 7", "gh run rerun 12", "git add -A && git push origin main", "GIT_TRACE=1 git push",
+    "gh event subscription create", "gh event subscription delete 7", "gh stack submit", "gh stack push",
+    "gh stack sync", "gh stack merge", "gh stack link 5 6", "gh stack unstack", "gh stack delete",
 ])
 def test_a_git_push_or_a_gh_write_offers_no_lasting_choice(command):
     """Each Factory launch asks before ``git push`` and gh's writes, and an ask rule wins over an allow rule, so a
@@ -132,6 +134,7 @@ def test_a_git_push_or_a_gh_write_offers_no_lasting_choice(command):
 @pytest.mark.parametrize("command", [
     "git commit -m push", "git log --grep=push", "git status", "git pushx", "gh pr view 5", "gh pr checks 12",
     "gh -R acme/alpha pr view 5", "gh run view 5", "gh issue list", "gh apix", "echo 'git push' && git status",
+    "gh stack view", "gh event subscription list",
 ])
 def test_a_git_or_gh_command_no_ask_rule_names_offers_its_lasting_choice(command):
     request = _request("Bash", {"command": command}, [_rules({"toolName": "Bash", "ruleContent": "git status *"})])
