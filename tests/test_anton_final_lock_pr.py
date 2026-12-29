@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -559,6 +560,7 @@ def test_a_candidate_proposal_says_the_app_merges_it(repo, tmp_path, monkeypatch
     assert create[create.index("--title") + 1] == (
         "fix(deps): lock anton-agent's release candidate 1.1rc1 instead of 1.0rc1")
     body = Path(create[create.index("--body-file") + 1]).read_text()
+    assert not re.search(r"\b[A-Z]+-\d+\b", body)
     assert "release-train App once every check passes" in body
 
 
@@ -795,6 +797,12 @@ def test_the_candidate_body_hands_other_pin_changes_to_a_person():
 
 def test_the_candidate_body_says_the_app_merges_it():
     assert "release-train App" in pr.candidate_body("1.0rc1", "1.1rc1", [])
+
+
+def test_bot_bodies_name_no_ticket():
+    # Linear links a PR that names a ticket ID and reopens the ticket.
+    bodies = [pr.final_body("1.0rc1", "1.0"), pr.candidate_body("1.0rc1", "1.1rc1", ["added `x==1`"])]
+    assert not any(re.search(r"\b[A-Z]+-\d+\b", b) for b in bodies)
 
 
 CANDIDATE_TITLE = "fix(deps): lock anton-agent's release candidate 1.1rc1 instead of 1.0rc1"

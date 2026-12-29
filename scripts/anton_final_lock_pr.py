@@ -165,7 +165,7 @@ def main() -> None:
                 f"Closing: {reason}. The bot proposes again when there is something to lock.")
         return
 
-    # No ticket ID: Linear would link every bot PR and reopen the ticket.
+    # No ticket IDs in titles or bodies: Linear would link every bot PR and reopen the ticket.
     title = (f"fix(deps): lock anton-agent's final {version} instead of {locked}" if final
              else f"fix(deps): lock anton-agent's release candidate {version} instead of {locked}")
     # A person who closed this exact proposal without merging declined it, for
