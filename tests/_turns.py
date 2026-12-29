@@ -19,6 +19,7 @@ from cowork.common.settings.user_settings import Provider, UserSettings, use_set
 from cowork.db.scoped import TenantScope
 from cowork.db.session import get_open_session
 from cowork.harnesses.anton_harness import harness
+from cowork.harnesses.anton_harness.settings import asks_before_outside_writes
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 
@@ -39,6 +40,14 @@ class BuiltTurn:
     learns: bool
 
 
+def build_factory_turns_on_an_older_anton(monkeypatch) -> None:
+    """GitHub CI runs the locked anton, which can't hold what a Factory agent's steps send, so no Factory turn builds
+    on it (``ask_before_outside_writes``). A test of what else such a turn hands anton leaves that one setting out
+    there. tests/factory/test_anton_outside_writes.py tests the setting itself."""
+    if not asks_before_outside_writes():
+        monkeypatch.setattr(harness, "ask_before_outside_writes", lambda anton_settings: None)
+
+
 def stub_turn_settings(monkeypatch, settings: dict | None = None) -> None:
     """Saved settings a turn can build with, with *settings* over them, and
     build_chat_session returning the config instead of a session."""
@@ -57,6 +66,7 @@ def stub_turn_settings(monkeypatch, settings: dict | None = None) -> None:
     monkeypatch.setattr("cowork.common.settings.user_settings.get_user_settings", lambda: saved)
     monkeypatch.setattr(harness, "build_chat_session", lambda config: config)
     monkeypatch.setenv("ANTON_SCRATCHPAD_PERSIST_SESSION", "false")
+    build_factory_turns_on_an_older_anton(monkeypatch)
 
 
 async def close_turn(config: object | None, scratch: Path | None) -> None:

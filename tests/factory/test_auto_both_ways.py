@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import get_args
 
 import pytest
+from anton.config.settings import AntonSettings
 from pydantic import BaseModel, ConfigDict
 
 from cowork.coding.contracts import PermissionMode
@@ -67,7 +68,6 @@ from cowork.factory.models import AskRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent
 from cowork.factory.write_path import read_transaction
-from cowork.harnesses.anton_harness.settings import anton_write_approval
 from tests.factory import both_ways_auto
 from tests.factory.both_ways_auto import (
     ASKER_PATHS,
@@ -191,9 +191,9 @@ ROWS_REFUSED = (422, invalid_answer().body["detail"])
 START_LABELS: dict[StartPath, str] = {
     "claude_mindshub": "Claude · MindsHub, `claude-opus-5-5`", "codex_engine": "Codex · MindsHub", "anton": "Anton",
 }
-#: The Anton settings under which Anton's write approval holds every write: on, with ``all`` unchecked writes
-#: held. ``anton_own_key`` keeps that approval and moves only the key.
-ANTON_HOLDS_EVERY_WRITE: set[Setting] = {"anton_write_all", "anton_own_key"}
+#: The Anton settings under which the base's Auto started an Anton writer: the server's own write approval on, with
+#: ``all`` unchecked writes held. ``anton_own_key`` keeps that approval and moves only the key.
+BASE_ANTON_HOLDS_EVERY_WRITE: set[Setting] = {"anton_write_all", "anton_own_key"}
 
 
 class Expected(BaseModel):
@@ -222,13 +222,11 @@ def _label(agent: FlowAgent) -> str:
 def _start(cell: AutoCell) -> Expected | None:
     """Start, when the next agent runs on MindsHub on both the picks the ask opened on and the person's own picks,
     and no setting would leave it unwatched: a hosted Claude setting that skips asks or can't be read. A Codex ·
-    MindsHub writer builds in Ask for approval whatever its Project's mode. Any Anton agent, a writer or not, starts
-    only while Anton's write approval holds every write, since every Anton agent can run a cell that writes."""
+    MindsHub writer builds in Ask for approval whatever its Project's mode, and any Anton agent asks before each write
+    outside Cowork whatever the server's own write approval says."""
     agent = HANDOFF_STARTS[cell.opener]
     if not (_start_runs_on_mindshub(cell.next_path, cell.setting)
             and _start_runs_on_mindshub(cell.prefill, cell.setting)):
-        return None
-    if cell.next_path == "anton" and cell.setting not in ANTON_HOLDS_EVERY_WRITE:
         return None
     if cell.next_path == "claude_mindshub" and cell.setting in CLAUDE_HOLDS:
         return None
@@ -311,10 +309,10 @@ class Reason(BaseModel):
 
 
 #: Why Auto's side of a cell changed from the base, one reason per change the head makes.
-ANY_ANTON_AGENT = Reason(may_change=AUTO_SIDE, why=(
-    "Auto starts any Anton agent only while Anton's write approval holds every write, since every Anton agent can "
-    "run a cell that writes. The base started an Anton agent that writes no code, such as Answer, under any write "
-    "approval."
+ANTON_ASKS_UNDER_ANY_SETTING = Reason(may_change=AUTO_SIDE, why=(
+    "A Factory Anton agent asks before each write outside Cowork whatever the server's own ANTON_WRITE_APPROVAL says, "
+    "so Auto starts an Anton writer under any of its values. The base left it to the person unless that setting held "
+    "every write."
 ))
 CODE_SPANS = Reason(may_change={"log"}, why=(
     "Auto's log shows each value an agent or the person wrote, such as Claude's model, a question and its option, "
@@ -394,18 +392,16 @@ ARGUMENTS_SHOWN = Reason(may_change={"auto"}, why=(
     "couldn't show these tools' arguments, so only the tab answered, and a click and Auto's send both found no hold."
 ), click=SendResult(status=200, ask=AskAfter(state="open", decision="allow_once", sent=True),
                     delivered={"behavior": "allow"}))
-REASONS = (ANY_ANTON_AGENT, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, CODEX_ASKS, ENGINE_ASKS_ON_ANY_PROJECT, PLAN_BUILD,
+REASONS = (ANTON_ASKS_UNDER_ANY_SETTING, CODE_SPANS, CODE_SPANS_IN_AUTO_MODE, CODEX_ASKS, ENGINE_ASKS_ON_ANY_PROJECT, PLAN_BUILD,
            QUEUED, EDITED_WHILE_WAITING, ASKED_AGAIN, PLAN_AS_SHOWN, AUTO_TAKES_NO_ROWS, ARGUMENTS_SHOWN, PERMISSIONS_ANY_ORDER, DIALOG_HOLDS_NO_QUESTION,
            DIALOG_HOLDS_NO_PLAN)
 
 
-def _base_started_anton(cell: AutoCell) -> bool:
-    """Whether the base started the cell's next agent on Anton where the head waits: an agent that writes no code,
-    under write approval that doesn't hold every write, which Auto would start were it held."""
-    if (cell.next_path != "anton" or cell.opener not in HANDOFF_STARTS or HANDOFF_STARTS[cell.opener] in WRITERS
-            or cell.setting in ANTON_HOLDS_EVERY_WRITE):
-        return False
-    return auto_answers(cell.model_copy(update={"setting": "anton_write_all"})) is not None
+def _base_held_anton(cell: AutoCell) -> bool:
+    """Whether the base left the cell's next agent on Anton to the person where the head's Auto starts it: one that
+    writes code, under a server write approval that doesn't hold every write."""
+    return (cell.next_path == "anton" and HANDOFF_STARTS.get(cell.opener) in WRITERS
+            and cell.setting not in BASE_ANTON_HOLDS_EVERY_WRITE and auto_answers(cell) is not None)
 
 
 def why_changed(cell: AutoCell) -> Reason | None:
@@ -422,8 +418,8 @@ def why_changed(cell: AutoCell) -> Reason | None:
         return EDITED_WHILE_WAITING
     if cell.variant == "asked_again_after_restart" and cell.mode == "auto_after":
         return ASKED_AGAIN
-    if _base_started_anton(cell):
-        return ANY_ANTON_AGENT
+    if _base_held_anton(cell):
+        return ANTON_ASKS_UNDER_ANY_SETTING
     if cell.opener in ARGUMENT_CARDS:
         return ARGUMENTS_SHOWN
     expected = auto_answers(cell)
@@ -670,12 +666,11 @@ def test_a_capture_measures_only_the_commit_it_names(tmp_path, monkeypatch):
 
 
 def test_the_bench_reads_no_env_file_for_antons_write_approval(bench_parts, monkeypatch, tmp_path):
-    """The bench's ``none`` reads Anton's own default for write approval, off, whatever .env file the machine that
-    runs the cells holds."""
+    """The bench's ``none`` leaves the server's own write approval at Anton's default, off, whatever .env file the
+    machine that runs the cells holds."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("ANTON_WRITE_APPROVAL=true\n", encoding="utf-8")
-    approval = anton_write_approval()
-    assert approval is not None and approval.on is False
+    assert AntonSettings().write_approval is False
 
 
 async def test_a_suggestion_onto_anton_reaches_the_card_through_step_done_alone(
@@ -683,11 +678,11 @@ async def test_a_suggestion_onto_anton_reaches_the_card_through_step_done_alone(
 ):
     """A cell that suggests Anton keeps the proposal ``step_done`` opened. With "Suggest each agent's picks" off,
     the hand-off drops the suggestion, so the card opens on the person's own picks, and Auto starts Review on
-    Claude · MindsHub where the suggestion would have left it waiting on Anton's write approval."""
+    Claude · MindsHub where the suggestion would have left it waiting, since Anton runs on their own key."""
     # The window's settings routes write the store the Factory reads, as one database is outside tests.
     monkeypatch.setattr(db_session.settings.database, "uri", bench_parts.home.db_uri)
     cell = AutoCell(opener="hand_off_review", asker="claude_mindshub", next_path="anton", prefill="claude_mindshub",
-                    mode="auto", setting="anton_write_off")
+                    mode="auto", setting="anton_own_key")
     async with api as client:
         dropped = await client.put(FACTORY_WORK_SETTINGS_PATH, headers=START,
                                    json={"suggest_picks": False, "new_work_item_mode": "manual"})

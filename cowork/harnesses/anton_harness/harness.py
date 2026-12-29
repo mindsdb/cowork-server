@@ -2488,7 +2488,7 @@ class AntonHarness:
             + (
                 " In the browser, when no listed element fits (a slider, a map, a date grid, a canvas, a drag "
                 "handle), click or drag by position (x, y) right away instead of reading the page again."
-                if turn_browser is not None
+                if turn_browser is not None and factory_workspace is None
                 else ""
             )
             + attachment_context

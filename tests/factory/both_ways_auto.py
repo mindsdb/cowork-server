@@ -283,10 +283,11 @@ CROSSED_MODES: tuple[Mode, ...] = ("manual", "auto", "auto_after")
 #: engine family: a Project mode under which an agent skips asks (``full_access``, ``workspace``) unless its go or its
 #: plan's go says otherwise, and a writer's go with Ask in the Inbox (``ask_first``) on such a Project. The Anton
 #: family: the person's own Anthropic key saved in Settings, which puts Anton's turns on that key and off MindsHub;
-#: and Anton's write approval on with ``all`` unchecked writes held, the one member Auto starts any Anton agent under, on with
-#: ``own``, off, and a value Anton can't read. ``none`` leaves Anton's write approval at Anton's own default, off,
-#: since the bench gives Anton's settings no .env file to read. ``anton_own_key`` keeps write approval on with
-#: ``all``, so only the key moves.
+#: and the server's own write approval on with ``all`` unchecked writes held, the one member the base's Auto started
+#: an Anton writer under, on with ``own``, off, and a value Anton can't read. A Factory agent asks before each write
+#: outside Cowork under any of them, so none decides at the head. ``none`` leaves it at Anton's own default, off, since
+#: the bench gives Anton's settings no .env file to read. ``anton_own_key`` keeps it on with ``all``, so only the key
+#: moves.
 Setting = Literal[
     "none", "claude_skips", "claude_dont_ask", "claude_unreadable", "claude_auto_mode_disabled", "engine_skips",
     "engine_workspace", "engine_ask_first",
@@ -548,14 +549,14 @@ ANTON_START = {**ON_HUB, "next_path": "anton", "prefill": "anton"}
 
 def _anton_cells() -> Iterator[AutoCell]:
     """Anton as the next agent and as the agent that asks, beside the members Auto allows."""
-    # Review writes code: each member of Anton's write approval, and Anton on the person's own key.
+    # Review writes code: each member of the server's own write approval, and Anton on the person's own key.
     for setting in ("anton_write_all", "anton_write_own", "anton_write_off", "anton_write_unreadable", "anton_own_key"):
         yield AutoCell(opener="hand_off_review", **ANTON_START, setting=setting)
     yield AutoCell(opener="hand_off_review", **{**ANTON_START, "mode": "manual"}, setting="anton_write_all")
     for variant in ("other_effort", "start_line"):
         yield AutoCell(opener="hand_off_review", **ANTON_START, setting="anton_write_all", variant=variant)
-    # Answer writes no code, but any Anton agent can run a cell that writes, so its write approval matters as a
-    # writer's does. The person's own key moves it off MindsHub.
+    # Answer writes no code, but any Anton agent can run a cell that writes. The person's own key moves it off
+    # MindsHub.
     for setting in ("none", "anton_write_all", "anton_write_off", "anton_own_key"):
         yield AutoCell(opener="sign_off_opens_answer", **ANTON_START, setting=setting)
     # A suggestion that moves a writer and an agent that writes no code onto Anton from the person's own picks on
@@ -1595,7 +1596,7 @@ PROJECT_MODES: dict[Setting, PermissionMode] = {
 }
 
 
-#: Anton's write approval under each Anton setting, as the server's environment sets it (``ANTON_WRITE_APPROVAL``,
+#: The server's own write approval under each Anton setting, as its environment sets it (``ANTON_WRITE_APPROVAL``,
 #: ``ANTON_WRITE_APPROVAL_UNCHECKED``). The bench gives Anton's settings no .env file to read (``bench_parts``).
 ANTON_WRITE_APPROVALS: dict[Setting, tuple[str, str]] = {
     "anton_write_all": ("true", "all"), "anton_own_key": ("true", "all"), "anton_write_own": ("true", "own"),
@@ -1856,6 +1857,10 @@ def bench_parts(api, factory_home, factory_work_item_project, monkeypatch, tmp_p
     # runs the cells (.env in the working folder, ~/.anton/.env or ~/.cowork/.env), so ``none`` reads Anton's own
     # default, off.
     monkeypatch.setitem(AntonSettings.model_config, "env_file", None)
+    # The installed Anton can hold a write outside Cowork, whichever build the cells run on. The base has no such
+    # check.
+    monkeypatch.setattr("cowork.harnesses.anton_harness.settings.asks_before_outside_writes", lambda: True,
+                        raising=False)
     (tmp_path / "transcripts").mkdir()
     # The desktop holds the person's MindsHub sign-in, so each role of their Anton turns calls MindsHub: the
     # desktop's Anthropic default has no key, and a role with no key resolves to MindsHub.

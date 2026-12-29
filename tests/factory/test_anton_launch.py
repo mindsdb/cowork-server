@@ -710,6 +710,7 @@ def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability
     record = SimpleNamespace(model_fields={"attempt_id": None, "agent_id": None})
     monkeypatch.setattr(provider, "ProviderUsageRecord", record, raising=False)
     monkeypatch.setattr(anton_launch, "version", lambda _: "intermediate")
+    monkeypatch.setattr(anton_launch, "asks_before_outside_writes", lambda: True)
     monkeypatch.setattr(anton, "ChatSessionConfig", SimpleNamespace(__dataclass_fields__={"cell_working_directory": None}))
     monkeypatch.setattr(anton, "ChatSession", SimpleNamespace())
     with pytest.raises(AntonTooOld) as version_error:
@@ -720,6 +721,12 @@ def test_old_and_intermediate_anton_builds_name_the_required_worktree_capability
         anton_launch.installed_anton_version()
     monkeypatch.setattr(anton.ChatSessionConfig, "__dataclass_fields__", {"cell_working_directory": None, "worktree_dirs": None})
     assert anton_launch.installed_anton_version() == "intermediate"
+    with monkeypatch.context() as cant_ask:
+        # Its scratchpad steps and its browser would change things outside Cowork with no card.
+        cant_ask.setattr(anton_launch, "asks_before_outside_writes", lambda: False)
+        with pytest.raises(AntonTooOld) as cant_hold:
+            anton_launch.installed_anton_version()
+        assert cant_hold.value.problem == "missing_support"
     with monkeypatch.context() as old_receipt:
         old_receipt.setattr(record, "model_fields", {"request_id": None})
         with pytest.raises(AntonTooOld) as missing_identity:
@@ -769,6 +776,7 @@ def test_the_version_refusal_names_what_keeps_anton_from_factory(monkeypatch, in
 
     fields = {"cell_working_directory": None, "worktree_dirs": None} if has_support else {"cell_working_directory": None}
     monkeypatch.setattr(anton_launch, "version", package_version)
+    monkeypatch.setattr(anton_launch, "asks_before_outside_writes", lambda: True)
     monkeypatch.setattr(anton, "ChatSessionConfig", SimpleNamespace(__dataclass_fields__=fields))
     monkeypatch.setattr(anton, "ChatSession", SimpleNamespace(close_worktree_backends=lambda: None))
     if problem is None:
