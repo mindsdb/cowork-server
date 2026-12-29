@@ -25,6 +25,7 @@ from cowork.db.scoped import TenantScope
 from cowork.db.units import FilesystemBusy, run_db, run_efs, run_on_unit_threads
 from cowork.docs.hub import DOC_PUBLISHED, doc_topic, hub
 from cowork.docs.model import DocError
+from cowork.docs.service import refresh_page
 from cowork.docs.store import DOC_HTML, _has_id, is_doc_folder, load_doc
 from cowork.services.artifact_access import ArtifactAccessRefused, ArtifactAudienceRejected
 from cowork.services.artifact_autopublish import (
@@ -43,6 +44,7 @@ from cowork.services.product_permissions import ProductPermissionDenied
 from cowork.services.publish import (
     AccessModeChanged,
     ComparisonPublishRefused,
+    DocBeingSaved,
     MarkdownNotPublishable,
     PublishOwnedByOtherUser,
     PublishTooLarge,
@@ -263,6 +265,13 @@ async def publish_doc_page(job: DocPublishJob, *, on_done: Callable[[], None]) -
         if folder is None:
             return PublishResult(Outcome.SKIPPED, why_not)
         scope = TenantScope(org_mode=True, org_id=job.org_id, user_id=owner)
+        try:
+            # The page follows the edits a moment later (cowork.docs.writer); compare the latest.
+            await run_efs(partial(refresh_page, folder), scope=scope)
+        except DocError as err:
+            if err.code == "busy":
+                return PublishResult(Outcome.RETRY, "doc_busy")
+            # A doc that no longer loads goes out as its last page.
         state = await run_efs(partial(_page_state, folder), scope=scope)
         if (early := _early(state)) is not None:
             return early
@@ -314,6 +323,9 @@ async def publish_doc_page(job: DocPublishJob, *, on_done: Callable[[], None]) -
         # callback would fire while the upload thread still runs.
         try:
             await asyncio.wait_for(asyncio.shield(future), timeout=PUBLISH_TIMEOUT_S)
+        except DocBeingSaved:
+            # The upload renders the page first and found the doc's lock held.
+            return PublishResult(Outcome.RETRY, "doc_busy")
         except (asyncio.TimeoutError, asyncio.CancelledError):
             abandoned = True
             raise

@@ -1,7 +1,7 @@
 """A shared doc's page follows its edits, the way a shared Google Doc does.
 
-Every write re-renders ``doc.html``; when that page is shared, this republishes
-it a few seconds after the last write, keeping its URL and access. There is no
+When a doc's page (``doc.html``) is shared, this republishes it
+a few seconds after the last write, keeping its URL and access. There is no
 "update the shared copy" step for a person to take. Bursts (a person typing, the
 agent filling sections) collapse into one republish.
 
@@ -16,15 +16,18 @@ from typing import NamedTuple
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope
+from cowork.services import app_written
 from cowork.services.artifacts import load_published_map
-from cowork.services.publish import compute_publish_md5, desktop_publish_credential, update_artifact, update_ask
+from cowork.services.publish import (
+    DocBeingSaved, compute_publish_md5, desktop_publish_credential, shared_with, update_artifact, update_ask,
+)
 from cowork.services.publish_approval import PublishApproval, PublishAsk
 from cowork.services.published_page_ownership import publication_owner
 
 from .debounce import Debouncer
 from .service import refresh_page
 from .sharing import is_shared
-from .store import DOC_HTML
+from .store import DOC_HTML, take_doc_as_it_is, written_by_app
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +92,17 @@ def schedule(
         # up. The lock is re-entrant, so the publish inside takes it too.
         _api_key, publish_url = desktop_publish_credential()
         with publication_owner(folder / DOC_HTML, published_dir=folder, publish_url=publish_url, scope=scope):
-            if is_shared(folder):
+            if not is_shared(folder):
+                return
+            # An approval already compares who the page opens for.
+            if approval is None and _sharing_state(folder) == "changed":
+                logger.warning("shared doc not republished: its sharing record isn't what the app last wrote",
+                               extra={"artifact_slug": folder.name})
+                return
+            try:
                 update_artifact(page, scope=scope, approval=approval)
+            except DocBeingSaved:
+                _republishes.schedule(page, republish)
 
     _republishes.schedule(page, republish)
     return True
@@ -113,6 +125,17 @@ def _schedule_org(folder: Path, *, scope: TenantScope | None, project_id: str | 
     ))
 
 
+def _sharing_state(folder: Path) -> app_written.State:
+    """How who can open the page, by its sharing record, compares with what the app last published it for."""
+    return app_written.state(folder / DOC_HTML, shared_with(load_published_map(folder).get(DOC_HTML) or {}))
+
+
+def take_as_it_is(folder: Path) -> None:
+    """Count a doc shared before the app kept digests, and its sharing, as the app's own writes."""
+    app_written.record(folder / DOC_HTML, shared_with(load_published_map(folder).get(DOC_HTML) or {}))
+    take_doc_as_it_is(folder)
+
+
 def _went_out_as_it_is(folder: Path) -> bool:
     entry = load_published_map(folder).get(DOC_HTML) or {}
     md5 = compute_publish_md5(folder / DOC_HTML, artifacts_base=folder.parent)
@@ -123,11 +146,19 @@ def catch_up(folder: Path, *, scope: TenantScope | None = None) -> None:
     """At startup: re-render a shared doc's page, and republish it if that isn't what went out.
 
     An edit made just before the app quit had its republish still waiting; a
-    page rendered by an older version of the app differs too.
+    page rendered by an older version of the app differs too. Nobody is there
+    to ask, so a doc or a sharing record that isn't the app's own last write,
+    as after an agent's step changed the file itself, waits for the next edit
+    or publish.
     """
     refresh_page(folder)
-    if not _went_out_as_it_is(folder):
-        schedule(folder, scope=scope)
+    if _went_out_as_it_is(folder):
+        return
+    if written_by_app(folder) != "ours" or _sharing_state(folder) != "ours":
+        logger.warning("shared doc not republished at startup: its files aren't what the app last wrote",
+                       extra={"artifact_slug": folder.name})
+        return
+    schedule(folder, scope=scope)
 
 
 def stop() -> None:

@@ -37,6 +37,7 @@ from cowork.common.paths import cowork_home, pod_local_only
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
 from cowork.common.settings.app_settings import get_app_settings  # noqa: F401
+from cowork.services import app_written
 from cowork.services.artifact_bundle import multi_file_kwargs
 
 from cowork.models.artifact_owner_choice import AccessMode
@@ -96,6 +97,8 @@ from anton.core.artifacts.internal_files import REVISIONS_DIRNAME
 from anton.publish_access import access_from_owner_side
 from anton.publish_access import resolve_access as _resolve_access
 from anton.publish_access import resolve_publish_target as _anton_resolve_publish_target
+from cowork.docs.model import DocError
+from cowork.docs.service import refresh_page
 from cowork.docs.store import DOC_HTML, is_doc_folder, is_doc_primary
 from cowork.schemas.export_child import PublishFileRequest, PublishMarkdownRequest
 from cowork.services.artifact_metadata import WIDGET_PUBLISH_REFUSAL, is_widget
@@ -812,6 +815,11 @@ def _lambda_artifact_key(result: dict) -> str:
     return str(result.get("artifact_key") or "").strip()
 
 
+def shared_with(entry: dict[str, Any]) -> bytes:
+    """Which page an entry of `.published.json` says is live and who can open it, for ``app_written``."""
+    return json.dumps([entry.get("report_id"), access_from_owner_side(entry)], sort_keys=True).encode()
+
+
 def _write_published_map(published_json: Path, published_map: dict[str, Any]) -> None:
     """Write `.published.json` atomically.
 
@@ -918,6 +926,10 @@ def desktop_publish_credential() -> tuple[str, str]:
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before publishing")
     return api_key, publish_url
+
+
+class DocBeingSaved(PublisherUnavailable):
+    """A doc's writers kept its lock too long to render the page this would send."""
 
 
 class PublishContext(NamedTuple):
@@ -2281,6 +2293,17 @@ def publish_artifact(
         raise ValueError(
             "Only web pages, Markdown, PDF, Word, Excel, PowerPoint, CSV and text artifact content can be published"
         )
+    if published_key == DOC_HTML and is_doc_folder(published_dir):
+        # A doc's page follows its edits a moment later (cowork.docs.writer): send the latest.
+        try:
+            refresh_page(published_dir)
+        except DocError as exc:
+            if exc.code == "busy" and not owner_save:
+                raise DocBeingSaved("This doc is being saved; try again in a moment.") from exc
+            # A doc that no longer loads is shared as its last page, and so is a busy one
+            # its owner saves the access of: that must not wait, it may be closing the link.
+            logger.warning("could not refresh a doc's page before publishing it (%s)", exc.code,
+                           extra={"artifact_slug": published_dir.name})
     from cowork.services.artifact_rename import artifact_root
 
     # The page can sit in a subfolder; its metadata, its revisions and the
@@ -2705,6 +2728,7 @@ def publish_artifact(
                 entry["link_title"] = sent_title
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
+            app_written.record(published_dir / published_key, shared_with(entry))
             # The person allowed the name the ask showed, so a publish that
             # asked leaves a later rename to the next one.
             if sent_title is not None and approval is None:

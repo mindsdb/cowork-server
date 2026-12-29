@@ -12,6 +12,7 @@ import json
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -29,7 +30,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.db.units import unit_session
-from cowork.docs import republish
+from cowork.docs import republish, sync
 from cowork.docs.store import DOC_FILENAME, DOC_HTML, load_doc
 from cowork.factory import anton_events, anton_launch
 from cowork.factory.anton_launch import AntonTurnWorkspace
@@ -44,7 +45,8 @@ from cowork.harnesses.anton_harness.tools import (
 )
 from cowork.models.artifact_datasource_approval import ArtifactDatasourceApproval
 from cowork.models.artifact_owner_choice import AccessMode
-from cowork.services import agent_share, publish
+from cowork.schemas.artifact_access import ArtifactAccessRequest
+from cowork.services import agent_share, app_written, publish
 from cowork.services.artifact_access import ArtifactRule
 from cowork.services.conversations import ConversationService
 from cowork.services.publish_approval import PublishAsk
@@ -691,6 +693,90 @@ async def test_an_edit_asks_when_the_app_cant_tell_who_can_open_the_doc(
     monkeypatch.setattr(publish, "desktop_publish_credential", lambda: ("key", MINDSHUB))
     await _settled()
     uploads.assert_not_called()
+
+
+# --- what goes out by itself ----------------------------------------------------
+
+
+def _step_writes_doc(folder: Path) -> None:
+    """An agent's step writes the doc's file itself, past the edit tool and its card."""
+    path = folder / DOC_FILENAME
+    path.write_text(path.read_text().replace("Old line.", "Unasked line."))
+
+
+def _step_opens_page(folder: Path) -> None:
+    record = json.loads((folder / ".published.json").read_text())
+    record[DOC_HTML]["mode"] = "public"
+    (folder / ".published.json").write_text(json.dumps(record))
+
+
+async def _shared_doc(artifacts: Path) -> Path:
+    """A doc the person shared with one address, so the app published its page."""
+    folder = await Docs(artifacts, ask_first=False).create()
+    await _settled()
+    access = ArtifactAccessRequest(mode="restricted", allowed_emails=["ada@example.com"])
+    await asyncio.to_thread(partial(
+        publish.publish_artifact, folder / DOC_HTML, artifacts_base=artifacts, api_key="key", publish_url=MINDSHUB,
+        scope=LOCAL_SCOPE, access=access,
+    ))
+    await _settled()
+    return folder
+
+
+async def _app_starts(monkeypatch, folder: Path) -> None:
+    monkeypatch.setattr(sync, "shared_doc_folders", lambda: [folder])
+    await asyncio.to_thread(sync.catch_up_shared_docs)
+    await _settled()
+
+
+@pytest.mark.parametrize("step", [_step_writes_doc, _step_opens_page])
+async def test_what_an_agents_step_wrote_past_the_card_waits_when_the_app_starts(
+    artifacts, uploads, quick_republish, monkeypatch, step,
+):
+    app_written.first_start()
+    folder = await _shared_doc(artifacts)
+    # The page differs from what went out, as after an update of the app.
+    monkeypatch.setattr(republish, "_went_out_as_it_is", lambda _folder: False)
+    step(folder)
+    await _app_starts(monkeypatch, folder)
+    assert uploads.call_count == 1
+
+
+async def test_an_edit_the_app_wrote_just_before_it_quit_goes_out_when_it_starts(
+    artifacts, uploads, quick_republish, monkeypatch,
+):
+    app_written.first_start()
+    folder = await _shared_doc(artifacts)
+    with monkeypatch.context() as quitting:
+        quitting.setattr(republish, "schedule", lambda *_args, **_kwargs: False)
+        assert (await Docs(artifacts, ask_first=False).edit(_session(artifacts), folder)).ok
+    await _app_starts(monkeypatch, folder)
+    assert uploads.call_count == 2 and uploads.call_args.kwargs["access"]["emails"] == ["ada@example.com"]
+
+
+async def test_a_doc_shared_before_the_app_kept_digests_is_taken_as_it_is_once(
+    artifacts, uploads, quick_republish, monkeypatch, tmp_path,
+):
+    folder = await _shared_doc(artifacts)
+    monkeypatch.setenv("COWORK_HOME", str(tmp_path / "updated-app"))
+    monkeypatch.setattr(republish, "_went_out_as_it_is", lambda _folder: False)
+    await _app_starts(monkeypatch, folder)
+    assert uploads.call_count == 2
+    _step_writes_doc(folder)
+    await _app_starts(monkeypatch, folder)
+    assert uploads.call_count == 2
+
+
+async def test_a_persons_edit_republishes_only_for_whom_the_app_published(artifacts, uploads, quick_republish):
+    folder = await _shared_doc(artifacts)
+    docs = Docs(artifacts, ask_first=False)
+    assert (await docs.edit(_session(artifacts), folder)).ok
+    await _settled(uploads, count=2)
+    assert uploads.call_count == 2
+    _step_opens_page(folder)
+    assert (await docs.edit(_session(artifacts), folder)).ok
+    await _settled()
+    assert uploads.call_count == 2
 
 
 # --- every other chat -----------------------------------------------------------
