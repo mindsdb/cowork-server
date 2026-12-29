@@ -2828,10 +2828,8 @@ def _is_bundle_refusal(exc: BaseException) -> bool:
     """anton's refusal of a page whose bundle breaks a limit or rule
     (``PublishBundleError``): its text is written for the person and names
     no local path, so it is shown as is."""
-    try:
-        from anton.publisher import PublishBundleError
-    except ImportError:
-        return False
+    from anton.publisher import PublishBundleError
+
     return isinstance(exc, PublishBundleError)
 
 

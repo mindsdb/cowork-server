@@ -121,10 +121,7 @@ def _json_body(raw: bytes) -> Any:
 
 def _request(method: str, url: str, *, key: str, json_body: dict | None = None) -> Any:
     """The parsed JSON body of a successful reply, or None if it is not JSON."""
-    try:
-        from anton.minds_client import minds_request
-    except ImportError as exc:
-        raise PublisherUnavailable("Anton publisher is unavailable") from exc
+    from anton.minds_client import minds_request
 
     payload = json.dumps(json_body).encode("utf-8") if json_body is not None else None
     try:

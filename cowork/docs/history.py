@@ -24,6 +24,7 @@ from .applied import without_applied
 from .changes import describe
 from .model import Doc, DocError, normalize_doc
 from .service import render_page
+from .rebase import Trail
 from .store import HISTORY_KEEP, list_history, load_doc, mutate_doc, open_session, read_version_bytes
 
 # The menu lists this many; every kept version can be asked for.
@@ -121,7 +122,7 @@ def _first_draft(doc: Doc) -> str:
 class Restore(NamedTuple):
     """Bringing a version back, as a write: its change and the version it is."""
 
-    change: Callable[[Doc], tuple[Doc, None]]
+    change: Callable[[Doc, Trail], tuple[Doc, None]]
     own_version: dict[str, Any]
 
 
@@ -137,7 +138,7 @@ def restore_change(folder: Path, rev: int, *, by: str = "user") -> Restore:
     entry = next((e for e in list_history(folder) if e.get("rev") == rev), None)
     old = read_version(folder, rev)
 
-    def change(current: Doc) -> tuple[Doc, None]:
+    def change(current: Doc, _trail: Trail) -> tuple[Doc, None]:
         restored = {**without_applied(copy.deepcopy(old)), "id": current["id"], "rev": current["rev"] + 1,
                     "created_at": current.get("created_at")}
         if applied.FIELD in current:

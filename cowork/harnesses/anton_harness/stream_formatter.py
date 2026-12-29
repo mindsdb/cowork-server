@@ -896,6 +896,7 @@ async def format_responses_stream(
         StreamBrowserSession,
         StreamComplete,
         StreamContextCompacted,
+        StreamReasoningDelta,
         StreamTaskProgress,
         StreamTextDelta,
         StreamToolResult,
@@ -904,22 +905,6 @@ async def format_responses_stream(
         StreamToolUseStart,
         StreamTurnEnded,
     )
-
-    # StreamReasoningDelta arrived with the reasoning-subtype channel
-    # (ENG-1109). It predates the anton.core.artifacts.internal_files
-    # constants the server imports at startup, so every anton this server can
-    # start with has it, and the fallback below serves only an anton too old
-    # to start this server. The import is guarded because THIS formatter runs
-    # on every single turn: an ImportError here reaches the responses route,
-    # which can only redact it to a generic "An unexpected error occurred",
-    # breaking all chat (ENG-1167). An anton without the class never emits
-    # reasoning deltas, so a sentinel class no event can be an instance of
-    # leaves the branch below dead and the turn degrades instead of failing.
-    try:
-        from anton.core.llm.provider import StreamReasoningDelta
-    except ImportError:
-        class StreamReasoningDelta:  # type: ignore[no-redef]
-            """Placeholder for pre-ENG-1109 anton; never instantiated."""
 
     from cowork.harnesses.anton_harness.served_models import (
         SERVED_MODEL_EVENTS,

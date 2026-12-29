@@ -12,12 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-try:
-    from anton.core.llm.provider import StreamServedModels as _AntonServedModels
-except ImportError:  # an anton that predates ENG-5543 never sends it
-
-    class _AntonServedModels:  # type: ignore[no-redef]
-        """Placeholder; never instantiated."""
+from anton.core.llm.provider import StreamServedModels
 
 
 @dataclass(frozen=True)
@@ -27,7 +22,7 @@ class ServedModels:
     calls: tuple[tuple[str, str, str], ...]
 
 
-SERVED_MODEL_EVENTS = (ServedModels, _AntonServedModels)
+SERVED_MODEL_EVENTS = (ServedModels, StreamServedModels)
 
 
 def calls_from_wire(raw: Any) -> tuple[tuple[str, str, str], ...]:

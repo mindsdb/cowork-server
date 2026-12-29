@@ -487,26 +487,14 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict, *, ask: AskTo
     # action == 'publish' — delegate to the service (single source of truth for
     # target resolution, fullstack bundling, vault secrets, access, history,
     # and report_id reuse).
-    #
-    # The SideEffectResult envelope (ENG-696) lives in anton; cowork-server and
-    # anton deploy independently, so an older anton without it must not break
-    # publishing. When absent, fall back to the plain `message` string — the
-    # exact pre-envelope return value, so behavior is byte-identical there.
-    try:
-        from anton.core.tools.side_effect import SideEffectResult, now_iso
-    except ImportError:
-        SideEffectResult = None
+    from anton.core.tools.side_effect import SideEffectResult, now_iso
 
     def _ok(message: str, **fields):
-        if SideEffectResult is None:
-            return message
         return SideEffectResult(
             success=True, message=message, committed_at=now_iso(), **fields
         ).to_outcome()
 
     def _fail(message: str, reason: str = ""):
-        if SideEffectResult is None:
-            return message
         return SideEffectResult.failed(message, reason=reason)
 
     from fastapi import HTTPException

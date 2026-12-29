@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import socket
-import sys
 import urllib.error
 from pathlib import Path
 from unittest.mock import patch
@@ -160,12 +159,6 @@ def test_requests_pass_the_tls_setting_to_the_transport(monkeypatch):
     _call("fetch")
 
     assert [c.verify for c in upstream.calls] == [True, False]
-
-
-def test_missing_anton_transport_is_publisher_unavailable(monkeypatch):
-    monkeypatch.setitem(sys.modules, "anton.minds_client", None)
-    with pytest.raises(PublisherUnavailable):
-        _call("fetch")
 
 
 # -- response mapping ---------------------------------------------------------
