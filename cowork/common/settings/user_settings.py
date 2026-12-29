@@ -2014,7 +2014,7 @@ def use_turn_settings(scope: "TenantScope", settings: UserSettings):
     The one value not frozen is the MindsHub credential the desktop app hands
     over at runtime: it is a short-lived token the desktop refreshes while a
     turn runs, so each read overlays the current one, as a load does
-    (SettingService._raw_data).
+    (SettingService._with_runtime_key).
     """
     token = _turn_settings.set(_TurnSettings(scope=scope, settings=settings))
     try:
@@ -2039,6 +2039,10 @@ def get_user_settings(scope: "TenantScope | None" = None) -> UserSettings:
         settings = turn.settings.model_copy()
         live_minds_key = get_minds_credential()
         if live_minds_key:
+            if not settings._runtime_minds_credential:
+                # Signed in since the turn loaded: mark the copy, so a sign-out falls back to the stored key.
+                settings._stored_minds_api_key = settings.minds_api_key
+                settings._runtime_minds_credential = True
             settings.minds_api_key = SecretStr(live_minds_key)
         elif turn.settings._runtime_minds_credential:
             settings.minds_api_key = turn.settings._stored_minds_api_key

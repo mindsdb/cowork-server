@@ -1,0 +1,166 @@
+{
+ "version": "computer-map.1",
+ "description": "The desktop client's world map: L0 displays, desktops, apps, windows; L1 the focused window's structure; L2 its actionable elements. Refs (A/W/S/E/M + number) are stable across reads within a session and never reused. The client's JSON Schema is COMPUTER_MAP_SCHEMA in src/shared/computer-map.ts; this file mirrors its fields.",
+ "today": "the person's local date, YYYY-MM-DD",
+ "digest": "hash of the map, changes when anything in it does",
+ "displays": [
+  {
+   "id": "D1",
+   "frame": "[x,y,w,h]",
+   "main": "bool",
+   "desktops": [
+    {
+     "id": "S1",
+     "index": "int",
+     "current": "bool",
+     "fullscreen": "optional bool"
+    }
+   ]
+  }
+ ],
+ "apps": [
+  {
+   "ref": "A3",
+   "name": "string",
+   "running": "bool",
+   "front": "bool",
+   "hidden": "bool",
+   "description": "string",
+   "windows": [
+    {
+     "ref": "W7",
+     "title": "string",
+     "desktop": "desktop id",
+     "display": "display id",
+     "frame": "[x,y,w,h]",
+     "focused": "bool",
+     "minimized": "bool",
+     "fullscreen": "bool",
+     "source": "optional: cg|cgs|applescript",
+     "on_screen": "optional bool"
+    }
+   ],
+   "bundle": "optional string"
+  }
+ ],
+ "installed": [
+  "app names, openable, not running"
+ ],
+ "focus": {
+  "app": "app ref",
+  "window": "window ref"
+ },
+ "window": {
+  "ref": "W7",
+  "title": "string",
+  "url": "optional: the browser page's address",
+  "truncated": "bool: elements or menus were cut to the limits",
+  "source": "optional",
+  "structure": [
+   {
+    "ref": "S2",
+    "kind": "window|sidebar|pane|tab_group|tab|section|list|scroll_area|dialog|toolbar|menu_bar|web_area|notification",
+    "label": "string",
+    "name": "optional: sidebar|main|detail",
+    "parent": "optional ref",
+    "frame": "[x,y,w,h] or null",
+    "selected": "optional bool",
+    "focused": "optional bool",
+    "source": "ax|cg|cgs|applescript|vision|catalog",
+    "scroll": {
+     "first": "label",
+     "last": "label",
+     "can_up": "bool",
+     "can_down": "bool",
+     "visible": "optional [a,b]",
+     "total": "optional int"
+    }
+   }
+  ],
+  "menus": [
+   {
+    "ref": "M12",
+    "path": [
+     "names"
+    ],
+    "enabled": "bool",
+    "shortcut": "optional, as shown (e.g. cmd+shift+n)",
+    "checked": "optional bool",
+    "submenu": "optional bool"
+   }
+  ],
+  "elements": [
+   {
+    "ref": "E41",
+    "role": "button|textfield|textarea|row|link|checkbox|switch|popup|slider|tab|menuitem|statictext|divider|image|...",
+    "label": "string",
+    "value": "string",
+    "url": "optional on links: http(s) or mailto, at most 2000 characters",
+    "frame": "[x,y,w,h] or null",
+    "enabled": "bool",
+    "focused": "bool",
+    "selected": "bool",
+    "in": "structure ref or null",
+    "actions": [
+     "press",
+     "show_menu",
+     "increment"
+    ],
+    "settable": [
+     "value",
+     "selected"
+    ],
+    "options": "optional [string]",
+    "date": "optional on a divider: YYYY-MM-DD",
+    "source": "ax|cg|cgs|applescript|vision|catalog"
+   }
+  ]
+ },
+ "history": [
+  {
+   "call": "a computer-api.1 call as returned",
+   "by": "decisions|planning|confirmed|guard",
+   "result": {
+    "ok": "bool",
+    "verified": "bool",
+    "changed": "bool",
+    "changes": {
+     "title": "[from,to]",
+     "front_app": "[from,to]",
+     "focus": "ref",
+     "value": {
+      "ref": "",
+      "from": "",
+      "to": ""
+     },
+     "selected": {
+      "ref": "",
+      "label": ""
+     },
+     "dialog_opened": "title",
+     "dialog_closed": "title",
+     "scroll": {
+      "area": "ref",
+      "first": "",
+      "last": ""
+     }
+    },
+    "error": "optional",
+    "line": "what was seen",
+    "answer": "for an ask: the person's reply"
+   }
+  }
+ ],
+ "limits": {
+  "elements": 200,
+  "menus": 300,
+  "history": 30,
+  "label_chars": 80
+ },
+ "endpoints": {
+  "POST /api/v1/voice/next": "{goal, corrections[], run_id, map, history[]} -> {contract: computer-api.1, call, by, model, escalated, reason, ms} (a body with state instead of map is step-loop.1)",
+  "POST /api/v1/voice/resolve": "{command, map} -> {target: {desktop?, app?, window?, tab?, pane?, section?}, calls: [GO-TO calls], by: rule|decisions|none, alternatives?, ms}",
+  "POST /api/v1/voice/vision": "{request, window, region [x,y,w,h], image data URL, image_size [w,h], elements[]} -> {merge: {window, elements: [{ref: V1.., role, label, frame, source: vision}]}, model, ms} or {merge: null, reason}"
+ },
+ "window_nullable": "window is null when no window is focused"
+}

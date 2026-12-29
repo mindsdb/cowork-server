@@ -1,0 +1,49 @@
+{"id": "tf_01", "kind": "split", "title": "the 22:01 request: the channel read first, then Anton's widget on it", "say": "Hey, can you go to Slack and then there is a channel about acme stats, and tell me everything about the last weekly summary and build me a widget with a chart of what got worse and what went well", "want": ["act", "agent"]}
+{"id": "tf_02", "kind": "split", "say": "summarize this page and make a chart of it", "want": ["think", "agent"]}
+{"id": "tf_03", "kind": "split", "say": "open the release-notes channel in Slack, read the latest post, then plot the bug counts", "want": ["act", "agent"]}
+{"id": "tf_04", "kind": "split", "say": "go to my Notes window, read the grocery list and create a spreadsheet from it", "want": ["act", "agent"]}
+{"id": "tf_05", "kind": "split", "say": "look at the numbers on my screen and turn this into a dashboard", "want": ["think", "agent"]}
+{"id": "tf_06", "kind": "split", "say": "build me a widget of last week's signups", "want": []}
+{"id": "tf_07", "kind": "split", "say": "research CRM pricing and make a comparison table", "want": []}
+{"id": "tf_08", "kind": "split", "say": "go to the design channel and tell me what's new", "want": []}
+{"id": "tf_09", "kind": "operate", "title": "the 22:01 round 0: ask_anton for the whole request becomes the computer part", "say": "Hey, can you go to Slack and then there is a channel about acme stats, and tell me everything about the last weekly summary and build me a widget with a chart of what got worse and what went well", "calls": "ask_anton", "apps": ["Slack"], "want": "operate_computer", "goal_has": "acme stats"}
+{"id": "tf_10", "kind": "operate", "title": "the 22:02 look that couldn't read messages: a read instead", "say": "Yeah, just open the Slack window that we have in the computer, and then go to that channel, and then get that information", "calls": "look_at_screen", "apps": ["Slack"], "want": "operate_computer"}
+{"id": "tf_11", "kind": "operate", "say": "what's the latest message in the general channel", "calls": "look_at_screen", "apps": ["Slack"], "want": "operate_computer"}
+{"id": "tf_12", "kind": "operate", "say": "summarize the thread on my screen", "calls": "ask_anton", "apps": [], "want": "operate_computer"}
+{"id": "tf_13", "kind": "operate", "say": "what color is the button on my screen", "calls": "look_at_screen", "apps": [], "want": "look_at_screen"}
+{"id": "tf_14", "kind": "operate", "say": "research the best CRM tools for a small team", "calls": "ask_anton", "apps": ["Slack"], "want": "ask_anton"}
+{"id": "tf_15", "kind": "operate", "say": "make me a widget with this week's weather", "calls": "ask_anton", "apps": ["Slack"], "want": "ask_anton"}
+{"id": "tf_16", "kind": "operate", "say": "go to the channel I told you about and read me the summary", "calls": "ask_anton", "apps": ["Slack"], "want": "operate_computer"}
+{"id": "tf_17", "kind": "handover", "title": "the computer part came back: Anton gets the widget with the data read", "say": "Hey, can you go to Slack and then there is a channel about acme stats, and tell me everything about the last weekly summary and build me a widget with a chart of what got worse and what went well", "apps": ["Slack"], "result": "Paid units fell 23%; web usage rose 28%.", "want": "ask_anton"}
+{"id": "tf_18", "kind": "told", "title": "the 22:03 'the channel I told you': the place named earlier in the call", "items": ["Hey, can you go to Slack and then there is a channel about acme stats, and tell me everything about the last weekly summary and build me a widget with a chart of what got worse and what went well", "Switch windows so you can see Slack"], "say": "Okay, now go to the channel that I told you that you should be looking at", "want": "acme stats"}
+{"id": "tf_19", "kind": "told", "items": ["Open the Dana Example DM in Slack", "go to the channel called acme weekly"], "say": "go back to the channel I mentioned", "want": "acme weekly"}
+{"id": "tf_20", "kind": "told", "items": ["Daily stats. Acme Daily Stats. Go to that channel"], "say": "open the same channel again", "want": "acme daily stats"}
+{"id": "tf_21", "kind": "operate", "title": "reopening the widget is the app's, never a look", "say": "can you open the widget again", "calls": "look_at_screen", "apps": ["Slack"], "want": "operate_computer"}
+{"id": "tf_22", "kind": "operate", "title": "reopening the widget is the app's, never a look", "say": "show me the chart again", "calls": "show_cowork", "apps": ["Slack"], "want": "operate_computer"}
+{"id": "tf_23", "kind": "operate", "title": "reopening the widget is the app's, never a look", "say": "bring back the widget", "calls": "look_at_screen", "apps": ["Slack"], "want": "operate_computer"}
+{"id": "tf_24", "kind": "split", "title": "'and give me' joins the build part", "say": "open the acme weekly channel in Slack, read the last post and give me a chart of the numbers", "want": ["act", "agent"]}
+{"id": "tf_25", "kind": "split", "title": "'then I want' joins the build part", "say": "go to my Numbers window and read the totals, then I want a dashboard of them", "want": ["act", "agent"]}
+{"id": "tf_26", "kind": "split", "title": "'with a chart of' starts the build part", "say": "summarize the thread on my screen with a chart of who replied most", "want": ["think", "agent"]}
+{"id": "tf_27", "kind": "split", "title": "two sentences", "say": "Look at the sales numbers on my screen. Make me a widget from them", "want": ["think", "agent"]}
+{"id": "tf_28", "kind": "split", "title": "a summary part thinks", "say": "tell me what this page says and then plot the prices", "want": ["think", "agent"]}
+{"id": "tf_29", "kind": "told", "title": "an app heard in passing never counts as the place", "items": ["go to the acme weekly channel in Slack", "I need to take notes about this", "check my mail later"], "say": "go back to that channel", "want": "acme weekly"}
+{"id": "tf_30", "kind": "told", "title": "only a place of that kind", "items": ["open Notes and the design channel"], "say": "open the same channel", "want": "design"}
+{"id": "tf_31", "kind": "operate", "title": "a glance keeps the look", "say": "what colour is the banner on my screen", "calls": "look_at_screen", "apps": ["Slack"], "want": "look_at_screen"}
+{"id": "tf_32", "kind": "operate", "title": "a glance keeps the look", "say": "is there an image in the Slack window", "calls": "look_at_screen", "apps": ["Slack"], "want": "look_at_screen"}
+{"id": "tf_33", "kind": "operate", "title": "a glance keeps the look", "say": "what's on my screen", "calls": "look_at_screen", "apps": [], "want": "look_at_screen"}
+{"id": "tf_34", "kind": "operate", "title": "reading the text is rerouted", "say": "read me the latest messages in the Slack window", "calls": "look_at_screen", "apps": ["Slack"], "want": "operate_computer"}
+{"id": "tf_35", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "move the widget to the desktop", "want": {"op": "move", "to": "here"}}
+{"id": "tf_36", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "close the Acme revenue widget", "want": {"op": "close", "title": "Acme revenue"}}
+{"id": "tf_37", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "open the widget about this quarter's signups again", "want": {"op": "show", "title": "this quarter's signups"}}
+{"id": "tf_38", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "bring back the chart", "want": {"op": "show"}}
+{"id": "tf_39", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "close all the widgets", "want": {"op": "close", "all": true}}
+{"id": "tf_40", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "move that chart to desktop 2", "want": {"op": "move", "to": "desktop", "desktop": 2}}
+{"id": "tf_41", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "put the Acme weekly panel on all desktops", "want": {"op": "move", "title": "Acme weekly", "to": "all"}}
+{"id": "tf_42", "kind": "widget", "title": "a widget on screen is the app's widget tools", "say": "make the Acme revenue chart blue", "want": {"op": "change", "title": "Acme revenue"}}
+{"id": "tf_43", "kind": "widget", "title": "not a widget on screen", "say": "build me a widget of the weekly signups", "want": null}
+{"id": "tf_44", "kind": "widget", "title": "not a widget on screen", "say": "what does the chart say", "want": null}
+{"id": "tf_45", "kind": "widget_control", "title": "a control in a widget on screen is widget_change, never no call", "say": "could you move the slider, the one labeled point at x, to 4 instead of 3", "apps": ["Form Lab", "Chrome"], "want": {"tool": "widget_set", "label": "point at x", "value": "4"}}
+{"id": "tf_46", "kind": "widget_control", "title": "a control in a named app stays the computer's", "say": "move the volume slider in Form Lab to 40", "apps": ["Form Lab", "Chrome"], "want": null}
+{"id": "tf_47", "kind": "widget", "title": "something inside a widget is its content, never closing it", "say": "hide the signups series in the chart", "want": {"op": "change", "change": "hide the signups series in the chart"}}
+{"id": "tf_48", "kind": "widget", "title": "something inside a widget is its content, never closing it", "say": "show only last week on the chart", "want": {"op": "change"}}
+{"id": "tf_49", "kind": "widget", "title": "hiding the widget itself minimizes it, never closes it", "say": "hide the widget", "want": {"op": "minimize"}}

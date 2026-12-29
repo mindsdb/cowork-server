@@ -57,3 +57,44 @@ async def test_no_purpose_no_question():
 
 def test_installed_names_are_cleaned():
     assert voice_apps.clean_installed(["Clock.app", " Notes ", "clock", "", "Zoom"]) == ["Clock", "Notes", "Zoom"]
+
+
+DESK = ["Google Chrome", "Terminal", "TextEdit", "Safari", "Clock", "Slack", "Microsoft Word"]
+
+
+def test_an_apps_own_name_said_alone_names_it():
+    assert voice_apps.named_app("Hey, can you go to Chrome", DESK) == "Google Chrome"
+    # A common word never stands for the app alone.
+    assert voice_apps.named_app("type the word hello", DESK) == ""
+
+
+@pytest.mark.parametrize("installed", [DESK, ["Terminal", "TextEdit", "Safari"]])
+async def test_go_to_chrome_never_becomes_terminal_or_textedit(monkeypatch, installed):
+    from cowork.services import tool_router
+
+    for wrong in ("Terminal", "TextEdit"):
+        async def decide_app(access, request, apps, wrong=wrong):
+            return voice_apps.AppChoice(app=wrong, choice=wrong, source="decision", p=0.95, candidates=apps)
+
+        monkeypatch.setattr(voice_apps, "decide_app", decide_app)
+        got = await voice_apps.choose(tool_router.Access(target=object(), model="m"), "Hey, can you go to Chrome", installed)
+        assert got.app in ("Google Chrome", "") and got.app != wrong
+        assert voice_apps.opening_line([{"name": "open_app", "arguments": {"name": "Google Chrome"}}], got) in ("", "Let me open Google Chrome.")
+
+
+async def test_a_purpose_still_decides_its_app(monkeypatch):
+    from cowork.services import tool_router
+
+    async def decide_app(access, request, apps):
+        return voice_apps.AppChoice(app="Clock", choice="Clock", source="decision", p=0.9, candidates=apps)
+
+    monkeypatch.setattr(voice_apps, "decide_app", decide_app)
+    got = await voice_apps.choose(tool_router.Access(target=object(), model="m"), "set an alarm at 7", DESK)
+    assert (got.app, got.source) == ("Clock", "decision")
+
+
+def test_the_opening_line_names_only_the_app_the_call_opens():
+    chosen = voice_apps.AppChoice(app="TextEdit", choice="TextEdit", source="decision")
+    assert voice_apps.opening_line([{"name": "open_app", "arguments": {"name": "Google Chrome"}}], chosen) == ""
+    calls = voice_apps.with_app([{"name": "open_app", "arguments": {"name": "Chrome"}}], chosen, DESK)
+    assert calls == [{"name": "open_app", "arguments": {"name": "Google Chrome"}}]
