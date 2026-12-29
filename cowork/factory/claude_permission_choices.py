@@ -165,23 +165,12 @@ def _inside(path: str, folder: str | None) -> bool:
         path == posixpath.normpath(folder) or path.startswith(posixpath.normpath(folder).rstrip("/") + "/"))
 
 
-def _names_linear_or_github(tool_name: str) -> bool:
-    """Whether an MCP tool's server is a Linear or GitHub one by its name."""
-    server = tool_name.removeprefix("mcp__").split("__")[0].lower()
-    return "linear" in server or "github" in server
-
-
 def _without_suggestions(payload: PermissionRequest, *, home: str) -> list[OfferedChoice]:
     """The rows that change something when the payload carries no suggestions, all plan mode's. In any other mode an
-    ask rule or a hook forced the prompt. Plan mode's payload doesn't say what forced it, so a Linear or GitHub tool
-    offers none there: both servers mark their reads read-only, which plan mode runs with no ask, so the tool is a
-    write that asks each time."""
-    if payload.permission_mode != "plan":
+    ask rule or a hook forced the prompt. Plan mode asks before each MCP tool its server doesn't mark read-only, and
+    a saved allow doesn't lift that while the agent plans, so an MCP tool offers none there either."""
+    if payload.permission_mode != "plan" or payload.tool_name.startswith("mcp__"):
         return []
-    if payload.tool_name.startswith("mcp__"):
-        if _names_linear_or_github(payload.tool_name):
-            return []
-        return _rules_choices([AllowedRule(tool_name=payload.tool_name)], home=home)
     path = _file_path(payload)
     if path is None:
         return []

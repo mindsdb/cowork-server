@@ -200,6 +200,20 @@ async def test_auto_for_new_work_items_wins_over_the_projects_last_pick_and_manu
     assert [_proposal(factory_home, item["proposal_ask_id"]).go_pick["permission_mode"] for item in items] \
         == [PERMISSION_MODES[mode] for mode in modes]
     assert shown == ["auto", setting]
+    # A pick made while the setting is Auto is for its own work item, so it can't come back once the setting is Manual.
+    assert _remembered(factory_home, body["project_id"]) == (None if setting == "auto" else pick)
+
+
+async def test_a_pick_under_auto_leaves_the_projects_earlier_pick_in_place(
+    api, body, factory_home, work_settings_store,
+):
+    async with api as client:
+        await _start(client, body, work_kind="docs", mode="auto")
+        await put_work_settings(client, new_work_item_mode="auto")
+        await _start(client, body, work_kind="docs", mode="manual")
+        await put_work_settings(client, new_work_item_mode="manual")
+        assert await _starts_in(client, body, project_id=body["project_id"], work_kind="small_fix") == "auto"
+    assert _remembered(factory_home, body["project_id"]) == "auto"
 
 
 async def test_a_start_whose_shown_mode_is_not_the_projects_mode_refuses_and_creates_nothing(api, body, factory_home):

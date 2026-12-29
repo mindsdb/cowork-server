@@ -1563,7 +1563,7 @@ GH_WRITE_COMMANDS = (
     ("run", "cancel"), ("run", "delete"), ("run", "rerun"),
     ("event", "subscription", "create"), ("event", "subscription", "delete"),
     ("stack", "submit"), ("stack", "push"), ("stack", "sync"), ("stack", "merge"), ("stack", "link"),
-    ("stack", "unstack"),
+    ("stack", "unstack"), ("stack", "delete"),
 )
 ASKED_COMMANDS = (
     GIT_PUSH_COMMAND, *(("gh", group) for group in GH_ASK_GROUPS), *(("gh", *words) for words in GH_WRITE_COMMANDS),

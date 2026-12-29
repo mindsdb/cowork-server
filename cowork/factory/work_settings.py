@@ -12,7 +12,8 @@ Auto, whatever its kind's row or its project's last pick says. With Manual, thos
 
 Each is set only from the window: the Work routes (``cowork.factory.work_settings_routes``) and the settings
 routes that write any user setting (``cowork.api.v1.endpoints.settings``) both take the window's proof, so an
-agent that holds the bearer token can turn neither on.
+agent that holds the bearer token can turn neither on. A setting counts only once it is saved: a line in a ``.env``
+file or the environment, which any program of the person's can write, sets neither.
 """
 
 from pydantic import BaseModel, ConfigDict
@@ -41,8 +42,11 @@ def read_work_settings(session: ScopedSession) -> FactoryWorkSettings:
     # Reads these two rows alone, as the branch prefix reads its own, so another setting's secret the key can't
     # open never fails this read.
     service = unit_setting_service(session)
+    rows = {name: service.get_setting(name) for name in (SUGGEST_PICKS_SETTING, NEW_WORK_ITEM_MODE_SETTING)}
+    # With no row saved, ``get_setting`` answers from the environment and the .env files, so the field's own default
+    # stands in.
     stored = UserSettings.model_validate({
-        name: service.get_setting(name).value for name in (SUGGEST_PICKS_SETTING, NEW_WORK_ITEM_MODE_SETTING)
+        name: row.value if row.is_set else UserSettings.model_fields[name].default for name, row in rows.items()
     })
     return FactoryWorkSettings(
         suggest_picks=stored.factory_suggest_picks, new_work_item_mode=stored.factory_new_work_item_mode,

@@ -31,6 +31,23 @@ def test_both_settings_have_their_defaults_with_nothing_stored(client, factory_h
     assert (response.status_code, response.json()) == (200, DEFAULTS)
 
 
+@pytest.mark.parametrize("source", ["env_file", "environment"])
+def test_only_a_saved_setting_counts(client, factory_home, monkeypatch, tmp_path, source):
+    """Any program of the person's can write a .env file, so a line there must not turn Auto on."""
+    lines = {"FACTORY_NEW_WORK_ITEM_MODE": "auto", "FACTORY_SUGGEST_PICKS": "false"}
+    if source == "environment":
+        for name, value in lines.items():
+            monkeypatch.setenv(name, value)
+    else:
+        env_file = tmp_path / "agent.env"
+        env_file.write_text("".join(f"{name}={value}\n" for name, value in lines.items()))
+        monkeypatch.setitem(UserSettings.model_config, "env_file", (str(env_file),))
+    assert UserSettings().factory_new_work_item_mode == "auto"  # The line does reach the settings model.
+    assert client.get(PATH).json() == DEFAULTS
+    saved = {"suggest_picks": True, "new_work_item_mode": "manual"}
+    assert client.put(PATH, headers=WINDOW, json=saved).json() == saved
+
+
 @pytest.mark.parametrize("body", [
     {"suggest_picks": False, "new_work_item_mode": "manual"},
     {"suggest_picks": True, "new_work_item_mode": "auto"},

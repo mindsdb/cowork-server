@@ -85,6 +85,7 @@ from cowork.factory.work_items import (
     patch_work_item_in_transaction,
     start_todo_in_transaction,
 )
+from cowork.factory.work_settings import work_settings_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The agents a window's Start launches from a sidecar proposal: the first
@@ -781,8 +782,10 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                 item = patch_work_item_in_transaction(
                     session=session, owner_user_id=owner, work_item_id=item.id, patch=WorkItemPatch(mode=request.mode),
                 )
-                # The project's next work item starts in this pick.
-                remember_mode(session=session, project_id=request.project_id, mode=request.mode)
+                # The project's next work item starts in this pick, unless the person's mode for new work items is
+                # Auto: a pick is then for its own work item, so the project keeps the one it had.
+                if work_settings_in_transaction(session=session).new_work_item_mode != "auto":
+                    remember_mode(session=session, project_id=request.project_id, mode=request.mode)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             if not request.coordinator_prepares:
                 _record_click(

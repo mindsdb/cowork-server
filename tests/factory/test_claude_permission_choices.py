@@ -159,13 +159,11 @@ def test_plan_mode_offers_no_auto_mode():
     (_request("Edit", {"file_path": "src/a.py", "old_string": "a", "new_string": "b"}, None, mode="plan"), [EDITS]),
     (_request("Write", {"file_path": "/outside/new.txt", "content": "hi"}, None, mode="plan"),
      [PermissionChoice(decision="allow_edits_folder", keeps=["/outside"])]),
-    (_request("mcp__probe__ping_note", {"text": "hello"}, None, mode="plan"),
-     [PermissionChoice(decision="allow_rule", keeps=["mcp__probe__ping_note"])]),
-    # A Linear or GitHub tool that asks in plan mode is a write, and a saved allow changes nothing for it.
+    # Plan mode asks before an MCP tool its server doesn't mark read-only, whatever allow the user saved.
+    (_request("mcp__probe__ping_note", {"text": "hello"}, None, mode="plan"), []),
+    (_request("mcp__tracker__CreateIssue", {"title": "x"}, None, mode="plan"), []),
     (_request("mcp__linear__UpdateDocument", {"id": "x"}, None, mode="plan"), []),
     (_request("mcp__claude_ai_My_GitHub__issue_write", {"title": "x"}, None, mode="plan"), []),
-    (_request("mcp__probe__linear_note", {"text": "x"}, None, mode="plan"),
-     [PermissionChoice(decision="allow_rule", keeps=["mcp__probe__linear_note"])]),
     # An ask rule or a hook forced these, so nothing the user saves would change the next one.
     (_request("Bash", {"command": "git push origin main"}, None), []),
     (_request("mcp__claude_ai_Linear__save_issue", {"title": "x"}, None), []),
