@@ -198,6 +198,12 @@ dependencies = [
     # pattern can hang a match — no timeout needed, unlike `re`/`regex`. Not
     # syntax-compatible with `re`: no backreferences, no lookahead/lookbehind.
     "google-re2>=1.1",
+    # 1.1.20261208 publishes macOS wheels only for macOS 15 and later, and the
+    # desktop app supports macOS 13. Without a wheel, uv builds from source on
+    # machines with no compiler. Remove this line when a newer version ships
+    # macOS 13 wheels again, or when the app's minimum becomes macOS 15. The
+    # weekly floating run of `wheels-available` checks it.
+    "google-re2<1.1.20261208; sys_platform == 'darwin'",
     "python-multipart>=0.0.28",
     "sqlmodel>=0.0.38",
     "tzlocal>=5.0",

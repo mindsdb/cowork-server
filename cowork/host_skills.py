@@ -13,6 +13,7 @@ from cowork.schemas.turn_skills import TurnSkillEntry, TurnSkills
 
 PRODUCT_SKILL = "cowork-product"
 INLINE_PAGES_SKILL = "inline-pages"
+DASHBOARD_SKILL = "build-html-dashboard"
 
 
 @cache
@@ -23,9 +24,9 @@ def _entry(slug: str) -> TurnSkillEntry:
 
 
 def with_host_skills(skills: TurnSkills) -> TurnSkills:
-    """A cloud turn's skills plus Cowork's own: a person's `inline-pages` wins, a person's `cowork-product` never does.
-    Cowork's go first in the block, so an oversized request drops them after every other on-demand skill."""
-    ours = [PRODUCT_SKILL] if INLINE_PAGES_SKILL in skills else [PRODUCT_SKILL, INLINE_PAGES_SKILL]
+    """A cloud turn's skills plus Cowork's own: a person's own page skill wins, a person's `cowork-product` never does.
+    Cowork's go first, so an oversized request drops them last, `inline-pages` before the dashboard skill it needs."""
+    ours = [PRODUCT_SKILL, *(slug for slug in (DASHBOARD_SKILL, INLINE_PAGES_SKILL) if slug not in skills)]
     return {slug: _entry(slug) for slug in ours} | {slug: entry for slug, entry in skills.items() if slug != PRODUCT_SKILL}
 
 

@@ -853,13 +853,14 @@ def _published_revision(folder: Path, metadata: ArtifactMetadata, rel_path: str 
     viewer's "Review changes": None when unpublished or unknown. Never raises,
     so the workspace still loads without it."""
     from cowork.services.artifact_revisions import published_revision
-    from cowork.services.artifacts import load_published_map
+    from cowork.services.artifacts import _rel_in_folder, load_published_map, published_page
 
     try:
-        primary = _artifact_primary(folder, metadata)
-        if primary is None:
+        primary_rel = _rel_in_folder(folder, _artifact_primary(folder, metadata))
+        page = published_page(folder, primary_rel, artifact_type=metadata.type)
+        if page is None:
             return None
-        entry = load_published_map(folder).get(primary.name)
+        entry = load_published_map(page.parent).get(page.name)
         return published_revision(folder, entry, rel_path)
     except Exception:
         logger.debug("Could not tell which revision is published", exc_info=True)
@@ -1460,26 +1461,32 @@ def _refuse_widget(metadata: ArtifactMetadata | None) -> None:
 def _artifact_primary(folder: Path, metadata: ArtifactMetadata | None):
     from cowork.services.artifacts import _pick_primary, _user_files
 
-    return _pick_primary(folder, _user_files(folder), primary_hint=metadata.primary if metadata is not None else None)
+    hint = metadata.primary if metadata is not None else None
+    # A recorded primary that resolves needs no walk of the artifact tree.
+    return _pick_primary(folder, [], primary_hint=hint) or _pick_primary(folder, _user_files(folder))
 
 
 def _access_state(folder: Path, metadata: ArtifactMetadata) -> ArtifactAccessView:
-    """The access state of the folder's primary file, in one file store hop;
-    404 when the folder has no publishable file."""
+    """The access state of the page the folder is published as, in one file
+    store hop; 404 when the folder has no publishable file."""
     from cowork.services.artifacts import published_access_view
+    from cowork.services.publish import _resolve_publish_target
 
-    primary = _artifact_primary(folder, metadata)
-    if primary is None:
+    if _artifact_primary(folder, metadata) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="This artifact has no publishable file.",
         )
-    return published_access_view(folder, primary)
+    # Read under the key a publish writes: a doc's is its page, not its primary.
+    _target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
+        folder, container_dirs=[folder.parent]
+    )
+    return published_access_view(published_dir, published_dir / published_key)
 
 
 class _AccessRead(NamedTuple):
     """What artifact_access reads from the file store in its one hop: the
-    primary file's access state, and in MindsHub mode the keys the artifact's
+    published page's access state, and in MindsHub mode the keys the artifact's
     rule is read under, which only MindsHub then answers."""
 
     state: ArtifactAccessView
@@ -2699,14 +2706,7 @@ def _draft_link_file_parts(folder: Path, metadata: ArtifactMetadata) -> tuple[st
     Blocking (path resolution on the file store), so the endpoint runs it in
     the lookup's file store thread.
     """
-    from cowork.services.artifacts import _pick_primary
-
-    hint = metadata.primary
-    # A recorded primary that resolves needs no walk of the artifact tree.
-    primary = _pick_primary(folder, [], primary_hint=hint) if hint else None
-    if primary is None:
-        primary = _artifact_primary(folder, metadata)
-    return _draft_file_parts(_primary_rel_path(folder, primary), metadata)
+    return _draft_file_parts(_primary_rel_path(folder, _artifact_primary(folder, metadata)), metadata)
 
 
 class _DraftLinkBody(BaseModel):

@@ -268,6 +268,26 @@ def test_the_byte_budget_keeps_the_head_and_the_published_revision(docx_artifact
     assert [r["id"] for r in list_revisions(folder)] == [head["id"], first["id"]]
 
 
+def test_the_byte_budget_keeps_the_published_revision_of_a_nested_page(html_artifact, monkeypatch):
+    folder, _metadata, _id = html_artifact
+    page = folder / "dist" / "index.html"
+    page.parent.mkdir()
+    (folder / "index.html").replace(page)
+    meta = json.loads((folder / "metadata.json").read_text())
+    (folder / "metadata.json").write_text(json.dumps({**meta, "primary": "dist/index.html"}))
+    artifact_id, metadata = ensure_full_id(folder)
+    live = current_source(folder, metadata, artifact_id)["revision"]
+    (page.parent / ".published.json").write_text(json.dumps({
+        "index.html": {"report_id": "r-1", "url": "https://x", "published_revision_id": live["id"]},
+    }), encoding="utf-8")
+    monkeypatch.setattr(revision_service, "MAX_REVISION_BYTES", 1)
+    for body in ("<h1>Two</h1>", "<h1>Three</h1>"):
+        page.write_text(body, encoding="utf-8")
+        head = current_source(folder, metadata, artifact_id)["revision"]
+
+    assert [r["id"] for r in list_revisions(folder)] == [head["id"], live["id"]]
+
+
 def test_the_byte_budget_keeps_revisions_an_open_repair_names(html_artifact, monkeypatch):
     folder, metadata, artifact_id = html_artifact
     base = current_source(folder, metadata, artifact_id)["revision"]

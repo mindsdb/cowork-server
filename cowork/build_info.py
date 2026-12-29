@@ -102,15 +102,8 @@ def surface() -> str | None:
     baseline web is measured against) and the enterprise container.
     """
     try:
-        # anton owns the canonical vocabulary. VALID_SURFACES (anton's half of
-        # ENG-1459) predates the anton.core.artifacts.internal_files constants
-        # the server imports at startup, so every anton this server can start
-        # with has it, and the fallback serves only an anton too old to start
-        # this server.
-        try:
-            from anton.core.llm.tracing import VALID_SURFACES
-        except ImportError:
-            VALID_SURFACES = frozenset({"desktop", "web", "cli"})
+        # anton owns the canonical vocabulary.
+        from anton.core.llm.tracing import VALID_SURFACES
 
         from cowork.common.settings.app_settings import get_app_settings
 

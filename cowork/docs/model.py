@@ -23,6 +23,7 @@ import string
 from datetime import date
 from typing import Any
 
+from . import applied
 from .theme import ThemeError, validate_theme
 
 logger = logging.getLogger(__name__)
@@ -524,6 +525,9 @@ def normalize_doc(raw: dict[str, Any]) -> dict[str, Any]:
             doc["theme"] = validate_theme(raw["theme"])
         except ThemeError as err:
             logger.debug("dropped a doc's invalid theme: %s", err)
+    held = applied.clean(raw.get(applied.FIELD))
+    if held is not None:
+        doc[applied.FIELD] = held
     tabs = raw.get("tabs") or []
     if not isinstance(tabs, list):
         raise DocError("bad_doc", "the doc's tabs are a list.")
