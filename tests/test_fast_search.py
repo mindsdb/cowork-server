@@ -406,6 +406,7 @@ async def test_settling_a_running_search_shows_the_step_then_the_sources():
     assert _names(buffer) == ["response.in_progress"]
     step = _payload(buffer.frames[0])
     assert (step["thought_role"], step["phase"], step["content"]) == ("thought.progress", "web_search", "Searching the web")
+    assert step["query"] == "q"
     release.set()
     web = await settle
 
@@ -781,6 +782,8 @@ def test_the_agent_reads_the_results_ahead_of_the_message_and_they_are_never_its
     assert blocks[0]["text"].startswith('<web-search-results query="when was the airplane invented"')
     assert "[1] The Wright Brothers — https://www.airandspace.si.edu/wright" in blocks[0]["text"]
     assert blocks[0]["text"].endswith("</web-search-results>")
+    # The app shows [n] chips only on direct answers: the agent is told not to write them.
+    assert "don't cite them with bracketed numbers" in blocks[0]["text"]
     assert _typed_text(blocks) == "when was the airplane invented"
     # A remote pod reads both, as separate paragraphs.
     assert _pod_input_text(blocks) == blocks[0]["text"] + "\n\nwhen was the airplane invented"

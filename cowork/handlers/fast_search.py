@@ -356,8 +356,9 @@ def sources_event(
     }
 
 
-def searching_step() -> dict:
-    """The progress step shown while a turn waits for its search."""
+def searching_step(query: str) -> dict:
+    """The progress step shown while a turn waits for its search, with the
+    query it is searching for."""
     from cowork.common.event_clock import event_at_ms
     from cowork.schemas.responses import Role
 
@@ -368,6 +369,7 @@ def searching_step() -> dict:
         "phase": SEARCH_PHASE,
         "message": "",
         "tool_use_id": "",
+        "query": query,
         "at_ms": event_at_ms(),
     }
 
@@ -391,11 +393,19 @@ def prompt_sources(found: WebSearch) -> str:
     return "\n".join(_source_lines(found))
 
 
-def context_block(found: WebSearch) -> str:
+_AGENT_NOTE = (
+    "A web search already made for the message below. Use these results rather than "
+    "searching again for the same thing, and don't cite them with bracketed numbers."
+)
+
+
+def context_block(found: WebSearch, *, note: str = "") -> str:
     """The results as a turn context block: the agent's input carries it
-    ahead of the person's message, and the saved search's result is it."""
+    ahead of the person's message (with `note`), and the saved search's
+    result is it."""
     return (
         f'<{RESULTS_TAG} query="{escape(found.query)}" searched_at="{found.searched_at}">\n'
+        + (f"{note}\n" if note else "")
         + "\n".join(_source_lines(found))
         + f"\n</{RESULTS_TAG}>"
     )
@@ -448,7 +458,10 @@ class WebHandoff:
         return tool_rows(self.search)
 
     def block(self) -> dict:
-        return {"type": "text", "text": context_block(self.search)}
+        """The agent's context block: the results, and how to use them. The
+        app shows [n] citation chips only on a direct answer, so the agent
+        is told not to write them."""
+        return {"type": "text", "text": context_block(self.search, note=_AGENT_NOTE)}
 
 
 # ` [3]` after a fact. Only the numbers the sources have: anything else is the

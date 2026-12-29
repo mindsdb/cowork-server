@@ -246,7 +246,7 @@ def project_instructions_line(project_path: str | Path) -> str:
     path = Path(project_path) / ".anton" / "anton.md"
     try:
         # Non-blocking, so a FIFO planted under the name can't stall the read.
-        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        fd = open_fd(path, os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
     except OSError:
         return ""
     try:

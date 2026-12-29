@@ -2398,7 +2398,7 @@ class ResponsesHandler:
         started = time.monotonic()
         waited = not pending.done()
         if waited and buffer is not None and citations:
-            await buffer.append("sse", {"sse": sse_frame("response.in_progress", fast_search.searching_step())})
+            await buffer.append("sse", {"sse": sse_frame("response.in_progress", fast_search.searching_step(pending.query))})
         found = await pending.result()
         # warning, not info: deployments log at WARNING, and this line is how
         # the search's speed and use are measured. Fields, not template values.
@@ -4057,7 +4057,7 @@ class ResponsesHandler:
                 # The search's rows are whole pairs, so they are kept on any ending.
                 tool_rows=(
                     *_web_rows(web, "".join(collected_text), turn_rows if clean else ()),
-                    *(turn_rows if clean else ()),
+                    *(tuple(turn_rows) if clean else ()),
                 ),
                 harness=harness_id,
             )
