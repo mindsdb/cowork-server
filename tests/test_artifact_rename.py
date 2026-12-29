@@ -184,6 +184,20 @@ async def _wait_until(check):
     return False
 
 
+def test_sync_of_a_primary_in_a_subfolder_uses_the_artifacts_own_key(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path, name="Usage")
+    meta = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+    (folder / "metadata.json").write_text(json.dumps({**meta, "primary": "site/index.html"}), encoding="utf-8")
+    (folder / "site").mkdir()
+    (folder / "site" / "index.html").write_text("<html></html>", encoding="utf-8")
+    _publish_entry(folder / "site")
+    calls = _fake_set_title(monkeypatch)
+
+    assert _sync(folder, base) == "updated"
+
+    assert calls[0]["artifact_key"] == "artifact/1883d952-1883-d952-1883-d9521883d952"
+
+
 def test_sync_sets_the_title_with_the_artifacts_own_key(tmp_path, monkeypatch):
     folder, base = _artifact(tmp_path, name="  November\n usage ")
     _publish_entry(folder)
