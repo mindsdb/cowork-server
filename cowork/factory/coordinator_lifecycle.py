@@ -577,9 +577,12 @@ def observe_event(*, session: Session, event: FactoryEventRow) -> None:
         # A new conversation can abandon the wrap-up, and a terminal turn can resume the reviewed incumbent.
         abandoned = (ask.kind == "coordinator_replace" and ask.sent_at is not None and ask.decision != "replace_on_start"
                      and state != "stopped" and not record.projection.get("stop_attempt"))
-        if abandoned and event.kind == "session.launching" and event.data.get("relaunch") == "restore":
-            # A quit cut the wrap-up off. The restored coordinator gets the same request once it can take one, as a
-            # stale Start's incumbent does, so the user's Replace still starts its successor.
+        # A quit cuts the wrap-up off: desktop main's quitting exit records the launcher's interrupt, and an exit
+        # that beat it shows as the restore's relaunch. The restored coordinator gets the same request once it can
+        # take one, as a stale Start's incumbent does, so the user's Replace still starts its successor.
+        quit_cut = (event.kind == "interrupted" and event.source == "launcher"
+                    or event.kind == "session.launching" and event.data.get("relaunch") == "restore")
+        if abandoned and quit_cut:
             ask.decision = "replace_on_start"
             session.add(ask)
             return
