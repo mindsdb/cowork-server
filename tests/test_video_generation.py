@@ -545,6 +545,21 @@ def test_no_ffmpeg_is_a_clear_refusal(monkeypatch):
     assert exc.value.status_code == 501
 
 
+def test_ffmpeg_never_runs_on_a_multi_tenant_server(monkeypatch, ffmpeg):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+    get_app_settings.cache_clear()
+    try:
+        for cut in (lambda: vg.cut_frame(b"video", at=1), lambda: vg.cut_range(b"video", start=0, end=5, ratio="1:1")):
+            with pytest.raises(vg.VideoRequestRefused) as exc:
+                cut()
+            assert exc.value.status_code == 501
+        with pytest.raises(vg.VideoRequestRefused):
+            vg._run_ffmpeg(["ffmpeg"])
+        assert ffmpeg == []
+    finally:
+        get_app_settings.cache_clear()
+
+
 def test_a_failed_cut_is_a_422(monkeypatch):
     def fail(args, **kw):
         raise subprocess.CalledProcessError(1, args, stderr=b"no frame")

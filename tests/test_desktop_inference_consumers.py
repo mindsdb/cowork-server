@@ -159,5 +159,6 @@ async def test_recommended_models_reads_both_catalogs_from_the_launch_origin(des
         f"{desktop}/v1/models/",
         f"{desktop}/v1/models/?kind=image",
         f"{desktop}/v1/models/?kind=router",
+        f"{desktop}/v1/models/?kind=video",
     ]
     assert all(request.headers["authorization"] == f"Bearer {ACCOUNT}" for request in requests)

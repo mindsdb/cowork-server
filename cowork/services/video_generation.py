@@ -18,7 +18,9 @@ Media the person owns can be references: a file of an artifact they may
 review (which is where the scratchpad's clips land), an uploaded file, a
 frame of a video artifact, or a range of one. A frame or range is cut with
 ffmpeg, a range to 24 fps at the clip's output size, as Muse Video 2 requires.
-Every reference reaches inference as a ``data:`` URL.
+Every reference reaches inference as a ``data:`` URL. ffmpeg runs on the
+desktop only: on a multi-tenant server a frame or range is refused (send the
+whole video), since artifact files there are untrusted input.
 """
 from __future__ import annotations
 
@@ -214,7 +216,23 @@ def check_references(references: list[Reference]) -> None:
         )
 
 
+def _org_mode() -> bool:
+    """True when this deployment is multi-tenant (comments_proxy._org_mode's check)."""
+    from cowork.common.settings.app_settings import get_app_settings
+
+    return get_app_settings().tenancy_mode == "org"
+
+
+#: Why a frame or range isn't cut on a multi-tenant server.
+CUT_ON_DESKTOP_ONLY = "Frames and ranges of a video are cut in the desktop app; send the whole video as the reference here."
+
+
 def ffmpeg_path() -> str:
+    """ffmpeg, on the desktop only. Artifact files on a multi-tenant server
+    come from shared storage any org's agent writes, and ffmpeg parses them,
+    so it never runs there (tests/test_no_subprocess_static.py)."""
+    if _org_mode():
+        raise VideoRequestRefused(CUT_ON_DESKTOP_ONLY, status_code=501)
     found = shutil.which("ffmpeg")
     if not found:
         raise VideoRequestRefused("Cutting frames and ranges needs ffmpeg, which this server doesn't have.", status_code=501)
@@ -222,6 +240,8 @@ def ffmpeg_path() -> str:
 
 
 def _run_ffmpeg(args: list[str]) -> None:
+    if _org_mode():
+        raise VideoRequestRefused(CUT_ON_DESKTOP_ONLY, status_code=501)
     try:
         subprocess.run(
             args, check=True, timeout=FFMPEG_TIMEOUT_S,
