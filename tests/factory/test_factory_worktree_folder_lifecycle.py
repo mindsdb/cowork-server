@@ -30,6 +30,14 @@ _SIGHTINGS: list[str] = []
 _WATCHED: list[Path] = []
 
 
+def _note(line: str) -> None:
+    import sys
+
+    _SIGHTINGS.append(line)
+    # The CI log shows this even when every test passes.
+    print(f"diagnostic-git-watch {os.getpid()}: {line}", file=sys.__stderr__, flush=True)
+
+
 def _watch_ancestors() -> None:
     """Diagnostic only: note each time a .git appears in a folder above this worker's temp root."""
     import time
@@ -54,10 +62,10 @@ def _watch_ancestors() -> None:
                     config = (entry / "config").read_text()[:400] if entry.is_dir() else ""
                 except OSError:
                     pass
-                _SIGHTINGS.append(f"{time.time():.3f} {entry} inside={inside} config={config!r} beside={beside}")
+                _note(f"{time.time():.3f} {entry} inside={inside} config={config!r} beside={beside}")
             elif not present and entry in seen:
                 seen.discard(entry)
-                _SIGHTINGS.append(f"{time.time():.3f} {entry} gone")
+                _note(f"{time.time():.3f} {entry} gone")
         time.sleep(0.005)
 
 
