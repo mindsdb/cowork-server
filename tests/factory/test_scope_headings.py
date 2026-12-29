@@ -184,7 +184,7 @@ def test_an_archived_page_holds_the_new_headings_when_it_is_restored(pages):
 
 
 def test_a_note_on_an_older_passage_reaches_its_writer(pages):
-    item = pages.older(finding="Passed.", draft="Keep both columns.")
+    item = pages.older(finding="Passed.\n\n## Scope\n\nThe page's own.", draft="Keep both columns.")
     pages.start()
     pages.report(item, "build", "## Findings\n\n### Build\n\nPassed.\n")
     head = pages.read(item)
@@ -199,6 +199,7 @@ def test_a_note_on_an_older_passage_reaches_its_writer(pages):
     assert writer("### Scope") == "start_work"
     assert writer("### Build") == "build"
     assert writer("## Scope", "Keep both columns.", mark="> ") == "start_work"
+    assert writer("## Scope notes", "The page's own.") == "start_work"
 
 
 @pytest.mark.parametrize("before, after", [

@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from itertools import pairwise
 from uuid import UUID, uuid5
 
 from markdown_it import MarkdownIt
@@ -74,7 +75,13 @@ def _passage_sections(body: bytes) -> dict[tuple[str, str], tuple[str, dict[int,
     section = stage = ""
     blocks: dict[tuple[str, str], list[tuple[int, str]]] = {}
     heading = None
-    for token in _READER.parse(body.decode("utf-8", "replace")):
+    tokens = _READER.parse(body.decode("utf-8", "replace"))
+    # Only a version from before the rename holds Signed plan, and there a Scope section is the page's own.
+    renamed = {"Signed plan": "Scope", "Scope": "Scope notes"} if any(
+        opening.type == "heading_open" and opening.tag in ("h1", "h2") and inline.content.strip() == "Signed plan"
+        for opening, inline in pairwise(tokens)
+    ) else {}
+    for token in tokens:
         if token.type == "heading_open":
             heading = token.tag
             continue
@@ -89,7 +96,7 @@ def _passage_sections(body: bytes) -> dict[tuple[str, str], tuple[str, dict[int,
             continue
         text = " ".join(text.split())
         if heading in ("h1", "h2"):
-            section, stage = "Scope" if text == "Signed plan" else text, ""
+            section, stage = renamed.get(text, text), ""
         elif heading == "h3":
             stage = "Scope" if text == "Plan" and f"## {section}" in STAGE_SECTIONS else text
         heading = None
