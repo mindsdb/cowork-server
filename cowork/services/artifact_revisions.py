@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from anton.core.artifacts.internal_files import INLINE_STATE_MAX_BYTES
 from pydantic import ValidationError
 
 from cowork.common.logger import log_context
@@ -94,10 +95,6 @@ INLINE_SNAPSHOT_FILE = "snapshot.json"
 # one re-publishes nothing.
 INLINE_PAGE_FILES = frozenset({INLINE_STATE_FILE, INLINE_SNAPSHOT_FILE})
 INLINE_STATE_TYPE = "html-app"
-try:  # anton's own limit, where the installed anton has it
-    from anton.core.artifacts.internal_files import INLINE_STATE_MAX_BYTES
-except ImportError:  # pragma: no cover - an anton from before ENG-4684
-    INLINE_STATE_MAX_BYTES = 32 * 1024
 MAX_SOURCE_BYTES = 2_000_000
 # Documents (ENG-4687): the binary kinds of file_page.PUBLISHABLE_FILE_SUFFIXES.
 # A document primary is journalled like an editable source, so it gets
