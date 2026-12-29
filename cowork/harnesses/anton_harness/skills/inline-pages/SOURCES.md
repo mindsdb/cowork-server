@@ -18,5 +18,5 @@ NO NETWORK is a rule for the page, stricter than what the preview blocks: the
 draft host (`cowork/draft_host/app.py`) allows some data hosts.
 
 anton shows the skill only where the host sets `inline_visuals`, by its name, so
-the name must stay `inline-pages`. It builds on anton's `build-html-dashboard`
+the name must stay `inline-pages`. It builds on `build-html-dashboard`
 and names its view helper (`defineView`, `runView`).

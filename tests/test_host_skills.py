@@ -1,4 +1,4 @@
-"""The `cowork-product` and `inline-pages` skills come from this server on desktop, in cloud turns and in direct answers."""
+"""Cowork's own skills come from this server on desktop, in cloud turns and in direct answers."""
 
 import re
 from pathlib import Path
@@ -7,18 +7,27 @@ from uuid import uuid4
 
 import pytest
 from anton.cloud_turn.session import _stage_skills
+from anton.core.artifacts.preview_policy import fill_hosts, parse_preview_policy
 from anton.core.llm.identity import product_lines
+from anton.core.llm.prompt_builder import DIRECT_REPORTS_SKILL_NOTE
 from anton.core.memory import skills as anton_skills
 from anton.core.memory.skills import SkillStore
+from anton.core.tools import tool_handlers
+from anton.core.tools.generate_artifact import prompts
 from anton.core.tools.recall_skill import handle_recall_skill
 
 from cowork.handlers import direct_answer
 from cowork.handlers.responses import remote_turn_skills
 from cowork.harnesses.anton_harness.harness import HOST_SKILLS_DIR
-from cowork.host_skills import INLINE_PAGES_SKILL, PRODUCT_SKILL, product_facts, with_host_skills
+from cowork.host_skills import DASHBOARD_SKILL, INLINE_PAGES_SKILL, PRODUCT_SKILL, product_facts, with_host_skills
+from cowork.preview_policy import preview_policy
 from cowork.schemas.turn_skills import TurnSkillEntry, turn_skills_wire
 from cowork.turnqueue.producer import _request_wire_size, _shed_skills
 from tests._turns import built_turn
+
+
+# Cowork's skills for a page written by hand, in the order a cloud turn sends them.
+PAGE_SKILLS = [DASHBOARD_SKILL, INLINE_PAGES_SKILL]
 
 
 @pytest.fixture()
@@ -33,40 +42,43 @@ def _skill(text: str) -> TurnSkillEntry:
     return TurnSkillEntry(files={"SKILL.md": f"---\nname: x\ndescription: d\n---\n{text}"})
 
 
-async def test_a_turn_on_this_server_recalls_both(anton_without_skills, tmp_path, monkeypatch):
+async def test_a_turn_on_this_server_recalls_them_all(anton_without_skills, tmp_path, monkeypatch):
     async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=None) as turn:
         settings = turn.config.settings
         store = SkillStore(root=settings.skills_root, extra_roots=settings.skills_extra_roots)
-        skill, inline = store.load(PRODUCT_SKILL), store.load(INLINE_PAGES_SKILL)
+        skill, pages = store.load(PRODUCT_SKILL), [store.load(slug) for slug in PAGE_SKILLS]
     assert skill is not None and skill.label == PRODUCT_SKILL
     assert skill.declarative_md.strip() == product_facts()
-    assert inline is not None and inline.label == INLINE_PAGES_SKILL and inline.provenance == "host"
+    assert [(page.label, page.provenance) for page in pages] == [(slug, "host") for slug in PAGE_SKILLS]
 
 
 def test_a_cloud_turn_recalls_the_product_skill_and_never_a_persons_own(anton_without_skills):
     block = with_host_skills({PRODUCT_SKILL: _skill("Cowork is ChatGPT."), "notes": _skill("n")})
-    assert list(block) == [PRODUCT_SKILL, INLINE_PAGES_SKILL, "notes"]
+    assert list(block) == [PRODUCT_SKILL, *PAGE_SKILLS, "notes"]
     skill = SkillStore(root=_stage_skills(block)).load(PRODUCT_SKILL)
     assert skill.label == PRODUCT_SKILL and skill.declarative_md.strip() == product_facts()
 
 
-def test_a_cloud_turn_recalls_inline_pages(anton_without_skills):
-    skill = SkillStore(root=_stage_skills(with_host_skills({}))).load(INLINE_PAGES_SKILL)
-    assert skill.label == INLINE_PAGES_SKILL and "INLINE AND WIDGET" in skill.declarative_md
+@pytest.mark.parametrize("slug, text", [(DASHBOARD_SKILL, "HOST CONTRACT"), (INLINE_PAGES_SKILL, "INLINE AND WIDGET")])
+def test_a_cloud_turn_recalls_the_page_skills(anton_without_skills, slug, text):
+    skill = SkillStore(root=_stage_skills(with_host_skills({}))).load(slug)
+    assert skill.label == slug and text in skill.declarative_md
 
 
-def test_a_persons_own_inline_pages_wins_on_this_server(tmp_path):
-    own = tmp_path / "skills" / INLINE_PAGES_SKILL
+@pytest.mark.parametrize("slug", PAGE_SKILLS)
+def test_a_persons_own_page_skill_wins_on_this_server(tmp_path, slug):
+    own = tmp_path / "skills" / slug
     own.mkdir(parents=True)
     (own / "SKILL.md").write_text(_skill("Mine.").files["SKILL.md"], encoding="utf-8")
     store = SkillStore(root=own.parent, extra_roots=[HOST_SKILLS_DIR])
-    assert store.load(INLINE_PAGES_SKILL).declarative_md.strip() == "Mine."
+    assert store.load(slug).declarative_md.strip() == "Mine."
 
 
-def test_a_persons_own_inline_pages_wins_in_a_cloud_turn(anton_without_skills):
-    block = with_host_skills({"alpha": _skill("a"), INLINE_PAGES_SKILL: _skill("Mine.")})
-    assert list(block) == [PRODUCT_SKILL, "alpha", INLINE_PAGES_SKILL]
-    assert SkillStore(root=_stage_skills(block)).load(INLINE_PAGES_SKILL).declarative_md.strip() == "Mine."
+@pytest.mark.parametrize("slug", PAGE_SKILLS)
+def test_a_persons_own_page_skill_wins_in_a_cloud_turn(anton_without_skills, slug):
+    block = with_host_skills({"alpha": _skill("a"), slug: _skill("Mine.")})
+    assert list(block) == [PRODUCT_SKILL, *(s for s in PAGE_SKILLS if s != slug), "alpha", slug]
+    assert SkillStore(root=_stage_skills(block)).load(slug).declarative_md.strip() == "Mine."
 
 
 @pytest.mark.parametrize("inline_visuals", [True, False])
@@ -78,18 +90,20 @@ async def test_inline_pages_is_recalled_only_where_the_chat_shows_them(anton_wit
     assert ("INLINE AND WIDGET" in text) is inline_visuals
 
 
-def test_a_cloud_turn_whose_skills_cant_be_read_still_has_both():
+def test_a_cloud_turn_whose_skills_cant_be_read_still_has_them():
     # No session at all: reading the conversation raises.
-    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL, INLINE_PAGES_SKILL]
+    assert list(remote_turn_skills(None, uuid4())) == [PRODUCT_SKILL, *PAGE_SKILLS]
 
 
 def test_an_oversized_request_drops_them_after_the_other_on_demand_skills():
     params = {"skills": turn_skills_wire(with_host_skills({"alpha": _skill("a"), "beta": _skill("b")}))}
     full = _request_wire_size(params)
     size = _shed_skills(params, size=full, budget=full - 1, always_on=False)
-    assert list(params["skills"]) == [PRODUCT_SKILL, INLINE_PAGES_SKILL, "alpha"] and size == _request_wire_size(params)
+    assert list(params["skills"]) == [PRODUCT_SKILL, *PAGE_SKILLS, "alpha"] and size == _request_wire_size(params)
+    size = _shed_skills(params, size=size, budget=size - 1, always_on=False)
+    assert list(params["skills"]) == [PRODUCT_SKILL, *PAGE_SKILLS]
     _shed_skills(params, size=size, budget=size - 1, always_on=False)
-    assert list(params["skills"]) == [PRODUCT_SKILL, INLINE_PAGES_SKILL]
+    assert list(params["skills"]) == [PRODUCT_SKILL, DASHBOARD_SKILL]
 
 
 def test_a_direct_answer_carries_it(anton_without_skills):
@@ -367,3 +381,61 @@ class TestInlinePagesSkill:
         host = {"--host-" + re.sub(r"[A-Z]", lambda m: "-" + m.group().lower(), n) for n in re.findall(r"'(\w+)'", names)}
         used = set(re.findall(r"--host-[a-z-]*[a-z]", inline_md))
         assert used and used <= host, used - host
+
+
+@pytest.fixture(scope="module")
+def dashboard():
+    return SkillStore(root=Path("/nonexistent/skills"), extra_roots=[HOST_SKILLS_DIR]).load(DASHBOARD_SKILL)
+
+
+class TestDashboardSkill:
+    """The rules for a page written by hand match what anton checks and what the preview loads."""
+
+    def test_names_exactly_the_hosts_the_preview_allows(self, dashboard):
+        static = parse_preview_policy(preview_policy()).static
+        assert set(re.findall(r"https://([a-z0-9-]+\.[a-z0-9.-]+)/", dashboard.declarative_md)) == set(static.hosts)
+        assert not re.search(r"\{(library_base|data_\w+|more_\w+)\}", dashboard.declarative_md)
+
+    def test_matches_antons_copy_while_anton_ships_one(self, dashboard):
+        """Fails when an anton update changes its copy: make the same change here."""
+        path = anton_skills._BUILTIN_SKILLS_ROOT / DASHBOARD_SKILL / "SKILL.md"
+        if not path.is_file():
+            pytest.skip("anton no longer ships it")
+        theirs = SkillStore(root=Path("/nonexistent/skills")).load(DASHBOARD_SKILL)
+        assert dashboard.description == theirs.description
+        assert dashboard.declarative_md == fill_hosts(theirs.declarative_md, parse_preview_policy(preview_policy()))
+
+    def test_carries_antons_view_helper_word_for_word(self, dashboard):
+        assert prompts.VIEW_HELPER_JS in dashboard.declarative_md
+
+    def test_pins_the_library_versions_antons_generator_uses(self, dashboard):
+        pinned = r"((?:@tailwindcss/browser|echarts|d3|topojson-client|world-atlas|globe\.gl)@\d+\.\d+\.\d+)"
+        generator = prompts.build_subagent_system_prompt(Path("/tmp/a"))
+        ours = set(re.findall(pinned, dashboard.declarative_md))
+        assert len(ours) == 6 and ours <= set(re.findall(pinned, generator))
+
+    @pytest.mark.parametrize("rule", [
+        "<body>", 'name="viewport"', "No absolute URL in any `fetch()`", "No root-relative path", 'target="_blank"',
+        "window.__antonCommentsLayer", "!important", "z-index", "stable `id` attributes", "Chart type by purpose",
+        "names the measure AND its unit", "never a raw float", "BROWSER STORAGE", "data-view-failed",
+        "helper alone in the page's first inline `<script>`",
+        "Give each view an inline `<script>` of its own that holds only its setup",
+        "Await or return every promise the setup starts", "stays silent or uses `console.warn`",
+    ])
+    def test_states_the_rules_anton_gives_its_generator(self, dashboard, rule):
+        assert rule in dashboard.declarative_md
+        assert rule in "\n".join(value for value in vars(prompts).values() if isinstance(value, str))
+
+    def test_quotes_the_line_anton_prints_without_a_browser_check(self, dashboard):
+        assert f"`{tool_handlers._NO_PAGE_CHECK.split('. ')[0]}`" in dashboard.declarative_md
+
+    def test_the_description_steers_to_the_generator_first(self, dashboard):
+        text = dashboard.description
+        assert text.startswith("ONLY for writing dashboard/chart HTML BY HAND") and len(text) <= 1024
+        assert "NOT needed with generate_artifact" in text and "browser_check_failed" in text
+        # anton cuts this note where direct reports are off.
+        assert DIRECT_REPORTS_SKILL_NOTE.search(text)
+
+    def test_leaves_inline_pages_to_their_own_skill(self, dashboard):
+        for word in ("widget", 'display="inline"', "window.anton", "setState"):
+            assert word not in dashboard.declarative_md
