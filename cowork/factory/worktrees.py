@@ -76,11 +76,12 @@ from cowork.factory.work_item_contracts import (
     CODE_FIRST_AGENTS, NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItem, WorkItemRepository, WorkKind,
 )
 from cowork.factory.work_item_repositories import (
+    NoRepositorySelected,
     WorkItemProjectNotFound,
     WorkItemRepositoryError,
     in_place_folder,
     local_project_in_transaction,
-    resolve_work_item_repositories,
+    only_repository,
     runs_as_folder,
 )
 from cowork.factory.work_items import WorkItemNotFound, get_work_item, retired_branch_tips
@@ -372,12 +373,21 @@ class _FactoryGit(GitRunner):
         return result
 
 
-def git_failure(result: CompletedProcess[str]) -> str:
-    """Git's words for a failed command, capped at 4,000 characters."""
+#: The most characters of Git's words for a failed command that a refusal shows.
+GIT_FAILURE_MAX_CHARS = 4_000
+
+
+def git_words(result: CompletedProcess[str]) -> str:
+    """Git's words for a failed command, whole, for a caller that removes text from them before it caps them."""
     text = (result.stderr or result.stdout or "").strip()
     if all(line.startswith("Preparing worktree") for line in text.splitlines()):
         return f"{text}\nGit exited with status {result.returncode}".strip()
-    return text[:4_000]
+    return text
+
+
+def git_failure(result: CompletedProcess[str]) -> str:
+    """Git's words for a failed command, capped at ``GIT_FAILURE_MAX_CHARS``."""
+    return git_words(result)[:GIT_FAILURE_MAX_CHARS]
 
 
 _managers: dict[Path, WorkspaceManager] = {}
@@ -1199,9 +1209,9 @@ class AgentFolders:
         ``reader_revision``. On a work item with no repository, it works in the Project's first plain folder in
         place, or else in a private folder. A writer inherits its branch's folder in its first repository as it
         is, once that folder is there, and otherwise gets a new worktree of the checkout made where
-        ``branch_worktrees.writer_start`` says. A writer on a work item with none works in the repositories its
-        branch step takes (``branch_repositories``). This runs no Git and doesn't check that a folder exists, so
-        preparing can still refuse a folder named here.
+        ``branch_worktrees.writer_start`` says. A writer on a work item with none works in the Project's
+        only repository, which its branch step takes (``only_repository``). This runs no Git and doesn't check that
+        a folder exists, so preparing can still refuse a folder named here.
 
         None when preparing would refuse for want of a repository, a base branch or the work item's branch, or
         when the repository has no checkout on this computer.
@@ -1232,12 +1242,11 @@ class AgentFolders:
 
         repositories = item.repositories
         if not repositories and flow_agent in CODE_FIRST_AGENTS:
-            # Build's and Debug's branch step writes the Project's repositories into a work item with none.
+            # Build's and Debug's branch step writes the Project's only repository into a work item with none, and
+            # refuses one in a Project with several.
             try:
-                repositories = resolve_work_item_repositories(
-                    session=self._session, project_id=item.project_id, selection=None,
-                )
-            except WorkItemRepositoryError:
+                repositories = only_repository(session=self._session, project_id=item.project_id)
+            except (NoRepositorySelected, WorkItemRepositoryError):
                 return None
         start = writer_start(
             session=self._session, item=item.model_copy(update={"repositories": repositories}),
