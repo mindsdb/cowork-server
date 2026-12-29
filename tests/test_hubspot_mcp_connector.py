@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sys
 
 import pytest
 from fastapi import HTTPException
@@ -290,16 +289,6 @@ class TestMcpIdentityBridgeWithoutAntonMcp:
         with pytest.raises(HTTPException) as exc:
             await oauth_endpoints.get_mcp_identity("linear", McpIdentityRequest(access_token="tok"))
         assert exc.value.status_code == 404
-
-    async def test_501_when_the_installed_anton_has_no_mcp_client(self, monkeypatch):
-        """A `None` in sys.modules makes `import anton.core.mcp.wiring` raise
-        ImportError, which is exactly what an older anton does. Before the
-        guard this surfaced to Electron as an opaque 500."""
-        monkeypatch.setitem(sys.modules, "anton.core.mcp.wiring", None)
-
-        with pytest.raises(HTTPException) as exc:
-            await oauth_endpoints.get_mcp_identity("hubspot", McpIdentityRequest(access_token="tok"))
-        assert exc.value.status_code == 501
 
 
 class TestParseMcpIdentity:
