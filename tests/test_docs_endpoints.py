@@ -386,6 +386,7 @@ def test_a_doc_created_over_http_is_its_creators(monkeypatch, tmp_path, inline_u
     monkeypatch.setattr(docs, "_project_plan", lambda session, **kw: None)
     monkeypatch.setattr(docs, "readable_sources", lambda plan: [source])
     monkeypatch.setattr(docs, "record_artifact_owner", lambda *a, **kw: order.append(("owner", a, kw)))
+    monkeypatch.setattr(docs, "record_new_doc", lambda **kw: order.append(("listed", kw["project_id"], kw["slug"])))
     monkeypatch.setattr(docs, "_card", lambda *a: None)
     # The page is asked for after the owner is recorded: the publish resolves the owner to key it.
     monkeypatch.setattr(docs.republish, "schedule",
@@ -394,6 +395,7 @@ def test_a_doc_created_over_http_is_its_creators(monkeypatch, tmp_path, inline_u
     made = asyncio.run(docs.create_blank_doc(docs._CreateBody(projectId=uuid4(), title="Plan"), scope))
     assert order == [
         ("owner", ("unit", "p-1", made["slug"], "alice"), {"action": "create"}),
+        ("listed", "p-1", made["slug"]),
         ("schedule", "p-1", made["artifactId"]),
     ]
 

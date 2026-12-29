@@ -432,6 +432,13 @@ class TestHelpersFromEarlierCells:
         assert not reading.calls_query_minds_data
         assert reading.functions["fetch"].queries == ("SELECT qty FROM stock",)
 
+    @pytest.mark.parametrize("show", ["print", "print_to_user"])
+    def test_text_a_cell_only_shows_is_neither_a_file_nor_a_query(self, show):
+        reading = _read(f"{show}('report.csv')\n{show}('SELECT a FROM b')")
+
+        assert reading.queries == ()
+        assert reading.labels == ("report.csv", "SELECT a FROM b")
+
     def test_a_called_body_keeps_file_details_but_not_printed_or_written_paths(self):
         code = textwrap.dedent('''
             def fetch():

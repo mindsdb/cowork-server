@@ -17,10 +17,10 @@ end that created, changed or named the folder
 read), from the self-heal's full listing of a shared root, the heal sweep's
 included, which writes every time it read and drops the rows of folders it
 found gone or holding no id (artifact_autopublish._record_listing,
-reconcile_sort_times), from the project files PUT
-(project_files._record_artifact_folder_write), from a comparison side's
-carry (ComparisonService._hold_carried_workspace), and from the backfill
-below. Every writer times only the folders that hold an id, as the
+reconcile_sort_times), from a new doc (docs.listing.record_new_doc), from
+the project files PUT (project_files._record_artifact_folder_write), from a
+comparison side's carry (ComparisonService._hold_carried_workspace), and from
+the backfill below. Every writer times only the folders that hold an id, as the
 self-heal does (id_holder_times): a folder that holds none builds no card.
 Only the self-heal's listing moves a row back, to the older time a folder
 replaced by an older copy now holds, and only a row no writer changed while
