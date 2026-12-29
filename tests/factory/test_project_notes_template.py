@@ -224,7 +224,7 @@ async def test_a_work_agents_relaunch_makes_no_project_pages(api, factory_home, 
         restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq)
         assert restored.status_code == 200, restored.text
     # Only the work item's own pages exist.
-    assert project_pages(factory_home, project_id=factory_work_item_project).keys() == {"note", "findings"}
+    assert project_pages(factory_home, project_id=factory_work_item_project).keys() == {"user_story", "findings"}
 
 
 async def test_a_deleted_projects_coordinator_gets_no_pages(api, factory_home, factory_work_item_project, monkeypatch):

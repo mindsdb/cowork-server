@@ -286,8 +286,8 @@ _PAGE_FILE_CONFLICTS = frozenset({
 #: The status of each refusal a save from the editor or a restore answers with its code and details.
 #: Any other refusal but ``not_found`` is 422.
 _SAVE_REFUSALS: dict[SaveRefusal, int] = {
-    **dict.fromkeys(_PAGE_FILE_CONFLICTS, 409), "page_file_read_only": 409, "too_large": 413, "disk_full": 507,
-    "store_busy": 503,
+    **dict.fromkeys(_PAGE_FILE_CONFLICTS, 409), "page_file_read_only": 409, "user_story_signed": 409,
+    "too_large": 413, "disk_full": 507, "store_busy": 503,
 }
 
 #: The status of each refusal the first read of a page with no version answers with its code and details: a file

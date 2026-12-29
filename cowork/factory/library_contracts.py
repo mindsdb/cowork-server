@@ -17,7 +17,8 @@ from cowork.factory.work_item_contracts import FlowAgent
 
 PageKind = Literal[
     "findings", "plan", "design", "answer", "how_to", "learned", "explainer", "architecture",
-    "security", "bill_of_materials", "resume", "context", "state", "log", "source", "readme", "note", "image",
+    "security", "bill_of_materials", "resume", "context", "state", "log", "source", "readme", "user_story",
+    "image",
 ]
 #: An image file a listing found in a project's own Library folder. Its page
 #: holds no text: it stays at ``head_version`` 0, and no version, blob or word
@@ -41,7 +42,7 @@ PAGE_ID_PATTERN = r"^pg_[0-9a-f]{32}$"
 #: A page id that a request or an event carries, checked against ``PAGE_ID_PATTERN``.
 PageId = Annotated[str, StringConstraints(pattern=PAGE_ID_PATTERN)]
 #: The kinds the user may archive: every kind an agent writes as a
-#: report or an answer, and the user's own source pages and images. A work item's note,
+#: report or an answer, and the user's own source pages and images. A work item's User story,
 #: the project's README, Context, State and Log pages, and a resume card stay.
 #: cowork mirrors this as ``DELETABLE_KINDS`` in
 #: src/renderer/cowork/factory/library/pages.ts.
@@ -92,6 +93,16 @@ PROJECT_PAGE_TEMPLATES: dict[ProjectNoteKind, ProjectPageTemplate] = {
 }
 
 
+#: The kinds whose folder isn't named after them: a work item's User story keeps its file in ``note/``.
+_KIND_FOLDERS: dict[str, str] = {"user_story": "note"}
+
+
+def page_folder(*, kind: str) -> str:
+    """The folder of a kind's pages, relative to the project folder, in the Library store and in the project's own
+    Library folder. Every path of a page Cowork creates is made and checked with it."""
+    return _KIND_FOLDERS.get(kind, kind)
+
+
 #: The most characters of a title ``initial_path`` keeps in a file name.
 _SLUG_MAX_CHARS = 80
 
@@ -99,14 +110,14 @@ _SLUG_MAX_CHARS = 80
 def initial_path(*, title: str, kind: str, day: date, page_id: str) -> str:
     """The head's path, relative to the project folder and fixed when the page is created."""
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:_SLUG_MAX_CHARS].rstrip("-") or "page"
-    return f"{kind}/{day}-{slug}-{page_id}.md"
+    return f"{page_folder(kind=kind)}/{day}-{slug}-{page_id}.md"
 
 
 #: Exactly the paths ``initial_path`` makes: a kind's folder, then the day in
 #: ASCII digits, a slug of lowercase letters and digits joined by single
 #: hyphens, and the page id. ``\d`` would also match any other script's digits.
 _CREATED_PATH = re.compile(
-    rf"(?:{'|'.join(map(re.escape, PAGE_KINDS))})/[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-"
+    rf"(?:{'|'.join(re.escape(page_folder(kind=kind)) for kind in PAGE_KINDS)})/[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-"
     r"(?P<slug>[a-z0-9]+(?:-[a-z0-9]+)*)-(?P<page_id>pg_[0-9a-f]{32})\.md"
 )
 

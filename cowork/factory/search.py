@@ -265,7 +265,7 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
         owner=owner, project=page.c.project_id, item_id=page.c.work_item_id,
     ))).where(
-        page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")),
+        page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("user_story", "resume")),
         page_text_matches(session=session, q=q),
     ).order_by(page.c.kind == IMAGE_KIND, page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
     rows = session.execute(query).mappings().all()

@@ -1,15 +1,15 @@
-"""The description holds one ticket: a Plan draft the person signs off after an earlier one takes the earlier
-draft's place, in one version that History can undo, while the description still holds that draft as Cowork added
-it."""
+"""The User story holds one plan: a Plan draft the person signs off after an earlier one is the page's next version, and
+the earlier plan, the request and every edit stay in the page's versions."""
 
 import pytest
 
 from cowork.factory.handoffs import SignedDraft, read_signed_draft
+from cowork.factory.library import _draft_span
 from cowork.factory.work_items import get_work_item
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
 from tests.factory.test_handoffs import asks, running
-from tests.factory.test_start_draft_sign_off import answer, draft_of
+from tests.factory.test_start_draft_sign_off import answer, version_text
 from tests.factory.test_work_item_note_append import (
     TOOL,
     member,
@@ -34,81 +34,53 @@ async def sign_off(web, scope, client, token, draft):
     assert signed.status_code == 200, signed.text
 
 
-@pytest.mark.parametrize(("first", "stored"), [
-    (FIRST, FIRST),
-    (draft_of(9_000), draft_of(9_000)),
-    # The earlier draft is found as the append stored it: without its leading blank lines, and with its open fence
-    # closed.
-    ("\n\nTicket:\n\n```\nan open fence", "Ticket:\n\n```\nan open fence\n```"),
-], ids=["a short draft", "a 9,000-character draft", "a draft the append changed"])
-async def test_a_revised_draft_takes_the_signed_drafts_place(
-    caller, api, factory_home, factory_work_item_project, first, stored,
+async def test_a_revised_plan_is_the_next_version_and_the_earlier_text_stays_in_history(
+    caller, api, factory_home, factory_work_item_project,
 ):
     item, scope, sid, token, client = running(caller, factory_work_item_project)
-    original = note_text(factory_home, item.notes_page_id)
-    async with api as web:
-        await sign_off(web, scope, client, token, first)
-        assert note_text(factory_home, item.notes_page_id) == f"{original}\n\n{stored}"
-        await sign_off(web, scope, client, token, REVISED)
-
-    assert note_text(factory_home, item.notes_page_id) == f"{original}\n\n{REVISED}"
-    # The replacement is one version of Plan's, so History still holds the first draft one step back.
-    assert versions(factory_home, item.notes_page_id) == [
-        (1, None, "user", scope.user_id), (2, 1, "session", sid), (3, 2, "session", sid),
-    ]
-    assert [data["version"] for _, _, _, data in note_reports(factory_home, item.notes_page_id)] == [2, 3]
-
-
-async def test_the_description_holds_one_ticket_heading(caller, api, factory_home, factory_work_item_project):
-    """Two signed tickets under the same heading leave that heading once, over the revised ticket."""
-    item, scope, _, token, client = running(caller, factory_work_item_project)
-    first, revised = "# Retry uploads\n\nRetry three times.", "# Retry uploads\n\nNever retry. Show the error."
-    async with api as web:
-        for draft in (first, revised):
-            await sign_off(web, scope, client, token, draft)
-    held = note_text(factory_home, item.notes_page_id)
-    assert held.count("# Retry uploads") == 1 and held.endswith(f"\n\n{revised}")
-
-
-@pytest.mark.parametrize("ending", ["", "\n", "\n\n", "\r\n", "\r\n\r\n"])
-async def test_an_append_after_the_signed_draft_stays_where_it_is(
-    caller, api, factory_home, factory_work_item_project, ending,
-):
-    item, scope, _, token, client = running(caller, factory_work_item_project)
-    original = note_text(factory_home, item.notes_page_id)
+    request = note_text(factory_home, item.notes_page_id)
     builder = member(scope, "builder", flow_agent="build")
     async with api as web:
-        await sign_off(web, scope, client, token, FIRST + ending)
+        await sign_off(web, scope, client, token, FIRST)
+        assert note_text(factory_home, item.notes_page_id) == FIRST
         assert await mcp.library_call(client, builder, TOOL, work_item_id=item.id, markdown="Built it.") == {"version": 3}
         await sign_off(web, scope, client, token, REVISED)
 
-    assert note_text(factory_home, item.notes_page_id) == f"{original}\n\n{REVISED}\n\nBuilt it."
-
-
-@pytest.mark.parametrize("edit", ["reworded", "repeated", "prefix", "suffix"])
-async def test_a_signed_draft_the_person_reworded_or_repeated_keeps_their_text_and_takes_the_revision_after_it(
-    caller, api, factory_home, factory_work_item_project, edit,
-):
-    """Cowork replaces only its own text, as it added it, in the one place it stands. Anything else is the
-    person's, so the revised draft lands after it."""
-    item, scope, _, token, client = running(caller, factory_work_item_project)
-    original = note_text(factory_home, item.notes_page_id)
-    file = mcp._page_file(factory_home, item.notes_page_id)
-    async with api as web:
-        await sign_off(web, scope, client, token, FIRST)
-        edited = {
-            "prefix": f"{original}\n\nPlease keep {FIRST}",
-            "suffix": f"{original}\n\n{FIRST} Leave the queue alone.",
-            "reworded": f"{original}\n\nTicket, first draft, as the person reworded it.",
-            "repeated": f"{original}\n\n{FIRST}\n\n{FIRST}",
-        }[edit]
-        file.write_text(edited, encoding="utf-8")
-        await sign_off(web, scope, client, token, REVISED)
-
-    assert note_text(factory_home, item.notes_page_id) == f"{edited}\n\n{REVISED}"
-    assert [kind for _, _, kind, _ in versions(factory_home, item.notes_page_id)] == [
-        "user", "session", "external", "session",
+    assert note_text(factory_home, item.notes_page_id) == REVISED
+    assert versions(factory_home, item.notes_page_id) == [
+        (1, None, "user", scope.user_id), (2, 1, "session", sid), (3, 2, "session", "builder"), (4, 3, "session", sid),
     ]
+    assert [version_text(scope, item, version) for version in (1, 2, 3)] == [request, FIRST, f"{FIRST}\n\nBuilt it."]
+    assert [data["version"] for _, _, _, data in note_reports(factory_home, item.notes_page_id)] == [2, 3, 4]
+
+
+async def test_the_change_log_has_one_line_for_each_sign_off_and_holds_no_plan(
+    caller, api, factory_home, factory_work_item_project,
+):
+    item, scope, _, token, client = running(caller, factory_work_item_project)
+    async with api as web:
+        for draft in (FIRST, REVISED):
+            await sign_off(web, scope, client, token, draft)
+    findings = note_text(factory_home, item.findings_page_id)
+    assert [findings.count(f"Plan: Signed off as version {version} of the User story.") for version in (2, 3)] == [1, 1]
+    assert findings.count("· Plan:") == 2
+    assert FIRST not in findings and REVISED not in findings
+
+
+@pytest.mark.parametrize(("page", "held"), [
+    (f"The request.\n\n{FIRST}\n\nBuilt it.", True),
+    (FIRST, True),
+    (f"The request.\r\n\r\n{FIRST}\r\n\r\nBuilt it.", True),
+    (f"The request.\n\nPlease keep {FIRST}", False),
+    (f"The request.\n\n{FIRST} Leave the queue alone.", False),
+    ("The request.\n\nTicket, first draft, as the person reworded it.", False),
+    (f"The request.\n\n{FIRST}\n\n{FIRST}", False),
+], ids=["between others", "alone", "CRLF", "prefix", "suffix", "reworded", "repeated"])
+def test_an_appended_draft_is_found_only_as_cowork_added_it(page, held):
+    span = _draft_span(head=page, draft=FIRST)
+    assert (span is not None) is held
+    if span is not None:
+        assert page[slice(*span)] == FIRST
 
 
 async def test_read_signed_draft_answers_the_newest_draft_the_person_signed_off(
@@ -117,7 +89,7 @@ async def test_read_signed_draft_answers_the_newest_draft_the_person_signed_off(
     def signed(scope):
         return read_signed_draft(db_uri=scope.db_uri, item=get_work_item(
             db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=scope.work_item_id,
-        ))
+        ), with_later_edits=False)
 
     _, sent_back, _, token, client = running(caller, factory_work_item_project)
     assert signed(sent_back) is None

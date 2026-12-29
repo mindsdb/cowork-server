@@ -858,6 +858,8 @@ class FactoryCoordinatorSuggestionRow(FactoryModel, table=True):
     repositories: list[str] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: What the pick came from (``RepositoriesFrom``); None with no pick.
     repositories_from: str | None = None
+    #: What the coordinator noted for the work item's Plan, in Markdown; None for no notes.
+    notes: str | None = None
     #: The coordinator session that stored it.
     session_id: str
     stored_at: datetime = Field(sa_type=UTCDateTime)
@@ -1727,7 +1729,8 @@ class FactoryFindingsHandoff(FactoryModel, table=True):
 
     page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE", primary_key=True)
     handoff_id: str = Field(primary_key=True)
-    #: For a signed plan, the version holding the exact block the sidecar inserted.
+    #: The version of the page whose Signed plan section holds a signed plan's quote exactly as a sign-off wrote it.
+    #: Only a sign-off of an earlier build set it.
     signed_plan_version: int | None = None
 
 
@@ -1756,8 +1759,12 @@ class PageVersionRow(FactoryModel, table=True):
     #: from as the box showed it; and a new id for a resume confirm's edit of
     #: a resume card, or for its confirm over the card as the window showed
     #: it (``_save_as_user`` and ``confirm_shown_text_in_transaction`` in
-    #: ``cowork/factory/library.py``). None for every version Cowork or an
-    #: outside writer wrote on its own, an Inbox answer included, so a version
+    #: ``cowork/factory/library.py``). On a work item's User story it is also
+    #: the id of the ask whose answer saved the text: the Plan sign-off of the
+    #: plan the version holds (``save_signed_user_story``), which finds the
+    #: signed version (``cowork.factory.user_story``), or the Linear ticket's
+    #: card whose description the person edited. None for every version Cowork
+    #: or an outside writer wrote on its own, an Inbox answer included, so a version
     #: with one holds the person's own word on its text
     #: (``outside_edit_in_own_folder``).
     save_id: str | None = None

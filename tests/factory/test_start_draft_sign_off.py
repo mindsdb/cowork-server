@@ -1,4 +1,4 @@
-"""Start work's draft waits in its sign-off, and enters the work item's description when the person signs off."""
+"""Plan's draft waits in its sign-off, and becomes the work item's User story when the person signs off."""
 
 import ast
 from datetime import UTC, datetime
@@ -15,6 +15,7 @@ from cowork.factory.ask_records import Ask, Handoff, Proposal
 from cowork.factory.contract import (
     LIBRARY_MAX_BODY_BYTES, SESSION_END_PATH, START_DRAFT_MAX_CHARS, START_DRAFT_SIGN_OFF_REFUSALS,
 )
+from cowork.factory.library import get_page_version
 from cowork.factory.mcp_tools import STEP_DONE, TOOLS
 from cowork.factory.models import AskRow, FactoryWorkItemRow, LibraryPageRow
 from cowork.factory.session_launches import active_launch_in_transaction
@@ -46,8 +47,8 @@ async def work_item_get(client, token, item):
     return await read_whole(mcp_call(client, token), item.id)
 
 
-async def note(client, token, item):
-    return (await work_item_get(client, token, item))["note"]
+async def user_story(client, token, item):
+    return (await work_item_get(client, token, item))["user_story"]
 
 
 async def answer(web, ask, decision, **fields):
@@ -64,6 +65,13 @@ def reports(factory_home, item):
     )
 
 
+def version_text(scope, item, version):
+    """The text of ``version`` of the work item's User story."""
+    return get_page_version(
+        db_uri=scope.db_uri, owner_user_id=scope.user_id, page_id=item.notes_page_id, version=version,
+    ).body_markdown
+
+
 def test_the_bound_is_its_own_and_larger_than_a_display_strings():
     assert START_DRAFT_MAX_CHARS == 65_536
     assert MAX_SANITIZED_STRING_CHARS == 8_192
@@ -73,43 +81,50 @@ def test_the_bound_is_its_own_and_larger_than_a_display_strings():
 
 
 @pytest.mark.parametrize("size", [9_000, 60_000, START_DRAFT_MAX_CHARS])
-async def test_signing_off_adds_the_whole_draft_to_the_description_once(
+async def test_signing_off_makes_the_whole_draft_the_user_storys_next_version_once(
     caller, api, factory_home, factory_work_item_project, size,
 ):
     item, scope, sid, token, client = running(caller, factory_work_item_project)
-    original = await note(client, token, item)
+    original = await user_story(client, token, item)
     draft = draft_of(size)
     assert len(draft) == size
 
     receipt = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
     gate, = asks(scope)
     assert (receipt, gate.summary) == ({"gate_ask_id": gate.ask_id}, draft)
-    # Submitting the draft writes nothing to the description.
-    assert await note(client, token, item) == original
+    # Submitting the draft writes nothing to the User story.
+    assert await user_story(client, token, item) == original
     assert reports(factory_home, item) == []
 
     async with api as web:
         signed = await answer(web, gate, "sign_off")
         assert signed.status_code == 200, signed.text
-        expected = {"version": original["version"] + 1, "markdown": f"{original['markdown']}\n\n{draft}"}
-        # The Sign off itself writes the description's file, before any read asks for the page.
+        expected = {"version": original["version"] + 1, "markdown": draft}
+        # The Sign off itself writes the User story's file, before any read asks for the page.
         held = note_text(factory_home, item.notes_page_id)
         assert held == expected["markdown"]
-        assert await note(client, token, item) == expected
-        # The draft enters once and under no heading of Cowork's.
-        assert held.count(draft) == 1 and "## Plan draft" not in held
-        assert versions(factory_home, item.notes_page_id)[-1] == (expected["version"], original["version"], "session", sid)
-        # The Sign off emits exactly one report.written, of kind note, which is what tells an open description to
-        # read again. The version is Start work's, the event names Start work's launch as other saves name theirs,
-        # and it carries the source of the click that caused it.
-        assert reports(factory_home, item) == [(item.notes_page_id, "note")]
+        assert await user_story(client, token, item) == expected
+        # One new version by Plan's session holds the plan, and the request stays version 1.
+        assert versions(factory_home, item.notes_page_id) == [
+            (1, None, "user", scope.user_id), (2, 1, "session", sid),
+        ]
+        assert version_text(scope, item, 1) == original["markdown"]
+        # The Sign off emits exactly one report.written, of kind user_story, which is what tells an open User story to
+        # read again. The version is Plan's, the event names Plan's launch as other saves name theirs, and it carries
+        # the source of the click that caused it.
+        assert reports(factory_home, item) == [(item.notes_page_id, "user_story")]
         assert note_reports(factory_home, item.notes_page_id) == [(sid, "window", item.id, {
-            "page_id": item.notes_page_id, "report_kind": "note", "version": expected["version"],
+            "page_id": item.notes_page_id, "report_kind": "user_story", "version": expected["version"],
             "concurrent_with": None, "concurrent_actor": None, "actor_name": sid,
         })]
-        # The next agent's ask shows the signed draft whole too.
+        # The next agent's ask and the findings name the version and hold no line of the draft.
         _, following = asks(scope)
-        assert (following.handoff["kind"], following.summary) == ("next", draft)
+        assert (following.handoff["kind"], following.summary) == (
+            "next", "The signed plan is version 2 of the User story.",
+        )
+        findings = note_text(factory_home, item.findings_page_id)
+        assert findings.count("Plan: Signed off as version 2 of the User story.") == 1
+        assert SENTENCE.strip() not in findings and "## Draft" not in findings
 
         # A second Sign off, and the same draft sent again, add nothing.
         again = await answer(web, gate, "sign_off")
@@ -117,8 +132,8 @@ async def test_signing_off_adds_the_whole_draft_to_the_description_once(
         repeated = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
         assert repeated == {"gate_ask_id": gate.ask_id}
         assert len(asks(scope)) == 2
-        assert await note(client, token, item) == expected
-        assert reports(factory_home, item) == [(item.notes_page_id, "note")]
+        assert await user_story(client, token, item) == expected
+        assert reports(factory_home, item) == [(item.notes_page_id, "user_story")]
 
 
 #: The first sentence of every ``draft_not_shown_in_full`` hint.
@@ -162,13 +177,13 @@ async def test_a_draft_the_sign_off_cannot_show_in_full_opens_nothing(
         assert value not in refused
     assert asks(scope) == []
     after = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-    assert (after["note"], after["agent_step"]) == (before["note"], before["agent_step"])
+    assert (after["user_story"], after["agent_step"]) == (before["user_story"], before["agent_step"])
     assert note_reports(factory_home, item.notes_page_id) == []
 
 
-async def test_a_draft_sent_back_leaves_the_description_as_it_was(caller, api, factory_home, factory_work_item_project):
+async def test_a_draft_sent_back_leaves_the_user_story_as_it_was(caller, api, factory_home, factory_work_item_project):
     item, scope, sid, token, client = running(caller, factory_work_item_project, kind="docs")
-    original = await note(client, token, item)
+    original = await user_story(client, token, item)
     draft = draft_of(9_000)
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
     gate, = asks(scope)
@@ -177,7 +192,7 @@ async def test_a_draft_sent_back_leaves_the_description_as_it_was(caller, api, f
         sent_back = await answer(web, gate, "send_back", note="Name the audience.")
         assert sent_back.status_code == 200, sent_back.text
 
-    assert await note(client, token, item) == original
+    assert await user_story(client, token, item) == original
     assert note_text(factory_home, item.notes_page_id) == original["markdown"]
     assert len(versions(factory_home, item.notes_page_id)) == original["version"]
     assert reports(factory_home, item) == []
@@ -187,11 +202,11 @@ async def test_a_draft_sent_back_leaves_the_description_as_it_was(caller, api, f
 
 
 @pytest.mark.parametrize(("role", "kind"), [("build", "docs"), ("debug", "debug"), ("review", "feature")])
-async def test_another_agents_signed_off_summary_stays_out_of_the_description(
+async def test_another_agents_signed_off_summary_stays_out_of_the_user_story(
     caller, api, factory_home, factory_work_item_project, role, kind,
 ):
     item, scope, _, token, client = running(caller, factory_work_item_project, role=role, kind=kind)
-    original = await note(client, token, item)
+    original = await user_story(client, token, item)
     receipt = await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary="Checks pass")
     gate, = asks(scope)
     assert (receipt, gate.handoff["flow_agent"]) == ({"gate_ask_id": gate.ask_id}, role)
@@ -200,18 +215,18 @@ async def test_another_agents_signed_off_summary_stays_out_of_the_description(
         signed = await answer(web, gate, "sign_off")
         assert signed.status_code == 200, signed.text
 
-    # Only Start work's sign-off carries a draft of the description. Any other agent's summary is its own report.
+    # Only Plan's sign-off carries a draft of the User story. Any other agent's summary is its own report.
     assert asks(scope)[0].decision == "sign_off"
     assert note_text(factory_home, item.notes_page_id) == original["markdown"]
-    assert await note(client, token, item) == original
+    assert await user_story(client, token, item) == original
     assert reports(factory_home, item) == []
 
 
-async def test_a_sign_off_the_person_opened_takes_the_whole_draft_and_adds_it_on_sign_off(
+async def test_a_sign_off_the_person_opened_takes_the_whole_draft_and_saves_it_on_sign_off(
     caller, api, factory_home, factory_work_item_project,
 ):
     item, scope, sid, token, client = running(caller, factory_work_item_project)
-    original = await note(client, token, item)
+    original = await user_story(client, token, item)
     draft = draft_of(20_000)
     async with api as web:
         opened = await web.post(f"/api/v1/factory/work-items/{item.id}/gate", headers=start_box.START,
@@ -226,19 +241,24 @@ async def test_a_sign_off_the_person_opened_takes_the_whole_draft_and_adds_it_on
         assert await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft) == opened.json()
         gate, = asks(scope)
         assert gate.summary == draft
-        assert await note(client, token, item) == original
+        assert await user_story(client, token, item) == original
 
-        # An edit the person makes to the description while the draft waits stays ahead of the draft.
+        # An edit the person makes to the User story's file while the draft waits opens the sign-off again, which then
+        # names the version it would replace, and stays a version of its own under the plan.
         mcp._page_file(factory_home, item.notes_page_id).write_text("The person's clarification\n", encoding="utf-8")
+        refused = await answer(web, gate, "sign_off")
+        assert (refused.status_code, refused.json()) == (409, {"reason": "ask_reopened"})
+        gate, = asks(scope)
+        assert (gate.state, gate.handoff["then"]["replaces_edit"]) == ("open", 2)
         assert (await answer(web, gate, "sign_off")).status_code == 200
-    expected = f"The person's clarification\n\n{draft}"
-    assert await note(client, token, item) == {"version": 3, "markdown": expected}
+    assert await user_story(client, token, item) == {"version": 3, "markdown": draft}
+    assert version_text(scope, item, 2) == "The person's clarification\n"
     assert [(version, base, kind) for version, base, kind, _ in versions(factory_home, item.notes_page_id)] == [
         (1, None, "user"), (2, 1, "external"), (3, 2, "session"),
     ]
-    assert note_text(factory_home, item.notes_page_id) == expected
+    assert note_text(factory_home, item.notes_page_id) == draft
     # The person's own edit is kept as a version with no event, so the Sign off still emits one report.written.
-    assert reports(factory_home, item) == [(item.notes_page_id, "note")]
+    assert reports(factory_home, item) == [(item.notes_page_id, "user_story")]
     assert [(session, source, data["version"]) for session, source, _, data in note_reports(factory_home, item.notes_page_id)] == [
         (sid, "window", 3),
     ]
@@ -259,21 +279,21 @@ def _past_the_size_limit(file):
     file.write_bytes(b"x" * (LIBRARY_MAX_BODY_BYTES + 1))
 
 
-def _no_room_for_the_draft(file):
-    file.write_bytes(b"x" * (LIBRARY_MAX_BODY_BYTES - 100))
+def _no_room_for_the_change_log(file):
+    file.write_bytes(b"x" * (LIBRARY_MAX_BODY_BYTES - 20))
 
 
 @pytest.mark.parametrize(("spoil", "reason"), [
     (_not_text, "page_file_not_text"), (_a_link, "page_file_link"), (_past_the_size_limit, "page_file_too_large"),
-    (_no_room_for_the_draft, "invalid_argument"),
 ])
-async def test_a_description_that_cannot_take_the_draft_refuses_the_sign_off_and_keeps_it_open(
+async def test_a_user_story_that_cannot_take_the_draft_refuses_the_sign_off_and_keeps_it_open(
     caller, api, factory_home, factory_work_item_project, spoil, reason,
 ):
     item, scope, _, token, client = running(caller, factory_work_item_project)
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft_of(9_000))
     gate, = asks(scope)
     file = mcp._page_file(factory_home, item.notes_page_id)
+    request = file.read_text(encoding="utf-8")
     spoil(file)
     spoiled = (file.is_symlink(), file.read_bytes())
 
@@ -292,15 +312,15 @@ async def test_a_description_that_cannot_take_the_draft_refuses_the_sign_off_and
         # Once the file takes the draft again, the same sign-off signs off.
         if file.is_symlink():
             file.unlink()
-        file.write_text("The person's own words\n", encoding="utf-8")
+        file.write_text(request, encoding="utf-8")
         assert (await answer(web, gate, "sign_off")).status_code == 200
-    assert note_text(factory_home, item.notes_page_id) == f"The person's own words\n\n{draft_of(9_000)}"
+    assert note_text(factory_home, item.notes_page_id) == draft_of(9_000)
 
 
 @pytest.mark.parametrize(("spoil", "reason"), [
-    (_not_text, "page_file_not_text"), (_no_room_for_the_draft, "invalid_argument"),
+    (_not_text, "page_file_not_text"), (_no_room_for_the_change_log, "invalid_argument"),
 ])
-async def test_unwritable_findings_roll_back_the_description_and_allow_retry(
+async def test_unwritable_findings_roll_back_the_user_story_and_allow_retry(
     caller, api, factory_home, factory_work_item_project, spoil, reason,
 ):
     item, scope, _, token, client = running(caller, factory_work_item_project)
@@ -321,7 +341,7 @@ async def test_unwritable_findings_roll_back_the_description_and_allow_retry(
 
 
 def _store_path(scope, item, path):
-    """Store ``path`` as the description page's path."""
+    """Store ``path`` as the User story page's path."""
     with write_transaction(db_uri=scope.db_uri) as db:
         page = db.get(LibraryPageRow, item.notes_page_id)
         page.path = path
@@ -329,7 +349,7 @@ def _store_path(scope, item, path):
 
 
 def _notes_page(scope, item, page_id):
-    """Point the work item's description at ``page_id``, or at no page with None."""
+    """Point the work item's User story at ``page_id``, or at no page with None."""
     with write_transaction(db_uri=scope.db_uri) as db:
         row = db.get(FactoryWorkItemRow, item.id)
         row.notes_page_id = page_id
@@ -337,11 +357,11 @@ def _notes_page(scope, item, page_id):
 
 
 @pytest.mark.parametrize("reason", ["page_file_unreadable", "not_found"])
-async def test_a_description_the_sign_off_cannot_read_or_find_refuses_it_and_keeps_it_open(
+async def test_a_user_story_the_sign_off_cannot_read_or_find_refuses_it_and_keeps_it_open(
     caller, api, factory_home, factory_work_item_project, reason,
 ):
-    """The last two of the six codes that reach the answer route: a description whose stored path no Library folder
-    holds, so its file can't be read, and a work item that holds no description page."""
+    """Two more codes that reach the answer route: a User story whose stored path no Library folder holds, so its file
+    can't be read, and a work item that holds no User story page."""
     item, scope, _, token, client = running(caller, factory_work_item_project)
     draft = draft_of(9_000)
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
@@ -351,7 +371,7 @@ async def test_a_description_the_sign_off_cannot_read_or_find_refuses_it_and_kee
     with read_transaction(db_uri=scope.db_uri) as db:
         path = db.get(LibraryPageRow, item.notes_page_id).path
     if reason == "page_file_unreadable":
-        # A page's file lives in the folder of its kind, so a note under the findings folder names no file.
+        # A page's file lives in the folder of its kind, so a User story under the findings folder names no file.
         _store_path(scope, item, f"findings/{Path(path).name}")
     else:
         _notes_page(scope, item, None)
@@ -367,20 +387,19 @@ async def test_a_description_the_sign_off_cannot_read_or_find_refuses_it_and_kee
         assert len(versions(factory_home, item.notes_page_id)) == 1
         assert note_reports(factory_home, item.notes_page_id) == []
 
-        # Once the description's path and the work item's page are whole again, the same sign-off signs off.
+        # Once the User story's path and the work item's page are whole again, the same sign-off signs off.
         _store_path(scope, item, path)
         _notes_page(scope, item, item.notes_page_id)
         assert (await answer(web, gate, "sign_off")).status_code == 200
-    assert note_text(factory_home, item.notes_page_id) == f"{held.decode()}\n\n{draft}"
+    assert note_text(factory_home, item.notes_page_id) == draft
 
 
 async def test_a_signed_draft_then_build_and_review_appends_each_land_in_turn(
     caller, api, factory_home, factory_work_item_project,
 ):
-    """The signed ticket stands first, and what Build and then Review append follows it, each as its own version
-    under its agent's session, with its own report.written."""
+    """The signed plan stands first, and what Build and then Review append follows it, each as its own version under
+    its agent's session, with its own report.written."""
     item, scope, sid, token, client = running(caller, factory_work_item_project)
-    original = note_text(factory_home, item.notes_page_id)
     draft = draft_of(9_000)
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
     gate, = asks(scope)
@@ -393,7 +412,7 @@ async def test_a_signed_draft_then_build_and_review_appends_each_land_in_turn(
     assert await mcp.library_call(client, builder, TOOL, work_item_id=item.id, markdown=built) == {"version": 3}
     assert await mcp.library_call(client, reviewer, TOOL, work_item_id=item.id, markdown=reviewed) == {"version": 4}
 
-    assert note_text(factory_home, item.notes_page_id) == f"{original}\n\n{draft}\n\n{built}\n\n{reviewed}"
+    assert note_text(factory_home, item.notes_page_id) == f"{draft}\n\n{built}\n\n{reviewed}"
     assert versions(factory_home, item.notes_page_id)[1:] == [
         (2, 1, "session", sid), (3, 2, "session", "builder"), (4, 3, "session", "reviewer"),
     ]
@@ -427,10 +446,10 @@ def library_error_codes(*, entry: str) -> set[str]:
     return codes
 
 
-def test_the_sign_off_refusals_are_every_code_the_description_append_raises():
-    """The window words each code in ``START_DRAFT_SIGN_OFF_REFUSALS``, so a code that ``append_to_work_item_note``
+def test_the_sign_off_refusals_are_every_code_the_user_storys_save_raises():
+    """The window words each code in ``START_DRAFT_SIGN_OFF_REFUSALS``, so a code that ``save_signed_user_story``
     or a function it calls starts to raise, or one it stops raising, fails here until both sides list it."""
-    raised = library_error_codes(entry="append_to_work_item_note")
+    raised = library_error_codes(entry="save_signed_user_story")
     assert raised == START_DRAFT_SIGN_OFF_REFUSALS, (
         f"raised and not listed: {sorted(raised - START_DRAFT_SIGN_OFF_REFUSALS)}; "
         f"listed and not raised: {sorted(START_DRAFT_SIGN_OFF_REFUSALS - raised)}"
@@ -476,7 +495,7 @@ async def test_a_sent_back_draft_reaches_the_next_start_work_agent_whole_with_th
 
     async with api as client:
         item_id, first = await handoff_answers._start_item(client, body, "general")
-        description = (await work_item_get_as(factory_home, first, item_id))["note"]
+        description = (await work_item_get_as(factory_home, first, item_id))["user_story"]
         gate = submit(first, first_draft)
         # A draft that waits for its answer is sent back to no one.
         assert "sent_back_draft" not in await work_item_get_as(factory_home, first, item_id)
@@ -485,8 +504,8 @@ async def test_a_sent_back_draft_reaches_the_next_start_work_agent_whole_with_th
 
         read = await work_item_get_as(factory_home, second, item_id)
         assert read["sent_back_draft"] == {"draft": first_draft, "note": first_note}
-        # The description never held the draft the person sent back.
-        assert read["note"] == description
+        # The User story never held the draft the person sent back.
+        assert read["user_story"] == description
 
         gate = submit(second, second_draft)
         # The new attempt still reads the sent-back draft while its own waits for an answer.
@@ -497,7 +516,7 @@ async def test_a_sent_back_draft_reaches_the_next_start_work_agent_whole_with_th
         # A second Send back carries its own draft and note, and nothing of the first.
         read = await work_item_get_as(factory_home, third, item_id)
         assert read["sent_back_draft"] == {"draft": second_draft, "note": second_note}
-        assert read["note"] == description
+        assert read["user_story"] == description
 
         gate = submit(third, final_draft)
         assert (await answer(client, gate, "sign_off")).status_code == 200
@@ -505,19 +524,18 @@ async def test_a_sent_back_draft_reaches_the_next_start_work_agent_whole_with_th
         assert successor.proposal.flow_agent == "answer"
         fourth = await start_from(client, successor)
 
-        # The signed-off draft is in the description, and no agent reads a sent-back draft any more.
+        # The signed-off draft is the User story, and no agent reads a sent-back draft any more.
         for session_id in (first, second, third, fourth):
             read = await work_item_get_as(factory_home, session_id, item_id)
             assert "sent_back_draft" not in read, session_id
-            assert read["note"]["version"] == description["version"] + 1
-            assert read["note"]["markdown"].endswith(f"\n\n{final_draft}")
-            assert first_draft not in read["note"]["markdown"] and second_draft not in read["note"]["markdown"]
+            assert read["user_story"]["version"] == description["version"] + 1
+            assert read["user_story"]["markdown"] == final_draft
 
 
 async def test_a_draft_whose_agent_ended_unanswered_reaches_the_next_start_work_agent_whole(api, body, factory_home):
     """End agent closes a Start work draft that waits for the person's answer. The person never answered it, so the
     next Start work agent on the item reads it whole, with no note, as it reads a sent-back draft. Beside it, a draft
-    the person signs off is in the description, and then the agent reads no draft."""
+    the person signs off is the User story, and then the agent reads no draft."""
     db_uri = factory_home.db_uri
     draft, final_draft = draft_of(START_DRAFT_MAX_CHARS), "For admins, in one page.\n\n" + draft_of(9_000)
 
@@ -527,7 +545,7 @@ async def test_a_draft_whose_agent_ended_unanswered_reaches_the_next_start_work_
 
     async with api as client:
         item_id, first = await handoff_answers._start_item(client, body, "general")
-        description = (await work_item_get_as(factory_home, first, item_id))["note"]
+        description = (await work_item_get_as(factory_home, first, item_id))["user_story"]
         gate = submit(first, draft)
         ended = await client.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)
         assert ended.status_code == 204, ended.text
@@ -541,8 +559,8 @@ async def test_a_draft_whose_agent_ended_unanswered_reaches_the_next_start_work_
 
         read = await work_item_get_as(factory_home, second, item_id)
         assert read["sent_back_draft"] == {"draft": draft, "note": None}
-        # The description never held the draft.
-        assert read["note"] == description
+        # The User story never held the draft.
+        assert read["user_story"] == description
 
         gate = submit(second, final_draft)
         # The new attempt still reads the earlier draft while its own waits for an answer.
@@ -551,7 +569,7 @@ async def test_a_draft_whose_agent_ended_unanswered_reaches_the_next_start_work_
 
         read = await work_item_get_as(factory_home, second, item_id)
         assert "sent_back_draft" not in read
-        assert read["note"]["markdown"] == f"{description['markdown']}\n\n{final_draft}"
+        assert read["user_story"]["markdown"] == final_draft
 
 
 async def test_a_sign_off_closed_unanswered_with_no_draft_keeps_the_sent_back_draft(

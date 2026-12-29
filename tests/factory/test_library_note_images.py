@@ -149,8 +149,8 @@ async def test_work_item_get_names_each_image_the_description_links(caller, fact
 
     answer = await mcp.library_call(client, build, "work_item_get", work_item_id=item.id)
 
-    assert answer["note"]["images"] == [str(jpg), str(png)]
-    assert answer["note"]["markdown"] == text
+    assert answer["user_story"]["images"] == [str(jpg), str(png)]
+    assert answer["user_story"]["markdown"] == text
 
 
 async def test_work_item_get_leaves_images_out_of_a_note_that_links_none(caller, factory_work_item_project):
@@ -159,7 +159,7 @@ async def test_work_item_get_leaves_images_out_of_a_note_that_links_none(caller,
 
     answer = await mcp.library_call(client, build, "work_item_get", work_item_id=item.id)
 
-    assert "images" not in answer["note"]
+    assert "images" not in answer["user_story"]
 
 
 def test_a_launch_gets_the_stores_images_folder_made_when_missing(factory_home):

@@ -40,7 +40,7 @@ from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
 from cowork.factory.handoffs import (
     HandoffError, StepDoneInput, approved_start_draft, flow_agents, linear_ticket_pending, read_gate_decisions,
-    read_sent_back_draft, read_signed_draft, step_done,
+    read_own_request, read_sent_back_draft, read_signed_draft, step_done,
 )
 from cowork.factory.library import (
     LibraryError,
@@ -136,11 +136,12 @@ class SessionGetInput(ToolInput):
     name: str | None = Field(default=None, min_length=1, description="An open agent's name in this project.")
 
 
-#: The longest cursor ``work_item_get`` takes: the note's version and a
+#: The longest cursor ``work_item_get`` takes: the User story's version and a
 #: position in the text it sends in parts, each in base 36, and a check of the
 #: drafts the read sends, parted by underscores. Five base-36 digits count to
-#: 60,466,175, far past any version a note reaches and past any position, since
-#: a note holds at most 2 MiB and each draft 65,536 characters.
+#: 60,466,175, far past any version a page reaches and past any position, since
+#: each text is a version of a page, at most 2 MiB, or a draft of 65,536
+#: characters.
 WORK_ITEM_GET_CURSOR_MAX_CHARS = 16
 _BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 _WORK_ITEM_GET_CURSOR = re.compile(r"(0|[1-9a-z][0-9a-z]{0,4})_(0|[1-9a-z][0-9a-z]{0,4})_([0-9a-f]{4})")
@@ -158,7 +159,7 @@ class WorkItemGetInput(ToolInput):
     )
     cursor: str | None = Field(
         default=None, min_length=1, max_length=WORK_ITEM_GET_CURSOR_MAX_CHARS,
-        description="The next cursor of the previous answer, to read the rest of the description and its drafts.",
+        description="The next cursor of the previous answer, to read the rest of the User story and its drafts.",
     )
 
 
@@ -243,11 +244,11 @@ class LibraryText(ToolResult):
 
 
 class WorkItemNote(LibraryText):
-    """A work item's description, as ``work_item_get`` answers it under ``note``."""
+    """A work item's User story, as ``work_item_get`` answers it under ``user_story``."""
 
     version: int
     markdown: str
-    #: The absolute path of each pasted image the description links that the project's Library folder holds
+    #: The absolute path of each pasted image the User story links that the project's Library folder holds
     #: (``library.linked_image_files``), which the agent opens with its own file tools. Left out when there are none.
     images: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
@@ -699,8 +700,8 @@ def _work_item_propose(caller: Caller, args: ChangeProposalInput) -> WorkItemPro
 
 
 class _GetCursor(NamedTuple):
-    """Where a later part of a ``work_item_get`` read starts: the note's version its first part read, or 0 for a work
-    item with no note, the position in the text the read sends in parts, and the check of the drafts it sends
+    """Where a later part of a ``work_item_get`` read starts: the User story's version its first part read, or 0 for a
+    work item with no User story, the position in the text the read sends in parts, and the check of the drafts it sends
     (``_drafts_check``)."""
 
     version: int
@@ -727,17 +728,18 @@ def _get_cursor(*, cursor: str | None) -> _GetCursor | None:
 
 
 def _drafts_check(*, texts: Mapping[str, str]) -> str:
-    """Four hex digits of the drafts one ``work_item_get`` read sends, as it sends them, which its cursor carries. The
-    cursor pins the note by its version, but a draft is read again for each part, so a later part compares this
-    check, and a Send back or a Sign off between two parts refuses the read instead of mixing two drafts in it."""
-    drafts = [texts.get("sent_back_draft"), texts.get("signed_draft")]
+    """Four hex digits of the drafts and the request one ``work_item_get`` read sends, as it sends them, which its
+    cursor carries. The cursor pins the User story by its version, but these are read again for each part, so a later
+    part compares this check, and a Send back, a Sign off or an edit between two parts refuses the read instead of
+    mixing two texts in it."""
+    drafts = [texts.get(field) for field in ("sent_back_draft", "signed_draft", "request")]
     return sha256(json.dumps(drafts).encode()).hexdigest()[:4]
 
 
 def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> WorkItemNote | None:
-    """The item's note at its head, or at ``version`` for a later part of a read, so every part of one read holds
-    the same version's text even after an append, with the images that version's text links. None for an item with
-    no note."""
+    """The item's User story at its head, or at ``version`` for a later part of a read, so every part of one read
+    holds the same version's text even after a save, with the images that version's text links. None for an item with
+    no User story."""
     scope = caller.scope
     if item.notes_page_id is None:
         if version not in (None, 0):
@@ -837,17 +839,21 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     # A draft the person sent back, or never answered before its agent ended, is in no page, so the Start work agent
     # that runs after it reads it here.
     sent_back = read_sent_back_draft(db_uri=scope.db_uri, item=item) if scope.flow_agent == "start_work" else None
-    # The person's Sign off is their word on the draft it added, so beside a description that reads as reference
-    # data the agent reads that draft unmarked. The description holds it under no heading, beside the person's
-    # request and agents' notes, so the Plan that creates its ticket reads it here too.
-    signed = (read_signed_draft(db_uri=scope.db_uri, item=item)
-              if (note is not None and note.trust is not None) or _creates_signed_ticket(caller=caller, item=item)
-              else None)
+    # The person's Sign off is their word on the plan it saved, and so is each version they wrote after it, so beside a
+    # User story that reads as reference data the agent reads the newest of them unmarked. The Plan that creates the
+    # ticket reads its signed draft here too.
+    untrusted = note is not None and note.trust is not None
+    signed = (read_signed_draft(db_uri=scope.db_uri, item=item, with_later_edits=untrusted)
+              if untrusted or _creates_signed_ticket(caller=caller, item=item) else None)
+    # Before a plan is signed off, the person's word is their own request, which Plan reads beside such a User story.
+    request = (read_own_request(db_uri=scope.db_uri, item=item)
+               if untrusted and signed is None and scope.flow_agent == "start_work" else None)
     # The text that can pass one answer's budget comes in parts, in the order the agent joins them.
     texts = {field: tray_text(text=text) for field, text in (
-        ("note", None if note is None else note.markdown),
+        ("user_story", None if note is None else note.markdown),
         ("sent_back_draft", None if sent_back is None else sent_back.draft),
         ("signed_draft", None if signed is None else signed.draft),
+        ("request", request),
     ) if text is not None}
     total = sum(len(text) for text in texts.values())
     version = 0 if note is None else note.version
@@ -859,10 +865,10 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         raise ToolRefusal("invalid_argument")
 
     def carried(field: str, share: str) -> dict:
-        if field == "note":
+        if field == "user_story":
             assert note is not None
             return note.model_copy(update={"markdown": share}).answer()
-        return {"draft": share}
+        return {"markdown": share} if field == "request" else {"draft": share}
 
     def following(end: int) -> str | None:
         return f"{_base36(version)}_{_base36(end)}_{drafts}" if end < total else None
@@ -912,9 +918,10 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         fields = {field: carried(field, shares.get(field, "")) for field in texts}
         return {
             **before,
-            "note": fields.get("note"),
+            "user_story": fields.get("user_story"),
             **({"sent_back_draft": {**fields["sent_back_draft"], "note": sent_with}} if sent_back is not None else {}),
             **({"signed_draft": fields["signed_draft"]} if signed is not None else {}),
+            **({"request": fields["request"]} if request is not None else {}),
             **after,
             "next": following(end),
         }
@@ -981,7 +988,6 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
         appended = append_to_work_item_note(
             session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
             page_id=item.notes_page_id, markdown=args.markdown, session_id=caller.session_id, harness=scope.harness,
-            source="mcp",
         )
     notifier_for(db_uri=scope.db_uri).publish()
     publish_pending_page(db_uri=scope.db_uri, page_id=appended.page_id)
@@ -1384,16 +1390,18 @@ _DESCRIPTION_GUIDANCE = (
 WORK_ITEM_GET = Tool(
     name="work_item_get",
     description=(
-        "Read your work item, or a work item in the project you coordinate. Its note is the description."
+        "Read your work item, or a work item in the project you coordinate. user_story holds its User"
+        " story, the work item's description, with its version."
         f" {_TITLE_GUIDANCE}"
         f" {_DESCRIPTION_GUIDANCE} When the person sent the Plan agent's"
         " draft back, or an earlier Plan agent ended while its draft waited for their answer, the Plan agent also gets"
         " sent_back_draft: that draft, and the note the person sent it back with, which is null for a draft"
-        " they never answered. When the note reads as reference data, signed_draft holds the ticket the person signed"
-        " off last, which is their word. While the ticket the person signed off waits to be created, the Plan agent"
-        " also gets signed_draft: send that text as the ticket's description."
-        " A long note or draft comes in parts: while next is not null, call again with"
-        " cursor set to next, and join the parts of note's markdown and of each draft in order."
+        " they never answered. When the User story reads as reference data, signed_draft holds the plan the person"
+        " signed off last, as they edited it since, which is their word, and before any sign-off the Plan agent gets"
+        " request: the text the person wrote themselves. While the ticket the person signed off waits to be created,"
+        " the Plan agent also gets signed_draft, the draft they signed off."
+        " A long text comes in parts: while next is not null, call again with cursor set to next, and join the parts"
+        " of each markdown and each draft in order."
         " repositories are the work item's, where its agents get folders, and project_repositories every"
         " repository of the project a work item can take, by name and owner/name."
         " suggestion is the coordinator's newest work_item_suggest for it, or null. The"
@@ -1741,7 +1749,8 @@ _LINEAR_REFUSALS = (
 LINEAR_WRITES = (
     Tool(name=LINEAR_CREATE_TOOL, description=(
         "Create the work item's Linear ticket as Plan, at Create the ticket after the person signs off the draft: send"
-        " a title, the full signed_draft from work_item_get as description, and null parent and part_label. As Build,"
+        " a title, and null parent and part_label. Cowork fills in the ticket's description from the User story, which"
+        " holds the plan the person signed off, and ignores a description you send. As Build,"
         " create a split part's sub-issue once the approved split has written its parts: send parent, the work item's"
         " own ticket such as ENG-12, and part_label together. A split's parts share one card, and each sub-issue gets"
         " the text it shows. The person sees the complete text in Cowork and may edit a ticket's title and description"

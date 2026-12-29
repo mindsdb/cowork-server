@@ -201,7 +201,7 @@ def test_every_deletable_kind_moves_to_the_trash_and_every_other_kind_stays(
 
 
 def test_the_kept_kinds_are_the_note_and_the_project_pages():
-    assert KEPT_KINDS == ["context", "log", "note", "readme", "resume", "state"]
+    assert KEPT_KINDS == ["context", "log", "readme", "resume", "state", "user_story"]
     # No page of kind prompt can be stored with a file, and Delete would refuse one.
     assert "prompt" not in DELETABLE_KINDS
 

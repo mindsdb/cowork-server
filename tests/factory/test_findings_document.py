@@ -8,10 +8,11 @@ from sqlmodel import select
 
 from cowork.factory import library
 from cowork.factory.findings_document import findings_page_id
-from cowork.factory.models import FactoryWorkItemRow, LibraryPageRow, PageVersionRow
+from cowork.factory.library_contracts import PageActor
+from cowork.factory.models import FactoryFindingsHandoff, FactoryWorkItemRow, LibraryPageRow, PageVersionRow
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, join_work_item
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.write_path import publish_library_page_after_commit, read_transaction, write_transaction
 from tests.factory import test_work_items
 
 store = test_work_items.store
@@ -59,18 +60,29 @@ def test_stages_edit_one_document_and_another_items_member_cannot_write_it(store
         assert [v.actor["id"] for v in versions if v.actor["kind"] == "session"] == ["start_work", "build", "review"]
 
 
-def test_signed_plan_auto_and_three_handoffs_survive_duplicate_delivery(store):
+def quote_signed_plan(scope, item, *, plan):
+    """Store the findings page as an earlier build left it at a sign-off: ``plan`` quoted under Signed plan, in a
+    version its receipt names."""
+    quoted = "\n".join("> " + line for line in plan.splitlines())
+    with write_transaction(db_uri=scope["db_uri"]) as db:
+        page = library.ensure_findings_page(session=db, item=item, at=datetime.now(UTC))
+        title, rest = library._markdown(body=library._head_body(session=db, page=page)).split("## Decisions", 1)
+        saved = library._save_version(
+            session=db, page=page, body=f"{title}## Signed plan\n\n{quoted}\n\n## Decisions{rest}".encode(),
+            actor=PageActor(kind="session", id="plan"), base_version=page.head_version, at=datetime.now(UTC),
+            summary="Plan signed off",
+        )
+        db.add(FactoryFindingsHandoff(
+            page_id=page.page_id, handoff_id="plan:earlier", signed_plan_version=saved.version,
+        ))
+        publish_library_page_after_commit(session=db, page_id=page.page_id)
+
+
+def test_auto_and_three_handoffs_survive_duplicate_delivery(store):
     scope, project = store
     item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Update the guide"))
     instant = datetime.now(UTC)
     page_id = findings_page_id(item.id)
-    signed = "## Story\n\nThe signed draft.\n\n## Decisions\n\nA heading inside the plan."
-    for _ in range(2):
-        with write_transaction(db_uri=scope["db_uri"]) as db:
-            assert library.save_findings_plan(
-                session=db, item=item, signed_plan=signed, session_id="plan-session", at=instant,
-                sign_off_id="plan:accepted",
-            ) == page_id
     with write_transaction(db_uri=scope["db_uri"]) as db:
         library.append_auto_decision(
             session=db, item=item, line="Used the short path because the checks passed.", summary="Auto picked", at=instant,
@@ -80,11 +92,10 @@ def test_signed_plan_auto_and_three_handoffs_survive_duplicate_delivery(store):
             with write_transaction(db_uri=scope["db_uri"]) as db:
                 assert library.append_findings_handoff(
                     session=db, item=item, stage=stage, handoff_id=f"handoff:{stage}", summary=f"Finished {stage.replace('_', ' ')}",
-                    signed_plan=None, session_id=stage, at=instant,
+                    session_id=stage, at=instant,
                 ) == page_id
     text = library.get_page(**scope, page_id=page_id).body_markdown
-    assert text.count("The signed draft.") == 1
-    assert "\n> ## Decisions\n" in text
+    assert "## Signed plan" not in text
     assert text.count("Used the short path because the checks passed.") == 1
     changes = text.split("\n## Change log\n", 1)[1]
     assert changes.count("Finished ") == 3
@@ -102,14 +113,15 @@ def test_current_build_save_keeps_the_signed_plan_and_one_log_entry_per_handoff(
     page_id = findings_page_id(item.id)
     join_work_item(**scope, work_item_id=item.id, session_id="build")
 
-    def handoff(*, stage, summary, signed_plan=None):
+    def handoff(*, stage, summary):
         with write_transaction(db_uri=scope["db_uri"]) as db:
             library.append_findings_handoff(
                 session=db, item=item, stage=stage, session_id=stage, handoff_id=f"handoff:{stage}",
-                summary=summary, signed_plan=signed_plan, at=datetime.now(UTC),
+                summary=summary, at=datetime.now(UTC),
             )
 
-    handoff(stage="start_work", summary="Ready to build.", signed_plan="## Story\n\nKeep both columns.")
+    quote_signed_plan(scope, item, plan="## Story\n\nKeep both columns.")
+    handoff(stage="start_work", summary="Ready to build.")
     head = library.get_page(**scope, page_id=page_id)
     changes = "## Decisions\n\nKeep the order for compatibility.\n\n## Findings\n\n### Build\n\nBoth columns exported."
     library.write_page(
@@ -203,7 +215,7 @@ def test_agent_save_keeps_examples_and_sections_beside_the_log(store):
     with write_transaction(db_uri=scope["db_uri"]) as db:
         library.append_findings_handoff(
             session=db, item=item, stage="build", session_id="build", handoff_id="handoff:build",
-            summary="Verified.", signed_plan=None, at=datetime.now(UTC),
+            summary="Verified.", at=datetime.now(UTC),
         )
     result = library.get_page(**scope, page_id=page_id).body_markdown
     assert result.startswith(changed + signed + "## Change log\r\n\r\n**")
@@ -295,7 +307,7 @@ def test_formatting_cannot_remove_plan_protection_or_change_where_a_handoff_goes
     with write_transaction(db_uri=scope["db_uri"]) as db:
         library.append_findings_handoff(
             session=db, item=item, stage="build", session_id="build", handoff_id="handoff:build",
-            summary="Verified.", signed_plan=None, at=datetime.now(UTC),
+            summary="Verified.", at=datetime.now(UTC),
         )
     text = read().body_markdown
     assert "**Change log**\n---\n\n**" in text and "· Build: Verified.\n\nEarlier entry." in text
@@ -368,7 +380,7 @@ def test_active_page_cannot_be_archived_and_an_old_archive_needs_restore_before_
         with write_transaction(db_uri=scope["db_uri"]) as db:
             return library.append_findings_handoff(
                 session=db, item=item, stage="start_work", session_id="plan", handoff_id="handoff:plan",
-                summary="Ready to build.", signed_plan="Approved.", at=datetime.now(UTC),
+                summary="Ready to build.", at=datetime.now(UTC),
             )
 
     for write in (handoff, lambda: save("Working.")):
@@ -382,7 +394,7 @@ def test_active_page_cannot_be_archived_and_an_old_archive_needs_restore_before_
     with pytest.raises(library.LibraryError, match="kind_not_deletable"):
         library.trash_page(**scope, page_id=old.page_id)
     text = read().body_markdown
-    assert "Working." in text and "Approved." in text and text.count("Ready to build.") == 1
+    assert "Working." in text and text.count("Ready to build.") == 1
 
 
 def test_older_items_keep_their_pages_and_versions_at_their_original_links(store, page_of_kind):
@@ -398,34 +410,27 @@ def test_older_items_keep_their_pages_and_versions_at_their_original_links(store
 
 
 @pytest.mark.parametrize("edited", [False, True])
-def test_revised_signed_plan_replaces_only_its_own_text_and_publishes_the_file(store, edited):
+def test_an_old_quote_of_the_plan_is_cowork_own_only_while_nobody_edited_it(store, edited):
     scope, project = store
     item = create_work_item(**scope, project_id=project, item=WorkItemCreate(title="Revise the plan"))
     page_id = findings_page_id(item.id)
 
-    def sign(text, approval):
-        with write_transaction(db_uri=scope["db_uri"]) as db:
-            library.save_findings_plan(
-                session=db, item=item, signed_plan=text, session_id="plan", at=datetime.now(UTC), sign_off_id=approval,
-            )
+    def quote():
+        text = library.get_page(**scope, page_id=page_id).body_markdown
         with read_transaction(db_uri=scope["db_uri"]) as db:
-            row = db.get(LibraryPageRow, page_id)
-            assert row.pending_version is None
-            return library.page_file_path(session=db, page=row).read_text()
+            span = library._untouched_signed_block(session=db, page=db.get(LibraryPageRow, page_id), body=text)
+        return None if span is None else text[slice(*span)]
 
-    assert "> Original plan" in sign("Original plan", "plan:first")
+    assert quote() is None
+    quote_signed_plan(scope, item, plan="Original plan\n\nWith a second paragraph.")
+    assert quote() == "> Original plan\n> \n> With a second paragraph."
     head = library.get_page(**scope, page_id=page_id)
     text = head.body_markdown + "\nKeep this manual note.\n"
     if edited:
         text = text.replace("> Original plan", "> Edited plan note")
     library.save_page_version(**scope, page_id=page_id, base_version=head.version, markdown=text,
                               summary=None, save_id=str(uuid4()))
-    revised = sign("Revised plan", "plan:second")
-    assert revised.count("> Revised plan") == 1
-    assert "> Original plan" not in revised
-    assert ("> Edited plan note" in revised) == edited
-    assert "Keep this manual note." in revised
-    assert sign("Revised plan", "plan:second") == revised
+    assert quote() == (None if edited else "> Original plan\n> \n> With a second paragraph.")
 
 
 def test_tray_keeps_the_author_of_an_earlier_passage_and_peer_reads_are_scoped(store):

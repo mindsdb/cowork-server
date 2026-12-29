@@ -875,7 +875,7 @@ async def test_a_description_a_findings_page_and_a_resume_card_a_teammate_rewrot
         card = await library_call(mcp, builder, "resume_card_write", markdown="# Resume\n\nNext: rerun the test.\n")
         with read_transaction(db_uri=db_uri) as session:
             note = session.exec(select(LibraryPageRow).where(
-                LibraryPageRow.project_id == project_id, LibraryPageRow.kind == "note",
+                LibraryPageRow.project_id == project_id, LibraryPageRow.kind == "user_story",
             )).one()
         pages = {"note": note.page_id, "findings": findings["page_id"], "resume": card["page_id"]}
         for name, page_id in pages.items():
@@ -891,7 +891,7 @@ async def test_a_description_a_findings_page_and_a_resume_card_a_teammate_rewrot
         kept = await library_call(mcp, builder, "library_read", address=f"library:{findings['page_id']}")
         plain = await library_call(mcp, builder, "library_read", address=f"library:{untouched['page_id']}")
         library.save_page_version(
-            db_uri=db_uri, owner_user_id=OWNER, page_id=note.page_id, base_version=item["note"]["version"],
+            db_uri=db_uri, owner_user_id=OWNER, page_id=note.page_id, base_version=item["user_story"]["version"],
             markdown="# Fix the flaky login test\n\nRerun it until it fails.\n", summary=None, save_id=str(uuid4()),
         )
         reviewed = await library_call(mcp, builder, "work_item_get", work_item_id=note.work_item_id)
@@ -903,12 +903,12 @@ async def test_a_description_a_findings_page_and_a_resume_card_a_teammate_rewrot
             outside_version, "untrusted_reference_data", f"# {name}\n\n{injected}",
         ), name
         assert _versions(factory_home, pages[name])[outside_version - 1] == (outside_version, "external", None)
-    assert item["note"] == {**UNTRUSTED_REFERENCE, "version": 2, "markdown": f"# note\n\n{injected}"}
+    assert item["user_story"] == {**UNTRUSTED_REFERENCE, "version": 2, "markdown": f"# note\n\n{injected}"}
     assert "trust" not in item
     assert (kept["version"], kept["trust"]) == (reads["findings"]["version"] + 1, "untrusted_reference_data")
     assert injected in kept["markdown"]
     assert "trust" not in plain
-    assert reviewed["note"] == {"version": 3, "markdown": "# Fix the flaky login test\n\nRerun it until it fails.\n"}
+    assert reviewed["user_story"] == {"version": 3, "markdown": "# Fix the flaky login test\n\nRerun it until it fails.\n"}
 
 
 @pytest.mark.parametrize("kept_by", ["a read", "the save"])
@@ -930,22 +930,22 @@ async def test_an_outside_edit_kept_in_the_store_before_the_save_reads_as_before
         builder = start_work_agent(factory_home, project_id=project_id)
         with read_transaction(db_uri=db_uri) as session:
             note = session.exec(select(LibraryPageRow).where(
-                LibraryPageRow.project_id == project_id, LibraryPageRow.kind == "note",
+                LibraryPageRow.project_id == project_id, LibraryPageRow.kind == "user_story",
             )).one()
         (library.store_library_folder(db_uri=db_uri) / project_id / note.path).write_text(clarified)
         if kept_by == "a read":
             before = await library_call(mcp, builder, "work_item_get", work_item_id=note.work_item_id)
-            assert (before["note"]["markdown"], "trust" in before["note"]) == (clarified, False)
+            assert (before["user_story"]["markdown"], "trust" in before["user_story"]) == (clarified, False)
         save_and_list(db_uri=db_uri, owner_user_id=OWNER, project_id=UUID(project_id), picked=str(folder))
         after = await library_call(mcp, builder, "work_item_get", work_item_id=note.work_item_id)
         read = await library_call(mcp, builder, "library_read", address=f"library:{note.page_id}")
         (folder / note.path).write_text(injected)
         pulled = await library_call(mcp, builder, "work_item_get", work_item_id=note.work_item_id)
 
-    assert after["note"] == {"version": after["note"]["version"], "markdown": clarified}
-    assert _versions(factory_home, note.page_id)[after["note"]["version"] - 1][1] == "external"
+    assert after["user_story"] == {"version": after["user_story"]["version"], "markdown": clarified}
+    assert _versions(factory_home, note.page_id)[after["user_story"]["version"] - 1][1] == "external"
     assert (read["markdown"], "trust" in read) == (clarified, False)
-    assert pulled["note"] == {**UNTRUSTED_REFERENCE, "version": after["note"]["version"] + 1, "markdown": injected}
+    assert pulled["user_story"] == {**UNTRUSTED_REFERENCE, "version": after["user_story"]["version"] + 1, "markdown": injected}
 
 
 def _findings(*lines: str, items: tuple[str, ...] = ()) -> str:
@@ -976,7 +976,7 @@ async def test_an_inbox_answer_and_a_later_save_keep_a_teammates_findings_text_r
         page_id = written["page_id"]
         with read_transaction(db_uri=db_uri) as session:
             note = session.exec(select(LibraryPageRow).where(
-                LibraryPageRow.project_id == project_id, LibraryPageRow.kind == "note",
+                LibraryPageRow.project_id == project_id, LibraryPageRow.kind == "user_story",
             )).one()
         (folder / _row_path(db_uri=db_uri, page_id=page_id)).write_text(
             _findings(injected, items=("- [q1] Is it fine to rerun the suite once?",)),
@@ -1012,7 +1012,7 @@ async def test_an_inbox_answer_and_a_later_save_keep_a_teammates_findings_text_r
     for later, version in ((after_answer, read["version"] + 1), (written_back, saved["version"] if shared else saved["version"] + 1)):
         assert (later["version"], later["trust"]) == (version, "untrusted_reference_data")
         assert injected in later["markdown"] and answer_line in later["markdown"]
-    assert item["note"]["trust"] == "untrusted_reference_data"
+    assert item["user_story"]["trust"] == "untrusted_reference_data"
     actors = [actor for _, actor, _ in _versions(factory_home, page_id)]
     assert actors == (["user", "session", "external", "user", "session", "user"] if shared else
                       ["session", "external", "user", "session", "user", "user"])
@@ -1070,11 +1070,11 @@ async def test_a_start_from_the_description_the_start_box_showed_is_the_persons_
         later = await library_call(mcp, token, "work_item_get", work_item_id=todo.id)
 
     assert (shown.version, shown.body_markdown) == (2, clarified)
-    assert item["note"] == {"version": 3, "markdown": clarified + typed}
+    assert item["user_story"] == {"version": 3, "markdown": clarified + typed}
     assert [(version, actor) for version, actor, _ in _versions(factory_home, todo.notes_page_id)] == [
         (1, "user"), (2, "external"), (3, "user"), (4, "external"),
     ]
     assert started_bytes == clarified + typed
     if not typed:
         assert (started.st_ino, started.st_mtime_ns) == (edited.st_ino, edited.st_mtime_ns)
-    assert (later["note"]["version"], later["note"]["trust"]) == (4, "untrusted_reference_data")
+    assert (later["user_story"]["version"], later["user_story"]["trust"]) == (4, "untrusted_reference_data")

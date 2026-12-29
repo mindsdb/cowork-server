@@ -1,13 +1,13 @@
-"""An agent's append to a work item's description is its save of that page, so it answers a tray send on the
-description as a ``library_write`` save answers one on its page. A Sign off appends too, but it is the person's
-click and answers nothing."""
+"""An agent's append to a work item's User story is its save of that page, so it answers a tray send on the page as a
+``library_write`` save answers one on its page. A Sign off saves the User story too, but it is the person's click and
+answers nothing."""
 
 import pytest
 
 from cowork.factory import events
 from cowork.factory.contract import FACTORY_TRAY_SEND_PATH
 from cowork.factory.event_stream import append_event
-from cowork.factory.library import append_to_work_item_note
+from cowork.factory.library import append_to_work_item_note, save_signed_user_story
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
@@ -27,9 +27,9 @@ from tests.factory.tray_setup import (
 )
 
 
-@pytest.mark.parametrize(("source", "state"), [("mcp", "answered"), ("window", "read")])
-def test_an_mcp_append_in_the_reading_turn_answers_the_send_on_the_description(
-    *, factory_home, library_api, handoff_held, factory_work_item_project, source, state,
+@pytest.mark.parametrize("signed_off", [False, True], ids=["an append", "a Sign off"])
+def test_an_append_in_the_reading_turn_answers_the_send_on_the_user_story_and_a_sign_off_answers_none(
+    *, factory_home, library_api, handoff_held, factory_work_item_project, signed_off,
 ):
     run_factory_migrations(db_uri=factory_home.db_uri)
     item = create_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, project_id=factory_work_item_project,
@@ -59,13 +59,20 @@ def test_an_mcp_append_in_the_reading_turn_answers_the_send_on_the_description(
     assert _send(factory_home=factory_home, send_id=answer["send_id"]).state == "read"
 
     with write_transaction(db_uri=factory_home.db_uri) as session:
-        appended = append_to_work_item_note(
-            session=session, owner_user_id=OWNER, project_id=factory_work_item_project, work_item_id=item.id,
-            page_id=item.notes_page_id, markdown="The clock drifts on Mondays.", session_id=WRITER,
-            harness="claude_code", source=source,
-        )
+        if signed_off:
+            saved = save_signed_user_story(
+                session=session, item=item, draft="The clock drifts on Mondays.", ask_id="sign-off", session_id=WRITER,
+                harness="claude_code",
+            )
+        else:
+            saved = append_to_work_item_note(
+                session=session, owner_user_id=OWNER, project_id=factory_work_item_project, work_item_id=item.id,
+                page_id=item.notes_page_id, markdown="The clock drifts on Mondays.", session_id=WRITER,
+                harness="claude_code",
+            )
+    assert saved.version == 2
 
     stored = _send(factory_home=factory_home, send_id=answer["send_id"])
     assert (stored.state, stored.answered_version) == (
-        (state, appended.version) if state == "answered" else (state, None)
+        ("read", None) if signed_off else ("answered", saved.version)
     )

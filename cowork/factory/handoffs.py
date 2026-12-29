@@ -50,6 +50,7 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, StageStep, default_steps
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
+from cowork.factory.user_story import newest_edit_since, newest_user_version, plan_signed_off, signed_story_version
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent,
     RepositorySelection, WorkItem, WorkItemPatch, WorkKind, short_work_item_id,
@@ -815,13 +816,38 @@ def reopen_handoffs_for_kind(*, session: Session, item: WorkItem) -> None:
 
 
 def record_document_handoff(*, session: Session, item: WorkItem, session_id: str, stage: FlowAgent, summary: str) -> None:
-    """One entry per completed stage run, whether the agent or the window opens its successor."""
+    """One entry per completed stage run, whether the agent or the window opens its successor. Plan's stage gets none
+    here, since each of its sign-offs writes its own (``record_plan_sign_off``)."""
     from cowork.factory.library import append_findings_handoff
 
+    if stage == "start_work":
+        return
     append_findings_handoff(
         session=session, item=item, session_id=session_id, stage=stage, handoff_id=f"handoff:{session_id}",
-        summary=summary, signed_plan=None, at=datetime.now(UTC),
+        summary=summary, at=datetime.now(UTC),
     )
+
+
+def record_plan_sign_off(*, session: Session, item: WorkItem, signed: AskRow, version: int) -> None:
+    """The Findings' change log entry of the Plan sign-off ``signed``, one for each sign-off, which names the
+    ``version`` of the User story that holds the signed plan and never the plan's own text."""
+    from cowork.factory.library import append_findings_handoff
+
+    assert signed.session_id is not None
+    stopped = " The user stopped the work item here." if signed.decision == "stop_here" else ""
+    append_findings_handoff(
+        session=session, item=item, session_id=signed.session_id, stage="start_work", handoff_id=f"plan:{signed.ask_id}",
+        summary=f"Signed off as version {version} of the User story.{stopped}", at=datetime.now(UTC),
+    )
+
+
+def signed_plan_pointer(*, session: Session, item: WorkItem) -> str:
+    """What the ask of the agent after Plan says in place of the plan: which version of the User story holds it. A plan
+    signed off before the sign-off saved it as a version of its own is named with no version."""
+    version = signed_story_version(session=session, work_item_id=item.id)
+    if version is None:
+        return "The signed plan is in the User story."
+    return f"The signed plan is version {version} of the User story."
 
 
 def _open(
@@ -970,7 +996,8 @@ def sign_off_then(
     whose harness decides what its Sign off leaves due, and ``suggested`` is the suggestion the sign-off keeps. A
     next agent's ``next_pick`` is the pick its opened ask would propose: the hand-off's opening with ``suggested``
     laid over it, as ``_open`` lays it, and its ``next_start_line_heads`` the opening words of that ask's start line,
-    which a Sign off opens with no note and no Library page to update.
+    which a Sign off opens with no note and no Library page to update. Plan's ``replaces_edit`` is the newest version
+    of the User story that the user or an outside edit wrote since ``launch``, which the signed plan replaces.
 
     None while the work item has no kind, since no agent follows Plan yet. None too where the agent's own work goes
     on and only Cowork's line would carry it there, on a harness Cowork has no sender for
@@ -981,9 +1008,12 @@ def sign_off_then(
     if item.work_kind is None:
         return None
     send_back_to = send_back_target(item=item, flow_agent=flow_agent)
+    replaces_edit = None
+    if flow_agent == "start_work" and item.notes_page_id is not None:
+        replaces_edit = newest_edit_since(session=session, page_id=item.notes_page_id, at=launch.at)
     if flow_agent == "start_work" and _offers_linear_ticket(session=session, item=item, harness=launch.harness):
         # Plan's ticket has a line on every harness, an Anton Plan's by its own sender (``anton_ticket_line``).
-        return SignOffThen(goes_on="linear_ticket", send_back_to=send_back_to)
+        return SignOffThen(goes_on="linear_ticket", send_back_to=send_back_to, replaces_edit=replaces_edit)
     goes_on: SignOffGoesOn = "draft_pr"
     if not _offers_draft_pr(item=item, flow_agent=flow_agent, harness=launch.harness):
         next_agent = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
@@ -996,19 +1026,20 @@ def sign_off_then(
             return SignOffThen(
                 next_agent=next_agent, send_back_to=send_back_to, next_pick=next_pick,
                 next_start_line_heads=_start_line_heads(item=item, next_agent=next_agent, update_page_id=None),
+                replaces_edit=replaces_edit,
             )
         goes_on = "own_work"
     if launch.harness not in LINE_HARNESSES:
         return None
-    return SignOffThen(goes_on=goes_on, send_back_to=send_back_to)
+    return SignOffThen(goes_on=goes_on, send_back_to=send_back_to, replaces_edit=replaces_edit)
 
 
 def sign_off_buttons(then: SignOffThen | None) -> SignOffThen | None:
-    """What the buttons of a sign-off with ``then`` name: all of it but ``next_pick``, the pick the window's picks
-    pill opens on, and ``next_start_line_heads``, the start line its menu shows. The one-click Start sends the pick
-    the pill shows, so a pick that changed after the sign-off opened, as when the person turned off "Suggest each
-    agent's picks", changes no button, and the answer takes the click as it is. The next agent's ask then proposes
-    the pick and the start line as they stand."""
+    """What the buttons of a sign-off with ``then`` name, and the edit its card says they replace: all of it but
+    ``next_pick``, the pick the window's picks pill opens on, and ``next_start_line_heads``, the start line its menu
+    shows. The one-click Start sends the pick the pill shows, so a pick that changed after the sign-off opened, as when
+    the person turned off "Suggest each agent's picks", changes no button, and the answer takes the click as it is. The
+    next agent's ask then proposes the pick and the start line as they stand."""
     return then.model_copy(update={"next_pick": None, "next_start_line_heads": None}) if then is not None else None
 
 
@@ -1073,8 +1104,8 @@ def open_manual_gate_in_transaction(*, session: Session, item: WorkItem, subject
     else:
         target = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
         kind = "next" if target else "final"
-    return _open(session=session, item=item, subject_session_id=subject_session_id, source="window",
-                 kind=kind, next_agent=target, summary=signed.summary if signed else "")
+    return _open(session=session, item=item, subject_session_id=subject_session_id, source="window", kind=kind,
+                 next_agent=target, summary=signed_plan_pointer(session=session, item=item) if signed else "")
 
 
 def open_manual_gate(*, db_uri: str, owner: str, work_item_id: str, request: GateRequest) -> Ask:
@@ -1696,8 +1727,8 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
                 raise HandoffError("invalid_argument", hint="Include findings with raised, confirmed and refuted counts, even when zero.")
             _record_findings(session=db, session_id=session_id, findings=args.findings, new_handoff=bool(notification))
         if notification and item.flow_step == "start_work" and args.agent_step == "sign_off" and args.summary:
-            # The person signs off the draft the ask shows, and their Sign off adds that text to the work item's
-            # description (``handoff_answers``), so a draft the ask cut or redacted opens no sign-off.
+            # The person signs off the draft the ask shows, and their Sign off saves that text as the work item's
+            # User story (``handoff_answers``), so a draft the ask cut or redacted opens no sign-off.
             ask = db.get(AskRow, result["gate_ask_id"])
             if ask.summary != args.summary:
                 raise HandoffError("draft_not_shown_in_full", hint=draft_refusal_hint(draft=args.summary))
@@ -1757,7 +1788,7 @@ def read_sent_back_draft(*, db_uri: str, item: WorkItem) -> SentBackDraft | None
     person's answer, and an end the person did not choose leaves it open too (``ask_broker.pending_start_draft``). A
     later draft of either kind replaces an earlier one. A sign-off with no draft in it, as one the person opened by
     hand, replaces nothing, whether it closed unanswered or the person sent it back. A draft the person signed off
-    is in the description, so that answer carries nothing and ends the carrying of any draft before it."""
+    is the User story, so that answer carries nothing and ends the carrying of any draft before it."""
     with read_transaction(db_uri=db_uri) as db:
         newest = db.exec(select(AskRow).where(
             AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
@@ -1775,35 +1806,57 @@ def read_sent_back_draft(*, db_uri: str, item: WorkItem) -> SentBackDraft | None
 
 
 class SignedDraft(BaseModel):
-    """The Start work draft the person signed off last, read from its answered sign-off."""
+    """The plan the person signed off last, in their own words since."""
 
-    #: The draft as its sign-off showed it to the person, whole.
+    #: The draft as its sign-off showed it to the person, whole, or the User story as they edited it after that.
     draft: str
 
 
-def signed_draft_in_transaction(*, session: Session, item: WorkItem, excluding: str | None = None) -> SignedDraft | None:
-    """The draft of the work item's newest Start work sign-off that the person signed off, with Sign off or Stop here,
-    leaving out the ask ``excluding`` names, in the caller's transaction, or None before any. Each such sign-off holds
-    a draft, since both answers refuse one with none (``draft_required``), and the answer added that draft to the
-    description (``handoff_answers``)."""
-    query = select(AskRow).where(
+def signed_draft_in_transaction(*, session: Session, item: WorkItem) -> SignedDraft | None:
+    """The draft of the work item's newest Start work sign-off that the person signed off, with Sign off or Stop here
+    (``plan_signed_off``), in the caller's transaction, or None before any. Each such sign-off holds a draft, since
+    both answers refuse one with none (``draft_required``), and the answer saved that draft as the User story
+    (``handoff_answers``)."""
+    signed = session.exec(select(AskRow).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
-        AskRow.work_item_id == item.id, AskRow.kind == "sign_off",
-        col(AskRow.handoff)["flow_agent"].as_string() == "start_work",
-        AskRow.state == "answered", col(AskRow.decision).in_(("sign_off", "stop_here")), AskRow.summary != "",
-    )
-    if excluding is not None:
-        query = query.where(AskRow.ask_id != excluding)
-    signed = session.exec(query.order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+        AskRow.work_item_id == item.id, plan_signed_off(),
+    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
     return None if signed is None else SignedDraft(draft=signed.summary)
 
 
-def read_signed_draft(*, db_uri: str, item: WorkItem) -> SignedDraft | None:
-    """The Start work draft the person signed off last on ``item`` (``signed_draft_in_transaction``). The
-    description may read as untrusted reference data after an outside edit, and the person's signed ticket is
-    their own word, so an agent reads it here unmarked."""
+def read_signed_draft(*, db_uri: str, item: WorkItem, with_later_edits: bool) -> SignedDraft | None:
+    """The Start work draft the person signed off last on ``item`` (``signed_draft_in_transaction``).
+
+    ``with_later_edits`` is for a User story that reads as untrusted reference data after an outside edit. It answers
+    the newest version of the page since the sign-off that is the person's own word, the signed version or a later
+    one they wrote, so an agent reads their plan as they left it, unmarked. A plan signed off before the sign-off
+    saved it as a version of its own is answered as its sign-off showed it."""
     with read_transaction(db_uri=db_uri) as db:
-        return signed_draft_in_transaction(session=db, item=item)
+        signed = signed_draft_in_transaction(session=db, item=item)
+        if signed is None or not with_later_edits or item.notes_page_id is None:
+            return signed
+        version = signed_story_version(session=db, work_item_id=item.id)
+        if version is None:
+            return signed
+        return SignedDraft(draft=_user_text(session=db, page_id=item.notes_page_id, signed=version) or signed.draft)
+
+
+def read_own_request(*, db_uri: str, item: WorkItem) -> str | None:
+    """The newest version of the work item's User story that the person wrote, or None when they wrote none. Before a
+    plan is signed off, that is their own request, which Plan reads beside a head an outside edit changed."""
+    if item.notes_page_id is None:
+        return None
+    with read_transaction(db_uri=db_uri) as db:
+        return _user_text(session=db, page_id=item.notes_page_id, signed=None)
+
+
+def _user_text(*, session: Session, page_id: str, signed: int | None) -> str | None:
+    from cowork.factory.library import page_version_markdown_in_transaction
+
+    version = newest_user_version(session=session, page_id=page_id, signed=signed)
+    if version is None:
+        return None
+    return page_version_markdown_in_transaction(session=session, page_id=page_id, version=version)
 
 
 def open_ended_card(*, session: Session, item: WorkItem, subject_session_id: str) -> Ask:

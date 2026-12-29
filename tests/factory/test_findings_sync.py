@@ -359,7 +359,9 @@ def test_rejected_duplicate_create_does_not_prove_ancestry_on_readoption(world):
 def test_stage_save_keeps_plan_and_log_edits_from_linear_and_the_library(world, factory_work_item_project):
     world.allow()
     doc, = world.service.documents.values()
-    doc["content"] = doc["content"].replace("## Signed plan", "## Signed plan\n\n> Confirmed in Linear.")
+    doc["content"] = doc["content"].replace(
+        "## Decisions", "## Signed plan\n\n> Confirmed in Linear.\n\n## Decisions",
+    )
     world.reconcile()
     world.write(world.read().body_markdown + "\nAdded in the Library.\n")
     world.reconcile()
@@ -462,7 +464,7 @@ def test_apply_preserves_an_adjacent_decision_changed_only_in_linear(world, orde
 
 
 @pytest.mark.parametrize("published", [True, False], ids=["already-synced", "still-local"])
-def test_stale_editor_cannot_erase_a_signed_plan_and_handoff(world, published):
+def test_stale_editor_cannot_erase_a_handoff(world, published):
     initial = world.read()
     world.allow()
     remote, = world.service.documents.values()
@@ -470,7 +472,7 @@ def test_stale_editor_cannot_erase_a_signed_plan_and_handoff(world, published):
     with write_transaction(db_uri=world.db_uri) as db:
         library.append_findings_handoff(
             session=db, item=item, stage="start_work", at=datetime.now(UTC), session_id="plan",
-            handoff_id="handoff:plan", signed_plan="Only read the public list.", summary="Approved for Build.",
+            handoff_id="plan:signed", summary="Approved for Build.",
         )
     if published:
         world.reconcile()
@@ -487,7 +489,7 @@ def test_stale_editor_cannot_erase_a_signed_plan_and_handoff(world, published):
     sync.resolve_conflict(**world.target, local_version=state.conflict_version, common_version=state.common_version,
                           apply=True, shown=state.destination)
     assert world.read().body_markdown == remote["content"]
-    for line in ("Keep the retry.", "Only read the public list.", "Approved for Build."):
+    for line in ("Keep the retry.", "Approved for Build."):
         assert remote["content"].count(line) == 1
 
 

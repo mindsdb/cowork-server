@@ -322,10 +322,10 @@ class ProjectImage(PastedImage):
     absolute_path: str
 
 
-#: A work item's note page, as ``initial_path`` places every page of kind
-#: ``note``: ``note/<day>-<slug>-<page id>.md``. Only its folder shapes the
+#: A work item's User story, as ``initial_path`` places every page of its
+#: kind: ``note/<day>-<slug>-<page id>.md``. Only its folder shapes the
 #: link a project image answers with.
-_NOTE_PAGE_PATH = initial_path(kind="note", title="page", day=date.min, page_id="page")
+_NOTE_PAGE_PATH = initial_path(kind="user_story", title="page", day=date.min, page_id="page")
 
 
 def _write_new_image(*, folder: PinnedDir, name: str, data: bytes, mode: int) -> None:

@@ -67,6 +67,9 @@ class LinearDraft(_Fields):
 
 
 class LinearCreateInput(LinearDraft):
+    description: Description = Field(default="", description=(
+        "Leave it out. Cowork fills in the ticket's description from the User story, and a sub-issue's from the split."
+    ))
     parent: IssueRef | None = Field(
         default=None,
         description="Build only: the work item's own Linear ticket, such as ENG-12. Leave it out for the ticket.",
@@ -142,8 +145,12 @@ class LinearTicketCard(_Card):
     kind: Literal["ticket"] = "ticket"
     priority: int = Field(ge=0, le=4)
     title: TicketTitle
+    #: The User story's text, without the characters a card can't draw. It follows the page while the card is open.
     description: Description
-    #: The text the person approved, with their edits. Only an approved card carries it, beside the agent's own draft.
+    #: The version of the User story that ``description`` is read at, which the Create names. None on a card that an
+    #: earlier build opened, which no Create can answer.
+    story_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The text the person approved, with their edits. Only an approved card carries it, beside the text it showed.
     published: LinearDraft | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
@@ -204,6 +211,9 @@ class LinearBinding(_Fields):
     #: The tool call that holds the card, or None until one takes it over. The sub-issues card has none.
     call_id: str | None = None
     priority: int
+    #: The ticket's version of the User story: the one its card shows, and from its Create on, the one that holds the
+    #: approved description. None for the other cards, and for a ticket's card that an earlier build opened.
+    story_version: int | None = None
     #: True once no call may spend the answer.
     abandoned: bool = False
     #: An update's digest of the whole description it was read against.

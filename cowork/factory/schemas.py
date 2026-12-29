@@ -189,6 +189,9 @@ class SnapshotWorkItem(WorkItem):
     done_stage_session: str | None = None
     #: The hand-off the person can close instead of starting its successor, echoed to the Done route.
     close_handoff: CloseHandoff | None = None
+    #: The version of the item's User story that holds the plan the person signed off last
+    #: (``user_story.signed_story_versions``), or None before a sign-off.
+    signed_story_version: int | None = None
 
 
 class LatestPage(BaseModel):

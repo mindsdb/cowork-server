@@ -145,11 +145,10 @@ async def test_capture_signed_drafts(caller, api, factory_work_item_project, fac
 _RULE = ("draft_not_shown_in_full: Keep the draft within 65,536 characters and leave credential-shaped name: value or "
          "name=value text out of it.")
 _SIGNED = DraftOutcome(
-    shown="whole", after_submission="<description>", sign_off="200", after_sign_off="<description>\n\n<draft>",
-    versions=2,
+    shown="whole", after_submission="<description>", sign_off="200", after_sign_off="<draft>", versions=2,
 )
-#: Each cell's outcome at the head. Submitting writes nothing to the description; the Sign off adds the whole draft
-#: under no heading, as one version. A draft the sign-off can't show whole opens nothing, and the refusal says why.
+#: Each cell's outcome at the head. Submitting writes nothing to the description; the Sign off saves the whole draft
+#: as its next version. A draft the sign-off can't show whole opens nothing, and the refusal says why.
 HEAD: dict[str, DraftOutcome] = {
     "8,192 characters": _SIGNED,
     "8,193 characters": _SIGNED,
@@ -168,11 +167,11 @@ HEAD: dict[str, DraftOutcome] = {
 #: here that the column contradicts is corrected to the column, never the other way round.
 EXPECTED: dict[str, str] = {
     "8,192 characters": "The base saved the draft under a Plan draft heading when Start work submitted it; the head "
-                        "adds it with no heading when the person signs it off.",
+                        "saves it as the whole description when the person signs it off.",
     **dict.fromkeys(
         ("8,193 characters", "9,000 characters", "65,536 characters"),
-        "The base refused a draft past its 8,192-character bound; the head shows the whole draft and adds it when "
-        "the person signs it off.",
+        "The base refused a draft past its 8,192-character bound; the head shows the whole draft and saves it "
+        "as the whole description when the person signs it off.",
     ),
     "65,537 characters": "Both refuse; the head's refusal states the 65,536-character bound and the draft's length.",
     "a credential-shaped line": "Both refuse; the head's refusal names the line and the name before the value.",

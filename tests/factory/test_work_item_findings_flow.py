@@ -106,7 +106,9 @@ async def test_one_record_survives_three_stages_and_retried_handoffs(
                          "Preserve the cursor because the initial attempt advanced it.")
         await sign_off(web, client, plan_token, factory_home, linear.DRAFT)
         signed = await mcp.library_call(client, plan_token, "library_read", address=page_id)
-        assert linear.DRAFT in signed["markdown"].split("## Signed plan\n", 1)[1].split("\n## ", 1)[0]
+        assert linear.DRAFT not in signed["markdown"] and "## Signed plan" not in signed["markdown"]
+        story = await mcp.library_call(client, plan_token, "work_item_get", work_item_id=item_id)
+        assert story["user_story"] == {"version": 2, "markdown": linear.DRAFT}
 
         if linked:
             ticket = await linear.create_ticket(web, client, scope=scope, token=plan_token)
@@ -168,6 +170,8 @@ async def test_one_record_survives_three_stages_and_retried_handoffs(
         assert len(entries) == 3
         for label in ("Plan", "Build", "Review"):
             assert sum(f"· {label}:" in line for line in entries) == 1
+        assert sum("Plan: Signed off as version 2 of the User story." in line for line in entries) == 1
+        assert linear.DRAFT not in markdown
 
         if linked:
             synced = await web.post(route + "/retry", headers=start.START)

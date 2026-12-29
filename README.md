@@ -38,7 +38,7 @@ Anton agents that Factory starts show in Agents, and their questions reach the I
 
 Each Factory work item saves a cost line once its outcome is set, and `uv run python -m cowork.factory.queries cost-per-task --db <store>/cowork.db` reports cost per finished work item by kind of work and model, from one store or from several stores' cost line files. [Cost per finished work item](FACTORY.md#cost-per-finished-work-item)
 
-The Plan agent leaves one draft in the Inbox until the person signs off or sends it back. Signing off adds the draft to the work item’s description and opens the next agent’s prompt. When the description still holds the previous signed draft exactly once as an unchanged block, the new draft takes that draft’s place in one version, which History can undo. Sending it back leaves the description as it was and offers a new Plan attempt, which reads the sent-back draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
+The Plan agent leaves one draft in the Inbox until the person signs off or sends it back. Signing off saves the draft as the next version of the work item’s User story, the page of its description, and opens the next agent’s prompt. The request and every edit stay in the page’s history, and the sign-off says when the plan replaces an edit made since Plan started. Sending it back leaves the User story as it was and offers a new Plan attempt, which reads the sent-back draft and the person’s note. [Agent hand-offs](FACTORY.md#agent-hand-offs)
 
 The desktop sidecar records a GitHub PR permission refusal on the fine-grained connection that received it. Project settings can show the warning after a restart. Replacing the token clears the observation.
 

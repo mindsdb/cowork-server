@@ -333,6 +333,9 @@ class SignOffThen(BaseModel):
     #: note, so the ask's start line is the head for the harness it opens on. The window's picks menu shows the head
     #: for the harness its pill shows. Set with ``next_agent``, and only with it (``handoffs.sign_off_then``).
     next_start_line_heads: dict[StartHarness, str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Plan's sign-off only: the newest version of the User story that the user or an outside edit wrote since Plan's
+    #: latest launch, and which the signed plan replaces as the page's text. It stays in the page's versions.
+    replaces_edit: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def _one_way_on(self) -> Self:

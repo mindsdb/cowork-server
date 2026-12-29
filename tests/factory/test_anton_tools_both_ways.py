@@ -194,12 +194,16 @@ def test_no_anton_chat_changes_a_page_or_a_denial_a_claude_code_agent_left(run):
         expected[key] = expected[key].model_copy(update={"writer": None, "title": "Findings · My work", "head_version": 3})
         trashed = f"<trashed:{chat}>"
         expected[trashed] = expected[trashed].model_copy(update={"kind": "plan"})
+    # The base stored each work item's description as a page of kind note, which is its User story's kind now.
+    for key, page in expected.items():
+        if page.kind == "note":
+            expected[key] = page.model_copy(update={"kind": "user_story"})
     # These two items had no writer, so their findings still hold the initial version.
     for chat, item_title in (("claude_code_ended", "My work"), ("unjoined", "Nobody's work")):
         key = f"<findings:{chat}>"
         title = f"Findings · {item_title}"
         expected[key] = PageState(page=key, kind="findings", title=title, writer=None, head_version=1, trashed=False,
-                                  markdown=f"# {title}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n")
+                                  markdown=f"# {title}\n\n## Decisions\n\n## Findings\n\n## Change log\n")
     assert without_anton(run) == expected
     assert [denial for denial in run.denials if not (denial.session or "").startswith("<session:anton")] == BASE.denials
     assert run.claude_code_page_after == _shared_answer(BASE.claude_code_page_after)

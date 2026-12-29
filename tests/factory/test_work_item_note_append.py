@@ -107,7 +107,7 @@ async def test_an_append_lands_after_the_head_as_the_calling_sessions_version(
     # One blank line parts the head from the text, which carries no heading or name of Cowork's. The read passes
     # the text through tray_text, which reads a CR LF as a line end alone, while the file keeps the head's bytes.
     read = await mcp.library_call(client, reader, "work_item_get", work_item_id=item.id)
-    assert read["note"] == {"version": 2, "markdown": tray_text(text=expected)}
+    assert read["user_story"] == {"version": 2, "markdown": tray_text(text=expected)}
     assert note_text(factory_home, item.notes_page_id) == expected
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id), (2, 1, "session", "writer")]
 
@@ -177,7 +177,7 @@ async def test_each_append_records_one_report_written_and_marks_nothing_new(
     # Each report names the appending agent's launch, as a library_write save's report does.
     assert note_reports(factory_home, item.notes_page_id) == [
         ("writer", "mcp", item.id, {
-            "page_id": item.notes_page_id, "report_kind": "note", "version": version, "concurrent_with": None,
+            "page_id": item.notes_page_id, "report_kind": "user_story", "version": version, "concurrent_with": None,
             "concurrent_actor": None, "actor_name": "writer",
         }) for version in (2, 3)
     ]
@@ -249,7 +249,7 @@ async def test_the_append_function_takes_only_the_work_items_own_note(
 
     with pytest.raises(LibraryError) as refused, write_transaction(db_uri=scope.db_uri) as session:
         append_to_work_item_note(session=session, **named, markdown="Not this page's", session_id="writer",
-                                 harness="claude_code", source="mcp")
+                                 harness="claude_code")
 
     assert refused.value.code == "not_found"
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
@@ -419,14 +419,14 @@ async def test_library_write_still_refuses_a_work_items_note(caller, factory_hom
     writer = member(scope, "writer")
     coordinator = mcp.agent_token(scope, "coord", flow_agent="coordinator", work_item_id=None)
     for token in (writer, coordinator):
-        over = await mcp.library_call(client, token, "library_write", kind="note", title=item.title, markdown="Replaced",
+        over = await mcp.library_call(client, token, "library_write", kind="user_story", title=item.title, markdown="Replaced",
                                       page_id=item.notes_page_id, base_version=1)
-        new = await mcp.library_call(client, token, "library_write", kind="note", title="A second note", markdown="New")
+        new = await mcp.library_call(client, token, "library_write", kind="user_story", title="A second note", markdown="New")
         assert (over, new) == ("not_your_page", "not_your_page")
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
     assert note_text(factory_home, item.notes_page_id) == ORIGINAL
     assert factory_home.rows(sql="SELECT kind, count(*) FROM library_pages GROUP BY kind ORDER BY kind") == [
-        ("findings", 1), ("note", 1),
+        ("findings", 1), ("user_story", 1),
     ]
 
 
@@ -483,7 +483,7 @@ async def test_an_outside_edit_to_the_notes_file_survives_the_next_append(
     expected = "Original request, with the person's correction\n\nThe agent's finding"
     assert file.read_text(encoding="utf-8") == expected
     read = await mcp.library_call(client, writer, "work_item_get", work_item_id=item.id)
-    assert read["note"] == {"version": 3, "markdown": expected}
+    assert read["user_story"] == {"version": 3, "markdown": expected}
 
 
 async def test_every_work_items_agent_and_the_coordinator_list_the_tool_with_its_hints(
@@ -512,9 +512,10 @@ def test_the_contract_marker_names_the_tool_and_the_drafts_bound():
     marker = "work-item-note-append"
     assert marker in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / f"{marker}.md").read_text(encoding="utf-8") == (
-        "The MCP server serves work_item_note_append, which appends Markdown to a work item's note as one version and "
-        "answers its version. Each append emits report.written with report_kind note. Plan's sign-off takes a "
-        f"draft of up to {START_DRAFT_MAX_CHARS:,} characters, which enters the note when the user signs off.\n"
+        "The MCP server serves work_item_note_append, which appends Markdown to a work item's User story as one version and "
+        "answers its version. Each append emits report.written with report_kind user_story. Plan's sign-off takes a "
+        f"draft of up to {START_DRAFT_MAX_CHARS:,} characters, which becomes the User story's next version when "
+        "the user signs off.\n"
     )
 
 
@@ -549,7 +550,7 @@ def test_an_anton_agent_appends_through_the_bridge(factory_home, factory_work_it
     assert note_text(factory_home, item.notes_page_id) == f"{before}\n\nFrom Anton"
     assert versions(factory_home, item.notes_page_id)[1:] == [(2, 1, "session", session_id)]
     assert [(session, source, data["report_kind"]) for session, source, _, data in note_reports(factory_home, item.notes_page_id)] == [
-        (session_id, "mcp", "note"),
+        (session_id, "mcp", "user_story"),
     ]
     assert factory_home.rows(sql="SELECT harness FROM factory_events WHERE kind = 'report.written'") == [("anton",)]
     assert versions(factory_home, other.notes_page_id) == [(1, None, "user", scope.user_id)]

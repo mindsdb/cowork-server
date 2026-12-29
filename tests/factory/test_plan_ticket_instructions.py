@@ -48,7 +48,7 @@ async def test_a_plan_reads_the_draft_the_person_signed_while_its_ticket_waits(
         assert "signed_draft" not in await read(client, first_token, item_id)
         assert (await answer(web, draft, "sign_off")).status_code == 200
         signed = await read(client, first_token, item_id)
-        assert "trust" not in signed["note"]
+        assert "trust" not in signed["user_story"]
         assert signed["signed_draft"] == {"draft": DRAFT}
 
         ended = await web.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)
@@ -100,9 +100,10 @@ def test_the_skill_the_frame_and_the_tool_send_a_plan_to_signed_draft():
         assert "Read the signed draft in signed_draft from `work_item_get`" in stop, harness
         assert "create the ticket from its signed_draft." in stop, harness
 
-    assert ("While the ticket the person signed off waits to be created, the Plan agent also gets signed_draft: send"
-            " that text as the ticket's description.") in TOOLS["work_item_get"].description
-    assert "the full signed_draft from work_item_get as description" in CREATE
+    assert ("While the ticket the person signed off waits to be created, the Plan agent also gets signed_draft, the draft"
+            " they signed off.") in TOOLS["work_item_get"].description
+    assert ("Cowork fills in the ticket's description from the User story, which holds the plan the person signed off,"
+            " and ignores a description you send.") in CREATE
 
 
 def test_a_go_changed_that_names_an_earlier_issue_is_reported_not_retried():

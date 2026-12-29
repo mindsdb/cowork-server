@@ -26,14 +26,17 @@ from tests.factory.test_handoff_answers import _only_card, _start_item, _submit_
 from tests.factory.test_handoffs import asks, end_event, running
 from tests.factory.test_launch_go import DESKTOP, OWNER
 from tests.factory.test_linear_provider import LinearService
-from tests.factory.test_start_draft_sign_off import answer, note, start_from
+from tests.factory.test_start_draft_sign_off import answer, start_from, user_story
+from tests.factory.test_work_item_note_append import versions
 
 caller = mcp.caller
 api = start_box.api
 body = start_box.body
 
 DRAFT = "Repair the sync worker. Preserve the cursor across retry."
-TICKET = {"parent": None, "part_label": None, "title": "Repair the worker", "description": DRAFT}
+TICKET = {"parent": None, "part_label": None, "title": "Repair the worker"}
+#: What the ask of the agent after Plan says, once one plan was signed off over the request.
+SIGNED_PLAN = "The signed plan is version 2 of the User story."
 
 
 @pytest.fixture
@@ -67,20 +70,21 @@ async def external_card(scope, call):
 
 @pytest.mark.parametrize(("decision", "edit"), [("allow_once", False), ("allow_once", True), ("deny", False)])
 async def test_create_follows_local_signoff_and_precedes_build(
-    caller, api, factory_work_item_project, linear_project, decision, edit,
+    caller, api, factory_home, factory_work_item_project, linear_project, decision, edit,
 ):
-    item, scope, _, token, client = running(caller, factory_work_item_project, harness="claude_code")
+    item, scope, sid, token, client = running(caller, factory_work_item_project, harness="claude_code")
     client.headers["X-Cowork-MCP-Client"] = BRIDGE
     draft = ('Request: "Add search to `notes.py`." Open `src/notes.py` and run `python3 notes.py search room`.\n\n'
              '[Source](https://example.org/repository)')
-    call = {"parent": None, "part_label": None, "title": "Add search", "description": draft}
+    # The ticket takes the User story's text, whatever description the agent sends.
+    call = {"parent": None, "part_label": None, "title": "Add search", "description": "The agent's own summary."}
     async with api as web:
         assert await mcp.library_call(client, token, "linear_issue_create", **call) == "not_allowed"
         await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
         signoff, = asks(scope)
         receipt = await answer(web, signoff, "sign_off")
         assert receipt.status_code == 200 and receipt.json()["continue_line"]
-        assert (await note(client, token, item))["markdown"].count(draft) == 1
+        assert await user_story(client, token, item) == {"version": 2, "markdown": draft}
         signed, = asks(scope)
         assert signed.handoff["linear_ticket_due"] and signed.decision == "sign_off"
         assert linear_project.posts == []
@@ -97,12 +101,17 @@ async def test_create_follows_local_signoff_and_precedes_build(
             description = external.linear_write["description"]
             if edit:
                 description += "\n\nAlso cover `test_notes.py`."
-            body.update(title=title, description=description)
+            body.update(title=title, description=description, story_version=external.linear_write["story_version"])
         posted = await web.post(f"/api/v1/factory/asks/{external.ask_id}/answer", headers=start_box.START, json=body)
         assert posted.status_code == 200, posted.text
         result = await asyncio.wait_for(tool, timeout=10)
     record = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
-    assert record["note"]["markdown"].count(draft) == 1
+    kept = [(1, None, "user", scope.user_id), (2, 1, "session", sid)]
+    if edit:
+        # The person's edit of the card is their own next version of the User story, so the two hold one text.
+        kept.append((3, 2, "user", scope.user_id))
+    assert versions(factory_home, item.notes_page_id) == kept
+    assert record["user_story"] == {"version": len(kept), "markdown": body.get("description", draft)}
     if decision == "deny":
         assert result == "ask_denied" and linear_project.posts == []
         assert record["sources"] == [] and [row.kind for row in asks(scope)] == ["sign_off", "reaches_people"]
@@ -112,7 +121,7 @@ async def test_create_follows_local_signoff_and_precedes_build(
         assert write[1]["input"]["description"] == body["description"]
         assert record["sources"] == [{"provider": "linear", "ref": result["id"], "url": result["url"]}]
         _, _, successor = asks(scope)
-        assert successor.proposal["flow_agent"] == "build" and successor.summary == draft
+        assert successor.proposal["flow_agent"] == "build" and successor.summary == SIGNED_PLAN
 
 
 async def test_general_with_a_team_keeps_its_local_handoff(caller, api, factory_work_item_project, linear_project):
@@ -151,6 +160,7 @@ async def create_ticket(web, client, *, scope, token):
     card = await external_card(scope, tool)
     posted = await web.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=start_box.START, json={
         "decision": "allow_once", "title": TICKET["title"], "description": DRAFT,
+        "story_version": card.linear_write["story_version"],
     })
     assert posted.status_code == 200, posted.text
     return await asyncio.wait_for(tool, timeout=10)
@@ -281,7 +291,7 @@ async def test_a_ticket_created_as_its_plan_ends_offers_build_in_place_of_the_en
     assert created["id"] == "ENG-1" and len(linear_project.posts) == 1
     ended, successor = (row for row in asks(scope) if row.kind == "next_agent")
     assert (ended.handoff["kind"], ended.state) == ("ended", "withdrawn")
-    assert (successor.handoff["kind"], successor.state, successor.summary) == ("next", "open", DRAFT)
+    assert (successor.handoff["kind"], successor.state, successor.summary) == ("next", "open", SIGNED_PLAN)
     assert offered(scope) == ["build"]
 
 
@@ -314,7 +324,7 @@ async def test_a_plan_that_runs_again_creates_the_ticket_from_the_draft_signed_b
         assert created["id"] == "ENG-1" and len(linear_project.posts) == 1
 
         build = _only_card(factory_home)
-        assert (build.session_id, build.proposal.flow_agent, build.summary) == (second, "build", DRAFT)
+        assert (build.session_id, build.proposal.flow_agent, build.summary) == (second, "build", SIGNED_PLAN)
         # The draft counts as approved for Build's Start too, which then asks only for Build's branch.
         started = await answer(web, build, "start", pick=start_box.PICK)
         assert (started.status_code, started.json()) == (409, {"reason": "branch_required"})
@@ -434,7 +444,7 @@ async def test_the_pages_start_settles_an_ended_plans_card_once_its_ticket_can_n
         assert started.status_code == 201, started.text
     build = _only_card(factory_home)
     assert (build.ask_id, build.session_id, build.handoff.kind, build.proposal.flow_agent, build.summary) == (
-        started.json()["ask_id"], first, "next", "build", DRAFT,
+        started.json()["ask_id"], first, "next", "build", SIGNED_PLAN,
     )
     with read_transaction(db_uri=uri) as db:
         settled = db.get(AskRow, card.ask_id)

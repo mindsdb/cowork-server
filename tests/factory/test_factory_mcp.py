@@ -121,7 +121,7 @@ COORDINATOR_TOOL_FIELDS = {
 WRITABLE_KINDS = (
     "findings", "plan", "design", "how_to", "learned", "explainer", "architecture", "security", "bill_of_materials",
 )
-RESERVED_KINDS = ("answer", "resume", "context", "state", "log", "source", "readme", "note", "prompt")
+RESERVED_KINDS = ("answer", "resume", "context", "state", "log", "source", "readme", "user_story", "prompt")
 EXPECTED_PAGE_KINDS = (set(WRITABLE_KINDS) | set(RESERVED_KINDS)) - {"prompt"}
 
 
@@ -477,7 +477,7 @@ async def test_work_item_reads_follow_membership_and_the_coordinators_project(
     expected = {
         "id": item.id, "item_type": "work_item", "title": item.title, "state": "draft", "flow_step": "start_work",
         "findings_page_id": item.findings_page_id,
-        "agent_step": None, "work_kind": "tests", "mode": "manual", "note": {"version": 1, "markdown": shown},
+        "agent_step": None, "work_kind": "tests", "mode": "manual", "user_story": {"version": 1, "markdown": shown},
         "gates": {"start_work": "ask_me", "build": "ask_me", "review": "ask_me"},
         "sources": [source.model_dump()], "branch": None, "parts": [], "prs": [],
         "repositories": [{"resource_id": "remote", "repo": "example/repository", "base_branch": "staging"}],

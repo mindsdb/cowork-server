@@ -13,7 +13,7 @@ from tests.factory import test_factory_mcp as mcp
 
 #: The fields whose text ``work_item_get`` sends in parts, each with the key that holds its text, in the order the
 #: agent joins them.
-PARTED = {"note": "markdown", "sent_back_draft": "draft", "signed_draft": "draft"}
+PARTED = {"user_story": "markdown", "sent_back_draft": "draft", "signed_draft": "draft", "request": "markdown"}
 
 Call = Callable[[dict], Awaitable[str]]
 
@@ -42,9 +42,9 @@ async def answer_texts(call: Call, work_item_id: str, *, cursor: str | None = No
 
 
 def joined(answers: list[dict]) -> dict:
-    """The first answer of one read with the parts of the note's Markdown and of each draft joined in order, as the
+    """The first answer of one read with the parts of the User story's Markdown and of each draft joined in order, as the
     agent joins them, and next null. Each later answer holds work_item_id, next and only the fields it continues, and
-    its note carries the first answer's version and any trust mark."""
+    its User story carries the first answer's version and any trust mark."""
     whole = deepcopy(answers[0])
     for part in answers[1:]:
         assert part.keys() <= {"work_item_id", "next", *PARTED}, part.keys()
@@ -53,8 +53,8 @@ def joined(answers: list[dict]) -> dict:
         for field, key in PARTED.items():
             if field not in part:
                 continue
-            if field == "note":
-                assert part["note"].keys() == whole["note"].keys()
+            if field == "user_story":
+                assert part[field].keys() == whole[field].keys()
             kept = {name: value for name, value in part[field].items() if name != key}
             assert kept == {name: whole[field][name] for name in kept}, field
             whole[field][key] += part[field][key]
@@ -63,6 +63,6 @@ def joined(answers: list[dict]) -> dict:
 
 
 async def read_whole(call: Call, work_item_id: str) -> dict:
-    """``work_item_get``'s answer with every part read and joined (``joined``). A test that compares a note or a draft
+    """``work_item_get``'s answer with every part read and joined (``joined``). A test that compares a User story or a draft
     past one part's budget reads it here."""
     return joined([json.loads(text) for text in await answer_texts(call, work_item_id)])

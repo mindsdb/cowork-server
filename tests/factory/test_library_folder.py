@@ -402,7 +402,7 @@ def test_cowork_runs_no_git_and_git_sees_only_the_files_of_the_pages_cowork_made
     _git(notes, "add", "-A")
     _git(notes, "commit", "-q", "-m", "My notes")
     git_before = _tree(folder=notes / ".git")
-    _store_page(db_uri=db_uri, project_id=project, kind="note", body=b"# A note from before the Save\n")
+    _store_page(db_uri=db_uri, project_id=project, kind="user_story", body=b"# A note from before the Save\n")
     execute_child = subprocess.Popen._execute_child
     # Each git run the guard stopped. A start step that logs any error and goes on would swallow the guard's
     # AssertionError, so the test reads this list too.
@@ -1948,7 +1948,7 @@ class _EarlierCopy(NamedTuple):
 def _an_earlier_copy_and_a_store_edit(*, factory_home, project_id: str, notes: Path) -> _EarlierCopy:
     db_uri = factory_home.db_uri
     first = _store_page(db_uri=db_uri, project_id=project_id, kind="findings", body=b"# Finding\n")
-    made = _store_page(db_uri=db_uri, project_id=project_id, kind="note", body=b"# Note\n")
+    made = _store_page(db_uri=db_uri, project_id=project_id, kind="user_story", body=b"# Note\n")
     second = _store_page(db_uri=db_uri, project_id=project_id, kind="plan", body=b"# Plan\n")
     first_path = _row(db_uri=db_uri, page_id=first).path
     # A Save from before a rollback left the finding's version 1 in the folder, and the page changed since.
