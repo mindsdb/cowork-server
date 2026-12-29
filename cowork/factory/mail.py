@@ -44,6 +44,7 @@ from cowork.common.reference_data import PEER_SESSION_MESSAGE
 from cowork.factory.coordinator_successors import successor_id
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import MailRead, MailReadData, MailSent, MailSentData
+from cowork.factory.measurement_contracts import UNATTENDED_OPENERS
 from cowork.factory.message_sessions import names_a_listed_session, project_message_sessions
 from cowork.factory.models import FactoryEventRow, MailKind, MailMessage
 from cowork.factory.notifier import notifier_for
@@ -377,7 +378,7 @@ def _sending_chain(*, session: Session, scope: SessionScope, session_id: str, re
         FactoryEventRow.session_id == session_id, FactoryEventRow.user_id == scope.user_id,
         FactoryEventRow.kind == "turn.started", FactoryEventRow.source != "agent_view",
         FactoryEventRow.seq > (scope.launch_seq or 0),
-        col(FactoryEventRow.data)["opened_by"].as_string().not_in(("peer_message", "task_notification")),
+        col(FactoryEventRow.data)["opened_by"].as_string().not_in(UNATTENDED_OPENERS),
     ).order_by(col(FactoryEventRow.at).desc(), col(FactoryEventRow.seq).desc()).limit(1)).first()
     if turn is not None and turn.data.get("opened_by") == "mail" and turn.seq > acted:
         chain = _wake_chain(session=session, scope=scope, session_id=session_id, turn=turn)

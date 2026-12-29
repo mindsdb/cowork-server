@@ -22,6 +22,7 @@ from cowork.factory.mail_wake import (
 from cowork.factory.contract import SESSION_ID_PATTERN, WRAP_UP_TEXT
 from cowork.factory.event_stream import append_in_transaction, bounded_data
 from cowork.factory.measurement_boundaries import last_turn_index, recorded_boundary
+from cowork.factory.measurement_contracts import UNATTENDED_OPENERS
 from cowork.factory.models import (
     FactoryClaudeHookState, FactoryEventRow, FactoryHostedExit, FactoryHostedTab, FactoryPromptSubmission,
 )
@@ -43,10 +44,6 @@ if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
 
 logger = logging.getLogger(__name__)
-
-#: The openers of a turn whose prompt Claude Code submitted by itself. Such a turn leaves the receipt of what the user
-#: submits next.
-_UNATTENDED_OPENERS = frozenset({"peer_message", "task_notification"})
 
 
 def _ended_by_agent_list(*, db: Session, session_id: str, launch_seq: int, turn_index: int) -> bool:
@@ -613,7 +610,7 @@ def _store_in_transaction(
             joined = _joined_turn(db=db, hook=hook, state=state, launch=latest[0]) if opened_by == "peer_message" else None
             if joined is None:
                 state.turn_index += 1
-                if opened_by in _UNATTENDED_OPENERS:
+                if opened_by in UNATTENDED_OPENERS:
                     move_receipt_past_turn(
                         db=db, launch_seq=scope.launch_seq, conversation=payload.session_id, turn_index=state.turn_index,
                     )
@@ -641,7 +638,7 @@ def _store_in_transaction(
         if isinstance(event, events.TurnStarted):
             # A prompt Claude Code submitted by itself leaves the receipt of what the user submits next, which moved on by
             # one turn if that prompt opened the turn it was bound to (``move_receipt_past_turn``).
-            spans = [] if opened_by in _UNATTENDED_OPENERS else consume_terminal_spans(db=db, launch_seq=latest[0].seq, event=event)
+            spans = [] if opened_by in UNATTENDED_OPENERS else consume_terminal_spans(db=db, launch_seq=latest[0].seq, event=event)
             if payload.agent_id or payload.agent_type:
                 spans = []
             if opened_by == "start_line" and event.data.prompt:

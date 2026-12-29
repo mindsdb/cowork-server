@@ -67,8 +67,9 @@ class StopAttempt(BaseModel):
     #: A Stop's wrap-up whose text didn't go within ``session_wrap_up.WRAP_UP_LIMIT``: what kept it, which the row's
     #: line names until the text goes or the wait starts over.
     overdue: WrapUpCause | None = None
-    #: A Stop's wrap-up: the newest turn that another Claude Code session's message opened while desktop main held the
-    #: grant. It carried none of the text, so a ``typed_not_sent`` receipt waits for a turn after it.
+    #: A Stop's wrap-up: the newest turn that Claude Code opened by itself (``UNATTENDED_OPENERS``), for another
+    #: session's message or a finished background task, while desktop main held the grant. It carried none of the
+    #: text, so a ``typed_not_sent`` receipt waits for a turn after it.
     message_turn: int | None = None
     #: A Stop now that ``limit.resumed`` released before any prompt followed the limit: Claude Code's own continuation
     #: prompt, which its hook reports as the user's, opens the next turn, and the key goes to that turn.

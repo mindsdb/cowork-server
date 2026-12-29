@@ -59,6 +59,9 @@ Count = Annotated[int, Field(ge=0, le=SQLITE_MAX)]
 PositiveIndex = Annotated[int, Field(gt=0, le=SQLITE_MAX)]
 Duration = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 TurnOpener = Literal["user", "mail", "peer_message", "task_notification", "resume", "wrap_up", "start_line"]
+#: The openers of a turn whose prompt Claude Code submitted by itself: another Claude Code session's message, and the
+#: notice of a finished background task, a scheduled wakeup or a cron. Such a turn is never the user's act.
+UNATTENDED_OPENERS: frozenset[TurnOpener] = frozenset({"peer_message", "task_notification"})
 #: What an estimate covers: the build after a go, or the work that remains.
 EstimateBasis = Literal["build_after_go", "remaining"]
 

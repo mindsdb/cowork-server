@@ -41,6 +41,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
+from cowork.factory.measurement_contracts import UNATTENDED_OPENERS
 from cowork.factory.models import FactoryEventRow, FactorySessionRow
 from cowork.factory.write_path import read_transaction
 
@@ -339,9 +340,10 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
             running = _phase(attempt=attempt, phase="wrap_up_running", at=at, turn_index=index,
                              sent_at=attempt.sent_at or at, turn_open=True)
             return show(row=reduced, attempt=running, at=at)
-        if attempt.phase == "typed_not_sent" and event.data.get("opened_by") == "peer_message":
-            # Another session's message sent none of the text, which still sits in the box. Only a turn after this one
-            # is the wrap-up's, so this turn's end leaves it waiting.
+        if attempt.phase == "typed_not_sent" and event.data.get("opened_by") in UNATTENDED_OPENERS:
+            # Another session's message, or Claude Code's own notice of a finished background task, sent none of the
+            # text, which still sits in the box. Only a turn after this one is the wrap-up's, so this turn's end leaves
+            # it waiting.
             return show(row=reduced, attempt=attempt.model_copy(update={"turn_index": index, "turn_open": True}), at=at)
         if attempt.phase == "typed_not_sent":
             # The user sent the typed text, with or without words of their own.
@@ -354,7 +356,7 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
             return show(row=reduced, attempt=waiting, at=at)
         # A turn that starts while desktop main holds the grant, or after the text went in. ``turn_index`` keeps the
         # turn the wrap-up waited for, so a receipt that typed nothing sees that a turn started since (``feedback``).
-        message_turn = index if event.data.get("opened_by") == "peer_message" else attempt.message_turn
+        message_turn = index if event.data.get("opened_by") in UNATTENDED_OPENERS else attempt.message_turn
         opened = attempt.model_copy(update={"turn_open": True, "message_turn": message_turn})
         return show(row=reduced, attempt=opened, at=at)
     # An answer that leaves the row with no turn running, as a sign-off's answer after its turn ended does, counts
