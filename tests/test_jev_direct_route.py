@@ -368,9 +368,9 @@ async def test_turn_gate_lets_the_own_model_fall_back_off_mindshub(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("org_mode", "bearer", "turn_llm", "expected"), [
     # The web asks as the caller.
-    (True, "caller-jwt", {"llm": {"api_key": "turn"}}, "caller-jwt"),
+    (True, "caller-jwt", _gate_minted("https://minds.example/v1"), "caller-jwt"),
     # A turn with no caller present (a scheduled run) asks on its minted key.
-    (True, "", {"llm": {"api_key": "turn"}}, "turn"),
+    (True, "", _gate_minted("https://minds.example/v1"), "turn"),
     # The desktop asks on its MindsHub key; the loopback bearer is never sent.
     (False, "loopback-token", None, "stored"),
 ])
@@ -384,6 +384,53 @@ async def test_zdr_on_asks_with_the_callers_credential(monkeypatch, org_mode, be
 
     assert await handler.zdr_on(turn_llm) is False
     assert asked == [expected]
+
+
+def _background_turn(monkeypatch, *, zdr: bool):
+    """A hosted turn with no caller token, such as a scheduled run, and the bearers ZDR was read with."""
+    from cowork.db.scoped import TenantScope
+
+    handler = _gate(monkeypatch, _settings())
+    handler.harness_name = "anton"
+    handler.scope = TenantScope(org_mode=True, org_id="o")
+    handler.mindshub_bearer = ""
+    return handler, _zdr(monkeypatch, zdr)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("zdr", "reason"), [(False, "jev_direct"), (True, "zdr_on")])
+async def test_a_background_turn_is_routed_on_the_key_the_gate_minted(monkeypatch, zdr, reason):
+    handler, asked = _background_turn(monkeypatch, zdr=zdr)
+    minted = _gate_minted("https://minds.example/v1")
+
+    async def router_binding():
+        return None, minted
+
+    async def decide(**_kwargs):
+        return jev_route.JevRoute(direct=True, p_direct=0.9)
+
+    handler._router_binding = router_binding
+    monkeypatch.setattr(jev_route, "decide", decide)
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False,
+        has_disabled_connections=False,
+    )
+
+    assert (decision.reason, decision.fallback) == (reason, False)
+    # The turn reuses the key: a failed gate would have revoked it.
+    assert turn_llm is minted
+    assert asked == ["turn"]
+
+
+@pytest.mark.asyncio
+async def test_a_background_turns_quiet_zdr_read_uses_the_minted_key(monkeypatch):
+    handler, asked = _background_turn(monkeypatch, zdr=True)
+
+    assert await handler._zdr_state_quietly(_gate_minted("https://minds.example/v1")) is ZdrState.ON
+    assert asked == ["turn"]
 
 
 def _turn_gate(jev, may_fall_back=None):
