@@ -279,6 +279,10 @@ def api(factory_home, factory_work_item_project, add_work_item_project_resources
         yield Api
     finally:
         client.close()
+        # A deleted worktree is removed on a background thread. Let it finish here, so it
+        # never runs on into the next test on this worker.
+        for manager in list(worktrees_module._managers.values()):
+            assert manager.pending_removals.wait(60), "a worktree removal outlived its test"
 
 
 @pytest.mark.parametrize("flow_agent", sorted(worktrees_module.NO_CODE_AGENTS - {"coordinator"}))
