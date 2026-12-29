@@ -108,6 +108,28 @@ def _delete(publisher, page, scope, route):
         )
 
 
+@pytest.mark.parametrize("route", ["slug", "path"])
+def test_only_the_owner_deletes_an_artifact_with_a_nested_page(publisher, route):
+    root_page = publisher.page()
+    page = root_page.parent / "dist" / "index.html"
+    page.parent.mkdir()
+    root_page.rename(page)
+    (root_page.parent / "metadata.json").write_text(
+        json.dumps({"id": str(uuid4()), "type": "html", "primary": "dist/index.html"})
+    )
+    publisher.send(page)
+    (identifier,) = publisher.pages
+
+    with pytest.raises(publish.PublishOwnedByOtherUser):
+        _delete(publisher, root_page, BOB, route)
+    assert publisher.deletes == []
+    assert page.is_file()
+
+    _delete(publisher, root_page, ALICE, route)
+    assert publisher.deletes == [identifier]
+    assert not root_page.parent.exists()
+
+
 @pytest.mark.parametrize("operation", ["publish", "delete"])
 def test_another_tester_cannot_mutate_the_original_page(publisher, operation):
     page = publisher.page()

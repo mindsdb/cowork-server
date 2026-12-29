@@ -10,6 +10,7 @@ replaced by the DB-backed project service.
 from __future__ import annotations
 
 import asyncio
+import errno
 import heapq
 import json
 import logging
@@ -37,6 +38,7 @@ from cowork.code_sandbox import backends_off_message, build_cell_sandbox, code_s
 from cowork.docs.store import DOC_HTML, is_doc_primary
 from cowork.common.paths import (
     O_NOFOLLOW,
+    O_NONBLOCK,
     PinnedDir,
     dir_child_stat,
     dir_open,
@@ -44,7 +46,10 @@ from cowork.common.paths import (
     dir_scandir,
     dir_stat,
     dir_unlink,
+    is_child_name,
+    open_pinned_child,
     opened_subdir_nofollow,
+    pinned_dir,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.connectors.sealed_vault import SealedRecordError
@@ -471,8 +476,14 @@ def _load_published_map(folder: Path) -> dict:
 
 def _load_published_map_pinned(folder: PinnedDir) -> dict:
     """Read the direct publish record without following a planted link."""
+    return _load_object_pinned(folder, ".published.json")
+
+
+def _load_object_pinned(folder: PinnedDir, name: str) -> dict:
+    """The JSON object in a pinned folder's file *name*, {} when it can't be read."""
     try:
-        fd = dir_open(folder, ".published.json", os.O_RDONLY | O_NOFOLLOW)
+        # A FIFO at the name fails the regular-file check instead of blocking.
+        fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     except OSError:
         return {}
     try:
@@ -614,6 +625,90 @@ def _load_page_record(page: Path | None, *, folder: Path, pinned_folder: PinnedD
     try:
         with _pinned_page_dir(page, folder=folder, pinned_folder=pinned_folder) as page_dir:
             return _load_published_map_pinned(page_dir)
+    except OSError:
+        return {}
+
+
+# A folder that is gone, isn't one, is a link, or that the server may not read
+# holds no record the server wrote.
+_NO_RECORD_BELOW = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM})
+
+
+class PublishRecordsUnreadable(RuntimeError):
+    """An artifact's publish records could not all be found. Not an OSError:
+    the deletes read one as a folder that is gone or unsafe to open."""
+
+
+def _publish_record_dirs(folder: PinnedDir) -> Iterator[tuple[tuple[str, ...], PinnedDir]]:
+    """Each folder of an artifact that holds a ``.published.json``, as its
+    path parts below the artifact and the pinned folder, open until the next.
+
+    A static page's record sits beside it, and the primary can move and leave
+    an older page live, so the whole tree is read. No link is followed. A
+    folder that is an artifact itself, such as a copy the agent works from, is
+    skipped: its record names that artifact's page. An error that leaves a
+    folder's content unknown is raised, as a record missed there would leave
+    its page live once the folder is deleted.
+    """
+    def refuse(error: OSError) -> None:
+        if error.errno not in _NO_RECORD_BELOW:
+            raise error
+
+    if folder.fd is not None:
+        levels = (
+            (Path(level).parts, subfolders, files, fd)
+            for level, subfolders, files, fd in os.fwalk(".", dir_fd=folder.fd, onerror=refuse)
+        )
+    else:
+        levels = (
+            (Path(level).relative_to(folder.path).parts, subfolders, files, None)
+            for level, subfolders, files in os.walk(folder.path, onerror=refuse)
+        )
+    for parts, subfolders, files, fd in levels:
+        level = PinnedDir(fd, folder.path.joinpath(*parts))
+        if parts and "metadata.json" in files and _is_artifact_folder(level):
+            subfolders.clear()
+            continue
+        subfolders.sort()
+        if ".published.json" in files:
+            yield parts, level
+
+
+def _ids_recorded_down(published_map: dict) -> set[str]:
+    """The page ids a publish record marks as taken down. A copy of the record
+    made while the page was live still says live."""
+    return {
+        str(entry.get("report_id") or entry.get("last_md5"))
+        for entry in published_map.values()
+        if isinstance(entry, dict) and entry.get("published") is False
+    }
+
+
+def _is_artifact_folder(folder: PinnedDir) -> bool:
+    """Whether a folder's metadata.json is an artifact's, not a page's own
+    data file of that name."""
+    document = _load_object_pinned(folder, "metadata.json")
+    return bool(document.get("slug")) and bool(document.get("id") or document.get("stableId"))
+
+
+@contextmanager
+def _opened_below(folder: PinnedDir, parts: tuple[str, ...]) -> Iterator[PinnedDir]:
+    """The folder at *parts* below a pinned one, opened following no link."""
+    with ExitStack() as opened:
+        for name in parts:
+            folder = open_pinned_child(folder, name)
+            opened.callback(folder.close)
+        yield folder
+
+
+def load_record_below(folder: PinnedDir, parts: tuple[str, ...]) -> dict:
+    """The publish record in the folder at *parts* below a pinned artifact
+    folder, {} when absent. No link is followed."""
+    if not all(is_child_name(name) for name in parts):
+        return {}
+    try:
+        with _opened_below(folder, parts) as record_dir:
+            return _load_published_map_pinned(record_dir)
     except OSError:
         return {}
 
@@ -1165,60 +1260,86 @@ def _unpublish_folder(
 ) -> None:
     """Unpublish every published file in an artifact folder.
 
-    Reads `.published.json` and unpublishes each recorded file from the
-    remote. Raises if any unpublish fails so the caller can abort the
-    delete and leave the artifact intact. On a protected publisher,
-    `unpublish_artifact` checks each page's owner with ``scope``.
+    Reads each `.published.json` in the folder (`_publish_record_dirs`) and
+    unpublishes each recorded file from the remote. Raises if any unpublish
+    fails so the caller can abort the delete and leave the artifact intact. On
+    a protected publisher, `unpublish_artifact` checks each page's owner with
+    ``scope``.
     """
-    published_map = _load_published_map(folder)
-    if not published_map:
-        # Absent or unreadable record — nothing actionable to unpublish.
-        return
-
     # Local import to avoid a circular dependency: publish imports artifacts.
     from cowork.services.publish import unpublish_artifact
+    from cowork.services.published_page_ownership import protects_publisher
 
-    for name, entry in published_map.items():
-        if not isinstance(entry, dict):
-            continue
-        # Soft-deleted records keep their report_id so a re-publish can reuse
-        # the URL, but they're already gone from the remote — re-unpublishing
-        # would fire a redundant delete (and a transient 5xx/timeout would
-        # raise and block the artifact delete).
-        if entry.get("published") is False:
-            continue
-        if not (entry.get("report_id") or entry.get("last_md5")):
-            continue
-        if not is_publish_record_name(name):
-            # A key like ../other/index.html would reach another folder's page.
-            logger.warning(
-                "orphaned_publish identifier=%s url=%s reason=primary_invalid",
-                entry.get("report_id") or entry.get("last_md5"),
-                entry.get("url", ""),
-            )
-            continue
-        if not (folder / name).is_file():
-            # The path-based unpublish needs the file present. Take the page
-            # down by its recorded id instead: once the folder is gone nothing
-            # is left pointing at the remote copy, and its viewers' analytics
-            # go with it upstream.
-            _unpublish_missing_primary(
-                folder, name, entry, api_key=api_key, publish_url=publish_url, scope=scope,
-            )
-            continue
-        unpublish_artifact(
-            folder / name, artifacts_base=artifacts_base,
-            api_key=api_key, publish_url=publish_url, scope=scope,
-        )
+    with pinned_dir(folder) as pinned:
+        records = [
+            (folder.joinpath(*parts), _load_published_map_pinned(record_dir))
+            for parts, record_dir in _publish_record_dirs(pinned)
+        ]
+    metadata = _load_metadata(folder)
+    fullstack = metadata is not None and metadata.type in _fullstack_types()
+    # A folder copied whole carries its record. The page's second take-down
+    # would be refused as already gone, and block the delete.
+    taken_down: set[str] = set()
+    recorded_down = set().union(*(_ids_recorded_down(published_map) for _dir, published_map in records))
+    for record_dir, published_map in records:
+        for name, entry in published_map.items():
+            if not isinstance(entry, dict):
+                continue
+            # Soft-deleted records keep their report_id so a re-publish can reuse
+            # the URL, but they're already gone from the remote — re-unpublishing
+            # would fire a redundant delete (and a transient 5xx/timeout would
+            # raise and block the artifact delete).
+            if entry.get("published") is False:
+                continue
+            identifier = entry.get("report_id") or entry.get("last_md5")
+            if not identifier or str(identifier) in taken_down:
+                continue
+            if not is_publish_record_name(name):
+                # A key like ../other/index.html would reach another folder's page.
+                logger.warning(
+                    "orphaned_publish identifier=%s url=%s reason=primary_invalid",
+                    identifier,
+                    entry.get("url", ""),
+                )
+                continue
+            if not (record_dir / name).is_file():
+                # The path-based unpublish needs the file present. Take the page
+                # down by its recorded id instead: once the folder is gone nothing
+                # is left pointing at the remote copy, and its viewers' analytics
+                # go with it upstream.
+                _unpublish_recorded_id(
+                    record_dir, name, entry, reason="primary_missing", known_down=str(identifier) in recorded_down,
+                    api_key=api_key, publish_url=publish_url, scope=scope,
+                )
+            elif str(identifier) in recorded_down:
+                _unpublish_recorded_id(
+                    record_dir, name, entry, reason="recorded_down_elsewhere", known_down=True,
+                    api_key=api_key, publish_url=publish_url, scope=scope,
+                )
+            elif fullstack and record_dir != folder:
+                # The path would resolve to the app's own record at the root.
+                _unpublish_recorded_id(
+                    record_dir, name, entry, reason="earlier_static_page",
+                    api_key=api_key, publish_url=publish_url, scope=scope,
+                )
+            else:
+                unpublish_artifact(
+                    record_dir / name, artifacts_base=artifacts_base,
+                    api_key=api_key, publish_url=publish_url, scope=scope,
+                )
+            # A protected publisher's page comes down only through the record
+            # its owner row names, so a copy's record doesn't stand in for it.
+            if not protects_publisher(publish_url):
+                taken_down.add(str(identifier))
 
 
-def _unpublish_missing_primary(
-    folder: Path, name: str, entry: dict, *, api_key: str, publish_url: str,
-    scope: TenantScope | None,
+def _unpublish_recorded_id(
+    folder: Path, name: str, entry: dict, *, reason: str, api_key: str, publish_url: str,
+    scope: TenantScope | None, known_down: bool = False,
 ) -> None:
-    """Take down a recorded page whose primary file is gone, by its recorded
-    id. On a protected publisher only an id the owner record ties to this
-    page is sent (`_unpublish_protected_pages` does the same)."""
+    """Take down a recorded page its path can't, by its recorded id, and record
+    it. On a protected publisher only an id the owner record ties to this page
+    is sent (`_unpublish_protected_pages` does the same)."""
     from cowork.services.published_page_ownership import publication_owner
 
     with publication_owner(
@@ -1230,35 +1351,53 @@ def _unpublish_missing_primary(
         if not identifier:
             return
         logger.info(
-            "published_page_take_down identifier=%s url=%s reason=primary_missing",
+            "published_page_take_down identifier=%s url=%s reason=%s",
             identifier,
             entry.get("url", ""),
+            reason,
         )
-        _unpublish_identifier(str(identifier), entry, api_key=api_key, publish_url=publish_url)
+        _unpublish_identifier(
+            str(identifier), entry, api_key=api_key, publish_url=publish_url, known_down=known_down
+        )
+        # A retry after a later page fails must not ask for this one again.
+        with pinned_dir(folder) as record_dir:
+            published_map = _load_published_map_pinned(record_dir)
+            if isinstance(published_map.get(name), dict):
+                published_map[name]["published"] = False
+                _write_published_map_pinned(record_dir, published_map)
 
 
 def _unpublish_identifier(
-    identifier: str, entry: dict, *, api_key: str, publish_url: str
+    identifier: str, entry: dict, *, api_key: str, publish_url: str, known_down: bool = False
 ) -> None:
     """Revoke one known remote identifier without reopening a local path."""
     from cowork.services.publish import unpublish_identifier
 
-    unpublish_identifier(identifier, entry, api_key=api_key, publish_url=publish_url)
+    unpublish_identifier(
+        identifier, entry, api_key=api_key, publish_url=publish_url, known_down=known_down
+    )
 
 
 class _PageToTakeDown(NamedTuple):
-    """A live page of an artifact's publish record that its delete takes down."""
+    """A live page of an artifact's publish record that its delete takes down.
+    ``record`` is the record's folder, as its path parts below the artifact;
+    ``known_down``, whether another record marks the page as taken down."""
 
+    record: tuple[str, ...]
     name: str
     identifier: str
     entry: dict
+    known_down: bool = False
 
 
-def _pages_to_take_down(*, folder: PinnedDir, published_map: dict) -> list[_PageToTakeDown]:
-    """The pages ``published_map`` records as live. A page whose primary name
-    is invalid is logged as an orphaned publish and left up. A page whose
-    primary is gone is listed too: it comes down by its recorded id, which
-    needs no file, so deleting the folder leaves no live page behind."""
+def _pages_to_take_down(
+    *, folder: PinnedDir, published_map: dict, record: tuple[str, ...] = ()
+) -> list[_PageToTakeDown]:
+    """The pages ``published_map``, the record in ``folder``, names as live. A
+    page whose primary name is invalid is logged as an orphaned publish and
+    left up. A page whose primary is gone is listed too: it comes down by its
+    recorded id, which needs no file, so deleting the folder leaves no live
+    page behind."""
     pages: list[_PageToTakeDown] = []
     for name, entry in published_map.items():
         if not isinstance(entry, dict) or entry.get("published") is False:
@@ -1283,15 +1422,15 @@ def _pages_to_take_down(*, folder: PinnedDir, published_map: dict) -> list[_Page
                 identifier,
                 entry.get("url", ""),
             )
-        pages.append(_PageToTakeDown(name, str(identifier), entry))
+        pages.append(_PageToTakeDown(record, name, str(identifier), entry))
     return pages
 
 
 def _unpublish_protected_pages(
     *, folder: PinnedDir, api_key: str, publish_url: str, scope: TenantScope | None,
 ) -> None:
-    """Take down a pinned folder's pages on a protected publisher
-    (``protects_publisher``), updating its publish record as each comes down.
+    """Take down the pages in a pinned folder's own publish record on a
+    protected publisher (``protects_publisher``), updating it as each comes down.
 
     Each page goes through the same owner check as `unpublish_artifact`, which
     holds the publish record's lock across the take-down: another tester's
@@ -1323,19 +1462,23 @@ def _unpublish_protected_pages(
         _write_published_map_pinned(folder, published_map)
 
 
-def _record_taken_down(*, folder: PinnedDir, names: list[str]) -> None:
-    """Mark each of ``names`` unpublished in a pinned folder's publish record.
-    The record is read again here: a publish may have written it while the
-    pages came down."""
-    published_map = _load_published_map_pinned(folder)
-    marked = False
-    for name in names:
-        entry = published_map.get(name)
-        if isinstance(entry, dict):
-            entry["published"] = False
-            marked = True
-    if marked:
-        _write_published_map_pinned(folder, published_map)
+def _record_taken_down(*, folder: PinnedDir, pages: list[_PageToTakeDown]) -> None:
+    """Mark each of ``pages`` unpublished in its publish record below a pinned
+    artifact folder. Each record is read again here: a publish may have
+    written it while the pages came down."""
+    for record in dict.fromkeys(page.record for page in pages):
+        names = [page.name for page in pages if page.record == record]
+        try:
+            with _opened_below(folder, record) as record_dir:
+                published_map = _load_published_map_pinned(record_dir)
+                live = [published_map[name] for name in names if isinstance(published_map.get(name), dict)]
+                for entry in live:
+                    entry["published"] = False
+                if live:
+                    _write_published_map_pinned(record_dir, published_map)
+        except OSError:
+            # Best effort, as the write is: the pages are down already.
+            logger.warning("Could not open a publish record's folder in %s", folder.path, exc_info=True)
 
 
 def delete_artifact(
@@ -1396,7 +1539,7 @@ class _PinnedDelete:
     the check to the removal, so the folder's inode can't be reused, and a
     folder replaced by another one or a link in between is refused rather
     than removed. ``folder_descriptor`` closes the folder's alone, before the
-    removal. ``taken_down`` names each page the delete has taken down.
+    removal. ``taken_down`` lists each page the delete has taken down.
     """
 
     root: PinnedDir
@@ -1405,7 +1548,7 @@ class _PinnedDelete:
     pages: list[_PageToTakeDown]
     descriptors: ExitStack
     folder_descriptor: ExitStack
-    taken_down: list[str] = field(default_factory=list)
+    taken_down: list[_PageToTakeDown] = field(default_factory=list)
 
 
 def _pin_for_delete(
@@ -1454,11 +1597,24 @@ def _pin_for_delete(
             if found != expected:
                 raise FileNotFoundError("Artifact identity changed before deletion")
 
-        if protects_publisher(publish_url):
-            _unpublish_protected_pages(folder=folder, api_key=api_key, publish_url=publish_url, scope=scope)
-            pages: list[_PageToTakeDown] = []
-        else:
-            pages = _pages_to_take_down(folder=folder, published_map=_load_published_map_pinned(folder))
+        protected = protects_publisher(publish_url)
+        pages: list[_PageToTakeDown] = []
+        recorded_down: set[str] = set()
+        try:
+            for record, record_dir in _publish_record_dirs(folder):
+                if protected:
+                    _unpublish_protected_pages(
+                        folder=record_dir, api_key=api_key, publish_url=publish_url, scope=scope
+                    )
+                    continue
+                published_map = _load_published_map_pinned(record_dir)
+                recorded_down |= _ids_recorded_down(published_map)
+                pages += _pages_to_take_down(folder=record_dir, published_map=published_map, record=record)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise PublishRecordsUnreadable("Could not read the artifact's publish records") from exc
+        pages = [page._replace(known_down=page.identifier in recorded_down) for page in pages]
     except BaseException:
         descriptors.close()
         raise
@@ -1476,10 +1632,14 @@ def _take_down_pages(*, pinned: _PinnedDelete, api_key: str, publish_url: str) -
     """The delete's network step: take down each page ``pinned`` lists, with no
     file store call, so a slow publish service holds no file store slot. Each
     page is added to ``pinned.taken_down`` once it is down, so a failure
-    part-way still records the pages already down."""
+    part-way still records the pages already down. A page two records name,
+    as after a folder is copied whole, is taken down once."""
     for page in pinned.pages:
-        _unpublish_identifier(page.identifier, page.entry, api_key=api_key, publish_url=publish_url)
-        pinned.taken_down.append(page.name)
+        if all(page.identifier != done.identifier for done in pinned.taken_down):
+            _unpublish_identifier(
+                page.identifier, page.entry, api_key=api_key, publish_url=publish_url, known_down=page.known_down
+            )
+        pinned.taken_down.append(page)
 
 
 def _finish_delete(*, pinned: _PinnedDelete, remove: bool) -> None:
@@ -1488,7 +1648,7 @@ def _finish_delete(*, pinned: _PinnedDelete, remove: bool) -> None:
     one pinned and remove it. Closes the descriptors either way."""
     with pinned.descriptors:
         if pinned.taken_down:
-            _record_taken_down(folder=pinned.folder, names=pinned.taken_down)
+            _record_taken_down(folder=pinned.folder, pages=pinned.taken_down)
         if not remove:
             return
         folder = pinned.folder
@@ -1582,14 +1742,20 @@ async def delete_artifact_from_source(
 
 
 def has_live_pages(folder: Path) -> bool:
-    """Whether ``folder``'s publish record names a page that is still up.
-    A cheap first look, path-based: the take-down pins the folder itself."""
-    return any(
-        isinstance(entry, dict)
-        and entry.get("published") is not False
-        and bool(entry.get("report_id") or entry.get("last_md5"))
-        for entry in _load_published_map(folder).values()
-    )
+    """Whether a publish record in ``folder`` names a page that is still up.
+    A first look: the take-down pins the folder itself. Raises OSError when a
+    subfolder can't be listed, which leaves the answer unknown."""
+    try:
+        with pinned_dir(folder, nofollow_base=True) as pinned:
+            return any(
+                isinstance(entry, dict)
+                and entry.get("published") is not False
+                and bool(entry.get("report_id") or entry.get("last_md5"))
+                for _record, record_dir in _publish_record_dirs(pinned)
+                for entry in _load_published_map_pinned(record_dir).values()
+            )
+    except FileNotFoundError:
+        return False
 
 
 async def take_down_artifact_pages(
