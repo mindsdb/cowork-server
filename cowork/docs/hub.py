@@ -63,6 +63,8 @@ _NUDGED = frozenset({"doc.created", "doc.updated"})
 # and a doc stream does arithmetic on the rev.
 _REMOTE_TYPES = _NUDGED | {DOC_PUBLISHED}
 _CLIENT_ID_MAX = 100
+# Blocks a relay message names at most.
+_WROTE_MAX = 500
 
 
 class DocHub:
@@ -126,14 +128,17 @@ class DocHub:
             return
         if topic.startswith(_DOC_PREFIX):
             kind = NUDGE if message.get("type") in _NUDGED else message.get("type")
-            self._fan_out(topic, {"type": kind, "rev": message.get("rev"), "clientId": message.get("clientId")})
+            self._fan_out(topic, {"type": kind, "rev": message.get("rev"), "clientId": message.get("clientId"),
+                                  **_wrote(message.get("wrote"))})
         elif topic.startswith(_CONV_PREFIX):
             self._fan_out(topic, {k: v for k, v in message.items() if k not in _ENVELOPE}, keep=True)
 
     def _message(self, topic: str, event: dict[str, Any]) -> dict[str, Any]:
         # A doc event's body stays here: the other replicas read the doc from the shared file.
         if topic.startswith(_DOC_PREFIX):
-            body = {"type": event.get("type"), "rev": event.get("rev"), "clientId": event.get("clientId")}
+            body = {"type": event.get("type"), "rev": event.get("rev"), "clientId": event.get("clientId"),
+                    # One write may hold several people's edits, and the file shows only the last one's blocks.
+                    **_wrote({"by": event.get("by"), "touched": event.get("touched")})}
         else:
             body = dict(event)
         return {**body, "origin": self.origin, "topic": topic}
@@ -162,6 +167,18 @@ def _well_formed(message: dict[str, Any]) -> bool:
         and isinstance(rev, int) and not isinstance(rev, bool)
         and (client_id is None or (isinstance(client_id, str) and len(client_id) <= _CLIENT_ID_MAX))
     )
+
+
+def _wrote(raw: Any) -> dict[str, Any]:
+    """``wrote``: whose a write was and which blocks it wrote. Nothing when that isn't said, or is too long to send."""
+    touched = raw.get("touched") if isinstance(raw, dict) else None
+    if not isinstance(touched, dict) or raw.get("by") not in ("user", "agent"):
+        return {}
+    if not all(isinstance(ids, list) and all(isinstance(i, str) for i in ids) for ids in touched.values()):
+        return {}
+    if sum(map(len, touched.values())) > _WROTE_MAX:
+        return {}
+    return {"wrote": {"by": raw["by"], "touched": touched}}
 
 
 def _offer(queue: asyncio.Queue, event: dict[str, Any]) -> None:

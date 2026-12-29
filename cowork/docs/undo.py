@@ -10,13 +10,20 @@ just after, so another writer's changes in between are never part of them.
 The editor checks that what they would touch still reads as the write left
 it before sending them (``undo`` is itself a write, so it answers with the
 ops that redo it).
+
+An editor that edits together with others gets ``undo_changes`` instead: text is
+taken back by the opposite text edit and not by the old text, and a property by
+itself, so what others wrote into the same block stays. That editor carries the
+undo over later edits as it does its own waiting ones.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from .model import Block, Doc, Tab
+from . import text_ot
+from .model import TEXT_TYPES, Block, Doc, Tab, new_id
+from .steps import Step, kind, run, to_op
 
 
 def _plain(b: Block) -> Block:
@@ -101,4 +108,84 @@ def undo_ops(before: Doc, after: Doc, result: dict[str, Any]) -> list[dict[str, 
     return ops
 
 
-__all__ = ["undo_ops"]
+def undo_changes(before: Doc, after: Doc, made: dict[str, Any]) -> list[dict[str, Any]]:
+    """The ops that take back ``made`` (doc_diff.changes), which turned ``before`` into ``after``."""
+    if any(t["order"] is not None for t in made["tabs"].values()):
+        everything = {tid: [b["id"] for t in (before, after) for x in t["tabs"] if x["id"] == tid for b in x["blocks"]]
+                      for tid in made["tabs"]}
+        return undo_ops(before, after, {"touched": everything})
+    was = {t["id"]: t for t in before["tabs"]}
+    # The title, the theme and the tabs; no block is named, so none of a tab that stays is touched.
+    ops = undo_ops(before, after, {"touched": {tid: [] for tid in was}})
+    for tid, tab in made["tabs"].items():
+        if tid not in was:
+            continue  # its tab goes as a whole
+        # The steps are taken back last, so a property goes back to what it was after them.
+        # A block they made goes as a whole.
+        stepped = {**was[tid], "blocks": list(was[tid]["blocks"])}
+        run(stepped, tab["steps"])
+        fresh = {i for s in tab["steps"] for i in (s.get("add"), s["block"]["id"] if "split" in s else None)}
+        old = {b["id"]: b for b in stepped["blocks"] if b["id"] not in fresh}
+        with_cells = {c["table"] for c in tab["cells"]}
+        for props in reversed(tab["set"]):
+            block = old.get(props["id"])
+            # A status typed into a cell became a choice of its column: taking the cell back leaves the choice.
+            if block and not (props["id"] in with_cells and _only_choices(block, props)):
+                ops.append({**_undo_set(block, props), "tab": tid})
+        for cell in reversed(tab["cells"]):
+            if cell["table"] not in old:
+                continue
+            row = next(r for r in old[cell["table"]]["rows"] if r["id"] == cell["row"])
+            ops.append({"op": "update_cell", "tab": tid, **{k: cell[k] for k in ("table", "row", "col")},
+                        "value": row["cells"].get(cell["col"], "")})
+        ops += [{**to_op(s), "tab": tid} for s in undo_steps(was[tid], tab["steps"])]
+    return ops
+
+
+def _only_choices(table: Block, props: dict[str, Any]) -> bool:
+    """Whether all that changed about the columns is which choices they offer."""
+    def bare(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in c.items() if k != "options"} for c in columns]
+    return list(props["set"]) == ["columns"] and bare(props["set"]["columns"]) == bare(table["columns"])
+
+
+def _undo_set(block: Block, props: dict[str, Any]) -> dict[str, Any]:
+    names = [*props["set"], *props["drop"]]
+    if block["type"] in TEXT_TYPES or block["type"] == "code" or names == ["columns"]:
+        return {"op": "update", "id": block["id"], "set": {n: block[n] for n in names if n in block}}
+    return {"op": "replace", "target": block["id"], "blocks": [_plain(block)]}
+
+
+def undo_steps(tab: Tab, steps: list[Step]) -> list[Step]:
+    """The steps that take ``steps`` back, for ``tab`` as it was before them."""
+    tab = {**tab, "blocks": list(tab["blocks"])}
+    out: list[Step] = []
+    for step in steps:
+        out = _undo_step(tab["blocks"], step) + out
+        run(tab, [step])
+    return out
+
+
+def _undo_step(blocks: list[Block], step: Step) -> list[Step]:
+    what = kind(step)
+    if what == "add":
+        return [{"rm": step["add"], "after": step["after"]}]
+    block = next(b for b in blocks if b["id"] == step[what])
+    if what == "edit":
+        return [{**step, "ops": text_ot.invert(block.get(step["field"], ""), step["ops"])}]
+    if what == "split":
+        size = len(block["text"]) - step["at"]
+        return [{"merge": step["block"]["id"], "to": step["split"], "at": step["at"], "len": size, "tail": 0}]
+    if what == "rm":
+        return [{"add": step["rm"], "block": _plain(block), "after": step["after"]}]
+    again = {k: v for k, v in _plain(block).items() if k != "text"}
+    back: list[Step] = [{"split": step["to"], "at": step["at"], "block": again}]
+    if step["tail"]:
+        # What stood after the joined text goes back to the block it was in.
+        between = new_id("b_")
+        back += [{"split": step["merge"], "at": step["len"], "block": {"id": between, "type": "paragraph"}},
+                 {"merge": between, "to": step["to"], "at": step["at"], "len": step["tail"], "tail": 0}]
+    return back
+
+
+__all__ = ["undo_changes", "undo_ops", "undo_steps"]
