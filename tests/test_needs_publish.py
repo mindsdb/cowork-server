@@ -11,7 +11,10 @@ import os
 
 import pytest
 
-from cowork.services.artifact_autopublish import needs_publish
+from cowork.docs.model import DocError
+from cowork.docs.service import create_doc, ops_change
+from cowork.docs.store import DOC_FILENAME, DOC_HTML, Write, mutate_batch
+from cowork.services.artifact_autopublish import REASON_UNPUBLISHED, needs_publish
 from cowork.services.artifacts import content_mtime
 from cowork.services.publish import compute_publish_md5
 
@@ -214,3 +217,39 @@ def test_unresolvable_md5_does_not_republish_on_a_guess(base, monkeypatch):
     d = needs_publish(folder, base)
 
     assert (d.action, d.reason) == (None, "unchanged")
+
+
+# --- a doc's page follows its edits a moment later ---
+
+
+@pytest.fixture
+def edited_doc(base):
+    """A published doc with an edit its page doesn't show yet."""
+    made = create_doc(base, title="Plan", markdown="Lead.", by="user")
+    _publish_record(made.folder, base, DOC_HTML)
+    lead = made.doc["tabs"][0]["blocks"][0]["id"]
+    change = ops_change([{"op": "update", "id": lead, "set": {"text": "Later."}}], by="user")
+    mutate_batch(made.folder, [Write(change, "user")])
+    _touch_forward(made.folder / DOC_FILENAME)
+    return made.folder
+
+
+def test_a_doc_is_compared_by_the_page_its_last_edit_makes(edited_doc, base):
+    assert "Later." not in (edited_doc / DOC_HTML).read_text()
+    assert needs_publish(edited_doc, base).action == "changed"
+    assert "Later." in (edited_doc / DOC_HTML).read_text()
+
+
+def test_a_doc_being_saved_counts_as_changed(edited_doc, base, monkeypatch):
+    def busy(folder):
+        raise DocError("busy", "held")
+
+    monkeypatch.setattr("cowork.docs.service.refresh_page", busy)
+    decision = needs_publish(edited_doc, base)
+    assert decision.action == "changed" and decision.published_entry["report_id"] == "rid-1"
+
+
+def test_a_doc_its_owner_unpublished_is_not_rendered(edited_doc, base, monkeypatch):
+    _publish_record(edited_doc, base, DOC_HTML, published=False)
+    monkeypatch.setattr("cowork.docs.service.refresh_page", lambda folder: pytest.fail("rendered"))
+    assert needs_publish(edited_doc, base).reason == REASON_UNPUBLISHED
