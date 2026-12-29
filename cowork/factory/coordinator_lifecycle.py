@@ -62,14 +62,39 @@ class LaunchCheck(BaseModel):
         return self
 
 
+#: The most repository checkouts one accepted Replace keeps, and the longest path. Mirrors cowork's
+#: ``CODEX_CHECKOUTS_MAX`` and ``CHECKOUT_PATH_MAX_CHARS`` in src/shared/factory-launch.ts.
+CODEX_CHECKOUTS_MAX = 64
+CHECKOUT_PATH_MAX_CHARS = 4096
+
+
+class CodexCheckout(BaseModel):
+    """A repository checkout a Codex tab's checks read, as the Replace click checked it. Mirrors cowork's
+    ``CodexCheckout`` in src/shared/factory-launch.ts, whose ``isCheckoutPath`` this path passes too."""
+
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=CHECKOUT_PATH_MAX_CHARS)
+    base_ref: str | None = Field(default=None, min_length=1, max_length=1024)
+    include_copy: bool = False
+
+    @model_validator(mode="after")
+    def _checkout_path(self) -> "CodexCheckout":
+        path = self.path
+        if "\0" in path or not (path.startswith("/") or path == "~" or path.startswith("~/")) or ".." in path.split("/"):
+            raise ValueError("invalid_checkout_path")
+        return self
+
+
 class AcceptedChecks(BaseModel):
-    """What a Replace click accepted: the warnings it showed and the skill graph's warning revision. Desktop main
-    launches the successor with exactly these (cowork's ``LaunchOptions.acknowledgedWarnings`` and
-    ``skillWarningRevision``), so a warning the click never showed holds the start."""
+    """What a Replace click accepted: the warnings it showed, the skill graph's warning revision, and on a Codex
+    tab the checkouts its checks read. Desktop main launches the successor with exactly these (cowork's
+    ``LaunchOptions.acknowledgedWarnings``, ``skillWarningRevision`` and ``codexCheckouts``), so a warning the click
+    never showed holds the start."""
 
     model_config = ConfigDict(extra="forbid")
     acknowledged_warnings: list[LaunchCheck] = Field(default_factory=list, max_length=LAUNCH_CHECKS_MAX)
     skill_warning_revision: str | None = Field(default=None, min_length=1, max_length=128)
+    codex_checkouts: list[CodexCheckout] = Field(default_factory=list, max_length=CODEX_CHECKOUTS_MAX)
 
     @model_validator(mode="after")
     def _warnings_only(self) -> "AcceptedChecks":

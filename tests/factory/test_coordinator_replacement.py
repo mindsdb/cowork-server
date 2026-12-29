@@ -438,7 +438,8 @@ async def test_a_held_start_shows_why_and_starts_again_only_on_its_own_answer(wi
     assert (await hold(code="spawn_failed")).status_code == 204
     assert (await panel(window, store))["lifecycle"]["hold"]["code"] == "checks"
     assert (await lifecycle("retry")).status_code == 409
-    accepted = {"acknowledged_warnings": [warning], "skill_warning_revision": "rev-2"}
+    accepted = {"acknowledged_warnings": [warning], "skill_warning_revision": "rev-2",
+                "codex_checkouts": [{"path": "~/src/app", "base_ref": "main", "include_copy": False}]}
     assert (await lifecycle("accept", accepted=accepted)).status_code == 200
     ready, = (await window.get(FACTORY_COORDINATOR_REPLACEMENTS_PATH, headers=BEARER)).json()["replacements"]
     assert ready["accepted"] == accepted
@@ -456,6 +457,8 @@ async def test_a_held_start_shows_why_and_starts_again_only_on_its_own_answer(wi
     {"acknowledged_warnings": [{"code": "cli_missing", "level": "refusal"}]},
     {"acknowledged_warnings": [{"code": "x", "level": "warning", "detail": {"text": "y" * 5000}}]},
     {"acknowledged_warnings": [{"code": "x", "level": "warning", "extra": 1}]},
+    {"codex_checkouts": [{"path": "relative/app"}]},
+    {"codex_checkouts": [{"path": "/work/../etc"}]},
 ])
 async def test_a_replace_accepts_only_warnings_it_could_have_shown(window, store, accepted):
     opening = await window.post(FACTORY_COORDINATOR_LIFECYCLE_PATH, headers=START_HEADERS, json={
