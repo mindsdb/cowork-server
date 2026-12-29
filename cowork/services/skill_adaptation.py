@@ -58,11 +58,13 @@ from cowork.coding.guidance_items import discover_guidance_items
 from cowork.coding.skill_layers import (
     ADAPTED_FORM,
     ADAPTED_FROM,
+    CASCADED_KEYS,
     REPLACED_TEAM,
     SOURCE_PREFIX,
     FolderFile,
     SkillFolderTooLarge,
     _clone_head,
+    changes_settings_only,
     skill_folder_files,
 )
 from cowork.coding.workspace import WorkspaceError
@@ -83,6 +85,7 @@ from cowork.common.paths import (
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.factory.contract import PLUGIN_SKILL_FILES_MAX
 from cowork.factory.lineage import CheckoutUnreadable
+from cowork.factory.stage_steps import KIND_STEP_KEYS, STEPS_KEY
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.factory.watched_files import named_folder, valid_parts
 from cowork.models.skill import (
@@ -531,17 +534,18 @@ def _adapted(
     return skill, adaptation
 
 
-def thin_body_refusal(body: str, *, team: bool = False) -> str | None:
+def thin_body_refusal(body: str, *, team: bool = False, changes_keys: bool = False) -> str | None:
     """Why a thin version's ``body`` is refused, or None when it is fine. Its first line,
     after a byte order mark and leading whitespace, must be THIN_HEADER, or TEAM_THIN_HEADER
     for a version of a team's skill (``team``), trailing whitespace and a carriage return
     aside (THIN_HEADER_MISSING), and a line that isn't blank must follow it
-    (THIN_CHANGES_MISSING)."""
+    (THIN_CHANGES_MISSING), unless the version changes one of Factory's keys
+    (``changes_keys``, skill_layers.changes_settings_only)."""
     header = TEAM_THIN_HEADER if team else THIN_HEADER
     first, _, changes = body.lstrip("\ufeff").lstrip().partition("\n")
     if first.rstrip() != header:
         return TEAM_THIN_HEADER_MISSING if team else THIN_HEADER_MISSING
-    if not changes.strip():
+    if not changes.strip() and not changes_keys:
         return TEAM_THIN_CHANGES_MISSING if team else THIN_CHANGES_MISSING
     return None
 
@@ -561,17 +565,34 @@ def _left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
         raise
 
 
+def changes_factory_keys(*, folders: SkillStoreFolders, slug: str, metadata: Mapping[str, str]) -> bool:
+    """Whether a version of the built-in ``slug`` gives one of its CASCADED_KEYS another value than the shipped skill.
+    Adapt copies the shipped keys into a version with text of its own, and a copied key changes nothing. Raises
+    FactorySkillUnavailable."""
+    shipped = _package(folders=folders, slug=slug).skill.metadata
+    return any(key in metadata and metadata[key] != shipped.get(key) for key in CASCADED_KEYS)
+
+
+def _changes_keys(factory_fields: FactorySkillFields | None) -> bool:
+    return factory_fields is not None and any(
+        getattr(factory_fields, field) is not None for field in FACTORY_METADATA_FIELDS
+    )
+
+
 def _adapted_metadata(
-    *, skill: Skill, settings: Mapping[str, str], source: str, form: AdaptedForm,
+    *, skill: Skill, settings: Mapping[str, str], source: str, form: AdaptedForm, body: str,
     factory_fields: FactorySkillFields | None,
 ) -> dict[str, str]:
     """The metadata of a new version of ``skill``: the skill's own, the person's ``settings``, the two adaptation keys
     and the declarations the person sent. A thin version follows the text it adapts, so it holds stage steps only when
-    the person sent them. Otherwise it inherits them, and a stop that text gains later reaches it. A full copy keeps
-    the steps it copied."""
+    the person sent them. Otherwise it inherits them, and a stop that text gains later reaches it. One that changes
+    only Factory's keys holds just the keys the person sent. A full copy keeps the steps it copied."""
     metadata = {**skill.metadata, **settings, ADAPTED_FROM: source, ADAPTED_FORM: form.value}
     if form == AdaptedForm.THIN:
-        metadata.pop(FACTORY_METADATA_FIELDS["factory_steps"], None)
+        settings_only = changes_settings_only(metadata=metadata, body=body)
+        inherits = CASCADED_KEYS if settings_only else (STEPS_KEY, *KIND_STEP_KEYS.values())
+        for key in inherits:
+            metadata.pop(key, None)
     if factory_fields is not None:
         factory_fields.apply_to(metadata)
     return metadata
@@ -590,7 +611,7 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
     _require_factory_name(slug)
     service._refuse_if_reserved(slug)
     if form == AdaptedForm.THIN:
-        refusal = thin_body_refusal(body)
+        refusal = thin_body_refusal(body, changes_keys=_changes_keys(factory_fields))
         if refusal is not None:
             raise ThinHeaderMissing(refusal)
     exists = os.path.lexists(service._skill_entry(slug))
@@ -613,7 +634,8 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
     skill.name = slug
     skill.instructions = body
     skill.metadata = _adapted_metadata(
-        skill=skill, settings=settings, source=package.source, form=form, factory_fields=factory_fields,
+        skill=skill, settings=settings, source=package.source, form=form, body=body,
+        factory_fields=factory_fields,
     )
     service._stamp_creator(skill.metadata)
     try:
@@ -808,7 +830,7 @@ def adapt_team_skill(
     if form == AdaptedForm.THIN:
         if not factory_name or team.package.skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != slug:
             raise AdaptFormUnavailable(ADAPT_FORM_UNAVAILABLE)
-        refusal = thin_body_refusal(body, team=True)
+        refusal = thin_body_refusal(body, team=True, changes_keys=_changes_keys(factory_fields))
         if refusal is not None:
             raise ThinHeaderMissing(refusal)
     exists = os.path.lexists(service._skill_entry(slug))
@@ -833,7 +855,8 @@ def adapt_team_skill(
     skill.name = slug
     skill.instructions = body
     skill.metadata = _adapted_metadata(
-        skill=skill, settings=settings, source=team.package.source, form=form, factory_fields=factory_fields,
+        skill=skill, settings=settings, source=team.package.source, form=form, body=body,
+        factory_fields=factory_fields,
     )
     service._stamp_creator(skill.metadata)
     try:

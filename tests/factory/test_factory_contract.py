@@ -2133,3 +2133,30 @@ def test_the_inbox_trust_line_names_the_waiting_folder_and_its_checkout():
     ):
         with pytest.raises(ValidationError):
             NewLineParams.model_validate(refused)
+
+
+def test_the_kind_stages_answer_the_window_mirrors():
+    """Mirrored as FactoryKindStages and its parts in cowork's src/shared/factory-contract.ts."""
+    from cowork.factory import kind_stage_contract as stages
+    from cowork.factory.stage_steps import KIND_STEP_KEYS, StepsErrorCode
+
+    assert stages.FACTORY_KIND_STAGES_PATH == "/api/v1/factory/kind-stages"
+    assert KIND_STEP_KEYS == {"start_work": "cowork.steps.start-work", "build": "cowork.steps.build",
+                              "review": "cowork.steps.review"}
+    assert get_args(StepsErrorCode) == ("id", "label", "marker", "repeated", "too_long", "too_many", "one_line", "order",
+                                        "reserved", "comma")
+    assert get_args(stages.StageSkillState) == ("ready", "disabled", "missing", "unavailable")
+    assert get_args(stages.KindLock) == ("managed", "own_skill", "unavailable")
+    assert get_args(stages.StageLock) == ("factory", "managed")
+    assert {model: list(getattr(stages, model).model_fields) for model in (
+        "StageSkill", "KindStage", "KindVersion", "KindStages", "FactoryKindStages", "StageStepWrite", "KindStageWrite",
+    )} == {
+        "StageSkill": ["name", "state", "layer", "source_name", "replaced"],
+        "KindStage": ["flow_agent", "skill", "factory_skill", "steps", "slots", "steps_from_kind", "steps_are_mine",
+                      "steps_below", "shared_kinds", "steps_invalid", "steps_lock", "skill_lock", "send_back_to"],
+        "KindVersion": ["form", "has_text", "applies"],
+        "KindStages": ["work_kind", "skill", "version", "lock", "stages"],
+        "FactoryKindStages": ["project_id", "kinds"],
+        "StageStepWrite": ["id", "label", "waits"],
+        "KindStageWrite": ["skill", "steps"],
+    }

@@ -1,7 +1,9 @@
 """The ordered progress and approval steps of one Factory stage attempt."""
 
+import itertools
+import json
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -22,6 +24,12 @@ DEFAULT_STEP_IDS: dict[FlowAgent, tuple[str, ...]] = {
 }
 FACTORY_STOPS = frozenset({"plan", "fix_plan", "plan_fix", "sign_off", "create_ticket", "ask_for_reviews", "post"})
 CUSTOMIZABLE_STAGES: frozenset[FlowAgent] = frozenset({"start_work", "build", "review"})
+#: The metadata key of a stage skill's own declaration, and the keys a kind of work's skill declares the steps of its
+#: stages under. A kind's key replaces the stage skill's declaration for that kind alone.
+STEPS_KEY = "cowork.steps"
+KIND_STEP_KEYS: dict[FlowAgent, str] = {
+    "start_work": f"{STEPS_KEY}.start-work", "build": f"{STEPS_KEY}.build", "review": f"{STEPS_KEY}.review",
+}
 # The ids a skill can't give its own step. An id of a Factory stop stays reserved even where the stop belongs to an
 # agent that takes no declaration, such as ``post``. A step shown under that id then always means the gate that
 # Factory enforces, never a skill's own step.
@@ -42,7 +50,8 @@ _BROKEN_MARKER = re.compile(
     re.IGNORECASE,
 )
 
-StepsErrorCode = Literal["id", "label", "marker", "repeated", "too_long", "too_many", "one_line", "order", "reserved"]
+StepsErrorCode = Literal["id", "label", "marker", "repeated", "too_long", "too_many", "one_line", "order", "reserved",
+                         "comma"]
 
 
 class StepsError(ValueError):
@@ -64,6 +73,11 @@ class StageStep(BaseModel):
 
 def _built_in(step_id: str) -> StageStep:
     return StageStep(id=step_id, kind="stop" if step_id in FACTORY_STOPS else "work")
+
+
+def built_in_step(step_id: str) -> StageStep | None:
+    """Factory's own step of ``step_id``, or None for an id a skill can use."""
+    return _built_in(step_id) if step_id in _RESERVED else None
 
 
 def declaration_text(value: str) -> str:
@@ -110,15 +124,16 @@ def parse_declaration(value: str) -> list[StageStep]:
     return entries
 
 
-def check_declaration(value: str) -> None:
+def check_declaration(value: str, *, flow_agent: FlowAgent | None = None) -> None:
     """Refuse at save each declaration that a launch would hold for, or whose entry it would leave out. A launch
-    keeps Factory's own step in place of a labeled entry with its id."""
+    keeps Factory's own step in place of a labeled entry with its id. ``flow_agent`` is the one stage a kind's
+    declaration is for (``KIND_STEP_KEYS``)."""
     for entry in parse_declaration(value):
         if entry.label is not None and entry.id in _RESERVED:
             raise StepsError("reserved", f"Use another id for {entry.id}, which is one of Factory's own steps.")
     # A saved skill can run any of the stages, and only a launch knows which.
-    for flow_agent in CUSTOMIZABLE_STAGES:
-        resolve_steps(declaration=value, flow_agent=flow_agent, work_kind=None)
+    for stage in CUSTOMIZABLE_STAGES if flow_agent is None else (flow_agent,):
+        resolve_steps(declaration=value, flow_agent=stage, work_kind=None)
 
 
 def _stage_order(flow_agent: FlowAgent) -> list[StageStep]:
@@ -186,6 +201,79 @@ def resolve_steps(
     return steps, reserved
 
 
+def stage_steps(*, declaration: str, flow_agent: FlowAgent, work_kind: WorkKind | None) -> list[StageStep]:
+    """Every step the stage runs with ``declaration``, Factory's own list where it adds none."""
+    steps, _ = resolve_steps(declaration=declaration, flow_agent=flow_agent, work_kind=work_kind)
+    return steps if steps is not None else default_steps(flow_agent, work_kind)
+
+
+def declaration_for(*, steps: Sequence[StageStep], flow_agent: FlowAgent, work_kind: WorkKind) -> str:
+    """The declaration that resolves to exactly ``steps``, Factory's own included, with the fewest anchors. Empty when
+    they are Factory's own steps alone. Raises ``StepsError``: ``order`` when no declaration gives that order, since
+    additions sit beside Factory's work steps and never move a Factory step, and the parser's own codes for a label it
+    wouldn't read back."""
+    for step in steps:
+        if step.label is None:
+            continue
+        if "," in step.label:
+            raise StepsError("comma", f"Leave commas out of the label of {step.id}.")
+        if parse_declaration(_entry(step)) != [step]:
+            # A closing (work) or (stop) reads as the marker.
+            raise StepsError("marker", f"The label of {step.id} reads as something else.")
+    wanted = list(steps)
+    if wanted == default_steps(flow_agent, work_kind):
+        return ""
+    anchors = [step.id for step in _stage_order(flow_agent) if step.kind == "work"]
+    entries = [step for step in wanted if step.label is not None or step.id in anchors]
+    present = {step.id for step in entries}
+    # Verify holds its place on a kind that lacks it, so it can anchor the steps that open Review there too.
+    leading = next((index for index, step in enumerate(wanted) if step.label is None), 0)
+    orders = [entries]
+    if anchors[0] not in present:
+        held = _built_in(anchors[0])
+        orders += [[held, *entries], [*entries[:leading], held, *entries[leading:]]]
+    for size in range(len(anchors) + 1):
+        for kept in itertools.combinations(anchors, size):
+            for order in orders:
+                text = ", ".join(_entry(step) for step in order if step.label is not None or step.id in kept)
+                if stage_steps(declaration=text, flow_agent=flow_agent, work_kind=work_kind) == wanted:
+                    return text
+    raise StepsError("order", "A step can't go there beside the stage's other steps.")
+
+
+def _entry(step: StageStep) -> str:
+    if step.label is None:
+        return step.id
+    return f"{step.id}: {step.label}{' (stop)' if step.kind == 'stop' else ''}"
+
+
+def step_slots(*, steps: Sequence[StageStep], flow_agent: FlowAgent, work_kind: WorkKind) -> list[int]:
+    """The places in ``steps`` a new step can go, each as the index it would take."""
+    if flow_agent not in CUSTOMIZABLE_STAGES:
+        return []
+    taken = {step.id for step in steps}
+    probe = StageStep(id=next(f"slot_{n}" for n in itertools.count() if f"slot_{n}" not in taken), label="Step", kind="work")
+    slots: list[int] = []
+    for index in range(len(steps) + 1):
+        try:
+            declaration_for(steps=[*steps[:index], probe, *steps[index:]], flow_agent=flow_agent, work_kind=work_kind)
+        except StepsError:
+            continue
+        slots.append(index)
+    return slots
+
+
+def step_id_for(*, label: str, taken: Collection[str]) -> str:
+    """A new step's id, from its label's ASCII letters and digits, or ``step`` where it has none. A step keeps its id
+    when its label changes."""
+    words = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+    base = words[:40].rstrip("_") if words[:1].isalpha() else "step"
+    blocked = {*taken, *_RESERVED}
+    if base != "step" and base not in blocked:
+        return base
+    return next(name for n in itertools.count(1) if (name := f"{base}_{n}") not in blocked)
+
+
 def steps_for_session(*, session: "Session", session_id: str | None, flow_agent: FlowAgent,
                       work_kind: WorkKind | None) -> list[StageStep]:
     """Read the same launch snapshot the work item projects. Older launches use the built-in lists."""
@@ -199,10 +287,19 @@ def steps_for_session(*, session: "Session", session_id: str | None, flow_agent:
     return default_steps(flow_agent, work_kind)
 
 
+def _step_text(step: StageStep) -> str:
+    """A step's id, and for a step a skill or a kind declares, its label as a quoted one-line string. An id made from
+    the label can say nothing, as ``step_1`` for a Japanese one, so the agent reads the label too."""
+    if step.label is None:
+        return step.id
+    stop = ", skill stop" if step.kind == "stop" else ""
+    return f"{step.id} ({json.dumps(step.label, ensure_ascii=False)}{stop})"
+
+
 def stage_steps_instruction(steps: Sequence[StageStep] | None) -> str:
-    """Use ids only in the launch frame. Skill authors' display labels appear on the work item."""
+    """The launch frame's line on the stage's order. A report names a step by its id."""
     if not steps:
         return ""
-    order = ", ".join(step.id + (" (skill stop)" if step.label and step.kind == "stop" else "") for step in steps)
-    return (f"Stage steps in order: {order}. Report each custom work step with step_done(agent_step). "
-            "At a skill stop send its agent_step and summary with step_done, omit next, and wait for the person's answer.")
+    return (f"Stage steps in order: {', '.join(map(_step_text, steps))}. Report each custom work step with "
+            "step_done(agent_step), naming it by its id. At a skill stop send its agent_step and summary with step_done, "
+            "omit next, and wait for the person's answer.")

@@ -266,7 +266,7 @@ async def test_feature_build_reads_the_kind_mapping_and_resume_keeps_its_six_ori
         assert set(files) == expected
         assert "cowork-factory:git-hygiene, cowork-factory:test-first" in files["build-lite"]
         assert files["build-lite"].endswith("Original build-lite.\n")
-        assert "design (skill stop)" in answer["memory_md"]
+        assert 'design ("Design", skill stop)' in answer["memory_md"]
         from cowork.factory.stage_steps import steps_for_session
         from cowork.factory.write_path import read_transaction
 

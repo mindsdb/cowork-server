@@ -1214,7 +1214,7 @@ The update read answers `source_id`, `name`, `applied_revision`, `available_revi
 
 ### Resolving skills at launch
 
-The Skills library exposes a skill’s own `metadata.cowork.agents`, `metadata.cowork.requires` and `metadata.cowork.steps` as `factoryAgents`, `factoryRequires` and `factorySteps` on its list, detail, create, edit and adapt routes. The first string holds comma-separated role and skill pairs such as `build: build-lite`. The second holds comma-separated skill names such as `git-hygiene, test-first`. The third holds [the steps the skill declares](#steps-a-skill-declares), such as `design: Design (stop), risks: Risks`. Omitting a field keeps its value. Sending null removes the declaration so it can inherit from the next layer, and sending an empty string explicitly clears it, so an empty `factorySteps` selects Factory's own steps. An adaptation copies the declarations from the skill it starts from. A thin version leaves out the steps and inherits them, so a stop that skill gains later reaches it. A declaration sent with the adaptation takes the place of the copied or inherited one. At launch, a thin version also gets each skill that the text it follows requires now and its own list lacks, unless that list is empty. Invalid syntax returns HTTP 422 with the field name. For `factorySteps`, the detail's `type` also names the reason, as `stage_steps_<code>`. A valid name can be saved before its skill exists.
+The Skills library exposes a skill’s own `metadata.cowork.agents`, `metadata.cowork.requires` and `metadata.cowork.steps` as `factoryAgents`, `factoryRequires` and `factorySteps` on its list, detail, create, edit and adapt routes. The first string holds comma-separated role and skill pairs such as `build: build-lite`. The second holds comma-separated skill names such as `git-hygiene, test-first`. The third holds [the steps the skill declares](#steps-a-skill-declares), such as `design: Design (stop), risks: Risks`. Omitting a field keeps its value. Sending null removes the declaration so it can inherit from the next layer, and sending an empty string explicitly clears it, so an empty `factorySteps` selects Factory's own steps. An adaptation copies the declarations from the skill it starts from. A thin version leaves out the steps and inherits them, so a stop that skill gains later reaches it. A declaration sent with the adaptation takes the place of the copied or inherited one. At launch, a thin version also gets each skill that the text it follows requires now and its own list lacks, unless that list is empty. Invalid syntax returns HTTP 422 with the field name. For `factorySteps`, the detail's `type` also names the reason, as `stage_steps_<code>`. A valid name can be saved before its skill exists. A kind's skill also takes `factoryStepsStartWork`, `factoryStepsBuild` and `factoryStepsReview`, [the steps of its stages](#steps-a-kind-of-work-gives-its-stages), under the same rules.
 
 `GET /api/v1/factory/skill-dependencies` previews a Project, work kind, flow agent and harness. Factory resolves the kind and its selected role through the skill layers, then reads the effective `cowork.requires` of every reachable winner. The coordinator starts at `coordinator`. Factory runs in single-user mode and resolves local personal skills, managed skills, enabled project sources and built-ins. Loading skills shared with a signed-in person is deferred until Factory supports shared deployments. A cycle or missing slug refuses the go with HTTP 409. A disabled requirement stays out. Depth beyond four hops and a listing over its character budget produce warnings, and so does [a step declaration](#steps-a-skill-declares) that can't be used or that the agent doesn't read. The final go checks the acknowledged warning revision against the graph it will pin. A changed warning returns the approval to the user for another click.
 
@@ -1234,7 +1234,7 @@ The skill that Plan, Build or Review runs can add its own steps to that agent's 
 
 A skill without the key inherits the steps of the next layer below that has it, and the operator's managed skill inherits only the built-in's. An empty value, `""`, ends that inheritance, and the stage runs Factory's own steps alone. A key with nothing after it reads as empty too.
 
-Factory reads only the steps of the skill that the agent runs. A kind's own skill, a skill that another one requires, and the skills of Debug, PR review, Answer and the coordinator add none. A kind can give one skill to more than one of Plan, Build and Review. Each of those stages then runs the skill's steps, and its stops open in each.
+Factory reads `cowork.steps` only from the skill that the agent runs. That key adds nothing in a kind's own skill, in a skill that another one requires, or in the skills of Debug, PR review, Answer and the coordinator. A kind's skill has [keys of its own](#steps-a-kind-of-work-gives-its-stages) for its stages. A kind can give one skill to more than one of Plan, Build and Review. Each of those stages then runs the skill's steps, and its stops open in each.
 
 A launch pins the ordered steps as the agent's `stage_steps`, so a later edit of the skill changes only later launches. An agent that continues another keeps the steps its stage started with. A launch that can't load the skill, such as a Codex tab on a work item with no repository or Claude Code with Factory's plugin off, keeps the skill's steps and stops too. A Build part of an approved split takes none of them, since the Build that owns the split keeps them. A `part_label` that the approved split doesn't name drops no step, and `session_propose` refuses a `part_label` for any agent but Build. `step_done` takes the pinned steps and refuses any other with `invalid_argument` and a hint that lists them. [Agent hand-offs](#agent-hand-offs) describes how a declared stop opens and what waits for its answer.
 
@@ -1242,12 +1242,33 @@ The preview warns about a declaration that a launch would drop or ignore:
 
 | Warning | When | The start |
 |---|---|---|
-| `skill_step_invalid` | The declaration can't be read, so the stage would run Factory's own steps alone. `reason` says why: `id`, `label`, `marker`, `repeated`, `too_long`, `too_many`, `one_line` or `order`. | Waits |
+| `skill_step_invalid` | The declaration can't be read, so the stage would run Factory's own steps alone. `reason` says why: `id`, `label`, `marker`, `repeated`, `too_long`, `too_many`, `one_line` or `order`. `name` is the skill that declares it, the kind's or the stage's. | Waits |
 | `skill_stop_reserved` | A stop has an id that Factory keeps, which `parent` names, so the stop would be left out. | Waits |
 | `skill_step_reserved` | A work step has an id that Factory keeps, which `parent` names, so the step is left out. | Goes on |
-| `skill_steps_unused` | The kind's own skill, or the skill of an agent other than Plan, Build and Review, declares steps, which this agent doesn't read. | Goes on |
+| `skill_steps_unused` | The kind's own skill, or the skill of an agent other than Plan, Build and Review, declares `cowork.steps`, which this agent doesn't read. With a `parent`, the kind's skill declares the steps of the stage that `parent` names, which the kind lacks or a managed skill sets. | Goes on |
+| `stage_skill_disabled` | The skill that the kind picks for the stage is switched off, so the agent would run without it and without its stops. | Waits |
 
-A start that waits needs a person to confirm the warning, in Auto too. The warning counts in the preview's `warning_revision`, and a go without the current revision gets 409 `skill_warnings_changed`. Saving `factorySteps` refuses the faults in the first three rows with HTTP 422, so those warnings come from a `SKILL.md` that was edited outside the form, such as one in a team's Git source.
+A start that waits needs a person to confirm the warning, in Auto too. The warning counts in the preview's `warning_revision`, and a go without the current revision gets 409 `skill_warnings_changed`. Saving `factorySteps` or a kind's steps refuses the faults in the first three rows with HTTP 422, so those warnings come from a `SKILL.md` that was edited outside the form, such as one in a team's Git source.
+
+### Steps a kind of work gives its stages
+
+A kind's skill can set the steps of its own stages, for that kind alone. Debug's Plan can then have a step that Feature's Plan lacks, though both run `start-work`. The keys are `cowork.steps.start-work`, `cowork.steps.build` and `cowork.steps.review`, and each takes the grammar of `cowork.steps`:
+
+```yaml
+metadata:
+  cowork.builtin: "debug"
+  cowork.steps.start-work: "design_spec: Design spec (stop), draft"
+```
+
+A key replaces the whole declaration of the stage's skill on that kind, so an empty value runs Factory's own steps. Without the key, the stage runs the steps its skill declares. Each key cascades on its own through the skill layers, as `cowork.steps` does. The roles in `cowork.agents` cascade one by one: a version that names only Build's skill keeps the Review skill that a lower layer names.
+
+An operator's managed skill for a stage can declare stops the organization needs. When it declares steps, a kind's skill from a lower layer changes neither the stage's steps nor its skill. A managed kind's skill can.
+
+`GET /api/v1/factory/kind-stages` answers every kind's stages as a start in the Project, or in a new one, would run them ([cowork/factory/kind_stages.py](cowork/factory/kind_stages.py)). Each stage has its skill and layer, its steps, the places a new step can go, and what is locked. `PUT /api/v1/factory/kind-stages/{work_kind}/{flow_agent}` changes one stage's skill or its steps, and `POST /api/v1/factory/kind-stages/{work_kind}/reset` brings back Factory's kind and its picks. All three answer the same body.
+
+A save goes to the person's own version of the kind's skill and applies in every Project. The first save makes a thin version with nothing under its first line, which holds only the keys the person changed. The agent then reads the text of the next layer below, so the version changes none of the kind's instructions and still gets Factory's updates. Undoing the last change removes the version. A version with text of its own keeps that text.
+
+A sidecar from before these keys ignores them, and the stage runs the steps its skill declares.
 
 ### Launch frames
 

@@ -52,7 +52,7 @@ from cowork.factory.starter_skills import approval_instruction, review_facts_ins
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent,
-    RepositorySelection, WorkItem, WorkItemPatch, WorkKind, short_work_item_id,
+    RepositorySelection, WorkItem, WorkItemPatch, WorkKind, flow_agents, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import UnknownRepositoryName, resources_by_name
 from cowork.factory.work_items import (
@@ -136,19 +136,6 @@ class GateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["next_agent", "sign_off"] = "next_agent"
-
-
-def flow_agents(work_kind: WorkKind | None) -> tuple[FlowAgent, ...]:
-    if work_kind is None:
-        # Until its kind arrives, a work item's flow is Start work alone, which picks the kind.
-        return ("start_work",)
-    if work_kind == "pr_review":
-        return ("pr_review",)
-    if work_kind == PR_FIX:
-        return ("review",)
-    if work_kind == "general":
-        return ("start_work", "answer")
-    return ("start_work", "debug" if work_kind == "debug" else "build", "review")
 
 
 def first_writer(work_kind: WorkKind | None) -> FlowAgent:
@@ -953,12 +940,16 @@ def _offers_linear_ticket(*, session: Session, item: WorkItem, harness: Harness 
             and takes_linear_ticket(session=session, item=item))
 
 
-def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | None:
+def send_back_agent(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> FlowAgent | None:
     """The agent a sign-off's Send back runs again: Plan its own draft, and a writer the kind's first writer
     (``first_writer``). None where a sign-off takes no Send back."""
     if flow_agent == "start_work":
         return "start_work"
-    return first_writer(item.work_kind) if flow_agent in WRITERS else None
+    return first_writer(work_kind) if flow_agent in WRITERS else None
+
+
+def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | None:
+    return send_back_agent(work_kind=item.work_kind, flow_agent=flow_agent)
 
 
 def sign_off_then(

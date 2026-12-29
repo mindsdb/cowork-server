@@ -119,7 +119,7 @@ async def test_claude_code_with_factorys_plugin_off_keeps_the_steps_its_skill_de
     assert go.status_code == 200, go.text
     assert recorded_steps(store, session_id) == DESIGN_STEPS
     memory = go.json()["memory_md"]
-    assert "- Skill stops: design. " in memory and "design (skill stop)" in memory
+    assert "- Skill stops: design. " in memory and 'design ("Design", skill stop)' in memory
 
 
 async def test_a_continued_agent_with_the_plugin_off_keeps_the_steps_its_stage_started_with(store, monkeypatch):
@@ -144,7 +144,7 @@ async def test_a_continued_agent_with_the_plugin_off_keeps_the_steps_its_stage_s
                          expected_opened_seq=opened.json()["opened_seq"])
     assert go.status_code == 200, go.text
     assert recorded_steps(store, old.session_id) == recorded_steps(store, session_id) == DESIGN_STEPS
-    assert "design (skill stop)" in go.json()["memory_md"]
+    assert 'design ("Design", skill stop)' in go.json()["memory_md"]
 
 
 async def test_a_held_plan_go_names_the_stop_that_comes_before_the_build_step(store, tmp_path):

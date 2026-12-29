@@ -1030,6 +1030,8 @@ def test_the_kind_editor_reads_the_adapted_declarations_and_keeps_the_packaged_s
     ("factoryAgents", "build: qa--gate"), ("factoryRequires", "git-hygiene-"),
     ("factoryAgents", "build: git-hygiene-"), ("factoryRequires", "qa--gate"),
     ("factoryAgents", "build: one, build: two"), ("factorySteps", "design: Design [stop]"),
+    ("factoryStepsStartWork", "design: Design, sign_off: Mine"), ("factoryStepsBuild", "design: Design [stop]"),
+    ("factoryStepsReview", "push_fixes, checks: Checks, verify"),
 ])
 def test_a_malformed_factory_declaration_identifies_the_field_before_writing(api, package, field, invalid):
     service = seeded()
@@ -1303,6 +1305,28 @@ def test_an_edit_of_a_thin_version_keeps_its_first_line_and_a_change(api, packag
     assert edited.json()["adaptation"]["form"] == "thin"
     # A change that leaves the body alone has nothing to check.
     assert api.put(f"{SKILLS}/{SLUG}", json={"description": "Mine."}, headers=WINDOW).status_code == 200
+
+
+def test_a_thin_version_can_change_a_stages_steps_and_no_text(api, package):
+    """A kind's page saves a version with no text of its own, and Skills reads and saves the same version."""
+    service = seeded()
+    url, empty = f"{SKILLS}/feature", f"{THIN_HEADER}\n"
+    refused = api.post(f"{url}/adapt", json={"form": "thin", "declarative": empty}, headers=WINDOW)
+    assert (refused.status_code, refused.json()["detail"]) == (422, THIN_CHANGES_MISSING)
+    steps = "design: Design (stop), draft"
+    adapted = api.post(f"{url}/adapt", headers=WINDOW, json={
+        "form": "thin", "declarative": empty, "factoryStepsStartWork": steps})
+    assert adapted.status_code == 200, adapted.text
+    assert adapted.json()["factoryStepsStartWork"] == api.get(url).json()["factoryStepsStartWork"] == steps
+    # The roles and requirements still come from the built-in, whatever a later release gives it.
+    kept = {key for key in service.get_skill("feature").metadata if key.startswith("cowork.")}
+    assert "cowork.steps.start-work" in kept and kept.isdisjoint({"cowork.agents", "cowork.requires", "cowork.steps"})
+    assert api.put(url, json={"description": "Mine."}, headers=WINDOW).status_code == 200
+    # Taking the last key out leaves a version that changes nothing.
+    nothing = api.put(url, json={"factoryStepsStartWork": None}, headers=WINDOW)
+    assert (nothing.status_code, nothing.json()["detail"]) == (422, THIN_CHANGES_MISSING)
+    assert api.put(url, headers=WINDOW, json={
+        "declarative": f"{THIN_HEADER}\n- Short.\n", "factoryStepsStartWork": None}).status_code == 200
 
 
 def test_adapting_a_catalog_entry_outside_the_factory_set_answers_404_and_writes_nothing(api, package):
