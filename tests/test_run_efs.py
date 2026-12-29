@@ -21,6 +21,7 @@ from cowork.db import units
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.db.units import DatabaseBusy, FilesystemBusy, on_efs_thread, run_db, run_efs
 from cowork.services.artifact_lock import artifact_lock
+from tests.support.waits import HANG_SECONDS
 
 ALICE = TenantScope(org_mode=True, org_id="org-1", user_id="alice")
 BOB = TenantScope(org_mode=True, org_id="org-1", user_id="bob")
@@ -39,7 +40,10 @@ def one_second_wait(monkeypatch):
 
 @contextlib.asynccontextmanager
 async def holding(count: int, scope: TenantScope):
-    """``count`` calls running on the file store, blocked until the block ends."""
+    """``count`` calls running on the file store, blocked until the block ends.
+
+    They have no deadline: a refused call never starts, and this would wait
+    for its start forever."""
     release = threading.Event()
     started = threading.Semaphore(0)
 
@@ -47,11 +51,11 @@ async def holding(count: int, scope: TenantScope):
         started.release()
         release.wait(timeout=30)
 
-    calls = [asyncio.create_task(run_efs(blocked, scope=scope)) for _ in range(count)]
+    calls = [asyncio.create_task(run_efs(blocked, scope=scope, deadline=False)) for _ in range(count)]
     for _ in range(count):
         await asyncio.to_thread(started.acquire)
     try:
-        yield
+        yield calls
     finally:
         release.set()
         await asyncio.gather(*calls)
@@ -248,14 +252,17 @@ async def test_a_stop_during_the_work_waits_for_it_and_leaves_no_lock_behind(tmp
     assert not (folder / ".revisions" / ".lock").exists()
 
 
-async def test_a_stop_while_waiting_for_a_slot_leaves_at_once_and_the_work_never_runs():
+async def test_a_stop_while_waiting_for_a_slot_leaves_at_once_and_the_work_never_runs(monkeypatch):
+    # The stop, not the wait's own deadline, ends the wait.
+    monkeypatch.setattr(db_session.settings.database, "pool_timeout", HANG_SECONDS)
     ran = []
-    async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
+    async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE) as holders:
         waiting = asyncio.create_task(run_efs(lambda: ran.append("ran"), scope=LOCAL_SCOPE))
         await asyncio.sleep(0.1)
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(waiting, timeout=0.5)
+            await waiting
+        assert not any(holder.done() for holder in holders), "the stop waited for a slot"
     await asyncio.sleep(0.1)
     assert ran == []
 
