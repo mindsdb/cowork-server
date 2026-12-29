@@ -74,12 +74,16 @@ class KindOfWorkPick(HarnessPick):
     owner_user_id: str
     project_id: str | None
     work_kind: WorkKind
+    # Settings edits can outlive the menu used to resolve the displayed model.
+    model_alias: ModelId | None = Field(default=None, exclude_if=lambda alias: alias is None)
 
 
 class ResolvedKindPick(HarnessPick):
-    """The winning kind pick, with the Settings target to save privately on a hand-off."""
+    """The displayed pick and the effective kind row to check privately on a hand-off."""
 
     personal_row_behind_override: bool = Field(exclude=True)
+    # When the previous agent supplies a different harness or sign-in, Auto still checks the kind's own payer.
+    kind_pick: HarnessPick | None = Field(default=None, exclude=True)
 
 
 class StartPrefill(BaseModel):
@@ -93,7 +97,9 @@ class StartPrefill(BaseModel):
     def for_handoff_storage(self) -> dict[str, Any]:
         opening = self.model_dump(mode="json")
         if isinstance(self.prefill, ResolvedKindPick):
-            # Public openings serialize just HarnessPick. Its readers also ignore this private key in storage.
+            # Public openings serialize just HarnessPick. Its readers also ignore these private keys in storage.
+            if self.prefill.kind_pick is not None:
+                opening["prefill"]["kind_pick"] = self.prefill.kind_pick.model_dump(mode="json")
             opening["prefill"]["personal_row_behind_override"] = self.prefill.personal_row_behind_override
         return opening
 

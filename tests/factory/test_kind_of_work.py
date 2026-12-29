@@ -90,7 +90,7 @@ def test_a_kind_shipped_after_an_owners_seed_arrives_once_and_stays_removed(fact
     seed_kind_of_work(db_uri=factory_home.db_uri, owner="alex")
     with read_transaction(db_uri=factory_home.db_uri) as db:
         row = db.exec(select(KindOfWorkRow).where(KindOfWorkRow.work_kind == "pr_fix")).one()
-        assert (row.harness, row.model, row.effort, row.mode) == ("claude_code", "claude-opus-5-5", "high", "manual")
+        assert (row.harness, row.model, row.effort, row.mode) == ("claude_code", "opus", "high", "manual")
     after = [kind for (kind,) in factory_home.rows(sql=kinds)]
     assert "pr_fix" in after and "docs" not in after
     with write_transaction(db_uri=factory_home.db_uri) as db:
@@ -139,7 +139,7 @@ def test_get_lists_shipped_rows_then_only_this_owners_project_overrides(picks, f
     rows = reply.json()
     assert len(rows) == len({row["id"] for row in rows}) == 13
     assert all(row["project_id"] is None and row["owner_user_id"] == "alex" for row in rows)
-    sonnet, opus, sol = "claude-sonnet-5-5", "claude-opus-5-5", "gpt-sol-6-1"
+    sonnet, opus, sol = "sonnet", "opus", "gpt-sol-6-1"
     assert {r["work_kind"]: (r["harness"], r["model"], r["effort"]) for r in rows} == {
         "feature": ("claude_code", opus, "high"), "small_fix": ("claude_code", sonnet, "medium"),
         "debug": ("claude_code", opus, "xhigh"), "pr_review": ("codex_engine", sol, "high"),
@@ -147,7 +147,7 @@ def test_get_lists_shipped_rows_then_only_this_owners_project_overrides(picks, f
         "refactor": ("claude_code", opus, "high"), "tests": ("codex_engine", sol, "medium"),
         "docs": ("claude_code", sonnet, "low"), "dependency_update": ("codex_engine", sol, "low"),
         "security": ("claude_code", opus, "max"), "ops": ("claude_code", sonnet, "medium"),
-        "architecture": ("claude_code", opus, "xhigh"), "general": ("anton", sonnet, "medium"),
+        "architecture": ("claude_code", opus, "xhigh"), "general": ("anton", "claude-sonnet-5-5", "medium"),
     }
     assert {r["work_kind"] for r in rows if r["mode"] == "auto"} == {"docs", "tests", "dependency_update"}
     assert {r["work_kind"] for r in rows if r["ultracode"]} == {"architecture"}
@@ -167,7 +167,7 @@ def test_get_lists_shipped_rows_then_only_this_owners_project_overrides(picks, f
     for kind, source, model, effort, mode in [
         ("small_fix", "kind_of_work_table", sonnet, "high", "manual"),
         ("docs", "kind_of_work_table", sonnet, "low", "auto"),
-        ("general", "kind_of_work_table", sonnet, "medium", "manual"),
+        ("general", "kind_of_work_table", "claude-sonnet-5-5", "medium", "manual"),
     ]:
         response = picks.get(FACTORY_START_PREFILL_PATH, headers=headers, params={**params, "work_kind": kind})
         assert response.status_code == 200
@@ -259,7 +259,7 @@ def test_engine_project_default_precedes_user_default_only_after_a_launchable_ki
 
 @pytest.mark.parametrize(("effort", "mode", "model"), [
     ("high", "mindshub", "other-model"),
-    ("turbo", "own_login", "claude-sonnet-5-5"),
+    ("turbo", "own_login", "sonnet"),
 ])
 def test_project_claude_override_and_unsupported_fallback(picks, factory_home, factory_work_item_project, effort, mode, model):
     project = factory_work_item_project
@@ -285,7 +285,7 @@ def test_unrecognized_stored_harness_skips_only_its_row(picks, factory_home, fac
     assert len(rows.json()) == 13 and all(row["id"] != "future-override" for row in rows.json())
     reply = picks.get(FACTORY_START_PREFILL_PATH, headers=headers, params={"project_id": project, "work_kind": "docs"})
     assert reply.status_code == 200
-    assert (reply.json()["prefill_source"], reply.json()["prefill"]["model"]) == ("kind_of_work_table", "claude-sonnet-5-5")
+    assert (reply.json()["prefill_source"], reply.json()["prefill"]["model"]) == ("kind_of_work_table", "sonnet")
     assert "future-override (fields: harness)" in caplog.text
 
 
@@ -342,7 +342,7 @@ def test_a_codex_tab_kind_row_opens_the_start_only_with_a_codex_effort(picks, fa
 
 
 RECOMMENDED = {
-    "claude_code": {"launch_mode": "own_login", "model": "claude-opus-5-5", "effort": "high"},
+    "claude_code": {"launch_mode": "own_login", "model": "opus", "effort": "high"},
     "codex_engine": {"launch_mode": None, "model": "gpt-sol-6-1", "effort": "medium"},
     "codex_tab": {"launch_mode": None, "model": "gpt-6.1-sol", "effort": "medium"},
     "anton": {"launch_mode": None, "model": "claude-sonnet-5-5", "effort": "medium"},
@@ -400,7 +400,7 @@ def test_a_saved_default_the_harness_cannot_start_falls_to_the_recommendation(pi
                                        effort="turbo", ultracode=False))
     opening = _opening(picks, None, harness="claude_code")
     assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (
-        "recommended", "claude-opus-5-5", "high",
+        "recommended", "opus", "high",
     )
 
 
@@ -440,23 +440,63 @@ def test_an_engine_recommendation_needs_its_effort_in_the_catalog_and_in_the_eng
     assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (source, *expected)
 
 
-@pytest.mark.parametrize(("menu_harness", "source"), [
-    ("claude_code", "harness_default"),
-    # Another harness's menu says nothing about the models Claude Code lists.
-    ("codex_tab", "recommended"),
-])
-def test_a_recommendation_its_harness_menu_does_not_list_opens_on_the_harness_defaults(
-    picks, factory_home, menu_harness, source,
+@pytest.mark.parametrize("catalog", [[], ["claude-sonnet-5-5"], ["claude-opus-5-6"]])
+def test_personal_starts_use_claudes_alias_regardless_of_the_catalog(picks, factory_home, catalog):
+    record_model_menu(db_uri=factory_home.db_uri, owner="alex", menu=FactoryModelMenu(
+        harness="claude_code", models=[ModelMenuEntry(id=model, efforts=[]) for model in catalog],
+    ))
+    for kind, source in [(None, "recommended"), ("feature", "kind_of_work_table")]:
+        opening = _opening(picks, kind)
+        assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (
+            source, "opus", "high",
+        )
+
+
+@pytest.mark.parametrize("project_override", [False, True])
+def test_effort_only_edits_follow_the_next_release_until_a_model_is_pinned(
+    picks, factory_home, factory_work_item_project, handoff_held, project_override,
 ):
-    """The window's newest model menu lists its newest Opus under another id, and Sonnet at every level, so Claude
-    Code can't pick the recommended model and the start opens on Claude Code's own."""
-    levels = ["low", "medium", "high"]
-    record_model_menu(db_uri=factory_home.db_uri, owner="alex", menu=FactoryModelMenu(harness=menu_harness, models=[
-        ModelMenuEntry(id="claude-opus-5-6", efforts=levels), ModelMenuEntry(id="claude-sonnet-5-5", efforts=levels),
-    ]))
-    opening = _opening(picks, None, harness="claude_code")
-    expected = ("claude-opus-5-5", "high") if source == "recommended" else (None, None)
-    assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (source, *expected)
+    def release(*, model):
+        record_model_menu(db_uri=factory_home.db_uri, owner="alex", menu=FactoryModelMenu(
+            harness="claude_code", models=[ModelMenuEntry(id=model, efforts=["high", "max"])],
+        ))
+
+    project = factory_work_item_project if project_override else None
+    params = {"project_id": project} if project else {}
+    path = FACTORY_KIND_OF_WORK_PATH + "/feature"
+    row = {**CLAUDE_ROW, "launch_mode": "mindshub", "model": "opus", "mode": "manual"}
+    initial = picks.put(path, json=row, headers=WINDOW)
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["model"] == "opus"
+    release(model="claude-sonnet-5-5")
+    assert _opening(picks, "feature")["prefill"]["model"] == "opus"
+    release(model="claude-opus-5-6")
+    displayed = _opening(picks, "feature", project)["prefill"]
+    assert displayed == {**row, "model": "claude-opus-5-6"}
+    saved = picks.put(path, params=params, json={**displayed, "effort": "max"}, headers=WINDOW)
+    assert (saved.json()["model"], saved.json()["model_alias"]) == ("claude-opus-5-6", "opus")
+    release(model="claude-opus-5-7")
+    rows = picks.get(FACTORY_KIND_OF_WORK_PATH, params=params, headers=BEARER).json()
+    feature = next(r for r in rows if r["work_kind"] == "feature" and r["project_id"] == project)
+    assert (feature["model"], feature["effort"]) == ("claude-opus-5-7", "max")
+    assert _opening(picks, "feature", project)["prefill"] == {**row, "model": "claude-opus-5-7", "effort": "max"}
+    # A Settings edit made before the window has received the 5.7 row sends the alias it read with 5.6.
+    stale = {**displayed, "model": saved.json()["model_alias"], "effort": "high"}
+    refreshed = picks.put(path, params=params, json=stale, headers=WINDOW).json()
+    assert (refreshed["model"], refreshed["model_alias"]) == ("claude-opus-5-7", "opus")
+    personal = {**row, "model": "claude-opus-5-7", "launch_mode": "own_login"}
+    assert picks.put(path, params=params, json=personal, headers=WINDOW).json()["model"] == "opus"
+    # From this same sign-in, typing a full id is a pin even if MindsHub also offers it.
+    assert picks.put(path, params=params, json=personal, headers=WINDOW).json()["model"] == personal["model"]
+    pinned = {**row, "model": "claude-opus-5-5"}
+    fixed = picks.put(path, params=params, json=pinned, headers=WINDOW).json()
+    assert fixed["model"] == pinned["model"] and "model_alias" not in fixed
+    # An explicit pin is still a pin if the catalog catches up with it during a later edit.
+    release(model=pinned["model"])
+    assert picks.put(path, params=params, json={**pinned, "effort": "max"}, headers=WINDOW).status_code == 200
+    release(model="claude-opus-5-7")
+    assert _opening(picks, "feature", project)["prefill"]["model"] == pinned["model"]
+    assert picks.post(path + "/reset", params=params, headers=WINDOW).json()["model"] == "opus"
 
 
 @pytest.mark.parametrize(("menu_harness", "efforts", "source"), [
@@ -472,11 +512,14 @@ def test_a_recommendation_the_model_menu_gives_no_such_effort_opens_on_the_harne
     """The window's newest model menu lists the recommended Claude model. The start opens on the recommendation
     only when that menu offers the model the recommended effort."""
     record_model_menu(db_uri=factory_home.db_uri, owner="alex", menu=FactoryModelMenu(
-        harness=menu_harness, models=[ModelMenuEntry(id="claude-opus-5-5", efforts=efforts)],
+        harness=menu_harness, models=[ModelMenuEntry(id="claude-opus-5-6", efforts=efforts)],
     ))
-    opening = _opening(picks, None, harness="claude_code")
-    expected = ("claude-opus-5-5", "high") if source == "recommended" else (None, None)
-    assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (source, *expected)
+    with read_transaction(db_uri=factory_home.db_uri) as session:
+        opening = resolve_start_prefill(session=session, owner="alex", project_id=None, work_kind=None, mode="manual",
+                                        harness="claude_code", claude_launch_mode="mindshub")
+    model = "claude-opus-5-6" if menu_harness == "claude_code" else "opus"
+    expected = (model, "high") if source == "recommended" else (None, None)
+    assert (opening.prefill_source, opening.prefill.model, opening.prefill.effort) == (source, *expected)
 
 
 def _opening(client, kind, project=None, harness=None):
@@ -540,7 +583,7 @@ def test_project_deletion_removes_only_its_kind_overrides(
     for owner in ("alex", "blair"):
         monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, owner)
         assert _opening(owner_client, "refactor", beta)["prefill"]["model"] == CLAUDE_ROW["model"]
-        assert _opening(owner_client, "refactor")["prefill"]["model"] == "claude-opus-5-5"
+        assert _opening(owner_client, "refactor")["prefill"]["model"] == "opus"
 
 
 def test_personal_default_survives_restarts_and_applies_to_every_project(
@@ -578,11 +621,11 @@ def test_personal_default_survives_restarts_and_applies_to_every_project(
     assert picks.get(FACTORY_DEFAULT_PICKS_PATH, headers=BEARER).json() == []
     opening = _opening(picks, "refactor")
     assert (opening["prefill_source"], opening["prefill"]["model"], opening["prefill"]["effort"]) == (
-        "recommended", "claude-opus-5-5", "high",
+        "recommended", "opus", "high",
     )
     restored = picks.post(REFACTOR + "/reset", headers=WINDOW)
     assert restored.status_code == 200
-    assert (restored.json()["model"], restored.json()["effort"], restored.json()["mode"]) == ("claude-opus-5-5", "high", "manual")
+    assert (restored.json()["model"], restored.json()["effort"], restored.json()["mode"]) == ("opus", "high", "manual")
     assert factory_home.rows(sql="SELECT count(*) FROM factory_events") == [(0,)]
 
 

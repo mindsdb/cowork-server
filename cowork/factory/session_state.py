@@ -1295,6 +1295,15 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if kind == "conversation.started" and source == harness_source:
         return _conversation(row, event, first=False)
     if kind == "session.started" and source == harness_source:
+        if claude and isinstance(model := data.get("model"), str):
+            running = row.runs_on or row.pick
+            reported = running.with_reported_model(model=model)
+            if reported != running:
+                # A save while the process started may already name a different model for the next resume.
+                pick = row.pick
+                if pick.model == running.model:
+                    pick = pick.model_copy(update={"model": reported.model})
+                row = row.model_copy(update={"pick": pick, "runs_on": None if reported == pick else reported})
         mode = data.get("permission_mode")
         if isinstance(mode, str) and _PERMISSION_MODE.fullmatch(mode):
             row = row.model_copy(update={"permission_mode": mode})

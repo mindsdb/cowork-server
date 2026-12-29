@@ -18,10 +18,12 @@ from sqlmodel import Session
 
 from cowork.coding.contracts import ReasoningEffort
 from cowork.factory.ask_records import harness_offers
-from cowork.factory.contract import ClaudeStartEffort, CodexEffort, ModelId, StartHarness
+from cowork.factory.contract import (
+    CLAUDE_MODEL_ALIASES, ClaudeStartEffort, CodexEffort, LaunchMode, ModelId, StartHarness, claude_model_version,
+)
 from cowork.factory.dialect import bound_db_uri
-from cowork.factory.kind_of_work import EngineStartEfforts
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
+from cowork.factory.suggested_picks import SuggestionRefused
 
 #: The most models one menu names.
 MODEL_MENU_MAX_MODELS = 200
@@ -90,6 +92,36 @@ def model_menu_in_transaction(*, session: Session, owner: str) -> FactoryModelMe
     return model_menu(db_uri=bound_db_uri(session), owner=owner)
 
 
+def _claude_models(*, menu: FactoryModelMenu | None, launch_mode: LaunchMode) -> dict[str, str]:
+    """The window sends MindsHub's newest id per family. Personal sign-ins use Claude Code's own aliases."""
+    if launch_mode == "own_login":
+        return {alias: alias for alias in CLAUDE_MODEL_ALIASES}
+    if menu is None or menu.harness != "claude_code":
+        return {}
+    return {version.family: model for model in menu.ids if (version := claude_model_version(model=model))}
+
+
+def resolve_claude_alias(*, menu: FactoryModelMenu | None, launch_mode: LaunchMode, model: str) -> str:
+    """Keep a version pin verbatim. Leave an alias to Claude Code until its family appears on the menu."""
+    if model not in CLAUDE_MODEL_ALIASES or launch_mode == "own_login":
+        return model
+    return _claude_models(menu=menu, launch_mode=launch_mode).get(model, model)
+
+
+def resolve_suggested_claude_model(*, session: Session, owner: str, launch_mode: LaunchMode, model: str) -> str:
+    """A hand-off suggests a family even when the agent named a particular release."""
+    menu = model_menu_in_transaction(session=session, owner=owner)
+    models = _claude_models(menu=menu, launch_mode=launch_mode)
+    version = claude_model_version(model=model)
+    family = version.family if version else model
+    if family in models:
+        return models[family]
+    hint = f"Suggest one of {', '.join(models.values())}, or leave recommended_model out." if models else (
+        "No Claude models are listed yet. Leave recommended_model out."
+    )
+    raise SuggestionRefused(f"Claude Code does not list that model family. {hint}")
+
+
 def model_levels(*, session: Session, menu: FactoryModelMenu | None, harness: str, model: str | None) -> list[str]:
     """The effort levels ``harness`` takes for ``model``, lowest first: the levels the newest model menu offers the
     model when the menu is that harness's and lists it, none when the menu lists it with no levels (the window
@@ -102,6 +134,8 @@ def model_levels(*, session: Session, menu: FactoryModelMenu | None, harness: st
     if harness == "claude_code":
         return list(get_args(ClaudeStartEffort))
     if harness == "codex_engine":
+        from cowork.factory.kind_of_work import EngineStartEfforts
+
         engine = EngineStartEfforts(session)
         return [effort for effort in CODEX_START_EFFORTS if engine.offers(model, effort)]
     return list(get_args(CodexEffort))

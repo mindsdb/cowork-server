@@ -38,9 +38,9 @@ from tests.factory.test_start_box import START
 api = test_start_box.api
 body = test_start_box.body
 
-OPUS = "claude-opus-5-5"
-SONNET = "claude-sonnet-5-5"
-HAIKU = "claude-haiku-5-5"
+OPUS = "opus"
+SONNET = "sonnet"
+HAIKU = "haiku"
 GPT = "gpt-sol-6-1"
 CLAUDE_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 COORDINATOR = "coord-session"
@@ -176,7 +176,7 @@ async def test_a_start_from_an_older_window_hashes_as_one_that_records_the_go(ap
 
 
 @pytest.mark.parametrize(("case", "suggestion", "sonnet_levels", "pick", "recommended", "ultracode", "took"), [
-    # Small fix's row is Sonnet 5.5 at medium. Lean opens it at low, and Start on that takes the suggestion.
+    # Small fix's row is Sonnet at medium. Lean opens it at low, and Start on that takes the suggestion.
     ("lean, unchanged", {"work_kind": "small_fix", "depth": "lean"}, CLAUDE_LEVELS, {"model": SONNET, "effort": "low"},
      {"model": SONNET, "effort": "low"}, False, "recommendation"),
     ("lean, model changed", {"work_kind": "small_fix", "depth": "lean"}, CLAUDE_LEVELS, {"model": OPUS, "effort": "low"},
@@ -395,7 +395,7 @@ def test_a_start_records_the_picks_the_window_opens_on(factory_home, factory_wor
     row = HarnessPick(**picks["row"], launch_mode="own_login" if picks["row"]["harness"] == "claude_code" else None,
                       mode="manual")
     suggested, opens = picks["suggested"], picks["opens"]
-    menu = {SONNET: CLAUDE_LEVELS}
+    menu = {suggested["model"] or SONNET: CLAUDE_LEVELS}
     if row.harness == "claude_code":
         menu[opens["model"]] = picks["levels"]
     record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu(menu))

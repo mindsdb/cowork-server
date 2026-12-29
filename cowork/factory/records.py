@@ -534,6 +534,17 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
     at = row.at
     match event.kind:
         case "session.started":
+            if event.source == "hook" and event.harness == "claude_code" and event.data.model:
+                original = LaunchPick.model_validate(record.launch)
+                launched = original.launched.with_reported_model(model=event.data.model)
+                if launched != original.launched:
+                    # The record describes the first start. A resume can report its own, different pick.
+                    latest = session.exec(select(FactoryEventRow.at).where(
+                        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "session.launching",
+                        FactoryEventRow.source == "launcher",
+                    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
+                    if latest == record.started_at:
+                        record.launch = {**record.launch, "launched": launched.model_dump(mode="json")}
             _current_conversation(session=session, record=record, at=at, harness_session_id=event.harness_session_id)
         case "conversation.started":
             _open_conversation(

@@ -2709,6 +2709,9 @@ class RelaunchAnswerFields(BaseModel):
 #: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
 PLAN_GO_LINE = "Your plan is approved. Go on to Code."
 
+#: The family picks Claude Code resolves on a personal sign-in, in menu order. Mirrored in cowork.
+CLAUDE_MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
+
 #: A full Claude model id names its family and then its version, as in ``claude-opus-5-5``. It may end in an
 #: 8-digit date, as in ``claude-sonnet-4-5-20250929``, or a context window, as in ``claude-opus-5-5[1m]``.
 #: Mirrored as CLAUDE_MODEL_VERSION in cowork's src/shared/factory-permission.ts.

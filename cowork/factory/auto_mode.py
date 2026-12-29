@@ -48,7 +48,7 @@ from cowork.factory import handoffs, skill_stops
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, WindowAnswer, hook_plan
 from cowork.factory.ask_records import AskQuestion, AutoAnswer, AutoStartHold, Handoff, HookMatch, proposal_of
 from cowork.factory.contract import LaunchFailedReason, StartHarness
-from cowork.factory.events import Effort, SessionLaunchingData
+from cowork.factory.events import Effort, HarnessPick, SessionLaunchingData
 from cowork.factory.engine_plan_go import plan_builds_in
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.library import LibraryError, append_auto_decision, auto_log_value
@@ -56,6 +56,7 @@ from cowork.factory.mcp_questions import retried_ask_id
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.permission_contracts import AntonWriteApproval, engine_mode
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
+from cowork.factory.kind_of_work import EngineStartEfforts
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.plan_picks import plan_go_held, plan_picks, plan_writer_launch
 from cowork.factory.session_launches import last_launch_state_in_transaction
@@ -205,35 +206,41 @@ def _start_pick(
     if (handoff is None or handoff.kind != "next" or handoff.redo_of is not None or row.source != "sidecar"
             or proposal is None or proposal.proposed_by_session_id is not None):
         return None
-    # Only the person's own edit can make a reopened ask eligible. A change of login can still explain a hold.
-    reason = row.launch_failure_reason
-    if reason is not None and reason not in _EDITED_WHILE_WAITING and reason != GO_OWN_LOGIN_CHANGED:
-        return None
     assert row.session_id is not None
     if (item.flow_step == "start_work" and proposal.flow_agent != "start_work"
             and handoffs.approved_start_draft(session=session, item=item, subject_session_id=row.session_id) is None):
         return None
-    # The picks the ask would open on with no suggestion are the person's own. An agent's suggestion may change
-    # the model, the effort and the harness, and never whether the next agent runs on MindsHub.
+    # The card can show a carried launch and an agent can suggest a third pick. Neither can waive the click
+    # required by the kind row that was effective when the hand-off opened.
+    if row.start_opening is None:
+        return None
     try:
         opening = StartPrefill.model_validate(row.start_opening)
+        stored = row.start_opening["prefill"]
+        kind = HarnessPick.model_validate(stored["kind_pick"]) if "kind_pick" in stored else None
     except ValidationError:
         return None
-    own = opening.prefill
     # An unreadable payer blocks the start, but it cannot tell the card which provider Anton uses.
+    own = kind or opening.prefill
     own_on_mindshub = (anton_payer(session=session) if own.harness == "anton" else
                        runs_on_mindshub(session=session, harness=own.harness, launch_mode=own.launch_mode))
     if own_on_mindshub is None:
         return None
     if not own_on_mindshub:
         if (
-            opening.prefill_source == "kind_of_work_table" and item.work_kind is not None
-            and proposal.work_kind == item.work_kind
+            (kind is not None or opening.prefill_source == "kind_of_work_table")
+            and item.work_kind is not None and proposal.work_kind == item.work_kind
         ):
             return "kind_anton_outside_mindshub" if own.harness == "anton" else "kind_own_login"
         return None
+    if kind is not None and not runs_on_mindshub(
+        session=session, harness=opening.prefill.harness, launch_mode=opening.prefill.launch_mode, anton_payer=anton_payer,
+    ):
+        return None
+    # A retry can still point to a personal kind row. Only the person's edit can make a reopened ask eligible.
+    reason = row.launch_failure_reason
     if (
-        reason == GO_OWN_LOGIN_CHANGED or not asker_on_mindshub
+        (reason is not None and reason not in _EDITED_WHILE_WAITING) or not asker_on_mindshub
         or proposal.harness not in _HARNESS_LABELS
         or not runs_on_mindshub(session=session, harness=proposal.harness, launch_mode=proposal.launch_mode,
                                 anton_payer=anton_payer)
@@ -254,6 +261,9 @@ def _start_pick(
         if approval is None or not approval.holds_every_write:
             return None
     elif proposal.harness == "codex_engine":
+        if (opening.prefill_source == "previous_launch"
+                and not EngineStartEfforts(session).offers(proposal.model, proposal.effort)):
+            return None
         try:
             project_mode = project_permission_mode(session=session, project_id=row.project_id)
         except (ValidationError, OSError):

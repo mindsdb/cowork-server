@@ -981,6 +981,85 @@ def test_upgrade_removes_only_overrides_for_deleted_projects(factory_home, facto
         engine.dispose()
 
 
+def test_upgrade_follows_claude_families_only_for_exact_shipped_picks(factory_home, factory_work_item_project):
+    import json
+
+    from cowork.factory.kind_of_work import seed_kind_of_work
+
+    _upgrade_store(store=factory_home, revisions=("feac0d64feaf",))
+    opus, sonnet, sol = "claude-opus-5-5", "claude-sonnet-5-5", "gpt-sol-6-1"
+    claude = "claude_code", "own_login"
+    # An existing owner received all thirteen rows before the upgrade.
+    shipped = {
+        "feature": (*claude, opus, "high", 0, "manual"),
+        "small_fix": (*claude, sonnet, "medium", 0, "manual"),
+        "debug": (*claude, opus, "xhigh", 0, "manual"),
+        "pr_review": ("codex_engine", None, sol, "high", 0, "manual"),
+        "pr_fix": (*claude, opus, "high", 0, "manual"),
+        "refactor": (*claude, opus, "high", 0, "manual"),
+        "tests": ("codex_engine", None, sol, "medium", 0, "auto"),
+        "docs": (*claude, sonnet, "low", 0, "auto"),
+        "dependency_update": ("codex_engine", None, sol, "low", 0, "auto"),
+        "security": (*claude, opus, "max", 0, "manual"),
+        "ops": (*claude, sonnet, "medium", 0, "manual"),
+        "architecture": (*claude, opus, "xhigh", 1, "manual"),
+        "general": ("anton", None, sonnet, "medium", 0, "manual"),
+    }
+    rows = [(kind, "alex", None, kind, *pick) for kind, pick in shipped.items()]
+    rows.extend([
+        ("edited", "alex", factory_work_item_project, "feature", *claude, opus, "max", 0, "manual"),
+        ("reset", "alex", factory_work_item_project, "docs", *shipped["docs"]),
+        ("other", "blair", None, "debug", *shipped["debug"]),
+        # A single differing field must protect a row, even one from an older or unsupported harness.
+        ("harness", "blair", None, "feature", "other", "own_login", opus, "high", 0, "manual"),
+        ("path", "blair", None, "refactor", "claude_code", "mindshub", opus, "high", 0, "manual"),
+        ("model", "blair", None, "pr_fix", *claude, "claude-opus-5-4", "high", 0, "manual"),
+        ("family", "blair", None, "security", *claude, sonnet, "max", 0, "manual"),
+        ("cleared", "blair", None, "small_fix", *claude, sonnet, None, 0, "manual"),
+        ("mode", "blair", None, "docs", *claude, sonnet, "low", 0, "manual"),
+        ("ultracode", "blair", None, "architecture", *claude, opus, "xhigh", 0, "manual"),
+        ("kind", "blair", None, "tests", *shipped["feature"]),
+    ])
+    columns = "id, owner_user_id, project_id, work_kind, harness, launch_mode, model, effort, ultracode, mode"
+    for row in rows:
+        factory_home.execute(sql=f"INSERT INTO factory_kind_of_work_picks ({columns}) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             parameters=row)
+    # Blair also removed some rows. The seed prevents them from reappearing.
+    kinds = json.dumps(list(shipped))
+    for owner in ("alex", "blair"):
+        factory_home.execute(sql="INSERT INTO factory_kind_of_work_seeds (owner_user_id, kinds) VALUES (?, ?)",
+                             parameters=(owner, kinds))
+    factory_home.execute(
+        sql="INSERT INTO factory_user_default_picks (owner_user_id, harness, model, effort, ultracode) "
+            "VALUES ('alex', 'claude_code', ?, 'high', 0)", parameters=(opus,),
+    )
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+
+    aliases = {
+        "feature": "opus", "debug": "opus", "pr_fix": "opus", "refactor": "opus", "security": "opus",
+        "architecture": "opus", "small_fix": "sonnet", "docs": "sonnet", "ops": "sonnet", "reset": "sonnet",
+        "other": "opus",
+    }
+    expected = sorted((key, *scope, aliases.get(key, model), effort, ultra, mode)
+                      for key, *scope, model, effort, ultra, mode in rows)
+    read = f"SELECT {columns} FROM factory_kind_of_work_picks ORDER BY id"
+    assert factory_home.rows(sql=read) == expected
+    assert factory_home.rows(sql="SELECT owner_user_id, kinds FROM factory_kind_of_work_seeds ORDER BY owner_user_id") == [
+        ("alex", kinds), ("blair", kinds),
+    ]
+    defaults = "SELECT owner_user_id, harness, model, effort, ultracode FROM factory_user_default_picks"
+    assert factory_home.rows(sql=defaults) == [("alex", "claude_code", opus, "high", 0)]
+
+    # A later save that matches the old default exactly must survive the next startup.
+    factory_home.execute(sql="UPDATE factory_kind_of_work_picks SET model = ? WHERE id = 'feature'", parameters=(opus,))
+    saved = factory_home.rows(sql=read)
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    for owner in ("alex", "blair"):
+        seed_kind_of_work(db_uri=factory_home.db_uri, owner=owner)
+    assert factory_home.rows(sql=read) == saved
+
+
 def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(factory_home, factory_work_item_project):
     from alembic import command
     from sqlalchemy import MetaData, Table, inspect, select

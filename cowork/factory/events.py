@@ -39,7 +39,9 @@ from pydantic import (
 
 from cowork.factory.ask_records import AskKind, AskOpenedData, Harness
 from cowork.factory.contract import LaunchMode as LaunchMode
-from cowork.factory.contract import ClaudeTrustWaitFolder, RelaunchIntent, StopHow
+from cowork.factory.contract import (
+    CLAUDE_MODEL_ALIASES, ClaudeTrustWaitFolder, RelaunchIntent, StopHow, claude_model_version,
+)
 from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
@@ -79,11 +81,12 @@ StartedBy = Literal["user", "flow_step", "proposal", "library_update"]
 
 #: Where a start's prefilled pick came from. ``recommended`` is the harness's recommended model and effort
 #: (``cowork.factory.kind_of_work.RECOMMENDED_PICKS``), below the saved default pick and above the harness's own.
+#: ``previous_launch`` is the last agent’s pick when the kind has no row on that harness.
 #: ``sent_back_attempt`` is the pick the attempt a Send back sent back launched on, which the next-agent ask of its
 #: new attempt opens on (``cowork.factory.handoffs``). Mirrored in cowork's PREFILL_SOURCES
 #: (src/shared/factory-contract.ts).
 PrefillSource = Literal[
-    "kind_of_work_table", "project_default", "user_default", "recommended", "harness_default", "sent_back_attempt",
+    "kind_of_work_table", "project_default", "user_default", "recommended", "harness_default", "sent_back_attempt", "previous_launch",
 ]
 
 #: What opened a conversation: the session's start, or a ``/clear``, ``/resume`` or fork.
@@ -128,6 +131,14 @@ class HarnessPick(EventData):
     #: The work item's mode at the start.
     mode: WorkItemMode
     effort: Effort | None = None
+
+    def with_reported_model(self, *, model: str | None) -> "HarnessPick":
+        """A personal Claude launch names a family. Its SessionStart can tell us which release it started."""
+        if self.harness == "claude_code" and self.launch_mode == "own_login" and self.model in CLAUDE_MODEL_ALIASES:
+            version = claude_model_version(model=model)
+            if version is not None and version.family == self.model:
+                return self.model_copy(update={"model": model})
+        return self
 
 
 class LaunchPick(EventData):

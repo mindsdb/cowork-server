@@ -284,7 +284,7 @@ def _depth_effort(*, depth: Depth | None, row_effort: str | None, levels: list[s
     return below[-1] if below else None
 
 
-def _recordable_effort(effort: str | None) -> str | None:
+def recordable_effort(effort: str | None) -> str | None:
     """``effort``, or None, the harness's own effort, for a level the start's proposal can't keep as recommended
     (``Proposal.recommended_effort``), such as ``minimal``."""
     try:
@@ -326,7 +326,7 @@ def suggested_recommendation(
     ultracode = (row.depth != "lean" and opening.harness == "claude_code" and opening.ultracode
                  and "xhigh" in levels)
     return StartRecommendation(
-        harness=opening.harness, model=model, effort=_recordable_effort(effort), ultracode=ultracode,
+        harness=opening.harness, model=model, effort=recordable_effort(effort), ultracode=ultracode,
     )
 
 

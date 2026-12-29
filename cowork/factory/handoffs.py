@@ -25,17 +25,19 @@ from cowork.factory.contract import (
     DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
     ModelId, StartHarness,
 )
+from cowork.factory.coordinator_suggestions import recordable_effort
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
 from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill, startable_pick
-from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS, ResolvedKindPick, StartPrefill
 from cowork.factory.library_update import update_page_of
 from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_contracts import FindingCounts
 from cowork.factory.measurement_rollups import sync_session_findings
 from cowork.factory.mindshub_reads import mark_read_due
+from cowork.factory.model_menu import resolve_suggested_claude_model
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
     LibraryPageRow, PageVersionRow,
@@ -679,8 +681,9 @@ def _proposal(
         start_line += "\n" + note
     heads = _start_line_heads(item=item, next_agent=next_agent, update_page_id=update_page_id)
     recommended = {} if suggestion is None else {
-        "recommended_harness": pick.harness, "recommended_model": pick.model, "recommended_effort": pick.effort,
-        "recommended_ultracode": pick.ultracode, "suggested_by": suggestion.by,
+        "recommended_harness": pick.harness, "recommended_model": pick.model,
+        "recommended_effort": recordable_effort(pick.effort), "recommended_ultracode": pick.ultracode,
+        "suggested_by": suggestion.by,
     }
     # Validated with extra keys forbidden, so a key ``Proposal`` lacks fails here rather than being dropped. Built
     # with ``dict(...)`` keywords, so a key the pick or the suggestion repeats raises rather than overwriting.
@@ -717,6 +720,12 @@ def _suggestion(
                 session=session, harness=launch.harness, launch_mode=launch.data.get("launch_mode"),
             ),
         )
+        if pick.harness == "claude_code" and suggested.model is not None:
+            assert pick.launch_mode is not None
+            model = resolve_suggested_claude_model(
+                session=session, owner=launch.user_id, launch_mode=pick.launch_mode, model=suggested.model,
+            )
+            pick = pick.model_copy(update={"model": model})
         if pick.harness == "codex_engine" and not EngineStartEfforts(session).offers(pick.model, pick.effort):
             raise SuggestionRefused(
                 "Codex · MindsHub offers no such effort for that model. Suggest a lower effort, or leave it out."
@@ -737,15 +746,38 @@ def _sign_off_suggestion(
     if kept is not None:
         assert item.flow_step is not None
         _suggestion(session=session, launch=launch, flow_agent=item.flow_step,
-                    opening=_handoff_opening(session=session, item=item), suggested=kept)
+                    opening=_handoff_opening(session=session, item=item, launch=launch), suggested=kept)
     return kept
 
 
-def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
-    """The picks a hand-off's next agent opens on, from the work item's kind as it stands now."""
-    # A gate opened by the agent has no window to supply the user's defaults.
-    # Keep the original default available below any current kind or project setting.
-    first = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
+def _previous_launch_pick(*, session: Session, item: WorkItem, launch: FactoryEventRow | None) -> HarnessPick | None:
+    """The current agent's newest usable launch picks. A relaunch writes these at the top level and keeps
+    the original start in launch.launched. Early agents can have neither a start record nor any picks."""
+    if launch is None or (launch.user_id, launch.project_id, launch.work_item_id) != (
+        item.owner_user_id, item.project_id, item.id,
+    ):
+        return None
+    if not any(launch.data.get(key) for key in ("launch", "launch_mode", "model", "effort")):
+        return None
+    try:
+        pick = HarnessPick.model_validate({**launch.data, "harness": launch.harness, "mode": item.mode})
+    except ValidationError:
+        return None
+    # A catalog that went offline since an engine launch cannot change which harness the user chose.
+    # Keep the level the engine ran on. Auto still needs a current offer for it before starting.
+    check = pick
+    if pick.harness == "codex_engine" and pick.effort in CODEX_START_EFFORTS:
+        check = pick.model_copy(update={"effort": None})
+    return pick if startable_pick(session=session, pick=check) else None
+
+
+def _handoff_opening(*, session: Session, item: WorkItem, launch: FactoryEventRow | None) -> StartPrefill:
+    """A forward hand-off keeps the previous agent's harness and sign-in. The effective kind row supplies
+    the other picks only on that harness. A run again or a launch with no usable picks keeps the usual order."""
+    previous = _previous_launch_pick(session=session, item=item, launch=launch)
+    # A gate opened by the agent has no window to supply the user's defaults. Keep the original default
+    # available for a run again or a hand-off without a usable launch.
+    first = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id) if previous is None else None
     default = None
     fallback_harness = None
     if first and first.start_opening:
@@ -756,9 +788,24 @@ def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
             # None of these is a pick the user saved, so the hand-off keeps only the harness and reads its
             # defaults as they stand now.
             fallback_harness = original.prefill.harness
-    return resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
-                                 work_kind=item.work_kind, mode=item.mode, user_default=default,
-                                 fallback_harness=fallback_harness, record_handoff_scope=True)
+    # Resolve the project override before comparing harnesses. A matching personal row cannot displace it.
+    opening = resolve_start_prefill(
+        session=session, owner=item.owner_user_id, project_id=item.project_id, work_kind=item.work_kind, mode=item.mode,
+        user_default=default, fallback_harness=fallback_harness, record_handoff_scope=True,
+        claude_launch_mode=previous.launch_mode if previous is not None else None,
+    )
+    if previous is None:
+        return opening
+    kind = opening.prefill
+    if not isinstance(kind, ResolvedKindPick):
+        return StartPrefill(prefill=previous, prefill_source="previous_launch")
+    if kind.harness == previous.harness:
+        if kind.launch_mode == previous.launch_mode:
+            return opening
+        shown = kind.model_copy(update={"launch_mode": previous.launch_mode, "kind_pick": kind})
+        return StartPrefill(prefill=shown, prefill_source="kind_of_work_table")
+    shown = kind.model_copy(update={**previous.model_dump(), "kind_pick": kind})
+    return StartPrefill(prefill=shown, prefill_source="previous_launch")
 
 
 def _sent_back_opening(*, session: Session, item: WorkItem, redo_of: str) -> StartPrefill | None:
@@ -807,7 +854,12 @@ def reopen_handoffs_for_kind(*, session: Session, item: WorkItem) -> None:
             next_agent, note = following_agent(work_kind=item.work_kind, flow_agent=subject), None
         if next_agent is None:
             continue
-        opening = _handoff_opening(session=session, item=item)
+        launch = None
+        if next_agent != subject and row.session_id is not None:
+            state = last_launch_state_in_transaction(session=session, session_id=row.session_id)
+            if state is not None:
+                launch = state[0]
+        opening = _handoff_opening(session=session, item=item, launch=launch)
         row.start_opening = opening.for_handoff_storage()
         reopen_launch_ask(session=session, row=row, reason="work_kind_changed", proposal=_proposal(
             item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=row.update_page_id,
@@ -869,7 +921,7 @@ def _open(
         opening = _sent_back_opening(session=session, item=item, redo_of=redo_of)
         sent_back_mark = "waits" if opening is None else "starts"
     if next_agent:
-        opening = opening or _handoff_opening(session=session, item=item)
+        opening = opening or _handoff_opening(session=session, item=item, launch=launch if redo_of is None else None)
         proposal = _proposal(
             item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=update_page_id,
             suggestion=_suggestion(session=session, launch=launch, flow_agent=item.flow_step, opening=opening,
@@ -988,7 +1040,7 @@ def sign_off_then(
     if not _offers_draft_pr(item=item, flow_agent=flow_agent, harness=launch.harness):
         next_agent = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
         if next_agent is not None:
-            opening = _handoff_opening(session=session, item=item)
+            opening = _handoff_opening(session=session, item=item, launch=launch)
             suggestion = _suggestion(session=session, launch=launch, flow_agent=flow_agent, opening=opening,
                                      suggested=suggested, signed_off=True)
             pick = suggestion.pick if suggestion else opening.prefill
