@@ -279,8 +279,11 @@ def test_the_agent_is_told_how_to_colour_a_diagram():
     # These change the fill alone, and the text on it stops being readable.
     assert not any(key in section for key in ("mainBkg", "nodeBorder", "stateBkg"))
     for form in ("`classDef default fill:#0B3D91,stroke:#0B3D91,color:#FFFFFF`", "`class Draft,Done own`",
-                 "`actorTextColor`", "`noteTextColor`", "`taskTextColor` and `taskTextDarkColor`"):
+                 "`actorTextColor`", "`noteTextColor`", "`rowOdd`"):
         assert form in section
+    # Each of a gantt's text keys colours the names on two kinds of bars.
+    assert "`taskTextColor` for the names on `taskBkgColor` and `critBkgColor`" in section
+    assert "`taskTextDarkColor` for those on `activeTaskBkgColor` and `doneTaskBkgColor`" in section
 
 
 def test_the_fixture_is_the_copy_cowork_pins():
@@ -447,16 +450,17 @@ def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
 
 
 # Sources drawn in one page, in light and then in dark; the check answers with
-# each picture's SVG and every request that left the page. A sequence and a gantt
-# diagram take colours from their style sheet, so their SVG is also opened on its
-# own and asked what the elements show.
+# each picture's SVG and every request that left the page. Where the style sheet
+# has a say too, the SVG is also opened on its own and asked what its parts show.
 _COLOUR_CHECK = r"""
 const fs = require('fs');
 const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
 const [page_file, csp] = process.argv.slice(1);
 const SHOWN = {
   all_sequence: ['rect.actor-top', 'text.actor tspan', 'rect.note', 'text.noteText'],
-  all_gantt: ['rect.task', 'text.taskText'],
+  all_gantt: ['rect.task0, rect.crit0', 'text.taskText:not(.activeText0, .doneText0)',
+    'rect.active0, rect.done0', 'text.activeText0, text.doneText0'],
+  all_er: ['.row-rect-odd path, .row-rect-even path', '.attribute-name text'],
 };
 (async () => {
   const out = {};
@@ -481,7 +485,7 @@ const SHOWN = {
       for (const [id, parts] of Object.entries(SHOWN)) {
         await alone.setContent(out[name][scheme][`b_${id}`] || '');
         out[name].shown[scheme][id] = await alone.evaluate((all) => all.map((part) => (
-          [...new Set([...document.querySelectorAll(part)].map((el) => getComputedStyle(el).fill))].join())), parts);
+          [...new Set([...document.querySelectorAll(part)].map((el) => getComputedStyle(el).fill))].filter((fill) => fill !== 'none').join())), parts);
       }
     }
     await browser.close();
@@ -514,7 +518,9 @@ _OWN = f"\n  classDef own fill:{_FILL},stroke:{_FILL},color:{_INK}"
 _EVERY_BOX = {
     "all_flow": "flowchart LR\n  A[Paid] --> B[Ship]" + _DEFAULT,
     "all_class": "classDiagram\n  class A\n  A <|-- B" + _DEFAULT,
-    "all_er": "erDiagram\n  ORDER ||--o{ ITEM : has" + _DEFAULT,
+    # Every other row of an entity takes its fill from `rowOdd`, not from the class.
+    "all_er": _front_matter(f'rowOdd: "{_FILL}"',
+                            "erDiagram\n  ORDER {\n    int id\n    string status\n  }" + _DEFAULT),
     "all_requirement": "requirementDiagram\n  requirement r1 {\n    id: 1\n    text: Fast\n  }" + _DEFAULT,
     # A block diagram ignores `classDef default`.
     "all_block": "block-beta\n  A B" + _OWN + "\n  class A,B own",
@@ -524,8 +530,10 @@ _EVERY_BOX = {
         f'    noteBkgColor: "{_NOTE_FILL}"\n    noteTextColor: "{_NOTE_INK}"',
         "sequenceDiagram\n  A->>B: Hello\n  Note over A,B: Later"),
     "all_gantt": _front_matter(
-        "\n    ".join([f'{key}: "{_FILL}"' for key in ("taskBkgColor", "activeTaskBkgColor", "doneTaskBkgColor", "critBkgColor")]
-                      + [f'{key}: "{_INK}"' for key in ("taskTextColor", "taskTextDarkColor")]),
+        "\n    ".join(f'{key}: "{colour}"' for key, colour in {
+            "taskBkgColor": _FILL, "critBkgColor": _FILL, "taskTextColor": _INK,
+            "activeTaskBkgColor": _NOTE_FILL, "doneTaskBkgColor": _NOTE_FILL, "taskTextDarkColor": _NOTE_INK,
+        }.items()),
         "gantt\n  dateFormat YYYY-MM-DD\n  Plain :a, 2026-01-01, 9d\n  Active :active, b, after a, 9d\n"
         "  Done :done, c, after b, 9d\n  Crit :crit, d, after c, 9d"),
 }
@@ -570,10 +578,8 @@ def test_colours_are_drawn_in_light_and_dark(tmp_path):
                 elements = re.sub(r"(?s)<style.*?</style>", "", drawn[name])
                 missing = [c for c in (_FILL, _INK) if c.lower() not in elements]
                 assert not missing, (browser, scheme, name, missing)
-            assert seen["shown"][scheme] == {
-                "all_sequence": [_rgb(c) for c in (_FILL, _INK, _NOTE_FILL, _NOTE_INK)],
-                "all_gantt": [_rgb(_FILL), _rgb(_INK)],
-            }, (browser, scheme)
+            four = [_rgb(c) for c in (_FILL, _INK, _NOTE_FILL, _NOTE_INK)]
+            assert seen["shown"][scheme] == {"all_sequence": four, "all_gantt": four, "all_er": four[:2]}, (browser, scheme)
             assert "#bfe8cc" in drawn["exact"], (browser, scheme)
             assert "#2f6bff" in drawn["own_class"] and fill not in drawn["own_class"], (browser, scheme)
             assert len(drawn["runaway"]) < 100_000, (browser, scheme)
