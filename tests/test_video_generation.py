@@ -645,7 +645,8 @@ def inference(monkeypatch):
     from cowork.api.v1.endpoints import videos
 
     fake = _Inference()
-    client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
+    # Looked up per request, so a test can swap the handler (_answering).
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: fake.handler(request)))
     monkeypatch.setattr(videos, "get_proxy_client", lambda: client)
     monkeypatch.setattr(videos, "_upstream", lambda request: ("https://hub.example/v1", "mdb_person"))
     return fake
@@ -739,7 +740,7 @@ def test_inference_refusals_keep_their_status_and_reason(client, video_settings,
     response = client.post("/api/v1/videos/", json={"prompt": "x"})
     assert response.status_code == 400
     assert response.json()["detail"] == {"code": "content_policy_violation", "message": "Refused."}
-    inference.create_status = 503
+    inference.create_status = 500
     assert client.post("/api/v1/videos/", json={"prompt": "x"}).status_code == 502
 
 
@@ -882,3 +883,240 @@ def test_the_routes_need_a_signed_in_caller_in_org_mode(monkeypatch):
             assert getattr(app_client, method)(url, **kwargs).status_code in (401, 403), url
     finally:
         get_app_settings.cache_clear()
+
+
+# ── Inference's errors, the list, and keeping a clip ─────────────────
+
+
+def _answering(inference, method_path, response):
+    """Make the stand-in answer *response* for one (method, path)."""
+    handler = inference.handler
+
+    def patched(request):
+        if (request.method, request.url.path) == method_path:
+            inference.requests.append(request)
+            if isinstance(response, Exception):
+                raise response
+            return response
+        return handler(request)
+
+    inference.handler = patched
+
+
+@pytest.mark.parametrize("status_code,code", [(503, "service_overloaded"), (504, None), (502, None)])
+def test_a_gateway_failure_on_create_says_it_may_have_started(client, video_settings, inference, status_code, code):
+    body = {"error": {"code": code, "message": "Busy."}} if code else {}
+    _answering(inference, ("POST", "/v1/videos"), httpx.Response(status_code, json=body))
+    response = client.post("/api/v1/videos/", json={"prompt": "x"})
+    assert response.status_code == status_code
+    detail = response.json()["detail"]
+    assert detail["mayHaveStarted"] is True
+    assert detail["code"] == (code or "inference_unavailable")
+    assert "List your videos" in detail["message"]
+
+
+def test_a_create_that_timed_out_may_have_started_but_one_never_sent_did_not(client, video_settings, inference):
+    _answering(inference, ("POST", "/v1/videos"), httpx.ReadTimeout("slow"))
+    timed_out = client.post("/api/v1/videos/", json={"prompt": "x"})
+    assert timed_out.status_code == 502 and timed_out.json()["detail"]["mayHaveStarted"] is True
+    inference.handler = _Inference().handler
+    inference.requests.clear()
+    _answering(inference, ("POST", "/v1/videos"), httpx.ConnectError("refused"))
+    refused = client.post("/api/v1/videos/", json={"prompt": "x"})
+    assert refused.status_code == 502 and "mayHaveStarted" not in refused.json()["detail"]
+
+
+@pytest.mark.parametrize("status_code,code", [
+    (429, "rate_limited"), (403, "zdr_restricted"), (409, "video_not_ready"),
+    (404, "video_not_found"), (410, "video_expired"),
+])
+def test_inference_error_codes_pass_through(client, video_settings, inference, status_code, code):
+    error = httpx.Response(status_code, json={"error": {"code": code, "message": "No."}})
+    _answering(inference, ("GET", "/v1/videos/vid_123/content"), error)
+    response = client.get("/api/v1/videos/vid_123/content")
+    assert response.status_code == status_code
+    assert response.json()["detail"] == {"code": code, "message": "No."}
+
+
+def test_a_poll_never_says_it_may_have_started(client, video_settings, inference):
+    _answering(inference, ("GET", "/v1/videos/vid_123"), httpx.Response(503, json={"error": {"code": "service_overloaded"}}))
+    response = client.get("/api/v1/videos/vid_123")
+    assert response.status_code == 503 and "mayHaveStarted" not in response.json()["detail"]
+
+
+def test_the_list_route_forwards_its_query_and_keeps_only_job_fields(client, video_settings, inference):
+    rows = {"data": [{"id": "vid_1", "status": "in_progress", "secret": "no"}, "junk"], "has_more": True}
+    _answering(inference, ("GET", "/v1/videos"), httpx.Response(200, json=rows))
+    response = client.get("/api/v1/videos/", params={"limit": 5, "after": "vid_0", "order": "asc"})
+    assert response.status_code == 200
+    assert response.json() == {"data": [{"id": "vid_1", "status": "in_progress"}], "has_more": True}
+    sent = inference.requests[-1]
+    assert dict(sent.url.params) == {"limit": "5", "order": "asc", "after": "vid_0"}
+    assert client.get("/api/v1/videos/", params={"after": "../x"}).status_code == 422
+    video_settings.zdr = ZdrState.ON
+    assert client.get("/api/v1/videos/").status_code == 403
+
+
+def test_keeping_a_clip_without_a_project_says_so(client, video_settings, inference):
+    response = client.post("/api/v1/videos/vid_123/artifact", json={"title": "Teaser"})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "project_required"
+    assert "projectId" in response.json()["detail"]["message"]
+    assert inference.requests == []
+
+
+def test_a_video_reference_upload_may_be_video_or_audio_and_nothing_else_may(tmp_path):
+    import io
+
+    from cowork.services.upload_types import UnsupportedFileType, checked_upload
+
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64
+    mp3 = b"ID3\x04" + b"\x00" * 64
+
+    def read(data, name, purpose=""):
+        return checked_upload(io.BytesIO(data), name, purpose=purpose).read()
+
+    assert read(mp4, "clip.mp4", "video_reference") == mp4
+    assert read(mp3, "voice.mp3", "video_reference") == mp3
+    with pytest.raises(UnsupportedFileType):
+        read(mp4, "clip.mp4")  # anywhere else, video stays refused
+    with pytest.raises(UnsupportedFileType):
+        read(b"plain text pretending", "clip.mp4", "video_reference")
+    # Text and images upload as before under the new purpose.
+    assert read(b"notes", "notes.txt", "video_reference") == b"notes"
+
+
+# ── Media links ──────────────────────────────────────────────────────
+
+USER_ID = "11111111-1111-4111-8111-111111111111"
+ORG_ID = "22222222-2222-4222-8222-222222222222"
+
+
+@pytest.fixture
+def links(monkeypatch):
+    from draft_host_support import configure_draft_env
+
+    configure_draft_env(monkeypatch)
+    yield SimpleNamespace(user_id=USER_ID, org_id=ORG_ID)
+    get_app_settings.cache_clear()
+
+
+def test_a_media_link_is_a_short_signed_url_for_the_clips_owner(links, video_settings, inference):
+    from cowork.api.v1.endpoints import videos
+    from cowork.draft_host.token import CLIP_TTL_SECONDS, DraftTokenError, verify_clip_token, verify_draft_token
+    from draft_host_support import DRAFT_HOST, KEYS
+
+    response = asyncio.run(videos.create_video_media_link("vid_123", FakeRequest(), links))
+    body = json.loads(response.body)
+    prefix = f"https://{DRAFT_HOST}/_v/"
+    assert body["url"].startswith(prefix) and body["url"].endswith("/clip.mp4")
+    token = body["url"][len(prefix):].split("/")[0]
+    claims = verify_clip_token(token, env="staging", keys=KEYS)
+    assert (claims["sub"], claims["org"], claims["vid"]) == (USER_ID, ORG_ID, "vid_123")
+    assert claims["exp"] == body["expiresAt"] and CLIP_TTL_SECONDS == 600
+    # Never a draft token.
+    with pytest.raises(DraftTokenError):
+        verify_draft_token(token, env="staging", keys=KEYS)
+    # Inference was asked for the job as the caller first.
+    assert inference.requests[0].url.path == "/v1/videos/vid_123"
+    assert inference.requests[0].headers["authorization"] == "Bearer mdb_person"
+
+
+def test_no_media_link_for_an_unfinished_or_refused_clip(links, video_settings, inference):
+    from cowork.api.v1.endpoints import videos
+
+    inference.poll_answer = {"id": "vid_123", "status": "in_progress"}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(videos.create_video_media_link("vid_123", FakeRequest(), links))
+    assert exc.value.status_code == 409 and exc.value.detail["code"] == "video_not_ready"
+    video_settings.zdr = ZdrState.ON
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(videos.create_video_media_link("vid_123", FakeRequest(), links))
+    assert exc.value.status_code == 403
+
+
+def test_no_media_link_where_draft_links_are_off(video_settings, inference):
+    from cowork.api.v1.endpoints import videos
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(videos.create_video_media_link("vid_123", FakeRequest(), SimpleNamespace(user_id=USER_ID, org_id=ORG_ID)))
+    assert exc.value.status_code == 404 and exc.value.detail["code"] == "media_links_unavailable"
+    assert inference.requests == []
+
+
+@pytest.fixture
+def clip_host(links, video_settings, inference, monkeypatch):
+    """The draft host, minting a key for the link's user and reading ZDR with it."""
+    from starlette.testclient import TestClient as StarletteClient
+
+    from cowork.api.v1.endpoints import videos
+    from cowork.draft_host.app import create_draft_app
+    from cowork.draft_host.token import issue_clip_token
+    from cowork.services import comments_proxy, mindshub_zdr
+    from draft_host_support import DRAFT_HOST, KEYS
+
+    minted = []
+    monkeypatch.setattr(videos, "_clip_key", awaitable(lambda **kw: minted.append(kw) or "mdb_minted"))
+    monkeypatch.setattr(comments_proxy, "_org_inference_base", lambda: "https://hub.example/v1")
+    monkeypatch.setattr(mindshub_zdr, "zdr_state", awaitable(lambda **kw: video_settings.zdr))
+    host = StarletteClient(create_draft_app(), base_url=f"https://{DRAFT_HOST}")
+    token = issue_clip_token(env="staging", sub=USER_ID, org=ORG_ID, vid="vid_123", keys=KEYS, kid="k1")
+    return SimpleNamespace(host=host, token=token, minted=minted, inference=inference, settings=video_settings)
+
+
+FETCH_MEDIA = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "video"}
+
+
+def test_the_clip_link_streams_with_range_as_its_user(clip_host):
+    url = f"/_v/{clip_host.token}/clip.mp4"
+    whole = clip_host.host.get(url, headers=FETCH_MEDIA)
+    assert whole.status_code == 200 and whole.content == clip_host.inference.content
+    part = clip_host.host.get(url, headers={**FETCH_MEDIA, "Range": "bytes=0-9"})
+    assert part.status_code == 206 and part.headers["content-range"].startswith("bytes 0-9/")
+    assert part.headers["cache-control"] == "private, no-store"
+    sent = clip_host.inference.requests[-1]
+    assert sent.headers["authorization"] == "Bearer mdb_minted" and sent.headers["range"] == "bytes=0-9"
+    assert clip_host.minted[0]["org_id"] == ORG_ID and clip_host.minted[0]["user_id"] == USER_ID
+
+
+@pytest.mark.parametrize("zdr", [ZdrState.ON, ZdrState.UNKNOWN])
+def test_the_clip_link_checks_zero_data_retention_on_every_request(clip_host, zdr):
+    clip_host.settings.zdr = zdr
+    response = clip_host.host.get(f"/_v/{clip_host.token}/clip.mp4", headers=FETCH_MEDIA)
+    assert response.status_code == 403
+    assert clip_host.inference.requests == []
+
+
+def test_the_clip_link_checks_the_org_switch(clip_host):
+    clip_host.settings.settings = _with_video(video_generation_enabled=False)
+    assert clip_host.host.get(f"/_v/{clip_host.token}/clip.mp4", headers=FETCH_MEDIA).status_code == 403
+    assert clip_host.minted == [] and clip_host.inference.requests == []
+
+
+def test_the_clip_link_refuses_a_bad_token_another_name_or_no_fetch_metadata(clip_host):
+    from cowork.draft_host.token import issue_draft_token
+    from draft_host_support import KEYS
+
+    draft = issue_draft_token(env="staging", sub=USER_ID, org=ORG_ID, proj=ORG_ID, art="4" * 32, keys=KEYS, kid="k1")
+    assert clip_host.host.get(f"/_v/{draft}/clip.mp4", headers=FETCH_MEDIA).status_code == 401
+    assert clip_host.host.get(f"/_v/{clip_host.token}/clip.mp4").status_code == 401
+    assert clip_host.host.get(f"/_v/{clip_host.token}/other.mp4", headers=FETCH_MEDIA).status_code == 404
+    # A clip token is not a draft token either.
+    assert clip_host.host.get(f"/_t/{clip_host.token}/index.html", headers=FETCH_MEDIA).status_code == 401
+    assert clip_host.inference.requests == []
+
+
+def test_the_clip_key_is_minted_once_and_reused(monkeypatch):
+    from cowork.api.v1.endpoints import videos
+    from cowork.turnqueue import auth_keys
+
+    mints = []
+    monkeypatch.setattr(videos, "_clip_keys", {})
+    monkeypatch.setattr(videos, "_clip_key_locks", {})
+    monkeypatch.setattr(auth_keys, "mint_turn_key", awaitable(lambda **kw: mints.append(kw) or f"key{len(mints)}"))
+
+    async def twice():
+        return [await videos._clip_key(org_id=ORG_ID, user_id=USER_ID, workspace_id=None) for _ in range(2)]
+
+    assert asyncio.run(twice()) == ["key1", "key1"]
+    assert len(mints) == 1 and mints[0]["ttl_seconds"] >= 600

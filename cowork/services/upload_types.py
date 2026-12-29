@@ -45,6 +45,32 @@ _SIGNATURES: dict[str, tuple[bytes, ...]] = {
     "odt": (b"PK\x03\x04",),
 }
 
+#: The upload purpose of a reference for a generated video clip (ENG-6075).
+#: Only an upload with it may also be video or audio: anywhere else such a
+#: file stays refused, as before.
+VIDEO_REFERENCE_PURPOSE = "video_reference"
+
+#: Video and audio, taken only for VIDEO_REFERENCE_PURPOSE, and only when the
+#: leading bytes are that container's.
+_MEDIA_EXTENSIONS = frozenset({"mp4", "m4v", "mov", "webm", "mp3", "wav", "m4a", "aac", "ogg"})
+
+
+def _media_signature(ext: str, head: bytes) -> bool:
+    if ext in ("mp4", "m4v", "mov", "m4a"):
+        return head[4:8] == b"ftyp"
+    if ext == "webm":
+        return head.startswith(b"\x1a\x45\xdf\xa3")
+    if ext == "mp3":
+        return head.startswith(b"ID3") or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")
+    if ext == "wav":
+        return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if ext == "aac":
+        return head[:2] in (b"\xff\xf1", b"\xff\xf9")
+    if ext == "ogg":
+        return head.startswith(b"OggS")
+    return False
+
+
 _ALWAYS_REFUSED = frozenset({
     "svg", "svgz",
     "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "iso", "dmg", "pkg", "deb", "rpm", "apk", "jar",
@@ -134,10 +160,11 @@ class _CheckedSource:
     first chunk; anything else is checked as UTF-8 text chunk by chunk, so
     memory stays at one chunk whatever the file's size."""
 
-    def __init__(self, source: BinaryIO, filename: str) -> None:
+    def __init__(self, source: BinaryIO, filename: str, *, media: bool = False) -> None:
         self._source = source
         self._filename = filename
         self._ext = _extension(filename)
+        self._media = media and self._ext in _MEDIA_EXTENSIONS
         self._decoder: codecs.IncrementalDecoder | None = None
         self._settled = False
 
@@ -155,6 +182,11 @@ class _CheckedSource:
             self._settled = True
             if chunk and _matches_signature(self._source, self._ext, chunk):
                 return chunk
+            if self._media:
+                # A video or audio reference is its container or nothing: never text.
+                if chunk and _media_signature(self._ext, chunk):
+                    return chunk
+                raise _refused_content(self._filename, self._ext)
             self._decoder = codecs.getincrementaldecoder("utf-8")("strict")
         if self._decoder is not None:
             # An empty read is the end: it also refuses a truncated last character.
@@ -162,9 +194,10 @@ class _CheckedSource:
         return chunk
 
 
-def checked_upload(source: BinaryIO, filename: str) -> BinaryIO:
+def checked_upload(source: BinaryIO, filename: str, *, purpose: str = "") -> BinaryIO:
     """``source``, to be read from where it stands to its end, refusing the
     file (UnsupportedFileType) by its name at once, or by its bytes while they
-    are read. ``source`` must be seekable."""
+    are read. ``source`` must be seekable. With VIDEO_REFERENCE_PURPOSE, video
+    and audio whose bytes are their container's are taken too."""
     refuse_by_name(filename)
-    return _CheckedSource(source, filename)  # type: ignore[return-value]
+    return _CheckedSource(source, filename, media=purpose == VIDEO_REFERENCE_PURPOSE)  # type: ignore[return-value]

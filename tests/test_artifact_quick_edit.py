@@ -2096,13 +2096,39 @@ def test_a_bad_anchor_is_a_422_before_anything_runs(client, fake_anton, artifact
     assert not quick_edit_service.quick_edit_locks._held
 
 
-def test_the_scope_line_and_the_message_share_the_cap(client, fake_anton, artifact):
+def test_a_full_length_message_keeps_its_scope_line_whole(client, fake_anton, artifact, monkeypatch):
+    """The cap is the message's: the server's scope line goes on top of it,
+    so a message at the cap is neither refused nor cut."""
     _folder, _metadata, artifact_id = artifact
-    fits = "x" * (quick_ep.MAX_MESSAGE_CHARS - len("At 0:03\n"))
-    response = post(client, artifact_id, message=fits + "x", anchor={"kind": "time", "start": 3})
-    assert response.status_code == 422
-    assert "4000 characters" in response.json()["detail"]
+    got = {}
+
+    async def route_request(message, *, anchor=None, **_):
+        got["route"] = message
+        return RouteDecision("edit", 0.9)
+
+    async def run_quick_edit(folder, message, *, anchor=None, **_):
+        return QuickEditResult("noop", [], "Nothing to change.")
+
+    api = replace(fake_anton.api(), route_request=route_request, run_quick_edit=run_quick_edit)
+    monkeypatch.setattr(quick_edit_service, "anton_quick_edit", lambda: api)
+    full = "x" * quick_ep.MAX_MESSAGE_CHARS
+    response = post(client, artifact_id, message=full, anchor={"kind": "time", "start": 3, "variant": "v" * 64})
+
+    assert response.status_code == 200, response.text
+    line = "At 0:03 in the " + "v" * 64 + " version"
+    assert got["route"] == f"{line}\n{full}"
+    assert len(got["route"]) <= quick_ep.MAX_SCOPED_MESSAGE_CHARS
+    # The scoped message echoed back as history fits the history cap.
+    again = post(client, artifact_id, message="More", history=[{"role": "user", "text": got["route"]}])
+    assert again.status_code == 200, again.text
     assert not quick_edit_service.quick_edit_locks._held
+
+
+def test_a_message_past_its_cap_is_still_a_422(client, fake_anton, artifact):
+    _folder, _metadata, artifact_id = artifact
+    response = post(client, artifact_id, message="x" * (quick_ep.MAX_MESSAGE_CHARS + 1), anchor={"kind": "time", "start": 3})
+    assert response.status_code == 422
+    assert fake_anton.route_calls == []
 
 
 @pytest.fixture
@@ -2114,6 +2140,9 @@ def video_artifact(tmp_path, monkeypatch, fake_anton):
     sidecar = {"scenes": [
         {"id": "intro", "start": 0, "end": 4, "label": "Acme intro"},
         {"id": "features", "start": 4, "end": 16, "label": "Features"},
+    ], "variants": [
+        {"name": "default", "file": "promo.mp4", "aspect": "16:9", "language": "en"},
+        {"name": "vertical", "file": "promo-9x16.mp4", "aspect": "9:16", "language": "en"},
     ]}
     source, folder, metadata = make_artifact(
         tmp_path, files={"promo.mp4": "", "promo.video.json": json.dumps(sidecar)},
@@ -2146,6 +2175,50 @@ def test_a_video_goes_to_the_agent_with_its_scene_named(client, fake_anton, vide
     assert fake_anton.route_calls == [] and fake_anton.edit_calls == []
     assert not (video_artifact / ".revisions").exists()
     assert not quick_edit_service.quick_edit_locks._held
+
+
+@pytest.mark.parametrize("variant", ["vertical", "9:16", "promo-9x16.mp4"])
+def test_a_variant_anchor_names_the_version_on_screen(client, fake_anton, video_artifact, variant):
+    response = post(
+        client, ARTIFACT_ID, message="Move the logo up",
+        anchor={"kind": "time", "start": 12.4, "end": 15.0, "variant": variant},
+    )
+
+    assert response.status_code == 200, response.text
+    scope = events_of(response.text)[-1][1]["scope"]
+    assert scope["line"] == "At 0:12–0:15 in the 9:16 version (scene: Features)"
+    assert scope["anchor"] == {"kind": "time", "start": 12.4, "end": 15.0, "variant": variant}
+    assert scope["variant"] == {"name": "vertical", "file": "promo-9x16.mp4", "aspect": "9:16", "language": "en"}
+    assert scope["message"] == "At 0:12–0:15 in the 9:16 version (scene: Features)\nMove the logo up"
+
+
+def test_a_variant_the_sidecar_does_not_list_is_a_422(client, fake_anton, video_artifact):
+    response = post(client, ARTIFACT_ID, message="x", anchor={"kind": "time", "start": 1, "variant": "square"})
+    assert response.status_code == 422
+    assert "square" in response.json()["detail"] and "vertical" in response.json()["detail"]
+    assert not quick_edit_service.quick_edit_locks._held
+
+
+@pytest.mark.parametrize("variant", ["", "   ", 7, "a" * 65, "two\nlines"])
+def test_a_malformed_variant_is_a_422(client, fake_anton, artifact, variant):
+    _folder, _metadata, artifact_id = artifact
+    response = post(client, artifact_id, message="x", anchor={"kind": "time", "start": 1, "variant": variant})
+    assert response.status_code == 422
+
+
+def test_inserting_a_clip_is_the_anchor_plus_the_clients_message(client, fake_anton, video_artifact):
+    """Insert clip is message-only: the client names the clip in the message,
+    and a long one keeps both the scope line and every character of it."""
+    message = (
+        "Insert the clip from artifact 0f1e2d3c4b5a69788796a5b4c3d2e1f0, file clip.mp4, at this point. "
+        + "Keep the music under it. " * 140
+    )[: quick_ep.MAX_MESSAGE_CHARS]
+    response = post(client, ARTIFACT_ID, message=message, anchor={"kind": "time", "start": 4, "variant": "default"})
+
+    assert response.status_code == 200, response.text
+    scope = events_of(response.text)[-1][1]["scope"]
+    assert scope["line"] == "At 0:04 in the 16:9 version (scene: Features)"
+    assert scope["message"] == f"{scope['line']}\n{message}"
 
 
 def test_a_whole_video_change_goes_to_the_agent_unscoped(client, fake_anton, video_artifact):

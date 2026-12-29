@@ -2778,6 +2778,17 @@ def _draft_link_file_parts(folder: Path, metadata: ArtifactMetadata) -> tuple[st
 
 class _DraftLinkBody(BaseModel):
     revision: str | None = Field(default=None, min_length=1, max_length=80)
+    # A file of the draft to link to instead of its primary, such as one of a
+    # video's variants or its poster, for a <video> or <img> that can't send
+    # the bearer (ENG-6072). Checked as the /drafts route checks a path.
+    path: str | None = Field(default=None, min_length=1, max_length=1000)
+
+
+def _link_file_parts(found, path: str | None) -> tuple[str, ...]:
+    """The linked file: ``path`` when the request names one, else the primary."""
+    if path is not None:
+        return _draft_file_parts(path, found.metadata)
+    return _draft_link_file_parts(found.folder, found.metadata)
 
 
 @router.post("/drafts/{project_ref}/{artifact_id}/link", dependencies=[Depends(require(WindowProof))])
@@ -2801,9 +2812,16 @@ async def create_draft_link(
     points at the primary file; its relative assets reuse the token. The web
     app asks for a new link on every open, reload and "open in a browser tab",
     so nothing caches or reuses one.
+
+    ``path`` names another file of the draft (a video variant, a poster); the
+    link is to that file, with the same expiry and checks. A video on the
+    draft host is served with Range, so a ``<video src>`` can seek.
     """
+    path = body.path if body else None
+    if path is not None and body is not None and body.revision:
+        raise HTTPException(status_code=422, detail="A link names a revision or a path, not both.")
     if current_preview_listener() is not None:
-        return await _desktop_draft_link(project_ref, artifact_id, scope, body.revision if body else None)
+        return await _desktop_draft_link(project_ref, artifact_id, scope, body.revision if body else None, path)
     settings = get_app_settings()
     if not settings.draft_links_enabled():
         raise HTTPException(
@@ -2819,7 +2837,7 @@ async def create_draft_link(
         scope,
         project_selector,
         artifact_selector,
-        read=lambda found: _draft_link_file_parts(found.folder, found.metadata),
+        read=lambda found: _link_file_parts(found, path),
     )
     now = int(time.time())
     token = issue_draft_token(
@@ -2842,7 +2860,9 @@ async def create_draft_link(
     )
 
 
-async def _desktop_draft_link(project_ref: str, artifact_id: str, scope: TenantScope, revision: str | None):
+async def _desktop_draft_link(
+    project_ref: str, artifact_id: str, scope: TenantScope, revision: str | None, path: str | None = None,
+):
     project_selector, artifact_selector = _draft_selectors(project_ref, artifact_id)
     if revision:
         # Owner only, as the revision routes are. The page path comes from the
@@ -2864,7 +2884,7 @@ async def _desktop_draft_link(project_ref: str, artifact_id: str, scope: TenantS
             scope,
             project_selector,
             artifact_selector,
-            read=lambda found: _draft_link_file_parts(found.folder, found.metadata),
+            read=lambda found: _link_file_parts(found, path),
         )
         url = preview_url("draft", {"proj": project_selector, "art": artifact_selector}, parts)
     if url is None:

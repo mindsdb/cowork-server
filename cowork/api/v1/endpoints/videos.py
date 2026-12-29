@@ -8,8 +8,12 @@ through MindsHub inference, as the person (``services/video_generation.py``):
 * ``POST /``                   start a clip: ``{prompt, model?, duration?,
   ratio?, resolution?, moderation?, previousVideo?, references: [{role,
   source}]}``; answers inference's job ``{id, status, ...}``;
+* ``GET  /``                   the person's recent clips (``limit``, ``after``,
+  ``order``), to check before resending a create that may have started;
 * ``GET  /{video_id}``         poll it;
 * ``GET  /{video_id}/content`` the MP4, Range passed through;
+* ``POST /{video_id}/media-link`` a 10-minute signed link to the MP4 on the
+  draft host, for a ``<video>`` that can't send a bearer;
 * ``POST /{video_id}/artifact`` keep the finished clip as an artifact
   (``{projectId, title, prompt?, duration?, ratio?}``), with a
   ``.video.json`` sidecar, so it opens in the video preview.
@@ -29,17 +33,20 @@ model, and zero data retention, which video models aren't covered by, off.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
+import uuid
 from functools import partial
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
@@ -110,23 +117,71 @@ def _headers(credential: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {credential}", "Accept": "application/json"}
 
 
-def _job(response: httpx.Response) -> JSONResponse:
-    """Inference's job answer, or its refusal with its own status and reason
-    (a content policy violation, an overloaded service); a server error is 502."""
+#: Inference's statuses for a gateway that may have started the job before it
+#: failed to answer: a create that ends in one of them is listed, not resent.
+_MAY_HAVE_STARTED = frozenset({502, 503, 504})
+MAYBE_STARTED_MESSAGE = (
+    "The video may have started anyway. List your videos (GET /api/v1/videos) before you send it again."
+)
+
+
+def _job_fields(payload: dict) -> dict:
+    return {key: payload[key] for key in _JOB_FIELDS if key in payload}
+
+
+def _upstream_error(response: httpx.Response, *, creating: bool = False) -> HTTPException:
+    """Inference's refusal, as ``{code, message}`` with its own status: its
+    codes (``content_policy_violation``, ``service_overloaded``,
+    ``rate_limited``, ``zdr_restricted``, ``video_not_ready``,
+    ``video_not_found``, ``video_expired``) pass through. A 502/503/504 keeps
+    its status; on a create it also says the job may have started
+    (``mayHaveStarted``), since a gateway can fail after inference accepted
+    it. Any other server error, or an answer that isn't JSON, is a 502."""
     try:
         payload = response.json()
     except ValueError:
         payload = None
-    if response.status_code >= 500 or not isinstance(payload, dict):
-        logger.warning("video: inference answered %s", response.status_code)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Inference couldn't make the video.")
+    code_status = response.status_code
+    error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else payload
+    if not isinstance(error, dict):
+        error = {}
+    if code_status >= 500:
+        logger.warning("video: inference answered %s", code_status)
+        if code_status not in _MAY_HAVE_STARTED:
+            code_status = status.HTTP_502_BAD_GATEWAY
+    detail = {
+        "code": str(error.get("code") or error.get("type") or ("inference_unavailable" if code_status >= 500 else "video_refused"))[:100],
+        "message": str(error.get("message") or ("Inference couldn't be reached." if code_status >= 500 else "Inference refused the video."))[:500],
+    }
+    if creating and code_status in _MAY_HAVE_STARTED:
+        detail["mayHaveStarted"] = True
+        detail["message"] = f"{detail['message']} {MAYBE_STARTED_MESSAGE}"
+    return HTTPException(status_code=code_status, detail=detail)
+
+
+def _unreachable(exc: httpx.RequestError, *, creating: bool = False) -> HTTPException:
+    """Inference didn't answer. A create that timed out may still have started."""
+    logger.warning("video: couldn't reach inference: %s", type(exc).__name__)
+    detail: dict = {"code": "inference_unavailable", "message": "Couldn't reach inference."}
+    if creating and not isinstance(exc, httpx.ConnectError):
+        detail["mayHaveStarted"] = True
+        detail["message"] = f"{detail['message']} {MAYBE_STARTED_MESSAGE}"
+    return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
+
+
+def _job(response: httpx.Response, *, creating: bool = False) -> JSONResponse:
+    """Inference's job answer, filtered to its job fields, or its refusal (``_upstream_error``)."""
     if response.status_code >= 400:
-        error = payload.get("error") if isinstance(payload.get("error"), dict) else payload
-        raise HTTPException(status_code=response.status_code, detail={
-            "code": str(error.get("code") or error.get("type") or "video_refused")[:100],
-            "message": str(error.get("message") or "Inference refused the video.")[:500],
+        raise _upstream_error(response, creating=creating)
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail={
+            "code": "inference_unavailable", "message": "Inference answered something that isn't a video job.",
         })
-    return JSONResponse({key: payload[key] for key in _JOB_FIELDS if key in payload}, headers={"Cache-Control": "no-store"})
+    return JSONResponse(_job_fields(payload), headers={"Cache-Control": "no-store"})
 
 
 # ── references ───────────────────────────────────────────────────────────
@@ -281,9 +336,47 @@ async def create_video(body: _CreateBody, request: Request, scope: TenantScope =
             f"{base}/videos", headers=_headers(credential), content=json.dumps(payload), timeout=120.0,
         )
     except httpx.RequestError as exc:
-        logger.warning("video: couldn't reach inference: %s", type(exc).__name__)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Couldn't reach inference.") from exc
-    return _job(response)
+        raise _unreachable(exc, creating=True) from exc
+    return _job(response, creating=True)
+
+
+@router.get("/")
+async def list_videos(
+    request: Request,
+    scope: TenantScope = Depends(get_tenant_scope),
+    limit: int = Query(default=20, ge=1, le=100),
+    after: str | None = Query(default=None, max_length=128),
+    order: Literal["asc", "desc"] = "desc",
+):
+    """The person's recent clips, as inference lists them: what to check
+    before resending a create that may have started (``mayHaveStarted``)."""
+    await _usable(request, scope)
+    params: dict[str, str | int] = {"limit": limit, "order": order}
+    if after is not None:
+        try:
+            params["after"] = vg.check_video_id(after)
+        except vg.VideoRequestRefused as exc:
+            raise HTTPException(status_code=422, detail="after isn't a video id.") from exc
+    base, credential = _upstream(request)
+    try:
+        response = await get_proxy_client().get(f"{base}/videos", headers=_headers(credential), params=params)
+    except httpx.RequestError as exc:
+        raise _unreachable(exc) from exc
+    if response.status_code >= 400:
+        raise _upstream_error(response)
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail={
+            "code": "inference_unavailable", "message": "Inference answered something that isn't a video list.",
+        })
+    return JSONResponse(
+        {"data": [_job_fields(row) for row in rows if isinstance(row, dict)], "has_more": bool(payload.get("has_more"))},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/{video_id}")
@@ -298,8 +391,40 @@ async def get_video(video_id: str, request: Request, scope: TenantScope = Depend
     try:
         response = await get_proxy_client().get(f"{base}/videos/{video_id}", headers=_headers(credential))
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Couldn't reach inference.") from exc
+        raise _unreachable(exc) from exc
     return _job(response)
+
+
+async def _stream_content(base: str, credential: str, video_id: str, range_header: str, *, head: bool = False):
+    """The clip's MP4 from inference, with a Range header passed through and
+    only the content headers passed back."""
+    client = get_proxy_client()
+    headers = {"Authorization": f"Bearer {credential}", **({"Range": range_header} if range_header else {})}
+    try:
+        upstream = await client.send(
+            client.build_request("GET", f"{base}/videos/{video_id}/content", headers=headers), stream=True,
+        )
+    except httpx.RequestError as exc:
+        raise _unreachable(exc) from exc
+    if upstream.status_code >= 400:
+        await upstream.aread()
+        await upstream.aclose()
+        raise _upstream_error(upstream)
+    passed = {k: v for k, v in upstream.headers.items() if k.lower() in _CONTENT_HEADERS}
+    headers = {**passed, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    media_type = upstream.headers.get("content-type") or "video/mp4"
+    if head:
+        await upstream.aclose()
+        return Response(status_code=upstream.status_code, headers=headers, media_type=media_type)
+
+    async def body():
+        try:
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        finally:
+            await upstream.aclose()
+
+    return StreamingResponse(body(), status_code=upstream.status_code, headers=headers, media_type=media_type)
 
 
 @router.get("/{video_id}/content")
@@ -310,41 +435,135 @@ async def get_video_content(
     range_header: str = Header(default="", alias="range"),
 ):
     """The finished MP4, streamed from inference; a Range header passes
-    through, so the dialog's player can seek."""
+    through, so the dialog's player can seek. A ``<video>`` on the web, which
+    can't send the bearer, plays a media link instead (``/media-link``)."""
     try:
         vg.check_video_id(video_id)
     except vg.VideoRequestRefused as exc:
         raise _refused(exc) from exc
     await _usable(request, scope)
     base, credential = _upstream(request)
-    client = get_proxy_client()
-    headers = {"Authorization": f"Bearer {credential}", **({"Range": range_header} if range_header else {})}
+    return await _stream_content(base, credential, video_id, range_header)
+
+
+# ── media links: a <video> on the web can't send a bearer ────────────────
+
+#: The file name a clip's media link ends in (a player reads the type from it too).
+CLIP_MEDIA_NAME = "clip.mp4"
+
+
+@router.post("/{video_id}/media-link", dependencies=[Depends(require(WindowProof))])
+async def create_video_media_link(video_id: str, request: Request, scope: TenantScope = Depends(get_tenant_scope)):
+    """A 10-minute signed link to a finished clip on the draft host, for a
+    ``<video src>``: the draft links' keys and host (``POST
+    /artifacts/drafts/{project}/{artifact}/link`` is the same for an artifact's
+    files). Issued only to the clip's owner: inference is asked for the job
+    with the caller's own credential first, and it must be completed. Every
+    request on the link checks the org switch and zero data retention again
+    (``stream_clip_for``). Org deployments with draft links only; elsewhere 404."""
+    from cowork.common.settings.app_settings import default_draft_env_label, get_app_settings
+    from cowork.draft_host.token import CLIP_TTL_SECONDS, issue_clip_token
+
     try:
-        upstream = await client.send(client.build_request("GET", f"{base}/videos/{video_id}/content", headers=headers), stream=True)
+        vg.check_video_id(video_id)
+    except vg.VideoRequestRefused as exc:
+        raise _refused(exc) from exc
+    await _usable(request, scope)
+    app_settings = get_app_settings()
+    if not app_settings.draft_links_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={
+            "code": "media_links_unavailable",
+            "message": "Media links are not available here; play GET /api/v1/videos/{id}/content.",
+        })
+    if not scope.user_id or not scope.org_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+    base, credential = _upstream(request)
+    try:
+        response = await get_proxy_client().get(f"{base}/videos/{video_id}", headers=_headers(credential))
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Couldn't reach inference.") from exc
-    if upstream.status_code >= 400:
-        await upstream.aread()
-        await upstream.aclose()
-        return _job(upstream)
-
-    async def body():
-        try:
-            async for chunk in upstream.aiter_raw():
-                yield chunk
-        finally:
-            await upstream.aclose()
-
-    passed = {k: v for k, v in upstream.headers.items() if k.lower() in _CONTENT_HEADERS}
-    return StreamingResponse(
-        body(), status_code=upstream.status_code,
-        headers={**passed, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
-        media_type=upstream.headers.get("content-type") or "video/mp4",
+        raise _unreachable(exc) from exc
+    if response.status_code >= 400:
+        raise _upstream_error(response)
+    try:
+        job = response.json()
+    except ValueError:
+        job = None
+    if not isinstance(job, dict) or job.get("status") != "completed":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "video_not_ready", "message": "The clip isn't finished yet.",
+        })
+    now = int(time.time())
+    token = issue_clip_token(
+        env=default_draft_env_label(), sub=str(scope.user_id), org=str(scope.org_id), vid=video_id,
+        keys=app_settings.draft_link_keyring(), kid=app_settings.draft_link_kid, now=now,
+    )
+    logger.warning("Clip media link issued", extra={"event": "clip_media_link_issued"})
+    return JSONResponse(
+        {"url": f"{app_settings.draft_link_origin()}/_v/{token}/{CLIP_MEDIA_NAME}", "expiresAt": now + CLIP_TTL_SECONDS},
+        headers={"Cache-Control": "no-store"},
     )
 
 
+#: The key a clip link's requests reach inference with, per (org, user,
+#: workspace): (key, monotonic expiry). A link carries no credential, so the
+#: draft host asks auth for a short-lived key for the link's user, as a remote
+#: turn does, and reuses it across the player's range requests.
+_clip_keys: dict[tuple[str, str, str], tuple[str, float]] = {}
+_clip_key_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+#: A cached key is used while it has at least this long left.
+_CLIP_KEY_MARGIN_S = 60.0
+
+
+async def _clip_key(*, org_id: str, user_id: str, workspace_id: str | None) -> str:
+    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.draft_host.token import CLIP_TTL_SECONDS
+    from cowork.turnqueue.auth_keys import mint_turn_key
+
+    cache_key = (org_id, user_id, workspace_id or "")
+    async with _clip_key_locks.setdefault(cache_key, asyncio.Lock()):
+        cached = _clip_keys.get(cache_key)
+        if cached is not None and cached[1] - time.monotonic() > _CLIP_KEY_MARGIN_S:
+            return cached[0]
+        ttl = CLIP_TTL_SECONDS + 2 * int(_CLIP_KEY_MARGIN_S)
+        key = await mint_turn_key(
+            user_id=user_id, org_id=org_id, correlation_id=str(uuid.uuid4()), ttl_seconds=ttl,
+            settings=TurnQueueSettings(), workspace_id=workspace_id,
+        )
+        if not key:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="No credential for the clip.")
+        _clip_keys[cache_key] = (key, time.monotonic() + ttl)
+        return key
+
+
+async def stream_clip_for(*, org_id: str, user_id: str, video_id: str, range_header: str = "", head: bool = False):
+    """A clip link's request (the draft host's ``/_v/{token}/clip.mp4``), as
+    the link's user: the org switch, a video model and zero data retention
+    (read live with the user's key, unknown counting as on) are checked on
+    every request, as the authenticated routes check them, then the MP4
+    streams from this deployment's own inference with Range passed through."""
+    from cowork.db.scoped import scope_for_identity
+    from cowork.services.comments_proxy import _org_inference_base
+    from cowork.services.mindshub_zdr import ZdrState, zdr_state
+
+    vg.check_video_id(video_id)
+    scope = scope_for_identity(org_id=org_id, user_id=user_id)
+    settings = await _settings(scope)
+    reason = vg.settings_reason(settings)
+    key = None
+    if reason is None:
+        key = await _clip_key(org_id=org_id, user_id=user_id, workspace_id=getattr(settings, "hub_workspace_id", None))
+        state = await zdr_state(bearer_token=key, org_id=org_id, user_id=user_id)
+        if state is not ZdrState.OFF:
+            reason = "zdr_restricted" if state is ZdrState.ON else "zdr_unknown"
+    if reason is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"code": reason, "message": vg.REASON_MESSAGES[reason]})
+    return await _stream_content(_org_inference_base(), key or "", video_id, range_header, head=head)
+
+
 class _SaveBody(BaseModel):
-    projectId: UUID
+    # Required; optional here only so a missing one gets the sentence below
+    # rather than pydantic's "Field required".
+    projectId: UUID | None = None
     title: str = Field(min_length=1, max_length=300)
     # What the clip was made from and how, for its sidecar.
     prompt: str = Field(default="", max_length=vg.MAX_PROMPT_CHARS)
@@ -359,11 +578,11 @@ async def _download(request: Request, video_id: str) -> bytes:
     try:
         upstream = await client.send(request_, stream=True)
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Couldn't reach inference.") from exc
+        raise _unreachable(exc) from exc
     try:
         if upstream.status_code >= 400:
             await upstream.aread()
-            _job(upstream)
+            raise _upstream_error(upstream)
         parts: list[bytes] = []
         size = 0
         async for chunk in upstream.aiter_raw():
@@ -441,6 +660,11 @@ async def save_video_artifact(
         vg.check_video_id(video_id)
     except vg.VideoRequestRefused as exc:
         raise _refused(exc) from exc
+    if body.projectId is None:
+        raise HTTPException(status_code=422, detail={
+            "code": "project_required",
+            "message": "Keeping a clip needs projectId: the UUID of the project the artifact goes into.",
+        })
     await require_product_permission(scope, "artifact.manage")
     settings = await _usable(request, scope)
     source = await _writable_source(scope, body.projectId)

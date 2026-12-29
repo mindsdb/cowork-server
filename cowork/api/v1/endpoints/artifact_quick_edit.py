@@ -157,15 +157,21 @@ ZDR_ON_REASON = quick_edit_service.ZDR_ON_REASON
 DOCUMENT_NOT_EDITABLE_REASON = "document_not_editable"
 #: The route event's reason for a video, which only the agent re-renders.
 VIDEO_NOT_EDITABLE_REASON = "video_not_editable"
-#: The bar's message cap, which the scope line and the message share.
+#: The bar's message cap: what the person typed (or the client wrote, as for
+#: an inserted clip). The scope line the server puts before it is bounded on
+#: its own (artifact_video.MAX_SCOPE_LINE), so neither is ever cut or refused
+#: for the other.
 MAX_MESSAGE_CHARS = 4000
+#: A scoped message: the scope line, a newline, then the message.
+MAX_SCOPED_MESSAGE_CHARS = MAX_MESSAGE_CHARS + 1 + artifact_video.MAX_SCOPE_LINE
 
 QUICK_EDIT_STATUSES = frozenset({"applied", "escalate", "failed", "noop"})
 
 
 class _HistoryEntry(BaseModel):
     role: Literal["user", "assistant"]
-    text: str = Field(max_length=4000)
+    # A scoped message (``done.scope.message``) echoed back fits too.
+    text: str = Field(max_length=MAX_SCOPED_MESSAGE_CHARS)
 
 
 class _QuickEditImage(BaseModel):
@@ -214,10 +220,17 @@ class QuickEditScope:
     anchor: artifact_video.TimeAnchor
     scenes: list[artifact_video.Scene]
     line: str
+    # The sidecar variant the anchor's ``variant`` names, when the sidecar lists it.
+    variant: artifact_video.Variant | None = None
 
     def anchor_json(self) -> dict:
-        """The anchor as anton gets it: the time anchor plus the scenes it covers."""
-        return {**self.anchor.as_json(), "scenes": [scene.as_json() for scene in self.scenes]}
+        """The anchor as anton gets it: the time anchor (with its ``variant``),
+        the scenes it covers and, when the sidecar lists that version, its
+        details (``variantInfo``: name, file, aspect, language)."""
+        found = {**self.anchor.as_json(), "scenes": [scene.as_json() for scene in self.scenes]}
+        if self.variant is not None:
+            found["variantInfo"] = self.variant.as_json()
+        return found
 
     def scoped(self, message: str) -> str:
         return f"{self.line}\n{message}"
@@ -227,23 +240,25 @@ async def _quick_edit_scope(
     body: _QuickEditBody, scope: TenantScope, source: Any, folder: Path, metadata: ArtifactMetadata,
 ) -> QuickEditScope | None:
     """The request's scope, with the scenes named from the video's sidecar
-    when the artifact's primary is a video that has one. 422 when the scope
-    line and the message together pass the message's cap."""
+    when the artifact's primary is a video that has one, and the anchor's
+    ``variant`` checked against the sidecar's variants when it lists any
+    (422 for one it doesn't). The scope line is bounded on its own, so the
+    message keeps its whole cap and nothing is cut."""
     if body.anchor is None:
         return None
     anchor = artifact_video.time_anchor_from_mapping(body.anchor)
     video = _video_primary(metadata)
-    covered: list[artifact_video.Scene] = []
+    sidecar = artifact_video.EMPTY_SIDECAR
     if video is not None:
-        scenes = await run_efs(partial(artifact_video.read_sidecar_scenes, source, folder, video), scope=scope)
-        covered = artifact_video.scenes_at(anchor, scenes)
-    found = QuickEditScope(anchor=anchor, scenes=covered, line=artifact_video.scope_line(anchor, covered))
-    if len(found.scoped(body.message)) > MAX_MESSAGE_CHARS:
-        raise HTTPException(
-            status_code=422,
-            detail=f"The message and its time range must fit in {MAX_MESSAGE_CHARS} characters.",
-        )
-    return found
+        sidecar = await run_efs(partial(artifact_video.read_sidecar, source, folder, video), scope=scope)
+    try:
+        variant = artifact_video.match_variant(anchor, sidecar.variants)
+    except artifact_video.TimeAnchorRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    covered = artifact_video.scenes_at(anchor, sidecar.scenes)
+    return QuickEditScope(
+        anchor=anchor, scenes=covered, line=artifact_video.scope_line(anchor, covered, variant), variant=variant,
+    )
 
 
 def _video_primary(metadata: ArtifactMetadata) -> str | None:
@@ -604,6 +619,7 @@ class QuickEditRun:
             return None
         return {
             "anchor": self.edit_scope.anchor.as_json(),
+            **({"variant": self.edit_scope.variant.as_json()} if self.edit_scope.variant else {}),
             "scenes": [scene.as_json() for scene in self.edit_scope.scenes],
             "line": self.edit_scope.line,
             "message": self.request,

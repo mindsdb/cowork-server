@@ -542,6 +542,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         "start a video clip in the person's name, billed to them per generated second"
     ),
     ("/api/v1/videos/{video_id}/artifact", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/videos/{video_id}/media-link", ("POST",)): (
+        "hand out a link that plays the person's clip to whoever holds it, as a draft link does"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
@@ -853,8 +856,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit.
     220: the two routes that hand out preview-listener links.
     221: Windows sandbox setup for a new task, which shows an administrator prompt.
-    223: starting a generated video clip, billed per second, and keeping one as an artifact (ENG-6075)."""
-    assert len(proof_routes) <= 223, (
+    223: starting a generated video clip, billed per second, and keeping one as an artifact (ENG-6075).
+    224: the link that plays a generated clip in a <video> (ENG-6075)."""
+    assert len(proof_routes) <= 224, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

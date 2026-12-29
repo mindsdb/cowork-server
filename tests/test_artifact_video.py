@@ -58,6 +58,8 @@ SIDECAR = {
         # Other fields ride along.
         ('{"kind":"time","start":1,"end":2,"label":"logo"}', TimeAnchor(1.0, 2.0)),
         ('  {"kind": "time", "start": 7}', TimeAnchor(7.0)),
+        ('{"kind":"time","start":1,"end":2,"variant":"9:16"}', TimeAnchor(1.0, 2.0, "9:16")),
+        ('{"kind":"time","start":1,"variant":"vertical"}', TimeAnchor(1.0, None, "vertical")),
     ],
 )
 def test_a_valid_time_anchor_parses(selector, expected):
@@ -94,6 +96,10 @@ def test_anything_else_is_not_a_time_anchor(selector):
         '{"kind":"time","start":1e999}',
         '{"kind":"time","start":NaN}',
         '{"kind":"time","start":0,"end":90000}',
+        '{"kind":"time","start":1,"variant":""}',
+        '{"kind":"time","start":1,"variant":9}',
+        '{"kind":"time","start":1,"variant":"a\\nb"}',
+        '{"kind":"time","start":1,"variant":"%s"}' % ("v" * 65),
     ],
 )
 def test_a_bad_time_anchor_is_refused(selector):
@@ -193,6 +199,54 @@ def test_a_missing_oversized_or_linked_sidecar_reads_as_none(tmp_path):
     assert artifact_video.read_sidecar_scenes(source, folder, "../promo.mp4") == []
 
 
+VARIANTS_SIDECAR = {
+    "scenes": [{"id": "f", "start": 0, "end": 10, "label": "Features"}],
+    "variants": [
+        {"name": "default", "file": "promo.mp4", "aspect": "16:9", "language": "en", "extra": 1},
+        {"name": "vertical", "file": "promo-9x16.mp4", "aspect": "9:16"},
+        {"file": "promo-sq.mp4"},
+        {"aspect": "1:1"},
+        "junk",
+    ],
+}
+
+
+def test_the_sidecar_reader_keeps_the_variants():
+    sidecar = artifact_video.parse_sidecar(json.dumps(VARIANTS_SIDECAR).encode())
+    assert [v.name for v in sidecar.variants] == ["default", "vertical", "promo-sq.mp4"]
+    assert sidecar.variants[1].label == "9:16" and sidecar.variants[2].label == "promo-sq.mp4"
+    assert [s.label for s in sidecar.scenes] == ["Features"]
+
+
+@pytest.mark.parametrize("named", ["vertical", "9:16", "promo-9x16.mp4"])
+def test_a_variant_is_matched_by_name_aspect_or_file(named):
+    variants = artifact_video.parse_sidecar(json.dumps(VARIANTS_SIDECAR).encode()).variants
+    found = artifact_video.match_variant(TimeAnchor(1.0, None, named), variants)
+    assert found.name == "vertical"
+    assert artifact_video.scope_line(TimeAnchor(12, 15, named), [], found) == "At 0:12–0:15 in the 9:16 version"
+
+
+def test_an_unlisted_variant_is_refused_and_no_variants_means_no_check():
+    variants = artifact_video.parse_sidecar(json.dumps(VARIANTS_SIDECAR).encode()).variants
+    with pytest.raises(TimeAnchorRefused):
+        artifact_video.match_variant(TimeAnchor(1.0, None, "square"), variants)
+    assert artifact_video.match_variant(TimeAnchor(1.0, None, "square"), []) is None
+    # Without a sidecar, the anchor's own name is the version.
+    assert artifact_video.scope_line(TimeAnchor(3, None, "square")) == "At 0:03 in the square version"
+
+
+def test_the_scope_line_is_bounded():
+    scenes = [artifact_video.Scene(str(i), 0, 86400, "L" * 60) for i in range(50)]
+    line = artifact_video.scope_line(TimeAnchor(80000, 86000, "v" * 64), scenes)
+    assert len(line) <= artifact_video.MAX_SCOPE_LINE
+    assert "+47 more" in line
+
+
+def test_a_comment_sent_to_the_agent_names_its_version():
+    selector = '{"kind":"time","start":12.4,"end":15,"variant":"9:16"}'
+    assert _anchor_line(selector, "promo.mp4", "") == "At 0:12–0:15 in the 9:16 version in promo.mp4"
+
+
 def test_a_comment_sent_to_the_agent_names_its_moment():
     selector = '{"kind":"time","start":12.4,"end":15}'
     assert _anchor_line(selector, "promo.mp4", "") == "At 0:12–0:15 in promo.mp4"
@@ -231,7 +285,8 @@ def test_a_time_anchored_comment_round_trips(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "selector",
-    ['{"kind":"time","start":-1}', '{"kind":"time","start":9,"end":2}', '{"kind":"time"}'],
+    ['{"kind":"time","start":-1}', '{"kind":"time","start":9,"end":2}', '{"kind":"time"}',
+     '{"kind":"time","start":1,"variant":""}'],
 )
 def test_a_bad_time_anchor_is_a_422_and_stores_nothing(tmp_path, monkeypatch, selector):
     service = _service(tmp_path, monkeypatch)

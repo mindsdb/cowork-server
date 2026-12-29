@@ -3,14 +3,17 @@ the scope line a time-scoped change request carries.
 
 A time anchor is the comment ``selector`` JSON the text and doc anchors also
 use, kept as a string: ``{"kind":"time","start":12.4,"end":15.0}``. ``end``
-is left out for a single moment; ``start >= 0`` and ``end > start``. Other
-fields ride along untouched. A selector that is not a JSON object whose
+is left out for a single moment; ``start >= 0`` and ``end > start``. An
+optional ``variant`` names the version on screen (a sidecar variant's
+``name``, ``aspect`` or ``file``, e.g. ``"9:16"``). Other fields ride along
+untouched. A selector that is not a JSON object whose
 ``kind`` is ``"time"`` (a CSS path, a text or doc anchor) is not one, and is
 left alone.
 
-Anton writes ``<name>.video.json`` next to ``<name>.mp4``. Only its scenes are
-read here, to name the scenes a time range covers; the reader is size-capped,
-skips a malformed scene and ignores every field it does not know.
+Anton writes ``<name>.video.json`` next to ``<name>.mp4``. Only its scenes and
+variants are read here, to name the scenes a time range covers and check the
+version an anchor names; the reader is size-capped, skips a malformed scene
+or variant and ignores every field it does not know.
 """
 from __future__ import annotations
 
@@ -39,6 +42,13 @@ MAX_SCENES = 500
 MAX_SCENE_LABEL = 60
 #: The scope line names at most this many scenes, then "+N more".
 MAX_SCOPE_SCENES = 3
+MAX_VARIANTS = 50
+#: A variant id an anchor carries, and each field of a sidecar variant.
+MAX_VARIANT_CHARS = 64
+#: The longest scope line: the time, the version and three scene labels fit
+#: well inside it, and the line is clipped to it whatever they are, so a
+#: scoped message is never more than the message's cap plus this.
+MAX_SCOPE_LINE = 400
 
 
 class TimeAnchorRefused(ValueError):
@@ -48,11 +58,14 @@ class TimeAnchorRefused(ValueError):
 class TimeAnchor(NamedTuple):
     start: float
     end: float | None = None
+    variant: str | None = None
 
     def as_json(self) -> dict:
         anchor: dict = {"kind": TIME_ANCHOR_KIND, "start": self.start}
         if self.end is not None:
             anchor["end"] = self.end
+        if self.variant is not None:
+            anchor["variant"] = self.variant
         return anchor
 
 
@@ -64,6 +77,31 @@ class Scene(NamedTuple):
 
     def as_json(self) -> dict:
         return {"id": self.id, "start": self.start, "end": self.end, "label": self.label}
+
+
+class Variant(NamedTuple):
+    """One version of the video, as the sidecar lists it."""
+
+    name: str
+    file: str | None = None
+    aspect: str | None = None
+    language: str | None = None
+
+    def as_json(self) -> dict:
+        return {"name": self.name, "file": self.file, "aspect": self.aspect, "language": self.language}
+
+    @property
+    def label(self) -> str:
+        """How the scope line names it: its aspect when it has one (``9:16``), else its name."""
+        return self.aspect or self.name
+
+
+class Sidecar(NamedTuple):
+    scenes: list[Scene]
+    variants: list[Variant]
+
+
+EMPTY_SIDECAR = Sidecar([], [])
 
 
 def is_video(rel_path: str | None) -> bool:
@@ -86,19 +124,32 @@ def _seconds(value: object, field: str) -> float:
     return seconds
 
 
+def _variant_id(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise TimeAnchorRefused("Time anchor 'variant' must be a non-empty string")
+    if len(value) > MAX_VARIANT_CHARS or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise TimeAnchorRefused(
+            f"Time anchor 'variant' must be at most {MAX_VARIANT_CHARS} characters, on one line"
+        )
+    return value.strip()
+
+
 def time_anchor_from_mapping(value: Mapping) -> TimeAnchor:
     """The anchor in an object whose ``kind`` is ``"time"``; raises
-    TimeAnchorRefused for a bad ``start`` or ``end``."""
+    TimeAnchorRefused for a bad ``start``, ``end`` or ``variant``."""
     if value.get("kind") != TIME_ANCHOR_KIND:
         raise TimeAnchorRefused("Only time anchors are supported here")
     start = _seconds(value.get("start"), "start")
+    variant = _variant_id(value.get("variant"))
     end = value.get("end")
     if end is None:
-        return TimeAnchor(start)
+        return TimeAnchor(start, None, variant)
     end_seconds = _seconds(end, "end")
     if end_seconds <= start:
         raise TimeAnchorRefused("Time anchor 'end' must be after 'start'")
-    return TimeAnchor(start, end_seconds)
+    return TimeAnchor(start, end_seconds, variant)
 
 
 def parse_time_anchor(selector: object) -> TimeAnchor | None:
@@ -138,17 +189,48 @@ def sidecar_path(video_rel: str) -> str:
     return str(path.with_name(path.stem + SIDECAR_SUFFIX))
 
 
+def _optional_text(value: object) -> str | None:
+    return _flat(value, MAX_VARIANT_CHARS) if isinstance(value, str) and value.strip() else None
+
+
+def _parse_variants(raw_variants: object) -> list[Variant]:
+    """The sidecar's variants; one without a ``name`` or a ``file`` is skipped."""
+    if not isinstance(raw_variants, list):
+        return []
+    variants: list[Variant] = []
+    for raw in raw_variants[:MAX_VARIANTS]:
+        if not isinstance(raw, dict):
+            continue
+        file = _optional_text(raw.get("file"))
+        name = _optional_text(raw.get("name")) or file
+        if name is None:
+            continue
+        variants.append(Variant(name, file, _optional_text(raw.get("aspect")), _optional_text(raw.get("language"))))
+    return variants
+
+
+def parse_sidecar(data: bytes) -> Sidecar:
+    """The scenes (in time order) and variants of a sidecar's bytes; empty for
+    anything that is not a sidecar. Unknown fields are ignored."""
+    if len(data) > MAX_SIDECAR_BYTES:
+        return EMPTY_SIDECAR
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return EMPTY_SIDECAR
+    if not isinstance(value, dict):
+        return EMPTY_SIDECAR
+    return Sidecar(_parse_scenes(value.get("scenes")), _parse_variants(value.get("variants")))
+
+
 def parse_sidecar_scenes(data: bytes) -> list[Scene]:
     """The scenes of a sidecar's bytes, in time order; [] for anything that
     is not a sidecar. A scene without a numeric ``start``/``end`` (``0 <=
     start < end``) or a label is skipped; unknown fields are ignored."""
-    if len(data) > MAX_SIDECAR_BYTES:
-        return []
-    try:
-        value = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return []
-    raw_scenes = value.get("scenes") if isinstance(value, dict) else None
+    return parse_sidecar(data).scenes
+
+
+def _parse_scenes(raw_scenes: object) -> list[Scene]:
     if not isinstance(raw_scenes, list):
         return []
     scenes: list[Scene] = []
@@ -181,26 +263,50 @@ def scenes_at(anchor: TimeAnchor, scenes: list[Scene]) -> list[Scene]:
     return [s for s in scenes if s.start < anchor.end and anchor.start < s.end]
 
 
-def scope_line(anchor: TimeAnchor, scenes: list[Scene] | None = None) -> str:
-    """``At 0:12–0:15 (scene: Features)``: where a change or comment is, in
-    words. One line: every scene label is flattened."""
+def match_variant(anchor: TimeAnchor, variants: list[Variant]) -> Variant | None:
+    """The sidecar variant the anchor names (by ``name``, then ``aspect``,
+    then ``file``); None when it names none. Raises TimeAnchorRefused when the
+    sidecar lists variants and none is the one named."""
+    if anchor.variant is None or not variants:
+        return None
+    for field in ("name", "aspect", "file"):
+        for variant in variants:
+            if getattr(variant, field) == anchor.variant:
+                return variant
+    known = ", ".join(v.name for v in variants[:10])
+    raise TimeAnchorRefused(f"Time anchor 'variant' {anchor.variant!r} is not a version of this video ({known})")
+
+
+def scope_line(anchor: TimeAnchor, scenes: list[Scene] | None = None, variant: Variant | None = None) -> str:
+    """``At 0:12–0:15 in the 9:16 version (scene: Features)``: where a change
+    or comment is, in words. One line, at most MAX_SCOPE_LINE characters:
+    every label is flattened. The version is the matched sidecar variant's
+    label, else the anchor's own ``variant``."""
     start = format_time(anchor.start)
     end = format_time(anchor.end) if anchor.end is not None else start
     line = f"At {start}" if end == start else f"At {start}–{end}"
+    version = variant.label if variant is not None else anchor.variant
+    if version:
+        line += f" in the {_flat(version, MAX_VARIANT_CHARS)} version"
     covered = scenes_at(anchor, scenes or [])
     if covered:
         labels = [scene.label for scene in covered[:MAX_SCOPE_SCENES]]
         more = len(covered) - len(labels)
         named = ", ".join(labels) + (f" +{more} more" if more else "")
         line += f" (scene{'s' if len(covered) > 1 else ''}: {named})"
-    return line
+    return _flat(line, MAX_SCOPE_LINE)
 
 
 def read_sidecar_scenes(source, folder, video_rel: str) -> list[Scene]:
-    """The scenes of *video_rel*'s sidecar in the artifact *folder* that
-    *source* authorized, opened without following any link
-    (artifact_files.open_pinned_draft_file); [] when it has none or it cannot
-    be read. Runs on the file store's threads."""
+    """The scenes of *video_rel*'s sidecar (``read_sidecar``)."""
+    return read_sidecar(source, folder, video_rel).scenes
+
+
+def read_sidecar(source, folder, video_rel: str) -> Sidecar:
+    """*video_rel*'s sidecar in the artifact *folder* that *source*
+    authorized, opened without following any link
+    (artifact_files.open_pinned_draft_file); empty when it has none or it
+    cannot be read. Runs on the file store's threads."""
     from cowork.common.paths import read_bounded
     from cowork.services import artifact_files
 
@@ -208,12 +314,12 @@ def read_sidecar_scenes(source, folder, video_rel: str) -> list[Scene]:
         parts = artifact_files.relative_file_parts(sidecar_path(video_rel))
         opened = artifact_files.open_pinned_draft_file(source, folder, parts)
     except (ValueError, OSError, artifact_files.ArtifactFileRefused):
-        return []
+        return EMPTY_SIDECAR
     with opened.resources:
         if opened.file_stat.st_size > MAX_SIDECAR_BYTES:
-            return []
+            return EMPTY_SIDECAR
         try:
             data = b"".join(read_bounded(opened.fd, MAX_SIDECAR_BYTES + 1))
         except OSError:
-            return []
-    return parse_sidecar_scenes(data)
+            return EMPTY_SIDECAR
+    return parse_sidecar(data)
