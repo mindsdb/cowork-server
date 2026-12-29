@@ -186,6 +186,33 @@ def test_a_republish_asks_whether_the_doc_is_still_shared_under_the_pages_publis
     assert events == ["shared?", "lock", "shared?", "upload", "unlock"]
 
 
+def test_a_republish_that_found_the_doc_being_saved_goes_again(tmp_path, monkeypatch):
+    import contextlib
+
+    from cowork.services.publish import DocBeingSaved
+
+    folder = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user").folder
+    republish._republishes.cancel_all()
+    tries = []
+
+    def update_artifact(target, *, scope):
+        if target == str(folder / DOC_HTML):
+            tries.append(target)
+            if len(tries) == 1:
+                raise DocBeingSaved("held")
+
+    monkeypatch.setattr(republish, "publication_owner", lambda *a, **kw: contextlib.nullcontext())
+    monkeypatch.setattr(republish, "desktop_publish_credential", lambda: ("key", "https://publish.test"))
+    monkeypatch.setattr(republish, "is_shared", lambda f: True)
+    monkeypatch.setattr(republish, "update_artifact", update_artifact)
+    monkeypatch.setattr(republish._republishes, "delay", 0.0)
+    assert republish.schedule(folder)
+    end = time.monotonic() + 2
+    while len(tries) < 2 and time.monotonic() < end:
+        time.sleep(0.01)
+    assert len(tries) == 2
+
+
 def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_inference_launch, offline_publisher_transport, monkeypatch):
     from cowork.api.v1.endpoints import publish as routes
     from cowork.harnesses.anton_harness import tools

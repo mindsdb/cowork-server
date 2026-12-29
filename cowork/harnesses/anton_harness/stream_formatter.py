@@ -43,6 +43,7 @@ from cowork.harnesses.anton_harness.figure_sources import (
     is_evidence_tool,
     mark_repeated_figures,
     ran_cell,
+    shown_text,
 )
 from cowork.schemas.figure_sources import EarlierAnswer, FigureOrigin
 from cowork.schemas.responses import (
@@ -195,6 +196,8 @@ class StreamedResult:
     action: str
     tool_input: str
     content: str
+    # What the call showed the user with print_to_user().
+    shown: str = ""
 
     def step(self) -> TurnStep:
         """The result as a step the figure matcher reads."""
@@ -204,6 +207,7 @@ class StreamedResult:
             action=self.action,
             tool_input=ToolInput.from_text(text=self.tool_input),
             content=self.content,
+            shown=self.shown,
         )
 
 
@@ -392,9 +396,11 @@ _APPENDED_CONTEXT = re.compile(r"^\[[^\n]*Anton-only context[^\n]*\]$", re.MULTI
 
 # anton hands the model a cell's result in labeled parts (format_cell_result):
 # what the cell printed under [output], then [logs], [stderr] and [error].
+# [shown to user] is a note to the model with an excerpt of what
+# print_to_user() showed, not what the cell printed.
 # anton's session appends [artifact lint] after a cell that changed an
 # artifact, and [live app] after a cell that relaunched a running live app.
-_CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|error|artifact lint|live app)\]\n", re.MULTILINE)
+_CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|shown to user|error|artifact lint|live app)\]\n", re.MULTILINE)
 
 
 class _HistoryRow(BaseModel):
@@ -746,6 +752,8 @@ def _replayed_cell(result: str, *, arguments: _CellArguments) -> CellResult:
 # anton's image tool. Its result names the file it wrote by path, never by its
 # bytes.
 GENERATE_IMAGE_TOOL = "generate_image"
+# The name anton gives the message of the scratchpad's print_to_user().
+PRINT_TO_USER = "print_to_user"
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 # Well past the per-turn image cap, so a result is never cut short by this.
 _MAX_IMAGES_PER_RESULT = 16
@@ -858,6 +866,7 @@ async def format_responses_stream(
         StreamBrowserSession,
         StreamComplete,
         StreamContextCompacted,
+        StreamReasoningDelta,
         StreamTaskProgress,
         StreamTextDelta,
         StreamToolResult,
@@ -866,22 +875,6 @@ async def format_responses_stream(
         StreamToolUseStart,
         StreamTurnEnded,
     )
-
-    # StreamReasoningDelta arrived with the reasoning-subtype channel
-    # (ENG-1109). It predates the anton.core.artifacts.internal_files
-    # constants the server imports at startup, so every anton this server can
-    # start with has it, and the fallback below serves only an anton too old
-    # to start this server. The import is guarded because THIS formatter runs
-    # on every single turn: an ImportError here reaches the responses route,
-    # which can only redact it to a generic "An unexpected error occurred",
-    # breaking all chat (ENG-1167). An anton without the class never emits
-    # reasoning deltas, so a sentinel class no event can be an instance of
-    # leaves the branch below dead and the turn degrades instead of failing.
-    try:
-        from anton.core.llm.provider import StreamReasoningDelta
-    except ImportError:
-        class StreamReasoningDelta:  # type: ignore[no-redef]
-            """Placeholder for pre-ENG-1109 anton; never instantiated."""
 
     from cowork.harnesses.anton_harness.served_models import (
         SERVED_MODEL_EVENTS,
@@ -955,6 +948,8 @@ async def format_responses_stream(
     # answer's figures came from once the answer is final.
     tool_inputs: dict[str, str] = {}
     turn_results: list[StreamedResult] = []
+    # What each cell showed the user with print_to_user(), by tool_use_id.
+    shown_texts: dict[str, list[str]] = {}
     turn_context = TurnContext(question="")
     user_answers: list[str] = []
     tool_rows: Sequence[object] = ()
@@ -1108,6 +1103,8 @@ async def format_responses_stream(
             # scratchpad schema allows it.
             and getattr(event, "name", "") != "scratchpad"
         ):
+            if getattr(event, "name", "") == PRINT_TO_USER and getattr(event, "id", None):
+                shown_texts.setdefault(event.id, []).append(shown_text(event.content))
             # A tool's message to the user (generate_artifact's brief when the
             # agent acts first). Its own role rather than the scratchpad
             # result's: a client that predates it ignores it instead of
@@ -1534,7 +1531,9 @@ async def format_responses_stream(
         answer=full_text,
         question=turn_context.question,
         answers=tuple(user_answers),
-        steps=tuple(turn_results),
+        steps=tuple(
+            replace(result, shown="\n".join(shown_texts.get(result.tool_use_id, ()))) for result in turn_results
+        ),
         tool_rows=tool_rows,
         history=turn_context.history,
         files=turn_context.files,

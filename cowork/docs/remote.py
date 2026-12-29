@@ -25,6 +25,7 @@ from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, dir_open, opened_subdir_
 from cowork.common.settings.user_settings import use_settings_scope
 from cowork.db.units import DatabaseBusy, run_efs, unit_session
 from cowork.docs.images import MAX_IMAGE_BYTES
+from cowork.docs.listing import record_new_doc
 from cowork.docs.model import DocError
 from cowork.docs.prompt import DOC_SKILL_LABEL, DOC_SKILL_MD
 from cowork.docs.store import doc_lock, doc_subfolder, read_metadata
@@ -142,10 +143,11 @@ def record_turn_provenance(folder: Path, *, conversation_id: str, turn_index: in
 class RemoteDocWrites:
     """What a remote turn's doc tools wrote, recorded from the worker thread
     right after each write, in this order: the owner of a doc a call created,
-    the turn's provenance in the doc's metadata, and the folder for the turn
-    end to claim. A call whose task is cancelled after the write still leaves
-    all three: the thread runs on. The turn end claims a new folder only when
-    its provenance names this conversation."""
+    the turn's provenance in the doc's metadata, a created doc's rows for the
+    artifacts list, and the folder for the turn end to claim. A call whose task
+    is cancelled after the write still leaves them all: the thread runs on. The
+    turn end claims a new folder only when its provenance names this
+    conversation."""
 
     def __init__(
         self,
@@ -191,6 +193,10 @@ class RemoteDocWrites:
             else:
                 with self._lock:
                     self._provenance_recorded.add(slug)
+        if created:
+            # After the provenance, which rewrites the metadata.json whose time this records.
+            record_new_doc(scope=self._scope, project_id=self._project_id,
+                           artifacts_base=self._artifacts_base, slug=slug)
         with self._lock:
             self._slugs.add(slug)
             self._by_call[call_id] = slug
@@ -217,7 +223,9 @@ def remote_doc_context(
     file work runs on the file store's threads (run_efs), with the slot limits
     and the per-person share the docs API's own calls have; ``deadline=False``,
     as the work is bookkeeping a refusal would lose. A cancel waits for a
-    started call to return, so the write and what follows it still land."""
+    started call to return. An edit is the doc writer's: it is refused as busy
+    when no slot frees in time, and a cancelled one returns at once, while its
+    write and ``on_written`` still land later."""
 
     async def on_file_store(fn):
         return await run_efs(fn, scope=scope, deadline=False)

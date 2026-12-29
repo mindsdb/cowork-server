@@ -196,6 +196,9 @@ def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
     Order of the checks matters: the cheap ones come first, and the md5 bundle
     rebuild happens only after the mtime gate has already said something moved.
     """
+    from cowork.docs.model import DocError
+    from cowork.docs.service import refresh_page
+    from cowork.docs.store import DOC_HTML, is_doc_folder
     from cowork.services.artifacts import _user_files, content_mtime, load_published_map
     from cowork.services.publish import (
         _resolve_publish_target,
@@ -240,6 +243,18 @@ def needs_publish(folder: Path, artifacts_base: Path) -> PublishDecision:
         # the owner's recorded choice says unpublished
         # (cowork.services.artifact_owner_choice).
         return PublishDecision(None, REASON_UNPUBLISHED, is_fullstack, current_mtime)
+
+    if published_key == DOC_HTML and is_doc_folder(published_dir):
+        # The page follows the doc's edits a moment later (cowork.docs.writer).
+        try:
+            refresh_page(published_dir)
+        except DocError as exc:
+            if exc.code == "busy":
+                # What the page will say is unknown: publish_artifact renders it again.
+                return PublishDecision("changed", None, is_fullstack, current_mtime, entry)
+            logger.warning("could not refresh a doc's page before comparing it (%s)", exc.code,
+                           extra={"artifact_slug": folder.name})
+        current_mtime = content_mtime(folder)
 
     published_mtime = entry.get("published_mtime")
     if isinstance(published_mtime, (int, float)) and current_mtime <= published_mtime:

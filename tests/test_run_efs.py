@@ -21,6 +21,7 @@ from cowork.db import units
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.db.units import DatabaseBusy, FilesystemBusy, on_efs_thread, run_db, run_efs
 from cowork.services.artifact_lock import artifact_lock
+from tests.support.waits import HANG_SECONDS
 
 ALICE = TenantScope(org_mode=True, org_id="org-1", user_id="alice")
 BOB = TenantScope(org_mode=True, org_id="org-1", user_id="bob")
@@ -38,8 +39,11 @@ def one_second_wait(monkeypatch):
 
 
 @contextlib.asynccontextmanager
-async def holding(count: int, scope: TenantScope):
-    """``count`` calls running on the file store, blocked until the block ends."""
+async def holding(count: int, scope: TenantScope, share_as: str | None = None):
+    """``count`` calls running on the file store, blocked until the block ends.
+
+    They have no deadline: a refused call never starts, and this would wait
+    for its start forever."""
     release = threading.Event()
     started = threading.Semaphore(0)
 
@@ -47,11 +51,14 @@ async def holding(count: int, scope: TenantScope):
         started.release()
         release.wait(timeout=30)
 
-    calls = [asyncio.create_task(run_efs(blocked, scope=scope)) for _ in range(count)]
+    calls = [
+        asyncio.create_task(run_efs(blocked, scope=scope, share_as=share_as, deadline=False))
+        for _ in range(count)
+    ]
     for _ in range(count):
         await asyncio.to_thread(started.acquire)
     try:
-        yield
+        yield calls
     finally:
         release.set()
         await asyncio.gather(*calls)
@@ -84,6 +91,24 @@ async def test_one_person_holding_their_share_leaves_slots_for_everyone_else():
         with pytest.raises(FilesystemBusy):
             await run_efs(lambda: "alice again", scope=ALICE)
         assert await asyncio.wait_for(run_efs(lambda: "bob", scope=BOB), timeout=0.5) == "bob"
+
+
+async def test_work_under_another_name_takes_no_slot_of_its_callers_share():
+    async with holding(db_session.settings.storage.efs_share, ALICE):
+        done = run_efs(lambda: "doc", scope=ALICE, share_as="doc:plan")
+        assert await asyncio.wait_for(done, timeout=0.5) == "doc"
+    async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
+        # On the desktop there are no shares, whatever the name.
+        with pytest.raises(FilesystemBusy) as refused:
+            await run_efs(lambda: "doc", scope=LOCAL_SCOPE, share_as="doc:plan")
+    assert refused.value.share is None
+
+
+async def test_work_under_one_name_shares_its_slots_whoever_calls():
+    async with holding(db_session.settings.storage.efs_share, ALICE, share_as="doc:plan"):
+        with pytest.raises(FilesystemBusy) as refused:
+            await run_efs(lambda: "doc", scope=BOB, share_as="doc:plan")
+    assert (refused.value.limiter, refused.value.share) == ("efs_share", "doc:plan")
 
 
 async def test_a_refusal_names_the_full_share_and_whose_it_is():
@@ -248,14 +273,17 @@ async def test_a_stop_during_the_work_waits_for_it_and_leaves_no_lock_behind(tmp
     assert not (folder / ".revisions" / ".lock").exists()
 
 
-async def test_a_stop_while_waiting_for_a_slot_leaves_at_once_and_the_work_never_runs():
+async def test_a_stop_while_waiting_for_a_slot_leaves_at_once_and_the_work_never_runs(monkeypatch):
+    # The stop, not the wait's own deadline, ends the wait.
+    monkeypatch.setattr(db_session.settings.database, "pool_timeout", HANG_SECONDS)
     ran = []
-    async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
+    async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE) as holders:
         waiting = asyncio.create_task(run_efs(lambda: ran.append("ran"), scope=LOCAL_SCOPE))
         await asyncio.sleep(0.1)
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(waiting, timeout=0.5)
+            await waiting
+        assert not any(holder.done() for holder in holders), "the stop waited for a slot"
     await asyncio.sleep(0.1)
     assert ran == []
 
@@ -309,41 +337,59 @@ async def test_a_database_unit_runs_beside_a_long_file_unit_on_sqlite():
     assert await upload == "uploaded"
 
 
-async def test_a_file_unit_waits_one_pool_timeout_in_all(one_connection_pool, file_units_take_unit_slots):
+async def _loop_turns() -> None:
+    """Let everything that is ready on the event loop run."""
+    for _ in range(100):
+        await asyncio.sleep(0)
+
+
+async def test_a_file_unit_waits_one_pool_timeout_in_all(
+    one_connection_pool, file_units_take_unit_slots, monkeypatch,
+):
     """A database unit on the file store's threads waits for its file store
     slot and then for a unit slot under one POOL_TIMEOUT, and it waits for the
     unit slot on the event loop. Without the unit slot its thread waited
     inside the pool for a connection, a second POOL_TIMEOUT after the file
-    store slot freed, and held that slot all the while."""
+    store slot freed, and held that slot all the while.
+
+    The test moves the event loop's clock itself, so a slow run can't use up
+    the wait."""
     budget = db_session.settings.database.pool_timeout
     loop = asyncio.get_running_loop()
+    asked_at = loop.time()
+    clock = SimpleNamespace(now=asked_at)
+    monkeypatch.setattr(loop, "time", lambda: clock.now)
     unit_slots = units._slots(one_connection_pool)
     ran = []
-
-    async def file_store_busy_for(seconds: float) -> None:
-        async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
-            await asyncio.sleep(seconds)
 
     held_elsewhere = one_connection_pool.connect()
     try:
         async with unit_slots:
-            busy = asyncio.create_task(file_store_busy_for(0.6 * budget))
-            await asyncio.sleep(0.1)
-            started = loop.time()
-            unit = asyncio.create_task(units.run_efs_unit(ran.append, scope=LOCAL_SCOPE))
-            await busy
-            await asyncio.sleep(0.2 * budget)
+            async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
+                unit = asyncio.create_task(units.run_efs_unit(ran.append, scope=LOCAL_SCOPE))
+                await _loop_turns()
+                waited_for_the_file_store = units._efs_slots().statistics().tasks_waiting == 1
+                clock.now = asked_at + 0.6 * budget
+            await _loop_turns()
+            waited_for_the_unit_slot = unit_slots.statistics().tasks_waiting == 1
             threads_while_waiting = units._threads().borrowed_tokens
-            with pytest.raises(DatabaseBusy):
-                await unit
-            elapsed = loop.time() - started
+            clock.now = asked_at + 0.95 * budget
+            await _loop_turns()
+            refused_early = unit.done()
+            clock.now = asked_at + 1.05 * budget
+            await _loop_turns()
+            refused_in_time = unit.done()
+            unit.cancel()
     finally:
         held_elsewhere.close()
+    outcome = (await asyncio.gather(unit, return_exceptions=True))[0]
 
-    assert 0.8 * budget <= elapsed <= 1.2 * budget, (
-        f"refused {elapsed:.2f}s after the call; POOL_TIMEOUT is {budget}s"
-    )
+    assert waited_for_the_file_store
     assert threads_while_waiting == 0, "a thread waited inside the pool"
+    assert waited_for_the_unit_slot
+    assert not refused_early, "refused before POOL_TIMEOUT had passed"
+    assert refused_in_time, "still waiting after POOL_TIMEOUT"
+    assert isinstance(outcome, DatabaseBusy)
     assert ran == []
 
 
