@@ -1,7 +1,6 @@
-"""Anton's `desktop` tool, the server's half (ENG-5836), behind ``voice_anton_desktop_tool``.
+"""Anton's `desktop` tool, the server's half (ENG-5836).
 
-A turn that asked for the computer (the floating widget's, or a voice call's
-hand-off, ``voice_anton_computer``) gets this tool instead of anton's own
+A turn that asked for the computer (the floating widget's) gets this tool instead of anton's own
 `computer` tool: one driver. Anton asks; the voice call on the desktop app
 answers, with its own queue, store and rules:
 
@@ -53,7 +52,6 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.runtime_credential import LocalComputerBridge, get_computer_bridge
 
 logger = logging.getLogger(__name__)
@@ -86,10 +84,6 @@ class BadRequest(ValueError):
     """A tool input this tool can't send."""
 
 
-def enabled() -> bool:
-    return bool(get_app_settings().voice_anton_desktop_tool)
-
-
 #: The key an app sets true in its bridge hand-over's permissions when it answers Anton's desktop tool
 #: (/voice/anton): a permissions key, since every server takes any there and a new field would be refused by an older one.
 BRIDGE_FEATURE = "voice_anton"
@@ -109,25 +103,20 @@ MESSAGES = {
     "computer_off": "Computer control is off.",
     "stopped": "Stopped by the person.",
     "moved_on": "The voice call moved on (a new epoch).",
-    "v2_off": "Voice computer control v2 is off.",
 }
 #: Why the computer can't run (cowork.services.computer.unavailable_reason), as this tool's codes.
 _UNAVAILABLE = {"not_desktop": "no_desktop", "not_registered": "no_desktop"}
 
 
-def unavailable(user_settings: Any, op: str = "") -> tuple[str, str] | None:
+def unavailable(user_settings: Any) -> tuple[str, str] | None:
     """The error code and message when the desktop can't take a request now,
     by the local checks only (the organization's switch and ZDR were read
     when the tool was offered): ``no_desktop`` off the desktop or with no
     bridge registered, ``computer_off`` with computer control off or a
-    platform it can't drive, and for ``do`` with voice v2 off (the client runs
-    do only through v2's queue; look, tell, show and history don't need it).
-    None when it can."""
+    platform it can't drive. None when it can."""
     from cowork.services.computer import unavailable_reason
 
     reason = unavailable_reason(user_settings, agent=False)
-    if reason is None and op == "do" and not get_app_settings().voice_v2_enabled:
-        return "computer_off", MESSAGES["v2_off"]
     if reason is None:
         return None
     code = _UNAVAILABLE.get(reason, "computer_off")
@@ -440,6 +429,6 @@ def stop(
 
 
 __all__ = [
-    "ACTING", "BadRequest", "ERROR_CODES", "OPS", "TOOL_NAME", "build_request", "current_epoch", "enabled",
+    "ACTING", "BadRequest", "ERROR_CODES", "OPS", "TOOL_NAME", "build_request", "current_epoch",
     "error", "group_id", "normalize_reply", "owner_of", "pending_ids", "post_to_bridge", "reset", "send", "stop", "unavailable",
 ]
