@@ -420,3 +420,95 @@ def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
         assert seen["drawn"] == [True, True], browser
         assert not seen["forged"], browser
         assert seen["dark"] and seen["backgrounds"] == [True, True], (browser, seen)
+
+
+# Sources drawn in one page, in light and then in dark; the check answers with
+# each picture's SVG and every request that left the page.
+_COLOUR_CHECK = r"""
+const fs = require('fs');
+const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
+const [page_file, csp] = process.argv.slice(1);
+(async () => {
+  const out = {};
+  for (const name of ['chromium', 'firefox']) {
+    const browser = await pw[name].launch();
+    const page = await browser.newPage();
+    const outside = [];
+    await page.route('https://outside.test/**', (r) => { outside.push(r.request().url()); return r.abort(); });
+    await page.route('https://doc.test/**', (r) => r.fulfill({
+      headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp }, body: fs.readFileSync(page_file) }));
+    out[name] = { outside };
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.goto('https://doc.test/doc.html');
+      await page.waitForFunction(() => document.querySelectorAll('figure.diagram img').length > 0
+        && !document.querySelector('iframe.diagram-frame'), null, { timeout: 30000 });
+      out[name][scheme] = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('figure.diagram')].map((f) => {
+        const img = f.querySelector('img');
+        return [f.id.slice(4), img && decodeURIComponent(img.src.slice(img.src.indexOf(',') + 1))];
+      })));
+    }
+    await browser.close();
+  }
+  console.log(JSON.stringify(out));
+})();
+"""
+# One source for each form the skill teaches.
+_NAMED = {
+    "flow": "flowchart LR\n  A[Paid]:::green --> B[Ship]",
+    "subgraph": "flowchart LR\n  subgraph sg[Team]\n    A --> B\n  end\n  class sg green",
+    "er": "erDiagram\n  ORDER:::green ||--o{ ITEM : has",
+    "requirement": "requirementDiagram\n  requirement r1:::green {\n    id: 1\n    text: Fast\n  }",
+    "class": "classDiagram\n  class A:::green\n  A <|-- B",
+    "state": 'stateDiagram-v2\n  state "In review" as A\n  [*] --> A\n  class A green',
+    "block": "block-beta\n  A B\n  class A green",
+}
+_PIE = 'pie showData\n  "Tea" : 40\n  "Coffee" : 35\n  "Water" : 25'
+
+
+def _front_matter(variables: str, body: str) -> str:
+    return f"---\nconfig:\n  themeVariables:\n    {variables}\n---\n{body}"
+
+
+_COLOURED = {
+    **_NAMED,
+    "pie": _PIE,
+    "pie_own": _front_matter('pie1: "#2F6BFF"\n    pie2: "#FF8A3D"', _PIE),
+    "xychart_own": _front_matter('xyChart:\n      plotColorPalette: "#2F6BFF, #FF8A3D"',
+                                 "xychart-beta\n  x-axis [a, b]\n  bar [3, 5]\n  line [2, 4]"),
+    "mindmap_own": _front_matter('git0: "#2F6BFF"\n    cScale1: "#FF8A3D"', "mindmap\n  root((Plan))\n    A\n    B"),
+    "exact": "flowchart LR\n  A:::red --> B\n  style A fill:#BFE8CC,stroke:#1C6236,color:#0F3A1F",
+    "own_class": "flowchart LR\n  A:::green --> B\n  classDef green fill:#2F6BFF",
+    # Mermaid's filter lets an address through below the top level.
+    "address": _front_matter('xyChart:\n      backgroundColor: "url(https://outside.test/a)"',
+                             "xychart-beta\n  x-axis [a]\n  bar [3]"),
+    # Mermaid would loop up to this number: a frozen tab.
+    "runaway": _front_matter("THEME_COLOR_LIMIT: 1000000", "gitGraph\n  commit"),
+}
+
+
+def test_colours_are_drawn_in_light_and_dark(tmp_path):
+    """Opt-in, as the check above."""
+    module = os.environ.get("COWORK_TEST_PLAYWRIGHT")
+    node = shutil.which("node")
+    if not module or not node:
+        pytest.skip("COWORK_TEST_PLAYWRIGHT is not set")
+    page = tmp_path / "doc.html"
+    page.write_text(doc_html(_doc([_diagram(source, id_=f"b_{name}") for name, source in _COLOURED.items()])))
+    done = subprocess.run([node, "-e", _COLOUR_CHECK, str(page), _PUBLISHED_CSP], capture_output=True, text=True, timeout=180,
+                          check=True, env={**os.environ, "NODE_PATH": str(Path(module).parent)})
+    for browser, seen in json.loads(done.stdout).items():
+        assert seen["outside"] == [], browser
+        for scheme in ("light", "dark"):
+            drawn = {name.removeprefix("b_"): (svg or "").lower() for name, svg in seen[scheme].items()}
+            assert all(drawn.values()), (browser, scheme, [n for n, svg in drawn.items() if not svg])
+            fill, ink = _CONTRACT["tones"][scheme]["green"]
+            for name in _NAMED:
+                assert fill in drawn[name] and ink in drawn[name], (browser, scheme, name)
+            slices = re.findall(r'<path[^>]*?fill="([^"]+)"[^>]*?class="piecircle"', drawn["pie"])
+            assert len(set(slices)) == 3, (browser, scheme, slices)
+            for name in ("pie_own", "xychart_own", "mindmap_own"):
+                assert "#2f6bff" in drawn[name] and "#ff8a3d" in drawn[name], (browser, scheme, name)
+            assert "#bfe8cc" in drawn["exact"], (browser, scheme)
+            assert "#2f6bff" in drawn["own_class"] and fill not in drawn["own_class"], (browser, scheme)
+            assert len(drawn["runaway"]) < 100_000, (browser, scheme)
