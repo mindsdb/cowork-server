@@ -12,6 +12,8 @@ import sys
 
 import httpx
 import pytest
+from anton.cloud_turn.contract import _parse_custom_mcp_block
+from anton.cloud_turn.custom_mcp import build_custom_mcp_tools
 from anton.core.datasources.data_vault import LocalDataVault
 from anton.core.mcp import wiring
 from anton.core.mcp.client import McpSession
@@ -300,11 +302,12 @@ def _org_app(*, signed_in: bool) -> FastAPI:
 
 
 class _Auth:
-    """The auth service, faked at HTTP: a member's connections and tokens."""
+    """The auth service, faked at HTTP: a member's connections, tokens and custom servers."""
 
     def __init__(self) -> None:
         self.connections: list[dict] = []
         self.tokens: dict[tuple[str, str], httpx.Response | Exception] = {}
+        self.custom = httpx.Response(200, json={"items": []})
         self.catalogue_status = 200
         self.requests: list[httpx.Request] = []
 
@@ -326,6 +329,8 @@ class _Auth:
             return httpx.Response(self.catalogue_status, json={
                 "items": [{"id": c["engine"], "connections": [c]} for c in self.connections],
             })
+        if path == "/v1/custom-mcp/connections":
+            return self.custom
         engine = path.removeprefix("/v1/oauth/").removesuffix("/token")
         answer = self.tokens[(engine, json.loads(request.content)["name"])]
         if isinstance(answer, Exception):
@@ -444,6 +449,104 @@ def test_org_mode_passes_on_auths_refusal_of_the_list(auth, server):
     auth.catalogue_status = 401
 
     assert _ask_org().status_code == 401
+
+
+def _definition(name: str, description: str = "Reads things.") -> str:
+    """One definition as auth stores it: compact JSON with sorted keys."""
+    schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+    return json.dumps(
+        {"name": name, "description": description, "input_schema": schema},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    )
+
+
+def _custom_item(number: int, definitions: list[str] | None) -> dict:
+    """One server as auth's member list answers it; ``None`` is an auth without the parameter."""
+    item = {
+        "id": number, "name": f"cm-{number:032x}", "label": "My server", "server_url": "https://mcp.example/***",
+        "status": "active", "tools_revision": 1, "tools_on": len(definitions or []),
+    }
+    return item if definitions is None else {**item, "definitions": definitions}
+
+
+@pytest.fixture
+def custom(auth, monkeypatch):
+    monkeypatch.setenv("COWORK_TURN_CUSTOM_MCP_ENABLED", "true")
+    return auth
+
+
+def test_org_mode_lists_a_custom_server_as_a_cloud_turn_registers_it(custom, server):
+    texts = [_definition("read", "Café."), _definition("find", "x" * (TOOL_CONTEXT_DESCRIPTION_CHARS + 1))]
+    custom.custom = httpx.Response(200, json={"items": [_custom_item(1, texts), _custom_item(2, [])]})
+    name = _custom_item(1, [])["name"]
+    block = _parse_custom_mcp_block({
+        "protocol_version": 1,
+        "connections": [
+            {"connection_id": 1, "name": name, "label": "My server", "credential_version": 4, "tools": texts},
+        ],
+    }, "conversation")
+    registry = ToolRegistry()
+    for tool in build_custom_mcp_tools(
+        block, gateway_base_url="https://gateway.test/v1", turn_key="key", correlation_id="turn",
+    ):
+        registry.register_tool(tool)
+    turn = registry.dump()
+
+    rows = _rows(_ask_org())
+
+    row = rows[("custom_mcp", name)]
+    assert [(t["name"], t["est_tokens"]) for t in row["tools"]] == [(d["name"], _estimate(d)) for d in turn]
+    assert len(turn) == 2
+    assert row["est_tokens"] == sum(_estimate(d) for d in turn)
+    assert {t["description"] for t in row["tools"]} == {"Café.", "x" * TOOL_CONTEXT_DESCRIPTION_CHARS + "…"}
+    empty = rows[("custom_mcp", _custom_item(2, [])["name"])]
+    assert (empty["tools"], empty["est_tokens"], empty["error"]) == ([], 0, None)
+
+
+@pytest.mark.parametrize("count", [1, 25])
+def test_org_mode_reads_every_custom_server_in_one_call(custom, server, count):
+    items = [_custom_item(number, [_definition("read")]) for number in range(1, count + 1)]
+    custom.custom = httpx.Response(200, json={"items": items})
+
+    rows = _rows(_ask_org([_off("custom_mcp", items[0]["name"])]))
+
+    assert set(rows) == {("custom_mcp", item["name"]) for item in items[1:]}
+    asked = [r for r in custom.requests if "custom-mcp" in r.url.path]
+    assert [str(r.url) for r in asked] == ["http://auth.test/v1/custom-mcp/connections?definitions=true"]
+    assert asked[0].headers["authorization"] == MEMBER["Authorization"]
+
+
+@pytest.mark.parametrize("answer", [
+    httpx.Response(404, json={"error": "not_found", "detail": "Not found."}),
+    httpx.Response(429, json={"detail": "Request was throttled."}),
+    httpx.Response(200, json={"items": [_custom_item(1, None)]}),
+    httpx.Response(200, json={"items": [_custom_item(1, ["{"])]}),
+    httpx.Response(200, json={"items": [_custom_item(1, ["[]"])]}),
+    httpx.Response(200, json={}),
+], ids=["switched_off", "rate_limited", "older_auth", "not_json", "not_a_definition", "no_list"])
+def test_org_mode_a_failed_custom_listing_leaves_the_apps_sized(custom, server, answer):
+    custom.add("hubspot", "team")
+    custom.custom = answer
+
+    rows = _rows(_ask_org())
+
+    assert set(rows) == {("hubspot", "team")}
+    assert _tool_names(rows[("hubspot", "team")]) == {"hubspot__search", "hubspot__add"}
+
+
+def test_org_mode_an_anton_without_the_custom_builder_leaves_the_apps_sized(custom, server, monkeypatch):
+    custom.add("hubspot", "team")
+    custom.custom = httpx.Response(200, json={"items": [_custom_item(1, [_definition("read")])]})
+    monkeypatch.setitem(sys.modules, "anton.cloud_turn.custom_mcp", None)
+
+    assert set(_rows(_ask_org())) == {("hubspot", "team")}
+
+
+def test_org_mode_asks_for_no_custom_server_while_the_setting_is_off(auth, server):
+    auth.custom = httpx.Response(200, json={"items": [_custom_item(1, [_definition("read")])]})
+
+    assert _rows(_ask_org()) == {}
+    assert auth.paths("/custom-mcp/connections") == []
 
 
 def test_org_mode_refuses_a_caller_who_is_not_signed_in(org_mode, server):

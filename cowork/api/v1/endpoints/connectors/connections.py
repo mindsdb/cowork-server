@@ -191,7 +191,8 @@ async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep, req
     Input: the chat's turned-off connections (at most
     MAX_TOOL_CONTEXT_DISABLED). Output: one entry per MCP connection, in turn
     order, with tool names as the turn registers them. Opens and closes one
-    MCP session per connection. An anton without the helper answers an empty list.
+    MCP session per connection, except for org mode's custom servers, whose
+    tools auth holds. An anton without the helper answers an empty list.
     """
     describe = _anton_tool_context()
     if describe is None:
