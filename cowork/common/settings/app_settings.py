@@ -1082,6 +1082,33 @@ class TurnQueueSettings(Settings):
             "direct model can still delegate. See scripts/eval_jev_route before raising it."
         ),
     )  # COWORK_TURN_JEV_ROUTE_MIN_P_DIRECT
+    fast_search_enabled: bool = Field(
+        default=True,
+        description=(
+            "Search the web once on MindsHub ('/v1/search') for a turn Jev routes with a web search, "
+            "and write the direct answer from those results instead of the model's own web search "
+            "tool round; an agent turn gets them as context (cowork.handlers.fast_search). A kill "
+            "switch, on by default: an inference without the endpoint, any failure, or no results "
+            "in time leaves the turn as it was before. Off: no search is made."
+        ),
+    )  # COWORK_TURN_FAST_SEARCH_ENABLED
+    speculative_search_enabled: bool = Field(
+        default=True,
+        description=(
+            "Start that search at the same time as Jev's decision, for a short message, rather than "
+            "after Jev says the reply needs the web. Results Jev says aren't needed are dropped, "
+            "so a dropped search costs one search call. Needs fast_search_enabled."
+        ),
+    )  # COWORK_TURN_SPECULATIVE_SEARCH_ENABLED
+    fast_search_timeout_seconds: float = Field(
+        default=1.5,
+        gt=0,
+        le=10,
+        description=(
+            "How long a turn waits for the search, counted from its start. Past it the turn runs "
+            "without the results, as it did before the search existed."
+        ),
+    )  # COWORK_TURN_FAST_SEARCH_TIMEOUT_SECONDS
     addon_routing_enabled: bool = Field(
         default=True,
         description=(

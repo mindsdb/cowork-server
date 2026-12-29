@@ -1498,6 +1498,37 @@ def _offered_effort(model: str, effort: str | None, *, org_id: str | None,
     return None
 
 
+#: Reasoning efforts from least to most, for picking a model's lowest.
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def lowest_offered_effort(model: str, user_settings, *, org_id: str | None, user_id: str | None,
+                          current: str | None) -> str | None:
+    """The least reasoning effort ``model`` advertises on MindsHub, for a call
+    that must start fast (the grounded direct answer): None for a router
+    (``auto``) or a model that takes no effort, and ``current`` when the
+    listing doesn't know the model, as ``_offered_effort`` keeps a pick it
+    can't check. The listing is the org member's with ``org_id`` and
+    ``user_id``, else the desktop's (``router_model_ids`` reads the same)."""
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str
+    from cowork.services.providers import cached_minds_models
+
+    if model in router_model_ids(user_settings, org_id=org_id, user_id=user_id):
+        return None
+    if org_id and user_id:
+        listing = cached_org_model_catalog(org_id=org_id, user_id=user_id)
+    else:
+        key = inference_api_key_str(user_settings, Provider.MINDS_CLOUD)
+        listing = cached_minds_models(user_settings.minds_url, api_key=key) if key else None
+    offered = advertised_levels(model, listing)
+    if offered is None:
+        return current
+    if not offered:
+        return None
+    known = [level for level in offered if level in _EFFORT_ORDER]
+    return min(known, key=_EFFORT_ORDER.index) if known else offered[0]
+
+
 #: A scope that takes longer than this is logged: every web turn waits on it.
 _SLOW_SCOPE_MS = 1000
 

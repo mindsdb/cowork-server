@@ -122,6 +122,6 @@ async def test_a_computer_turn_always_goes_to_the_agent(monkeypatch):
 def test_the_gate_finds_a_computer_turn_ineligible():
     from cowork.handlers.response_routing import ineligible_reason
 
-    shape = {"has_non_text_input": False, "has_attachments": False, "has_disabled_connections": False}
+    shape = {"has_non_text_input": False, "has_attachments": False}
     assert ineligible_reason(**shape) is None
     assert ineligible_reason(**shape, is_computer=True) == "computer_control"

@@ -1681,10 +1681,10 @@ def test_ineligible_reason_puts_a_side_first():
     from cowork.handlers.response_routing import ineligible_reason
 
     assert ineligible_reason(
-        has_non_text_input=True, has_attachments=True, has_disabled_connections=True, is_comparison_side=True
+        has_non_text_input=True, has_attachments=True, is_comparison_side=True
     ) == "comparison_side"
     assert ineligible_reason(
-        has_non_text_input=False, has_attachments=False, has_disabled_connections=False
+        has_non_text_input=False, has_attachments=False
     ) is None
 
 

@@ -197,30 +197,71 @@ def stage_project_instructions(
 _OS_FILES = frozenset({"desktop.ini", "thumbs.db", "icon\r"})
 
 
-def project_holds_files(project_path: str | Path) -> bool:
-    """Whether a project folder holds anything the user or the agent put
-    there: a file, or a folder with something in it, other than hidden ones
-    (``.anton``), the server's own folders and OS files. Stops at the first.
-    A missing folder holds none."""
+def project_file_names(project_path: str | Path, *, limit: int = 30) -> list[str]:
+    """Up to ``limit`` names of what the user or the agent put in a project
+    folder, as paths relative to it: its files first, then those one folder
+    down, skipping hidden entries (``.anton``), the server's own folders and
+    OS files. A missing folder holds none. Bounded, since every routed turn
+    in the project reads it (`response_routing.context_note`)."""
     from cowork.services.artifact_roots import SERVER_PROJECT_FOLDERS
 
+    def kept(entry: os.DirEntry) -> bool:
+        name = entry.name.casefold()
+        return not (name.startswith(".") or name in SERVER_PROJECT_FOLDERS or name in _OS_FILES)
+
+    names: list[str] = []
+    folders: list[os.DirEntry] = []
     try:
         with os.scandir(project_path) as entries:
-            for entry in entries:
-                name = entry.name.casefold()
-                if name.startswith(".") or name in SERVER_PROJECT_FOLDERS or name in _OS_FILES:
-                    continue
-                if not entry.is_dir(follow_symlinks=False):
-                    return True
-                try:
-                    with os.scandir(entry.path) as inner:
-                        if next(inner, None) is not None:
-                            return True
-                except FileNotFoundError:
-                    continue
+            for entry in sorted((e for e in entries if kept(e)), key=lambda e: e.name.casefold()):
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(entry)
+                elif len(names) < limit:
+                    names.append(entry.name)
     except FileNotFoundError:
-        return False
-    return False
+        return []
+    for folder in folders:
+        if len(names) >= limit:
+            break
+        try:
+            with os.scandir(folder.path) as inner:
+                children = sorted((e for e in inner if kept(e)), key=lambda e: e.name.casefold())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for child in children:
+            if len(names) >= limit:
+                break
+            names.append(f"{folder.name}/{child.name}" + ("/" if child.is_dir(follow_symlinks=False) else ""))
+    return names
+
+
+#: How much of the project's instructions file is read for its first line.
+_INSTRUCTIONS_HEAD_BYTES = 4096
+
+
+def project_instructions_line(project_path: str | Path) -> str:
+    """The first non-empty line of the project's instructions
+    (``.anton/anton.md``), or "" when it has none. Read without following a
+    link, and only its head."""
+    path = Path(project_path) / ".anton" / "anton.md"
+    try:
+        # Non-blocking, so a FIFO planted under the name can't stall the read.
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        head = os.read(fd, _INSTRUCTIONS_HEAD_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    for line in head.splitlines():
+        line = line.strip().lstrip("#").strip()
+        if line:
+            return line
+    return ""
 
 
 def attachment_purpose(session_id: str) -> str:

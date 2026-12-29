@@ -143,7 +143,7 @@ async def endpoint(monkeypatch, openai_compatible_api, router_wire_budget):
 async def _route(binding):
     return await routing.decide_route(
         binding=binding, history=HISTORY, has_non_text_input=False,
-        has_attachments=False, has_disabled_connections=False,
+        has_attachments=False,
     )
 
 

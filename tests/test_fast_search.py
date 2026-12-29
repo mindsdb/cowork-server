@@ -1,0 +1,984 @@
+"""The turn's web search on MindsHub (ENG-6076): the /v1/search client, the
+search made beside Jev's decision and what the turn does with its results (the
+grounded direct answer, the agent's context block, the saved tool rows and the
+``response.web_sources`` event)."""
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from cowork.common.settings.user_settings import Provider
+from cowork.handlers import direct_answer, fast_search, jev_route
+from cowork.handlers.response_routing import (
+    DELEGATED_AGENTIC,
+    DIRECT_CONTEXT,
+    RouteDecision,
+    RouterBinding,
+    _condense_content,
+    _text_history,
+)
+from cowork.handlers.responses import (
+    ResponsesHandler,
+    _pod_input_text,
+    _typed_text,
+    _web_lead_events,
+    _web_rows,
+    _with_web_results,
+)
+
+_TARGET = fast_search.SearchTarget(base_url="https://inference.example/v1", api_key="turn-key")
+
+_BODY = {
+    "object": "search.results",
+    "model": "search",
+    "query": "when was the airplane invented",
+    "mode": "fast",
+    "results": [
+        {
+            "title": "The Wright Brothers",
+            "url": "https://www.airandspace.si.edu/wright",
+            "snippet": "On December 17, 1903, Wilbur and Orville Wright made four brief flights at Kitty Hawk.",
+            "text": "The Wright brothers flew first. More text follows here.",
+            "published_date": None,
+            "score": 0.9,
+        },
+        {
+            "title": "First flight",
+            "url": "https://nasa.gov/first-flight",
+            "snippet": "",
+            "text": "The first powered, sustained and controlled airplane flight. Second sentence.",
+            "published_date": "2023-05-01",
+            "score": None,
+        },
+        # Not a web page: dropped.
+        {"title": "x", "url": "javascript:alert(1)", "snippet": "", "text": ""},
+    ],
+    "search_ms": 240,
+    "usage": {"search_query_count": 1},
+}
+
+
+def _found(**overrides) -> fast_search.WebSearch:
+    results = (
+        fast_search.SearchResult(
+            title="The Wright Brothers", url="https://www.airandspace.si.edu/wright",
+            snippet="On December 17, 1903, Wilbur and Orville Wright made four brief flights.",
+        ),
+        fast_search.SearchResult(title="First flight", url="https://nasa.gov/first-flight", text="First powered flight."),
+    )
+    return fast_search.WebSearch(
+        query=overrides.get("query", "when was the airplane invented"), mode="fast",
+        results=overrides.get("results", results), search_ms=240, searched_at="2026-12-29T10:00:00+00:00",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_endpoint_state(monkeypatch):
+    monkeypatch.setattr(fast_search, "_missing_until", {})
+
+
+def _serve(monkeypatch, handler):
+    """Point the shared decisions client at `handler`, recording the requests."""
+    seen: list[httpx.Request] = []
+
+    async def transport_handler(request: httpx.Request):
+        seen.append(request)
+        result = handler(request)
+        if asyncio.iscoroutine(result):
+            result = await result
+        return result
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(transport_handler))
+    monkeypatch.setattr(jev_route, "_http_client", lambda: client)
+    return seen
+
+
+# ── the /v1/search client ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_search_posts_the_contract_request_and_parses_the_results(monkeypatch):
+    seen = _serve(monkeypatch, lambda _request: httpx.Response(200, json=_BODY))
+
+    found = await fast_search.search(_TARGET, query="when was the airplane invented", mode="fast", timeout_seconds=1.5)
+
+    (request,) = seen
+    assert str(request.url) == "https://inference.example/v1/search"
+    assert request.headers["Authorization"] == "Bearer turn-key"
+    assert json.loads(request.content) == {
+        "query": "when was the airplane invented", "num_results": 5, "mode": "fast", "text_chars": 1500,
+    }
+    assert found.search_ms == 240
+    assert [r.url for r in found.results] == ["https://www.airandspace.si.edu/wright", "https://nasa.gov/first-flight"]
+    assert found.results[1].published_date == "2023-05-01"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401, 402, 429, 500, 503])
+async def test_search_refused_or_failing_gives_none(monkeypatch, status):
+    _serve(monkeypatch, lambda _request: httpx.Response(status, json={"error": {"type": "search_unavailable"}}))
+
+    assert await fast_search.search(_TARGET, query="q", mode="fast", timeout_seconds=1.5) is None
+
+
+@pytest.mark.asyncio
+async def test_search_on_an_inference_without_the_endpoint_is_not_asked_again(monkeypatch):
+    """Self-hosted and older inference: one 404, then no call per turn."""
+    seen = _serve(monkeypatch, lambda _request: httpx.Response(404, json={"detail": "Not Found"}))
+
+    assert await fast_search.search(_TARGET, query="q", mode="fast", timeout_seconds=1.5) is None
+    assert await fast_search.search(_TARGET, query="q", mode="fast", timeout_seconds=1.5) is None
+
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_search_that_runs_past_its_budget_gives_none(monkeypatch):
+    async def slow(_request):
+        await asyncio.sleep(5)
+        return httpx.Response(200, json=_BODY)
+
+    _serve(monkeypatch, slow)
+
+    started = asyncio.get_running_loop().time()
+    assert await fast_search.search(_TARGET, query="q", mode="fast", timeout_seconds=0.05) is None
+    assert asyncio.get_running_loop().time() - started < 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"results": []}, {"nope": 1}, ["not", "a", "dict"]])
+async def test_search_with_nothing_usable_gives_none(monkeypatch, body):
+    _serve(monkeypatch, lambda _request: httpx.Response(200, json=body))
+
+    assert await fast_search.search(_TARGET, query="q", mode="fast", timeout_seconds=1.5) is None
+
+
+@pytest.mark.asyncio
+async def test_search_transport_failure_gives_none(monkeypatch):
+    def broken(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    _serve(monkeypatch, broken)
+
+    assert await fast_search.search(_TARGET, query="q", mode="fast", timeout_seconds=1.5) is None
+
+
+@pytest.mark.parametrize(
+    ("query", "mode"),
+    [
+        ("when was the airplane invented", "fast"),
+        ("what's the weather in San Francisco today?", "fresh"),
+        ("latest news on EU AI regulation", "fresh"),
+        ("who won the game last night", "fresh"),
+        ("explain a p-value", "fast"),
+    ],
+)
+def test_recency_words_pick_the_fresh_mode(query, mode):
+    assert fast_search.mode_for(query) == mode
+
+
+def test_a_long_message_is_not_searched():
+    assert fast_search.search_query("  when was the\nairplane invented ") == "when was the airplane invented"
+    assert fast_search.search_query("x" * 301) is None
+    assert fast_search.search_query("   ") is None
+
+
+@pytest.mark.asyncio
+async def test_pending_search_waits_no_longer_than_its_budget():
+    cancelled = asyncio.Event()
+
+    async def never():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    pending = fast_search.PendingSearch(never, query="q", mode="fast", speculative=True, budget_seconds=0.05)
+
+    assert await pending.result() is None
+    await asyncio.wait_for(cancelled.wait(), 1)
+
+
+# ── the search beside Jev: when it starts, and when it is kept ─────────────
+
+
+def _search_handler(monkeypatch, *, started: list, text="when was the airplane invented"):
+    async def fake_search(target, *, query, mode, timeout_seconds):
+        started.append((target, query, mode, timeout_seconds))
+        return _found(query=query)
+
+    monkeypatch.setattr(fast_search, "search", fake_search)
+    handler = ResponsesHandler()
+    handler._search_target = _TARGET
+    handler._search_text = text
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_a_speculative_search_starts_on_an_eligible_turn(monkeypatch):
+    started = []
+    handler = _search_handler(monkeypatch, started=started)
+
+    handler._start_search(speculative=True)
+    found = await handler.pending_search.result()
+
+    assert started == [(_TARGET, "when was the airplane invented", "fast", 1.5)]
+    assert found.results[0].title == "The Wright Brothers"
+    assert handler.pending_search.speculative is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env", "text", "target", "speculative"),
+    [
+        ({"COWORK_TURN_FAST_SEARCH_ENABLED": "false"}, "when was the airplane invented", True, False),
+        ({"COWORK_TURN_SPECULATIVE_SEARCH_ENABLED": "false"}, "when was the airplane invented", True, True),
+        # Internet research off, and the web search switch, as the agent's turns honor them.
+        ({"ANTON_INTERNET_RESEARCH_ENABLED": "false"}, "when was the airplane invented", True, False),
+        ({"ANTON_WEB_SEARCH_ENABLED": "off"}, "when was the airplane invented", True, False),
+        # A long message is a task, not one search.
+        ({}, "x" * 301, True, False),
+        # Not a turn Jev decides on MindsHub (the organization's own model, the LLM gate).
+        ({}, "when was the airplane invented", False, False),
+    ],
+)
+async def test_no_search_starts_when_the_turn_may_not_search(monkeypatch, env, text, target, speculative):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    started = []
+    handler = _search_handler(monkeypatch, started=started, text=text)
+    if not target:
+        handler._search_target = None
+
+    handler._start_search(speculative=speculative)
+
+    assert handler.pending_search is None
+    assert started == []
+
+
+@pytest.mark.asyncio
+async def test_with_speculation_off_the_search_starts_once_jev_says_the_web_is_needed(monkeypatch):
+    monkeypatch.setenv("COWORK_TURN_SPECULATIVE_SEARCH_ENABLED", "false")
+    started = []
+    handler = _search_handler(monkeypatch, started=started)
+
+    handler._start_search(speculative=True)
+    assert handler.pending_search is None
+    fields = handler._keep_search_for(RouteDecision(
+        route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", needs_search=True,
+    ))
+
+    assert handler.pending_search is not None and handler.pending_search.speculative is False
+    assert fields["search_mode"] == "fast" and fields["speculative_search"] is None
+    await handler.pending_search.result()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision",
+    [
+        # Jev says no web: the results are dropped, whatever the route.
+        RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", needs_search=False),
+        RouteDecision(route=DELEGATED_AGENTIC, reason="jev_needs_agent", provider="jev", needs_search=False),
+        # Jev failed, a code check or the LLM gate decided.
+        RouteDecision(route=DELEGATED_AGENTIC, reason="jev_timeout", provider="jev", fallback=True),
+        RouteDecision(route=DELEGATED_AGENTIC, reason="write_or_approval_request"),
+        RouteDecision(route=DIRECT_CONTEXT, reason="router_direct_response", provider="minds_cloud", text="Hi"),
+    ],
+)
+async def test_a_speculative_search_jev_does_not_need_is_dropped(monkeypatch, decision):
+    started = []
+    handler = _search_handler(monkeypatch, started=started)
+    handler._start_search(speculative=True)
+    pending = handler.pending_search
+
+    fields = handler._keep_search_for(decision)
+    await asyncio.sleep(0)
+
+    assert handler.pending_search is None
+    assert pending.result_now() is None
+    assert fields == {"search_mode": "fast", "speculative_search": "dropped"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["jev_direct", "jev_needs_agent"])
+async def test_a_search_jev_needs_is_kept_for_the_turn(monkeypatch, reason):
+    started = []
+    handler = _search_handler(monkeypatch, started=started)
+    handler._start_search(speculative=True)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    fields = handler._keep_search_for(RouteDecision(
+        route=DIRECT_CONTEXT if reason == "jev_direct" else DELEGATED_AGENTIC, reason=reason, provider="jev",
+        needs_search=True,
+    ))
+
+    assert handler.pending_search is not None
+    assert fields == {"search_mode": "fast", "speculative_search": "used", "search_ms": 240}
+
+
+@pytest.mark.asyncio
+async def test_jev_asks_with_the_context_note_while_the_search_runs(monkeypatch):
+    """The search starts when Jev is asked (the code checks have passed), not
+    after its answer; Jev reads the context note in its state."""
+    from cowork.handlers import responses
+
+    started = []
+    handler = _search_handler(monkeypatch, started=started)
+    payloads = []
+
+    async def post(target, payload, *, timeout_seconds):
+        # The search is already running when the decision is posted.
+        payloads.append((payload, list(started) or handler.pending_search is not None))
+        return {"answers": {"route": {"choice": "answer_directly", "probabilities": {"answer_directly": 0.9}},
+                            "search": {"choice": "search_web", "probabilities": {"search_web": 0.8}}}}
+
+    monkeypatch.setattr(jev_route, "_post_decision", post)
+    settings = SimpleNamespace(
+        resolved_planning_provider=Provider.MINDS_CLOUD, jev_decisions_enabled=True,
+        decision_model_api_key=None, decision_model_url="", decision_model="", minds_url="",
+    )
+    monkeypatch.setattr(responses, "inference_api_key_str", lambda *_a: "stored-key")
+    ask = handler._jev_gate(None, settings)
+
+    async def note():
+        return "Files in the current project: q3_pipeline.csv"
+
+    handler._jev_note_task = asyncio.create_task(note())
+    result = await ask([{"role": "user", "content": "when was the airplane invented"}])
+
+    assert result.direct and result.needs_search
+    ((payload, searching),) = payloads
+    assert searching
+    assert payload["state"]["context"] == "Files in the current project: q3_pipeline.csv"
+    assert payload["state"]["latest_user_message"] == "when was the airplane invented"
+    assert handler._search_target.api_key == "stored-key"
+    await handler.pending_search.result()
+
+
+# ── settling the search: the events, in their order ────────────────────────
+
+
+class _Buffer:
+    def __init__(self):
+        self.frames: list[str] = []
+        self.status = None
+
+    @property
+    def is_closed(self):
+        return self.status is not None
+
+    async def append(self, _kind, data):
+        self.frames.append(data["sse"])
+
+    async def close(self, status):
+        self.status = self.status or status
+
+
+def _names(buffer):
+    return [frame.split("\n", 1)[0].removeprefix("event: ") for frame in buffer.frames]
+
+
+def _payload(frame):
+    return json.loads(frame.split("data: ", 1)[1].strip())
+
+
+@pytest.mark.asyncio
+async def test_settling_a_running_search_shows_the_step_then_the_sources():
+    release = asyncio.Event()
+
+    async def run():
+        await release.wait()
+        return _found()
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0)
+    buffer = _Buffer()
+    settle = asyncio.create_task(ResponsesHandler()._settle_search(
+        pending, citations=True, route="direct", buffer=buffer,
+    ))
+    await asyncio.sleep(0.01)
+    assert _names(buffer) == ["response.in_progress"]
+    step = _payload(buffer.frames[0])
+    assert (step["thought_role"], step["phase"], step["content"]) == ("thought.progress", "web_search", "Searching the web")
+    release.set()
+    web = await settle
+
+    assert _names(buffer) == ["response.in_progress", "response.web_sources"]
+    event = _payload(buffer.frames[1])
+    assert event["route"] == "direct" and event["search_ms"] == 240
+    assert event["sources"][0] == {
+        "n": 1, "url": "https://www.airandspace.si.edu/wright", "site": "airandspace.si.edu",
+        "title": "The Wright Brothers",
+        "quote": "On December 17, 1903, Wilbur and Orville Wright made four brief flights.",
+        "published_date": None,
+    }
+    # No snippet: the quote is the page text's first sentence.
+    assert event["sources"][1]["quote"] == "First powered flight."
+    assert web.citations is True
+
+
+@pytest.mark.asyncio
+async def test_a_search_done_before_jev_decided_shows_no_step():
+    async def run():
+        return _found()
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0)
+    await asyncio.sleep(0)
+    buffer = _Buffer()
+
+    await ResponsesHandler()._settle_search(pending, citations=True, route="agent", buffer=buffer)
+
+    assert _names(buffer) == ["response.web_sources"]
+    assert _payload(buffer.frames[0])["route"] == "agent"
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_does_not_show_sources_gets_no_search_frames():
+    async def run():
+        await asyncio.sleep(0.01)
+        return _found()
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0)
+    buffer = _Buffer()
+
+    web = await ResponsesHandler()._settle_search(pending, citations=False, route="direct", buffer=buffer)
+
+    assert buffer.frames == []
+    assert web is not None and web.citations is False
+    assert web.event(route="direct") is None
+
+
+@pytest.mark.asyncio
+async def test_a_search_that_finds_nothing_in_time_leaves_the_turn_as_before():
+    async def run():
+        await asyncio.sleep(10)
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=0.05)
+    buffer = _Buffer()
+
+    assert await ResponsesHandler()._settle_search(pending, citations=True, route="direct", buffer=buffer) is None
+    # The step went up while it waited; no sources follow.
+    assert _names(buffer) == ["response.in_progress"]
+
+
+# ── the grounded direct answer ─────────────────────────────────────────────
+
+
+class _Provider:
+    def __init__(self, events):
+        self.events = list(events)
+        self.calls = []
+
+    def native_web_tools(self):
+        return {"web_search", "web_fetch"}
+
+    def stream(self, **kwargs):
+        self.calls.append(kwargs)
+
+        async def events():
+            for event in self.events:
+                yield event
+
+        return events()
+
+
+def _text(text):
+    from anton.core.llm.provider import StreamTextDelta
+
+    return StreamTextDelta(text=text)
+
+
+def _complete():
+    from anton.core.llm.provider import StreamComplete
+
+    return StreamComplete(response=SimpleNamespace(content="", tool_calls=[], stop_reason="end_turn", model=None))
+
+
+_HISTORY = [{"role": "user", "content": "when was the airplane invented"}]
+
+
+@pytest.mark.asyncio
+async def test_a_grounded_answer_has_the_sources_in_its_prompt_and_no_web_tools():
+    provider = _Provider([_text("The Wright brothers flew on December 17, 1903 [1][2]."), _complete()])
+    binding = RouterBinding(provider=provider, model="opus-5-5", label="minds_cloud", reasoning_effort="low")
+
+    answer = await direct_answer.start_answer(binding, history=_HISTORY, sources=_found())
+
+    assert answer.first_text == "The Wright brothers flew on December 17, 1903 [1][2]."
+    call = provider.calls[0]
+    assert call["native_web_tools"] is None
+    # The delegate tool stays: a wrong route still reaches the agent.
+    assert [tool["name"] for tool in call["tools"]] == ["delegate"]
+    system = call["system"]
+    assert "[1] The Wright Brothers — https://www.airandspace.si.edu/wright" in system
+    assert "[2] First flight — https://nasa.gov/first-flight" in system
+    assert "like [1] or" in system
+    assert "a web search when the reply needs current public facts" not in system
+
+
+@pytest.mark.asyncio
+async def test_without_sources_the_answer_keeps_the_models_web_search():
+    provider = _Provider([_text("Hi."), _complete()])
+
+    await direct_answer.start_answer(RouterBinding(provider=provider, model="m", label="x"), history=_HISTORY)
+
+    assert provider.calls[0]["native_web_tools"] == {"web_search", "web_fetch"}
+    assert "WEB SOURCES" not in provider.calls[0]["system"]
+
+
+@pytest.mark.asyncio
+async def test_a_grounded_answer_is_shown_after_a_shorter_hold():
+    opening = "The first powered flight was in 1903 at Kitty Hawk, North Carolina. " * 3  # ~200 chars
+    rest = "More words follow here. " * 20
+    chunks = [_text(c) for c in (opening, rest)] + [_complete()]
+
+    grounded = await direct_answer.start_answer(
+        RouterBinding(provider=_Provider(chunks), model="m", label="x"), history=_HISTORY, sources=_found(),
+    )
+    plain = await direct_answer.start_answer(
+        RouterBinding(provider=_Provider(chunks), model="m", label="x"), history=_HISTORY,
+    )
+
+    # Released on the first chunk (past 150), where the plain answer waits for 300.
+    assert len(grounded.first_text) < 300 and not grounded.complete
+    assert len(plain.first_text) >= 300
+
+
+def test_the_grounded_answer_runs_at_the_least_effort_its_model_offers(monkeypatch):
+    from cowork.turnqueue import producer
+
+    listing = SimpleNamespace(ids={"opus-5-5", "auto", "plain"}, efforts={
+        "opus-5-5": {"efforts": ["high", "low", "medium"]}, "plain": {"efforts": []},
+    })
+    monkeypatch.setattr(producer, "router_model_ids", lambda *_a, **_k: frozenset({"auto"}))
+    monkeypatch.setattr(producer, "cached_org_model_catalog", lambda **_k: listing)
+    settings = SimpleNamespace()
+
+    def lowest(model, current="high"):
+        return producer.lowest_offered_effort(model, settings, org_id="o", user_id="u", current=current)
+
+    assert lowest("opus-5-5") == "low"
+    # A model without efforts, and a router, take none.
+    assert lowest("plain") is None
+    assert lowest("auto") is None
+    # A model the listing doesn't know keeps the turn's.
+    assert lowest("unknown") == "high"
+
+
+# ── citations for a client that doesn't show sources ───────────────────────
+
+
+def test_strip_citations_takes_out_only_the_sources_numbers():
+    assert fast_search.strip_citations("On December 17, 1903 [1][2], near Kitty Hawk [2].", 2) == (
+        "On December 17, 1903, near Kitty Hawk."
+    )
+    # Not a source number: the answer's own text.
+    assert fast_search.strip_citations("See step [7] in the list [1].", 2) == "See step [7] in the list."
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["On December 17, 1903 [1][2], near Kitty Hawk [2]."],
+        ["On December 17, 1903 [", "1][2], near Kitty Hawk [2", "]."],
+        ["On December 17, 1903 ", "[1]", "[2]", ", near Kitty Hawk ", "[2].", ""],
+        list("On December 17, 1903 [1][2], near Kitty Hawk [2]."),
+    ],
+)
+def test_the_citation_stripper_handles_markers_split_across_chunks(chunks):
+    stripper = fast_search.CitationStripper(2)
+
+    text = "".join(stripper.feed(chunk) for chunk in chunks) + stripper.flush()
+
+    assert text == "On December 17, 1903, near Kitty Hawk."
+
+
+# ── the streamed grounded answer: events, citations and what is saved ──────
+
+
+async def _conversation():
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import run_db
+    from cowork.services.conversations import ConversationService
+    from cowork.services.projects import GENERAL_PROJECT_ID
+
+    def seed(session):
+        return ConversationService(session).create_conversation("topic", project_id=GENERAL_PROJECT_ID).id
+
+    return await run_db(seed, scope=LOCAL_SCOPE)
+
+
+def _visible_text(item: dict) -> str:
+    content = item.get("content")
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return content
+
+
+async def _saved(conversation_id):
+    """Every row of the conversation (tool rows included), and the answer's events."""
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import run_db
+    from cowork.models.message_event import MessageEvent
+    from cowork.services.conversations import ConversationService
+
+    def read(session):
+        service = ConversationService(session)
+        rows = service.get_ordered_messages(conversation_id, include_pending=True)
+        visible = service.get_messages(conversation_id)
+        answer = next(m for m in reversed(rows) if m.role == "assistant")
+        events = session.exec(session.select(MessageEvent).where(MessageEvent.message_id == answer.id)).all()
+        return (
+            [(m.role, m.content) for m in rows],
+            [(m["role"], _visible_text(m)) for m in visible],
+            [e.event_data for e in sorted(events, key=lambda e: e.sequence_number)],
+        )
+
+    return await run_db(read, scope=LOCAL_SCOPE)
+
+
+async def _produce_grounded(monkeypatch, *, citations: bool, chunks):
+    seen = {}
+
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None):
+        seen["sources"] = sources
+        seen["effort"] = binding.reasoning_effort
+
+        async def events():
+            for chunk in chunks[1:]:
+                yield _text(chunk)
+            yield _complete()
+
+        return direct_answer.DirectAnswer(first_text=chunks[0], _events=events())
+
+    monkeypatch.setattr(direct_answer, "start_answer", fake_start)
+    monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: RouterBinding(
+        provider=binding.provider, model=binding.model, label=binding.label, reasoning_effort="minimal",
+    ))
+    conversation_id = await _conversation()
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    buffer = _Buffer()
+    from cowork.streaming.registry import TurnLifecycle
+
+    web = fast_search.WebHandoff(search=_found(), citations=citations)
+    await handler._produce_answer(
+        lifecycle=TurnLifecycle(),
+        conv_id=conversation_id,
+        original_content="when was the airplane invented",
+        question="when was the airplane invented",
+        route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.9),
+        binding=RouterBinding(provider=_Provider([]), model="opus-5-5", label="minds_cloud", reasoning_effort="high"),
+        history=_HISTORY,
+        trace_metadata={},
+        buffer=buffer,
+        delegate=lambda: pytest.fail("must not delegate"),
+        web=web,
+    )
+    return conversation_id, buffer, seen
+
+
+@pytest.mark.asyncio
+async def test_a_grounded_answer_keeps_its_citations_and_saves_the_search(monkeypatch):
+    chunks = ["The Wright brothers flew on December 17, 1903 [", "1][2]."]
+    conversation_id, buffer, seen = await _produce_grounded(monkeypatch, citations=True, chunks=chunks)
+
+    assert seen["sources"].query == "when was the airplane invented"
+    assert seen["effort"] == "minimal"
+    deltas = [_payload(f)["delta"] for f in buffer.frames if f.startswith("event: response.output_text.delta")]
+    assert "".join(deltas) == "The Wright brothers flew on December 17, 1903 [1][2]."
+    rows, visible, events = await _saved(conversation_id)
+    # The search is saved as a call and its result ahead of the answer, hidden from the chat.
+    assert [role for role, _ in rows] == ["user", "assistant", "user", "assistant"]
+    call, result = rows[1][1][0], rows[2][1][0]
+    assert (call["type"], call["name"], call["input"]) == (
+        "tool_use", fast_search.SEARCH_TOOL, {"query": "when was the airplane invented"},
+    )
+    assert result["tool_use_id"] == call["id"] and result["content"].startswith("<web-search-results ")
+    assert visible == [
+        ("user", "when was the airplane invented"),
+        ("assistant", "The Wright brothers flew on December 17, 1903 [1][2]."),
+    ]
+    # The sources are saved first, as the stream sent them, so a reload shows them.
+    assert events[0]["type"] == "response.web_sources" and events[0]["route"] == "direct"
+    assert [s["n"] for s in events[0]["sources"]] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_an_older_client_gets_the_grounded_answer_without_citations(monkeypatch):
+    chunks = ["The Wright brothers flew on December 17, 1903 [", "1][2]. Near Kitty Hawk [2]."]
+    conversation_id, buffer, _seen = await _produce_grounded(monkeypatch, citations=False, chunks=chunks)
+
+    names = _names(buffer)
+    assert "response.web_sources" not in names
+    deltas = [_payload(f)["delta"] for f in buffer.frames if f.startswith("event: response.output_text.delta")]
+    assert "".join(deltas) == "The Wright brothers flew on December 17, 1903. Near Kitty Hawk."
+    rows, visible, events = await _saved(conversation_id)
+    assert visible[-1] == ("assistant", "The Wright brothers flew on December 17, 1903. Near Kitty Hawk.")
+    assert all(e["type"] != "response.web_sources" for e in events)
+    # The search is still saved for later turns.
+    assert rows[1][1][0]["name"] == fast_search.SEARCH_TOOL
+
+
+# ── the saved search, read back on later turns ─────────────────────────────
+
+
+def test_the_saved_search_is_a_replayable_hidden_tool_pair():
+    from anton.core.llm.openai import _translate_messages
+
+    from cowork.handlers._turn_history import reject_unreplayable_tool_rows
+    from cowork.services.conversations import _is_tool_row
+
+    rows = fast_search.tool_rows(_found())
+
+    assert all(_is_tool_row(row["content"]) for row in rows)
+    assert reject_unreplayable_tool_rows(rows) == rows
+    # OpenAI-compatible providers (MindsHub's passthrough) replay it as a call and its result.
+    translated = _translate_messages("", [{"role": "user", "content": "q"}, *rows, {"role": "assistant", "content": "a"}])
+    assert translated[1]["tool_calls"][0]["function"]["name"] == fast_search.SEARCH_TOOL
+    assert translated[2]["role"] == "tool" and translated[2]["tool_call_id"] == translated[1]["tool_calls"][0]["id"]
+
+
+def test_jev_and_the_direct_answer_read_the_saved_search_not_an_omitted_output():
+    history = [
+        {"role": "user", "content": "when was the airplane invented"},
+        *fast_search.tool_rows(_found()),
+        {"role": "assistant", "content": "On December 17, 1903 [1]."},
+        {"role": "user", "content": "who was the pilot?"},
+    ]
+
+    view = _text_history(history)
+
+    text = "\n".join(message["content"] for message in view)
+    assert view[1] == {"role": "assistant", "content": "[searched the web for: when was the airplane invented]"}
+    # The result sits in its tool_result row, as every tool's output does.
+    assert view[2]["content"].startswith('<web-search-results query="when was the airplane invented"')
+    assert "[1] The Wright Brothers — https://www.airandspace.si.edu/wright" in text
+    assert "[tool output omitted]" not in text
+
+
+def test_another_tools_output_stays_omitted_even_when_it_looks_like_a_search():
+    content = [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "<web-search-results query=\"x\">"}]
+
+    assert _condense_content(content) == "[tool output omitted]"
+
+
+# ── handing the results to the agent ───────────────────────────────────────
+
+
+def test_the_agent_reads_the_results_ahead_of_the_message_and_they_are_never_its_text():
+    web = fast_search.WebHandoff(search=_found(), citations=True)
+    typed = [{"type": "text", "text": "when was the airplane invented"}]
+
+    blocks = _with_web_results(typed, web)
+
+    assert blocks[0]["text"].startswith('<web-search-results query="when was the airplane invented"')
+    assert "[1] The Wright Brothers — https://www.airandspace.si.edu/wright" in blocks[0]["text"]
+    assert blocks[0]["text"].endswith("</web-search-results>")
+    assert _typed_text(blocks) == "when was the airplane invented"
+    # A remote pod reads both, as separate paragraphs.
+    assert _pod_input_text(blocks) == blocks[0]["text"] + "\n\nwhen was the airplane invented"
+    assert _with_web_results(typed, None) is typed
+
+
+def test_an_agent_turn_saves_the_sources_event_first_and_the_search_with_an_answer():
+    web = fast_search.WebHandoff(search=_found(), citations=True)
+
+    (event,) = _web_lead_events(web)
+    assert event["type"] == "response.web_sources" and event["route"] == "agent"
+    assert _web_lead_events(fast_search.WebHandoff(search=_found(), citations=False)) == []
+    assert _web_lead_events(None) == []
+    assert len(_web_rows(web, "answer", ())) == 2
+    # A turn that saves no answer saves no search either.
+    assert _web_rows(web, "", ()) == []
+
+
+# ── site icons for the sources ─────────────────────────────────────────────
+
+_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+
+
+@pytest.fixture
+def _icons(monkeypatch):
+    """Scripted pinned GETs, per URL: an answer, an exception, or a delay."""
+    from cowork.services import favicons
+    from cowork.services.connectors.egress import PinnedResponse
+
+    monkeypatch.setattr(favicons, "_cache", favicons.OrderedDict())
+    script: dict[str, object] = {}
+    asked: list[str] = []
+
+    async def pinned_get(origin, path, headers, *, total_seconds, max_body_bytes):
+        url = origin + path
+        asked.append(url)
+        answer = script.get(url, PinnedResponse(404, "Not Found", b"", False))
+        if isinstance(answer, float):
+            await asyncio.sleep(answer)
+            return PinnedResponse(200, "OK", _PNG, False)
+        if isinstance(answer, Exception):
+            raise answer
+        body = answer.body[:max_body_bytes]
+        return PinnedResponse(answer.status_code, answer.reason_phrase, body, len(answer.body) > max_body_bytes,
+                              answer.location)
+
+    monkeypatch.setattr(favicons.egress, "pinned_get", pinned_get)
+    return SimpleNamespace(script=script, asked=asked, Response=PinnedResponse, favicons=favicons)
+
+
+@pytest.mark.asyncio
+async def test_site_icons_arrive_as_data_uris_within_their_budget(_icons):
+    from cowork.services.connectors.egress import EgressHostNotPublic
+
+    R = _icons.Response
+    _icons.script.update({
+        "https://a.example/favicon.ico": R(200, "OK", _PNG, False),
+        # One redirect, followed.
+        "https://b.example/favicon.ico": R(301, "Moved", b"", False, "https://cdn.b.example/icon.png"),
+        "https://cdn.b.example/icon.png": R(200, "OK", _PNG, False),
+        # Too large, not an image, a private address, too slow.
+        "https://c.example/favicon.ico": R(200, "OK", _PNG + b"\x00" * 9000, False),
+        "https://d.example/favicon.ico": R(200, "OK", b"<html>nope</html>", False),
+        "https://e.example/favicon.ico": EgressHostNotPublic("e.example"),
+        "https://f.example/favicon.ico": 5.0,
+        # Redirects past the cap, and off https.
+        "https://g.example/favicon.ico": R(302, "Found", b"", False, "https://g.example/1"),
+        "https://g.example/1": R(302, "Found", b"", False, "https://g.example/2"),
+        "https://g.example/2": R(302, "Found", b"", False, "https://g.example/3"),
+        "https://h.example/favicon.ico": R(302, "Found", b"", False, "http://h.example/icon.png"),
+    })
+    icons: dict[str, str] = {}
+    started = asyncio.get_running_loop().time()
+
+    await _icons.favicons.icons_into(
+        icons, [f"{h}.example" for h in "abcdefgh"] + ["A.example"], budget_seconds=0.2,
+    )
+
+    assert asyncio.get_running_loop().time() - started < 1
+    assert set(icons) == {"a.example", "b.example"}
+    assert icons["a.example"].startswith("data:image/png;base64,")
+    assert "https://g.example/3" not in _icons.asked
+
+
+@pytest.mark.asyncio
+async def test_site_icons_are_cached_by_host_with_misses_too(_icons):
+    R = _icons.Response
+    _icons.script["https://a.example/favicon.ico"] = R(200, "OK", _PNG, False)
+
+    for _ in range(2):
+        icons: dict[str, str] = {}
+        await _icons.favicons.icons_into(icons, ["a.example", "missing.example"], budget_seconds=0.5)
+        assert set(icons) == {"a.example"}
+
+    assert sorted(_icons.asked) == ["https://a.example/favicon.ico", "https://missing.example/favicon.ico"]
+
+
+@pytest.mark.asyncio
+async def test_the_search_fetches_icons_beside_jev_and_the_sources_carry_those_in(_icons):
+    R = _icons.Response
+    _icons.script["https://www.airandspace.si.edu/favicon.ico"] = R(200, "OK", _PNG, False)
+    _icons.script["https://nasa.gov/favicon.ico"] = 5.0  # not in by the time Jev decides
+
+    async def run():
+        return _found()
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0, icons=True)
+    await pending.result()
+    await asyncio.sleep(0.05)
+    buffer = _Buffer()
+
+    web = await ResponsesHandler()._settle_search(pending, citations=True, route="direct", buffer=buffer)
+
+    sources = _payload(buffer.frames[0])["sources"]
+    assert sources[0]["icon"].startswith("data:image/png;base64,")
+    assert "icon" not in sources[1]
+    # The saved copy keeps the same icons.
+    assert web.event(route="direct")["sources"][0]["icon"] == sources[0]["icon"]
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_does_not_show_sources_fetches_no_icons(_icons):
+    async def run():
+        return _found()
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0)
+    await pending.result()
+    await asyncio.sleep(0.01)
+
+    assert _icons.asked == []
+
+
+# ── a direct answer that hands the turn to the agent ──────────────────────
+
+
+@pytest.mark.asyncio
+async def test_sources_shown_for_a_direct_answer_are_sent_again_for_the_agent(monkeypatch):
+    async def delegates(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(direct_answer, "start_answer", delegates)
+    monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
+    conversation_id = await _conversation()
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    buffer = _Buffer()
+    handed = []
+
+    async def delegate():
+        handed.append(list(_names(buffer)))
+        await buffer.close("completed")
+
+    from cowork.streaming.registry import TurnLifecycle
+
+    await handler._produce_answer(
+        lifecycle=TurnLifecycle(),
+        conv_id=conversation_id,
+        original_content="weather in SF today",
+        question="weather in SF today",
+        route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.9),
+        binding=RouterBinding(provider=_Provider([]), model="opus-5-5", label="minds_cloud"),
+        history=_HISTORY,
+        trace_metadata={},
+        buffer=buffer,
+        delegate=delegate,
+        web=fast_search.WebHandoff(search=_found(), citations=True, icons={"nasa.gov": "data:image/png;base64,AA=="}),
+    )
+
+    # Sent before the agent's events, with the same sources.
+    assert handed == [["response.web_sources"]]
+    event = _payload(buffer.frames[0])
+    assert event["route"] == "agent"
+    assert event["sources"][1]["icon"] == "data:image/png;base64,AA=="
+
+
+@pytest.mark.asyncio
+async def test_an_older_client_gets_no_resent_sources_on_delegation(monkeypatch):
+    async def delegates(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(direct_answer, "start_answer", delegates)
+    monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
+    conversation_id = await _conversation()
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    buffer = _Buffer()
+
+    async def delegate():
+        await buffer.close("completed")
+
+    from cowork.streaming.registry import TurnLifecycle
+
+    await handler._produce_answer(
+        lifecycle=TurnLifecycle(), conv_id=conversation_id, original_content="q", question="q",
+        route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.9),
+        binding=RouterBinding(provider=_Provider([]), model="opus-5-5", label="minds_cloud"),
+        history=_HISTORY, trace_metadata={}, buffer=buffer, delegate=delegate,
+        web=fast_search.WebHandoff(search=_found(), citations=False),
+    )
+
+    assert buffer.frames == []

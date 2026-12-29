@@ -1602,7 +1602,6 @@ def _turn_start(
     start = handler._read_turn_start(
         session or org.as_(user),
         request=ResponsesRequest(input=question, conversation=conversation),
-        has_disabled_connections=False,
     )
     if start.always_on_unread:
         # handle()'s next step: the SKILL.md read, in a unit of its own.
@@ -1647,7 +1646,6 @@ def test_a_plain_question_goes_to_the_agent_when_an_always_on_skill_reaches_the_
             harness_input=start.harness_input,
             gate_rows=start.gate_rows,
             has_attachments=False,
-            has_disabled_connections=False,
             has_always_on_skills=start.always_on_skills,
         )
 
@@ -1800,7 +1798,6 @@ def test_a_failed_always_on_read_sends_the_turn_to_the_agent(org, monkeypatch, c
         harness_input=start.harness_input,
         gate_rows=start.gate_rows,
         has_attachments=False,
-        has_disabled_connections=False,
         has_always_on_skills=start.always_on_skills,
     ))
 

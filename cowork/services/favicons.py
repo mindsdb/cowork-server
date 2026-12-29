@@ -1,0 +1,124 @@
+"""Site icons for the turn's web sources (ENG-6076).
+
+The app shows each search result with its site's icon, and its pages load
+images only from themselves and ``data:``, so the server fetches the icons and
+hands them over as ``data:`` URIs in ``response.web_sources``.
+
+The fetch is the image proxy's (`image_proxy`): the connectors' pinned GET
+(``egress.pinned_get``), https only, every address the name resolves to must
+be public, the vetted address is the one dialed, a capped body, a redirect
+followed at most ``MAX_REDIRECTS`` times with each hop vetted the same way,
+and what comes back must be an image by its first bytes. Icons are small and
+optional: at most ``MAX_ICON_BYTES`` each, cached per host for an hour, a
+host without one cached as such too, and a caller's budget is never waited
+past (`icons_into`).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import time
+from collections import OrderedDict
+
+import httpx
+
+from cowork.services.connectors import egress
+from cowork.services.image_proxy import sniff_image_type
+
+MAX_ICON_BYTES = 8 * 1024
+MAX_REDIRECTS = 2
+CACHE_SECONDS = 3600.0
+_CACHE_ENTRIES = 512
+_MAX_HOST_CHARS = 253
+
+#: host -> (stamp, data URI or None for a host with no usable icon).
+_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+
+
+def _cached(host: str) -> tuple[bool, str | None]:
+    item = _cache.get(host)
+    if item is None:
+        return False, None
+    stamp, icon = item
+    if time.monotonic() - stamp > CACHE_SECONDS:
+        _cache.pop(host, None)
+        return False, None
+    _cache.move_to_end(host)
+    return True, icon
+
+
+def _remember(host: str, icon: str | None) -> None:
+    _cache[host] = (time.monotonic(), icon)
+    _cache.move_to_end(host)
+    while len(_cache) > _CACHE_ENTRIES:
+        _cache.popitem(last=False)
+
+
+async def _fetch(host: str, total_seconds: float) -> str | None:
+    """``https://host/favicon.ico`` as a data URI, or None. Raises nothing
+    but the caller's cancel."""
+    url = httpx.URL(f"https://{host}/favicon.ico")
+    for _hop in range(MAX_REDIRECTS + 1):
+        try:
+            answer = await egress.pinned_get(
+                f"https://{url.netloc.decode('ascii')}", url.raw_path.decode("ascii") or "/",
+                {"Accept": "image/*"}, total_seconds=total_seconds, max_body_bytes=MAX_ICON_BYTES + 1,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        if 300 <= answer.status_code < 400 and answer.location:
+            try:
+                url = url.join(answer.location)
+            except Exception:
+                return None
+            if url.scheme != "https" or not url.host or url.userinfo:
+                return None
+            continue
+        if answer.status_code != 200 or answer.truncated or not answer.body:
+            return None
+        media_type = sniff_image_type(answer.body)
+        if media_type is None:
+            return None
+        return f"data:{media_type};base64,{base64.b64encode(answer.body).decode('ascii')}"
+    return None
+
+
+def _usable_host(host: str) -> bool:
+    return bool(host) and len(host) <= _MAX_HOST_CHARS and all(c.isalnum() or c in "-." for c in host)
+
+
+async def icons_into(icons: dict[str, str], hosts: list[str], *, budget_seconds: float) -> None:
+    """Fill ``icons`` (host -> data URI) for ``hosts`` as each arrives,
+    within ``budget_seconds`` overall. A host whose icon isn't in by then is
+    left out, and its fetch is dropped. Never raises but the caller's cancel."""
+    pending: dict[asyncio.Task, str] = {}
+    for host in dict.fromkeys(h.lower() for h in hosts):
+        if not _usable_host(host):
+            continue
+        known, icon = _cached(host)
+        if known:
+            if icon is not None:
+                icons[host] = icon
+            continue
+        pending[asyncio.create_task(_fetch(host, budget_seconds))] = host
+    if not pending:
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget_seconds
+    try:
+        while pending:
+            budget = deadline - loop.time()
+            if budget <= 0:
+                break
+            done, _ = await asyncio.wait(pending, timeout=budget, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                host = pending.pop(task)
+                icon = None if task.cancelled() or task.exception() else task.result()
+                _remember(host, icon)
+                if icon is not None:
+                    icons[host] = icon
+    finally:
+        for task in pending:
+            task.cancel()

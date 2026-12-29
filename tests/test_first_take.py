@@ -352,7 +352,6 @@ async def _route(handler, monkeypatch, *, first_take: bool, enabled: bool = True
         gate_rows=[],
         harness_input=[{"type": "text", "text": "Chart my sales"}],
         has_attachments=False,
-        has_disabled_connections=False,
         first_take=first_take,
     )
     return provider
@@ -410,7 +409,6 @@ async def test_attachments_never_start_one(monkeypatch):
         gate_rows=[],
         harness_input=[{"type": "text", "text": "what's in this?"}],
         has_attachments=True,
-        has_disabled_connections=False,
         first_take=True,
     )
     assert handler.first_take is None
@@ -450,7 +448,7 @@ async def test_first_take_and_gate_build_one_provider_per_request(monkeypatch):
         handler = _handler()
         decision, _ = await handler._route_request(
             conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
-            has_attachments=False, has_disabled_connections=False, first_take=True,
+            has_attachments=False, first_take=True,
         )
         assert decision.reason == "router_declined_direct_response"
         assert handler.first_take is not None
@@ -477,7 +475,7 @@ async def test_no_gate_model_is_resolved_once_for_take_and_gate(monkeypatch):
     handler = _handler()
     decision, _ = await handler._route_request(
         conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
-        has_attachments=False, has_disabled_connections=False, first_take=True,
+        has_attachments=False, first_take=True,
     )
     assert handler.first_take is None
     assert decision.reason == "router_model_unavailable"
@@ -508,7 +506,7 @@ async def test_skipped_gate_and_disabled_take_do_not_resolve_a_provider(monkeypa
             {"type": "tool_use", "id": "t1", "name": "scratchpad", "input": {}},
         ])],
         harness_input=[{"type": "text", "text": "summarize that"}],
-        has_attachments=False, has_disabled_connections=False, first_take=requested,
+        has_attachments=False, first_take=requested,
     )
     assert decision.reason == "prior_turn_ran_tools"
     assert handler.first_take is None
@@ -532,7 +530,7 @@ async def test_first_take_resolution_failure_does_not_hide_gate_pool_timeout(mon
     with pytest.raises(PoolTimeoutError):
         await handler._route_request(
             conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
-            has_attachments=False, has_disabled_connections=False, first_take=True,
+            has_attachments=False, first_take=True,
         )
     assert handler.first_take is None
     # Failed resolutions stay retryable, preserving the gate's existing boundary.
@@ -599,7 +597,7 @@ async def test_shared_openai_provider_keeps_streams_and_trace_contexts_separate(
     try:
         decision, _ = await handler._route_request(
             conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
-            has_attachments=False, has_disabled_connections=False, first_take=True,
+            has_attachments=False, first_take=True,
         )
         assert decision.text == "Hello."
         assert sorted(initial_calls) == ["cowork-first-take", "cowork-gate"]
@@ -683,7 +681,6 @@ async def test_an_always_on_skill_starts_one_without_the_gate(monkeypatch):
         ],
         harness_input=[{"type": "text", "text": "And for the month?"}],
         has_attachments=False,
-        has_disabled_connections=False,
         has_always_on_skills=True,
         first_take=True,
     )
@@ -713,7 +710,6 @@ async def test_an_always_on_turn_with_no_take_mints_nothing(monkeypatch):
         gate_rows=[],
         harness_input=[{"type": "text", "text": "Run the weekly report"}],
         has_attachments=False,
-        has_disabled_connections=False,
         has_always_on_skills=True,
         first_take=False,
     )
@@ -736,7 +732,6 @@ async def test_an_always_on_turn_whose_history_read_failed_mints_nothing(monkeyp
         gate_rows=None,
         harness_input=[{"type": "text", "text": "And for the month?"}],
         has_attachments=False,
-        has_disabled_connections=False,
         has_always_on_skills=True,
         first_take=True,
     )
@@ -771,7 +766,7 @@ async def test_route_request_hands_the_gates_binding_over(monkeypatch):
     handler._router_binding = router_binding
     await handler._route_request(
         conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
-        has_attachments=False, has_disabled_connections=False, first_take=True,
+        has_attachments=False, first_take=True,
     )
     assert seen["take"] is minted and seen["gate"] is minted
     assert handler.first_take is None

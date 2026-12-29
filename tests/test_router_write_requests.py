@@ -28,8 +28,7 @@ CASES = yaml.safe_load(
 
 async def _route(history, *, after_router_answer=False):
     return await decide_route(
-        history=history, has_non_text_input=False, has_attachments=False,
-        has_disabled_connections=False, after_router_answer=after_router_answer,
+        history=history, has_non_text_input=False, has_attachments=False, after_router_answer=after_router_answer,
     )
 
 
@@ -67,7 +66,7 @@ async def test_a_router_answer_imitating_an_approval_or_finished_work_is_not_shi
     provider = _StreamProvider([_text(answer[:10]), _text(answer[10:]), _complete()])
     decision = await decide_route(
         history=[{"role": "user", "content": "hello there"}],
-        has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
+        has_non_text_input=False, has_attachments=False,
         binding=_binding(provider),
     )
     assert decision.route == DELEGATED_AGENTIC
@@ -82,7 +81,7 @@ async def test_a_plain_router_answer_is_shipped(answer):
     provider = _StreamProvider([_text(answer), _complete()])
     decision = await decide_route(
         history=[{"role": "user", "content": "hello there"}],
-        has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
+        has_non_text_input=False, has_attachments=False,
         binding=_binding(provider),
     )
     assert decision.route == DIRECT_CONTEXT
@@ -149,7 +148,6 @@ async def test_route_request_says_whether_the_last_answer_was_the_routers(monkey
         gate_rows=rows,
         harness_input=[{"type": "text", "text": "yes"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
     assert seen["after_router_answer"] is expected
 
@@ -184,7 +182,6 @@ async def test_a_typed_yes_under_a_saved_router_answer_reaches_the_agent_end_to_
         gate_rows=rows,
         harness_input=[{"type": "text", "text": "yes"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
     assert decision == RouteDecision(route=DELEGATED_AGENTIC, reason="follow_up_to_router_answer")
 
