@@ -32,7 +32,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / f"final_note_both_ways_{BASE_COMM
 BASE = CellOutcomes.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 #: The head column, captured at the pushed commit after the last change to the rule. A later change to the rule
 #: captures a new one beside it.
-HEAD_COMMIT = "b7f890ab94d02adda81b71c517dead6b25deae71"
+HEAD_COMMIT = "428f7e4e9998fd1de1bb98b364839142b824d734"
 HEAD = CellOutcomes.model_validate_json(
     (Path(__file__).parent / "fixtures" / f"final_note_both_ways_{HEAD_COMMIT[:9]}.json").read_text(encoding="utf-8"),
 )
