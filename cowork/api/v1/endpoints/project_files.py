@@ -191,7 +191,7 @@ class _PreviewMount:
     workspaces_private: bool
     expires_at: float
     # In org mode one project's artifacts tree holds every member's artifacts,
-    # some kept "Only me", so a mount reaches only the artifact folder its file
+    # some hidden from others, so a mount reaches only the artifact folder its file
     # was minted in and those the minter could see at the mint. A folder made
     # after the mint stays out of reach until the page is mounted again.
     artifact_folder: ArtifactLocation | None = None
@@ -781,7 +781,7 @@ def _require_artifact_not_hidden_for_mutation(
     project_name: str, path: _ValidatedProjectPath, scoped: ScopedSession
 ) -> None:
     """403 "Artifact owner is unknown", as for a missing artifact folder, when
-    a PUT or DELETE targets an artifact another member kept "Only me", so the
+    a PUT or DELETE targets an artifact hidden from the caller, so the
     generic routes don't confirm that it exists. Runs before
     _require_artifact_owner_for_mutation, which then decides everything else.
     Conversation roots are their creator's alone already
@@ -799,8 +799,8 @@ def _require_artifact_not_hidden_for_mutation(
 def _owner_only_hidden_folders(
     base: Path, locations: set[ArtifactLocation], scoped: ScopedSession
 ) -> set[ArtifactLocation]:
-    """Which of ``locations`` hold an artifact its owner kept to themselves
-    ("Only me") from this caller, as the artifact list hides it. A folder
+    """Which of ``locations`` hold an artifact its owner kept from this caller
+    ("Only me" or behind a password), as the artifact list hides it. A folder
     whose id could not be read counts as hidden. Org mode only."""
     if not scoped.scope.org_mode or not locations:
         return set()
@@ -862,7 +862,7 @@ def _artifact_location_of(target: Path, base: Path) -> ArtifactLocation | None:
 def _require_readable_artifact_file(target: Path, base: Path, scoped: ScopedSession) -> None:
     """In org mode, 404, as for a missing file, when ``target`` is an
     artifact's housekeeping file, for its owner too, or belongs to an artifact
-    another member kept to themselves."""
+    another member hides from the caller."""
     if not scoped.scope.org_mode:
         return
     location = _artifact_location_of(target, base)
@@ -879,7 +879,7 @@ def _artifacts_visible_to_mount(
 ) -> frozenset[ArtifactLocation]:
     """The artifact folders a preview mount of ``target`` contains whole, in
     the project's artifacts root or the mounted file's own workspace root,
-    less those kept "Only me" from the caller. Org mode only. A mount inside
+    less those hidden from the caller. Org mode only. A mount inside
     one artifact folder contains no root, so it costs no scan."""
     if not scoped.scope.org_mode:
         return frozenset()
@@ -1777,7 +1777,7 @@ def _list_project_files(
             continue
         # Counted after the filters, not before: budgeting candidates let a
         # subtree the caller cannot see (another member's conversation
-        # workspace, an artifact kept "Only me") spend the whole listing on
+        # workspace, a hidden artifact) spend the whole listing on
         # rows that are then dropped.
         if len(files) >= folder_listing.MAX_LISTED_FILES:
             truncated = True
