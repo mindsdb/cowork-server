@@ -377,7 +377,7 @@ class _AskSettings:
 
     def anton_write_approval(self) -> AntonWriteApproval | None:
         """Anton's write approval (``anton_write_approval``), read once per snapshot for the next-agent cards' mark
-        and Auto's answers, or None when it can't be read."""
+        and Auto's answers, or None for an anton that can't hold a write."""
         if not self._write_approval_read:
             self._write_approval_read = True
             self._write_approval = anton_write_approval()

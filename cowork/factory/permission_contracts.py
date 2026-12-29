@@ -11,8 +11,9 @@ A Claude Code agent takes its setting from the Claude settings files, some of
 them in the folder it works in, so the ask names that folder (``AgentFolder``)
 for the desktop to read them.
 
-An Anton agent asks before a write only through Anton's write approval, a
-setting of the whole server, so the ask carries it (``AntonWriteApproval``).
+An Anton agent asks before each write it makes outside Cowork, where the
+installed anton can hold one and the server can ask, so the ask carries both
+(``AntonWriteApproval``).
 
 These models import no database or service code, so the ask records can
 carry them.
@@ -51,23 +52,22 @@ UncheckedMode = Literal["all", "own", "off"]
 
 
 class AntonWriteApproval(BaseModel):
-    """How this server's Anton turns hold a write for the person's approval, as anton's own settings read it: the
-    settings each turn builds, whose write gate reads them (``anton_harness.settings.anton_write_approval``).
-    Mirrored in cowork's src/renderer/cowork/factory/asks/types.ts."""
+    """How a Factory Anton agent's turns hold a write outside Cowork for the person's card, whatever the server's own
+    ANTON_WRITE_APPROVAL says (``anton_harness.settings.anton_write_approval``). Mirrored in cowork's
+    src/renderer/cowork/factory/asks/types.ts."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    #: ANTON_WRITE_APPROVAL: whether a cell that writes waits on a card the person approves.
+    #: Whether each write outside Cowork waits on a card. False where the server has questions off, which refuses it.
     on: bool
-    #: ANTON_WRITE_APPROVAL_UNCHECKED: which cells whose code the write check can't read wait on a card. Only
-    #: ``all`` holds each of them, and ``own`` and ``off`` let some writes run with no card. None for an anton
-    #: without the setting.
+    #: Which steps whose code the write check can't read wait too. Always ``all`` for a Factory agent: a step it can't
+    #: read waits, or the scratchpad refuses what it sends.
     unchecked: UncheckedMode | None
 
     @property
     def holds_every_write(self) -> bool:
-        """Whether no write of an Anton turn runs without a card the person approves. Auto starts any Anton agent
-        only then: every Anton agent can run a cell that writes."""
+        """Whether an Anton agent asks before each write outside Cowork. Auto starts any Anton agent only then: every
+        Anton agent can run a cell that writes."""
         return self.on and self.unchecked == "all"
 
 

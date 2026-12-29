@@ -63,7 +63,7 @@ from cowork.harnesses.anton_harness.stream_formatter import (
 from cowork.managed import managed_folder
 from cowork.models.conversation import Conversation
 from cowork.harnesses.anton_harness.scratchpad_cell_replay import SCRATCHPAD_REPLAY_ROLES, extract_scratchpad_cells
-from cowork.harnesses.anton_harness.settings import AntonHarnessSettings
+from cowork.harnesses.anton_harness.settings import AntonHarnessSettings, ask_before_outside_writes
 from cowork.services.connectors.connections import service
 from cowork.services.connectors.notion_pages import describe_project_pages
 from cowork.services.conversation_folders import ConversationFolderService, folder_refusal
@@ -504,9 +504,10 @@ def build_elicitor(
     With questions off (COWORK_ASK_USER_ENABLED=false) it is None, the kill
     switch: anton registers `ask_user` only when an elicitor supports
     "choice", so the model reverts to asking in plain text with no
-    silent-failure window. No write waits on a card there either, because
+    silent-failure window. No write waits on a card there either:
     check_write_approval_startup refuses to start the server with
-    ANTON_WRITE_APPROVAL on and questions off.
+    ANTON_WRITE_APPROVAL on and questions off, and a Factory agent's writes
+    outside Cowork are refused at once.
 
     An interactive turn gets an elicitor that takes "choice": the model's
     questions, the browser hand-over and the confirmation cards reach the
@@ -2260,6 +2261,8 @@ class AntonHarness:
         if zdr is None:
             zdr = await _turn_zdr_state(user)
         _overlay_user_settings(anton_settings, user, zdr=zdr)
+        if factory_workspace is not None:
+            ask_before_outside_writes(anton_settings)
 
         RECALL_HISTORY_TOOL = self._recall_history_tool(conversation, user)
         elicitor = build_elicitor(
@@ -2422,6 +2425,7 @@ class AntonHarness:
         turn_browser = await _browser_config(
             user, channel_context=channel_context,
             conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
+            ask_every_control=factory_workspace is not None,
         )
         # The folders in .anton/ the agent may reach. A Factory agent's file-access rules also name the output
         # folder, so its paragraph does too, whether it works in a checkout or in the Project folder.
@@ -2472,7 +2476,10 @@ class AntonHarness:
         # anton without the field.
         # Such a turn gets the `desktop` tool instead where the app's bridge
         # serves it (ENG-5836): one driver, so no `computer` tool beside it.
-        if await _desktop_tool_offered(user, channel_context=channel_context, interactive=interactive, zdr=zdr):
+        # A Factory agent gets neither: a click in another app raises no card.
+        if factory_workspace is not None:
+            turn_computer = None
+        elif await _desktop_tool_offered(user, channel_context=channel_context, interactive=interactive, zdr=zdr):
             from .desktop_tools import build_desktop_tool
             from cowork.services.voice_desktop import owner_of
 
@@ -3163,7 +3170,7 @@ async def _desktop_tool_offered(
 
 async def _browser_config(
     user, *, channel_context: ChannelContext | None, conversation_id: str, project_id,
-    zdr: ZdrState | None = None,
+    zdr: ZdrState | None = None, ask_every_control: bool = False,
 ) -> "BrowserConfig | None":
     """anton's browser for an in-process turn: the desktop app's own browser,
     with the task's own session, or None.
@@ -3183,6 +3190,9 @@ async def _browser_config(
     The organization's own decision model, when it set one up, goes with the
     config: anton then asks it for the browser's steps rather than Jev on
     MindsHub, as the route gate does (jev_route.gate_mode).
+
+    With ``ask_every_control``, a Factory agent's, a click or a key press that
+    may change something waits for the person's card.
     """
     from cowork.services.browser import browser_runs, desktop_browser_config, desktop_organization_off
 
@@ -3198,7 +3208,10 @@ async def _browser_config(
 
     target = own_decision_target(user)
     decisions = (target, decision_model_for(user)) if target else None
-    config = desktop_browser_config(conversation_id=conversation_id, project_id=project_id, decisions=decisions)
+    config = desktop_browser_config(
+        conversation_id=conversation_id, project_id=project_id, decisions=decisions,
+        ask_every_control=ask_every_control,
+    )
     if config is None or await desktop_organization_off():
         return None
     return config

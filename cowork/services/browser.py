@@ -837,6 +837,7 @@ def _decisions_block(decisions: Any) -> dict:
 
 def desktop_browser_config(
     *, conversation_id: str, project_id: Any, decisions: "tuple[Any, str] | None" = None,
+    ask_every_control: bool = False,
 ) -> BrowserConfig | None:
     """An in-process turn's browser: the one the desktop app registered, with
     the task's own session. None when the app registered none. anton's own
@@ -847,7 +848,11 @@ def desktop_browser_config(
     ``jev_route.JevTarget`` and its model name, which then picks the
     browser's steps. It stays in this process, as the launch key does. One
     anton refuses is left out, and the browser still runs
-    (``_decisions_block``)."""
+    (``_decisions_block``).
+
+    ``ask_every_control`` has anton ask before every click and key press not
+    known to change nothing. An anton without that rule refuses the config,
+    so its turn runs without a browser."""
     host = get_browser_host()
     if host is None:
         return None
@@ -858,6 +863,7 @@ def desktop_browser_config(
             project=project_key(None, project_id),
             token=host.token,
             **_decisions_block(decisions),
+            **({"ask_every_control": True} if ask_every_control else {}),
         )
     except ValidationError:
         logger.warning(

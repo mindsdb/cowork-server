@@ -61,6 +61,7 @@ from cowork.factory.worktrees import (
     release_worktrees, session_worktree_lock,
 )
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.harnesses.anton_harness.settings import asks_before_outside_writes
 from cowork.models.conversation import Conversation
 from cowork.models.message import Message
 from cowork.schemas.responses import ResponsesRequest
@@ -139,7 +140,8 @@ def anton_package_version() -> str:
 
 def installed_anton_version() -> str:
     """The installed anton-agent's version, when it can run a Factory agent: at or above the floor
-    (``anton_package_version``) and with the worktree, usage and failover controls. Raises ``AntonTooOld`` otherwise."""
+    (``anton_package_version``), with the worktree, usage and failover controls, and able to ask before each write
+    outside Cowork (``asks_before_outside_writes``). Raises ``AntonTooOld`` otherwise."""
     installed = anton_package_version()
     try:
         from anton.core.llm.provider import ProviderUsageRecord, observe_usage
@@ -150,7 +152,8 @@ def installed_anton_version() -> str:
     if (not {"cell_working_directory", "worktree_dirs"}.issubset(ChatSessionConfig.__dataclass_fields__)
             or not callable(getattr(ChatSession, "close_worktree_backends", None))
             or not {"disable_model_failover", "on_gateway_request", "on_gateway_attempt"}.issubset(parameters)
-            or not {"attempt_id", "agent_id"}.issubset(getattr(ProviderUsageRecord, "model_fields", {}))):
+            or not {"attempt_id", "agent_id"}.issubset(getattr(ProviderUsageRecord, "model_fields", {}))
+            or not asks_before_outside_writes()):
         raise AntonTooOld(problem="missing_support", installed=installed)
     return installed
 
