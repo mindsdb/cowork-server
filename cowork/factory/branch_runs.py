@@ -52,7 +52,8 @@ _last_id = 0
 
 
 def no_run(resource_id: str, phase: BranchRunPhase) -> None:
-    """The ``ReportPhase`` of Git work that no run covers, such as the name check and an added repository's branch."""
+    """The ``ReportPhase`` of Git work that no run covers: the name check, and a retired branch that is made again
+    (``branch_worktrees.prepare``)."""
 
 
 @contextmanager

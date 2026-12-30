@@ -90,12 +90,17 @@ def by_checkout[L: InCheckout, T](locations: Sequence[L], work: Callable[[L], T]
 def ask_remote[T](ask: Callable[[], T]) -> T:
     """What ``ask`` gets from a remote with ``git ls-remote`` or ``git fetch``. An ask that fails is asked once more
     after ``REMOTE_RETRY_PAUSE``, since a remote that many checkouts ask at once may refuse one of them for a moment.
-    An ask that ran past its timeout is not asked again, which would double the wait. Raises the ``WorkspaceError`` of
-    the last ask."""
+    An ask that ran past its timeout is not asked again, which would double the wait. When both fail, raises the
+    ``WorkspaceError`` of the first: Git drops a login that the remote refused, so the second ask can only say that it
+    has none."""
     try:
         return ask()
     except WorkspaceError as error:
         if git_timed_out(error=error):
             raise
+        refused = error
     time.sleep(REMOTE_RETRY_PAUSE)
-    return ask()
+    try:
+        return ask()
+    except WorkspaceError:
+        raise refused from None

@@ -21,7 +21,7 @@ from cowork.factory.work_item_branch import GIT_TIMED_OUT, REMOTE_TIMED_OUT
 from cowork.factory.worktrees import GIT_FAILURE_MAX_CHARS
 from cowork.factory.write_path import write_transaction
 from tests.factory.test_pr_fix_branch import HEAD, pr_item, push_pr_commit
-from tests.factory.test_work_item_branch import Repository, api, branch_name, git, local_branches  # noqa: F401
+from tests.factory.test_work_item_branch import DESKTOP_ENV, Repository, api, branch_name, git, local_branches  # noqa: F401
 
 NAMES = ("first", "second", "third")
 
@@ -326,6 +326,66 @@ def test_gits_words_never_show_a_credential_of_the_remotes_url(api, monkeypatch,
         assert "hunter2" not in repository["git"] and "github.com" in repository["git"]
     [failure] = api.create(item).json()["failures"]
     assert "hunter2" not in failure["git"] and "github.com" in failure["git"]
+
+
+@pytest.mark.parametrize("setting", ["remote.origin.url", "url.{}.insteadOf"], ids=["remote", "instead-of"])
+@pytest.mark.parametrize(("url", "words", "shown"), [
+    ("ssh://jdoe:hunter2-secret@example.com/server",
+     "jdoe:hunter2-secret@example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+     "[redacted]@example.com: Permission denied (publickey).\nfatal: Could not read from remote repository."),
+    ("ssh://jdoe:hunter2%21secret@example.com:2222/server",
+     "jdoe:hunter2!secret@example.com: Permission denied (publickey).", "[redacted]@example.com: Permission denied (publickey)."),
+    ("https://jdoe:hunter2/secret@example.com/server",
+     "fatal: unable to access 'https://jdoe:hunter2/secret@example.com/server/': URL rejected: Port number was not a decimal number",
+     "fatal: unable to access 'https://[redacted]@example.com/server/': URL rejected: Port number was not a decimal number"),
+], ids=["ssh", "ssh-encoded", "raw-slash"])
+def test_gits_words_never_show_a_password_that_stands_outside_a_url_git_can_read(  # noqa: F811
+    api, monkeypatch, setting, url, words, shown,  # noqa: F811
+):
+    repository = api.repository("server")
+    item = api.work_item()
+    git(repository.checkout, "config", setting.format(url), url if setting == "remote.origin.url" else "work:")
+
+    def around(cwd, args, run):
+        return subprocess.CompletedProcess(args, 128, "", words) if args[0] == "ls-remote" else run()
+
+    _wrap_git(monkeypatch, around)
+    assert [checked["git"] for checked in api.check(item).json()["repositories"]] == [shown]
+    assert [failure["git"] for failure in api.create(item).json()["failures"]] == [shown]
+
+
+@pytest.mark.parametrize("password", ["hunter2", "'hunter2 secret'", '"hunter2 secret"'], ids=["bare", "quoted", "double-quoted"])
+def test_gits_words_never_show_the_password_of_sshpass(api, password):  # noqa: F811
+    repository = api.repository("server")
+    git(repository.checkout, "remote", "set-url", "origin", "ssh://jdoe@example.invalid/server")
+    environment = {**DESKTOP_ENV, "GIT_SSH_COMMAND": f"sshpass-absent; sshpass -p {password} absent-ssh"}
+    [checked] = api.check(api.work_item(), environment=environment).json()["repositories"]
+    assert "sshpass -p [redacted] absent-ssh" in checked["git"] and "hunter2" not in checked["git"]
+
+
+@pytest.mark.parametrize(("url", "words"), [
+    ("https://example.com:8443/server@v2", "fatal: unable to access 'https://example.com:8443/server@v2/': Could not resolve host: example.com"),
+    ("ssh://git@example.com/server", "git@example.com: Permission denied (publickey)."),
+], ids=["at-sign-in-the-path", "user-alone"])
+def test_gits_words_stay_whole_for_a_url_with_no_password(api, monkeypatch, url, words):  # noqa: F811
+    repository = api.repository("server")
+    git(repository.checkout, "remote", "set-url", "origin", url)
+    _wrap_git(monkeypatch, lambda cwd, args, run: subprocess.CompletedProcess(args, 128, "", words) if args[0] == "ls-remote" else run())
+    assert [failure["git"] for failure in api.create(api.work_item()).json()["failures"]] == [words]
+
+
+def test_a_login_the_remote_refused_is_named_and_not_that_none_is_left(api, monkeypatch):  # noqa: F811
+    """Git drops a refused login from its credential helper, so the second ask has none to send."""
+    api.repository("server")
+    refused = "remote: Invalid username or token.\nfatal: Authentication failed for 'https://github.com/example/server/'"
+    answers = iter([refused, "fatal: could not read Username for 'https://github.com': terminal prompts disabled"])
+
+    def around(cwd, args, run):
+        return subprocess.CompletedProcess(args, 128, "", next(answers)) if args[0] == "ls-remote" else run()
+
+    _wrap_git(monkeypatch, around)
+    assert [failure["git"] for failure in api.create(api.work_item()).json()["failures"]] == [refused]
+    assert next(answers, None) is None
 
 
 def test_gits_words_keep_githubs_sign_on_link_whole(api, monkeypatch):  # noqa: F811

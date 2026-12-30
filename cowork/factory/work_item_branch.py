@@ -38,7 +38,7 @@ work item before any Git runs.
 Git runs in the environment desktop main sends, without the variables that
 point Git at another repository, whether desktop main or the sidecar's own
 environment sets them, with prompts off and a timeout. Its words are shown
-with any credential of the remote's URL removed. Desktop main calls the
+with any credential of the remote's URL and ``sshpass``'s password removed. Desktop main calls the
 branch route before it records the go, so the first session record carries
 the branch. The window reads where a creation stands, repository by
 repository, from its run (``branch_runs``).
@@ -53,6 +53,7 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
+from urllib.parse import unquote
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -117,6 +118,10 @@ GIT_TIMED_OUT = "Git did not finish in time"
 #: The user info an http or https URL holds before its host, which can be a bare access token. ``sanitize`` removes a
 #: password and keeps the user name.
 _URL_USER = re.compile(r"""(https?://)[^\s/\\?#'"`<>@]+@""", re.IGNORECASE)
+#: The password ``sshpass`` takes on its command line, which a shell repeats when it can't run ``GIT_SSH_COMMAND``.
+_SSHPASS_PASSWORD = re.compile(r"""(\bsshpass\s+-p\s*)(?:'[^']*'|"[^"]*"|\S+)""")
+#: The settings that hold a URL Git may go to, in a value or, for ``insteadOf``, in the name.
+_URL_SETTINGS = r"^(remote\..*\.url|url\..*\.insteadof)$"
 #: Cowork's words, in a 503, when Git made the branch, the record of it
 #: failed, and Cowork removed what this call made.
 NOT_RECORDED = "Cowork made the branch but could not record it, so it removed it again"
@@ -257,9 +262,24 @@ class GitAnswer(NamedTuple):
     error: str
 
 
-def _shown(words: str) -> str:
+def _url_passwords(url: str) -> set[str]:
+    """What ``url`` says of its password: ``user:password`` and the password, each as written and decoded. A password
+    with a raw slash in it reaches past the first one, where the host's name ends in any other URL."""
+    _, _, rest = url.partition("://")
+    host = rest.partition("/")[0]
+    _, colon, port = host.partition(":")
+    login = (host if "@" in host or not colon or port.isdecimal() else rest).rpartition("@")[0]
+    password = login.partition(":")[2]
+    return {form for text in (login, password) if password for form in (text, unquote(text))}
+
+
+def _shown(words: str, *, urls: Iterable[str] = ()) -> str:
     """Git's words with any credential of the remote's URL removed, and capped only then: a cut inside a URL would
-    leave the start of its credential with nothing to tell it by."""
+    leave the start of its credential with nothing to tell it by. ``urls`` are the checkout's own, since ssh repeats
+    ``user:password`` with no URL around it, and Git repeats a URL it can't read as it stands."""
+    for password in sorted({text for url in urls for text in _url_passwords(url)}, key=len, reverse=True):
+        words = words.replace(password, REDACTED)
+    words = _SSHPASS_PASSWORD.sub(rf"\g<1>{REDACTED}", words)
     return _URL_USER.sub(rf"\g<1>{REDACTED}@", str(sanitize(words)))[:GIT_FAILURE_MAX_CHARS]
 
 
@@ -273,6 +293,7 @@ class _Git:
         self._runner = GitRunner()
 
     def run(self, *args: str, timeout: int = GIT_TIMEOUT_SECONDS) -> GitAnswer:
+        asks_remote = args[0] in ("ls-remote", "fetch")
         # An empty input closes Git's stdin, so nothing waits on it. Without the
         # repository variables, the checkout Git runs in is the repository it works on.
         try:
@@ -284,9 +305,15 @@ class _Git:
             if not git_timed_out(error=error):
                 raise
             # The runner's own words show the command line. The cause stays, so the error still reads as a timeout.
-            words = REMOTE_TIMED_OUT if args[0] in ("ls-remote", "fetch") else GIT_TIMED_OUT
-            raise WorkspaceError(words) from error.__cause__
-        return GitAnswer(result.returncode, result.stdout, _shown(git_words(result)) if result.returncode != 0 else "")
+            raise WorkspaceError(REMOTE_TIMED_OUT if asks_remote else GIT_TIMED_OUT) from error.__cause__
+        if result.returncode == 0:
+            return GitAnswer(0, result.stdout, "")
+        return GitAnswer(result.returncode, result.stdout, _shown(git_words(result), urls=self._urls() if asks_remote else ()))
+
+    def _urls(self) -> list[str]:
+        """Each URL the checkout's settings hold."""
+        settings = self.run("config", "--get-regexp", _URL_SETTINGS).output
+        return [word for word in settings.split() if "://" in word]
 
     def lines(self, *args: str) -> list[str]:
         answer = self.run(*args)
