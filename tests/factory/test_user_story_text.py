@@ -132,6 +132,58 @@ def test_a_fence_or_a_comment_state_leaves_open_is_closed(state, stored):
     assert with_update(markdown=updated, state="Done.", checks=[]) == page.replace("Nothing started.", "Done.")
 
 
+#: A page whose State has a fold and two sections below it, which no text above them may take.
+FULL_STORY = f"{STORY}\n>>> The full plan\n\nSix steps.\n\n## Links\n\nA link.\n\nMy own notes\n---\n\nKeep this.\n"
+LEFT_OPEN = "invalid_argument: A code block or an HTML block is left open"
+
+in_a_list = pytest.mark.parametrize("text", [
+    "Built. The run:\n\n- ```sh\n  pytest -q\n  ```\n- 3 passed", "1. ```\n   pytest\n   ```", "- ~~~\n  pytest\n  ~~~",
+    "- One\n  - ```\n    pytest\n    ```", "- Ran:\n  ```\n  pytest", "2) ~~~ sh\n   pytest", "- <pre>\n  pytest", "- <!-- later",
+    "<pre>\npytest\n</pre>",
+], ids=[
+    "a bullets line", "a numbered items line", "tildes", "a nested bullets line", "left open in an item",
+    "tildes left open in an item", "a pre left open in an item", "a comment left open in an item", "a closed pre",
+])
+
+
+@in_a_list
+def test_a_block_that_ends_with_its_list_item_saves_as_sent_and_hides_nothing_below(text):
+    updated = with_update(markdown=FULL_STORY, state=text, checks=[])
+    assert updated == FULL_STORY.replace("Nothing started.", text)
+    assert with_update(markdown=updated, state="Done.", checks=[]) == FULL_STORY.replace("Nothing started.", "Done.")
+
+    added = with_text_before_state(markdown=FULL_STORY, text=text)
+    assert added == FULL_STORY.replace("## State", f"{text}\n\n## State")
+    assert with_update(markdown=added, state="Done.", checks=[]) == added.replace("Nothing started.", "Done.")
+
+
+@pytest.mark.parametrize("text", ["<pre>\npytest", "Ran:\n\n<script>\nrun()", "<![CDATA[\nx"])
+def test_a_block_that_no_line_of_coworks_closes_is_refused(text):
+    refused = refusal(FULL_STORY, state=text)
+    assert refused.agent_text().startswith(LEFT_OPEN) and "put the text in the Findings" in refused.hint
+    with pytest.raises(StoryUpdateRefused) as refused:
+        with_text_before_state(markdown=FULL_STORY, text=text)
+    assert refused.value.agent_text().startswith(LEFT_OPEN)
+
+
+def test_a_text_that_would_hide_a_heading_outside_it_is_refused():
+    # An HTML block runs to the next blank line, and this page has none between State and the next heading.
+    assert refusal("## State\nOld.\n## Links\n", state="<div>\nDone.").agent_text().startswith(LEFT_OPEN)
+    # At the top of a page, a line of dashes opens front matter, which runs to the page's next such line.
+    page = "## State\n\nOld.\n\n---\n\n## Links\n"
+    with pytest.raises(StoryUpdateRefused) as refused:
+        with_text_before_state(markdown=page, text="---\nThe user adds this.")
+    assert refused.value.agent_text().startswith(LEFT_OPEN)
+    # A block the page itself leaves open would hold the State section Cowork adds below it.
+    assert refusal("# Plan\n\n<pre>\nSix steps.\n", state="Done.").agent_text().startswith(LEFT_OPEN)
+
+
+def test_a_checkbox_below_a_fence_in_a_list_is_found_and_one_in_the_fence_is_not():
+    page = "## Acceptance criteria\n\n- ```\n  - [ ] An example\n  ```\n- [ ] The real one\n"
+    assert with_update(markdown=page, state=None, checks=[check("The real one")]) == page.replace("[ ] The", "[x] The")
+    assert str(refusal(page, checks=[check("An example")])) == "criterion_not_found"
+
+
 def test_state_drops_hidden_characters_and_refuses_text_that_holds_nothing_else():
     assert "\nDone.\n" in with_update(markdown=STORY, state="Do\u202ene.\x07", checks=[])
     assert "holds no text" in refusal(STORY, state=" \n\u200e\n").hint
@@ -140,7 +192,9 @@ def test_state_drops_hidden_characters_and_refuses_text_that_holds_nothing_else(
 @pytest.mark.parametrize(("page", "joined"), [
     ("# Plan\n\nText.", "# Plan\n\nText.\n\n"), ("# Plan\n\nText.\n", "# Plan\n\nText.\n\n"),
     ("# Plan\r\n\r\nText.\r\n", "# Plan\r\n\r\nText.\r\n\r\n"), ("", ""),
-    ("# Plan\n\n```\ncode\n", "# Plan\n\n```\ncode\n```\n\n"), ("# Plan\n\n### State\n\nOld.\n", "# Plan\n\n### State\n\nOld.\n\n"),
+    ("# Plan\n\n```\ncode\n", "# Plan\n\n```\ncode\n```\n\n"), ("# Plan\r\n\r\n```\r\ncode", "# Plan\r\n\r\n```\r\ncode\r\n```\r\n\r\n"),
+    ("---\nrun: |\n  ```\n---\n\nText.\n", "---\nrun: |\n  ```\n---\n\nText.\n\n"), ("- ```\n  code\n  ```\n", "- ```\n  code\n  ```\n\n"),
+    ("# Plan\n\n### State\n\nOld.\n", "# Plan\n\n### State\n\nOld.\n\n"),
 ])
 def test_a_plan_with_no_state_section_gets_one_at_its_end(page, joined):
     newline = "\r\n" if "\r\n" in page else "\n"
@@ -158,6 +212,16 @@ def test_a_plan_with_no_state_section_gets_one_at_its_end(page, joined):
 ])
 def test_an_empty_or_restyled_state_section_is_found(page, updated):
     assert with_update(markdown=page, state="Done.", checks=[]) == updated
+
+
+@pytest.mark.parametrize("heading", ["## State:", "## **State:** ##", "## State :", "State:\n---"])
+def test_a_heading_typed_with_a_colon_is_the_section_it_names(heading):
+    page = STORY.replace("## State", heading).replace("## Acceptance criteria", "## Acceptance criteria:")
+    updated = with_update(markdown=page, state="Done.", checks=[check("It retries three times.")])
+    assert updated == page.replace("Nothing started.", "Done.").replace("- [ ] It retries", "- [x] It retries", 1)
+    assert with_text_before_state(markdown=page, text="A line.") == page.replace(heading, f"A line.\n\n{heading}")
+    # Only one colon is dropped, so another name stays another name.
+    assert with_update(markdown="## State::\n\nOld.\n", state="Done.", checks=[]).endswith("\n\n## State\n\nDone.\n")
 
 
 def test_a_page_with_only_a_request_has_no_checkbox_to_tick():
@@ -187,12 +251,13 @@ def test_a_refusal_lists_a_bounded_part_of_the_criteria():
 @pytest.mark.parametrize(("page", "added"), [
     ("# Plan\n\n## State\n\nOld.\n", "# Plan\n\nA line.\n\n## State\n\nOld.\n"),
     ("# Plan\n## State\n", "# Plan\n\nA line.\n\n## State\n"), ("## State\n", "A line.\n\n## State\n"),
-    ("The request", "The request\n\nA line."), ("", "A line."),
+    ("The request", "The request\n\nA line."), ("", "A line."), ("The request\n", "The request\n\nA line."),
 ])
 def test_added_text_goes_before_state_or_at_the_end(page, added):
     assert with_text_before_state(markdown=page, text="\nA line.") == added
 
 
-def test_added_text_that_leaves_a_fence_open_takes_no_state():
-    page = with_text_before_state(markdown="# Plan\n\n## State\n\nOld.\n", text="```\ncode")
-    assert page == "# Plan\n\n```\ncode\n```\n\n## State\n\nOld.\n"
+@pytest.mark.parametrize(("text", "closed"), [("```\ncode", "```\ncode\n```"), ("<!-- later", "<!-- later\n-->")])
+def test_added_text_that_leaves_a_fence_or_a_comment_open_takes_no_state(text, closed):
+    page = with_text_before_state(markdown="# Plan\n\n## State\n\nOld.\n", text=text)
+    assert page == f"# Plan\n\n{closed}\n\n## State\n\nOld.\n"

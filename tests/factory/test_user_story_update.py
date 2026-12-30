@@ -190,6 +190,26 @@ async def test_arguments_that_would_change_more_are_refused(signed_story, factor
     assert note_text(factory_home, item.notes_page_id) == PLAN
 
 
+async def test_a_code_block_in_a_list_never_costs_the_sections_below_state(signed_story, factory_home):
+    """Both writers of the page send a fence that opens on a list item's own line, and State is then updated again."""
+    below = "\n## Links\n\n- https://example.com/design\n\n## My own notes\n\nKeep this.\n"
+    item, scope, _, client = await signed_story(draft=PLAN + below)
+    builder, coordinator = started(scope, "builder"), coordinator_of(scope)
+    assert await mcp.library_call(client, builder, TOOL, state="The run:\n\n- ```sh\n  pytest -q\n  ```") == {"version": 3}
+    added = "The user adds:\n\n1. ```sh\n   npm test\n   ```"
+    assert await mcp.library_call(client, coordinator, "work_item_note_append", work_item_id=item.id,
+                                  markdown=added) == {"version": 4}
+    assert await mcp.library_call(client, builder, TOOL, state="Built.") == {"version": 5}
+    assert note_text(factory_home, item.notes_page_id) == (
+        PLAN.replace("## State", f"{added}\n\n## State").replace("Nothing started.", "Built.") + below)
+
+    refused = "invalid_argument: A code block or an HTML block is left open"
+    assert (await mcp.library_call(client, builder, TOOL, state="<pre>\npytest")).startswith(refused)
+    assert (await mcp.library_call(client, coordinator, "work_item_note_append", work_item_id=item.id,
+                                   markdown="<pre>\nnpm test")).startswith(refused)
+    assert versions(factory_home, item.notes_page_id)[-1][0] == 5
+
+
 async def test_the_users_own_edits_stay_in_the_window_and_in_the_file(signed_story, factory_home):
     item, scope, _, client = await signed_story()
     builder = started(scope, "builder")

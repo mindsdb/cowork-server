@@ -1055,11 +1055,14 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
             # A to-do runs no agent, and the person alone keeps its note until their Start makes it a work item.
             # The write reads the type, so the note it saves is a work item's at that moment.
             raise ToolRefusal("not_your_work_item")
-        appended = change_user_story(
-            session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
-            page_id=item.notes_page_id, change=lambda head: with_text_before_state(markdown=head, text=args.markdown),
-            session_id=caller.session_id, harness=scope.harness,
-        )
+        try:
+            appended = change_user_story(
+                session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
+                page_id=item.notes_page_id, change=lambda head: with_text_before_state(markdown=head, text=args.markdown),
+                session_id=caller.session_id, harness=scope.harness,
+            )
+        except StoryUpdateRefused as refusal:
+            raise ToolRefusal(refusal.agent_text()) from None
     notifier_for(db_uri=scope.db_uri).publish()
     publish_pending_page(db_uri=scope.db_uri, page_id=appended.page_id)
     return WorkItemNoteAppendResult(version=appended.version)
