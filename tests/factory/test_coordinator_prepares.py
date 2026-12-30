@@ -16,7 +16,7 @@ from cowork.factory.contract import (
     FACTORY_ASSERTION_REQUIRED, FACTORY_MODEL_MENU_PATH, FACTORY_SIGNED_IN_ROUTES, FACTORY_WORK_ITEMS_PATH,
     FactorySignedInRoute,
 )
-from cowork.factory.coordinator_notes import NOTES_HEADING
+from cowork.factory.coordinator_notes import NOTES_HEADING, with_coordinator_notes
 from cowork.factory.coordinator_suggestions import store_suggestion, suggested_recommendation
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.events import HarnessPick
@@ -306,14 +306,23 @@ async def test_plans_start_line_quotes_the_coordinators_newest_notes_after_its_o
     head, _, quoted = line.partition("\n")
     # What the sidecar says comes first and is what it says with no notes.
     assert head == card.proposal.start_line_heads[harness]
-    assert quoted.startswith(f"\n{NOTES_HEADING}\n````coordinator-notes\nThe retry is in `sync.py`.\n")
+    assert quoted.startswith(
+        f'\n{NOTES_HEADING}\nEach "\uff20" in the notes below is an "@" as the coordinator wrote it.\n'
+        "````coordinator-notes\nThe retry is in `sync.py`.\n"
+    )
     assert quoted.endswith("\n````") and quoted.count("````") == 2
     assert "An older reading." not in line
     # Claude Code reads no file from the notes.
-    assert "@README.md" not in line
+    assert "@README.md" not in line and "Read \uff20README.md too." in line
     assert [span.model_dump() for span in start_line_spans(line)] == [
         {"start": 0, "end": len(line), "origin": "start_line"},
     ]
+
+
+@pytest.mark.parametrize("notes", ["Ask dana@example.com.", "Already \uff20wide."])
+def test_the_start_line_explains_no_character_it_left_as_the_coordinator_wrote_it(notes):
+    line = with_coordinator_notes(start_line="Plan.", notes=notes, harness="claude_code")
+    assert line == f"Plan.\n\n{NOTES_HEADING}\n```coordinator-notes\n{notes}\n```"
 
 
 async def _start_the_card(client, home, receipt: dict, pick: dict) -> str:
