@@ -110,6 +110,15 @@ def newest_version_since(*, session: Session, page_id: str, at: datetime | None,
     return session.exec(query if at is None else query.where(PageVersionRow.created_at > at)).one()
 
 
+def only_the_user_saved_since(*, session: Session, page_id: str, version: int) -> bool:
+    """Whether every version of the page after ``version`` is the user's own save in Cowork. An edit of the file counts
+    as another's, since anyone may have made it."""
+    actors = session.exec(
+        select(PageVersionRow.actor).where(PageVersionRow.page_id == page_id, PageVersionRow.version > version)
+    )
+    return all(actor["kind"] == "user" for actor in actors)
+
+
 def agent_state_version(*, session: Session, page_id: str) -> AgentStateVersion | None:
     """The version that shows which lines under State in the User story's newest version are an agent's, or None when no
     agent wrote any there. It is the newest one with ``agent_state_lines`` that the newest version's text comes from: a

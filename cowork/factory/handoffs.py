@@ -53,7 +53,8 @@ from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, St
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.user_story import (
-    newest_plan_sign_off, newest_user_version, newest_version_since, signed_story_version, signed_version_line,
+    newest_plan_sign_off, newest_user_version, newest_version_since, only_the_user_saved_since, signed_story_version,
+    signed_version_line,
 )
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent,
@@ -1093,6 +1094,17 @@ def sign_off_buttons(then: SignOffThen | None) -> SignOffThen | None:
     the person turned off "Suggest each agent's picks", changes no button, and the answer takes the click as it is. The
     next agent's ask then proposes the pick and the start line as they stand."""
     return then.model_copy(update={"next_pick": None, "next_start_line_heads": None}) if then is not None else None
+
+
+def card_says(*, session: Session, item: WorkItem, shown: SignOffThen, now: SignOffThen | None) -> bool:
+    """Whether the card of a sign-off with ``shown`` already says what its answer does ``now`` (``sign_off_buttons``).
+    A card that names a version the signed plan replaces says so of the user's own later edits too: they read the line
+    and edited on, and a card opened again would show them the same line. A later version by anyone else is news."""
+    if (now is not None and item.notes_page_id is not None
+            and shown.replaces_edit is not None and now.replaces_edit is not None
+            and only_the_user_saved_since(session=session, page_id=item.notes_page_id, version=shown.replaces_edit)):
+        shown = shown.model_copy(update={"replaces_edit": now.replaces_edit})
+    return sign_off_buttons(shown) == sign_off_buttons(now)
 
 
 #: The agents whose sign-off takes Stop here (``handoff_answers``) on a work item whose kind has an agent after them:

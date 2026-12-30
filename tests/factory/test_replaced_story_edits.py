@@ -165,6 +165,34 @@ async def test_the_line_the_coordinator_adds_while_plan_works_counts(
         assert (await answer(web, gate, "sign_off")).status_code == 200
 
 
+@pytest.mark.parametrize("later", ["the person's", "the coordinator's"])
+async def test_only_news_opens_a_card_that_names_a_replaced_version_again(
+    caller, api, factory_work_item_project, later,  # noqa: F811
+):
+    """The person who reads the line and edits on reads nothing new in it, so their next click signs off, and their
+    last edit stays in Versions. A line the coordinator added since is news."""
+    item, scope, _, token, client = running(caller, factory_work_item_project)
+    window_save(scope, item, base=1, markdown=EDIT)
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=PLAN)
+    gate = asks(scope)[-1]
+    assert gate.handoff["then"]["replaces_edit"] == 2
+    window_save(scope, item, base=2, markdown=f"{EDIT} Log each retry.")
+    if later == "the coordinator's":
+        assert await mcp.library_call(client, coordinator_of(scope), "work_item_note_append", work_item_id=item.id,
+                                      markdown="Tell the user.") == {"version": 4}
+    async with api as web:
+        answered = await answer(web, gate, "sign_off")
+        if later == "the coordinator's":
+            assert (answered.status_code, answered.json()) == (409, {"reason": "ask_reopened"})
+            gate = asks(scope)[-1]
+            assert (gate.state, gate.handoff["then"]["replaces_edit"]) == ("open", 4)
+            answered = await answer(web, gate, "sign_off")
+        assert answered.status_code == 200, answered.text
+    story = {"db_uri": scope.db_uri, "owner_user_id": scope.user_id, "page_id": item.notes_page_id}
+    assert library.get_page(**story).body_markdown == PLAN
+    assert library.get_page_version(**story, version=3).body_markdown == f"{EDIT} Log each retry."
+
+
 def test_a_version_from_before_plan_started_does_not_count(
     caller, factory_work_item_project,  # noqa: F811
 ):
