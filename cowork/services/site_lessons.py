@@ -14,6 +14,7 @@ import logging
 import re
 from collections.abc import Iterable
 from pathlib import Path
+from uuid import UUID
 
 from anton.core.browser.lesson_filters import (
     drop_reason,
@@ -35,6 +36,12 @@ from anton.core.browser.lesson_store import (
     parse,
     render,
 )
+from anton.core.browser.step_log import user_texts
+
+from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import ScopedSession, TenantScope, scoped_user_storage_root
+from cowork.services.conversations import ConversationService
+from cowork.services.projects import is_comparison_sandbox
 
 logger = logging.getLogger(__name__)
 
@@ -172,3 +179,75 @@ def apply_turn_site_lessons(
         else:
             _dropped("entry", "conflict")
     return stored
+
+
+def site_lessons_folder(scope: TenantScope) -> Path:
+    """The person's own lessons folder, the one the pod mounts read only."""
+    base = Path(get_app_settings().site_lessons_dir).expanduser()
+    return scoped_user_storage_root(base, scope, store="site_lessons")
+
+
+def turn_site_lessons_block(session: ScopedSession, *, comparison: bool) -> dict | None:
+    """The ``site_lessons`` field of a cloud turn whose person has "Learn from
+    sites" on, None without a user. The folder is made here, before the job
+    is queued, since a subPath mount needs it. A comparison side reads
+    lessons but never writes them."""
+    scope = session.scope
+    if not scope.user_id:
+        return None
+    site_lessons_folder(scope).mkdir(parents=True, exist_ok=True)
+    return {"write": not comparison}
+
+
+def turn_user_texts(history: list, input_text: str) -> list[str]:
+    """The person's messages the pod's lesson writer reads: the seeded
+    history and this turn's input."""
+    return user_texts([*history, {"role": "user", "content": input_text}])
+
+
+def typed_values(rows: object) -> list[str]:
+    """What the turn's browser calls typed, picked or gave a run, from the
+    tool_use blocks of the pod's ``turn_history`` rows."""
+    values: list[str] = []
+    for row in rows if isinstance(rows, list) else []:
+        content = row.get("content") if isinstance(row, dict) and row.get("role") == "assistant" else None
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("name") != "browser":
+                continue
+            call = block.get("input")
+            if not isinstance(call, dict):
+                continue
+            step = call.get("step")
+            if isinstance(step, dict):
+                values.append(_step_value(step))
+            inputs = call.get("inputs")
+            if isinstance(inputs, dict):
+                values += [v for v in inputs.values() if isinstance(v, str)]
+    return values
+
+
+def _step_value(step: dict) -> str:
+    """The value the pod's step log keeps for one step, as anton builds it."""
+    if step.get("action") == "type":
+        return str(step.get("text", ""))
+    if step.get("action") == "select":
+        picked = step.get("value", step.get("values"))
+        return ", ".join(str(v) for v in (picked if isinstance(picked, list) else [picked]) if v is not None)
+    return ""
+
+
+def store_turn_site_lessons(
+    session: ScopedSession, *, conv_id: UUID, entries: object, user_texts: list[str], typed: list[str],
+) -> int:
+    """Check and store one cloud turn's site lessons for the turn's person,
+    never for a comparison side. The caller stores them only for a turn that
+    sent the field with ``write`` true, so with "Learn from sites" on."""
+    scope = session.scope
+    if not scope.user_id:
+        logger.info("site lessons not stored: no user", extra={"event": "turn_site_lessons_off"})
+        return 0
+    project = ConversationService(session).get_conversation(conv_id).project
+    if is_comparison_sandbox(getattr(project, "name", None)):
+        logger.info("site lessons not stored: comparison side", extra={"event": "turn_site_lessons_off"})
+        return 0
+    return apply_turn_site_lessons(site_lessons_folder(scope), entries, user_texts, typed)

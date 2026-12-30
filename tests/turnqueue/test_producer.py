@@ -602,6 +602,32 @@ async def test_memory_off_reaches_the_job_params_with_no_memory_block(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("user_id, sent, expected", [
+    ("user-1", {"write": True}, {"write": True}),
+    ("user-1", {"write": False}, {"write": False}),
+    ("user-1", None, None),
+    (None, {"write": True}, None),
+])
+async def test_site_lessons_reach_the_job_only_for_a_turn_with_a_user(monkeypatch, user_id, sent, expected):
+    """With or without a browser block: the controller mounts the lessons
+    folder by this field, so the mount does not flip between turns."""
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+
+    await _drain(
+        prod.stream_remote_replies(
+            conversation_id="conv-1", org_id="org-1", user_id=user_id, input_text="hi", model="m",
+            site_lessons=sent,
+        )
+    )
+
+    params = json.loads(fake.added[0][1]["payload"])["params"]
+    assert params.get("site_lessons") == expected
+    assert "browser" not in params
+
+
+@pytest.mark.asyncio
 async def test_memory_on_reaches_the_job_params_with_no_memory_off_flag(monkeypatch):
     """The same job with memory_off left at its default sends the project
     memory block and no memory_off key at all, not a false one: an older

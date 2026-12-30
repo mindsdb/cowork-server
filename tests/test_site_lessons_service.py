@@ -5,9 +5,13 @@ from __future__ import annotations
 import hashlib
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
+import pytest
 from anton.core.browser.lesson_store import MAX_PITFALLS, Lesson, SiteLessons, parse, render
 
+from cowork.services import site_lessons as service
 from cowork.services.site_lessons import MAX_ENTRIES, MAX_TEXT_BYTES, apply_turn_site_lessons
 
 SITE = "shop.example"
@@ -152,3 +156,78 @@ def test_an_unchanged_file_is_not_written_again(tmp_path):
     current = _file(pitfalls=["Close the cookie banner first"])
     (tmp_path / f"{SITE}.md").write_text(current, encoding="utf-8")
     assert _apply(tmp_path, current, base=_hash(current)) == 0
+
+
+# ── the turn's field, the values and the gates ───────────────────────────────
+
+class _Session:
+    def __init__(self, user_id="user-1") -> None:
+        self.scope = SimpleNamespace(user_id=user_id)
+
+
+@pytest.fixture()
+def lessons_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "site_lessons_folder", lambda scope: tmp_path / "lessons")
+    return tmp_path / "lessons"
+
+
+def test_the_field_needs_a_user(lessons_folder):
+    assert service.turn_site_lessons_block(_Session(user_id=None), comparison=False) is None
+    assert not lessons_folder.exists()
+
+
+def test_the_field_makes_the_folder_and_a_comparison_side_may_not_write(lessons_folder):
+    assert service.turn_site_lessons_block(_Session(), comparison=False) == {"write": True}
+    assert lessons_folder.is_dir()
+    assert service.turn_site_lessons_block(_Session(), comparison=True) == {"write": False}
+
+
+def _with_project(monkeypatch, name):
+    project = SimpleNamespace(name=name)
+
+    class _Conversations:
+        def __init__(self, session):
+            pass
+
+        def get_conversation(self, conv_id):
+            return SimpleNamespace(project=project)
+
+    monkeypatch.setattr(service, "ConversationService", _Conversations)
+
+
+def _store(text=None):
+    entries = [{"site": SITE, "text": text or _file(pitfalls=["Close the cookie banner first"]), "base": None}]
+    return service.store_turn_site_lessons(_Session(), conv_id=uuid4(), entries=entries, user_texts=[], typed=[])
+
+
+def test_lessons_are_stored_for_the_turns_person(lessons_folder, monkeypatch):
+    _with_project(monkeypatch, "acme")
+    assert _store() == 1
+    assert (lessons_folder / f"{SITE}.md").is_file()
+
+
+def test_nothing_is_stored_for_a_comparison_side(lessons_folder, monkeypatch):
+    _with_project(monkeypatch, "_comparison-abc")
+    assert _store() == 0
+    assert not lessons_folder.exists()
+
+
+def test_typed_values_come_from_the_browser_calls_in_the_history_rows():
+    rows = [
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Typing"},
+            {"type": "tool_use", "name": "browser", "input": {"action": "act", "step": {"action": "type", "text": "Ann Lee"}}},
+            {"type": "tool_use", "name": "browser", "input": {"action": "act", "step": {"action": "select", "value": ["2", "3"]}}},
+            {"type": "tool_use", "name": "browser", "input": {"action": "run", "inputs": {"city": "Porto"}}},
+            {"type": "tool_use", "name": "scratchpad", "input": {"step": {"action": "type", "text": "not a browser"}}},
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        "not a row",
+    ]
+    assert [v for v in service.typed_values(rows) if v] == ["Ann Lee", "2, 3", "Porto"]
+    assert service.typed_values(None) == []
+
+
+def test_the_user_texts_are_the_history_and_the_input():
+    history = [{"role": "user", "content": "find a hotel"}, {"role": "assistant", "content": "Which city?"}]
+    assert service.turn_user_texts(history, "Lisbon") == ["find a hotel", "Lisbon"]
