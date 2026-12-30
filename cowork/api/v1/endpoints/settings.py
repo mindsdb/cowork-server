@@ -317,7 +317,7 @@ def _web_search_url_refusal(url: str) -> str | None:
     return None if search_base_url_supported() else _SEARCH_URL_UNSUPPORTED
 
 
-def _reject_web_search_url_without_host(*, updates: dict[str, Any]) -> None:
+def _reject_unusable_web_search_url(*, updates: dict[str, Any]) -> None:
     """400 on saving a ``web_search_base_url`` that can't be used
     (`_web_search_url_refusal`). Clearing it is always fine."""
     updates = updates or {}
@@ -458,7 +458,7 @@ async def bulk_upsert_settings(
     _reject_approvals_off_stamp(keys=live_keys)
     _reject_malformed_role_defaults(body.values or {})
     _reject_decision_model_url_without_host(updates=body.values or {})
-    _reject_web_search_url_without_host(updates=body.values or {})
+    _reject_unusable_web_search_url(updates=body.values or {})
     await _reject_unservable_models(scope, body.values or {}, request)
     await _reject_router_for_code(scope, body.values or {})
     await _reject_browser_that_cant_run(scope, body.values or {}, request)
@@ -491,7 +491,7 @@ async def upsert_setting(
     _reject_approvals_off_stamp(keys=[key])
     _reject_malformed_role_defaults({key: body.value})
     _reject_decision_model_url_without_host(updates={key: body.value})
-    _reject_web_search_url_without_host(updates={key: body.value})
+    _reject_unusable_web_search_url(updates={key: body.value})
     await _reject_unservable_models(scope, {key: body.value}, request)
     await _reject_router_for_code(scope, {key: body.value})
     await _reject_browser_that_cant_run(scope, {key: body.value}, request)

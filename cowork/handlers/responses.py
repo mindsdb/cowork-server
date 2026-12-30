@@ -48,7 +48,7 @@ from cowork.db.units import (
     run_to_completion,
     run_turn_end_record,
 )
-from cowork.harnesses.base import ATTACHED_IMAGE_TAG, available_harness_ids, get_harness, prompt_text, turn_context_prefixes, typed_text
+from cowork.harnesses.base import available_harness_ids, get_harness, prompt_text
 from cowork.handlers import direct_answer, fast_search, jev_route
 from cowork.services.providers import build_llm_client, minds_chat_base_url
 from cowork.handlers.first_take import FirstTake, clears_take as first_take_clears
@@ -108,7 +108,7 @@ from cowork.turnqueue.redis_client import (
     get_redis,
 )
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
-from cowork.schedule_timing import run_clock_block
+from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from cowork.services.artifact_adopt import adopt_before_turn, adopt_staged_artifacts
 from cowork.services.artifact_writable import writable_artifacts_for_turn
@@ -189,7 +189,13 @@ from cowork.services.comparisons import (
 )
 from cowork.services.connectors.vault_secrets import register_vault_secrets
 from cowork.services.conversations import ConversationService, read_earlier_answers
-from cowork.services.files import FileService, attachment_purpose, project_file_names, project_instructions_line
+from cowork.services.files import (
+    FileService,
+    attachment_purpose,
+    project_file_names,
+    project_holds_files,
+    project_instructions_line,
+)
 from cowork.services.live_apps import use_live_app_launcher
 from cowork.services import product_permissions
 from cowork.services.product_permissions import (
@@ -215,15 +221,13 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-# Every block the server puts ahead of what the person typed: the doc ones,
-# a scheduled run's clock, and the web search the turn already made.
 # The label right before each image a turn carries (ENG-5498): the app puts
 # `[image 1]`, `[image 2]` in the text where the person pasted them, numbered
 # by the images' order in `attachment_ids`; this line tells the model which
 # image is which, and which attached file (by id, which is in its path in the
 # prompt's attachment list: pasted screenshots all arrive as `image.png`).
-# Context, never part of what the person typed or a title. The tag
-# (ATTACHED_IMAGE_TAG) lives in cowork.harnesses.base, beside typed_text.
+# Context, never part of what the person typed or a title.
+ATTACHED_IMAGE_TAG = "attached-image"
 
 
 def attached_image_label(n: int, filename: str, file_id: str) -> dict:
@@ -235,7 +239,12 @@ def attached_image_label(n: int, filename: str, file_id: str) -> dict:
     }
 
 
-_TURN_CONTEXT_PREFIXES = turn_context_prefixes()
+# Every block the server puts ahead of what the person typed: the doc ones,
+# a scheduled run's clock, an image's label and the web search the turn
+# already made (ENG-6076).
+_TURN_CONTEXT_PREFIXES = (
+    *CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>", f"<{ATTACHED_IMAGE_TAG}>", f"<{fast_search.RESULTS_TAG} ",
+)
 
 
 def _with_web_results(blocks: list[dict], web: fast_search.WebHandoff | None) -> list[dict]:
@@ -278,6 +287,9 @@ def _web_rows(found: fast_search.WebSearch | None, text: str, other_rows) -> lis
 #: before the agent gets the results or the turn saves them. It started when
 #: the results landed, beside the route decision, so it is usually done.
 _SCREEN_WAIT_SECONDS = 0.8
+#: The same wait before a direct answer may be grounded on the results; past
+#: it the answer runs on its own web search, as before the early search.
+_GROUNDED_SCREEN_WAIT_SECONDS = 0.5
 
 
 async def _for_agent(web: fast_search.WebHandoff | None) -> fast_search.WebHandoff | None:
@@ -288,9 +300,11 @@ async def _for_agent(web: fast_search.WebHandoff | None) -> fast_search.WebHando
 
 
 def _typed_text(blocks: list[dict]) -> str:
-    """What the person typed, without the blocks the server puts ahead of it
-    (`cowork.harnesses.base.typed_text`)."""
-    return typed_text(blocks)
+    """What the person typed, without the blocks the client puts ahead of it:
+    the doc open beside the chat and the Output: Doc choice. Empty when they
+    typed nothing ("Edit with agent")."""
+    own = [b for b in blocks if b.get("type") == "text" and not str(b.get("text", "")).startswith(_TURN_CONTEXT_PREFIXES)]
+    return prompt_text(own)
 
 
 def _pod_input_text(blocks: list[dict]) -> str:
@@ -386,6 +400,11 @@ _DIRECT_DELEGATED_METADATA = {
     "response_route": DELEGATED_AGENTIC,
     "response_route_reason": "direct_answer_delegated",
 }
+
+#: How long the caller's connections are kept for Jev's context note.
+_CONNECTIONS_CACHE_SECONDS = 60.0
+_CONNECTIONS_CACHE_ENTRIES = 1024
+_connections_cache: dict[tuple, tuple[float, list[dict]]] = {}
 
 #: How long Jev waits for its context note. Past this Jev decides without it,
 #: and the files rule the note replaced applies (`ResponsesHandler._jev_note`).
@@ -1372,7 +1391,7 @@ class ResponsesHandler:
             # The search Jev kept for the turn (_route_request), if any: the
             # direct answer writes from it, the agent reads it as context.
             pending_search, self.pending_search = self.pending_search, None
-            citations = fast_search.CLIENT_FEATURE in request.client_features
+            citations = self._shows_sources
             trace_metadata = {
                 **trace_metadata,
                 "response_route": route.route,
@@ -1455,10 +1474,12 @@ class ResponsesHandler:
                         metadata={**trace_metadata, **({"correlation_id": cid} if (cid := (turn_llm or {}).get("correlation_id")) else {})},
                     ))
                     try:
+                        grounded = (
+                            await web.screened(wait=_GROUNDED_SCREEN_WAIT_SECONDS) if web is not None else None
+                        )
                         completed = await direct_answer.complete_answer(
-                            self._grounded_binding(answer_binding) if web is not None else answer_binding,
-                            history=answer_history, needs_search=route.needs_search,
-                            sources=web.search if web is not None else None,
+                            self._grounded_binding(answer_binding) if grounded is not None else answer_binding,
+                            history=answer_history, needs_search=route.needs_search, sources=grounded,
                         )
                     finally:
                         reset_trace_context(token)
@@ -1901,6 +1922,30 @@ class ResponsesHandler:
             session.rollback()
             return None
 
+    async def _turn_connections(self) -> list[dict]:
+        """The caller's connections for Jev's context note (`listed_connections`),
+        kept for `_CONNECTIONS_CACHE_SECONDS` per organization and person: every
+        routed turn reads them. On the web the read reuses the route gate's
+        long-lived client instead of opening one per turn."""
+        key = (self.scope.org_id, self.scope.user_id)
+        cached = _connections_cache.get(key)
+        if cached is not None and time.monotonic() - cached[0] < _CONNECTIONS_CACHE_SECONDS:
+            return cached[1]
+        listed = await listed_connections(self.scope, client=jev_route._http_client() if self.scope.org_mode else None)
+        _connections_cache[key] = (time.monotonic(), listed)
+        while len(_connections_cache) > _CONNECTIONS_CACHE_ENTRIES:
+            _connections_cache.pop(next(iter(_connections_cache)))
+        return listed
+
+    async def _project_has_files(self, project_path: str) -> bool:
+        """project_holds_files on the file store's threads, with no database
+        session held. True when the read fails."""
+        try:
+            return await run_efs(partial(project_holds_files, project_path), scope=self.scope)
+        except Exception:
+            logger.warning("[responses] could not check the project's files", exc_info=True)
+            return True
+
     async def _jev_context_note(
         self, *, project_path: str | None, attached_files: tuple[str, ...] | None, disabled: list[dict] | None,
     ) -> _ContextNote:
@@ -1927,7 +1972,7 @@ class ResponsesHandler:
         async def connectors() -> tuple[list[str], bool]:
             off = {(d.get("engine"), d.get("name")) for d in (disabled or [])}
             try:
-                listed = await listed_connections(self.scope)
+                listed = await self._turn_connections()
             except Exception:
                 logger.info("[responses] could not list the connections for Jev", exc_info=True)
                 return [], False
@@ -2449,10 +2494,11 @@ class ResponsesHandler:
         except Exception:
             logger.info("[responses] Jev's context note was not read in time", exc_info=True)
             project_path, attached = self._note_inputs
-            note = _ContextNote(
-                text="", complete=False,
-                may_have_files=bool(project_path) or attached is None or bool(attached),
+            # The read the note replaced, as before it: does the project hold a file?
+            has_files = attached is None or bool(attached) or (
+                bool(project_path) and await self._project_has_files(project_path)
             )
+            note = _ContextNote(text="", complete=False, may_have_files=has_files)
         self._files_fallback = not note.complete and note.may_have_files
         return note.text
 
@@ -3210,6 +3256,10 @@ class ResponsesHandler:
         try:
             if await run_to_completion(start()) is None:
                 return
+            # Only screened sources ground the answer: its text is saved and
+            # later turns replay it to the agent. Not screened in time: the
+            # answer runs as before the early search, on its own web search.
+            grounded = await web.screened(wait=_GROUNDED_SCREEN_WAIT_SECONDS) if web is not None else None
             # Attributes the answer's model call to the conversation, as the
             # gate's is; without it the call reaches MindsHub anonymous.
             token = set_trace_context(TraceContext(
@@ -3220,9 +3270,9 @@ class ResponsesHandler:
             ))
             try:
                 answer = await direct_answer.start_answer(
-                    self._grounded_binding(binding) if web is not None else binding,
+                    self._grounded_binding(binding) if grounded is not None else binding,
                     history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
-                    sources=web.search if web is not None else None,
+                    sources=grounded,
                 )
             finally:
                 reset_trace_context(token)

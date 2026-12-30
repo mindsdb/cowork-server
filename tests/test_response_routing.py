@@ -635,7 +635,9 @@ async def test_a_projects_files_reach_jev_as_names_instead_of_sending_the_turn_t
         ),
     )
 
-    async def no_connections(_scope):
+    monkeypatch.setattr(responses, "_connections_cache", {})
+
+    async def no_connections(_scope, **_kwargs):
         return [{"engine": "hubspot", "name": "hubspot"}, {"engine": "gmail", "name": "work"}]
 
     monkeypatch.setattr(responses, "listed_connections", no_connections)
@@ -3665,7 +3667,7 @@ def test_a_new_conversation_is_titled_by_what_the_person_typed():
     assert _title_text(blocks[:1]).startswith("<doc-view-context>")
 
 
-async def _route_with_note(monkeypatch, *, note, needs_search, project_path="/projects/p", attached=()):
+async def _route_with_note(monkeypatch, *, note, needs_search, project_path=None, attached=()):
     """`_route_request` with Jev deciding direct and the context note `note`
     (a coroutine function, or None for one that never arrives)."""
     import cowork.handlers.responses as responses
@@ -3695,7 +3697,7 @@ async def _route_with_note(monkeypatch, *, note, needs_search, project_path="/pr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["timeout", "read_failed"])
-async def test_a_context_note_that_cannot_be_read_keeps_the_files_rule(monkeypatch, failure):
+async def test_a_context_note_that_cannot_be_read_keeps_the_files_rule(monkeypatch, tmp_path, failure):
     """ENG-6076 review: only a note read whole may relax the rule it replaced."""
     import cowork.handlers.responses as responses
     from cowork.handlers.responses import _ContextNote
@@ -3707,12 +3709,15 @@ async def test_a_context_note_that_cannot_be_read_keeps_the_files_rule(monkeypat
             await asyncio.sleep(5)
         return _ContextNote(text="Connected connectors: hubspot", complete=False, may_have_files=True)
 
-    handler, decision = await _route_with_note(monkeypatch, note=note, needs_search=True)
+    # A project that holds a file: what a timed-out note falls back to reading.
+    (tmp_path / "pipeline.csv").write_text("x")
+    project = str(tmp_path)
+    handler, decision = await _route_with_note(monkeypatch, note=note, needs_search=True, project_path=project)
 
     assert decision.reason == "files_present"
     assert handler._files_fallback is True
     # And a direct answer that needs no web still gets none there.
-    handler2, decision2 = await _route_with_note(monkeypatch, note=note, needs_search=False)
+    handler2, decision2 = await _route_with_note(monkeypatch, note=note, needs_search=False, project_path=project)
     assert decision2.reason == "jev_direct" and handler2._files_fallback is True
 
 
@@ -3769,7 +3774,7 @@ async def test_the_context_note_is_read_only_when_jev_decides(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_slow_context_note_delays_jev_no_longer_than_its_cap_from_its_own_start(monkeypatch):
+async def test_a_slow_context_note_delays_jev_no_longer_than_its_cap_from_its_own_start(monkeypatch, tmp_path):
     """The note is read beside the gate's key mint, so a slow mint uses its
     cap up; Jev then waits only what is left of it, and decides with the old
     files rule (`_jev_note`)."""
@@ -3807,10 +3812,11 @@ async def test_a_slow_context_note_delays_jev_no_longer_than_its_cap_from_its_ow
     monkeypatch.setattr(handler, "_jev_context_note", note)
     monkeypatch.setattr(handler, "_decision_model_may_decide", may_decide)
     monkeypatch.setattr(handler, "_router_binding", slow_mint)
+    (tmp_path / "pipeline.csv").write_text("x")  # the fallback finds a file
     started = _time.monotonic()
     decision, _ = await handler._route_request(
         conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "when was the airplane invented"}],
-        has_attachments=False, project_path="/projects/p",
+        has_attachments=False, project_path=str(tmp_path),
     )
 
     # 0.15 s of the 0.2 s cap went by during the mint: Jev waited the rest only.

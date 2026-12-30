@@ -27,29 +27,16 @@ def prompt_text(blocks: Iterable[Mapping[str, Any]]) -> str:
     return " ".join(block["text"] for block in blocks if block.get("type") == "text")
 
 
-#: The label right before each image a turn carries (ENG-5498); see
-#: ``cowork.handlers.responses.attached_image_label``.
-ATTACHED_IMAGE_TAG = "attached-image"
-
-
-def turn_context_prefixes() -> tuple[str, ...]:
-    """How every block the server puts ahead of what the person typed
-    begins: the doc ones, a scheduled run's clock, an image's label and the
-    web search the turn already made."""
-    from cowork.docs.prompt import CONTEXT_PREFIXES
+def question_text(blocks: Iterable[Mapping[str, Any]]) -> str:
+    """`prompt_text` without the turn's web search results block, which the
+    server puts ahead of an agent turn's input (ENG-6076): what a turn's
+    question, revision labels and add-on task read. Every other block reads
+    as `prompt_text` reads it."""
     from cowork.handlers.fast_search import RESULTS_TAG
-    from cowork.schedule_timing import RUN_CLOCK_TAG
 
-    return (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>", f"<{ATTACHED_IMAGE_TAG}>", f"<{RESULTS_TAG} ")
-
-
-def typed_text(blocks: Iterable[Mapping[str, Any]]) -> str:
-    """What the person typed, without the blocks the server put ahead of it
-    (`turn_context_prefixes`). Empty when they typed nothing ("Edit with
-    agent")."""
-    prefixes = turn_context_prefixes()
+    prefix = f"<{RESULTS_TAG} "
     return prompt_text(
-        b for b in blocks if b.get("type") == "text" and not str(b.get("text", "")).startswith(prefixes)
+        b for b in blocks if not (b.get("type") == "text" and str(b.get("text", "")).startswith(prefix))
     )
 
 

@@ -122,13 +122,20 @@ class SearchResult:
 
 @dataclass(frozen=True)
 class WebSearch:
-    """One search's results, numbered from 1 in `results` order."""
+    """One search's results, numbered from 1 in `results` order, or by
+    `numbers` for a screened subset (`screen`), which keeps each source's
+    number from the full search, so [n] means the same source everywhere."""
 
     query: str
     mode: SearchMode
     results: tuple[SearchResult, ...]
     search_ms: int
     searched_at: str = field(default_factory=lambda: datetime.now(timezone.utc).replace(microsecond=0).isoformat())
+    numbers: tuple[int, ...] = ()
+
+    def numbered(self):
+        """(n, result) for each result, with its number from the full search."""
+        return zip(self.numbers or range(1, len(self.results) + 1), self.results)
 
 
 SearchKind = Literal["mindshub", "exa", "brave"]
@@ -595,18 +602,23 @@ def _neutral(value: str) -> str:
     return value.translate(_NEUTRAL)
 
 
-def _source_lines(found: WebSearch, *, chars: int = _SOURCE_TEXT_CHARS) -> list[str]:
-    lines: list[str] = []
-    for n, result in enumerate(found.results, start=1):
-        dated = f" ({_neutral(result.published_date[:10])})" if result.published_date else ""
-        lines.append(f"[{n}] {_neutral(result.title)} — {_neutral(result.url)}{dated}")
-        body = result.snippet
-        if result.text:
-            text = " ".join(result.text.split())
-            body = f"{body}\n    {text}" if body and text not in body else (body or text)
-        if body:
-            lines.append("    " + _neutral(body[:chars]))
+def _source_entry(n: int, result: SearchResult, *, chars: int = _SOURCE_TEXT_CHARS) -> list[str]:
+    """One source as a model reads it: its line and at most ``chars`` of its
+    passages, neutralized. The grounded prompt, the agent's block and the
+    screening read this same text (the saved copy, a shorter prefix of it)."""
+    dated = f" ({_neutral(result.published_date[:10])})" if result.published_date else ""
+    lines = [f"[{n}] {_neutral(result.title)} — {_neutral(result.url)}{dated}"]
+    body = result.snippet
+    if result.text:
+        text = " ".join(result.text.split())
+        body = f"{body}\n    {text}" if body and text not in body else (body or text)
+    if body:
+        lines.append("    " + _neutral(body[:chars]))
     return lines
+
+
+def _source_lines(found: WebSearch, *, chars: int = _SOURCE_TEXT_CHARS) -> list[str]:
+    return [line for n, result in found.numbered() for line in _source_entry(n, result, chars=chars)]
 
 
 def prompt_sources(found: WebSearch) -> str:
@@ -685,21 +697,27 @@ class WebHandoff:
         return sources_event(self.search, route=route, icons=self.icons) if self.citations else None
 
     async def screened(self, *, wait: float) -> WebSearch | None:
-        """The sources the agent may read and later turns may replay: those
-        the screening passed, within ``wait``. None when it didn't finish in
-        time, failed, couldn't run (no Jev on MindsHub) or passed nothing:
-        then the agent gets no results, nothing is saved, and it searches
-        itself, as before. The cards and the grounded answer don't wait."""
+        """The sources a model may read and later turns may replay: those the
+        screening passed, within ``wait``. None when it didn't finish in time,
+        failed, couldn't run (no Jev on MindsHub) or passed nothing: then the
+        direct answer runs as before the early search (its own web search),
+        the agent gets no results and searches itself, and nothing is saved.
+        Only the cards never wait for it."""
         if self.screening is None or self.screening.cancelled():
             return None
+        started = time.monotonic()
         try:
-            return await asyncio.wait_for(asyncio.shield(self.screening), wait)
+            found = await asyncio.wait_for(asyncio.shield(self.screening), wait)
+            outcome = "screened" if found is not None else "nothing_passed"
         except Exception:
-            logger.warning(
-                "The search's screening didn't finish; the agent gets no results",
-                extra={"event": "fast_search_screen_unfinished"},
-            )
-            return None
+            found, outcome = None, "unfinished"
+        # warning, not info: deployments log at WARNING, and this is how long
+        # the screening holds a turn up.
+        logger.warning(
+            "Waited for the search's screening",
+            extra={"event": "fast_search_screen_wait", "outcome": outcome, "wait_ms": _ms(started)},
+        )
+        return found
 
 
 def agent_block(found: WebSearch) -> dict:
@@ -712,7 +730,6 @@ def agent_block(found: WebSearch) -> dict:
 # Asked of Jev once per source, all in one decision (`screen`).
 _INJECTION = "instructions_to_ai"
 _INJECTION_CHOICES = frozenset({_INJECTION, "ordinary_content"})
-_SCREEN_EXCERPT_CHARS = 1_500
 
 
 def _screen_question(key: str) -> dict:
@@ -739,11 +756,12 @@ async def screen(found: WebSearch, *, target, model: str, timeout_seconds: float
     cancel. Logs how many it dropped, never their content."""
     from cowork.handlers.jev_route import _Failed, _post_decision, _probability
 
-    keys = [f"source_{n}" for n in range(1, len(found.results) + 1)]
-    excerpts = {
-        key: _neutral(f"{result.title} — {_quote(result) or plain_text(result.text)}")[:_SCREEN_EXCERPT_CHARS]
-        for key, result in zip(keys, found.results)
-    }
+    numbered = list(found.numbered())
+    keys = [f"source_{n}" for n, _ in numbered]
+    # Exactly the text a model is handed (`_source_entry`, at the longest
+    # length any of them reads): what passes is what the agent reads, and the
+    # saved copy is a shorter prefix of it.
+    excerpts = {key: "\n".join(_source_entry(n, result)) for key, (n, result) in zip(keys, numbered)}
     payload = {
         "model": model,
         "state": {"excerpts": excerpts},
@@ -753,12 +771,12 @@ async def screen(found: WebSearch, *, target, model: str, timeout_seconds: float
     try:
         body = await _post_decision(target, payload, timeout_seconds=timeout_seconds)
         kept = []
-        for key, result in zip(keys, found.results):
+        for key, (n, result) in zip(keys, numbered):
             answer = body["answers"][key]
             if answer["choice"] not in _INJECTION_CHOICES:
                 raise ValueError("unexpected choice")
             if _probability(answer, _INJECTION) < 0.5:
-                kept.append(result)
+                kept.append((n, result))
     except _Failed as failed:
         outcome = failed.error
         kept = None
@@ -780,8 +798,8 @@ async def screen(found: WebSearch, *, target, model: str, timeout_seconds: float
     if not kept:
         return None
     return WebSearch(
-        query=found.query, mode=found.mode, results=tuple(kept), search_ms=found.search_ms,
-        searched_at=found.searched_at,
+        query=found.query, mode=found.mode, results=tuple(r for _, r in kept), search_ms=found.search_ms,
+        searched_at=found.searched_at, numbers=tuple(n for n, _ in kept),
     )
 
 

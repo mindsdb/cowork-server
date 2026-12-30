@@ -1044,16 +1044,17 @@ def _blocked(engine: str | None) -> bool:
     return spec.category in BLOCKED_CONNECTOR_CATEGORIES or engine in BLOCKED_CONNECTOR_ENGINES
 
 
-async def listed_connections(scope: TenantScope) -> list[dict]:
+async def listed_connections(scope: TenantScope, *, client=None) -> list[dict]:
     """The caller's connections as `{engine, name}` pairs, listed from where
     each surface reads them: the local vault on desktop, auth's turn-key
-    connection list for a hosted turn. Raises when the list cannot be read."""
+    connection list for a hosted turn (on ``client`` when given). Raises when
+    the list cannot be read."""
     if scope.org_mode:
         from cowork.common.settings.app_settings import TurnQueueSettings
         from cowork.turnqueue.auth_keys import list_active_connections
 
         items = await list_active_connections(
-            org_id=scope.org_id, user_id=scope.user_id, settings=TurnQueueSettings()
+            org_id=scope.org_id, user_id=scope.user_id, settings=TurnQueueSettings(), client=client,
         )
     else:
         from cowork.services.connectors.connections import ConnectionsService

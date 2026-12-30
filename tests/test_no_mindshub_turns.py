@@ -306,11 +306,11 @@ def test_an_endpoint_an_anton_cant_take_keeps_the_key_from_going_anywhere():
 def test_the_pinned_anton_takes_the_endpoint_so_saving_one_is_allowed():
     from anton.config.settings import AntonSettings
 
-    from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+    from cowork.api.v1.endpoints.settings import _reject_unusable_web_search_url
 
     assert {"external_search_provider", "exa_api_key", "exa_base_url", "brave_api_key"} <= set(AntonSettings.model_fields)
     assert AntonSettings.model_config.get("env_prefix") == "ANTON_"
-    _reject_web_search_url_without_host(updates={"web_search_provider": "exa", "web_search_base_url": "https://search.example"})
+    _reject_unusable_web_search_url(updates={"web_search_provider": "exa", "web_search_base_url": "https://search.example"})
 
 
 @pytest.mark.parametrize(
@@ -335,22 +335,15 @@ def test_an_in_process_turns_anton_settings_carry_the_provider(user, expected):
     assert {field: getattr(anton, field) for field in expected} == expected
 
 
-@pytest.mark.parametrize(
-    ("url", "public"), [("http://search.example", True), ("https://search.internal", False)],
-)
-def test_on_a_hosted_server_an_endpoint_must_be_https_and_public(monkeypatch, url, public):
+@pytest.mark.parametrize("url", ["https://search.example", "http://localhost:8080"])
+def test_on_a_hosted_server_an_endpoint_never_reaches_anton(monkeypatch, url):
+    """anton's client isn't pinned to a vetted address, so on a server with
+    organization tenancy the turn runs without the provider rather than hand
+    anton the endpoint (or send the key to Exa's own instead)."""
     from cowork.harnesses.anton_harness import harness
     from cowork.handlers import jev_route as route_module
-    from cowork.services.connectors import egress
 
     monkeypatch.setattr(route_module, "_hosted", lambda: True)
-
-    def vetted(host, resolver):
-        if not public:
-            raise egress.EgressHostNotPublic(host)
-        return []
-
-    monkeypatch.setattr(egress, "vetted_public_addresses", vetted)
     anton = _newer_anton()
     before = _anton_search_fields(anton)
 
@@ -359,18 +352,16 @@ def test_on_a_hosted_server_an_endpoint_must_be_https_and_public(monkeypatch, ur
     assert _anton_search_fields(anton) == before
 
 
-def test_on_a_hosted_server_a_public_https_endpoint_is_passed(monkeypatch):
+def test_on_a_hosted_server_a_provider_without_an_endpoint_still_reaches_anton(monkeypatch):
     from cowork.harnesses.anton_harness import harness
     from cowork.handlers import jev_route as route_module
-    from cowork.services.connectors import egress
 
     monkeypatch.setattr(route_module, "_hosted", lambda: True)
-    monkeypatch.setattr(egress, "vetted_public_addresses", lambda host, resolver: ["203.0.113.7"])
     anton = _newer_anton()
 
-    harness._apply_web_search_provider(anton, _exa_user("https://search.example"))
+    harness._apply_web_search_provider(anton, _exa_user(""))
 
-    assert anton.exa_base_url == "https://search.example"
+    assert (anton.external_search_provider, anton.exa_api_key) == ("exa", "exa-key")
 
 
 def test_brave_on_its_own_key_reaches_anton():
@@ -418,16 +409,16 @@ async def test_the_settings_list_the_provider_and_never_return_the_key():
 def test_a_search_endpoint_that_isnt_a_web_address_is_refused(monkeypatch, url):
     from fastapi import HTTPException
 
-    from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+    from cowork.api.v1.endpoints.settings import _reject_unusable_web_search_url
     from cowork.common.settings import user_settings
 
     monkeypatch.setattr(user_settings, "search_base_url_supported", lambda: True)
 
     with pytest.raises(HTTPException) as refused:
-        _reject_web_search_url_without_host(updates={"web_search_base_url": url})
+        _reject_unusable_web_search_url(updates={"web_search_base_url": url})
     assert refused.value.status_code == 400
-    _reject_web_search_url_without_host(updates={"web_search_base_url": ""})
-    _reject_web_search_url_without_host(updates={"web_search_base_url": "https://api.exa.ai"})
+    _reject_unusable_web_search_url(updates={"web_search_base_url": ""})
+    _reject_unusable_web_search_url(updates={"web_search_base_url": "https://api.exa.ai"})
 
 
 def _serve_own(monkeypatch, handler):
@@ -528,16 +519,16 @@ async def test_the_stored_key_only_goes_to_the_stored_endpoint(monkeypatch):
 def test_an_endpoint_is_refused_until_the_installed_anton_takes_one(monkeypatch):
     from fastapi import HTTPException
 
-    from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+    from cowork.api.v1.endpoints.settings import _reject_unusable_web_search_url
     from cowork.common.settings import user_settings
 
     monkeypatch.setattr(user_settings, "search_base_url_supported", lambda: False)
 
     with pytest.raises(HTTPException) as refused:
-        _reject_web_search_url_without_host(updates={"web_search_base_url": "https://search.example"})
+        _reject_unusable_web_search_url(updates={"web_search_base_url": "https://search.example"})
     assert refused.value.status_code == 400 and "newer agent" in refused.value.detail
     # Blank still saves: the provider's own endpoint.
-    _reject_web_search_url_without_host(updates={"web_search_base_url": "", "web_search_provider": "exa"})
+    _reject_unusable_web_search_url(updates={"web_search_base_url": "", "web_search_provider": "exa"})
 
 
 @pytest.mark.asyncio
@@ -567,13 +558,13 @@ async def test_the_check_refuses_an_endpoint_the_installed_anton_cant_take(monke
 
 @pytest.mark.asyncio
 async def test_on_a_hosted_server_the_web_search_settings_are_listed_and_saved(monkeypatch):
-    from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+    from cowork.api.v1.endpoints.settings import _reject_unusable_web_search_url
     from cowork.db.scoped import LOCAL_SCOPE, unsafe_unscoped_session
     from cowork.db.units import run_db
     from cowork.services.settings import SettingService
 
     monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
-    _reject_web_search_url_without_host(updates={"web_search_provider": "exa", "web_search_base_url": "https://api.exa.ai"})
+    _reject_unusable_web_search_url(updates={"web_search_provider": "exa", "web_search_base_url": "https://api.exa.ai"})
 
     def listed(session):
         service = SettingService(unsafe_unscoped_session(session), session.scope)
@@ -863,3 +854,42 @@ async def test_checking_mindshub_search_needs_no_key_of_its_own(monkeypatch, sto
         with pytest.raises(HTTPException) as refused:
             await endpoint.check_web_search_provider(endpoint._TestWebSearchBody(provider="mindshub"), scope=scope, principal=None)
         assert refused.value.status_code == 400
+
+
+
+@pytest.mark.asyncio
+async def test_the_connections_for_the_note_are_read_once_a_minute(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    reads = []
+
+    async def listed(scope, *, client=None):
+        reads.append(client)
+        return [{"engine": "hubspot", "name": "hubspot"}]
+
+    monkeypatch.setattr(responses, "listed_connections", listed)
+    monkeypatch.setattr(responses, "_connections_cache", {})
+    handler = ResponsesHandler()
+
+    assert await handler._turn_connections() == await handler._turn_connections()
+    assert len(reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_note_that_times_out_falls_back_to_whether_the_project_holds_files(monkeypatch, tmp_path):
+    import cowork.handlers.responses as responses
+
+    monkeypatch.setattr(responses, "_CONTEXT_NOTE_SECONDS", 0.01)
+    handler = ResponsesHandler()
+
+    async def slow():
+        await asyncio.sleep(5)
+
+    for holds, expected in ((False, False), (True, True)):
+        if holds:
+            (tmp_path / "notes.md").write_text("x")
+        handler._note_inputs = (str(tmp_path), ())
+        handler._note_started = asyncio.get_running_loop().time() and __import__("time").monotonic()
+        handler._jev_note_task = asyncio.create_task(slow())
+        assert await handler._jev_note() == ""
+        assert handler._files_fallback is expected
