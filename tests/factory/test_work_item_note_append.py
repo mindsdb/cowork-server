@@ -18,6 +18,7 @@ from cowork.factory.lifecycle_contracts import Confirmation
 from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, factory_api_markers
 from cowork.factory.todos import capture_todo, delete_todo
 from cowork.factory.tray_message import tray_text
+from cowork.factory.user_story import StoryUpdate
 from cowork.factory.work_item_contracts import FlowAgent, TodoCapture, WorkItemCreate
 from cowork.factory.work_items import (
     create_work_item, get_work_item, join_work_item, start_todo_in_transaction, start_work_item,
@@ -254,8 +255,8 @@ async def test_the_append_function_takes_only_the_work_items_own_note(
     }[wrong]
 
     with pytest.raises(LibraryError) as refused, write_transaction(db_uri=scope.db_uri) as session:
-        change_user_story(session=session, **named, change=lambda head: f"{head}Not this page's", session_id="writer",
-                          harness="claude_code")
+        change_user_story(session=session, **named, change=lambda head: StoryUpdate(f"{head}Not this page's"),
+                          session_id="writer", harness="claude_code")
 
     assert refused.value.code == "not_found"
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
