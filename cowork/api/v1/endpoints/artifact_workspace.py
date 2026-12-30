@@ -392,12 +392,13 @@ def _video_range(http_range: str, if_range: str, size: int) -> tuple[int, int] |
     return ranges[0] if len(ranges) == 1 else None
 
 
-def _video_accepts_ranges() -> bool:
-    """No ranges while content safety checks are required: those check whole
-    files only (PinnedStreamingResponse refuses a 206 then)."""
-    from cowork.services.content_safety import ContentSafetySettings
+def _video_accepts_ranges(media_type: str) -> bool:
+    """Ranges for a video served as video/mp4 or video/webm, content safety
+    or not: every draft response carries ``nosniff`` (_DRAFT_RESPONSE_HEADERS),
+    which PinnedStreamingResponse lets a video's 206 through on."""
+    from cowork.api.v1.pinned_response import VIDEO_RANGE_TYPES
 
-    return not ContentSafetySettings().required
+    return media_type in VIDEO_RANGE_TYPES
 
 
 def _draft_selectors(project_ref: str, artifact_id: str) -> tuple[str, str]:
@@ -558,7 +559,7 @@ def _draft_file_response(
             # A file that isn't a page, opened on its own (an SVG, a script),
             # runs nothing on this origin (ENG-5509).
             extra["Content-Security-Policy"] = "sandbox"
-        if artifact_video.is_video(parts[-1]) and _video_accepts_ranges():
+        if artifact_video.is_video(parts[-1]) and _video_accepts_ranges(media_type):
             size = file_stat.st_size
             extra["Accept-Ranges"] = "bytes"
             byte_range = _video_range(http_range, if_range, size)

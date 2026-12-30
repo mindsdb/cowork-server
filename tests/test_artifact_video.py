@@ -506,15 +506,6 @@ async def test_the_sidecar_body_is_the_json_on_disk(desktop, served):
     assert json.loads(await served_body(response)) == SIDECAR
 
 
-async def test_no_ranges_while_content_safety_checks_are_required(desktop, served, monkeypatch):
-    monkeypatch.setenv("COWORK_CONTENT_SAFETY_REQUIRED", "true")
-    response = await _get("promo.mp4", "bytes=0-9")
-    assert response.status_code == 200
-    assert "accept-ranges" not in response.headers
-    # Not sent: its body would go to the safety check. Release what it holds.
-    response._resources.close()
-
-
 @pytest.mark.parametrize("rel", ["../secret.txt", "promo.mp4/../../secret.txt", ".revisions/manifest.json"])
 async def test_the_path_checks_still_refuse_with_a_range(desktop, served, rel):
     with pytest.raises(HTTPException) as exc:
@@ -554,6 +545,52 @@ def test_the_range_header_reaches_the_route_through_the_whole_app(app_client, se
     )
     assert unsatisfiable.status_code == 416
     assert unsatisfiable.headers["content-range"] == f"bytes */{len(VIDEO)}"
+
+
+def test_a_video_range_goes_out_while_content_safety_checks_are_required(app_client, served, monkeypatch):
+    """A video served as video/mp4 with nosniff keeps its ranges, so a player
+    can seek; any other file still goes whole through the safety check."""
+    monkeypatch.setenv("COWORK_CONTENT_SAFETY_REQUIRED", "true")
+    url = f"/api/v1/artifacts/drafts/local/{ARTIFACT_HEX}"
+    video = app_client.get(f"{url}/promo.mp4", headers={"Range": "bytes=0-9"})
+    assert video.status_code == 206 and video.content == VIDEO[:10]
+    assert video.headers["accept-ranges"] == "bytes" and video.headers["x-content-type-options"] == "nosniff"
+    other = app_client.get(f"{url}/promo.video.json", headers={"Range": "bytes=0-9"})
+    assert other.status_code == 503
+
+
+@pytest.mark.parametrize("media_type,headers,allowed", [
+    ("video/mp4", {"X-Content-Type-Options": "nosniff"}, True),
+    ("video/webm", {"X-Content-Type-Options": "nosniff"}, True),
+    ("video/mp4", {}, False),
+    ("application/json", {"X-Content-Type-Options": "nosniff"}, False),
+    ("text/plain", {"X-Content-Type-Options": "nosniff"}, False),
+])
+async def test_only_a_nosniff_video_206_skips_the_safety_check(monkeypatch, media_type, headers, allowed):
+    from contextlib import ExitStack
+
+    from cowork.api.v1.pinned_response import PinnedStreamingResponse
+
+    monkeypatch.setenv("COWORK_CONTENT_SAFETY_REQUIRED", "true")
+    response = PinnedStreamingResponse(
+        iter([b"0123456789"]), resources=ExitStack(), scope=LOCAL_SCOPE,
+        media_type=media_type, status_code=206, headers=headers,
+    )
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    if allowed:
+        await response({"type": "http", "method": "GET", "headers": []}, receive, send)
+        assert sent[0]["status"] == 206 and sent[-1].get("body", b"") in (b"", b"0123456789")
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await response({"type": "http", "method": "GET", "headers": []}, receive, send)
+        assert exc.value.status_code == 503 and sent == []
 
 
 def test_a_range_request_without_the_bearer_is_refused(desktop, served, monkeypatch):
