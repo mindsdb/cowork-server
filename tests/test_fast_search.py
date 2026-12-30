@@ -539,7 +539,7 @@ async def test_a_grounded_answer_has_the_sources_in_its_prompt_and_no_web_tools(
     system = call["system"]
     assert "[1] The Wright Brothers — https://www.airandspace.si.edu/wright" in system
     assert "[2] First flight — https://nasa.gov/first-flight" in system
-    assert "like [1] or" in system
+    assert "[1] or [2][3]" in system
     assert "a web search when the reply needs current public facts" not in system
 
 
@@ -1479,6 +1479,7 @@ async def test_a_grounded_answer_waits_briefly_for_the_screening_then_runs_as_be
         return direct_answer.DirectAnswer(first_text="An answer.", _events=events())
 
     monkeypatch.setattr(direct_answer, "start_answer", fake_start)
+    monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
     never = asyncio.get_running_loop().create_future()  # a screening still running
     handler = ResponsesHandler()
     handler.harness_name = "anton"
@@ -1497,7 +1498,7 @@ async def test_a_grounded_answer_waits_briefly_for_the_screening_then_runs_as_be
     assert asyncio.get_running_loop().time() - started < 2
 
 
-async def _fallback_answer(monkeypatch, *, citations: bool, chunks, delegate=False):
+async def _fallback_answer(monkeypatch, *, citations: bool, chunks, delegate=False, screening=True):
     """A direct answer whose screening isn't done: it runs on the model's own search."""
     from cowork.handlers import responses
     from cowork.streaming.registry import TurnLifecycle
@@ -1518,6 +1519,7 @@ async def _fallback_answer(monkeypatch, *, citations: bool, chunks, delegate=Fal
         return direct_answer.DirectAnswer(first_text=chunks[0], _events=events())
 
     monkeypatch.setattr(direct_answer, "start_answer", fake_start)
+    monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
     handler = ResponsesHandler()
     handler.harness_name = "anton"
     buffer = _Buffer()
@@ -1531,10 +1533,12 @@ async def _fallback_answer(monkeypatch, *, citations: bool, chunks, delegate=Fal
         binding=RouterBinding(provider=_Provider([]), model="m", label="x"), history=_HISTORY,
         trace_metadata={}, buffer=buffer, delegate=hand_over,
         web=fast_search.WebHandoff(
-            search=_found(), citations=citations, screening=asyncio.get_running_loop().create_future(),
+            search=_found(), citations=citations,
+            screening=asyncio.get_running_loop().create_future() if screening else None,
         ),
     )
-    assert seen["sources"] is None
+    if not delegate:
+        assert seen["sources"] is None
     deltas = [_payload(f)["delta"] for f in buffer.frames if f.startswith("event: response.output_text.delta")]
     return "".join(deltas)
 
@@ -1560,7 +1564,8 @@ async def test_a_fallback_answer_that_delegates_logs_it_as_not_grounded(monkeypa
     import logging
 
     caplog.set_level(logging.WARNING)
-    await _fallback_answer(monkeypatch, citations=True, chunks=["x"], delegate=True)
+    # No screening at all (no Jev on MindsHub): the answer is never given the sources.
+    await _fallback_answer(monkeypatch, citations=True, chunks=["x"], delegate=True, screening=False)
 
     (record,) = [r for r in caplog.records if getattr(r, "event", None) == "direct_answer_delegated"]
     assert record.grounded is False
@@ -1604,3 +1609,159 @@ def test_a_search_that_only_finds_the_providers_pages_finds_nothing():
     body = {"results": [{"url": "https://exa.ai/", "title": "Exa"}]}
 
     assert fast_search._parse(body, query="q", mode="fast", elapsed_ms=1) is None
+
+
+
+def test_the_grounded_prompt_says_where_the_sources_came_from_and_requires_citations():
+    prompt = direct_answer.system_prompt(model="m", sources=fast_search.prompt_sources(_found()))
+
+    assert "web search results Cowork retrieved for the user's question" in prompt
+    assert "never as something the user shared or sent" in prompt
+    assert "You must cite every fact" in prompt
+    block = fast_search.agent_block(_found())["text"]
+    assert "the user did not provide or share them" in block
+
+
+async def _parallel_answer(monkeypatch, *, screening_result, delay=0.0, wait=1.0):
+    """A grounded answer whose model call runs beside the screening; returns
+    the sources each model call was given, the frames, and when the first
+    text frame went out relative to the screening's result."""
+    from cowork.handlers import responses
+    from cowork.streaming.registry import TurnLifecycle
+
+    monkeypatch.setattr(responses, "_GROUNDED_SCREEN_WAIT_SECONDS", wait)
+    calls = []
+    loop = asyncio.get_running_loop()
+    screening = loop.create_future()
+
+    async def resolve():
+        await asyncio.sleep(delay)
+        if isinstance(screening_result, Exception):
+            screening.set_exception(screening_result)
+        else:
+            screening.set_result(screening_result)
+    resolver = asyncio.create_task(resolve())
+
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None):
+        calls.append(sources)
+
+        async def events():
+            yield _complete()
+
+        return direct_answer.DirectAnswer(first_text="Answer [2].", _events=events())
+
+    monkeypatch.setattr(direct_answer, "start_answer", fake_start)
+    monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    buffer = _Buffer()
+    released_at = {}
+    append = buffer.append
+
+    async def recording_append(kind, data):
+        if data["sse"].startswith("event: response.output_text.delta") and "t" not in released_at:
+            released_at["t"] = screening.done()
+        await append(kind, data)
+
+    buffer.append = recording_append
+    await handler._produce_answer(
+        lifecycle=TurnLifecycle(), conv_id=await _conversation(), original_content="q", question="q",
+        route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.9),
+        binding=RouterBinding(provider=_Provider([]), model="m", label="x"), history=_HISTORY,
+        trace_metadata={}, buffer=buffer, delegate=lambda: pytest.fail("must not delegate"),
+        web=fast_search.WebHandoff(search=_found(), citations=True, screening=screening),
+    )
+    await resolver
+    return calls, released_at.get("t")
+
+
+@pytest.mark.asyncio
+async def test_a_grounded_answer_starts_beside_the_screening_and_shows_once_it_passed(monkeypatch):
+    calls, released_after_screening = await _parallel_answer(monkeypatch, screening_result=_found(), delay=0.05)
+
+    # One model call, given the sources at once; its text shown only after the screening passed.
+    assert calls == [_found()]
+    assert released_after_screening is True
+
+
+@pytest.mark.asyncio
+async def test_a_flagged_source_starts_the_answer_again_on_the_rest(monkeypatch):
+    kept = fast_search.WebSearch(query="q", mode="fast", search_ms=1, results=(_found().results[1],), numbers=(2,))
+
+    calls, _ = await _parallel_answer(monkeypatch, screening_result=kept)
+
+    assert calls[0] == _found() and calls[1] is kept
+    assert "[2] First flight" in fast_search.prompt_sources(calls[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [None, RuntimeError("jev down")])
+async def test_a_failed_screening_starts_the_answer_again_on_its_own_search(monkeypatch, result):
+    calls, _ = await _parallel_answer(monkeypatch, screening_result=result)
+
+    assert calls == [_found(), None]
+
+
+@pytest.mark.asyncio
+async def test_a_screening_too_slow_for_the_release_falls_back(monkeypatch):
+    calls, _ = await _parallel_answer(monkeypatch, screening_result=_found(), delay=0.5, wait=0.05)
+
+    assert calls == [_found(), None]
+
+
+# ── icons that arrive after the first sources event ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_icons_that_arrive_later_go_out_again_and_the_last_event_is_saved(monkeypatch):
+    from cowork.handlers import responses
+    from cowork.services import favicons
+
+    async def slow_icons(icons, hosts, *, budget_seconds):
+        await asyncio.sleep(0.05)
+        icons["nasa.gov"] = "data:image/png;base64,AA=="
+
+    monkeypatch.setattr(favicons, "icons_into", slow_icons)
+
+    async def run():
+        return _found()
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0, icons=True)
+    await pending.result()
+    buffer = _Buffer()
+
+    web = await ResponsesHandler()._settle_search(pending, citations=True, route="direct", buffer=buffer)
+    # The first event never waits for icons.
+    assert _names(buffer) == ["response.web_sources"]
+    assert "icon" not in _payload(buffer.frames[0])["sources"][1]
+    await asyncio.gather(*responses._resend_tasks)
+
+    assert _names(buffer) == ["response.web_sources", "response.web_sources"]
+    resent = _payload(buffer.frames[1])
+    assert resent["route"] == "direct" and resent["sources"][1]["icon"] == "data:image/png;base64,AA=="
+    assert [s["url"] for s in resent["sources"]] == [s["url"] for s in _payload(buffer.frames[0])["sources"]]
+    # The event the turn saves is the last version.
+    assert web.event(route="direct")["sources"][1]["icon"] == "data:image/png;base64,AA=="
+
+
+@pytest.mark.asyncio
+async def test_no_new_icon_sends_nothing_again(monkeypatch):
+    from cowork.handlers import responses
+    from cowork.services import favicons
+
+    async def no_icons(icons, hosts, *, budget_seconds):
+        await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(favicons, "icons_into", no_icons)
+
+    async def run():
+        return _found()
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0, icons=True)
+    await pending.result()
+    buffer = _Buffer()
+
+    await ResponsesHandler()._settle_search(pending, citations=True, route="direct", buffer=buffer)
+    await asyncio.gather(*responses._resend_tasks)
+
+    assert _names(buffer) == ["response.web_sources"]

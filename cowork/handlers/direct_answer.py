@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from cowork.build_info import surface
 from cowork.common.ui_locale import reply_language_line
 from cowork.deployment_identity import identity_for_turn
-from cowork.handlers.fast_search import UNTRUSTED_NOTE, WebSearch, prompt_sources
+from cowork.handlers.fast_search import PROVENANCE_NOTE, UNTRUSTED_NOTE, WebSearch, prompt_sources
 from cowork.handlers.response_routing import (
     ANSWER_HISTORY_MESSAGES,
     ANSWER_MESSAGE_CHARS,
@@ -112,14 +112,15 @@ _WEB_OFF = (
 
 _WEB_SOURCES = "the web sources listed at the end of these instructions"
 
-_SOURCES_SECTION = """WEB SOURCES (a web search made just now for the latest user message). {untrusted}
+_SOURCES_SECTION = """WEB SOURCES (a web search made just now for the latest user message). {provenance} {untrusted}
 {sources}
 
-Write the reply from these sources where they answer it, and cite each fact you
-take from one with its number in square brackets right after it, like [1] or
-[2][3]. Cite only these numbers, and never list the sources at the end. When the
-sources don't answer the question, answer from general knowledge if it is stable,
-or call the delegate tool when it needs current facts they don't give."""
+Write the reply from these sources where they answer it. You must cite every fact
+you take from a source with its number in square brackets right after it, like
+[1] or [2][3]: an answer that uses the sources without citing them is wrong. Cite
+only these numbers, and never list the sources at the end. When the sources don't
+answer the question, answer from general knowledge if it is stable, or call the
+delegate tool when it needs current facts they don't give."""
 
 
 def system_prompt(
@@ -148,7 +149,7 @@ def system_prompt(
         "general knowledge or a web search):\n" + facts,
     ]
     if sources:
-        sections.append(_SOURCES_SECTION.format(sources=sources, untrusted=UNTRUSTED_NOTE))
+        sections.append(_SOURCES_SECTION.format(sources=sources, provenance=PROVENANCE_NOTE, untrusted=UNTRUSTED_NOTE))
     # The app's language (ENG-4149), last so the sections above stay one prefix.
     line = reply_language_line(ui_locale)
     if line:

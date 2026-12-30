@@ -267,6 +267,26 @@ def _own_search_target(settings) -> fast_search.SearchTarget | None:
     return fast_search.SearchTarget(base_url=base_url, api_key=key.get_secret_value(), kind=provider.value)
 
 
+# Strong references: asyncio keeps only a weak one to a task nothing else holds.
+_resend_tasks: set[asyncio.Task] = set()
+
+
+async def _resend_with_icons(pending: fast_search.PendingSearch, web: fast_search.WebHandoff, buffer) -> None:
+    """Once the results' icon fetch has finished, within its budget, send each
+    ``response.web_sources`` already sent again with the icons that arrived
+    after it, when any did (`WebHandoff.add_icons`); the app replaces the
+    earlier one, and the turn saves the last. Never delays the first event,
+    never raises."""
+    try:
+        icons = await pending.icons_done(timeout=fast_search.ICONS_SECONDS + 0.2)
+        for event in web.add_icons(icons):
+            if buffer.is_closed:
+                return
+            await buffer.append("sse", {"sse": sse_frame(fast_search.SOURCES_EVENT, event)})
+    except Exception:
+        logger.info("[responses] could not send the sources' icons", exc_info=True)
+
+
 def _strips_citations(web: fast_search.WebHandoff | None, *, grounded: bool) -> bool:
     """Whether a direct answer's [n] markers for the turn's card numbers are
     taken out. A grounded answer (given the numbered sources) keeps them only
@@ -300,8 +320,10 @@ def _web_rows(found: fast_search.WebSearch | None, text: str, other_rows) -> lis
 #: before the agent gets the results or the turn saves them. It started when
 #: the results landed, beside the route decision, so it is usually done.
 _SCREEN_WAIT_SECONDS = 0.8
-#: The same wait before a direct answer may be grounded on the results; past
-#: it the answer runs on its own web search, as before the early search.
+#: How long a grounded direct answer whose opening is ready waits for the
+#: screening before it is shown; past it the answer starts again on the
+#: model's own web search, as before the early search. The screening started
+#: when the results landed, so by then it has usually finished.
 _GROUNDED_SCREEN_WAIT_SECONDS = 0.5
 
 
@@ -2617,6 +2639,10 @@ class ResponsesHandler:
         event = web.event(route=route)
         if buffer is not None and event is not None:
             await buffer.append("sse", {"sse": sse_frame(fast_search.SOURCES_EVENT, event)})
+            # Icons still on their way go out again with the same sources, once.
+            task = asyncio.create_task(_resend_with_icons(pending, web, buffer), name="cowork-fast-search-icons-resend")
+            _resend_tasks.add(task)
+            task.add_done_callback(_resend_tasks.discard)
         return web
 
     async def _wait_for_search(
@@ -3268,26 +3294,38 @@ class ResponsesHandler:
         try:
             if await run_to_completion(start()) is None:
                 return
-            # Only screened sources ground the answer: its text is saved and
-            # later turns replay it to the agent. Not screened in time: the
-            # answer runs as before the early search, on its own web search.
-            grounded = await web.screened(wait=_GROUNDED_SCREEN_WAIT_SECONDS) if web is not None else None
-            # Attributes the answer's model call to the conversation, as the
-            # gate's is; without it the call reaches MindsHub anonymous.
-            token = set_trace_context(TraceContext(
-                session_id=str(conv_id),
-                harness=self.harness_name,
-                tags=("cowork-direct",),
-                metadata={**trace_metadata, "correlation_id": corr},
-            ))
-            try:
-                answer = await direct_answer.start_answer(
-                    self._grounded_binding(binding) if grounded is not None else binding,
-                    history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
-                    sources=grounded,
-                )
-            finally:
-                reset_trace_context(token)
+            async def begin(sources: fast_search.WebSearch | None):
+                # Attributes the answer's model call to the conversation, as
+                # the gate's is; without it the call reaches MindsHub anonymous.
+                token = set_trace_context(TraceContext(
+                    session_id=str(conv_id),
+                    harness=self.harness_name,
+                    tags=("cowork-direct",),
+                    metadata={**trace_metadata, "correlation_id": corr},
+                ))
+                try:
+                    return await direct_answer.start_answer(
+                        self._grounded_binding(binding) if sources is not None else binding,
+                        history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
+                        sources=sources,
+                    )
+                finally:
+                    reset_trace_context(token)
+
+            # The grounded answer starts at once, beside the results' screening,
+            # and nothing of it is shown until the screening passed what it
+            # read: its text is saved and later turns replay it to the agent.
+            # A source flagged: the answer starts again on the sources that
+            # passed. No screening in time (or none at all): it starts again as
+            # before the early search, on the model's own web search.
+            grounded = web.search if web is not None and web.screening is not None else None
+            answer = await begin(grounded)
+            if answer is not None and grounded is not None:
+                screened = await web.screened(wait=_GROUNDED_SCREEN_WAIT_SECONDS)
+                if screened is None or len(screened.results) < len(grounded.results):
+                    await answer.close()
+                    grounded = screened
+                    answer = await begin(grounded)
             if answer is None:
                 # Fields, not template values: the log formatter drops those. A
                 # delegation here is Jev's wrong direct route, or a failure before
