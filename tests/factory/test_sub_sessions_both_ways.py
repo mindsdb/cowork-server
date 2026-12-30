@@ -1,4 +1,4 @@
-"""Both ways for a sub-session: each walk of both_ways_sub_sessions.py at 41d7ce2f9, which has none, beside the same
+"""Both ways for a sub-session: each walk of both_ways_sub_sessions.py at 8193cee86, which has none, beside the same
 walk at the head with none, and with one that is starting, runs, waits on the person or has ended.
 
 A sub-session runs beside a work item's stages, so no walk may change: not the agent's tools and calls, the stage,
@@ -40,7 +40,7 @@ from tests.factory.test_factory_mcp import library_call
 from tests.factory.test_launch_go import DESKTOP
 from tests.factory.test_start_box import START
 
-BASE_COMMIT = "41d7ce2f9762d6c371fef77180e222e61dac4a33"
+BASE_COMMIT = "8193cee86ba6f727f9d8ddd3e1effb58eb5e7e4f"
 FIXTURE = Path(__file__).parent / "fixtures" / f"sub_sessions_both_ways_{BASE_COMMIT[:9]}.json"
 BASE = Walks.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 BASE_WALKS: dict[str, Walk] = {entry.cell.id: entry for entry in BASE.walks}

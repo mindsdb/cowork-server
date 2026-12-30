@@ -10,9 +10,9 @@ way, each open ask with the answer Auto gives it, each agent's state, and what t
 ``beside`` starts a sub-session from the agent before the walk's first step. Its own row and asks are left out of
 every step, so two walks of a cell are equal when the sub-session changed nothing for anyone else.
 
-The module imports only what 41d7ce2f9 had, which has no sub-session. test_sub_sessions_both_ways.py runs it at the
-head and compares each cell with fixtures/sub_sessions_both_ways_41d7ce2f9.json, which the same module captured in an
-export of 41d7ce2f9: run there as a test file, with SUB_SESSIONS_BOTH_WAYS_CAPTURE naming the fixture's path and
+The module imports only what 8193cee86 had, which has no sub-session. test_sub_sessions_both_ways.py runs it at the
+head and compares each cell with fixtures/sub_sessions_both_ways_8193cee86.json, which the same module captured in an
+export of 8193cee86: run there as a test file, with SUB_SESSIONS_BOTH_WAYS_CAPTURE naming the fixture's path and
 SUB_SESSIONS_BOTH_WAYS_COMMIT the full commit, ``test_capture_cells`` walks every cell and writes the fixture.
 """
 
