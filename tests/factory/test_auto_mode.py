@@ -6,7 +6,7 @@ import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, NamedTuple, get_args
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -34,8 +34,8 @@ from cowork.factory.auto_mode import (
 )
 from cowork.factory.anton_launch import AntonReopenReason, reopen_refused_anton_go
 from cowork.factory.contract import (
-    CLAUDE_CODE_INBOX_ANSWERS_VERSION, COWORK_WRITE_TOOLS, FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, HOSTED_TAB_PATH,
-    SESSION_END_PATH, LaunchFailedReason,
+    CLAUDE_CODE_INBOX_ANSWERS_VERSION, COWORK_WRITE_TOOLS, FACTORY_COORDINATOR_PATH, FACTORY_WORK_ITEMS_PATH,
+    GO_CHECK_PATH, HOSTED_TAB_PATH, SESSION_END_PATH, LaunchFailedReason,
 )
 from cowork.factory.events import END_AGENT_REASON, SessionLaunchingData
 from cowork.factory.findings_section import read_needs_your_word
@@ -47,10 +47,12 @@ from cowork.factory.launches import fail_launch
 from cowork.factory.library import append_auto_decision, auto_log_value, publish_pending_page, save_page_version
 from cowork.factory.findings_document import findings_page_id
 from cowork.factory.event_stream import events_after
+from cowork.factory.mcp_questions import QuestionInput, QuestionRequest, question_calls
 from cowork.factory.models import (
     AskRow, FactorySessionRow, FactoryWorkItemRow, KindOfWorkRow, LibraryPageRow, PageBlobRow, PageVersionRow,
 )
 from cowork.factory.permission_contracts import AntonWriteApproval, EnginePermission
+from cowork.factory.project_modes import remember_mode
 from cowork.factory.records import read_session_record
 from cowork.factory.claude_permission_asks import ClaudePermissions
 from cowork.factory.session_launches import active_launch_in_transaction, last_launch_state_in_transaction, launch_scope
@@ -65,6 +67,7 @@ from tests.factory import test_anton_launch, test_start_box
 from tests.factory.both_ways_auto import Bench, _propose, plant
 from tests.factory.both_ways_engine import set_project_mode
 from tests.factory.claude_hook_driver import LaunchedAgent
+from tests.factory.test_coordinator import _start as _coordinator_start
 from tests.factory.test_factory_mcp import caller, library_call  # noqa: F401 - the agent's MCP fixture.
 from tests.factory.test_handoffs import running
 from tests.factory.test_engine_launch import _prepare
@@ -1850,6 +1853,48 @@ async def test_a_read_of_the_users_own_linear_or_github_mcp_server_asks_in_manua
                                     json={"decision": "allow_once"})
         assert allowed.status_code == 200, allowed.text
     assert _log(factory_home, item_id) == []
+
+
+@pytest.mark.parametrize("kind", ["question", "plan_review"])
+async def test_auto_answers_no_question_or_plan_of_a_coordinator_in_auto(
+    api, factory_home, factory_work_item_project, kind,
+):
+    """Auto answers for a work item in Auto, and a coordinator holds none. So its question with a suggested option and
+    its plan both wait on the person, even on MindsHub in a project whose Mode is Auto: each card offers no answer,
+    and Auto's send is refused and leaves it open."""
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        remember_mode(session=db, project_id=UUID(factory_work_item_project), mode="auto")
+    async with api as client:
+        opened = await client.post(FACTORY_COORDINATOR_PATH, headers=START,
+                                   json=_coordinator_start(factory_work_item_project, pick=MINDSHUB))
+        assert opened.status_code == 201, opened.text
+        session_id, hooks, common = await _claude_agent_with_hooks(
+            client, factory_home, ask_id=opened.json()["proposal_ask_id"], flow_agent="coordinator",
+        )
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            launch = active_launch_in_transaction(session=db, session_id=session_id)
+        assert (launch.data["mode"], launch.data["launch_mode"]) == ("auto", "mindshub")
+        if kind == "question":
+            wait = question_calls(db_uri=factory_home.db_uri).open(
+                session_id=session_id, scope=hooks.capability.scope,
+                request=QuestionRequest(client="cowork-test", request_id=uuid4().hex, retry=False),
+                args=QuestionInput(question="Which to-do goes first?", options=["The login fix", "The docs"],
+                                   suggested="The docs"),
+            )
+            answer = {"answers": [{"index": 0, "values": ["The docs"]}], "by_auto": True}
+        else:
+            wait = hooks.send(received_at=datetime.now(UTC), fields={
+                **common, "hook_event_name": "PermissionRequest", "prompt_id": "p1", "tool_name": "ExitPlanMode",
+                "tool_input": {"plan": "# Plan\n\n1. Start the login fix."}, "permission_mode": "plan",
+            })
+            answer = {"decision": "plan_accepted", "by_auto": True}
+        assert wait is not None
+        card = _card(factory_home, wait.ask_id)
+        assert (card.kind, card.work_item_id, card.auto) == (kind, None, None)
+        assert _offer(factory_home, card.ask_id) is None
+        declined = await client.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json=answer)
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        assert _card(factory_home, card.ask_id).state == "open"
 
 
 #: Cowork's own reads of Linear and GitHub, which no ask stands before.

@@ -2,18 +2,24 @@
 pick stays for the project's next work item, and a Start with no pick refuses when the mode its pill showed isn't
 the one its work item would start in."""
 
+import logging
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import select
 
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, FACTORY_WORK_ITEMS_PATH, START_MODE_CHANGED
+from cowork.factory.kind_of_work import starting_mode
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.models import AskRow
 from cowork.factory.project_modes import remembered_mode
-from cowork.factory.write_path import read_transaction
+from cowork.factory.work_settings import NEW_WORK_ITEM_MODE_SETTING
+from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.models.setting import Setting
 from tests.factory import test_start_box
-from tests.factory.test_launch_go import BEARER
+from tests.factory.test_launch_go import BEARER, OWNER
 from tests.factory.test_start_box import START, _todo, _work_item_rows
 from tests.factory.test_suggested_picks import put_work_settings, work_settings_store  # noqa: F401 - the fixture.
 from tests.factory.test_work_item_mode import _mode, _mode_changes, _set_at
@@ -214,6 +220,37 @@ async def test_a_pick_under_auto_leaves_the_projects_earlier_pick_in_place(
         await put_work_settings(client, new_work_item_mode="manual")
         assert await _starts_in(client, body, project_id=body["project_id"], work_kind="small_fix") == "auto"
     assert _remembered(factory_home, body["project_id"]) == "auto"
+
+
+async def test_a_start_goes_on_as_with_manual_when_the_settings_refuse_the_persons_mode(
+    api, body, factory_home, caplog,
+):
+    """The value reads as Auto to a person, and the settings take only ``auto``, so it doesn't turn Auto on: a work
+    item starts in its kind's mode, a pick still counts, and the project keeps that pick for its next one. The log
+    names the error's type and not the value."""
+    async with api as client:
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(Setting(key=NEW_WORK_ITEM_MODE_SETTING, value="Auto"))
+        with caplog.at_level(logging.WARNING, logger="cowork.factory.work_settings"):
+            docs = await _start(client, body, work_kind="docs", mode=None)
+            small_fix = await _start(client, body, work_kind="small_fix", mode=None)
+            picked = await _start(client, body, work_kind="small_fix", mode="auto")
+            after = await _start(client, body, work_kind="small_fix", mode=None)
+    assert [_mode(factory_home, item["id"]) for item in (docs, small_fix, picked, after)] == [
+        "auto", "manual", "auto", "auto",
+    ]
+    assert _remembered(factory_home, body["project_id"]) == "auto"
+    warned = [record for record in caplog.records if record.name == "cowork.factory.work_settings"]
+    assert {(record.levelno, record.error_type) for record in warned} == {(logging.WARNING, "ValidationError")}
+    assert not any("Auto" in record.getMessage() for record in warned)
+
+
+def test_a_starting_mode_raises_when_the_database_cant_be_read(body, factory_home):
+    """Only a value the settings refuse counts as Manual. A read the database fails still stops the start."""
+    with write_transaction(db_uri=factory_home.db_uri) as db:
+        db.exec(text("ALTER TABLE settings RENAME TO settings_moved"))
+    with read_transaction(db_uri=factory_home.db_uri) as db, pytest.raises(SQLAlchemyError):
+        starting_mode(session=db, owner=OWNER, project_id=body["project_id"], work_kind="small_fix")
 
 
 async def test_a_start_whose_shown_mode_is_not_the_projects_mode_refuses_and_creates_nothing(api, body, factory_home):

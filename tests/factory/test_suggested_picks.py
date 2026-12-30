@@ -21,7 +21,9 @@ from cowork.factory.start_box import AgentProposal, propose_agent
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item
+from cowork.factory.work_settings import SUGGEST_PICKS_SETTING
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.models.setting import Setting
 from tests.factory import test_start_box
 from tests.factory.test_auto_mode import (
     MINDSHUB, OWN_CODEX_ENGINE, OWN_MINDSHUB, _card, _opened_on, _own_picks, _repository, _sign_off_ask,
@@ -328,6 +330,18 @@ def _launch_pick(home, session_id: str) -> dict[str, Any]:
     launching, = [event for event in events_after(db_uri=home.db_uri, after=0)
                   if event.kind == "session.launching" and event.session_id == session_id]
     return launching.data["launch"]
+
+
+async def test_a_sign_off_drops_the_suggestion_when_the_settings_refuse_a_value(
+    api, body, factory_home, work_settings_store,
+):
+    async with api as client:
+        await _general_on_claude_code(client)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(Setting(key=SUGGEST_PICKS_SETTING, value="sometimes"))
+        sign_off, card = await _signed_off(client, factory_home, body, **SUGGESTION)
+    assert sign_off.handoff.suggested is None
+    assert _suggestion_of(card) == dict.fromkeys(SUGGESTION_FIELDS)
 
 
 @pytest.mark.parametrize(("suggest", "change", "took"), [

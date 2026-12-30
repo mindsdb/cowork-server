@@ -1,21 +1,29 @@
-"""A coordinator, a replacement included, starts in the Mode its project's next work item with no kind would,
-whatever the go it replaces holds."""
+"""A coordinator, a replacement and one resumed from its note included, starts in the Mode its project's next work
+item with no kind would, whatever the go it follows holds, and a move to the person's own sign-in keeps that Mode."""
 
 from uuid import UUID, uuid4
 
 import pytest
 from sqlmodel import select
 
-from cowork.factory.contract import FACTORY_COORDINATOR_PATH
+from cowork.factory.contract import FACTORY_COORDINATOR_PATH, SESSION_END_PATH
 from cowork.factory.go_records import GoPick
+from cowork.factory.launches import coordinator_go_pick
 from cowork.factory.models import AskRow
 from cowork.factory.project_modes import remember_mode
 from cowork.factory.work_item_contracts import WorkItemMode
+from cowork.factory.work_settings import NEW_WORK_ITEM_MODE_SETTING
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.models.setting import Setting
 from tests.factory.test_codex_tab import codex_check
 from tests.factory.test_coordinator import _start
 from tests.factory.test_coordinator_replacement import post_review, reviewed_replacement, window  # noqa: F401
-from tests.factory.test_launch_go import START_HEADERS, check, store  # noqa: F401
+from tests.factory.test_hosted_tab_relaunch import (
+    Agent, exited, launched, relaunch, seq_headers, spawned, started, stop_now,
+)
+from tests.factory.test_launch_go import DESKTOP, START_HEADERS, WINDOW, check, launches_of, store  # noqa: F401
+from tests.factory.test_note_continuation import open_note
+from tests.factory.test_session_resume import confirm, preview, write_note
 from tests.factory.test_suggested_picks import put_work_settings, work_settings_store  # noqa: F401 - the fixture.
 
 CLAUDE_PICK = {"harness": "claude_code", "model": "claude-opus-5-5", "effort": "high", "ultracode": False}
@@ -64,6 +72,87 @@ async def test_a_coordinator_starts_in_its_projects_mode_at_the_launch(
     assert (checked.json()["mode"], checked.json()["permission_mode"], checked.json()["ask_first"]) == starts
     kept = GoPick.model_validate(launch_go_of(store.db_uri, session_id).go_pick)
     assert (kept.mode, kept.permission_mode, kept.ask_first) == (mode, permission_mode, ask_first)
+
+
+async def test_a_coordinators_launch_picks_manual_when_the_settings_refuse_the_persons_mode(window, store):  # noqa: F811
+    """The value reads as Auto to a person, and the settings take only ``auto``, so it neither stops the pick nor
+    turns Auto on. This reads the pick alone, since a hosted go also loads every setting for the user's memory
+    (``launch_memory.FactoryLaunchMemory``)."""
+    opened = await window.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS,
+                               json=_start(store.project_id, pick=CLAUDE_PICK))
+    assert opened.status_code == 201, opened.text
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.add(Setting(key=NEW_WORK_ITEM_MODE_SETTING, value="Auto"))
+    with read_transaction(db_uri=store.db_uri) as db:
+        row = db.get(AskRow, opened.json()["proposal_ask_id"])
+        pick = coordinator_go_pick(session=db, row=row, pick=GoPick.model_validate(row.go_pick))
+    assert (pick.mode, pick.permission_mode, pick.ask_first) == ("manual", "default", True)
+
+
+@pytest.mark.parametrize(("before", "after", "starts"), [
+    ("manual", "auto", ("auto", "auto", False)),
+    ("auto", "manual", ("manual", "default", True)),
+])
+async def test_an_ended_coordinator_resumed_from_its_note_starts_in_the_mode_of_that_moment(
+    window, store, work_settings_store, before, after, starts,  # noqa: F811
+):
+    """The go that resumes it copies the ended coordinator's pick, and the go check starts it as a new session in the
+    project's Mode as it stands then, not in the mode the ended one ran in."""
+    await put_work_settings(window, new_work_item_mode=before)
+    worker = await launched(client=window, store=store)
+    opened = await window.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS,
+                               json=_start(store.project_id, pick=CLAUDE_PICK))
+    assert opened.status_code == 201, opened.text
+    ended_id = str(uuid4())
+    launch = await check(window, session_id=ended_id, ask_id=opened.json()["proposal_ask_id"])
+    assert (launch.status_code, launch.json()["mode"]) == (200, before)
+    coordinator = Agent(session_id=ended_id, launch_seq=launch.json()["launch_seq"], conversation=str(uuid4()))
+    await spawned(client=window, agent=coordinator, permission_pick=launch.json()["permission_mode"])
+    started(store=store, agent=coordinator)
+    write_note(store=store, agent=coordinator, text="Review dependencies", coordinator=True)
+    await stop_now(client=window, agent=worker)
+    ended = await window.post(SESSION_END_PATH.format(session_id=ended_id), headers=DESKTOP, json={"ask_ids": []})
+    assert ended.status_code == 204, ended.text
+    await put_work_settings(window, new_work_item_mode=after)
+
+    shown = (await preview(client=window, session_id=worker.session_id)).json()
+    reviewed = await confirm(client=window, session_id=worker.session_id, revision=shown["revision"],
+                             edits=[{"session_id": ended_id, "markdown": "Read the updated plan"}])
+    assert reviewed.status_code == 200, reviewed.text
+    opening = await open_note(window, worker.session_id, ended_id, reviewed.json()["revision"])
+    assert opening.status_code == 200, opening.text
+    resumed = await check(window, session_id=str(uuid4()), ask_id=opening.json()["ask_id"])
+    assert resumed.status_code == 200, resumed.text
+    assert (resumed.json()["flow_agent"], resumed.json()["start_line"]) == ("coordinator", "Read the updated plan")
+    assert (resumed.json()["mode"], resumed.json()["permission_mode"], resumed.json()["ask_first"]) == starts
+
+
+async def test_a_coordinator_in_auto_moved_to_the_own_sign_in_keeps_its_mode_on_record(
+    window, store, work_settings_store,  # noqa: F811
+):
+    """The person moves a coordinator from MindsHub to their own Claude sign-in. It goes on with the permission mode
+    its go picked, so its new launch records the Mode that go launched in."""
+    await put_work_settings(window, new_work_item_mode="auto")
+    opened = await window.post(FACTORY_COORDINATOR_PATH, headers=START_HEADERS,
+                               json=_start(store.project_id, pick={**CLAUDE_PICK, "launch_mode": "mindshub"}))
+    assert opened.status_code == 201, opened.text
+    session_id = str(uuid4())
+    launch = await check(window, session_id=session_id, ask_id=opened.json()["proposal_ask_id"])
+    assert launch.status_code == 200, launch.text
+    assert (launch.json()["launch_mode"], launch.json()["mode"]) == ("mindshub", "auto")
+    agent = Agent(session_id=session_id, launch_seq=launch.json()["launch_seq"], conversation=str(uuid4()))
+    await spawned(client=window, agent=agent, permission_pick=launch.json()["permission_mode"])
+    started(store=store, agent=agent)
+    await exited(client=window, agent=agent, quitting=True)
+
+    moved = await relaunch(client=window, session_id=session_id, intent="restore", seq=agent.launch_seq,
+                           headers={**seq_headers(seq=agent.launch_seq), **WINDOW}, launch_mode="own_login")
+    assert moved.status_code == 200, moved.text
+    assert (moved.json()["launch_mode"], moved.json()["permission_pick"]) == ("own_login", "auto")
+    recorded = launches_of(store)[-1].data
+    assert (recorded["launch_mode"], recorded["mode"]) == ("own_login", "auto")
+    launched_pick = recorded["launch"]["launched"]
+    assert (launched_pick["launch_mode"], launched_pick["mode"]) == ("own_login", "auto")
 
 
 @pytest.mark.parametrize("mode", ["manual", "auto"])

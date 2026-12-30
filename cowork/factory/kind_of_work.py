@@ -24,7 +24,7 @@ from cowork.factory.kind_pick_contract import (
 from cowork.factory.models import KindOfWorkRow, KindOfWorkSeedRow, UserDefaultPickRow
 from cowork.factory.project_modes import remembered_mode
 from cowork.factory.work_item_contracts import WorkItemMode, WorkKind
-from cowork.factory.work_settings import work_settings_in_transaction
+from cowork.factory.work_settings import new_work_item_mode_in_transaction
 from cowork.factory.write_path import write_transaction
 from cowork.services.projects import ProjectService
 from cowork.services.providers import cached_minds_models
@@ -161,14 +161,16 @@ def list_kind_of_work(
 def starting_mode(
     *, session: Session, owner: str, project_id: str | None, work_kind: WorkKind | None,
 ) -> WorkItemMode:
-    """The mode a new work item starts in, and a coordinator with no kind (``launches.coordinator_go_pick``).
+    """The mode a new work item starts in. A Claude Code coordinator holds no work item, so its launch reads the mode
+    here too, with no kind (``launches.coordinator_go_pick``).
 
     The person's mode for new work items set to Auto wins, so a pick of Manual in the Start box then counts for its
     own work item only. Else it is the Mode the Start box last picked in the project
-    (``project_modes.remembered_mode``), else its kind's row's, the project's row over the user's, else Manual.
-    ``project_id`` is a Project's id as text: ``start_box.start_work_item`` and
-    ``kind_of_work_routes.start_prefill`` write it from their request's UUID."""
-    if work_settings_in_transaction(session=session).new_work_item_mode == "auto":
+    (``project_modes.remembered_mode``), else its kind's row's, the project's row over the user's, else Manual. A
+    setting the app refuses counts as Manual (``work_settings.new_work_item_mode_in_transaction``). ``project_id`` is
+    a Project's id as text: ``start_box.start_work_item`` and ``kind_of_work_routes.start_prefill`` write it from
+    their request's UUID."""
+    if new_work_item_mode_in_transaction(session=session) == "auto":
         return "auto"
     remembered = None if project_id is None else remembered_mode(session=session, project_id=UUID(project_id))
     if remembered is not None:

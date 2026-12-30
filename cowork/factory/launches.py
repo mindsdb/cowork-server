@@ -743,8 +743,10 @@ def refresh_changed_checkout(*, db_uri: str, ask_id: str, opened_seq: int) -> No
 def coordinator_go_pick(*, session: Session, row: AskRow, pick: GoPick) -> GoPick:
     """The pick a coordinator's go launches. The coordinator holds no work item, so on Claude Code it starts in the
     Mode the project's next work item with no kind would (``kind_of_work.starting_mode``), read at the launch and
-    whatever its go holds: a replacement's go copies the pick of the go it replaces (``note_continuation``). A Codex
-    pick stays as it is, since ``approved_launch`` gave it Ask in the Inbox."""
+    whatever its go holds: a replacement's go copies the pick of the go it replaces (``note_continuation``). So does
+    the go that resumes an ended coordinator from its note, which starts it as a new session in the Mode of that
+    moment and not in the mode it last ran in. A Codex pick stays as it is, since ``approved_launch`` gave it Ask in
+    the Inbox."""
     if pick.harness != "claude_code":
         return pick
     mode = starting_mode(session=session, owner=row.user_id, project_id=row.project_id, work_kind=None)

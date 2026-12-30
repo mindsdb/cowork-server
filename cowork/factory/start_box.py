@@ -85,7 +85,7 @@ from cowork.factory.work_items import (
     patch_work_item_in_transaction,
     start_todo_in_transaction,
 )
-from cowork.factory.work_settings import work_settings_in_transaction
+from cowork.factory.work_settings import new_work_item_mode_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The agents a window's Start launches from a sidecar proposal: the first
@@ -143,17 +143,18 @@ class FactoryStartRequest(BaseModel):
     note_base_version: Annotated[int, Field(strict=True, ge=1)] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
-    #: The mode the Start box's Mode pill picked, which the project keeps for its next work items
-    #: (``project_modes.remember_mode``). None starts the work item in the mode ``kind_of_work.starting_mode``
-    #: reads: Auto while the person's mode for new work items is Auto, else the project's last pick, else its
-    #: kind's row's. Only the window sends it: the route takes the window proof, so an agent's call can't turn Auto
-    #: on. A to-do that waits on its card starts in its own mode instead (``_unpicked_mode``).
+    #: The mode the Start box's Mode pill picked. The project keeps it for its next work items and coordinator only
+    #: while the person's mode for new work items is Manual (``project_modes.remember_mode``). None starts the work
+    #: item in the mode ``kind_of_work.starting_mode`` reads, in this order: Auto when the person's mode for new work
+    #: items is Auto, the project's last pick, its kind's row's mode, then Manual. Only the window sends it: the route
+    #: takes the window proof, so an agent's call can't turn Auto on. A to-do that waits on its card starts in its own
+    #: mode instead (``_unpicked_mode``).
     mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The mode the Mode pill showed, sent when the person picked none. When the work item would start in another
-    #: mode (``_unpicked_mode``), as after a pick in another Start box of the project, the Start
-    #: answers 409 ``START_MODE_CHANGED`` with that mode and writes nothing, so the box shows it before a Start.
-    #: A request that sends ``mode`` starts in ``mode`` and ignores this, and the project keeps only ``mode``.
-    #: Left out when None, so a retry from an older window still hashes to its stored digest.
+    #: mode (``_unpicked_mode``), as after a pick in another Start box of the project or a change of the person's mode
+    #: for new work items, the Start answers 409 ``START_MODE_CHANGED`` with that mode and writes nothing, so the box
+    #: shows it before a Start. A request that sends ``mode`` starts in ``mode`` and ignores this, and the project
+    #: never keeps this one. Left out when None, so a retry from an older window still hashes to its stored digest.
     shown_mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
     #: True creates the work item with its first agent's card open and no go, for every kind of work and whether or
     #: not the project has a coordinator: no agent starts until the user's Start on that card. False records the
@@ -784,7 +785,7 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                 )
                 # The project's next work item starts in this pick, unless the person's mode for new work items is
                 # Auto: a pick is then for its own work item, so the project keeps the one it had.
-                if work_settings_in_transaction(session=session).new_work_item_mode != "auto":
+                if new_work_item_mode_in_transaction(session=session) != "auto":
                     remember_mode(session=session, project_id=request.project_id, mode=request.mode)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             if not request.coordinator_prepares:

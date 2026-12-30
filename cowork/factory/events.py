@@ -125,7 +125,8 @@ class HarnessPick(EventData):
     launch_mode: LaunchMode | None = None
     #: Claude Code only.
     ultracode: bool = False
-    #: The work item's mode at the start.
+    #: The work item's mode at the start. A coordinator holds no work item, so on Claude Code this is the mode its
+    #: launch read (``launches.coordinator_go_pick``).
     mode: WorkItemMode
     effort: Effort | None = None
 

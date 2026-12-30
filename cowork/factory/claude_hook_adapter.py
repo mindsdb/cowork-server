@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
@@ -12,7 +13,9 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply, PermissionChanges, opens_dialog
+from cowork.factory.claude_permission_asks import (
+    ClaudePermissions, HookReply, PermissionChanges, opens_dialog, switch_asks,
+)
 from cowork.factory.claude_hook_mapping import HookObservation, hook_envelope, map_observation
 from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
 from cowork.factory.claude_transcript import mail_prompt_origin
@@ -440,6 +443,7 @@ def store_hook_with_permissions(
     changes = PermissionChanges()
     # The receiver supplies this before queuing. Direct adapter callers also check before taking the writer.
     hook = hook.check_draft()
+    hook = replace(hook, auto_mode_asks=switch_asks(hook=hook))
     with writer_lock(db_uri=scope.db_uri):
         with write_transaction(db_uri=scope.db_uri) as db:
             if line is not None:

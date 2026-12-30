@@ -59,7 +59,7 @@ from cowork.factory.work_items import (
     RepositoriesFixed, WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, patch_work_item_in_transaction,
     report_agent_step, set_agent_kind_pick,
 )
-from cowork.factory.work_settings import work_settings_in_transaction
+from cowork.factory.work_settings import keeps_suggestions_in_transaction
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 
 
@@ -694,7 +694,7 @@ def _proposal(
 def kept_suggestion(*, session: Session, suggested: SuggestedPicks | None) -> SuggestedPicks | None:
     """``suggested`` while the person's "Suggest each agent's picks" is on, and None while it is off, so a
     suggestion that arrives then is dropped."""
-    if suggested is None or not work_settings_in_transaction(session=session).suggest_picks:
+    if suggested is None or not keeps_suggestions_in_transaction(session=session):
         return None
     return suggested
 

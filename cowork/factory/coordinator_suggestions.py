@@ -44,7 +44,7 @@ from cowork.factory.work_item_repositories import UnknownRepositoryName, brancha
 from cowork.factory.work_items import (
     RepositoriesFixed, WorkItemNotFound, _owned_row, get_work_item_in_transaction, patch_work_item_in_transaction,
 )
-from cowork.factory.work_settings import work_settings_in_transaction
+from cowork.factory.work_settings import keeps_suggestions_in_transaction, work_settings_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -308,10 +308,10 @@ def suggested_recommendation(
     onto the levels the row's harness takes for the start's model (``model_menu.model_levels``, ``_depth_effort``),
     and the row's Ultracode stays only on a model that takes Xhigh, as the window launches it (``supportedStartPick``
     in cowork's StartPicks.tsx). An effort the proposal can't keep as recommended records the harness's own.
-    None when the work item holds no suggestion, or while "Suggest each agent's picks" is off; a setting that can't
-    be read raises, as the Start's own reads do."""
+    None when the work item holds no suggestion, or while "Suggest each agent's picks" is off or the app refuses a
+    value of the settings."""
     row = session.get(FactoryCoordinatorSuggestionRow, item.id)
-    if row is None or not work_settings_in_transaction(session=session).suggest_picks:
+    if row is None or not keeps_suggestions_in_transaction(session=session):
         return None
     kind = item.work_kind or row.work_kind
     if opening is None or opening_kind != kind:

@@ -353,6 +353,15 @@ class SettingService:
         set_keys = {row.key} if row is not None else set()
         return self._to_response(key, settings, self._is_set(key, settings, set_keys))
 
+    def stored_value(self, key: str) -> str | None:
+        """The winning row's text for a setting that isn't sensitive, or None with no row. It loads no
+        ``UserSettings``, so no other setting and no line in the environment or a .env file can change or fail it."""
+        self._validate_key(key)
+        if UserSettings.field_is_sensitive(key):
+            raise ValueError(f"A sensitive setting is stored encrypted: '{key}'")
+        row = self._fetch_row(key)
+        return None if row is None else row.value
+
     def _encode_for_store(self, key: str, value: str) -> tuple[str, UserSettings]:
         """Validate ``value`` for ``key``; return (stored-string, model).
 

@@ -25,9 +25,10 @@ from cowork.factory.models import AskRow, FactorySendRecordRow, FactoryWorkItemR
 from cowork.factory.records import read_session_record
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import FactoryStartRequest
-from cowork.factory.work_settings import FactoryWorkSettings, write_work_settings
+from cowork.factory.work_settings import SUGGEST_PICKS_SETTING, FactoryWorkSettings, write_work_settings
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.factory import start_box
+from cowork.models.setting import Setting
 from tests.factory import test_start_box
 from tests.factory.test_pr_fix_start import TARGET as PR_TARGET
 from tests.factory.test_pr_fix_start import pr_body  # noqa: F401 - a fixture
@@ -246,6 +247,25 @@ async def test_with_suggestions_off_a_start_records_no_suggestion(api, body, fac
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
     assert (record.launch.recommended, record.launch.recommended_ultracode, record.launch.took) == (
         None, None, "own_pick")
+
+
+async def test_a_start_goes_on_with_no_suggestion_when_the_settings_refuse_a_value(api, body, factory_home):
+    """The window shows no suggestion then either (``window_suggestions``)."""
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        _suggest(factory_home, body["project_id"], todo["id"], work_kind="small_fix", depth="lean")
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(Setting(key=SUGGEST_PICKS_SETTING, value="sometimes"))
+        opening = await _opening(client, body["project_id"], "small_fix")
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_item_id": todo["id"], "text": todo["title"], "work_kind": "small_fix", "opening": opening,
+            "pick": {"model": SONNET, "effort": "low", "ultracode": False},
+        })
+        assert posted.status_code == 201, posted.text
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        proposal = db.get(AskRow, posted.json()["proposal_ask_id"]).proposal
+    assert [proposal[f"recommended_{name}"] for name in ("harness", "model", "effort", "ultracode")] == [None] * 4
 
 
 async def test_the_cards_start_records_a_suggestion_that_arrived_after_the_box_start(api, body, factory_home):

@@ -2,6 +2,7 @@
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlmodel import Session, SQLModel
 
 from cowork import app_secret
@@ -46,6 +47,20 @@ def test_only_a_saved_setting_counts(client, factory_home, monkeypatch, tmp_path
     assert client.get(PATH).json() == DEFAULTS
     saved = {"suggest_picks": True, "new_work_item_mode": "manual"}
     assert client.put(PATH, headers=WINDOW, json=saved).json() == saved
+
+
+@pytest.mark.parametrize("line", ["FACTORY_NEW_WORK_ITEM_MODE", "FACTORY_SUGGEST_PICKS", "LIMITS_ENABLED"])
+@pytest.mark.parametrize("saved", [None, {"suggest_picks": False, "new_work_item_mode": "auto"}], ids=["unsaved", "saved"])
+def test_a_line_the_settings_refuse_changes_neither(client, factory_home, monkeypatch, line, saved):
+    """The app's settings refuse to load with the line, the one for a setting beside these two included. Both settings
+    read as they are saved, or by their defaults."""
+    if saved is not None:
+        assert client.put(PATH, headers=WINDOW, json=saved).json() == saved
+    monkeypatch.setenv(line, "Auto")
+    with pytest.raises(ValidationError):
+        UserSettings()
+    response = client.get(PATH)
+    assert (response.status_code, response.json()) == (200, saved or DEFAULTS)
 
 
 @pytest.mark.parametrize("body", [

@@ -10,6 +10,8 @@ from cowork.factory.ask_answers import PermissionAnswer
 from cowork.factory.claude_permission_choices import DENY_NOTE, hook_decision, offered_choices
 from cowork.factory.hook_inputs import PermissionRequest
 from cowork.factory.permission_choices import PermissionChoice
+from cowork.factory.worktree_edit_rules import auto_mode_edit_asks
+from tests.factory.test_worktree_edit_rules import CARVE_OUT_VECTOR
 
 CWD = "/work"
 HOME = "/Users/me"
@@ -28,12 +30,12 @@ def _rules(*rules: dict, destination: str = "localSettings") -> dict:
 
 
 def _choices(request: PermissionRequest) -> list[PermissionChoice]:
-    return [item.choice for item in offered_choices(request, home=HOME)]
+    return [item.choice for item in offered_choices(request, auto_mode_asks=(), home=HOME)]
 
 
 def _updates(request: PermissionRequest) -> list[list[dict]]:
     return [[update.model_dump(by_alias=True, exclude_none=True) for update in item.updates]
-            for item in offered_choices(request, home=HOME)]
+            for item in offered_choices(request, auto_mode_asks=(), home=HOME)]
 
 
 AUTO = PermissionChoice(decision="allow_auto")
@@ -123,6 +125,7 @@ def test_a_choice_wider_than_its_words_carries_a_warning(suggestion, warning):
     "gh issue artifact create 7", "gh run rerun 12", "git add -A && git push origin main", "GIT_TRACE=1 git push",
     "gh event subscription create", "gh event subscription delete 7", "gh stack submit", "gh stack push",
     "gh stack sync", "gh stack merge", "gh stack link 5 6", "gh stack unstack", "gh stack delete",
+    "gh stack alias",
 ])
 def test_a_git_push_or_a_gh_write_offers_no_lasting_choice(command):
     """Each Factory launch asks before ``git push`` and gh's writes, and an ask rule wins over an allow rule, so a
@@ -229,7 +232,33 @@ NPM = _request("Bash", {"command": "npm run build"}, [_rules({"toolName": "Bash"
         behavior="deny", message=DENY_NOTE + "Run the unit tests only.")),
 ])
 def test_each_answer_sends_its_own_hook_decision(answer, body):
-    assert hook_decision(answer=answer, offered=offered_choices(NPM, home=HOME), from_subagent=False).body() == body
+    offered = offered_choices(NPM, auto_mode_asks=(), home=HOME)
+    assert hook_decision(answer=answer, offered=offered, from_subagent=False).body() == body
+
+
+def _edit_asks(*rules: str) -> dict:
+    return {"type": "addRules", "behavior": "ask", "destination": "session",
+            "rules": [{"toolName": "Edit", "ruleContent": rule} for rule in rules]}
+
+
+@pytest.mark.parametrize(("asks", "added"), [
+    pytest.param(auto_mode_edit_asks(folders=["/vectors/projects/alpha", "/vectors/notes/alpha"], in_place=True),
+        [_edit_asks("//vectors/projects/alpha/**", "//vectors/notes/alpha/**")], id="in-place"),
+    pytest.param(auto_mode_edit_asks(folders=["/vectors/wt/cowork"], in_place=False),
+                 [_edit_asks(*CARVE_OUT_VECTOR)], id="in-a-worktree"),
+    # An ``addRules`` update needs a rule, so no asks add none.
+    pytest.param((), [], id="no-asks"),
+])
+def test_auto_mode_turns_on_after_the_asks_an_agent_that_starts_in_it_gets(asks, added):
+    offered = offered_choices(NPM, auto_mode_asks=asks, home=HOME)
+    decision = hook_decision(answer=PermissionAnswer(decision="allow_auto"), offered=offered, from_subagent=False)
+    assert decision.body() == _body(behavior="allow", updatedPermissions=[
+        *added, {"type": "setMode", "mode": "auto", "destination": "session"}])
+
+
+def test_an_agent_whose_folders_arent_known_is_offered_no_auto_mode():
+    offered = offered_choices(NPM, auto_mode_asks=None, home=HOME)
+    assert [item.choice.decision for item in offered] == ["allow_rule"]
 
 
 def test_a_subagents_deny_leaves_its_lead_running():
@@ -238,7 +267,7 @@ def test_a_subagents_deny_leaves_its_lead_running():
 
 
 def test_a_choice_the_hold_didnt_offer_leaves_the_dialog_to_the_terminal():
-    offered = offered_choices(_request("Bash", {"command": "git push"}, None), home=HOME)
+    offered = offered_choices(_request("Bash", {"command": "git push"}, None), auto_mode_asks=(), home=HOME)
     assert hook_decision(answer=PermissionAnswer(decision="allow_rule"), offered=offered, from_subagent=False) is None
 
 

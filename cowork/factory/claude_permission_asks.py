@@ -63,7 +63,10 @@ from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.plan_picks import plan_go_held
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
-from cowork.factory.worktree_edit_rules import NO_EDIT_RULES, WorktreeEditRules, worktree_edit_rules, writer_worktrees
+from cowork.factory.worktree_edit_rules import (
+    NO_EDIT_RULES, WorktreeEditRules, auto_mode_edit_asks, worktree_edit_rules, writer_worktrees,
+)
+from cowork.factory.worktrees import session_folder_rows
 from cowork.factory.write_path import read_transaction
 
 if TYPE_CHECKING:
@@ -95,6 +98,27 @@ _REMINDED_DIALOG_READ = timedelta(seconds=5)
 # dialog's reminder 6.0 s after it draws (6.0 +/- 0.01 s in fixtures/claude_2_1_355), with half a second for the read's
 # own lag. A reminder after it is of a dialog that drew after that read.
 _RESENT_REMINDER_WITHIN = timedelta(seconds=6.5)
+
+
+def switch_asks(*, hook: ReceivedHook) -> tuple[str, ...] | None:
+    """The ask rules "Switch to auto mode" adds from ``hook``'s card (``worktree_edit_rules.auto_mode_edit_asks``), on
+    the folders the agent's spawn named and the session's own, which hold one ``repository_add`` gave it since.
+
+    None for any request but Bash's, whose prompt alone offers the switch, and until the agent's process registers its
+    tab: with no row, or an earlier launch's, its folders aren't known, so the card leaves the choice out. It runs
+    before the writer, since it reads each folder's real path from the disk."""
+    scope = hook.capability.scope
+    if scope is None or not isinstance(hook.payload, PermissionRequest) or hook.payload.tool_name != "Bash":
+        return None
+    session_id = hook.capability.session_id
+    with read_transaction(db_uri=scope.db_uri) as db:
+        tab = db.get(FactoryHostedTab, session_id)
+        if tab is None or tab.launch_seq != scope.launch_seq:
+            return None
+        rows = session_folder_rows(session=db, owner=scope.user_id, session_id=session_id)
+        folders = [tab.cwd, *tab.extra_dirs, *(row.path for row in rows)]
+        in_place = tab.worktree is None
+    return auto_mode_edit_asks(folders=folders, in_place=in_place)
 
 
 class ClaudePermissions:
@@ -1287,7 +1311,7 @@ def _observe_hook(
                 return
         else:
             grant = permission_grant(payload)
-            offered = offered_choices(payload)
+            offered = offered_choices(payload, auto_mode_asks=hook.auto_mode_asks)
             if grant is not None:
                 grant.choices = [item.choice for item in offered]
             if tool is not None and _requires_user_interaction(payload):
