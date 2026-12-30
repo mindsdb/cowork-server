@@ -39,6 +39,7 @@ from cowork.services import artifacts as artifacts_service
 from cowork.services import published_page_ownership
 from cowork.services import publish as publish_service
 from cowork.services import scratchpad_runtime
+from cowork.services.comments_scope import published_comments_route
 import cowork.services.artifact_roots as artifact_roots
 
 ARTIFACT_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccc01"
@@ -453,15 +454,8 @@ def test_delete_by_path_removes_an_artifact_in_a_chosen_folder(projects_root, tm
     assert not artifact.exists()
 
 
-def test_a_refresh_keeps_revisions_whose_comments_live_in_the_cloud_in_a_chosen_folder(
-    projects_root, tmp_path
-):
-    """A scheduled refresh may replace an artifact's head revision only while
-    its comments live in the local journal. Shared with restricted access, a
-    chosen folder's comments live in the cloud, and the check that says so
-    used to re-resolve the folder by scan and read it as never published."""
-    client = _client()
-    _project, _folder, artifact = _adopted(client, tmp_path, "routes-refresh")
+def _restricted_publication(artifact: Path) -> None:
+    """Shared with restricted access, so the artifact's comments live in the cloud."""
     (artifact / ".published.json").write_text(
         json.dumps(
             {
@@ -476,7 +470,43 @@ def test_a_refresh_keeps_revisions_whose_comments_live_in_the_cloud_in_a_chosen_
         )
     )
 
-    assert artifact_revisions._comments_live_in_the_cloud(artifact, LOCAL_SCOPE) is True
+
+@pytest.mark.parametrize("rows_readable", [True, False], ids=["rows", "rows-unreadable"])
+def test_a_refresh_keeps_revisions_whose_comments_live_in_the_cloud_in_a_chosen_folder(
+    projects_root, tmp_path, rows_readable
+):
+    """A scheduled refresh may replace an artifact's head revision only while
+    its comments live in the local journal. With the chosen folder's row the
+    publication is found; with the rows unreadable the revision is kept too."""
+    client = _client()
+    _project, _folder, artifact = _adopted(client, tmp_path, f"routes-refresh-{rows_readable}")
+    _restricted_publication(artifact)
+    rows = asyncio.run(artifact_roots.adopted_rows_for(LOCAL_SCOPE)) if rows_readable else None
+
+    def refresh(html: str) -> dict:
+        (artifact / "index.html").write_text(html)
+        return artifact_revisions.capture_agent_revision(
+            artifact, schedule_id="schedule-1", scope=LOCAL_SCOPE, adopted=rows
+        )
+
+    first = refresh("<p>first</p>")
+    refresh("<p>second</p>")
+
+    assert first["id"] in {revision["id"] for revision in artifact_revisions.list_revisions(artifact)}
+
+
+def test_a_folder_outside_the_callers_projects_has_no_cloud_comments_route(projects_root, tmp_path):
+    """The route is looked up inside the caller's own artifacts roots, so a
+    publication record elsewhere on disk names no cloud thread."""
+    client = _client()
+    _project, _folder, artifact = _adopted(client, tmp_path, "routes-contained")
+    stranger = _artifact_in(tmp_path / "Elsewhere", "dash")
+    rows = asyncio.run(artifact_roots.adopted_rows_for(LOCAL_SCOPE))
+    for folder in (artifact, stranger):
+        _restricted_publication(folder)
+
+    assert published_comments_route(str(artifact), scope=LOCAL_SCOPE, adopted=rows) == ("artifact", ARTIFACT_ID)
+    assert published_comments_route(str(stranger), scope=LOCAL_SCOPE, adopted=rows) is None
 
 
 @pytest.mark.parametrize(

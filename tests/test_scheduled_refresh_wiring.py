@@ -13,6 +13,9 @@ from cowork.common.settings.user_settings import use_settings_scope
 
 import cowork.services.task_objects as task_objects
 from cowork.handlers import responses as responses_mod
+from cowork.harnesses.anton_harness import harness as harness_module
+from cowork.services import artifact_revisions
+from cowork.services.artifact_roots import ProjectRow
 from cowork.streaming.buffer import FileStreamBuffer
 from test_harness_scratchpad_teardown import _completes, _drain, turns  # noqa: F401  (turns is a fixture)
 from tests.test_model_wait_ticker import _handler as _inprocess_handler
@@ -83,6 +86,57 @@ async def test_harness_turn_without_a_schedule_is_an_ordinary_edit(turns, monkey
     assert seen == {"schedule_id": None, "scope": LOCAL_SCOPE}
 
 
+async def _adopted_at_turn_end(turns, monkeypatch, *, schedule_id: str | None, rows) -> list:
+    """What the turn end hands the capture as the projects in a chosen folder."""
+    seen = []
+
+    async def read(scope):
+        if isinstance(rows, Exception):
+            raise rows
+        return rows
+
+    def spy(**kwargs):
+        seen.append(kwargs["adopted"])
+        return task_objects.ArtifactChanges(created=[], touched=set())
+
+    monkeypatch.setattr(harness_module, "adopted_rows_for", read)
+    monkeypatch.setattr(task_objects, "turn_artifact_changes", spy)
+    await _drain(turns.run(_completes, schedule_id=schedule_id))
+    return seen
+
+
+async def test_a_scheduled_turn_hands_the_capture_its_chosen_folders(turns, monkeypatch):
+    rows = (ProjectRow(id=uuid4(), name="Reports", path="/elsewhere/reports", external=True),)
+
+    assert await _adopted_at_turn_end(turns, monkeypatch, schedule_id="schedule-1", rows=rows) == [rows]
+
+
+async def test_a_scheduled_turn_still_captures_when_the_chosen_folders_cannot_be_read(turns, monkeypatch):
+    failure = RuntimeError("database is busy")
+
+    assert await _adopted_at_turn_end(turns, monkeypatch, schedule_id="schedule-1", rows=failure) == [None]
+
+
+async def test_a_chat_turn_reads_no_chosen_folders(turns, monkeypatch):
+    unread = AssertionError("a chat turn read the chosen folders")
+
+    assert await _adopted_at_turn_end(turns, monkeypatch, schedule_id=None, rows=unread) == [()]
+
+
+def test_the_diff_forwards_the_chosen_folders_to_the_capture(monkeypatch, tmp_path):
+    rows = (ProjectRow(id=uuid4(), name="Reports", path="/elsewhere/reports", external=True),)
+    _artifact(tmp_path, "dash")
+    seen = []
+    monkeypatch.setattr(artifact_revisions, "capture_agent_revision", lambda folder, **kw: seen.append(kw["adopted"]))
+
+    task_objects.turn_artifact_changes(
+        conversation_id=uuid4(), artifacts_base=tmp_path, before=set(), before_mtimes={},
+        schedule_id="schedule-1", adopted=rows,
+    )
+
+    assert seen == [rows]
+
+
 async def test_remote_turn_attributes_its_artifact_edits_to_the_schedule(monkeypatch, tmp_path):
     handler = _remote_handler(monkeypatch, {})
     monkeypatch.setattr(responses_mod, "scope_from_principal", lambda _: handler.scope)
@@ -112,7 +166,6 @@ def test_artifact_diff_forwards_the_tenant_scope(monkeypatch, tmp_path):
     scope = TenantScope(personal=True, org_id="person-1", user_id="user-1")
     _artifact(tmp_path, "dash")
     seen = []
-    from cowork.services import artifact_revisions
     monkeypatch.setattr(artifact_revisions, "capture_agent_revision", lambda folder, **kw: seen.append(kw))
     task_objects.turn_artifact_changes(
         conversation_id=uuid4(), artifacts_base=tmp_path, before=set(), before_mtimes={},

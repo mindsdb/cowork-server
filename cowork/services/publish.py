@@ -3239,13 +3239,3 @@ def published_owner_state(raw_path: str, *, scope: TenantScope | None, adopted: 
     )
     entry = _load_published_map(published_dir).get(published_key)
     return entry if isinstance(entry, dict) else {}
-
-
-def published_owner_state_of_folder(folder: Path) -> dict:
-    """Raw owner-side `.published.json` entry of an artifact folder the caller
-    already found inside its own artifacts roots, read without resolving the
-    folder by path again: that lookup sees only the scan, so a folder in a
-    project the user chose would read as never published. {} when absent."""
-    _t, published_dir, published_key, _fs = _resolve_publish_target(folder, container_dirs=[folder.parent])
-    entry = _load_published_map(published_dir).get(published_key)
-    return entry if isinstance(entry, dict) else {}
