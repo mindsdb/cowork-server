@@ -197,6 +197,65 @@ def test_no_entitlements_wallet_leaves_wallet_can_consume_unknown(calls):
     assert _fetch().wallet_can_consume is None
 
 
+# A built-in member holds billing.read only; an owner or admin holds every wallet permission.
+MEMBER_PERMISSIONS = ["organization.billing.read", "organization.read", "product.execute"]
+ADMIN_PERMISSIONS = [
+    *MEMBER_PERMISSIONS,
+    "organization.billing.auto_recharge.manage",
+    "organization.billing.payment_methods.manage",
+    "organization.billing.topup",
+]
+
+
+@pytest.mark.parametrize(
+    ("org_role", "permissions", "access"),
+    [
+        ("member", MEMBER_PERMISSIONS, (False, False, False)),
+        ("admin", ADMIN_PERMISSIONS, (True, True, True)),
+        # A custom role that only buys credits: auth lets it top up, and nothing else.
+        ("member", ["organization.billing.topup", "product.execute"], (True, False, False)),
+    ],
+)
+def test_billing_access_follows_each_wallet_permission(calls, org_role, permissions, access):
+    calls.answers[svc.ENTITLEMENTS_PATH] = {
+        **ENTITLEMENTS, "is_billing_owner": org_role == "admin", "org_role": org_role, "permissions": permissions,
+    }
+
+    view = _fetch()
+
+    got = view.billing_access
+    assert (got.top_up, got.manage_payment_methods, got.manage_auto_top_up) == access
+    assert view.model_dump(by_alias=True)["billingAccess"] == {
+        "topUp": access[0], "managePaymentMethods": access[1], "manageAutoTopUp": access[2],
+    }
+
+
+@pytest.mark.parametrize(
+    "entitlements",
+    [
+        # An auth that predates the permissions list.
+        {**ENTITLEMENTS, "org_role": "member"},
+        # A caller who is not a member of the organization: auth sends org_role null and no permissions.
+        {**ENTITLEMENTS, "org_role": None, "permissions": []},
+        {**ENTITLEMENTS, "org_role": "member", "permissions": "organization.billing.topup"},
+    ],
+)
+def test_billing_access_is_unknown_when_entitlements_say_nothing_about_it(calls, entitlements):
+    calls.answers[svc.ENTITLEMENTS_PATH] = entitlements
+
+    assert _fetch().billing_access is None
+
+
+def test_billing_access_is_unknown_without_entitlements(calls):
+    """Only the wallet read answered: nothing says what the caller may do."""
+    calls.answers[svc.WALLET_PATH] = WALLET
+
+    view = _fetch()
+
+    assert view.reachable is True
+    assert view.billing_access is None
+
+
 def test_both_reads_failing_is_unreachable(calls):
     view = _fetch()
     assert view.reachable is False
@@ -465,6 +524,77 @@ def test_a_successful_read_is_cached(calls):
     assert len(calls.asked) == 3
 
 
+def test_a_refresh_asks_past_a_fresh_cache_and_caches_the_new_answer(calls):
+    calls.answers[svc.ENTITLEMENTS_PATH] = ENTITLEMENTS
+    calls.answers[svc.WALLET_PATH] = WALLET
+    assert _fetch().balance.usd == 8.42
+
+    # The turn spent from the wallet inside the cache window.
+    calls.answers[svc.WALLET_PATH] = {**WALLET, "balance_usd": "7.00"}
+    assert _fetch().balance.usd == 8.42, "a plain read still answers from the cache"
+    fresh = asyncio.run(
+        svc.fetch_mindshub_usage(bearer_token="jwt-abc", org_id="org-a", user_id="user-a", refresh=True)
+    )
+
+    assert fresh.balance.usd == 7.0
+    assert len(calls.asked) == 6
+    assert _fetch().balance.usd == 7.0, "the refreshed answer replaces the cached one"
+    assert len(calls.asked) == 6
+
+
+def test_a_refresh_mindshub_cannot_answer_keeps_the_fresh_view(calls):
+    calls.answers[svc.ENTITLEMENTS_PATH] = ENTITLEMENTS
+    calls.answers[svc.WALLET_PATH] = WALLET
+    _fetch()
+    calls.answers.clear()
+
+    view = asyncio.run(
+        svc.fetch_mindshub_usage(bearer_token="jwt-abc", org_id="org-a", user_id="user-a", refresh=True)
+    )
+
+    assert view.reachable is True and view.balance.usd == 8.42
+    assert _fetch().reachable is True, "the failed refresh replaced the good view"
+
+
+def test_a_failed_read_that_finishes_after_a_good_one_keeps_the_good_one(monkeypatch):
+    """Two refreshes start on an empty cache; the good one finishes first."""
+    bodies = {svc.ENTITLEMENTS_PATH: ENTITLEMENTS, svc.WALLET_PATH: WALLET}
+    mode = {"now": "slow_fail"}
+    waiting: list[str] = []
+    release: dict[str, asyncio.Event] = {}
+
+    async def _fake(path: str, bearer_token: str):
+        if mode["now"] == "slow_fail":
+            waiting.append(path)
+            await release["slow"].wait()
+            return None
+        if mode["now"] == "down":
+            return None
+        return bodies.get(path)
+
+    monkeypatch.setattr(svc, "get_mindshub_json", _fake)
+
+    def _refresh():
+        return svc.fetch_mindshub_usage(bearer_token="jwt-abc", org_id="org-a", user_id="user-a", refresh=True)
+
+    async def _race():
+        release["slow"] = asyncio.Event()
+        slow = asyncio.create_task(_refresh())
+        while len(waiting) < 3:
+            await asyncio.sleep(0)
+        mode["now"] = "ok"
+        good = await _refresh()
+        release["slow"].set()
+        return good, await slow
+
+    good, failed_caller = asyncio.run(_race())
+
+    assert good.reachable is True and good.balance.usd == 8.42
+    assert failed_caller.reachable is True and failed_caller.balance.usd == 8.42
+    mode["now"] = "down"
+    assert _fetch().reachable is True, "the late failure replaced the good view in the cache"
+
+
 def test_credit_spend_comes_from_the_usage_summary(calls):
     calls.answers[svc.WALLET_PATH] = WALLET
     calls.answers[svc.USAGE_SUMMARY_PATH] = SUMMARY
@@ -543,6 +673,25 @@ def test_route_allows_an_authenticated_member_in_org_mode(monkeypatch):
 
     assert resp.status_code == 200
     assert resp.json()["balance"]["usd"] == 8.42
+
+
+def test_the_route_skips_the_cache_only_when_asked(monkeypatch):
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
+    asked: list[str] = []
+
+    async def _fake(path, bearer_token):
+        asked.append(path)
+        return {svc.ENTITLEMENTS_PATH: ENTITLEMENTS, svc.WALLET_PATH: WALLET}.get(path)
+
+    monkeypatch.setattr(svc, "get_mindshub_json", _fake)
+    client = _client(principal=PRINCIPAL)
+    headers = {HEADER_HUB_CREDENTIAL: "Bearer jwt-abc"}
+
+    assert client.get(PATH, headers=headers).status_code == 200
+    assert client.get(PATH, headers=headers).status_code == 200
+    assert len(asked) == 3
+    assert client.get(PATH, params={"refresh": "true"}, headers=headers).status_code == 200
+    assert len(asked) == 6
 
 
 def test_the_wire_carries_the_camel_cased_percentage_the_desktop_reads(monkeypatch):
@@ -660,6 +809,7 @@ def test_the_plan_wire_shape_is_camel_case_and_carries_no_dollars(monkeypatch):
             {"window": "5h", "percentUsed": 42, "resetsAt": "2026-11-19T18:00:00Z"},
             {"window": "7d", "percentUsed": 10, "resetsAt": "2026-11-24T09:00:00Z"},
         ],
+        "useBalanceBeyondPlan": None,
     }
     # The free allowance still reads beside it.
     assert body["freeTokens"]["percentRemaining"] == 64.0
@@ -672,6 +822,7 @@ def test_a_free_org_gets_the_free_plan_with_no_windows(calls):
 
     assert body["plan"] == {
         "tier": "free", "status": "active", "renewsAt": None, "cancelAtPeriodEnd": False, "windows": [],
+        "useBalanceBeyondPlan": None,
     }
 
 
@@ -696,6 +847,20 @@ def test_a_canceling_plan_and_a_null_reset_pass_through(calls):
 
     assert (view.tier, view.status, view.cancel_at_period_end) == ("pro", "past_due", True)
     assert view.windows[1].resets_at is None
+
+
+@pytest.mark.parametrize(("value", "expected"), [(True, True), (False, False), ("no", None), (_ABSENT, None)])
+def test_the_balance_beyond_plan_setting_passes_through(calls, value, expected):
+    # ENG-4707: absent (an older auth) or malformed reads as None, and never fails the block.
+    plan = copy.deepcopy(PLAN_ENTITLEMENTS["plan"])
+    if value is not _ABSENT:
+        plan["use_balance_beyond_plan"] = value
+    calls.answers[svc.ENTITLEMENTS_PATH] = _with_plan(plan)
+
+    view = _fetch()
+
+    assert view.plan.use_balance_beyond_plan is expected
+    assert view.model_dump(by_alias=True)["plan"]["useBalanceBeyondPlan"] is expected
 
 
 def _plan_with(**changes):

@@ -48,7 +48,12 @@ from cowork.services.connectors.custom_connectors import (
 )
 from cowork.services.connectors.persist import vault_for_scope
 from cowork.services.connectors.sharepoint import ENGINE as SHAREPOINT
-from cowork.services.connectors.specs._registry import ConnectorSpecRegistry, registry
+from cowork.services.connectors.specs._registry import (
+    TEAMS_BOT_CONNECTOR,
+    ConnectorSpecRegistry,
+    registry,
+    served_form,
+)
 
 
 if TYPE_CHECKING:
@@ -215,6 +220,46 @@ SELF_HOSTED_PUBLISH_PROMPT = _PUBLISH_PROMPT.format(
     heading="CONTENT SHARING POLICY:",
     from_chat="publishing works straight from chat",
 )
+# The tool never publishes a public website: only the owner's save in the
+# Share panel turns one on.
+WEBSITE_PUBLISH_PROMPT = (
+    "PUBLIC WEBSITE:\n"
+    "- An artifact's owner can make it a public website in its Share panel (\"Public website\").\n"
+    "  This tool never does, and it has no access_mode for it.\n"
+    "- When the user asks to make an artifact a website, tell them to choose \"Public website\" in\n"
+    "  the artifact's Share panel. Don't publish it with another access mode instead.\n"
+    "- When this tool answers that an artifact is a public website, don't publish it: saved changes\n"
+    "  reach the site automatically, and who can open it is changed in the Share panel.\n"
+)
+WEBSITE_REQUEST_ANSWER = (
+    "This tool can't make an artifact a public website. Tell the user to open the artifact's Share "
+    "panel and choose \"Public website\"; only the artifact's owner can turn it on. Don't publish it "
+    "with another access mode instead."
+)
+WEBSITES_UNAVAILABLE_ANSWER = (
+    "Websites are not available on this deployment. Tell the user so, and don't publish the "
+    "artifact with another access mode unless they choose one."
+)
+
+
+def _websites_offered() -> bool:
+    """Whether the Share panel offers "Public website" here."""
+    return get_app_settings().artifact_websites_offered()
+
+
+def _website_request_answer() -> str:
+    return WEBSITE_REQUEST_ANSWER if _websites_offered() else WEBSITES_UNAVAILABLE_ANSWER
+
+
+def _website_answer(title: str, url: str) -> str:
+    """What the tool answers for an artifact that is a live public website."""
+    where = f" at {url}" if url else ""
+    return (
+        f"{title} is a public website{where}. Saved changes reach it automatically, so don't publish "
+        "it. Who can open it is changed only in the artifact's Share panel, by its owner."
+    )
+
+
 # Appended where a first publish without access raises AccessChoiceRequired:
 # a shared publish token has no owner to let in.
 FIRST_PUBLISH_ACCESS_RULE = (
@@ -329,6 +374,8 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     abs_path = str(file_path)
     adopted = await _turn_adopted_rows()
 
+    from cowork.models.artifact_owner_choice import AccessMode
+
     # 'ask'/'preview' are non-destructive: report current publish state so the
     # LLM can choose publish-vs-re-publish. State is resolved by the service so
     # fullstack (.published.json at the artifact root) and static (next to the
@@ -341,6 +388,10 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     # even when explicitly asked. The wording below makes clear it CAN act.
     if action in ("ask", "preview"):
         state = _published_state(abs_path, adopted)
+        # A website is kept live by saves; the tool never re-publishes it.
+        owner_state = _published_owner_state(abs_path, adopted)
+        if owner_state.get("mode") == AccessMode.WEBSITE and owner_state.get("published", True) is not False:
+            return _website_answer(title, str(state.get("url") or owner_state.get("url") or ""))
         if state.get("published") and state.get("url"):
             return (
                 f"{title} is already published at {state['url']}. "
@@ -366,10 +417,16 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     # Resolve the access spec: explicit tool fields > preserve previous > the service's default.
     from pydantic import ValidationError
 
-    from cowork.models.artifact_owner_choice import AccessMode
     from cowork.schemas.artifact_access import ArtifactAccessRequest, access_refusal
 
     access_mode = tc_input.get("access_mode")
+    # NOTE: _published_owner_state (not _published_state): the latter drops
+    # mode/access_password, which would silently reset to public.
+    prev = _published_owner_state(abs_path, adopted)
+    if prev.get("mode") == AccessMode.WEBSITE and prev.get("published", True) is not False:
+        return _website_answer(title, str(prev.get("url") or ""))
+    if access_mode == AccessMode.WEBSITE:
+        return _website_request_answer()
     if access_mode == "password":
         pw = (tc_input.get("password") or "").strip()
         if not pw:
@@ -399,14 +456,16 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
         access = ArtifactAccessRequest(mode=AccessMode.PUBLIC)
     else:
         # No access fields: preserve the artifact's previous access on re-publish.
-        # NOTE: _published_owner_state (not _published_state): the latter drops
-        # mode/access_password, which would silently reset to public.
-        prev = _published_owner_state(abs_path, adopted)
         try:
-            # None on a first publish: publish_artifact applies the default
+            # None on a first publish, and for a taken-down website (which only
+            # its owner publishes): publish_artifact applies the default
             # (owner-only, or a refusal where a shared publish token can't
             # publish privately).
-            access = _access_from_state(prev) if prev.get("report_id") else None
+            access = (
+                _access_from_state(prev)
+                if prev.get("report_id") and prev.get("mode") != AccessMode.WEBSITE
+                else None
+            )
         except ValidationError as exc:
             # The entry is a file the agent can write, so its access fields can
             # hold any type; publishing without them would change who sees it.
@@ -421,26 +480,14 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     # action == 'publish' — delegate to the service (single source of truth for
     # target resolution, fullstack bundling, vault secrets, access, history,
     # and report_id reuse).
-    #
-    # The SideEffectResult envelope (ENG-696) lives in anton; cowork-server and
-    # anton deploy independently, so an older anton without it must not break
-    # publishing. When absent, fall back to the plain `message` string — the
-    # exact pre-envelope return value, so behavior is byte-identical there.
-    try:
-        from anton.core.tools.side_effect import SideEffectResult, now_iso
-    except ImportError:
-        SideEffectResult = None
+    from anton.core.tools.side_effect import SideEffectResult, now_iso
 
     def _ok(message: str, **fields):
-        if SideEffectResult is None:
-            return message
         return SideEffectResult(
             success=True, message=message, committed_at=now_iso(), **fields
         ).to_outcome()
 
     def _fail(message: str, reason: str = ""):
-        if SideEffectResult is None:
-            return message
         return SideEffectResult.failed(message, reason=reason)
 
     from fastapi import HTTPException
@@ -448,11 +495,10 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     from cowork.services.datasource_approval import DatasourceKey
     from cowork.services.publish import (
         ARTIFACT_TOO_LARGE_MESSAGE,
-        MARKDOWN_NOT_PUBLISHABLE_CODE,
         OWNED_BY_OTHER_USER_MESSAGE,
         AccessChoiceRequired,
         DatasourceApprovalRequired,
-        MarkdownNotPublishable,
+        PageNotPublishable,
         PublishOwnedByOtherUser,
         PublishRejected,
         PublishTooLarge,
@@ -512,15 +558,17 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
             "(PDFs, images) and publish again.",
             reason="too_large",
         )
-    except MarkdownNotPublishable as exc:
+    except PageNotPublishable as exc:
         # The same file is refused on every try, and each try can hold the
         # server's one conversion for 30 s; the model can shorten the file.
+        # Markdown, or a file shared as a page of its own (ENG-4687).
         message = exc.detail["message"]
         logger.info("Cowork publish refused: %s", message)
+        what = "the Markdown" if exc.detail["code"] == "markdown_not_publishable" else "the file"
         return _fail(
             f"PUBLISH FAILED: {message} Do not retry with the same file. "
-            "Tell the user, or shorten or simplify the Markdown and publish again.",
-            reason=MARKDOWN_NOT_PUBLISHABLE_CODE,
+            f"Tell the user, or shorten or simplify {what} and publish again.",
+            reason=exc.detail["code"],
         )
     except ShareOrgRequired as exc:
         # The reason is MindsHub's, and classify_upload_error already logged
@@ -570,6 +618,14 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
         notes += (
             " Only the user can open the link; they can change who can open it in the Share dialog."
         )
+    # The service re-reads the entry under its lock, so the owner may have turned
+    # the site back on since `prev` was read: trust the result, not `prev`.
+    result_mode = result.get("accessMode") if isinstance(result, dict) else None
+    if prev.get("mode") == AccessMode.WEBSITE and access is None and result_mode != AccessMode.WEBSITE:
+        notes += (
+            " It is no longer a public website: it was published with the default access, "
+            "and only its owner can make it a website again in the Share panel."
+        )
     if unapproved:
         notes += " It was published without the credentials of: " + ", ".join(
             item["label"] for item in unapproved
@@ -605,7 +661,8 @@ def build_cowork_publish_tool():
     On a self-hosted deployment the copy names neither the desktop app
     nor MindsHub publishing. Where publishes go through a shared publish
     token, on either kind of host, the prompt also says a first publish
-    must name its access.
+    must name its access. In MindsHub mode with websites on, the prompt
+    also says websites are turned on only in the Share panel.
     """
     from anton.tools import PUBLISH_TOOL
     from anton.core.tools.tool_defs import ToolDef
@@ -617,6 +674,8 @@ def build_cowork_publish_tool():
     # The same scope _publish_artifact publishes in.
     if uses_shared_publish_token(current_settings_scope()):
         prompt += FIRST_PUBLISH_ACCESS_RULE
+    if _websites_offered():
+        prompt += WEBSITE_PUBLISH_PROMPT
     return ToolDef(
         name=PUBLISH_TOOL.name,
         description=SELF_HOSTED_PUBLISH_DESCRIPTION if self_hosted else COWORK_PUBLISH_DESCRIPTION,
@@ -685,6 +744,26 @@ def _sharepoint_instruction() -> str:
     )
 
 
+_TEAMS_BOT_INSTRUCTION = (
+    "Microsoft Teams (Bot) holds no data and isn't connected from chat. "
+    "The person connects it themselves in Connect Apps and Data."
+)
+
+
+async def _names_the_listed_teams_bot(cid: str, query: str) -> bool:
+    """Whether the lookup names Microsoft Teams (Bot) by id or alias, on an install that lists it."""
+    asked = {_lookup_normalize(value) for value in (cid, query) if value}
+
+    def named(catalog) -> bool:
+        bot = catalog.get_connectors().get(TEAMS_BOT_CONNECTOR)
+        if bot is None:
+            return False
+        names = {bot.get("id", ""), bot.get("label", ""), *bot.get("aliases", [])}
+        return bool(asked & {_lookup_normalize(name) for name in names if name})
+
+    return await _read_scope_catalog(named)
+
+
 async def _cowork_lookup_connector(session: Any, tc_input: dict) -> str:
     """Tool handler for `lookup_connector`.
 
@@ -702,6 +781,8 @@ async def _cowork_lookup_connector(session: Any, tc_input: dict) -> str:
 
     if not cid and not query:
         return "lookup_connector: provide either `id` (a connector slug) or `query` (a natural-language name)."
+    if await _names_the_listed_teams_bot(cid, query):
+        return json.dumps({"id": None, "match": "none", "message": _TEAMS_BOT_INSTRUCTION})
 
     def _present(connector: dict, confidence: float, stage: str) -> str:
         if connector.get("id") == SHAREPOINT:
@@ -719,7 +800,7 @@ async def _cowork_lookup_connector(session: Any, tc_input: dict) -> str:
         # have to remember to copy it across. The vault save endpoint
         # uses this to route through POST /v1/connectors/{id}/save
         # (which bypasses anton-core's built-in datasource registry).
-        form_blob = dict(connector.get("form") or {})
+        form_blob = dict(served_form(connector))
         form_blob["_connector_id"] = connector.get("id")
         # Also copy the connector's logo onto the form if the form
         # itself doesn't carry one — the picker already does this for
@@ -933,8 +1014,11 @@ async def _read_scope_catalog(read: Callable[[ConnectorSpecRegistry], T]) -> T:
 
 async def _scope_connectors() -> dict[str, dict]:
     """Return built-in and custom connector specs visible to this turn's scope,
-    as raw specs keyed by connector id."""
-    return await _read_scope_catalog(lambda catalog: dict(catalog.get_connectors()))
+    as raw specs keyed by connector id. Microsoft Teams (Bot) is never among them:
+    it holds no data, and only the person connects it, in Connect Apps and Data."""
+    return await _read_scope_catalog(lambda catalog: {
+        cid: c for cid, c in catalog.get_connectors().items() if cid != TEAMS_BOT_CONNECTOR
+    })
 
 
 async def scope_usage_notes(engines: Iterable[str]) -> dict[str, str]:
@@ -1050,6 +1134,8 @@ async def _cowork_request_credentials(session: Any, tc_input: dict) -> str:
         return f"request_credentials: {e}"
     if connector_id == SHAREPOINT:
         return f"request_credentials: {_sharepoint_instruction()}"
+    if connector_id == TEAMS_BOT_CONNECTOR:
+        return f"request_credentials: {_TEAMS_BOT_INSTRUCTION}"
     known = (await _scope_connectors()).get(connector_id)
     extends_name = spec.get("extends_connection")
     custom = bool(known and known.get("custom"))
@@ -1590,6 +1676,30 @@ async def _cowork_recall_history(load_archive, tc_input: dict) -> str:
     return format_turns(turns)
 
 
+_RECALL_HISTORY_DESCRIPTION = (
+    "Search the earlier turns of THIS conversation that were compacted "
+    "into the summary you were given. Use it when you need a specific "
+    "detail the summary dropped (an exact value, path, name, or what "
+    "was decided and why). Returns the matching turns verbatim, best "
+    "match first, truncated to fit. The archive is searched literally, "
+    "by word beginnings — it finds word forms, not synonyms, so query "
+    "with words that would actually appear in the turn. One call is "
+    "normally enough; if nothing matches, rephrase once, then move on. "
+    "Not for searching files or data in the workspace: use the scratchpad."
+)
+
+
+def remote_recall_history_spec(*, timeout_s: int = 30) -> dict:
+    """`recall_history` as a remote turn's ``host_tools`` entry, worded as on the desktop."""
+    return {
+        "name": "recall_history",
+        "description": _RECALL_HISTORY_DESCRIPTION,
+        "input_schema": _RECALL_HISTORY_SCHEMA,
+        "prompt": _RECALL_HISTORY_PROMPT,
+        "timeout_s": timeout_s,
+    }
+
+
 def build_cowork_recall_history_tool(load_archive):
     """`load_archive` is an async callable, awaited per tool call for the
     archived messages."""
@@ -1600,17 +1710,7 @@ def build_cowork_recall_history_tool(load_archive):
 
     return ToolDef(
         name="recall_history",
-        description=(
-            "Search the earlier turns of THIS conversation that were compacted "
-            "into the summary you were given. Use it when you need a specific "
-            "detail the summary dropped (an exact value, path, name, or what "
-            "was decided and why). Returns the matching turns verbatim, best "
-            "match first, truncated to fit. The archive is searched literally, "
-            "by word beginnings — it finds word forms, not synonyms, so query "
-            "with words that would actually appear in the turn. One call is "
-            "normally enough; if nothing matches, rephrase once, then move on. "
-            "Not for searching files or data in the workspace: use the scratchpad."
-        ),
+        description=_RECALL_HISTORY_DESCRIPTION,
         input_schema=_RECALL_HISTORY_SCHEMA,
         handler=handler,
         prompt=_RECALL_HISTORY_PROMPT,

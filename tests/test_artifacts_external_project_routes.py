@@ -169,20 +169,19 @@ def test_preview_reads_an_artifact_in_a_chosen_folder(projects_root, tmp_path):
     assert "hi" in res.json()["content"]
 
 
-def test_preview_mount_serves_an_artifact_in_a_chosen_folder_under_its_row_name(
-    projects_root, tmp_path
-):
+def test_preview_mount_serves_an_artifact_in_a_chosen_folder(projects_root, tmp_path):
     client = _client()
-    project, _folder, artifact = _adopted(client, tmp_path, "routes-mount")
+    _project, _folder, artifact = _adopted(client, tmp_path, "routes-mount")
 
     res = client.post("/api/v1/artifacts/preview-mount", json={"path": str(artifact / "index.html")})
 
     assert res.status_code == 200, res.text
     payload = res.json()
     assert payload["kind"] == "static"
-    # The scan cannot rediscover this URL, and the folder's basename is not the
-    # segment: it is built from the adopted source's base and row name.
-    assert payload["serveUrl"] == f"/api/v1/artifacts/serve/{project['name']}/dash/index.html"
+    # The mount is a private copy of the folder, so its serve URL is the mount's.
+    served = client.get(payload["serveUrl"])
+    assert served.status_code == 200, served.text
+    assert "hi" in served.text
 
 
 def test_open_accepts_an_artifact_in_a_chosen_folder(projects_root, tmp_path, monkeypatch):
@@ -269,8 +268,9 @@ def test_a_fullstack_backend_launches_from_a_chosen_folder(projects_root, tmp_pa
         def __init__(self, root: str, **_kwargs) -> None:
             pool_roots.append(root)
 
-    async def _launch(*, slug, artifact_folder, scratchpad_pool, tracked_backends, **_rest):
+    async def _launch(*, slug, artifact_folder, scratchpad_pool, tracked_backends, preview_directory, **_rest):
         launched.append(artifact_folder)
+        tracked_backends[slug] = {}
         return {"port": 51999, "pid": 1}
 
     monkeypatch.setattr(scratchpad_runtime, "WorkspaceScopedPool", _Pool)
@@ -284,7 +284,9 @@ def test_a_fullstack_backend_launches_from_a_chosen_folder(projects_root, tmp_pa
     assert payload["launchError"] == ""
     assert payload["backendRunning"] is True
     assert [Path(root).resolve() for root in pool_roots] == [folder.resolve()]
-    assert [path.resolve() for path in launched] == [artifact.resolve()]
+    # The backend starts from the mount's private copy, never the live folder.
+    assert [path.name for path in launched] == [artifact.name]
+    assert launched[0].resolve() != artifact.resolve()
 
 
 def test_preview_assets_of_a_chosen_folder_serve_where_identity_headers_are_trusted(

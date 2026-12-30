@@ -3,9 +3,10 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope
 from cowork.db.units import run_efs_unit
+from cowork.harnesses.memory.store import MemorySlotBusyError
 from cowork.principal import Principal, get_principal
 from cowork.schemas.memory import (
     MemoryCapabilities,
@@ -62,7 +63,7 @@ def memory_capabilities(
     return MemoryCapabilities(can_reset=person_may_reset_memory(scope))
 
 
-@router.put("/", response_model=MemoryResponse)
+@router.put("/", response_model=MemoryResponse, dependencies=[Depends(require(WindowProof))])
 async def update_memory(
     body: MemoryUpdateRequest,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
@@ -83,6 +84,8 @@ async def update_memory(
             scope=scope,
             principal=principal,
         )
+    except MemorySlotBusyError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
     except UnicodeError as e:
         # A slot whose stored bytes do not decode is a broken shared resource,
         # not a bad request. UnicodeDecodeError is a ValueError, so without this
@@ -96,7 +99,7 @@ async def update_memory(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
-@router.delete("/")
+@router.delete("/", dependencies=[Depends(require(WindowProof))])
 async def delete_memory(
     body: MemoryDeleteRequest,
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
@@ -116,12 +119,14 @@ async def delete_memory(
             scope=scope,
             principal=principal,
         )
+    except MemorySlotBusyError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     return {"ok": True}
 
 
-@router.delete("/all", response_model=MemoryReset)
+@router.delete("/all", response_model=MemoryReset, dependencies=[Depends(require(WindowProof))])
 async def reset_memory(
     scope: Annotated[TenantScope, Depends(get_tenant_scope)],
     principal: Principal | None = Depends(get_principal),

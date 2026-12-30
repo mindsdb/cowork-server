@@ -11,11 +11,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, SingleUserOnly, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, SingleUserOnly, WindowProof, require
 from cowork.db.scoped import TenantScope, get_tenant_scope, tenant_scope_required
 from cowork.db.units import run_db
 from cowork.handlers.datasource_relay import relay_cloud_submission
 from cowork.handlers.probe import ProbeHandler
+from cowork.principal import caller_bearer
 from cowork.schemas.connectors import ConnectorField, ConnectorTestAnswer, InvalidConnectorIdError, SubmitFormRequest
 from cowork.services.connectors.catalog import ConnectorCatalog
 from cowork.services.connectors.datasource_capabilities import load_datasource_capabilities
@@ -66,6 +67,7 @@ _NO_CUSTOM_IN_ORG = (
     "Custom connectors cannot be connected in an organization yet. "
     "Use a connector from Connect Apps and Data."
 )
+_NO_TOKEN_FORM_IN_ORG = "This sign-in method is not available in the hosted app yet."
 
 
 def _resolve_fields(spec, method_id: str | None) -> list:
@@ -127,13 +129,28 @@ def _relayed_in_org_mode(connector_id: str) -> bool:
     return spec is not None and spec.category == _DATABASE_CATEGORY
 
 
-@router.post("/", name="submit_form")
+def _refused_in_org_mode(connector_id: str) -> bool:
+    """True when an org's submission for this built-in could only be kept on this server.
+
+    No org turn reads this server's vault, so such a credential is refused.
+    SharePoint keeps its own refusal in submit_form, and custom or unknown ids
+    keep theirs there too.
+    """
+    return (
+        registry.get_connector(connector_id) is not None
+        and connector_id != SHAREPOINT
+        and not _relayed_in_org_mode(connector_id)
+    )
+
+
+@router.post("/", name="submit_form", dependencies=[Depends(require(WindowProof))])
 async def submit_form_route(req: SubmitFormRequest, request: Request, scope: TenantScopeDep) -> StreamingResponse:
     """Answer one form submission.
 
     In org mode a cloud datasource or built-in database submission goes to
     the relay, which stores an enabled method in auth's encrypted store and
-    refuses the rest, so no database password is saved locally. Every other
+    refuses the rest, so no database password is saved locally. Any other
+    built-in is refused with 403 before it is staged or probed. Every other
     submission takes submit_form. The relay needs ``request`` to forward the
     caller's bearer to auth.
     """
@@ -141,11 +158,15 @@ async def submit_form_route(req: SubmitFormRequest, request: Request, scope: Ten
         connector_id = _connector_id(req)
         if _relayed_in_org_mode(connector_id):
             return await relay_cloud_submission(req, connector_id, req.resolve_method(), scope, request)
-    return await submit_form(req, scope)
+        if _refused_in_org_mode(connector_id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_NO_TOKEN_FORM_IN_ORG)
+    return await submit_form(req, scope, mindshub_bearer=caller_bearer(request))
 
 
 @router.post(
-    "/allow-private", name="submission_allow_private", dependencies=[Depends(require(SingleUserOnly))],
+    "/allow-private",
+    name="submission_allow_private",
+    dependencies=[Depends(require(SingleUserOnly)), Depends(require(WindowProof))],
 )
 async def allow_private_route(answer: ConnectorTestAnswer, scope: TenantScopeDep) -> dict:
     """Continue a custom connector's test after the member allows a private host.
@@ -167,7 +188,11 @@ async def allow_private_route(answer: ConnectorTestAnswer, scope: TenantScopeDep
         return {"patch": failed_patch(entry.form_id, exc.reason)}
 
 
-@router.post("/confirm", name="submission_confirm", dependencies=[Depends(require(SingleUserOnly))])
+@router.post(
+    "/confirm",
+    name="submission_confirm",
+    dependencies=[Depends(require(SingleUserOnly)), Depends(require(WindowProof))],
+)
 async def confirm_route(answer: ConnectorTestAnswer, scope: TenantScopeDep) -> dict:
     """Save the connection whose test result the member confirmed.
 
@@ -203,7 +228,7 @@ async def confirm_route(answer: ConnectorTestAnswer, scope: TenantScopeDep) -> d
 
 @router.post(
     "/cancel", name="submission_cancel", status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require(SingleUserOnly))],
+    dependencies=[Depends(require(SingleUserOnly)), Depends(require(WindowProof))],
 )
 async def cancel_route(answer: ConnectorTestAnswer, scope: TenantScopeDep, reason: str | None = None) -> None:
     """Drop a waiting test and the values it holds. Idempotent: an unknown id
@@ -230,15 +255,16 @@ async def submission_replaces_route(req: SubmitFormRequest, scope: TenantScopeDe
 
     ``{"replaces": {"name", "label"}}``, or ``{"replaces": null}`` when submitting
     would create a new connection. A named submission already targets its
-    connection, so it never counts as a replacement.
+    connection, so it never counts as a replacement. In org mode nothing is
+    saved to this server's vault, so nothing there is replaced.
     """
     connector_id = _connector_id(req)
     form_spec = req.form_spec or {}
     if (
-        req.name.strip()
+        scope.org_mode
+        or req.name.strip()
         or form_spec.get("_extends_connection") is not None
         or connector_id == SHAREPOINT
-        or (scope.org_mode and _relayed_in_org_mode(connector_id))
     ):
         return {"replaces": None}
     credentials = {
@@ -253,7 +279,7 @@ async def submission_replaces_route(req: SubmitFormRequest, scope: TenantScopeDe
     return {"replaces": replaces}
 
 
-async def submit_form(req: SubmitFormRequest, scope: TenantScope) -> StreamingResponse:
+async def submit_form(req: SubmitFormRequest, scope: TenantScope, *, mindshub_bearer: str = "") -> StreamingResponse:
     """Stage a submission and stream its probe; never used for a cloud datasource in org mode."""
     connector_id = _connector_id(req)
 
@@ -365,7 +391,7 @@ async def submit_form(req: SubmitFormRequest, scope: TenantScope) -> StreamingRe
         checked_against_stored_spec=stamped,
     )
 
-    handler = ProbeHandler(scope=scope)
+    handler = ProbeHandler(scope=scope, mindshub_bearer=mindshub_bearer)
     return StreamingResponse(
         handler.run(submission_id, connector_id, method, req.name, req.conversation_id),
         media_type="text/event-stream",

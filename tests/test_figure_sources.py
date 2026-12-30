@@ -806,7 +806,11 @@ class TestConnectorTools:
         assert sources.steps == []
 
     def test_a_tool_of_an_engine_anton_has_not_classified_is_not_a_source(self):
-        issues = _tool("toolu_lin", "linear__list_issues", {"state": "open"}, json.dumps({"open_issues": 12}))
+        """Anton classifies the tools of the engines it hosts tables for
+        (HubSpot, Notion, Slack, Linear and GitHub as of mindsdb/anton#729).
+        An engine outside that list stays unclassified, so its read tool
+        sources nothing."""
+        issues = _tool("toolu_jira", "jira__search_issues", {"jql": "status = Open"}, json.dumps({"open_issues": 12}))
 
         sources = find_figure_sources(answer="There are 12 open issues.", question="", steps=[issues])
 
@@ -894,27 +898,6 @@ class TestConnectorTools:
 
         assert _origins(sources) == [("$48,250", FigureOrigin.none)]
         assert sources.steps == []
-
-    def test_an_anton_that_cannot_classify_connector_tools_counts_none(self, tmp_path: Path):
-        """An anton older than mindsdb/anton#585 has an anton.core.mcp with no
-        returns_records and no names module. The module still imports there,
-        and only the tools anton runs itself are evidence."""
-        program = textwrap.dedent(f"""
-            import sys
-            import anton.core.mcp.access
-            del anton.core.mcp.access.returns_records
-            sys.modules["anton.core.mcp.names"] = None
-            from cowork.harnesses.anton_harness.figure_sources import is_evidence_tool
-            print([is_evidence_tool(name=name) for name in ({SEARCH_CRM_OBJECTS!r}, "web_fetch")])
-        """)
-
-        result = subprocess.run(
-            [sys.executable, "-c", program], capture_output=True, text=True, timeout=60, check=False,
-            env={**os.environ, "COWORK_HOME": str(tmp_path), "DATABASE_URI": "sqlite://"},
-        )
-
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.splitlines()[-1] == "[False, True]"
 
     def test_importing_the_module_does_not_import_the_mcp_sdk(self, tmp_path: Path):
         """The module splits a connector tool's name with anton's

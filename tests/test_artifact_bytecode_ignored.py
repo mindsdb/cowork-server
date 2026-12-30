@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 
+from cowork.docs.service import create_doc
+from cowork.docs.store import DOC_FILENAME, DOC_HTML
 from cowork.services.artifacts import (
     _user_files_with_mtimes,
     content_mtime_ns,
@@ -41,6 +43,21 @@ def test_bytecode_does_not_move_the_content_mtime(tmp_path: Path):
     os.utime(cache, ns=(9_000_000_000, 9_000_000_000))
 
     assert content_mtime_ns(tmp_path) == before
+
+
+def test_a_docs_page_rendered_later_is_not_an_edit_of_the_doc(tmp_path: Path):
+    folder = create_doc(tmp_path, title="Plan", markdown="Lead.", by="user").folder
+    before = content_mtime_ns(folder)
+    os.utime(folder / DOC_HTML, ns=(before + 10**9, before + 10**9))
+    assert content_mtime_ns(folder) == before
+    os.utime(folder / DOC_FILENAME, ns=(before + 10**9, before + 10**9))
+    assert content_mtime_ns(folder) == before + 10**9
+
+
+def test_a_page_of_that_name_outside_a_doc_is_content(tmp_path: Path):
+    page = _write(tmp_path / DOC_HTML)
+    os.utime(page, ns=(1_000_000_000, 1_000_000_000))
+    assert content_mtime_ns(tmp_path) == 1_000_000_000
 
 
 def test_bytecode_paths_are_non_content(tmp_path: Path):

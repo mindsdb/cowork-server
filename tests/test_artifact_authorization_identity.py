@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import httpx
 from pydantic import BaseModel, Field
 import pytest
+from _project_sharing import share_with_org
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 import yaml
@@ -353,6 +354,8 @@ def owned_artifact(tmp_path, monkeypatch, scope, local_id):
         )
         session.add(project)
         session.commit()
+        # Shared with the org, so a peer reaches it (ENG-4943).
+        share_with_org(session, project)
         conversation = Conversation(
             topic="Owner task",
             project_id=project.id,
@@ -700,6 +703,7 @@ def project_root_artifact(tmp_path, monkeypatch, scope, local_id):
         project = Project(name="Shared project", path=str(tmp_path / "shared"), org_id=scope.org_id)
         session.add(project)
         session.commit()
+        share_with_org(session, project)
         folder = Path(project.path) / ".anton" / "artifacts" / "demo"
         folder.mkdir(parents=True)
         (folder / "metadata.json").write_text(
@@ -1503,18 +1507,17 @@ def _nest(folder, local_id, how):
 async def test_a_page_in_a_subfolder_its_owner_made_public_keeps_syncing(
     issuer, scope, local_id, owned_artifact, monkeypatch, caplog, how, republish
 ):
-    """A page in a subfolder of the artifact has no metadata beside it, so
-    it publishes with no identity, under the key the upload service gives
-    its report. A page its owner made public is still re-published by live
-    sync and autopublish, never refused for having no identity."""
+    """A page in a subfolder of the artifact has no metadata beside it, and
+    publishes under the artifact's identity all the same. A page its owner
+    made public is still re-published by live sync and autopublish."""
     from cowork.services import artifact_autopublish as ap
 
     _session, project, _conversation, folder = owned_artifact
     sub = _nest(folder, local_id, how)
-    legacy = f"{hashlib.md5(scope.user_id.encode()).hexdigest()[:9]}/report-1"
-    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, echoed_key=legacy)
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
     run({"mode": "restricted", "emails": ["a@else.com"], "org_allowed": False}, owner_save=True)
-    assert uploads[-1]["artifact_key"] is None
+    key = identities.existing_authorization_key(local_id, scope)
+    assert key and uploads[-1]["artifact_key"] == key
     run({"mode": "public"}, owner_save=True)
     uploaded = len(uploads)
 
@@ -1532,7 +1535,321 @@ async def test_a_page_in_a_subfolder_its_owner_made_public_keeps_syncing(
     assert saved is True, [record.reason for record in _mode_changed_records(caplog)]
     assert len(uploads) == uploaded + 1
     assert uploads[-1]["access"] == {"mode": "public"}
+    assert uploads[-1]["artifact_key"] == key
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["hint", "newer_nested_index"])
+async def test_the_rule_of_a_page_in_a_subfolder_is_read_under_the_artifacts_key(
+    issuer, scope, local_id, owned_artifact, monkeypatch, caplog, how
+):
+    """Every reader of the rule asks for the key the publish wrote it under,
+    whatever the entry says."""
+    from cowork.services.publish import held_rule_keys_over_entry, stored_rule_keys
+
+    session, project, _conversation, folder = owned_artifact
+    sub = _nest(folder, local_id, how)
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+    key = run(
+        {"mode": "restricted", "emails": ["a@else.com"], "org_allowed": False}, owner_save=True
+    )["artifactKey"]
+    assert key == identities.existing_authorization_key(local_id, scope)
+    assert issuer.rules[key]["allowed_emails"] == ["a@else.com"]
+
+    where = {"artifacts_base": folder.parent, "scope": scope, "project_id": str(project.id)}
+    assert stored_rule_keys(folder, **where)[0] == key
+    assert held_rule_keys_over_entry(folder, **where)[0] == key
+    state = (await artifact_workspace.artifact_access(str(project.id), local_id, session.scope)).model_dump(
+        by_alias=True, mode="json"
+    )
+    assert state["accessEmails"] == ["a@else.com"]
+
+    _plant_entry(sub, mode="public", requires_password=False)
+    with caplog.at_level(logging.WARNING, logger="cowork.services.publish"):
+        assert await _live_sync(folder, scope, project, monkeypatch) is False
+    [record] = _mode_changed_records(caplog)
+    assert (record.reason, record.artifact_slug) == ("rule_held", folder.name)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "subfolder"])
+def test_a_member_who_is_not_the_owner_cannot_publish_a_page_wherever_it_sits(
+    issuer, scope, local_id, project_root_artifact, monkeypatch, nested
+):
+    session, project, folder, record = project_root_artifact
+    record(session, project.id, "demo", scope.user_id, action="create")
+    if nested:
+        _nest(folder, local_id, "hint")
+    peer = TenantScope(org_mode=True, org_id=scope.org_id, user_id=str(uuid4()))
+    run, uploads = _org_publisher(issuer, folder, peer, project, monkeypatch)
+
+    with pytest.raises(ArtifactAccessUnavailable, match="Only the artifact owner"):
+        run({"mode": "public"}, owner_save=True)
+
+    assert uploads == []
+    assert issuer.calls == []
+
+
+def test_the_owner_of_a_page_in_a_subfolder_of_a_project_root_artifact_publishes_it(
+    issuer, scope, local_id, project_root_artifact, monkeypatch
+):
+    session, project, folder, record = project_root_artifact
+    record(session, project.id, "demo", scope.user_id, action="create")
+    _nest(folder, local_id, "hint")
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+
+    run({"mode": "public"}, owner_save=True)
+
+    key = identities.existing_authorization_key(local_id, scope)
+    assert key and uploads[-1]["artifact_key"] == key
+
+
+def _share_file(page, folder, scope, project, access, *, owner_save):
+    """Publish one file of the artifact by its own path."""
+    return publish_artifact(
+        page, artifacts_base=folder.parent, api_key="key", publish_url="https://view.test", scope=scope,
+        project_id=str(project.id), access=ArtifactAccessRequest.of_publisher(access), owner_save=owner_save,
+    )
+
+
+def test_sharing_another_file_in_a_subfolder_leaves_the_artifacts_audience_alone(
+    issuer, scope, local_id, owned_artifact, monkeypatch
+):
+    _session, project, _conversation, folder = owned_artifact
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+    key = run({"mode": "restricted", "emails": ["a@else.com"], "org_allowed": False}, owner_save=True)["artifactKey"]
+    (folder / "metadata.json").write_text(
+        json.dumps({"id": local_id, "slug": "demo", "type": "html-app", "primary": "index.html"})
+    )
+    (folder / "dist").mkdir()
+    (folder / "dist" / "extra.html").write_text("<html>extra</html>")
+
+    _share_file(
+        folder / "dist" / "extra.html", folder, scope, project,
+        {"mode": "restricted", "emails": ["b@else.com"], "org_allowed": False}, owner_save=True,
+    )
+
+    assert uploads[-1]["artifact_key"] is None
+    assert issuer.rules[key]["allowed_emails"] == ["a@else.com"]
+
+
+def test_a_subfolder_page_that_is_no_longer_the_artifacts_own_is_never_made_public_by_an_agent(
+    issuer, scope, local_id, owned_artifact, monkeypatch, caplog
+):
+    """The page lost the artifact's identity with its place as the primary,
+    but its rule is still read under the key its entry recorded."""
+    from cowork.services.publish import AccessModeChanged
+
+    _session, project, _conversation, folder = owned_artifact
+    sub = _nest(folder, local_id, "newer_nested_index")
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+    key = run({"mode": "restricted", "emails": ["a@else.com"], "org_allowed": False}, owner_save=True)["artifactKey"]
+    assert _entry(sub)["artifact_key"] == key
+    os.utime(sub / "index.html", (time.time() - 1200,) * 2)
+    os.utime(folder / "index.html")
+    _plant_entry(sub, mode="public", requires_password=False)
+    uploaded = len(uploads)
+
+    with caplog.at_level(logging.WARNING, logger="cowork.services.publish"), pytest.raises(AccessModeChanged):
+        _share_file(sub / "index.html", folder, scope, project, {"mode": "public"}, owner_save=False)
+
+    assert len(uploads) == uploaded
+    assert issuer.rules[key]["allowed_emails"] == ["a@else.com"]
+    [record] = _mode_changed_records(caplog)
+    assert (record.reason, record.artifact_slug) == ("rule_held", folder.name)
+
+
+def _published_without_identity(issuer, folder, sub, scope, project, monkeypatch, access, *, owner_save=True):
+    """Leave the subfolder page as a server that sent no key for it did: its
+    report, rule and the owner's recorded choice under the upload service's
+    own key. Answers (run, uploads, that key)."""
+    legacy = f"{hashlib.md5(scope.user_id.encode()).hexdigest()[:9]}/report-1"
+    metadata = (folder / "metadata.json").read_bytes()
+    (folder / "metadata.json").unlink()
+    run, _uploads = _org_publisher(issuer, sub, scope, project, monkeypatch, echoed_key=legacy)
+    # The key-less publish answers its rule under the report's own id.
+    monkeypatch.setattr(issuer, "lambda_publish", lambda kwargs: type(issuer).lambda_publish(
+        issuer, {**kwargs, "artifact_key": kwargs["artifact_key"] or legacy}
+    ))
+    _share_file(sub / "index.html", folder, scope, project, access, owner_save=owner_save)
+    assert _uploads[-1]["artifact_key"] is None
+    assert _entry(sub)["artifact_key"] == legacy
+    if legacy in issuer.rules:
+        issuer.bindings[legacy] = (scope.user_id, scope.org_id)
+    (folder / "metadata.json").write_bytes(metadata)
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+    return run, uploads, legacy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ("live_sync", "autopublish"))
+@pytest.mark.parametrize("access", (
+    {"mode": "public"},
+    {"mode": "restricted", "emails": ["a@else.com"], "org_allowed": False},
+    {"mode": "password", "password": "owner-pw"},
+), ids=lambda access: access["mode"])
+async def test_a_page_published_without_identity_keeps_its_audience_when_it_takes_the_artifacts_key(
+    issuer, scope, local_id, owned_artifact, monkeypatch, access, how
+):
+    _session, project, _conversation, folder = owned_artifact
+    sub = _nest(folder, local_id, "hint")
+    _run, uploads, _legacy = _published_without_identity(issuer, folder, sub, scope, project, monkeypatch, access)
+
+    assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is True
+
+    assert uploads[-1]["report_id"] == "report-1"
+    key = identities.existing_authorization_key(local_id, scope)
+    assert key and uploads[-1]["artifact_key"] == key
+    sent = uploads[-1]["access"]
+    assert {field: sent[field] for field in access} == access
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ("live_sync", "autopublish"))
+@pytest.mark.parametrize("when", (
+    "before_the_new_key", "with_the_entry_keys_blanked", "with_another_artifacts_key_in_the_entry",
+    "after_the_new_key", "with_another_artifacts_id_in_the_metadata",
+))
+@pytest.mark.parametrize("access", (
+    {"mode": "restricted", "emails": ["a@else.com"], "org_allowed": False},
+    {"mode": "password", "password": "owner-pw"},
+), ids=lambda access: access["mode"])
+async def test_a_page_published_without_identity_is_never_made_public_by_an_agent(
+    issuer, scope, local_id, owned_artifact, monkeypatch, access, when, how
+):
+    """The owner's choice sits under the report's old id, which the entry
+    stops naming once the page is re-published under the artifact's key."""
+    from cowork.models.artifact_owner_choice import AccessMode
+    from cowork.services.artifact_owner_choice import OwnerChoice, record_owner_choice
+
+    _session, project, _conversation, folder = owned_artifact
+    sub = _nest(folder, local_id, "hint")
+    _run, uploads, _legacy = _published_without_identity(issuer, folder, sub, scope, project, monkeypatch, access)
+    blanked = {}
+    if when == "after_the_new_key":
+        assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is True
+    elif when == "with_the_entry_keys_blanked":
+        blanked = {"artifact_key": "", "lambda_artifact_key": ""}
+    else:
+        if when != "before_the_new_key":
+            other_id = uuid4().hex
+            other = _ensure(other_id, scope)
+            record_owner_choice(key=other, choice=OwnerChoice(AccessMode.PUBLIC, published=True), scope=scope)
+        if when == "with_another_artifacts_key_in_the_entry":
+            blanked = {"artifact_key": other, "lambda_artifact_key": other}
+        elif when == "with_another_artifacts_id_in_the_metadata":
+            blanked = {"artifact_key": "", "lambda_artifact_key": ""}
+            metadata = json.loads((folder / "metadata.json").read_text())
+            (folder / "metadata.json").write_text(json.dumps({**metadata, "id": other_id}))
+    uploaded = len(uploads)
+    _plant_entry(sub, mode="public", requires_password=False, **blanked)
+
+    assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is False
+    assert len(uploads) == uploaded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ("live_sync", "autopublish"))
+@pytest.mark.parametrize(("emails", "owner_saved"), (
+    (["b@else.com"], True), ([], False),
+), ids=("shared_by_its_owner", "only_ever_autopublished"))
+async def test_a_page_published_without_identity_is_never_shared_with_the_older_root_pages_audience(
+    issuer, scope, local_id, owned_artifact, monkeypatch, caplog, emails, owner_saved, how
+):
+    """The artifact's key can hold the rule of the page it published before
+    this one. The owner never shared this page with those people, so it
+    waits for their save."""
+    _session, project, _conversation, folder = owned_artifact
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+    everyone = {"mode": "restricted", "emails": ["a@else.com"], "org_allowed": True}
+    key = run(everyone, owner_save=True)["artifactKey"]
+    sub = _nest(folder, local_id, "hint")
+    own = {"mode": "restricted", "emails": emails, "org_allowed": False}
+    # Naming nobody is public unless it says owner-only.
+    chosen = {**own, "owner_only": not emails}
+    run, uploads, legacy = _published_without_identity(
+        issuer, folder, sub, scope, project, monkeypatch, chosen, owner_save=owner_saved
+    )
+
+    with caplog.at_level(logging.WARNING, logger="cowork.services.publish"):
+        assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is False
+
+    assert uploads == []
+    assert issuer.rules[key]["allowed_emails"] == ["a@else.com"]
+    assert issuer.rules[legacy]["allowed_emails"] == emails
+    [record] = _mode_changed_records(caplog)
+    assert record.reason == "rule_of_another_page"
+
+    run(chosen, owner_save=True)
+    assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is True
+    assert uploads[-1]["access"] == own
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ("live_sync", "autopublish"))
+async def test_a_password_page_published_without_identity_syncs_publicly_once_its_owner_makes_it_public(
+    issuer, scope, local_id, owned_artifact, monkeypatch, how
+):
+    """The owner's save moves their choice to the artifact's key: no
+    password stays under the report's old id to refuse the sync."""
+    _session, project, _conversation, folder = owned_artifact
+    sub = _nest(folder, local_id, "hint")
+    run, uploads, legacy = _published_without_identity(
+        issuer, folder, sub, scope, project, monkeypatch, {"mode": "password", "password": "owner-pw"}
+    )
+    key = run({"mode": "public"}, owner_save=True)["artifactKey"]
+    assert _owner_choice(legacy, scope) is None
+    assert _owner_choice(key, scope).access_mode == "public"
+
+    assert await _republish(how, folder, scope, project, monkeypatch, page_dir=sub) is True
+    assert uploads[-1]["access"] == {"mode": "public"}
+
+
+@pytest.mark.asyncio
+async def test_a_first_save_under_the_artifacts_key_narrows_the_choice_under_the_reports_old_id(
+    issuer, scope, local_id, owned_artifact, monkeypatch
+):
+    """An upload that fails may still have put the password live, so a
+    re-publish of the entry's old public mode is refused afterwards."""
+    _session, project, _conversation, folder = owned_artifact
+    sub = _nest(folder, local_id, "hint")
+    run, uploads, legacy = _published_without_identity(
+        issuer, folder, sub, scope, project, monkeypatch, {"mode": "public"}
+    )
+    working = anton.publisher.publish
+
+    def lost_answer(_source, **kwargs):
+        raise TimeoutError("no answer")
+
+    monkeypatch.setattr("anton.publisher.publish", lost_answer)
+    with pytest.raises(RuntimeError):
+        run({"mode": "password", "password": "owner-pw"}, owner_save=True)
+    monkeypatch.setattr("anton.publisher.publish", working)
+
+    assert _owner_choice(legacy, scope).access_mode == "password"
+    assert await _live_sync(folder, scope, project, monkeypatch) is False
+    assert uploads == []
+
+
+def test_a_refused_first_save_under_the_artifacts_key_puts_back_the_choice_under_the_reports_old_id(
+    issuer, scope, local_id, owned_artifact, monkeypatch
+):
+    _session, project, _conversation, folder = owned_artifact
+    sub = _nest(folder, local_id, "hint")
+    _run, _uploads, legacy = _published_without_identity(
+        issuer, folder, sub, scope, project, monkeypatch, {"mode": "public"}
+    )
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, publish_url=_MINDSHUB_PUBLISH_URL)
+    narrowed = []
+    _upload_ends(
+        monkeypatch, _SHARE_ORG_REQUIRED, meanwhile=lambda: narrowed.append(_owner_choice(legacy, scope).access_mode)
+    )
+
+    with pytest.raises(Exception) as raised:
+        run({"mode": "password", "password": "owner-pw"}, owner_save=True)
+
+    assert type(raised.value).__name__ == _SHARE_ORG_REQUIRED.save_raises
+    assert narrowed and set(narrowed) == {"password"}
+    assert _owner_choice(legacy, scope).access_mode == "public"
 
 
 @pytest.mark.asyncio
@@ -1647,22 +1964,23 @@ async def test_an_artifact_the_owner_made_public_keeps_syncing_publicly(
     assert (state["accessMode"], state["accessEmails"]) == ("public", [])
 
 
-async def _autopublish_once(folder, scope, project):
+async def _autopublish_once(folder, scope, project, *, page_dir=None):
     """One autopublish of ``folder`` after a turn changed it, with the access
     autopublish rebuilds from its entry (artifact_autopublish._access_for)."""
     from cowork.services import artifact_autopublish as ap
 
-    decision = ap.PublishDecision("changed", published_entry=_entry(folder))
+    decision = ap.PublishDecision("changed", published_entry=_entry(page_dir or folder))
     return await ap._publish_one(
         folder.parent, folder.name, "key", "https://view.test", 30.0, scope,
         ap._access_for(decision), project_id=str(project.id), job_budget_s=30.0,
     )
 
 
-async def _republish(how, folder, scope, project, monkeypatch):
+async def _republish(how, folder, scope, project, monkeypatch, *, page_dir=None):
+    """``page_dir`` is where the entry sits for a page in a subfolder."""
     if how == "live_sync":
         return await _live_sync(folder, scope, project, monkeypatch)
-    return await _autopublish_once(folder, scope, project)
+    return await _autopublish_once(folder, scope, project, page_dir=page_dir)
 
 
 @pytest.mark.asyncio
@@ -2110,7 +2428,8 @@ def test_the_owner_choice_record_judges_by_the_narrowest_key_and_fails_closed(sc
     get_app_settings.cache_clear()
 
 
-def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope, monkeypatch):
+@pytest.mark.parametrize("replaces", ("", "a1b2c3d4e/report-1"), ids=("no_older_key", "an_older_key"))
+def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope, monkeypatch, replaces):
     """Two owner saves of one artifact can each find no row and each insert
     one. The unique key lets the first commit; the second's commit fails,
     rolls back, finds the row the first committed and records its own
@@ -2127,8 +2446,8 @@ def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope
     stage = choices._stage_choice
     raced: list = []
 
-    def stage_then_race(session, *, key, choice):
-        stage(session, key=key, choice=choice)
+    def stage_then_race(session, *, key, choice, owner_only=None):
+        stage(session, key=key, choice=choice, owner_only=owner_only)
         if not raced:
             # The other save found no row either, and commits its own first.
             raced.append(choice)
@@ -2137,7 +2456,9 @@ def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed(scope
                 other.commit()
 
     monkeypatch.setattr(choices, "_stage_choice", stage_then_race)
-    choices.record_owner_choice(key=key, choice=choices.OwnerChoice(AccessMode.RESTRICTED, True), scope=scope)
+    choices.record_owner_choice(
+        key=key, choice=choices.OwnerChoice(AccessMode.RESTRICTED, True), scope=scope, replaces=replaces
+    )
 
     assert raced, "the race never ran"
     assert choices.read_owner_choice(keys=[key], scope=scope) == choices.OwnerChoice(AccessMode.RESTRICTED, True)
@@ -2296,9 +2617,11 @@ def test_a_notifying_save_asks_mindshub_to_email_with_title_and_url(
     )
 
     person, other, stranger = str(uuid4()), str(uuid4()), str(uuid4())
-    run({"mode": "restricted", "emails": ["out@else.com"], "org_allowed": False,
-         "allowed_user_ids": [person, other]},
-        notify=ShareNotify(user_ids=(person, stranger), emails=("out@else.com", "nope@else.com")))
+    result = run({"mode": "restricted", "emails": ["out@else.com"], "org_allowed": False,
+                  "allowed_user_ids": [person, other]},
+                 notify=ShareNotify(user_ids=(person, stranger), emails=("out@else.com", "nope@else.com")))
+    # The write that asked MindsHub to email them is the save's own.
+    assert result["notified"] is True
     body = _upserts(issuer)[-1]
     assert (body["notify_recipients"], body["artifact_title"], body["artifact_url"]) == (
         True, "Q3 Revenue", "https://view.dev.mindshub.ai/1",
@@ -2342,12 +2665,14 @@ def test_a_notifying_save_of_outside_emails_alone_still_writes_to_mindshub(
     )
 
     access = {"mode": "restricted", "emails": ["out@else.com"], "org_allowed": False}
-    run(access)
+    # Asked to email nobody: the answer does not say anyone was.
+    assert run(access)["notified"] is None
     assert _upserts(issuer) == []
     # An empty list (the app's boolean without lists) writes nothing extra.
     run(access, notify=ShareNotify())
     assert _upserts(issuer) == []
-    run({**access, "emails": ["out@else.com", "new@else.com"]}, notify=ShareNotify(emails=("new@else.com",)))
+    result = run({**access, "emails": ["out@else.com", "new@else.com"]}, notify=ShareNotify(emails=("new@else.com",)))
+    assert result["notified"] is True
     [body] = _upserts(issuer)
     # The lambda wrote the emails; this write only asks MindsHub to
     # email them.
@@ -2359,6 +2684,37 @@ def test_a_notifying_save_of_outside_emails_alone_still_writes_to_mindshub(
     # A public share names nobody to notify: no write.
     run({"mode": "public"}, notify=ShareNotify(emails=("new@else.com",)), owner_save=True)
     assert len(_upserts(issuer)) == 1
+
+
+def test_a_save_whose_email_request_fails_still_shares_and_says_nobody_was_emailed(
+    issuer, scope, local_id, owned_artifact, monkeypatch
+):
+    """Outside emails alone: the lambda wrote the rule, and the request for
+    MindsHub to email the added address is best effort. When MindsHub refuses
+    it, the share still stands, and the answer says the email was not asked
+    for, so the app never claims it was sent."""
+    from cowork.services.artifact_audience import ShareNotify
+
+    _session, project, _conversation, folder = owned_artifact
+    notices: list = []
+    run, _uploads = _org_publisher(
+        issuer, folder, scope, project, monkeypatch, view_url="https://view.dev.mindshub.ai/1",
+    )
+    access = {"mode": "restricted", "emails": ["out@else.com"], "org_allowed": False}
+    run(access)
+
+    def refuse(**_kwargs):
+        raise RuntimeError("MindsHub refused the write")
+
+    monkeypatch.setattr("cowork.services.publish.sync_team_audience", refuse)
+    result = run({**access, "emails": ["out@else.com", "new@else.com"]},
+                 notify=ShareNotify(emails=("new@else.com",)), notices=notices)
+
+    assert result["notified"] is False
+    assert result["url"] == "https://view.dev.mindshub.ai/1"
+    assert result["accessEmails"] == ["out@else.com", "new@else.com"]
+    # Nothing to push: MindsHub took no request.
+    assert notices == []
 
 
 @pytest.mark.asyncio
@@ -2447,6 +2803,325 @@ async def test_a_member_who_may_review_reads_the_owners_audience_without_the_pas
     assert audience == {
         "accessMode": "restricted", "ownerOnly": False, "orgAllowed": True,
         "allowedTeamIds": [TEAM_ENG], "allowedUserIds": [], "accessEmails": ["a@else.com"], "names": True,
+        # MindsHub's rule answers no roles here: each one has the default.
+        "roles": {"org": "commenter", f"team:{TEAM_ENG}": "commenter", "email:a@else.com": "commenter"},
     }
     reads = [body for path, body in issuer.calls if path.endswith("/read/")]
     assert reads and all(body["owner_keycloak_id"] == scope.user_id for body in reads)
+
+
+SITE_URL = "https://hk1-staging.mindshub.co/"
+
+
+@pytest.fixture
+def websites_on(websites_setting):
+    websites_setting("on")
+
+
+def _website_refusal_records(caplog):
+    return [
+        r for r in caplog.records
+        if r.name == "cowork.services.publish" and getattr(r, "event", None) == "artifact_website_refused"
+    ]
+
+
+def test_the_owners_website_save_confirms_it_to_the_upload_service(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on
+):
+    """Only the owner's save sends confirmed_by_owner. The site's URL from
+    html_upload reaches the result and the entry, the entry never stores the
+    confirmation, and the owner's record says website."""
+    from cowork.models.artifact_owner_choice import AccessMode
+    from cowork.services.artifact_owner_choice import OwnerChoice
+
+    _session, project, _conversation, folder = owned_artifact
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+
+    result = run({"mode": "website"}, owner_save=True)
+
+    assert uploads[-1]["access"] == {"mode": "website", "confirmed_by_owner": True}
+    assert (result["accessMode"], result["url"]) == ("website", SITE_URL)
+    entry = _entry(folder)
+    assert (entry["mode"], entry["url"]) == ("website", SITE_URL)
+    assert "confirmed_by_owner" not in entry
+    assert _owner_choice(result["artifactKey"], scope) == OwnerChoice(AccessMode.WEBSITE, published=True)
+
+
+def test_the_owners_website_save_is_refused_while_websites_are_off(
+    issuer, scope, local_id, owned_artifact, monkeypatch, caplog, websites_setting
+):
+    from cowork.services.publish import WEBSITE_NOT_ENABLED_CODE, WebsiteRefused
+
+    websites_setting("off")
+    _session, project, _conversation, folder = owned_artifact
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="cowork.services.publish"):
+        with pytest.raises(WebsiteRefused) as refused:
+            run({"mode": "website"}, owner_save=True)
+
+    assert refused.value.code == WEBSITE_NOT_ENABLED_CODE
+    assert uploads == []
+    assert not (folder / ".published.json").exists()
+    [record] = _website_refusal_records(caplog)
+    assert record.reason == WEBSITE_NOT_ENABLED_CODE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ("on", "off"))
+@pytest.mark.parametrize("how", ("live_sync", "autopublish"))
+async def test_a_website_is_kept_on_republish_without_the_owners_confirmation(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_setting, how, setting
+):
+    """Live sync and autopublish keep an existing website, with the setting
+    on or off, and never send confirmed_by_owner: html_upload keeps a
+    website only where its own row already says so."""
+    _session, project, _conversation, folder = owned_artifact
+    websites_setting("on")
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    websites_setting(setting)
+
+    assert await _republish(how, folder, scope, project, monkeypatch) is True
+    assert uploads[-1]["access"] == {"mode": "website"}
+
+
+@pytest.mark.asyncio
+async def test_an_entry_an_agent_rewrites_to_a_website_is_never_confirmed(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on
+):
+    """An artifact its owner never saved has no owner record. An agent
+    rewrites its entry to a website, with confirmed_by_owner and another
+    site's key. Autopublish sends the website without the confirmation, so
+    html_upload refuses it unless its own row already says website."""
+    _session, project, _conversation, folder = owned_artifact
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch)
+    run({"mode": "public"})
+    _plant_entry(folder, mode="website", confirmed_by_owner=True, artifact_key=artifact_key(uuid4().hex))
+
+    assert await _autopublish_once(folder, scope, project) is True
+    assert uploads[-1]["access"] == {"mode": "website"}
+
+
+@pytest.mark.asyncio
+async def test_a_forged_confirmation_in_the_previous_entry_never_reaches_the_upload(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on
+):
+    """publish_artifact hands anton the entry, which the pod can write, as
+    previous_access. A forged confirmed_by_owner there never reaches the
+    request /upload gets: anton's real publisher builds the body."""
+    _session, project, _conversation, folder = owned_artifact
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    _plant_entry(folder, confirmed_by_owner=True)
+    sent = []
+
+    def request(url, api_key, **kwargs):
+        sent.append(json.loads(kwargs["payload"]))
+        return json.dumps({"view_url": SITE_URL, "report_id": "report-1"})
+
+    monkeypatch.setattr("anton.publisher.publish", _ANTON_PUBLISH)
+    fake_minds_requests(monkeypatch, request)
+
+    assert await _autopublish_once(folder, scope, project) is True
+    assert sent[-1]["access"] == {"mode": "website"}
+
+
+def test_a_republish_without_access_of_a_live_website_is_sent_without_the_confirmation(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on
+):
+    _session, project, _conversation, folder = owned_artifact
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+
+    publish_artifact(
+        folder, artifacts_base=folder.parent, api_key="key", publish_url="https://view.test",
+        scope=scope, project_id=str(project.id), access=None,
+    )
+
+    assert uploads[-1]["access"] == {"mode": "website"}
+
+
+def _upload_refuses_website(monkeypatch, code, attempts, *, as_job=False):
+    """anton's publisher reaches /upload, counted in ``attempts``, and the
+    upload service refuses the website with ``code``, in its answer or, with
+    ``as_job``, in the status of the asynchronous job."""
+
+    def refused(_source, **kwargs):
+        attempts.append(kwargs["access"])
+        if as_job:
+            from anton.publisher import PublishJobFailed
+
+            raise PublishJobFailed(400, "access/mode", job_id="a" * 32, report_id="r", code=code)
+        body = io.BytesIO(json.dumps({"error": "access/mode", "code": code}).encode())
+        raise urllib.error.HTTPError("https://view.test/upload", 400, "Bad Request", {}, body)
+
+    monkeypatch.setattr("anton.publisher.publish", refused)
+
+
+@pytest.fixture
+def fresh_website_refusals(monkeypatch):
+    from cowork.services import publish as publish_service
+
+    monkeypatch.setattr(publish_service, "_website_refusals", {})
+    return publish_service
+
+
+@pytest.mark.asyncio
+async def test_a_website_refused_as_ownerless_is_not_uploaded_again_by_autopublish_or_live_sync(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on, fresh_website_refusals,
+):
+    _session, project, _conversation, folder = owned_artifact
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    attempts = []
+    _upload_refuses_website(monkeypatch, "website_requires_owner", attempts)
+
+    assert await _autopublish_once(folder, scope, project) is False
+    assert await _autopublish_once(folder, scope, project) is False
+    assert await _live_sync(folder, scope, project, monkeypatch) is False
+
+    assert attempts == [{"mode": "website"}]
+
+
+@pytest.mark.asyncio
+async def test_an_ownerless_refusal_from_an_async_job_is_remembered_like_the_synchronous_one(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on, fresh_website_refusals,
+):
+    _session, project, _conversation, folder = owned_artifact
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    attempts = []
+    _upload_refuses_website(monkeypatch, "website_requires_owner", attempts, as_job=True)
+
+    assert await _autopublish_once(folder, scope, project) is False
+    assert await _autopublish_once(folder, scope, project) is False
+
+    assert attempts == [{"mode": "website"}]
+
+
+@pytest.mark.asyncio
+async def test_a_remembered_website_refusal_ends_after_its_ttl(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on, fresh_website_refusals,
+):
+    publish_service = fresh_website_refusals
+    _session, project, _conversation, folder = owned_artifact
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    attempts = []
+    _upload_refuses_website(monkeypatch, "website_requires_owner", attempts)
+    assert await _autopublish_once(folder, scope, project) is False
+
+    later = time.monotonic() + publish_service.WEBSITE_REFUSAL_TTL_S + 1
+    monkeypatch.setattr(publish_service, "_clock", lambda: later)
+    assert await _autopublish_once(folder, scope, project) is False
+
+    assert len(attempts) == 2
+
+
+def test_a_refusal_remembered_while_another_thread_reads_the_table_does_not_raise(
+    tmp_path, monkeypatch, fresh_website_refusals,
+):
+    import threading
+
+    publish_service = fresh_website_refusals
+    monkeypatch.setattr(publish_service, "_clock", lambda: 1000.0)
+    errors = []
+    other_threads = []
+
+    class InsertWhileIterating(dict):
+        """Lets another thread remember a refusal after the first item is read."""
+
+        def items(self):
+            def walk():
+                for number, pair in enumerate(super(InsertWhileIterating, self).items()):
+                    yield pair
+                    if number == 0 and not other_threads:
+                        thread = threading.Thread(target=other)
+                        other_threads.append(thread)
+                        thread.start()
+                        thread.join(timeout=0.5)
+
+            return walk()
+
+    def other():
+        try:
+            publish_service._remember_website_refusal(tmp_path / "other", {})
+        except Exception as exc:  # pragma: no cover - the failure being tested
+            errors.append(exc)
+
+    table = InsertWhileIterating()
+    table[str(tmp_path / "a")] = ((), 2000.0)
+    table[str(tmp_path / "b")] = ((), 2000.0)
+    monkeypatch.setattr(publish_service, "_website_refusals", table)
+
+    publish_service._remember_website_refusal(tmp_path / "c", {})
+    for thread in other_threads:
+        thread.join()
+
+    assert errors == []
+    assert {str(tmp_path / name) for name in ("a", "b", "c", "other")} <= set(dict.keys(table))
+
+
+def test_remembering_a_website_refusal_drops_expired_ones(tmp_path, monkeypatch, fresh_website_refusals):
+    publish_service = fresh_website_refusals
+    now = [1000.0]
+    monkeypatch.setattr(publish_service, "_clock", lambda: now[0])
+    publish_service._remember_website_refusal(tmp_path / "a", {})
+    now[0] += publish_service.WEBSITE_REFUSAL_TTL_S + 1
+    publish_service._remember_website_refusal(tmp_path / "b", {})
+    assert list(publish_service._website_refusals) == [str(tmp_path / "b")]
+
+
+@pytest.mark.asyncio
+async def test_other_website_refusals_are_retried(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on, fresh_website_refusals,
+):
+    _session, project, _conversation, folder = owned_artifact
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    attempts = []
+    _upload_refuses_website(monkeypatch, "website_not_enabled", attempts)
+
+    assert await _autopublish_once(folder, scope, project) is False
+    assert await _autopublish_once(folder, scope, project) is False
+
+    assert len(attempts) == 2
+    assert fresh_website_refusals._website_refusals == {}
+
+
+@pytest.mark.asyncio
+async def test_a_successful_publish_forgets_the_website_refusal(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on, fresh_website_refusals,
+):
+    """The owner's save never checks the memory, and its success deletes it:
+    the next autopublish uploads again."""
+    publish_service = fresh_website_refusals
+    _session, project, _conversation, folder = owned_artifact
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    _upload_refuses_website(monkeypatch, "website_requires_owner", [])
+    assert await _autopublish_once(folder, scope, project) is False
+    assert str(folder) in publish_service._website_refusals
+
+    run, uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    assert publish_service._website_refusals == {}
+    assert await _autopublish_once(folder, scope, project) is True
+    assert uploads[-1]["access"] == {"mode": "website"}
+
+
+@pytest.mark.asyncio
+async def test_a_live_sync_refused_as_a_website_logs_no_traceback(
+    issuer, scope, local_id, owned_artifact, monkeypatch, websites_on, fresh_website_refusals, caplog
+):
+    _session, project, _conversation, folder = owned_artifact
+    run, _uploads = _org_publisher(issuer, folder, scope, project, monkeypatch, view_url=SITE_URL)
+    run({"mode": "website"}, owner_save=True)
+    _upload_refuses_website(monkeypatch, "website_requires_owner", [])
+
+    with caplog.at_level(logging.WARNING):
+        assert await _live_sync(folder, scope, project, monkeypatch) is False
+    assert not [
+        r for r in caplog.records if r.name == "cowork.api.v1.endpoints.artifact_workspace" and r.exc_info
+    ]

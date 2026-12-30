@@ -9,6 +9,7 @@ delete.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 from collections.abc import Iterator
@@ -16,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 from fastapi.testclient import TestClient
 
 from cowork.api.v1.endpoints import artifacts as artifacts_ep
@@ -70,7 +72,7 @@ def upstream(monkeypatch):
         state.credentials += 1
         return "https://view.example", "turnkey-1"
 
-    def unpublish(identifier, entry, *, api_key, publish_url):
+    def unpublish(identifier, entry, *, api_key, publish_url, **_kwargs):
         if identifier in state.fail_on:
             raise RuntimeError("Unpublishing failed: HTTP Error 500")
         state.taken_down.append((identifier, api_key, publish_url))
@@ -128,6 +130,39 @@ def test_org_project_delete_takes_down_every_live_page_then_removes_the_project(
     assert not Path(project["path"]).exists()
 
 
+def test_a_page_in_a_subfolder_comes_down_with_the_project(org_client, org, upstream):
+    project = _create_project(org_client, org)
+    folder = _artifact(Path(project["path"]) / ".anton" / "artifacts", "site", published=None, primary=False)
+    (folder / "dist").mkdir()
+    (folder / "dist" / "index.html").write_text("<html></html>")
+    (folder / "dist" / ".published.json").write_text(json.dumps({"index.html": {"report_id": "rid-nested"}}))
+
+    res = org_client.delete(f"/api/v1/projects/{project['id']}", headers=_headers(org, ALICE))
+
+    assert res.status_code == 204, res.text
+    assert [identifier for identifier, *_ in upstream.taken_down] == ["rid-nested"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fwalk"), reason="the walk goes by path there")
+def test_a_subfolder_that_fails_to_list_aborts_the_project_delete(org_client, org, upstream, monkeypatch):
+    """The first look stops at the live root record, so only the take-down
+    meets the failing subfolder."""
+    project = _create_project(org_client, org)
+    folder = _artifact(Path(project["path"]) / ".anton" / "artifacts", "site", published={"report_id": "rid-1"})
+    real = os.fwalk
+
+    def fwalk(*args, onerror=None, **kwargs):
+        yield from real(*args, onerror=onerror, **kwargs)
+        if onerror is not None:
+            onerror(OSError(errno.EIO, "I/O error"))
+
+    monkeypatch.setattr(os, "fwalk", fwalk)
+    res = org_client.delete(f"/api/v1/projects/{project['id']}", headers=_headers(org, ALICE))
+
+    assert res.status_code == 502, res.text
+    assert folder.is_dir()
+
+
 def test_a_failed_take_down_aborts_the_project_delete(org_client, org, upstream):
     project = _create_project(org_client, org)
     base = Path(project["path"]) / ".anton" / "artifacts"
@@ -153,6 +188,7 @@ def test_a_failed_take_down_aborts_the_project_delete(org_client, org, upstream)
     assert [identifier for identifier, *_ in upstream.taken_down] == ["rid-1", "rid-2"]
 
 
+@pytest.mark.usefixtures("projects_shared_with_the_org")
 def test_a_refused_project_delete_takes_no_page_down(org_client, org, upstream):
     project = _create_project(org_client, org, ALICE)
     _artifact(Path(project["path"]) / ".anton" / "artifacts", "live", published={"report_id": "rid-1"})

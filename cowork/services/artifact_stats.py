@@ -17,7 +17,8 @@ from urllib.parse import quote
 
 from fastapi import HTTPException
 
-from cowork.common.minds_tls import minds_ssl_verify
+from cowork.common.minds_tls import publisher_request_ssl_verify
+from cowork.models.artifact_owner_choice import AccessMode
 from cowork.services import artifacts as _artifacts
 from cowork.services.product_permissions import ProductPermissionDenied
 from cowork.services.publish import PublisherUnavailable, _resolve_publish_target
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
 NOT_PUBLISHED_MESSAGE = "Artifact is not published"
 PUBLISH_CREDENTIAL_MISSING_CODE = "publish_credential_missing"
 PUBLISH_CREDENTIAL_REJECTED_CODE = "publish_credential_rejected"
+STATS_UNAVAILABLE_MESSAGE = "Stats are not available for this artifact."
+WEBSITE_STATS_MESSAGE = "Viewer analytics are not available for a public website."
 
 _REPORT_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 _TIMEOUT_SECONDS = 15
@@ -43,7 +46,12 @@ class StatsOwnedByOtherAccount(StatsError):
 
 
 class StatsUnavailable(StatsError):
-    """The artifact is published, but the service keeps no stats for it."""
+    """The artifact is published, but the service keeps no stats for it, or
+    it is a public website, which has no viewer analytics."""
+
+    def __init__(self, message: str = STATS_UNAVAILABLE_MESSAGE) -> None:
+        super().__init__(message)
+        self.message = message
 
 
 class StatsForbidden(StatsError):
@@ -115,15 +123,12 @@ def _json_body(raw: bytes) -> Any:
 
 def _request(method: str, url: str, *, key: str, json_body: dict | None = None) -> Any:
     """The parsed JSON body of a successful reply, or None if it is not JSON."""
-    try:
-        from anton.minds_client import minds_request
-    except ImportError as exc:
-        raise PublisherUnavailable("Anton publisher is unavailable") from exc
+    from anton.minds_client import minds_request
 
     payload = json.dumps(json_body).encode("utf-8") if json_body is not None else None
     try:
         raw = minds_request(
-            url, key, method=method, payload=payload, verify=minds_ssl_verify(), timeout=_TIMEOUT_SECONDS,
+            url, key, method=method, payload=payload, verify=publisher_request_ssl_verify(), timeout=_TIMEOUT_SECONDS,
         )
     except urllib.error.HTTPError as exc:
         try:
@@ -235,7 +240,7 @@ def delete_stats(*, publish_url: str, key: str, report_id: str) -> None:
     _request("DELETE", _stats_url(publish_url, report_id), key=key)
 
 
-def _report_id_from_record(published_dir: Path, published_key: str) -> str:
+def _report_id_from_record(published_dir: Path, published_key: str, *, allow_website: bool = False) -> str:
     published_json = published_dir / ".published.json"
     if not published_json.is_file():
         raise FileNotFoundError(NOT_PUBLISHED_MESSAGE)
@@ -246,6 +251,8 @@ def _report_id_from_record(published_dir: Path, published_key: str) -> str:
     entry = published_map.get(published_key) if isinstance(published_map, dict) else None
     if not isinstance(entry, dict) or not entry.get("published", True):
         raise FileNotFoundError(NOT_PUBLISHED_MESSAGE)
+    if entry.get("mode") == AccessMode.WEBSITE and not allow_website:
+        raise StatsUnavailable(WEBSITE_STATS_MESSAGE)
     report_id = str(entry.get("report_id") or "").strip()
     if report_id:
         # A dot-only id would be normalized out of the URL path by the HTTP client.
@@ -260,25 +267,27 @@ def _report_id_from_record(published_dir: Path, published_key: str) -> str:
 
 
 def report_id_for_path(
-    raw_path: str, *, scope: TenantScope | None, adopted: Collection[ProjectRow] = ()
+    raw_path: str, *, scope: TenantScope | None, adopted: Collection[ProjectRow] = (), allow_website: bool = False
 ) -> str:
     """Desktop: the report id of a published artifact path inside ``scope``'s
-    roots and those of `adopted`, the caller's projects in a folder they chose."""
+    roots and those of `adopted`, the caller's projects in a folder they chose.
+
+    ``allow_website`` lets a website's id through, for deleting stats gathered before it became one."""
     artifact = _artifacts.resolve_artifact_path(raw_path, scope=scope, allow_dir=True, adopted=adopted)
     if artifact is None:
         raise FileNotFoundError("Artifact not found")
     _target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
         artifact, container_dirs=_artifacts._artifact_dirs_for(scope=scope, adopted=adopted)
     )
-    return _report_id_from_record(published_dir, published_key)
+    return _report_id_from_record(published_dir, published_key, allow_website=allow_website)
 
 
-def report_id_for_folder(folder: Path) -> str:
+def report_id_for_folder(folder: Path, *, allow_website: bool = False) -> str:
     """Org: the report id of a published artifact folder."""
     _target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
         folder, container_dirs=[folder.parent]
     )
-    return _report_id_from_record(published_dir, published_key)
+    return _report_id_from_record(published_dir, published_key, allow_website=allow_website)
 
 
 def stats_http_exception(exc: Exception, *, desktop: bool) -> HTTPException:
@@ -294,10 +303,7 @@ def stats_http_exception(exc: Exception, *, desktop: bool) -> HTTPException:
             "message": "Stats are not available for this account.",
         })
     if isinstance(exc, StatsUnavailable):
-        return HTTPException(404, detail={
-            "code": "stats_unavailable",
-            "message": "Stats are not available for this artifact.",
-        })
+        return HTTPException(404, detail={"code": "stats_unavailable", "message": exc.message})
     if isinstance(exc, StatsForbidden):
         return HTTPException(403, detail={"code": exc.code, "message": exc.message})
     if isinstance(exc, StatsUpgradeRequired):

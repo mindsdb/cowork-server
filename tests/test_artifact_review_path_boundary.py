@@ -150,7 +150,7 @@ def test_delete_uuid_reaches_review_with_the_scoped_project(
 
     monkeypatch.setattr(artifacts_ep, "_scoped_project_plan", awaitable(unexpected_discovery))
 
-    def review(_session, project, artifact):
+    def review(_session, project, artifact, **_kwargs):
         seen.append((project, artifact))
         raise HTTPException(status_code=404, detail="No artifact in test catalog")
 

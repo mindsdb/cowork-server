@@ -21,7 +21,7 @@ from typing import IO, Literal
 # How each launcher reaches the app. "module" is `python -m uvicorn
 # module:app`, as the images run it: Uvicorn configures logging, then imports
 # the app. "run" calls setup_logging before Uvicorn's dictConfig, as the
-# cowork-server CLI does through its cowork.dev_setup import.
+# cowork-server CLI does through its cowork.db.session import.
 Launch = Literal["module", "run"]
 
 _STARTED = re.compile(r"Uvicorn running on http://127\.0\.0\.1:(\d+)")

@@ -49,7 +49,14 @@ def pod(monkeypatch):
         calls.append(kwargs)
         return state["result"]
 
+    async def fake_card_answer(**kwargs):
+        cards.append(kwargs)
+        return state["card_result"]
+
+    cards = []
+    state.update(card_result=None, cards=cards)
     monkeypatch.setattr(endpoints, "submit_remote_answer", fake_submit)
+    monkeypatch.setattr(endpoints, "submit_card_answer", fake_card_answer)
     return state
 
 
@@ -149,3 +156,20 @@ def test_keep_going_whose_key_cannot_be_extended_reaches_the_pod_as_stop_here(
     assert resp.status_code == 200
     assert extend.call_count == 2
     assert pod["calls"][0]["payload"]["values"] == ["stop"]
+
+
+def test_an_answer_to_a_card_this_server_asked_never_reaches_the_pod(client, turn, pod):
+    pod["card_result"] = RemoteAnswerResult.ACCEPTED
+
+    response = _post(client, values=["confirm"])
+
+    assert response.status_code == 200 and response.json() == {"accepted": True}
+    assert pod["cards"] == [{"correlation_id": "corr-1", "question_id": QID, "payload": {"values": ["confirm"]}}]
+    assert pod["calls"] == []
+
+
+def test_a_second_answer_to_a_server_card_is_a_conflict(client, turn, pod):
+    pod["card_result"] = RemoteAnswerResult.ALREADY_ANSWERED
+
+    assert _post(client, values=["confirm"]).status_code == 409
+    assert pod["calls"] == []

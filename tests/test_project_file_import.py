@@ -370,17 +370,3 @@ def test_a_stale_import_temporary_is_swept_and_a_fresh_one_kept(tmp_path):
     assert not stale.exists()
     assert fresh.exists()
     assert backup.exists()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to replace an open file")
-def test_on_windows_a_file_open_elsewhere_refuses_the_import_and_changes_nothing(tmp_path):
-    (tmp_path / "a.txt").write_bytes(b"old a")
-    (tmp_path / "b.xlsx").write_bytes(b"old b")
-    before = _tree(tmp_path)
-
-    with open(tmp_path / "b.xlsx", "rb"):
-        with pytest.raises(_ImportFileInUse) as raised:
-            _import(tmp_path, {"a.txt": b"new a", "b.xlsx": b"new b"}, sleep=lambda _s: None)
-
-    assert raised.value.path == "b.xlsx"
-    assert _tree(tmp_path) == before

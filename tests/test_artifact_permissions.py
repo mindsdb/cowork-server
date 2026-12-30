@@ -64,7 +64,7 @@ def test_each_member_owns_only_their_own_artifact(world):
     org_id, creator, member, _project, source = world
     with scoped(org_id, creator) as session:
         theirs = artifact_capabilities(session, source, "theirs")
-        assert theirs["role"] == "reviewer"
+        assert theirs["role"] == "commenter"
         # A reviewer is told whose artifact it is, so the app can name them.
         assert theirs["ownerUserId"] == member
         with pytest.raises(HTTPException) as refused:
@@ -73,7 +73,7 @@ def test_each_member_owns_only_their_own_artifact(world):
         assert refused.value.detail == "Only the artifact owner can change this draft"
     with scoped(org_id, member) as session:
         assert artifact_capabilities(session, source, "theirs")["role"] == "owner"
-        assert artifact_capabilities(session, source, "mine")["role"] == "reviewer"
+        assert artifact_capabilities(session, source, "mine")["role"] == "commenter"
 
 
 def test_unknown_owner_is_a_named_state(world):
@@ -81,7 +81,7 @@ def test_unknown_owner_is_a_named_state(world):
     with scoped(org_id, creator) as session:
         caps = artifact_capabilities(session, source, "orphan")
         assert caps == {
-            "role": "reviewer",
+            "role": "commenter",
             "canPreview": True,
             "canComment": True,
             "canEdit": False,
@@ -122,7 +122,7 @@ def test_org_admin_is_a_reviewer_on_another_members_artifact(world):
     org_id, _creator, _member, _project, source = world
     admin = str(uuid4())
     with scoped(org_id, admin) as session:
-        assert artifact_capabilities(session, source, "mine")["role"] == "reviewer"
+        assert artifact_capabilities(session, source, "mine")["role"] == "commenter"
 
 
 def test_only_a_matching_admin_may_delete_an_ownerless_artifact(world):
@@ -148,7 +148,7 @@ def test_cards_carry_per_artifact_capabilities(world):
     with scoped(org_id, creator) as session:
         cards = {card.slug: card.to_json() for card in artifacts_ep._artifact_cards(session, [source])}
     assert cards["mine"]["capabilities"]["role"] == "owner"
-    assert cards["theirs"]["capabilities"]["role"] == "reviewer"
+    assert cards["theirs"]["capabilities"]["role"] == "commenter"
     assert cards["theirs"]["capabilities"]["ownerUserId"] == _member
     assert "ownerUserId" not in cards["orphan"]["capabilities"]
     assert cards["orphan"]["capabilities"]["ownerUnknown"] is True

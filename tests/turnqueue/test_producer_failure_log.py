@@ -38,8 +38,6 @@ SENTINEL = "SECRET-PROMPT-TEXT"
 async def test_a_failed_turn_logs_a_fixed_label_and_the_code_never_the_pods_text(
     monkeypatch, caplog, error, error_type, error_code
 ):
-    # A logging config an earlier test loads can leave this logger disabled.
-    monkeypatch.setattr(prod.logger, "disabled", False)
     with caplog.at_level(logging.WARNING, logger=prod.logger.name):
         failed = await _failed_turn(monkeypatch, {"error": error})
 

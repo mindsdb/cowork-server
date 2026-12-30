@@ -96,19 +96,21 @@ def test_a_web_origin_that_is_not_bare_never_reaches_the_csp(draft_env, monkeypa
 
 
 def test_serves_the_draft_document_with_the_shim_and_the_draft_headers(client, seen):
-    response = client.get(f"/_t/{draft_token()}/index.html", headers=FETCH)
+    token = draft_token()
+    response = client.get(f"/_t/{token}/index.html", headers=FETCH)
 
     assert response.status_code == 200
-    assert response.text == prepare_preview_html(DOC, comments=False)
+    assert response.text == prepare_preview_html(DOC, comment_layer=None, pdf_assets=f"/_t/{token}/_anton_pdf/")
     assert response.headers["content-type"].startswith("text/html")
     _assert_draft_headers(response)
 
 
 def test_the_comment_layer_follows_the_activation_flag(client, seen):
-    response = client.get(f"/_t/{draft_token()}/index.html?{ACTIVATION_PARAM}=1", headers=FETCH)
+    token = draft_token()
+    response = client.get(f"/_t/{token}/index.html?{ACTIVATION_PARAM}=1", headers=FETCH)
 
     assert response.status_code == 200
-    assert response.text == prepare_preview_html(DOC, comments=True)
+    assert response.text == prepare_preview_html(DOC, comment_layer=1, pdf_assets=f"/_t/{token}/_anton_pdf/")
 
 
 def test_relative_assets_load_with_the_same_token(client, seen):
@@ -128,13 +130,13 @@ def test_head_answers_with_the_same_headers(client, seen):
 
 def test_the_identity_comes_from_the_token_and_forged_headers_are_ignored(client, seen, monkeypatch):
     principals = []
-    real_flag = draft_app_module.wants_comment_layer
+    real_flag = draft_app_module.comment_layer_version
 
     def capture(request):
         principals.append(getattr(request.state, "principal", None))
         return real_flag(request)
 
-    monkeypatch.setattr(draft_app_module, "wants_comment_layer", capture)
+    monkeypatch.setattr(draft_app_module, "comment_layer_version", capture)
     forged = {
         "X-User-Id": "99999999-9999-4999-8999-999999999999",
         "X-Organization-Id": "88888888-8888-4888-8888-888888888888",
@@ -447,13 +449,13 @@ def test_a_stall_line_names_a_draft_request_by_its_route_never_by_its_token(clie
     from cowork.common import request_logging
 
     summaries = []
-    real_flag = draft_app_module.wants_comment_layer
+    real_flag = draft_app_module.comment_layer_version
 
     def while_in_flight(request):
         summaries.append(request_logging.in_flight_summary())
         return real_flag(request)
 
-    monkeypatch.setattr(draft_app_module, "wants_comment_layer", while_in_flight)
+    monkeypatch.setattr(draft_app_module, "comment_layer_version", while_in_flight)
     token = draft_token()
 
     response = client.get(f"/_t/{token}/index.html", headers=FETCH)

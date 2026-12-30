@@ -143,6 +143,15 @@ class RevisionEntry(JournalRecord):
     comment_thread_ids: list[str | int | float | bool | None] = []
     #: The schedule whose run made an agent revision; absent otherwise.
     schedule_id: str | None = None
+    #: A multi-file page's other files at this revision (ENG-5509): the
+    #: sha256 of its sibling record, ``blobs/<bundleHash>``, which lists each
+    #: sibling's path, sha256 and size (artifact_bundle.encode_siblings). Set
+    #: on every revision of an HTML page the server could list, its empty
+    #: record when the page stood alone; absent on a revision from before, or
+    #: of any other file, which is the page alone.
+    bundle_hash: ContentHash | None = None
+    #: How many files the revision's bundle holds, the page included.
+    bundle_files: int | None = None
 
 
 def _entry_or_none(raw: object) -> RevisionEntry | None:

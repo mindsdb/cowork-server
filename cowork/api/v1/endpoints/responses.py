@@ -21,7 +21,7 @@ from redis.exceptions import RedisError
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response as HTTPResponse
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, WindowProof, require
 from cowork.common.logger import setup_logging
 from cowork.common.settings.app_settings import TurnQueueSettings
 from cowork.common.ui_locale import UI_LOCALE_HEADER, normalize_ui_locale
@@ -57,6 +57,7 @@ from cowork.streaming.turn_claim import REDIS_CALL_SECONDS, TurnClaimUnavailable
 from cowork.streaming.turn_index import TurnIndexEntry, TurnOwner, get_turn, list_turns
 from cowork.turnqueue.addons import RemoteWithdrawResult, remote_addons_ready, withdraw_remote_addon
 from cowork.turnqueue.answers import RemoteAnswerResult, submit_remote_answer
+from cowork.turnqueue.host_cards import submit_card_answer
 from cowork.turnqueue.auth_keys import extend_turn_key
 from cowork.turnqueue.redis_client import (
     STALLED_CANCEL_REASON,
@@ -69,8 +70,7 @@ logger = setup_logging()
 # Declared per route, not on the router: options_handler below has to be
 # genuinely open, and a route-level dependency is ADDED to its router's rather
 # than substituted for it — a router-level AuthenticatedInOrgMode would still
-# run on the preflight and 401 it, because TrustedHeaderMiddleware builds no
-# Principal for an OPTIONS request. Every route that carries
+# run on a bare OPTIONS that reaches this route and 401 it. Every route that carries
 # AuthenticatedInOrgMode below already fails closed on its own too
 # (_require_streaming_scope in this module raises MissingTenantScopeError ->
 # 401 exactly like ScopedSession, and POST / scopes its own sessions
@@ -267,7 +267,7 @@ async def _refuse_while_answering(*, conversation: str | None, scope: TenantScop
     raise claim_held_refusal(conversation_id=conversation_id, holder=holder)
 
 
-@router.post("/", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post("/", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def responses(
     responses_request: ResponsesRequest,
     request: Request,
@@ -384,7 +384,7 @@ class CancelRequest(BaseModel):
     reason: str | None = None
 
 
-@router.post("/cancel", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post("/cancel", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def cancel_response(req: CancelRequest, scope: TenantScopeDep):
     """Halt the in-flight producer (Stop button), optionally matching one run.
 
@@ -545,7 +545,7 @@ async def _extend_turn_key_window(correlation_id: str) -> bool:
     return False
 
 
-@router.post("/answer", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post("/answer", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
     """Deliver the user's answer to a question a turn is blocked on.
 
@@ -603,6 +603,13 @@ async def answer_question(req: AnswerRequest, scope: TenantScopeDep):
             # Keep going on a key that won't last ends the turn on a model
             # 401 later; Stop here ends it now, with the time-limit summary.
             payload = {**payload, "values": [_STOP_HERE]}
+        # A card this server asked for one of its own tools is answered here;
+        # the pod never heard of the question.
+        card_result = await submit_card_answer(
+            correlation_id=correlation_id, question_id=req.question_id, payload=payload,
+        )
+        if card_result is not None:
+            return _answer_response(card_result)
         remote_result = await submit_remote_answer(
             conversation_id=req.conversation_id,
             correlation_id=correlation_id,
@@ -633,8 +640,8 @@ class AddonRequest(BaseModel):
     local_key: str | None = None
 
 
-@router.post("/addon", dependencies=[Depends(require(AuthenticatedInOrgMode))])
-async def add_to_running_turn(req: AddonRequest, scope: TenantScopeDep):
+@router.post("/addon", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
+async def add_to_running_turn(req: AddonRequest, scope: TenantScopeDep, request: Request):
     """A message sent while the conversation's turn runs: add it to that turn
     or tell the app to queue it as the next one (ENG-4194).
 
@@ -729,10 +736,11 @@ async def add_to_running_turn(req: AddonRequest, scope: TenantScopeDep):
             local_key=local_key,
             deadline=deadline,
             queue_settings=settings,
+            org_bearer=caller_bearer(request),
         )
     return await route_addon(
         channel=channel, text=text, force=req.force, scope=scope, local_key=local_key, deadline=deadline,
-        queue_settings=settings,
+        queue_settings=settings, org_bearer=caller_bearer(request),
     )
 
 
@@ -758,7 +766,7 @@ _REMOTE_WITHDRAW_RESPONSES: dict[RemoteWithdrawResult, tuple[int, dict]] = {
 }
 
 
-@router.post("/addon/withdraw", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post("/addon/withdraw", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def withdraw_addon(req: AddonWithdrawRequest, scope: TenantScopeDep):
     """Take an added message back before the model reads it ("Move to
     queue"). 409 once the model has it; 404 for no turn the caller may touch,

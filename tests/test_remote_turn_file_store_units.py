@@ -181,7 +181,7 @@ async def test_an_always_on_skill_is_read_on_the_file_store_threads_at_a_turns_s
             partial(handler._read_turn_start, request=request, has_disabled_connections=False), scope=scope,
         )
         assert start.always_on_unread
-        start = await handler._settle_always_on(start)
+        start = await handler._settle_always_on(start, read_history=True)
         with use_turn_settings(scope, start.settings):
             await handler._produce_remote(
                 conv_id=conv_id, input_text="What is 12 times 7?", original_content="What is 12 times 7?",

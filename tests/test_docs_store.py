@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -210,7 +212,7 @@ def test_a_failed_change_writes_nothing(made):
 def test_a_change_that_would_write_an_unloadable_doc_is_refused(made):
     before = (made.folder / DOC_FILENAME).read_bytes()
 
-    def breaks_it(doc):
+    def breaks_it(doc, trail):
         doc = {**doc, "tabs": [{**doc["tabs"][0], "title": "t" * 20_001}]}
         return doc, None
 
@@ -299,7 +301,7 @@ def test_history_is_never_written_through_a_link_planted_at_its_folder(made, tmp
 def test_a_write_racing_the_docs_deletion_does_not_bring_its_folder_back(made):
     import shutil
 
-    def delete_then_change(doc):
+    def delete_then_change(doc, trail):
         shutil.rmtree(made.folder)
         return apply_ops(doc, [{"op": "insert", "position": "end", "markdown": "Late."}], by="user")
 
@@ -338,7 +340,7 @@ def test_a_write_to_a_doc_whose_file_is_a_link_makes_nothing_where_it_points(mad
     (made.folder / DOC_FILENAME).unlink()
     (made.folder / DOC_FILENAME).symlink_to(elsewhere / DOC_FILENAME)
     with pytest.raises(DocError):
-        mutate_doc(made.folder, lambda d: apply_ops(d, [{"op": "rename_doc", "title": "x"}]), by="user")
+        mutate_doc(made.folder, lambda d, trail: apply_ops(d, [{"op": "rename_doc", "title": "x"}]), by="user")
     assert sorted(p.name for p in elsewhere.iterdir()) == [DOC_FILENAME]
 
 
@@ -351,7 +353,7 @@ def test_a_doc_folder_that_is_a_link_is_not_locked_through(made, tmp_path):
     link = made.folder.parent / "linked-doc"
     link.symlink_to(target, target_is_directory=True)
     with pytest.raises(DocError):
-        mutate_doc(link, lambda d: apply_ops(d, [{"op": "rename_doc", "title": "x"}]), by="user")
+        mutate_doc(link, lambda d, trail: apply_ops(d, [{"op": "rename_doc", "title": "x"}]), by="user")
     assert list(target.iterdir()) == []
 
 
@@ -373,3 +375,40 @@ def test_a_docs_topic_is_its_folder_never_an_id_its_files_claim(tmp_path):
     assert doc_topic(a.folder) != doc_topic(b.folder)
     # One folder, however it is spelled, is one topic.
     assert doc_topic(a.folder) == doc_topic(a.folder.parent / "." / a.folder.name)
+
+
+def test_a_doc_replaced_while_it_is_opened_is_read_again(tmp_path, monkeypatch):
+    folder = create_doc(tmp_path / "artifacts", title="Plan", markdown="one", by="user").folder
+    payload, real, writes = (folder / DOC_FILENAME).read_bytes(), store.dir_open, []
+
+    def replaced(d, name, flags, *args):
+        fd = real(d, name, flags, *args)
+        if name == DOC_FILENAME and len(writes) < 2:
+            writes.append(name)
+            store.write_child(folder, DOC_FILENAME, payload)
+        return fd
+
+    monkeypatch.setattr(store, "dir_open", replaced)
+    assert store.load_doc(folder)["title"] == "Plan" and len(writes) == 2
+
+
+def test_a_file_that_cannot_be_looked_at_is_closed(tmp_path, monkeypatch):
+    folder = create_doc(tmp_path / "artifacts", title="Plan", markdown="one", by="user").folder
+    real, opened, closed = store.dir_open, [], []
+
+    def noted(d, name, flags, *args):
+        fd = real(d, name, flags, *args)
+        opened.append(fd)
+        return fd
+
+    def fails(fd):
+        raise OSError(errno.ESTALE, "stale")
+
+    close = os.close
+    with monkeypatch.context() as m:
+        m.setattr(store, "dir_open", noted)
+        m.setattr(store.os, "fstat", lambda fd: fails(fd) if fd in opened else os.stat(fd))
+        m.setattr(store.os, "close", lambda fd: (closed.append(fd), close(fd)))
+        with pytest.raises(OSError):
+            store.load_doc(folder)
+    assert opened and set(opened) <= set(closed)

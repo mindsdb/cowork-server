@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import threading
 import uuid
 from collections.abc import Callable
 from functools import partial
 
+from cowork.coding.approvals import MCP_ELICITATION_METHOD, PERMISSIONS_METHOD, ApprovalBroker
 from cowork.coding.commands import CommandIntent
 from cowork.coding.connector_capabilities import ConnectorCapability
 from cowork.coding.context import (
@@ -22,6 +24,7 @@ from cowork.coding.contracts import (
     TaskWorkspace,
 )
 from cowork.coding.control_models import (
+    RecoveryPlan,
     RunStatus,
     RuntimeCommand,
     RuntimeEvent,
@@ -31,8 +34,10 @@ from cowork.coding.control_models import (
 from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.project_service import CodeProjectService
 from cowork.coding.redaction import redact_text
-from cowork.coding.runtime_protocol import RuntimeExecutionConfig, RuntimeLease
+from cowork.coding.runtime_protocol import CHECK_POLICY_OPERATIONS, UNSUPPORTED_OPERATION, RuntimeExecutionConfig, RuntimeLease
+from cowork.coding.session_factory import CodingSessionFactory
 from cowork.coding.store import CodingStore
+from cowork.services.skills import CodeSkillService
 
 
 class RemoteExecutionCoordinator:
@@ -44,11 +49,13 @@ class RemoteExecutionCoordinator:
         store: CodingStore,
         projects: CodeProjectService,
         get_session: Callable[[str], CodingSession],
+        session_factory: CodingSessionFactory,
     ) -> None:
         self.control = control
         self.store = store
         self.projects = projects
         self.get_session = get_session
+        self.session_factory = session_factory
 
     def is_remote(self, session: CodingSession) -> bool:
         return bool(session.computer_id and session.computer_id != self.control.local_computer.id)
@@ -204,11 +211,27 @@ class RemoteExecutionCoordinator:
         )
         return self.get_session(session.id)
 
-    def recovery_plan(self, session_id: str):
+    def _missing_local_workspace(self, session: CodingSession) -> bool:
+        return session.computer_id == self.control.local_computer.id and not session.workspace_path
+
+    def recovery_plan(self, session_id: str) -> RecoveryPlan:
         session = self.get_session(session_id)
         if not session.run_id:
             raise RuntimeError("This task does not have a recoverable run")
-        return self.control.recovery_plan(session.run_id)
+        plan = self.control.recovery_plan(session.run_id)
+        if session.task_mode == "plan":
+            # An older server may already have assigned this run to a worker.
+            # Only an existing workspace on this computer can reopen in Plan.
+            plan.options = [
+                option for option in plan.options
+                if option.computer.id == self.control.local_computer.id and option.mode == "restore"
+            ]
+        if self._missing_local_workspace(session):
+            # A portable task can still be recreated from Git on another computer.
+            plan.options = [option for option in plan.options if option.mode == "recreate"]
+            if plan.options:
+                plan.options[0].recommended = True
+        return plan
 
     def recover(
         self,
@@ -216,6 +239,7 @@ class RemoteExecutionCoordinator:
         computer_id: str | None = None,
         *,
         allow_recreate: bool = False,
+        code_skills: CodeSkillService | None = None,
     ) -> CodingSession:
         session = self.get_session(session_id)
         if not session.run_id or not session.task_id:
@@ -223,6 +247,9 @@ class RemoteExecutionCoordinator:
         run = self.control.store.get_run(session.run_id)
         if run.status not in {RunStatus.interrupted, RunStatus.failed, RunStatus.recovering}:
             raise RuntimeError("This task does not need to be restored")
+        local_id = self.control.local_computer.id
+        if session.task_mode == "plan" and (run.computer_id != local_id or computer_id not in {None, local_id}):
+            raise RuntimeError("Plan mode can only reopen its original workspace on this computer")
         refresh_agent_session = (
             is_context_exhaustion_error(session.last_error)
             or is_context_exhaustion_error(run.last_error)
@@ -238,12 +265,20 @@ class RemoteExecutionCoordinator:
         )
         target = computer_id or run.computer_id
         if not any(item.id == target for item in eligible):
-            if computer_id is None and any(item.id == run.computer_id for item in eligible):
-                target = run.computer_id
-            elif computer_id is None and len(eligible) == 1:
+            if session.task_mode != "plan" and computer_id is None and len(eligible) == 1:
                 target = eligible[0].id
             else:
-                raise RuntimeError("No online computer can restore this task with its selected resources")
+                raise RuntimeError("The selected computer is unavailable to restore this task")
+        if self._missing_local_workspace(session):
+            if target == run.computer_id:
+                raise RuntimeError("This task has no prepared workspace to restore. Start a new task.")
+            if allow_recreate and task.repository_setup is None and task.execution_project is not None:
+                # Preparation never populated this session. Persist the same scoped
+                # settings as a new remote task before the worker can claim it.
+                settings = self.session_factory.remote_settings(
+                    session.id, task.execution_project, session.source_contexts, code_skills,
+                )
+                self.store.update_session(session.id, settings.apply)
         recovered = self.control.recover_run(run.id, target, allow_recreate=allow_recreate)
 
         def mark_restored(current: CodingSession) -> None:
@@ -287,19 +322,33 @@ class RemoteExecutionCoordinator:
         payload: dict[str, object] | None = None,
         *,
         timeout: float = 20.0,
+        stop: threading.Event | None = None,
     ) -> dict[str, object]:
+        """Run one operation on the task's computer and return its result.
+
+        Raises ``WaitStopped`` when ``stop`` is set before the reply arrives.
+        """
         if not session.run_id:
             raise RuntimeError("Remote task is missing its Task Run")
         run = self.control.store.get_run(session.run_id)
         if run.status in {RunStatus.completed, RunStatus.cancelled, RunStatus.failed}:
             raise RuntimeError("The task execution workspace is no longer available")
+        if operation in CHECK_POLICY_OPERATIONS:
+            # The user can narrow task permissions while a worker holds its lease.
+            payload = {
+                **(payload or {}),
+                "permission_mode": session.effective_permission_mode.value,
+                "network_access": session.network_access,
+            }
         command = self.control.queue_command(
             session.run_id,
             "operation",
-            {"operation": operation, **(payload or {})},
+            {**(payload or {}), "operation": CHECK_POLICY_OPERATIONS.get(operation, operation)},
             f"operation-{operation}-{uuid.uuid4().hex}",
         )
-        completed = self.control.wait_for_command(session.run_id, command.id, timeout)
+        completed = self.control.wait_for_command(session.run_id, command.id, timeout, stop=stop)
+        if operation in CHECK_POLICY_OPERATIONS and completed.error == UNSUPPORTED_OPERATION:
+            raise RuntimeError("Update Cowork on the selected execution computer before validating or committing this task")
         if completed.error:
             raise RuntimeError(redact_text(completed.error)[:4_000])
         return completed.result or {}
@@ -400,6 +449,12 @@ class RemoteExecutionCoordinator:
         if acquired is None:
             return None
         run, lease_id = acquired
+        session = self.store.load_session(run.task_id)
+        if session.task_mode == "plan":
+            # A previous server could already have queued a Plan run for a
+            # worker. Close that assignment before issuing an engine lease.
+            self.control.set_run_status(run.id, RunStatus.failed, error="Plan mode requires a workspace on this computer.")
+            return None
         task = self.control.store.get_task(run.task_id)
         runtime_project = self.control.runtime_project_for_task(task, computer_id)
         # One-time compatibility for tasks created before immutable execution
@@ -411,7 +466,6 @@ class RemoteExecutionCoordinator:
             runtime_project = self.control.runtime_project(project, task.resource_scope, computer_id)
             task.execution_project = self.control.execution_project_snapshot(project, scoped_resources)
             self.control.store.save_task(task)
-        session = self.store.load_session(task.id)
         return RuntimeLease(
             task=task,
             run=run,
@@ -421,7 +475,7 @@ class RemoteExecutionCoordinator:
             execution=RuntimeExecutionConfig(
                 engine_id=session.engine_id,
                 model=session.model,
-                permission_mode=session.permission_mode,
+                permission_mode=session.effective_permission_mode,
                 reasoning_effort=session.reasoning_effort,
                 service_tier=session.service_tier,
                 personality=session.personality,
@@ -478,21 +532,23 @@ class RemoteExecutionCoordinator:
 
     def _accept_turn_completed(self, run: TaskRun, event: RuntimeEvent) -> None:
         outcome = self._turn_outcome(event)
+        failed = outcome == "failed"
+        message = redact_text(str(event.payload.get("error") or "")).strip()[:4_000] or "The coding agent failed."
 
         def update(current: CodingSession) -> None:
-            current.status = SessionStatus.cancelled if outcome == "cancelled" else SessionStatus.completed
+            current.status = SessionStatus(outcome)
             current.active_turn_id = None
             current.pending_approval = None
             current.workspace_warning = None
-            current.last_error = None
+            current.last_error = message if failed else None
 
         self.store.append_event(
             run.task_id,
             CodingEvent(
-                type=EventType.session,
-                title="Stopped" if outcome == "cancelled" else "Completed",
-                text="The task workspace remains available for review and follow-up.",
-                phase="completed",
+                type=EventType.error if failed else EventType.session,
+                title={"cancelled": "Stopped", "failed": "Coding agent failed"}.get(outcome, "Completed"),
+                text=message if failed else "The task workspace remains available for review and follow-up.",
+                phase="failed" if failed else "completed",
                 source_event_id=event.id,
                 data={"computerId": run.computer_id, "runId": run.id},
             ),
@@ -501,10 +557,13 @@ class RemoteExecutionCoordinator:
 
     @staticmethod
     def _turn_outcome(event: RuntimeEvent) -> str:
-        outcome = str(event.payload.get("status") or "completed")
-        if outcome not in {"completed", "cancelled"}:
+        status = str(event.payload.get("status") or "completed")
+        if status not in {"completed", "cancelled"}:
             raise ValueError("Runtime turn completion status is invalid")
-        return outcome
+        # A worker that reports how the turn really ended puts it here. Older
+        # workers send only status, which never says failed.
+        outcome = event.payload.get("outcome")
+        return "failed" if status == "completed" and outcome == "failed" else status
 
     @staticmethod
     def _coding_event(run: TaskRun, event: RuntimeEvent) -> tuple[PendingApproval | None, CodingEvent]:
@@ -512,19 +571,31 @@ class RemoteExecutionCoordinator:
         if event.kind == "approval":
             parameters = event.payload.get("params")
             data = parameters if isinstance(parameters, dict) else {}
-            pending = PendingApproval(
-                id=str(event.payload.get("approvalId") or ""),
-                method=str(event.payload.get("method") or "runtime"),
-                kind=str(data.get("kind") or "command"),
-                title=redact_text(str(data.get("title") or "Approve agent action"))[:512],
-                detail=redact_text(str(
-                    data.get("reason") or data.get("command") or "The agent needs your approval."
-                ))[:8_192],
-                cwd=redact_text(str(data.get("cwd")))[:32_768] if data.get("cwd") else None,
-                risk=str(data.get("risk") or "review"),
-                scope=str(data.get("scope") or "once"),
-                allow_session=bool(data.get("allowSession")),
-            )
+            method = str(event.payload.get("method") or "runtime")
+            approval_id = str(event.payload.get("approvalId") or "")
+            if method in {MCP_ELICITATION_METHOD, PERMISSIONS_METHOD} or "fileChange" in method:
+                # An approved tool call runs the tool, an approved permission ask widens
+                # the sandbox, and a file change names its item and the folder it asks
+                # to write under, so the card says which, as a local card does.
+                pending = ApprovalBroker.describe(method, data).model_copy(update={"id": approval_id})
+            else:
+                # Always allow is offered only with the words it keeps, shown whole.
+                rule = data.get("sessionRule")
+                session_rule = rule if isinstance(rule, str) and rule.strip() and redact_text(rule) == rule else None
+                pending = PendingApproval(
+                    id=approval_id,
+                    method=method,
+                    kind=str(data.get("kind") or "command"),
+                    title=redact_text(str(data.get("title") or "Approve agent action"))[:512],
+                    detail=redact_text(str(
+                        data.get("reason") or data.get("command") or "The agent needs your approval."
+                    ))[:8_192],
+                    cwd=redact_text(str(data.get("cwd")))[:32_768] if data.get("cwd") else None,
+                    risk=str(data.get("risk") or "review"),
+                    scope=str(data.get("scope") or "once"),
+                    allow_session=bool(data.get("allowSession")) and session_rule is not None,
+                    session_rule=session_rule if data.get("allowSession") else None,
+                )
             return pending, CodingEvent(
                 type=EventType.approval,
                 title=pending.title,
@@ -537,6 +608,7 @@ class RemoteExecutionCoordinator:
                     "risk": pending.risk,
                     "scope": pending.scope,
                     "allowSession": pending.allow_session,
+                    "sessionRule": pending.session_rule,
                 },
             )
         if event.kind == "event":

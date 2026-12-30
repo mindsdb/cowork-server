@@ -120,6 +120,8 @@ def _view(branding: AuthBranding) -> dict:
             sidebar_title_mode=look.sidebar_title_mode,
             members_can_choose=look.members_can_choose,
             guidelines=look.guidelines,
+            house_style=look.house_style,
+            allowed_styles=list(look.allowed_styles),
         ),
         can_edit=branding.can_edit,
         reachable=branding.reachable,

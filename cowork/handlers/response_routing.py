@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.common.ui_locale import with_reply_language
 from cowork.deployment_identity import identity_for_turn
+from cowork.handlers import fast_search
 from cowork.handlers.jev_route import JevRoute
 from cowork.services.providers import build_llm_client
 
@@ -88,16 +90,27 @@ that analyzes data, connects to services, runs code, and builds things for the
 user. Answer the latest user message directly only when it can be answered from
 this conversation or stable general knowledge. Do not use tools, browse, access
 files, retrieve data, create or modify anything, calculate, verify facts that may
-be stale, or plan multiple steps. A line like "[ran tool: ...]" in the
-conversation means the answer next to it came from live work; a follow-up about
-that answer usually needs the same work again, so delegate it. Also delegate any
-question about the assistant itself — which model or provider is running, what
-it is configured to do, what it can access — you do not have that information.
-Delegate any question about Cowork the product too — what it is, who makes it,
-whether there is a desktop app, how to install, update or remove it, which
-platforms or editions exist, where a setting or feature lives, what it costs.
-You do not have that information either, and answering from general knowledge
-describes some other company's product.
+be stale, or plan multiple steps. Delegate any calculation: any work over data
+the user pasted (a table, CSV rows, a list of records or values), any arithmetic
+beyond adding or subtracting a few small numbers, and any property of a specific
+number, such as whether it is prime, its factors, or what divides it. This covers
+totals, averages, percentages, converting a value between units, date spans, and
+sorting or comparing the values the user pasted, such as which is largest.
+Delegate these even when the answer looks obvious; never work them out yourself.
+Adding or subtracting a few small numbers is not a calculation, and neither is a
+greeting or a remark about the user's work that includes no data and asks for
+nothing; answer those directly unless another rule here says to delegate. Do not
+ask the user clarifying questions, such as where their data is or what format
+they want: when you would need to ask one, call the delegate tool instead. A line
+like "[ran tool: ...]" in the conversation means the answer next to it came from
+live work; a follow-up about that answer usually needs the same work again, so
+delegate it. Also delegate any question about the assistant itself — which model
+or provider is running, what it is configured to do, what it can access — you do
+not have that information. Delegate any question about Cowork the product too —
+what it is, who makes it, whether there is a desktop app, how to install, update
+or remove it, which platforms or editions exist, where a setting or feature
+lives, what it costs. You do not have that information either, and answering
+from general knowledge describes some other company's product.
 Delegate any request to change, send, confirm or approve something, and any
 reply to a question asked earlier in this conversation.
 A line "[a doc is open beside the chat]" means the user is looking at a doc you
@@ -278,6 +291,39 @@ _GATE_TOOL_RE = re.compile(
 )
 
 
+# An answer that asks the user something: on a request to build or look up
+# something, the gate asks where the data is or what it should look like
+# instead of delegating, and the turn ends with no work done. The prompt forbids
+# it and the gate still does it, so this delegates a long answer with a
+# question mark in Latin, full-width, Spanish or Arabic script. Short answers
+# are exempt: the haiku gate's greetings ("Hi! I'm Cowork... What would you
+# like to do today?") are 140-170 columns wide, its clarifying answers 460 and
+# up. Width, not length: a CJK character is two columns and carries about as
+# much as two Latin ones, so a Japanese clarifying answer is not exempt for
+# being written in fewer characters. Code and links are skipped, since `?`
+# there is syntax (`(?:`, `a ? b : c`, a query string), not a question.
+_QUESTION_RE = re.compile(r"[?？؟¿]")
+# A link ends before trailing punctuation, so "Is it at https://x.com?" still asks.
+_NOT_PROSE_RE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`|\bhttps?://\S*[^\s?.,!:;)\]]", re.DOTALL)
+_SHORT_REPLY_COLUMNS = 300
+
+
+def _columns(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
+
+
+def asks_user_question(text: str) -> str | None:
+    """The question mark in ``text`` when it asks the user something, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
+    text = (text or "").strip()
+    if _columns(text) <= _SHORT_REPLY_COLUMNS:
+        return None
+    match = _QUESTION_RE.search(_NOT_PROSE_RE.sub(" ", text))
+    return match.group(0) if match else None
+
+
 class _RejectedAnswer(Exception):
     """The gate produced an answer we will not ship; delegate instead.
 
@@ -347,8 +393,10 @@ def _whole_words(words: tuple[str, ...]) -> re.Pattern[str]:
 # changes something, or asks for a confirmation, can only imitate that card or
 # claim work that never ran, and a "yes" typed under it reaches the router
 # again. Whole words, English only: a false positive costs one hop. After a
-# router answer every reply goes to the agent in any language (`decide_route`'s
-# `after_router_answer`); the answer check below reads English only.
+# router answer that asked something or offered an action, every reply goes
+# to the agent in any language (`answer_invites_reply`, read by
+# `decide_route`'s `after_router_answer`); the answer check below reads
+# English only.
 _CHANGE_WORDS = (
     "add", "added", "adding", "apply", "applied", "assign", "build", "built",
     "cancel", "change", "changed", "copy", "create", "created", "creating",
@@ -372,6 +420,36 @@ _BARE_REPLIES = frozenset({
     "do it", "please do", "yes please", "proceed", "confirm", "confirmed",
     "approve", "approved", "correct", "no", "n", "nope", "cancel", "stop",
 })
+# Wording that offers the user something to do next, with or without a
+# question mark ("Let me know if you'd like me to build a chart."), in the
+# languages the app ships. A short reply to such an answer accepts the offer,
+# which only the agent can carry out (`replies_to_router_answer`).
+_OFFER_PHRASES = (
+    "let me know if", "let me know whether", "would you like", "do you want me", "want me to",
+    "shall i", "should i", "i can do that for you", "i can build", "i can create", "i can make",
+    "i can set up", "i can prepare", "i can draft", "happy to help with", "if you'd like, i",
+    "if you want, i", "just say the word",
+    # Spanish, Portuguese, German, French, Italian.
+    "quieres que", "¿quieres", "te gustaría", "le gustaría", "si quieres", "avísame",
+    "você quer", "quer que eu", "gostaria que", "se quiser",
+    "möchtest du", "möchten sie", "soll ich", "sag bescheid",
+    "voulez-vous", "veux-tu", "souhaitez-vous", "voulez-vous que", "dites-moi si", "si vous voulez",
+    "vuoi che", "ti piacerebbe", "fammi sapere", "se vuoi",
+)
+_OFFER_RE = _whole_words(_OFFER_PHRASES)
+# Japanese, Korean and Chinese offers, which have no word boundaries.
+_OFFER_CJK_RE = re.compile(r"しましょうか|しますか|ましょうか|해 드릴까요|할까요|드릴까요|要我|需要我|我可以帮你|我可以為你")
+# Words in a reply short enough to be an acceptance of an offer.
+_OFFER_REPLY_WORDS = 6
+
+
+def offers_action(text: str) -> str | None:
+    """The offer phrase in ``text``, or None."""
+    prose = _NOT_PROSE_RE.sub(" ", text or "")
+    match = _OFFER_RE.search(prose) or _OFFER_CJK_RE.search(prose)
+    return " ".join(match.group(0).lower().split()) if match else None
+
+
 # Wording only an approval card, a confirmation question or finished work
 # would use. The router has none of the three to offer.
 _IMITATION_RE = _whole_words((
@@ -410,6 +488,54 @@ def imitates_approval(text: str) -> str | None:
     """
     match = _IMITATION_RE.search(text or "")
     return " ".join(match.group(0).lower().split()) if match else None
+
+
+_SENTENCE_RE = re.compile(r"[^.!?？؟。\n]*[?？؟]")
+
+
+def answer_invites_reply(text: str) -> str | None:
+    """What in a direct answer makes the next message a reply to it, or None.
+
+    A reply to a question the answer asked, or to an action it offered, is
+    the agent's: the router could only act it out, and a typed "yes" would
+    read as an approval (ENG-3896). The answer asks something when it is a
+    long answer with a question (`asks_user_question`; a short greeting's
+    "How can I help?" asks nothing to act on), offers an action when one of
+    its questions names a change or an approval ("Want me to build a
+    chart?"), and imitates an approval card or claims finished work as
+    `imitates_approval` reads it.
+    """
+    question = asks_user_question(text)
+    if question is not None:
+        return question
+    for sentence in _SENTENCE_RE.findall(_NOT_PROSE_RE.sub(" ", text or "")):
+        offered = _CHANGE_OR_APPROVAL_RE.search(sentence)
+        if offered is not None:
+            return " ".join(offered.group(0).lower().split())
+    return imitates_approval(text or "")
+
+
+# A reply this short to an answer that asked anything answers that question
+# ("sí", "both", "the second one"), in any language.
+_SHORT_REPLY_WORDS = 3
+
+
+def replies_to_router_answer(answer: str, reply: str) -> str | None:
+    """Why the latest message is a reply to the direct answer before it, or
+    None: the answer invites one (`answer_invites_reply`), it offered
+    something (`offers_action`, with or without a question mark) and the
+    message is at most six words, or it asked anything at all and the message
+    is a few words, an answer to that question in whatever language."""
+    invited = answer_invites_reply(answer)
+    if invited is not None:
+        return invited
+    offered = offers_action(answer)
+    if offered is not None and len((reply or "").split()) <= _OFFER_REPLY_WORDS:
+        return offered
+    question = _QUESTION_RE.search(_NOT_PROSE_RE.sub(" ", answer or ""))
+    if question is not None and len((reply or "").split()) <= _SHORT_REPLY_WORDS:
+        return question.group(0)
+    return None
 
 
 def _latest_text(history: list[dict], role: str) -> str:
@@ -501,6 +627,9 @@ def answer_rejection(
 
     The evidence is a slice of the model's answer for the last two, which no
     scrubber has seen, so callers log only the reason.
+
+    The gate also delegates a long answer that asks the user a question
+    (`asks_user_question`); the direct answer does not, see `_gate`.
     """
     if names_gate_tool(answer) is not None:
         return _RejectedAnswer("router_answer_named_gate_tool", "gate tool")
@@ -526,7 +655,8 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     denying that our own product can be identified or exists (ENG-2423): also
     delegations, but raised rather than returned as None so the decision can
     carry its own reason instead of reporting that the model declined, which it
-    did not. An answer naming the gate's own tool raises it the same way.
+    did not. An answer naming the gate's own tool, or a long one asking the
+    user a question, raises it the same way.
 
     Streaming is what makes the budget meetable: the delegate decision is the
     first event, so the ~100% delegate path pays only
@@ -594,6 +724,12 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     if not answer:
         return None
     rejection = answer_rejection(answer)
+    # The question check is the gate's own, not in `answer_rejection`: the
+    # direct answer on the user's own model checks a 300-character opening,
+    # and a question there can be fine.
+    question = asks_user_question(answer) if rejection is None else None
+    if question is not None:
+        rejection = _RejectedAnswer("router_answer_asked_question", question)
     if rejection is not None:
         logger.info("[gate] discarding a direct answer; delegating", extra={"reason": rejection.reason})
         raise rejection
@@ -637,6 +773,8 @@ class RouteDecision:
     # Whether Jev expects the direct answer to need a web search; sets how
     # long the answer may take to start (`direct_answer.start_answer`).
     needs_search: bool = True
+    # The model the provider says wrote a direct answer, for a router's label (ENG-5543).
+    served_model: str | None = None
 
 
 def _condense_content(content) -> str | None:
@@ -647,7 +785,8 @@ def _condense_content(content) -> str | None:
     Dropping the row instead (the previous behavior) hid that work happened at
     all, and a follow-up to a tool-derived answer is the case most likely to
     need tools again — so the gate must see the marker even though it never
-    needs the payload.
+    needs the payload. The one exception is a web search the server saved
+    with a turn (`fast_search.tool_rows`), whose results are shown.
     """
     if isinstance(content, str):
         return content
@@ -660,10 +799,15 @@ def _condense_content(content) -> str | None:
         btype = block.get("type")
         if btype in {"text", "input_text"}:
             parts.append(str(block.get("text", "")))
+        elif fast_search.is_search_call(block):
+            # A search the server made for the turn (fast_search.tool_rows):
+            # its results are short and public, so they are shown, not
+            # omitted. A follow-up about them is one the fast path can answer.
+            parts.append(f"[searched the web for: {(block.get('input') or {}).get('query', '')}]")
         elif btype == "tool_use":
             parts.append(f"[ran tool: {block.get('name', '?')}]")
         elif btype == "tool_result":
-            parts.append("[tool output omitted]")
+            parts.append(fast_search.saved_results(block) or "[tool output omitted]")
         elif btype == "image":
             parts.append("[image]")
     return "\n".join(p for p in parts if p)
@@ -713,6 +857,54 @@ def jev_history(history: list[dict]) -> list[dict]:
         history, max_messages=ANSWER_HISTORY_MESSAGES, max_chars=ANSWER_MESSAGE_CHARS,
         max_total_chars=JEV_HISTORY_CHARS,
     )
+
+
+def fit_jev_history(messages: list[dict], *, reserve: int) -> list[dict]:
+    """`messages` (a `jev_history` view) with its oldest messages dropped
+    until they and `reserve` more characters (the turn's context note) fit
+    `JEV_HISTORY_CHARS`. Never the latest message, and still starting on a
+    user message, as `_text_history` leaves it."""
+    result = list(messages)
+    while len(result) > 1 and sum(len(m["content"]) for m in result) + reserve > JEV_HISTORY_CHARS:
+        result.pop(0)
+    while len(result) > 1 and result[0]["role"] != "user":
+        result.pop(0)
+    return result
+
+
+# What Jev reads about the turn's surroundings (`context_note`): names only,
+# never contents. Bounded so the note never crowds out the conversation.
+CONTEXT_FILES = 30
+_CONTEXT_NAME_CHARS = 120
+_CONTEXT_CONNECTORS = 30
+_CONTEXT_INSTRUCTIONS_CHARS = 200
+
+
+def context_note(
+    *, connectors: list[str], project_files: list[str], attached_files: list[str], instructions: str,
+) -> str:
+    """The turn's context as Jev reads it: the connected connectors, the
+    project's files and the files attached earlier, by name, and the first
+    line of the project's instructions. Empty when there is none of these.
+
+    Jev decides from it whether the latest message is about any of them,
+    instead of every turn in a project with files going to the agent."""
+    def names(values: list[str], limit: int) -> str:
+        kept = [" ".join(v.split())[:_CONTEXT_NAME_CHARS] for v in values[:limit] if v and v.strip()]
+        more = len(values) - limit
+        return ", ".join(kept) + (f" (and {more} more)" if more > 0 else "")
+
+    lines = []
+    if connectors:
+        lines.append("Connected connectors: " + names(connectors, _CONTEXT_CONNECTORS))
+    if project_files:
+        lines.append("Files in the current project: " + names(project_files, CONTEXT_FILES))
+    if attached_files:
+        lines.append("Files attached earlier in this conversation: " + names(attached_files, CONTEXT_FILES))
+    line = " ".join((instructions or "").split())[:_CONTEXT_INSTRUCTIONS_CHARS]
+    if line:
+        lines.append("Project instructions begin: " + line)
+    return "\n".join(lines)
 
 
 # How many of a running turn's last steps Jev reads when it decides where a
@@ -787,10 +979,11 @@ def ineligible_reason(
     *,
     has_non_text_input: bool,
     has_attachments: bool,
-    has_disabled_connections: bool,
+    has_disabled_connections: bool = False,
     is_comparison_side: bool = False,
     is_pinned_schedule: bool = False,
     has_doc: bool = False,
+    is_computer: bool = False,
 ) -> str | None:
     """Return a deterministic delegation reason for unsupported turn shapes.
 
@@ -803,6 +996,18 @@ def ineligible_reason(
     which only the agent's doc tools can read and write; a direct reply would
     put the rewrite in the chat and leave the doc as it was. A doc that is
     merely open does not count: the gate decides, told by DOC_OPEN_MARKER.
+
+    `is_computer`: the floating widget asked for the computer (ENG-5748).
+    Only the agent has the `computer` tool, so a direct answer could only
+    say it can't act.
+
+    `has_disabled_connections`: the person turned connections off for the
+    conversation (``disabled_connections``) and no decision model decides
+    the turn (the LLM gate, own keys without MindsHub): such turns go to the
+    agent, as they always have there. Where a decision model decides, the
+    callers pass False: turned-off connections only take tools away from the
+    agent, the direct path uses none, and what is connected reaches the
+    decision model as names (`context_note`).
     """
     if is_comparison_side:
         return "comparison_side"
@@ -816,6 +1021,8 @@ def ineligible_reason(
         return "connection_context_present"
     if has_doc:
         return "doc_context_present"
+    if is_computer:
+        return "computer_control"
     return None
 
 
@@ -875,12 +1082,12 @@ async def decide_route(
     history: list[dict],
     has_non_text_input: bool,
     has_attachments: bool,
-    has_disabled_connections: bool,
+    has_disabled_connections: bool = False,
     after_router_answer: bool = False,
-    has_files: bool = False,
     binding: RouterBinding | None = None,
     binding_factory: Callable[[], RouterBinding | None] | None = None,
     jev: Callable[[list[dict]], Awaitable[JevRoute]] | None = None,
+    jev_may_fall_back: Callable[[], Awaitable[bool]] | None = None,
     ui_locale: str | None = None,
 ) -> RouteDecision:
     """Choose a direct answer or safe delegation.
@@ -893,18 +1100,23 @@ async def decide_route(
 
     `after_router_answer` says the assistant message before the latest prompt
     is a direct answer (saved under ``DIRECT_HARNESS``), which the history's
-    rows don't carry. Such a turn always goes to the agent: whatever the reply
-    says, in any language, the router could only act out what its own answer
-    asked, and a typed "yes" would then read as an approval.
+    rows don't carry. With Jev, such a turn goes to the agent when that
+    answer asked the user something or offered an action, or asked anything
+    and the message is a short reply to it (`replies_to_router_answer`): the router could only act out what its own
+    answer asked, and a typed "yes" would then read as an approval. Any other
+    follow-up is Jev's to route, so a conversation that started direct can
+    stay direct. The LLM gate answers in the same call that decides, so after
+    a direct answer every turn still goes to the agent there.
 
-    `has_files` says the conversation has files only the agent reads: an
-    attachment on any turn, or the project's own. When Jev routes such a turn
-    direct but expects a web search, it goes to the agent, which reads the
-    files first: the web would answer a question the files may hold.
+    The project's files and the connected connectors no longer send a turn to
+    the agent by being there: Jev reads their names (`context_note`, given by
+    the `jev` callable) and decides whether the message is about them.
 
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
     request's lazy `binding_factory`. Resolve only after the eligibility checks.
+    `jev_may_fall_back`, asked only when Jev fails, says whether the LLM gate
+    may decide instead (None: it may).
     Gate/provider failures intentionally fail open to Anton.  This boundary must
     never make a chat turn unavailable because the optional fast path is down.
     A database pool that freed no connection in time is not a gate failure: it
@@ -914,7 +1126,8 @@ async def decide_route(
     reason = ineligible_reason(
         has_non_text_input=has_non_text_input,
         has_attachments=has_attachments,
-        has_disabled_connections=has_disabled_connections,
+        # Only without a decision model: Jev reads the connections as names.
+        has_disabled_connections=has_disabled_connections and jev is None,
     )
     if reason:
         return RouteDecision(route=DELEGATED_AGENTIC, reason=reason)
@@ -929,7 +1142,9 @@ async def decide_route(
     if jev is None and prior_turn_ran_tools(history):
         return RouteDecision(route=DELEGATED_AGENTIC, reason="prior_turn_ran_tools")
 
-    if after_router_answer:
+    if after_router_answer and (jev is None or replies_to_router_answer(
+        _latest_text(history, "assistant"), _latest_text(history, "user"),
+    ) is not None):
         return RouteDecision(route=DELEGATED_AGENTIC, reason="follow_up_to_router_answer")
 
     if names_change_or_approval(_latest_text(history, "user")) is not None:
@@ -942,11 +1157,6 @@ async def decide_route(
     if jev is not None:
         result = await jev(jev_history(history))
         if not result.error:
-            if result.direct and result.needs_search and has_files:
-                return RouteDecision(
-                    route=DELEGATED_AGENTIC, reason="files_present", provider="jev",
-                    model=result.model or None, p_direct=result.p_direct,
-                )
             return RouteDecision(
                 route=DIRECT_CONTEXT if result.direct else DELEGATED_AGENTIC,
                 reason="jev_direct" if result.direct else "jev_needs_agent",
@@ -955,9 +1165,11 @@ async def decide_route(
                 p_direct=result.p_direct,
                 needs_search=result.needs_search,
             )
-        if not result.falls_back_to_llm_gate:
-            # Jev ran out the gate's time: asking the LLM gate now would only
-            # make the agent start later.
+        if not result.falls_back_to_llm_gate or (
+            jev_may_fall_back is not None and not await jev_may_fall_back()
+        ):
+            # Jev ran out the gate's time, or the LLM gate would run on a model
+            # ZDR refuses: the turn goes straight to the agent.
             return RouteDecision(
                 route=DELEGATED_AGENTIC, reason=f"jev_{result.error}", provider="jev",
                 model=result.model or None, fallback=True,

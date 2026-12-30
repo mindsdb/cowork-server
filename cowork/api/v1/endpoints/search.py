@@ -15,6 +15,7 @@ from cowork.services.artifact_roots import (
     desktop_adopted_rows,
     folders_can_be_adopted,
 )
+from cowork.services.artifact_metadata import is_widget
 from cowork.services.artifact_roots import artifacts_sources_for_scan as _sources_for_scan
 from cowork.services.artifacts import list_artifacts as _list_artifacts
 from cowork.services.conversations import ConversationService
@@ -143,6 +144,9 @@ def _search_rows(session: ScopedSession, query: str) -> _RowMatches:
 def _artifact_rows(artifacts: list[ArtifactCard], query: str) -> list[SearchHit]:
     results: list[SearchHit] = []
     for artifact in artifacts:
+        if is_widget(artifact.display):
+            # A widget lives in its chat, not on the Artifacts page this opens.
+            continue
         text = " ".join([artifact.title, artifact.description, artifact.path, artifact.kind])
         score = _score(text, query)
         if score:

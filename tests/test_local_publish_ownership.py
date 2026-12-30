@@ -108,6 +108,28 @@ def _delete(publisher, page, scope, route):
         )
 
 
+@pytest.mark.parametrize("route", ["slug", "path"])
+def test_only_the_owner_deletes_an_artifact_with_a_nested_page(publisher, route):
+    root_page = publisher.page()
+    page = root_page.parent / "dist" / "index.html"
+    page.parent.mkdir()
+    root_page.rename(page)
+    (root_page.parent / "metadata.json").write_text(
+        json.dumps({"id": str(uuid4()), "type": "html", "primary": "dist/index.html"})
+    )
+    publisher.send(page)
+    (identifier,) = publisher.pages
+
+    with pytest.raises(publish.PublishOwnedByOtherUser):
+        _delete(publisher, root_page, BOB, route)
+    assert publisher.deletes == []
+    assert page.is_file()
+
+    _delete(publisher, root_page, ALICE, route)
+    assert publisher.deletes == [identifier]
+    assert not root_page.parent.exists()
+
+
 @pytest.mark.parametrize("operation", ["publish", "delete"])
 def test_another_tester_cannot_mutate_the_original_page(publisher, operation):
     page = publisher.page()
@@ -699,6 +721,11 @@ def test_a_failed_rekey_is_logged_and_never_raises(publisher, monkeypatch, caplo
         raise OperationalError("SELECT", {}, RuntimeError("unavailable"))
 
     monkeypatch.setattr(ownership, "get_engine", unavailable)
+    # The filter the server's handlers carry, on the capture handler itself:
+    # which handlers the root logger has depends on the tests run before.
+    from cowork.common.logger import DatabaseErrorFilter
+
+    caplog.handler.addFilter(DatabaseErrorFilter())
     with caplog.at_level(logging.WARNING, logger=ownership.logger.name):
         ownership.rekey_published_page_paths(page.parent, moved)
     # The database-error filter names the call site in place of the message.

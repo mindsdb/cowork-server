@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Annotated, Any, AsyncIterator, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -43,6 +43,7 @@ from cowork.harnesses.anton_harness.figure_sources import (
     is_evidence_tool,
     mark_repeated_figures,
     ran_cell,
+    shown_text,
 )
 from cowork.schemas.figure_sources import EarlierAnswer, FigureOrigin
 from cowork.schemas.responses import (
@@ -56,6 +57,9 @@ from cowork.schemas.responses import (
 from cowork.schemas.artifact_card import ArtifactCard
 from cowork.streaming.addons import TurnAddon
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, model_wait_sse
+
+if TYPE_CHECKING:
+    from cowork.harnesses.anton_harness.web_sources import TurnSources
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +199,8 @@ class StreamedResult:
     action: str
     tool_input: str
     content: str
+    # What the call showed the user with print_to_user().
+    shown: str = ""
 
     def step(self) -> TurnStep:
         """The result as a step the figure matcher reads."""
@@ -204,6 +210,7 @@ class StreamedResult:
             action=self.action,
             tool_input=ToolInput.from_text(text=self.tool_input),
             content=self.content,
+            shown=self.shown,
         )
 
 
@@ -392,13 +399,11 @@ _APPENDED_CONTEXT = re.compile(r"^\[[^\n]*Anton-only context[^\n]*\]$", re.MULTI
 
 # anton hands the model a cell's result in labeled parts (format_cell_result):
 # what the cell printed under [output], then [logs], [stderr] and [error].
+# [shown to user] is a note to the model with an excerpt of what
+# print_to_user() showed, not what the cell printed.
 # anton's session appends [artifact lint] after a cell that changed an
 # artifact, and [live app] after a cell that relaunched a running live app.
-_CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|error|artifact lint|live app)\]\n", re.MULTILINE)
-# The note format_cell_result puts after printed output it cut short, with
-# the line breaks before the next part.
-# Newer anton follows it with a sentence on how to read files whole.
-_TRUNCATION_NOTE = re.compile(r"\n\n\.\.\. \(truncated, \d+ chars total\)[^\n]*\n*\Z")
+_CELL_RESULT_PART = re.compile(r"^\[(?:output|logs|stderr|shown to user|error|artifact lint|live app)\]\n", re.MULTILINE)
 
 
 class _HistoryRow(BaseModel):
@@ -738,18 +743,20 @@ def _replayed_cell(result: str, *, arguments: _CellArguments) -> CellResult:
     """A cell's result as history rows hold it: its code and description
     from the call's arguments, and what it printed, the [output] part,
     without the logs, stderr, error, artifact lint and live-app lines the
-    model saw beside it, or the note on how long output cut short was."""
+    model saw beside it."""
     stdout = ""
     if result.startswith("[output]\n"):
         printed = result[len("[output]\n"):]
         next_part = _CELL_RESULT_PART.search(printed)
-        stdout = _TRUNCATION_NOTE.sub("", printed[:next_part.start()] if next_part else printed)
+        stdout = printed[:next_part.start()] if next_part else printed
     return CellResult(code=arguments.code, stdout=stdout, description=arguments.one_line_description)
 
 
 # anton's image tool. Its result names the file it wrote by path, never by its
 # bytes.
 GENERATE_IMAGE_TOOL = "generate_image"
+# The name anton gives the message of the scratchpad's print_to_user().
+PRINT_TO_USER = "print_to_user"
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 # Well past the per-turn image cap, so a result is never cut short by this.
 _MAX_IMAGES_PER_RESULT = 16
@@ -779,6 +786,26 @@ def _named_files(value: Any, *, depth: int = 0) -> list[tuple[str, ...]]:
     return found
 
 
+def _image_project_path(literal: str, files: AgentFiles) -> str | None:
+    """The project path the UI fetches an image by. An image a turn wrote
+    into the conversation's staging folder is named by its staged copy while
+    that exists, since the shared copy exists only once the turn end adopts
+    it; the saved event then names where the adoption moved it
+    (artifact_adopt.AdoptOutcome.moved_folders). Without the staged copy it
+    is named by its path in the project's artifacts folder."""
+    project_path = files.adopted_path(literal)
+    if project_path is None:
+        named = files.reported_file(literal)
+        if named is None or named.path is None or files.in_staging(named.path):
+            return None
+        return named.path
+    staged = files.named_file(literal)
+    if staged is not None and staged.path is not None:
+        return staged.path
+    shared = files.reported_file(project_path)
+    return project_path if shared is not None and shared.path is not None else None
+
+
 def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
     """The images a ``generate_image`` result names, as project files the UI
     can fetch (``GET /projects/{name}/files-raw/{path}``): ``[{"path": ...}]``.
@@ -801,11 +828,11 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
         for literal in names:
             if not literal.lower().endswith(_IMAGE_SUFFIXES):
                 continue
-            named = files.reported_file(literal)
-            if named is None or named.path is None:
+            path = _image_project_path(literal, files)
+            if path is None:
                 continue
-            if {"path": named.path} not in images:
-                images.append({"path": named.path})
+            if {"path": path} not in images:
+                images.append({"path": path})
             break
         if len(images) >= _MAX_IMAGES_PER_RESULT:
             break
@@ -818,6 +845,8 @@ async def format_responses_stream(
     event_sink: Optional[Callable[[str, dict], None]] = None,
     *,
     form_blocks: bool = False,
+    routers: frozenset[str] = frozenset(),
+    web_sources: "TurnSources | None" = None,
 ) -> AsyncIterator[str]:
     """Yield Responses-API SSE strings derived from ChatSession events.
 
@@ -832,6 +861,12 @@ async def format_responses_stream(
     left out is added to the end of the answer as one more text delta, so the
     side panel opens it and the saved answer keeps it. A channel or a
     non-streaming caller leaves it off: it has no side panel.
+
+    `routers` are the router ids (`auto`) whose replies get a served-model label.
+
+    `web_sources` numbers the agent's own search results across the turn
+    (`web_sources.TurnSources`), for a client that shows them; without it
+    they are dropped.
     """
     from anton.core.llm.provider import (
         StreamAskUser,
@@ -839,6 +874,7 @@ async def format_responses_stream(
         StreamBrowserSession,
         StreamComplete,
         StreamContextCompacted,
+        StreamReasoningDelta,
         StreamTaskProgress,
         StreamTextDelta,
         StreamToolResult,
@@ -848,26 +884,19 @@ async def format_responses_stream(
         StreamTurnEnded,
     )
 
-    # StreamReasoningDelta arrived with the reasoning-subtype channel
-    # (ENG-1109). It predates the anton.core.artifacts.internal_files
-    # constants the server imports at startup, so every anton this server can
-    # start with has it, and the fallback below serves only an anton too old
-    # to start this server. The import is guarded because THIS formatter runs
-    # on every single turn: an ImportError here reaches the responses route,
-    # which can only redact it to a generic "An unexpected error occurred",
-    # breaking all chat (ENG-1167). An anton without the class never emits
-    # reasoning deltas, so a sentinel class no event can be an instance of
-    # leaves the branch below dead and the turn degrades instead of failing.
-    try:
-        from anton.core.llm.provider import StreamReasoningDelta
-    except ImportError:
-        class StreamReasoningDelta:  # type: ignore[no-redef]
-            """Placeholder for pre-ENG-1109 anton; never instantiated."""
+    from cowork.harnesses.anton_harness.served_models import (
+        SERVED_MODEL_EVENTS,
+        served_models_event,
+        served_models_payload,
+    )
+    from cowork.harnesses.anton_harness.web_sources import WEB_SOURCE_EVENTS
 
     resp_id = f"resp-{uuid.uuid4().hex[:12]}"
     msg_id = f"msg-{uuid.uuid4().hex[:12]}"
     seq = 0
     last_progress = 0.0
+    # Which model answered, for a router's reply label (ENG-5543).
+    served_models: dict | None = None
     collected_text: list[str] = []
     # Round-boundary paragraphing (ENG-887): armed when an LLM round
     # completes, consumed by the next text delta. `text_tail` keeps the
@@ -919,6 +948,9 @@ async def format_responses_stream(
 
     tool_json_parts: dict[str, list[str]] = {}
     tool_names: dict[str, str] = {}
+    # Every step this turn started, by tool_use_id: an agent search's sources
+    # attach to one of these, or to the step running when they arrive.
+    step_ids: set[str] = set()
     # Tool-use ids that have emitted at least one tool_progress phase —
     # only these get closed via thought.tool_call.end when their tool_done
     # arrives. Every other generic tool keeps falling through to the plain
@@ -928,6 +960,8 @@ async def format_responses_stream(
     # answer's figures came from once the answer is final.
     tool_inputs: dict[str, str] = {}
     turn_results: list[StreamedResult] = []
+    # What each cell showed the user with print_to_user(), by tool_use_id.
+    shown_texts: dict[str, list[str]] = {}
     turn_context = TurnContext(question="")
     user_answers: list[str] = []
     tool_rows: Sequence[object] = ()
@@ -1008,6 +1042,7 @@ async def format_responses_stream(
 
         elif isinstance(event, StreamToolUseStart):
             answer_from = len(collected_text)
+            step_ids.add(event.id)
             tool_names[event.id] = event.name
             tool_json_parts[event.id] = []
             if is_evidence_tool(name=event.name):
@@ -1081,6 +1116,8 @@ async def format_responses_stream(
             # scratchpad schema allows it.
             and getattr(event, "name", "") != "scratchpad"
         ):
+            if getattr(event, "name", "") == PRINT_TO_USER and getattr(event, "id", None):
+                shown_texts.setdefault(event.id, []).append(shown_text(event.content))
             # A tool's message to the user (generate_artifact's brief when the
             # agent acts first). Its own role rather than the scratchpad
             # result's: a client that predates it ignores it instead of
@@ -1339,6 +1376,14 @@ async def format_responses_stream(
                 "content": event.message,
             })
 
+        elif isinstance(event, WEB_SOURCE_EVENTS):
+            # What one of the agent's searches found, for the step that made
+            # it (ENG-6076). Only for a client that shows sources.
+            payload = web_sources.update_event(event, step_ids=step_ids) if web_sources is not None else None
+            if payload is not None:
+                seq += 1
+                yield _event("response.web_sources", {**payload, "sequence_number": seq})
+
         elif isinstance(event, StreamBrowserSession):
             # The agent opened the person's browser session: the app shows the
             # browser beside the chat. Persisted like every event, so a reload
@@ -1366,6 +1411,9 @@ async def format_responses_stream(
                 "sequence_number": seq,
                 "question_id": event.id,
                 "prompt": request.prompt,
+                # An approval card's change in one line, which a scheduled
+                # run's record names when nobody approved it.
+                **({"summary": request.summary} if getattr(request, "summary", "") else {}),
                 "select": request.select,
                 "allow_custom": request.allow_custom,
                 "timeout_s": request.timeout_s,
@@ -1470,6 +1518,9 @@ async def format_responses_stream(
         elif isinstance(event, StreamTurnEnded):
             ended_by = event.ended_by
 
+        elif isinstance(event, SERVED_MODEL_EVENTS):
+            served_models = served_models_payload(tuple(event.calls), routers)
+
     # Models that rank the system prompt's "summarize tool output" above the
     # tool's "paste this block" leave the form out of their answer.
     form = requested_form(tool_rows) if form_blocks and not failure_reply else None
@@ -1486,6 +1537,12 @@ async def format_responses_stream(
             "delta": added,
         })
 
+    if served_models is not None:
+        seq += 1
+        yield _event("response.served_models", served_models_event(
+            served_models, sequence_number=seq, item_id=msg_id,
+        ))
+
     full_text = "".join(collected_text)
     # A turn the user stops, or one that fails or stalls, never reaches this
     # line, so its partial answer carries no figure sources. A turn that
@@ -1495,7 +1552,9 @@ async def format_responses_stream(
         answer=full_text,
         question=turn_context.question,
         answers=tuple(user_answers),
-        steps=tuple(turn_results),
+        steps=tuple(
+            replace(result, shown="\n".join(shown_texts.get(result.tool_use_id, ()))) for result in turn_results
+        ),
         tool_rows=tool_rows,
         history=turn_context.history,
         files=turn_context.files,

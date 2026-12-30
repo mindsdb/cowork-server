@@ -8,6 +8,8 @@ database unit of its own, under the turn's scope.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from sqlmodel import Session
 
 from cowork.common.settings.app_settings import get_app_settings
@@ -56,8 +58,8 @@ async def test_context_lists_attached_file_paths(tmp_path):
         for name, path in files.items():
             assert path in ctx
             assert name in ctx
-        # And it must tell the agent these live outside the project dir.
-        assert "OUTSIDE the project" in ctx
+        # And it must tell the agent how to put one into an artifact (ENG-5493).
+        assert "generate_artifact's `attachments`" in ctx
 
 
 async def test_context_skips_files_missing_from_disk(tmp_path):
@@ -194,3 +196,111 @@ async def test_context_skips_one_corrupt_row_keeps_others(tmp_path, monkeypatch)
 
     assert "good.md" in ctx   # surviving file still listed
     assert "bad.md" not in ctx  # corrupt row skipped, not fatal
+
+
+# ENG-5493: an uploaded screenshot must reach generate_artifact. The stored
+# upload sits in the files store, outside the project; where the store is
+# partitioned (`<root>/<partition>/files/<uuid>/<name>`) anton refuses that
+# path as outside the workspace, so every attempt came back "attachments:
+# skipped". The turn now copies each upload into the project and hands the
+# agent the copy, which anton takes.
+async def test_a_turn_copies_uploads_into_its_project_and_lists_the_copy(tmp_path):
+    from uuid import uuid4
+
+    from anton.core.tools.generate_artifact.attachments import resolve_attachments
+
+    from cowork.harnesses.anton_harness.harness import _read_attachments
+    from cowork.services.files import _files_root, staged_attachment_path
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    stored_dir = _files_root(LOCAL_SCOPE) / str(uuid4())
+    stored_dir.mkdir(parents=True)
+    stored = stored_dir / "screenshot.png"
+    stored.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    with _session() as session:
+        conv = _make_conversation(session, "eng-5493-copy")
+        row = File(
+            filename="screenshot.png", content_type="image/png", size=stored.stat().st_size,
+            purpose=attachment_purpose(str(conv.id)), path=str(stored),
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+
+        rows = await _read_attachments(conv, scope=LOCAL_SCOPE, project_path=str(project_dir))
+
+    assert rows is not None and len(rows) == 1
+    copy = staged_attachment_path(project_dir, conv.id, row.id, "screenshot.png")
+    assert copy is not None and copy.is_file()
+    assert rows[0].staged == str(copy)
+    assert rows[0].usable_path == str(copy)
+    # The copy is what anton's page builder takes, with no sandbox policy.
+    kept, dropped = resolve_attachments([rows[0].usable_path], workspace=project_dir)
+    assert [a.name for a in kept] == ["screenshot.png"] and dropped == []
+
+
+def test_anton_refuses_a_partitioned_upload_path_which_is_why_the_copy_is_used(tmp_path):
+    from anton.core.tools.generate_artifact.attachments import resolve_attachments
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    upload = tmp_path / ".cowork" / "org-1" / "files" / "abc" / "screenshot.png"
+    upload.parent.mkdir(parents=True)
+    upload.write_bytes(b"\x89PNG\r\n\x1a\n")
+    kept, dropped = resolve_attachments([str(upload)], workspace=project_dir)
+    assert kept == [] and "outside the workspace" in dropped[0]
+
+
+# ENG-5493: pasted screenshots all arrive as `image.png`, and anton's page
+# builder copies each next to the page by name and embeds it under a size
+# budget a retina screenshot can pass alone ("NOT available"). Each image gets
+# a uniquely named, web-sized copy, and that is the path the agent is given.
+async def test_images_get_unique_web_sized_copies(tmp_path):
+    import io
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from PIL import Image
+
+    from anton.core.tools.generate_artifact.attachments import resolve_attachments
+
+    from cowork.harnesses.anton_harness.harness import _read_attachments
+    from cowork.services.files import WEB_IMAGE_MAX_SIDE, _files_root
+
+    def png(width, height, color):
+        buf = io.BytesIO()
+        Image.new("RGB", (width, height), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    big = png(3000, 2000, (10, 120, 200))
+    small = png(400, 300, (200, 10, 10))
+    with _session() as session:
+        conv = _make_conversation(session, "eng-5493-web")
+        for data in (big, small):
+            stored = _files_root(LOCAL_SCOPE) / str(uuid4()) / "image.png"
+            stored.parent.mkdir(parents=True)
+            stored.write_bytes(data)
+            session.add(File(
+                filename="image.png", content_type="image/png", size=len(data),
+                purpose=attachment_purpose(str(conv.id)), path=str(stored),
+            ))
+        session.commit()
+        conv_ref = SimpleNamespace(id=conv.id, org_id=conv.org_id)
+    rows = await _read_attachments(conv_ref, scope=LOCAL_SCOPE, project_path=str(project_dir))
+
+    assert rows is not None and len(rows) == 2
+    paths = [Path(r.usable_path) for r in rows]
+    assert all("attachments-web" in p.parts for p in paths)
+    assert len({p.name for p in paths}) == 2, "two image.png uploads must not share a name"
+    by_kind = {p.suffix: p for p in paths}
+    with Image.open(by_kind[".webp"]) as im:
+        assert max(im.size) == WEB_IMAGE_MAX_SIDE
+    assert by_kind[".png"].read_bytes() == small
+    kept, dropped = resolve_attachments([str(p) for p in paths], workspace=project_dir)
+    assert len(kept) == 2 and dropped == []
+    # A second turn reuses the copies.
+    again = await _read_attachments(conv_ref, scope=LOCAL_SCOPE, project_path=str(project_dir))
+    assert [r.usable_path for r in again] == [r.usable_path for r in rows]

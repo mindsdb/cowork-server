@@ -16,7 +16,8 @@ root, or could not read a folder's time there
 (task_objects.record_new_artifacts), the self-heal's full listing of that
 root (artifact_autopublish._record_listed_locations), which the heal sweep
 also runs for every project with a recent message (artifact_heal_sweep), a
-task's move into a project (TaskObjectService._relocate_artifacts), the
+task's move into a project (TaskObjectService._relocate_artifacts), a new
+doc, a person's or the agent's (docs.listing.record_new_doc), the
 project files PUT that writes into an artifact folder of a project's shared
 root or of the caller's own conversation workspace
 (project_files._write_project_file), a comparison side continued into a

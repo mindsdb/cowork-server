@@ -20,8 +20,6 @@ async def test_an_unreadable_vault_falls_back_to_shape_scrubbing(monkeypatch, ca
         raise MissingTenantScopeError("no org in scope")
 
     monkeypatch.setattr(vault_secrets_mod, "vault_for_scope", missing_scope)
-    # The migration tests' fileConfig disables every logger created before it.
-    monkeypatch.setattr(vault_secrets_mod.logger, "disabled", False)
 
     with caplog.at_level(logging.WARNING, logger=vault_secrets_mod.__name__):
         await register_vault_secrets(None)
@@ -120,7 +118,7 @@ async def test_a_web_turn_answers_503_when_the_file_store_is_too_busy_to_registe
 
     monkeypatch.setattr(responses_mod.ResponsesHandler, "_route_request", route_request)
     transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         async with holding(db_session.settings.storage.efs_slots, LOCAL_SCOPE):
             response = await client.post("/api/v1/responses/", json={"input": "hi", "stream": True})
 
@@ -182,7 +180,7 @@ async def test_a_web_turn_answers_409_naming_a_sealed_record_that_wont_open(monk
 
     monkeypatch.setattr(responses_mod.ResponsesHandler, "_route_request", route_request)
     transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         response = await client.post("/api/v1/responses/", json={"input": "hi", "stream": True})
 
     assert response.status_code == 409, response.text
