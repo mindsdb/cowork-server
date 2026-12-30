@@ -7,7 +7,7 @@ import mimetypes
 import os
 import stat
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
@@ -37,6 +37,7 @@ from cowork.api.v1.artifact_scope import (
     ResolvedArtifact,
     review_artifact_and_read,
     review_artifact_for_request,
+    shared_with_caller,
 )
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.app_settings import default_draft_env_label, get_app_settings
@@ -76,9 +77,11 @@ from cowork.schemas.artifact_access import (
 )
 from cowork.schemas.base import CamelResponse
 from cowork.services.sharing_contract import (
+    EMAIL_PRINCIPAL_PREFIX,
     ORG_PRINCIPAL,
     AudienceField,
     SharedKind,
+    ShareRole,
     audience_principals,
     checked_roles,
     team_principal,
@@ -1154,14 +1157,19 @@ async def artifact_review_entry(
         artifact_id,
         read=lambda found: _current_revision(found.folder, found.metadata, artifact_id),
     )
+    capabilities = await run_db(
+        lambda unit: artifact_capabilities(
+            unit, artifact.source, artifact.folder.name, display=artifact.metadata.display
+        ),
+        scope=scope,
+    )
+    if scope.org_mode and not capabilities["canEdit"]:
+        # MindsHub takes a comment only from people the artifact's rule names.
+        shared = await shared_with_caller(scope, artifact, artifact_id=artifact_id)
+        capabilities = {**capabilities, "canComment": shared}
     capabilities = await _current_capabilities(
         scope,
-        await run_db(
-            lambda unit: artifact_capabilities(
-                unit, artifact.source, artifact.folder.name, display=artifact.metadata.display
-            ),
-            scope=scope,
-        ),
+        capabilities,
         source_path=(current_revision or {}).get("path"),
         org_bearer=caller_bearer(request),
     )
@@ -1231,6 +1239,7 @@ class _AccessSaveRoute(APIRoute):
 
 
 OWN_EMAIL_REFUSAL = "Your own email address can't be added: you can always open your own artifact."
+MISPLACED_EDITOR_REFUSAL = "Only a doc can have editors, and only people in your organization can edit it."
 ROLES_UNAVAILABLE_REFUSAL = "Roles are available in organizations only: share with people by email."
 
 
@@ -1541,7 +1550,41 @@ async def artifact_access(
     source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
-    return await _read_access_state(scope, folder, metadata, project_id=source.project_id)
+    state = await _read_access_state(scope, folder, metadata, project_id=source.project_id)
+    return state.model_copy(update={"editor_offered": await _offers_editor(scope, source, folder)})
+
+
+async def _offers_editor(scope: TenantScope, source, folder: Path) -> bool:
+    """Whether the artifact can have editors: a doc that people here edit
+    together, in a project someone else sees."""
+    from cowork.docs import live
+    from cowork.docs.access import project_of
+    from cowork.docs.store import is_doc_folder
+    from cowork.services.project_access import project_audience
+
+    if not scope.org_mode or not source.project_id or not live.available():
+        return False
+    if not await run_efs(partial(is_doc_folder, folder), scope=scope):
+        return False
+
+    def shared(unit) -> bool:
+        project = project_of(unit, source)
+        return project is not None and project_audience(unit, project).mode != "private"
+
+    return await run_db(shared, scope=scope)
+
+
+async def _refuse_misplaced_editors(scope: TenantScope, folder: Path, roles: Mapping[str, str] | None) -> None:
+    """400 for ``editor`` given on anything but a doc, or to an address: such a
+    person can't sign in to this organization's Cowork, where docs are edited."""
+    from cowork.docs.store import is_doc_folder
+
+    editors = [key.strip().lower() for key, role in (roles or {}).items() if role == ShareRole.EDITOR]
+    if editors and (
+        any(key.startswith(EMAIL_PRINCIPAL_PREFIX) for key in editors)
+        or not await run_efs(partial(is_doc_folder, folder), scope=scope)
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=MISPLACED_EDITOR_REFUSAL)
 
 
 async def _read_access_state(
@@ -1752,6 +1795,7 @@ async def save_artifact_access(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="This artifact has no publishable file.",
         )
+    await _refuse_misplaced_editors(scope, folder, access.roles)
     from cowork.services.artifact_audience import share_notify
     from cowork.services.publish import stored_rule_keys, stored_rule_under
 
@@ -2189,10 +2233,10 @@ async def enable_artifact_comments(
 ) -> CommentsAccessResponse:
     """Turn on draft comments for the artifact's owner.
 
-    Owner-only. In org mode this provisions same-org draft review without
-    broadening source-edit access: it mints an auth rule and reopens a private
-    conversation workspace to the organization, which is the owner's call to
-    make. A reviewer's client calls the `review` GET above instead.
+    Owner-only. In org mode this mints the owner's own draft comment rule and
+    marks a private conversation workspace as reviewable. Neither shares the
+    artifact: a co-member still needs its own sharing to include them. A
+    reviewer's client calls the `review` GET above instead.
 
     Local tenancy provisions nothing. Its comment routes keep the threads in the
     artifact's own folder (`LocalArtifactComments`), which finds the artifact
@@ -2211,8 +2255,7 @@ async def enable_artifact_comments(
     source, folder, metadata, capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
-    # In org mode this opens the draft to the organization, and nothing leaves
-    # a model comparison until the user continues with a side.
+    # Nothing leaves a model comparison until the user continues with a side.
     if path_in_comparison_sandbox(folder):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

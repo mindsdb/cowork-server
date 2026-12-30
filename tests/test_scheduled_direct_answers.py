@@ -7,6 +7,7 @@ to the agent.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -16,7 +17,7 @@ from anton.core.llm.provider import LLMResponse, StreamComplete, StreamTextDelta
 from cowork import scheduler
 from cowork.db.scoped import LOCAL_SCOPE, SYSTEM_SCOPE
 from cowork.db.units import run_db
-from cowork.handlers import direct_answer, jev_route
+from cowork.handlers import direct_answer, fast_search, jev_route
 from cowork.handlers.response_routing import (
     DELEGATED_AGENTIC,
     DIRECT_CONTEXT,
@@ -242,6 +243,17 @@ async def test_only_an_unattended_answer_is_told_nobody_can_reply():
         assert ("nobody is there to reply" in gate.provider.calls[0]["system"]) == unattended
 
 
+@pytest.mark.asyncio
+async def test_a_scheduled_run_searches_the_web_for_its_prompt_alone(monkeypatch):
+    monkeypatch.setattr("cowork.handlers.responses.scrub_credentials", lambda text: text.replace("s3cret", "[hidden]"))
+    handler = _scheduled_handler()
+    _on_jev(monkeypatch, handler)
+
+    await _route(handler, "Top AI news today s3cret")
+
+    assert handler._search_text == "Top AI news today [hidden]"
+
+
 async def _run(monkeypatch, *chunks):
     """One scheduled turn through handle(): what it saved, and whether the agent took it."""
     conversation_id = await run_db(
@@ -294,6 +306,42 @@ async def test_a_scheduled_run_whose_answer_ends_on_a_question_goes_to_the_agent
 
     assert delegated
     assert [row[0] for row in rows] == ["user"], "the question is not saved as the run's answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("chunks", "saved"), [
+    ((_LONG, "That is all [1].", _DONE), f"{_LONG}That is all [1]."),
+    ((_LONG, "That is all [1]."), None),
+    ((_LONG, "Want the population too?", _DONE), None),
+])
+@pytest.mark.parametrize("screened", [True, False])
+async def test_a_scheduled_answer_from_web_sources_is_held_to_the_same_checks(monkeypatch, chunks, saved, screened):
+    found = fast_search.WebSearch(query="capital", mode="fast", search_ms=1, results=(
+        fast_search.SearchResult(title="France", url="https://example.com/france", text="Paris is the capital."),
+    ))
+    screening = asyncio.get_running_loop().create_future()
+    screening.set_result(found if screened else None)
+    web = fast_search.WebHandoff(search=found, citations=True, screening=screening)
+    monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda _self, binding: binding)
+    produce = ResponsesHandler._produce_answer
+
+    async def with_web(self, **kwargs):
+        await produce(self, **{**kwargs, "web": web})
+
+    monkeypatch.setattr(ResponsesHandler, "_produce_answer", with_web)
+
+    rows, delegated, binding = await _run(monkeypatch, *chunks)
+
+    assert delegated == (saved is None)
+    assert [content for role, content, _ in rows if role == "assistant" and isinstance(content, str)] == (
+        [] if saved is None else [saved if screened else saved.replace(" [1]", "")]
+    )
+    prompts = [call["system"] for call in binding.provider.calls]
+    assert "https://example.com/france" in prompts[0]
+    assert all("nobody is there to reply" in prompt for prompt in prompts)
+    # Sources that fail their screening: the answer is written again without them.
+    assert len(prompts) == (2 if saved and not screened else 1)
+    assert ("https://example.com/france" in prompts[-1]) == (len(prompts) == 1)
 
 
 @pytest.mark.asyncio
