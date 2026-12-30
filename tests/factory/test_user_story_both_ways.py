@@ -73,7 +73,8 @@ CHANGED: dict[str, Changed] = {
     "coordinator_adds_before_the_draft": Changed(
         "done", "lost", "the signed plan replaces the page, and the base kept the page above it"),
     "coordinator_adds_after_the_draft": Changed(
-        "done", "lost", "the signed plan replaces the page, and the base kept the page above it"),
+        "done", "refused", "the signed plan replaces the page, so the first click shows the change it would replace; the"
+                           " base kept the page above the plan"),
     "ticket_created_edited": Changed(
         "elsewhere", "done", "the user's edit on the card is the story's next version too; at the base only Linear"
                              " got it"),
@@ -102,13 +103,13 @@ WRONG: dict[str, str] = {
         "`SYNC_TOKEN_TTL=600` is refused as credential-shaped text. The agent saves the State once it words the line"
         " without a value after the name.",
     "coordinator_adds_before_the_draft":
-        "The line the user asked the coordinator to add stays only in an older version, and the sign-off's card never"
-        " says so. Only the user's own edits and edits of the file are named.",
+        "The line the user asked the coordinator to add stays only in an older version, which the sign-off's card names.",
     "coordinator_adds_after_the_draft":
-        "The same, when Plan's draft already waited and Plan never saw the line.",
+        "The same, when Plan's draft already waited and Plan never saw the line. The first Sign off is refused, and the"
+        " card then names the version.",
 }
 #: The cases that work after one refusal, with the words it holds.
-SECOND_CALL = {"criterion_quoted_as_it_reads": "criterion_not_found"}
+SECOND_CALL: dict[str, str] = {}
 #: The calls whose refusal is a code alone.
 BARE = {"another_work_items_story": "invalid_argument"}
 

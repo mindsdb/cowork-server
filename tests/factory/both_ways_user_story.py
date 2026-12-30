@@ -588,7 +588,9 @@ Ask the data team before the first run.
     desk.follow("the state", BUILT)
     assert (await desk.save(rewritten)).saved
     await desk.update(build, state=BUILT, checks={"The hourly run is unchanged.": True})
-    return [Want(where="State", text=BUILT), Want(where="criterion", text="The hourly run is unchanged.", met=True)]
+    # The line the user typed under State stays below the agent's.
+    return [Want(where="State", text=f"{BUILT}\n\nWaiting for Build."),
+            Want(where="criterion", text="The hourly run is unchanged.", met=True)]
 
 
 @case("work", "Build checks a criterion in the bullets and checkboxes Linear saves")
