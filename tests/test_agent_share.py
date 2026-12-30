@@ -345,9 +345,9 @@ async def test_desktop_hands_the_merged_list_to_the_publish_tool(monkeypatch, tm
     folder.mkdir()
     (folder / "metadata.json").write_text(json.dumps({"title": "Q3 report"}))
     monkeypatch.setattr(publish_tools, "_resolve_publish_path", lambda session, raw: folder)
-    monkeypatch.setattr(publish_tools, "_published_owner_state", lambda raw: {
+    monkeypatch.setattr(publish_tools, "_published_owner_state", lambda raw, adopted: {
         "report_id": "r1", "mode": "restricted", "emails": ["old@client.example"], "published": True})
-    monkeypatch.setattr(publish_tools, "_published_state", lambda raw: {"url": "https://x/r/1", "published": True})
+    monkeypatch.setattr(publish_tools, "_published_state", lambda raw, adopted: {"url": "https://x/r/1", "published": True})
     sent: list[dict] = []
 
     async def publish(session, tc_input):

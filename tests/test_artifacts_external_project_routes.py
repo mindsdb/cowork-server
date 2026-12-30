@@ -32,6 +32,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.session import get_open_session
 from cowork.harnesses.anton_harness import tools as agent_tools
+from cowork.harnesses.anton_harness.share_tools import DesktopShareBackend
 from cowork.models.project import Project
 from cowork.server import create_app
 from cowork.services import artifact_revisions, artifact_stats
@@ -749,6 +750,32 @@ def test_the_agent_publish_tool_reads_the_publication_of_a_chosen_folder(
 
     assert "already published at https://4nton.ai/a/uuid-pw" in getattr(asked, "content", str(asked))
     assert seen["access"].mode == "password"
+
+
+def test_the_agent_share_tool_keeps_the_people_of_a_chosen_folders_page(projects_root, tmp_path):
+    """The tool saves the current people plus the new ones. Unresolved, the
+    page read as not shared, so adding one person dropped everyone else."""
+    client = _client()
+    _project, folder, artifact = _adopted(client, tmp_path, "routes-agent-share")
+    (artifact / ".published.json").write_text(
+        json.dumps(
+            {
+                "index.html": {
+                    "report_id": "uuid-share",
+                    "url": "https://4nton.ai/a/uuid-share",
+                    "published": True,
+                    "mode": "restricted",
+                    "emails": ["pat@client.example"],
+                }
+            }
+        )
+    )
+
+    current = asyncio.run(DesktopShareBackend(_ToolSession(folder)).current(str(artifact / "index.html")))
+
+    assert current.mode == "restricted"
+    assert current.emails == ["pat@client.example"]
+    assert current.url == "https://4nton.ai/a/uuid-share"
 
 
 def test_an_unbound_turn_reads_no_operator_rows_where_identity_headers_are_trusted(

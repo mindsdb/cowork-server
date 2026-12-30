@@ -52,11 +52,12 @@ class DesktopShareBackend:
     async def current(self, artifact: str) -> CurrentAccess:
         from pydantic import ValidationError
 
-        from .tools import _access_from_state, _published_owner_state, _published_state
+        from .tools import _access_from_state, _published_owner_state, _published_state, _turn_adopted_rows
 
         path = self._path(artifact)
+        adopted = await _turn_adopted_rows()
         title = await asyncio.to_thread(_title, path, artifact)
-        entry = await asyncio.to_thread(_published_owner_state, str(path))
+        entry = await asyncio.to_thread(_published_owner_state, str(path), adopted)
         if not entry.get("report_id") or entry.get("published", True) is False:
             return CurrentAccess(title=title, mode=None)
         try:
@@ -67,7 +68,7 @@ class DesktopShareBackend:
             raise ShareRefused(
                 "the access saved with this artifact can't be read. Tell the user to share it from its Share dialog."
             ) from exc
-        state = await asyncio.to_thread(_published_state, str(path))
+        state = await asyncio.to_thread(_published_state, str(path), adopted)
         return CurrentAccess(
             title=title, mode=access.mode, url=str(state.get("url") or ""),
             emails=list(access.allowed_emails or []), org_allowed=bool(access.org_allowed),
@@ -84,7 +85,7 @@ class DesktopShareBackend:
         return []
 
     async def save(self, artifact: str, current: CurrentAccess, plan: SharePlan) -> Any:
-        from .tools import _cowork_publish_or_preview, _published_state
+        from .tools import _cowork_publish_or_preview, _published_state, _turn_adopted_rows
 
         path = self._path(artifact)
         outcome = await _cowork_publish_or_preview(self.session, {
@@ -99,7 +100,8 @@ class DesktopShareBackend:
         # A string is one of the publish tool's refusals; a failed outcome says why.
         if isinstance(outcome, str) or getattr(outcome, "ok", True) is False:
             return outcome
-        url = str((await asyncio.to_thread(_published_state, str(path))).get("url") or "")
+        state = await asyncio.to_thread(_published_state, str(path), await _turn_adopted_rows())
+        url = str(state.get("url") or "")
         return agent_share.shared_answer(current, plan, url, can_notify=False)
 
 
