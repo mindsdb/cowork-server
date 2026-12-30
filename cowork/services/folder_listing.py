@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import stat
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,7 +32,13 @@ class WalkBudget:
     exhausted: bool = False
 
 
-def iter_folder_files(base: Path, budget: WalkBudget, *, skip_hidden: bool = False) -> Iterator[Path]:
+def iter_folder_files(
+    base: Path,
+    budget: WalkBudget,
+    *,
+    skip_hidden: bool = False,
+    skip_dir: Callable[[Path], bool] | None = None,
+) -> Iterator[Path]:
     """Candidate files under `base`, breadth-first, bounded by entries seen.
 
     Breadth-first so a truncated listing shows the user's own top-level files
@@ -48,6 +54,9 @@ def iter_folder_files(base: Path, budget: WalkBudget, *, skip_hidden: bool = Fal
     With `skip_hidden`, entries whose name starts with a dot are neither
     yielded, descended into nor counted, so a large `.git` cannot spend the
     budget before the user's own files are reached.
+
+    A directory for which `skip_dir` returns True is not descended into, so
+    nothing beneath it is yielded or spends the budget.
 
     Sets `budget.exhausted` when it stops at `MAX_EXAMINED_ENTRIES`.
     """
@@ -70,7 +79,8 @@ def iter_folder_files(base: Path, budget: WalkBudget, *, skip_hidden: bool = Fal
                     if entry.is_dir():
                         continue
                 elif entry.is_dir():
-                    queue.append(entry)
+                    if skip_dir is None or not skip_dir(entry):
+                        queue.append(entry)
                     continue
             except OSError:
                 continue

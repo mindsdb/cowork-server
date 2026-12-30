@@ -209,7 +209,7 @@ To prove the policy after a rollout, run the forged-header curl from a pod in an
 
 ## Realtime WebSocket
 
-`deployment.websocketEnabled` switches the realtime WebSocket on. When it is `"true"`, the chart sets `COWORK_WS_ENABLED` in the pod and renders `templates/ingress-websocket.yaml`, a third Ingress that routes only `/api/v1/ws` to the pod. The base `values.yaml` turns it on. `values-prod.yaml` keeps it `"false"` until the path is verified on staging.
+`deployment.websocketEnabled` switches the realtime WebSocket on. When it is `"true"`, the chart sets `COWORK_WS_ENABLED` in the pod and renders `templates/ingress-websocket.yaml`, a third Ingress that routes only `/api/v1/ws` to the pod. The base `values.yaml` turns it on for every environment.
 
 That Ingress has no `auth-url`, because a browser cannot send `Authorization` on a WebSocket handshake. The single-use ticket in the query string is the credential, and the pod checks it before anything else. The identity headers on this path are never read, and the client controls them.
 
@@ -370,6 +370,15 @@ and `kubectl set env` lasts only until the next deploy.
 `expectedOrganizationEnforced` from the capability, but it reopens the
 no-principal path and leaves the boundary refusing anyway, so it is never the
 right lever here.
+
+`deployment.speculativeSearchEnabled`, rendered as
+`COWORK_TURN_SPECULATIVE_SEARCH_ENABLED`, starts a turn's web search at the same
+time as Jev's route decision (ENG-6076), so every short message reaches the
+search provider before Jev says whether it needs the web. It is `"true"` in the
+base, so dev and PR environments measure it, and `"false"` in
+`values-staging.yaml` and `values-prod.yaml` until its owner signs off on that
+privacy and billing trade. The code default is off. The search made after Jev
+says the web is needed (`COWORK_TURN_FAST_SEARCH_ENABLED`) is on everywhere.
 
 `COWORK_ARTIFACT_WEBSITES` offers "Public website" in the Share panel of org
 mode. `values-dev.yaml` and `values-staging.yaml` set it to `"on"`;

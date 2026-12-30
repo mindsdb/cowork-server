@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
 
-from cowork.common.settings.user_settings import Provider
+from cowork.common.settings.user_settings import Provider, WebSearchProvider
 from cowork.handlers import direct_answer, jev_route
 from cowork.handlers.response_routing import (
     DELEGATED_AGENTIC,
@@ -46,7 +47,6 @@ def _route_kwargs(history, **overrides):
         "history": history,
         "has_non_text_input": False,
         "has_attachments": False,
-        "has_disabled_connections": False,
         **overrides,
     }
 
@@ -222,6 +222,9 @@ def _settings(*, planning=Provider.MINDS_CLOUD, enabled=True, model="opus-5-5", 
         decision_model_url=own.get("url", ""),
         decision_model_api_key=SecretStr(own["key"]) if own.get("key") else None,
         decision_model=own.get("model", "jev"),
+        # Where searches run when unset: MindsHub on MindsHub, else none.
+        resolved_web_search_provider=WebSearchProvider.MINDSHUB if planning is Provider.MINDS_CLOUD else WebSearchProvider.NONE,
+        web_search_api_key=None, web_search_base_url="",
     )
 
 
@@ -367,9 +370,9 @@ async def test_turn_gate_lets_the_own_model_fall_back_off_mindshub(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("org_mode", "bearer", "turn_llm", "expected"), [
     # The web asks as the caller.
-    (True, "caller-jwt", {"llm": {"api_key": "turn"}}, "caller-jwt"),
+    (True, "caller-jwt", _gate_minted("https://minds.example/v1"), "caller-jwt"),
     # A turn with no caller present (a scheduled run) asks on its minted key.
-    (True, "", {"llm": {"api_key": "turn"}}, "turn"),
+    (True, "", _gate_minted("https://minds.example/v1"), "turn"),
     # The desktop asks on its MindsHub key; the loopback bearer is never sent.
     (False, "loopback-token", None, "stored"),
 ])
@@ -383,6 +386,52 @@ async def test_zdr_on_asks_with_the_callers_credential(monkeypatch, org_mode, be
 
     assert await handler.zdr_on(turn_llm) is False
     assert asked == [expected]
+
+
+def _background_turn(monkeypatch, *, zdr: bool):
+    """A hosted turn with no caller token, such as a scheduled run, and the bearers ZDR was read with."""
+    from cowork.db.scoped import TenantScope
+
+    handler = _gate(monkeypatch, _settings())
+    handler.harness_name = "anton"
+    handler.scope = TenantScope(org_mode=True, org_id="o")
+    handler.mindshub_bearer = ""
+    return handler, _zdr(monkeypatch, zdr)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("zdr", "reason"), [(False, "jev_direct"), (True, "zdr_on")])
+async def test_a_background_turn_is_routed_on_the_key_the_gate_minted(monkeypatch, zdr, reason):
+    handler, asked = _background_turn(monkeypatch, zdr=zdr)
+    minted = _gate_minted("https://minds.example/v1")
+
+    async def router_binding():
+        return None, minted
+
+    async def decide(**_kwargs):
+        return jev_route.JevRoute(direct=True, p_direct=0.9)
+
+    handler._router_binding = router_binding
+    monkeypatch.setattr(jev_route, "decide", decide)
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False,
+    )
+
+    assert (decision.reason, decision.fallback) == (reason, False)
+    # The turn reuses the key: a failed gate would have revoked it.
+    assert turn_llm is minted
+    assert asked == ["turn"]
+
+
+@pytest.mark.asyncio
+async def test_a_background_turns_quiet_zdr_read_uses_the_minted_key(monkeypatch):
+    handler, asked = _background_turn(monkeypatch, zdr=True)
+
+    assert await handler._zdr_state_quietly(_gate_minted("https://minds.example/v1")) is ZdrState.ON
+    assert asked == ["turn"]
 
 
 def _turn_gate(jev, may_fall_back=None):
@@ -408,7 +457,6 @@ async def test_route_request_under_zdr_runs_the_agent_without_a_gate(monkeypatch
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "zdr_on")
@@ -431,7 +479,6 @@ async def test_route_request_with_jev_off_runs_the_agent_without_a_gate(monkeypa
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "jev_disabled")
@@ -458,7 +505,6 @@ async def test_route_request_hands_the_jev_gate_to_decide_route(monkeypatch):
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert seen["jev"] is ask
@@ -494,7 +540,6 @@ async def test_a_doc_open_turn_skips_the_llm_gate_when_it_may_not_fall_back(monk
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
         doc_open=True,
     )
 
@@ -645,6 +690,52 @@ async def test_start_answer_waits_less_when_jev_expects_no_web_search(monkeypatc
     searching = _Provider([_text("Sunny, 21C."), _complete()], delay=0.05)
     answer = await direct_answer.start_answer(_binding(searching), history=_RECALL, needs_search=True)
     assert answer.first_text == "Sunny, 21C."
+
+
+@dataclass
+class _WebToolsDropped:
+    tools: frozenset[str]
+
+
+@pytest.fixture
+def web_tools_dropped(monkeypatch):
+    """Anton's event for web tools the gateway dropped, which the locked anton may predate."""
+    from anton.core.llm import provider
+
+    monkeypatch.setattr(provider, "StreamWebToolsDropped", _WebToolsDropped, raising=False)
+    return lambda *tools: _WebToolsDropped(tools=frozenset(tools))
+
+
+@pytest.mark.asyncio
+async def test_start_answer_delegates_when_the_search_it_needs_was_dropped(web_tools_dropped):
+    provider = _Provider([web_tools_dropped("web_search"), _text("From memory."), _complete()])
+
+    assert await direct_answer.start_answer(_binding(provider), history=_RECALL, needs_search=True) is None
+    assert provider.closed and len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_start_answer_asks_again_without_a_dropped_search_it_does_not_need(web_tools_dropped):
+    """The second prompt no longer promises a search, so current facts delegate."""
+    provider = _Provider([web_tools_dropped("web_search", "web_fetch"), _text("$4.81M."), _complete()])
+
+    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL, needs_search=False)
+
+    assert answer.first_text == "$4.81M."
+    first, second = provider.calls
+    assert first["native_web_tools"] == {"web_search", "web_fetch"}
+    assert second["native_web_tools"] == {"web_fetch"}
+    assert direct_answer._WEB_ON in first["system"]
+    assert direct_answer._WEB_OFF in second["system"]
+
+
+@pytest.mark.asyncio
+async def test_start_answer_ignores_a_dropped_fetch_alone(web_tools_dropped):
+    provider = _Provider([web_tools_dropped("web_fetch"), _text("$4.81M."), _complete()])
+
+    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL)
+
+    assert answer.first_text == "$4.81M." and len(provider.calls) == 1
 
 
 def test_first_event_budget_is_shorter_without_a_search():
@@ -877,7 +968,7 @@ async def _produce(
 
     lifecycle = lifecycle or TurnLifecycle()
 
-    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None):
+    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None, sources=None):
         if started is not None:
             # An answer that has not started yet: wait to be stopped.
             started.set()
@@ -1421,7 +1512,12 @@ async def test_produce_answer_leaves_a_stop_after_delegation_to_the_agent(monkey
     ([{"role": "user", "content": "Create two records and confirm on a card first"}], False,
      "write_or_approval_request"),
     ([{"role": "user", "content": "yes"}], False, "write_or_approval_request"),
-    (_GREETING, True, "follow_up_to_router_answer"),
+    # A direct answer that offered an action, and a short reply to one that asked.
+    ([{"role": "user", "content": "how should I show revenue?"},
+      {"role": "assistant", "content": "A bar chart. Want me to build one from your data?"},
+      {"role": "user", "content": "go for it, thanks"}], True, "follow_up_to_router_answer"),
+    ([{"role": "user", "content": "hola"}, {"role": "assistant", "content": "¿Procedo? Responde sí o no"},
+      {"role": "user", "content": "sí"}], True, "follow_up_to_router_answer"),
 ])
 async def test_write_approval_and_direct_follow_ups_reach_the_agent_before_jev(history, after_router_answer, reason):
     """ENG-3896's checks hold with Jev too: only the agent shows the real
@@ -1434,6 +1530,49 @@ async def test_write_approval_and_direct_follow_ups_reach_the_agent_before_jev(h
 
     assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, reason)
     assert seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", [
+    [{"role": "user", "content": "when was the airplane invented"},
+     {"role": "assistant", "content": "The Wright brothers flew first on December 17, 1903."},
+     {"role": "user", "content": "and who flew first in Europe?"}],
+    # A greeting's "How can I help?" asks nothing a real question answers.
+    [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello! How can I help you today?"},
+     {"role": "user", "content": "What is the capital of Spain?"}],
+])
+async def test_jev_routes_a_follow_up_to_a_direct_answer_again(history):
+    """ENG-6076: a conversation that started direct can stay direct."""
+    seen = []
+    decision = await decide_route(**_route_kwargs(
+        history, after_router_answer=True, jev=_jev(jev_route.JevRoute(direct=True, p_direct=0.9), seen),
+    ))
+
+    assert (decision.route, decision.reason) == (DIRECT_CONTEXT, "jev_direct")
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_without_jev_every_follow_up_to_a_direct_answer_still_goes_to_the_agent():
+    """The LLM gate decides and answers in one call, so its rule stays."""
+    decision = await decide_route(**_route_kwargs(
+        [{"role": "user", "content": "when was the airplane invented"},
+         {"role": "assistant", "content": "On December 17, 1903."},
+         {"role": "user", "content": "and who flew first in Europe?"}],
+        after_router_answer=True,
+    ))
+
+    assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "follow_up_to_router_answer")
+
+
+def test_jev_reads_the_context_note_beside_the_conversation():
+    state = jev_route.route_state([{"role": "user", "content": "hi"}], "Files in the current project: a.csv")
+
+    assert state == {
+        "latest_user_message": "hi", "earlier_conversation": [], "context": "Files in the current project: a.csv",
+    }
+    assert "context" not in jev_route.route_state([{"role": "user", "content": "hi"}])
+    assert "'context'" in jev_route.ROUTE_QUESTION["instructions"]
 
 
 @pytest.mark.asyncio
@@ -1876,3 +2015,21 @@ async def test_a_pinned_desktops_jev_gate_bills_its_turn_key(monkeypatch):
     seen = await _asked(monkeypatch, ResponsesHandler())
 
     assert seen["target"].api_key == "mdb_turn_a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "reply", "reason"), [
+    ("Paris. Let me know if you'd like me to build a chart of it.", "sure, go ahead please", "follow_up_to_router_answer"),
+    ("Claro. Si quieres, preparo un resumen.", "sí, hazlo", "follow_up_to_router_answer"),
+    ("Gern. Soll ich eine Tabelle erstellen.", "ja bitte", "follow_up_to_router_answer"),
+    # A real question after the offer is Jev's to route.
+    ("Paris. Let me know if you'd like more.", "and what is the capital of Spain then, by the way?", "jev_direct"),
+])
+async def test_a_short_reply_to_an_offer_without_a_question_mark_goes_to_the_agent(answer, reply, reason):
+    decision = await decide_route(**_route_kwargs(
+        [{"role": "user", "content": "capital of France"}, {"role": "assistant", "content": answer},
+         {"role": "user", "content": reply}],
+        after_router_answer=True, jev=_jev(jev_route.JevRoute(direct=True, p_direct=0.9)),
+    ))
+
+    assert decision.reason == reason

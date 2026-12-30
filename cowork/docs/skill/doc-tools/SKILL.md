@@ -32,7 +32,31 @@ Doc Markdown, used in `create_doc`, `insert` and `replace`:
   - No quotes in a sequence diagram's messages, a state's transition labels or a gantt task's name. Keep semicolons out of messages and colons out of a task's name.
   - A gantt diagram's axis shows month and day. When it runs for more than a year, add the line `axisFormat %Y-%m`.
   - Keep it to about 30 nodes, so it stays readable in the page's column. Split a bigger one.
-  - The app sets the colours and fonts. Leave out `%%{init}%%`, front matter, HTML, `click` and image shapes.
+  - Colours: leave them out by default; the app sets colours that suit the page. Set them when a colour means something (a status, an owner, a risk) or the user asks.
+    - Colour names and `style` work only in flowchart, state, class, ER, requirement and block diagrams. In any other diagram they break it or do nothing.
+    - Colour boxes with these names, which stay readable in light and dark: `green`, `red`, `yellow`, `blue`, `purple`, `gray`. Don't write a `classDef` for them.
+    - Each diagram has its own form, and another one can break it. Flowchart: `A[Paid]:::green`. ER: `ORDER:::green ||--o{ ITEM : has`. Requirement: `requirement r1:::green {`. Class diagram: `class A:::green`, where the class is declared. State and block: `class A green`, on a line of its own. For a flowchart's subgraph put `class sg green` on the last line.
+    - When the user names an exact colour, set all three: `style A fill:#BFE8CC,stroke:#1C6236,color:#0F3A1F`. For a flowchart's arrow: `linkStyle 0 stroke:#C0392B`.
+    - Every other diagram takes its colours from front matter, above its first line. Put each hex colour in double quotes, or it is ignored:
+
+      ```
+      ---
+      config:
+        themeVariables:
+          pie1: "#2F6BFF"
+          pie2: "#FF8A3D"
+      ---
+      pie showData
+        "Tea" : 40
+        "Coffee" : 35
+      ```
+
+    - Its keys: pie `pie1`, `pie2`… in the order of the rows, not by size; timeline `cScale0`, `cScale1`…, one for each section, or for each period when it has no sections; mindmap `git0` for the root and `cScale1`… for its branches; git graph `git0`…; journey `fillType0`…, one for each section; gantt `taskBkgColor`, `activeTaskBkgColor`, `doneTaskBkgColor`, `critBkgColor`. An xychart's key is nested: `xyChart:`, then under it `plotColorPalette: "#2F6BFF, #FF8A3D"`.
+    - Text keeps the page's colour unless you set it. With a very dark or very light colour set the text's too: pie `pieSectionTextColor`, one for all slices; timeline `cScaleLabel0`…; mindmap `gitBranchLabel0` for the root and `cScaleLabel1`… for its branches; git graph `gitBranchLabel0`…. A journey has no such key: tell the user its text may be hard to read on that colour.
+    - Gantt has two text keys: `taskTextColor` for the names on `taskBkgColor` and `critBkgColor`, `taskTextDarkColor` for those on `activeTaskBkgColor` and `doneTaskBkgColor`. Set a text key only together with both of its bar colours.
+    - ER tables with attributes: every other row keeps the page's colour. Colour one table with a name, not with `style`. When you colour all of them, also set `rowOdd` in front matter to the same fill.
+    - `primaryColor` does nothing. For every box at once, in a flowchart, class, ER or requirement diagram: the line `classDef default fill:#0B3D91,stroke:#0B3D91,color:#FFFFFF`. In a state or block diagram: `classDef own fill:#0B3D91,stroke:#0B3D91,color:#FFFFFF`, then `class Draft,Done own` with every box's name. In a sequence diagram, in front matter: `actorBkg`, `actorBorder` and `actorTextColor`, with `participant` lines, as the name of an `actor` stands outside its box; for its notes `noteBkgColor` and `noteTextColor`.
+  - Leave out `theme`, `themeCSS`, `look`, fonts, HTML, `click` and image shapes.
   - You can't see whether it drew. Keep the syntax simple, and fix it if the user says it doesn't show.
 - Headline numbers are a fenced `metrics` block holding a JSON list (up to 8 tiles): `[{"label":"ARR","value":"$4.2M","delta":"+12% QoQ","tone":"good"}]`. `tone` is `good` or `bad` and colours the delta. Leave it out for a neutral delta.
 
