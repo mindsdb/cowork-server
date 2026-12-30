@@ -53,7 +53,7 @@ from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, St
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.user_story import (
-    newest_edit_since, newest_plan_sign_off, newest_user_version, signed_story_version, signed_version_line,
+    newest_plan_sign_off, newest_user_version, newest_version_since, signed_story_version, signed_version_line,
 )
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent,
@@ -998,10 +998,12 @@ def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | No
     return first_writer(item.work_kind) if flow_agent in WRITERS else None
 
 
-def _plan_started_at(*, session: Session, launch: FactoryEventRow) -> datetime:
+def _plan_started_at(*, session: Session, launch: FactoryEventRow) -> datetime | None:
     """When the Plan of ``launch`` started: the first launch of its session, or of the earliest session it goes on
     from, as a new attempt after a Send back or a run again (``redo_of``) or from a resume card (``continues``). A
-    relaunch and a new attempt come after edits the draft may not hold, so neither moves the start."""
+    relaunch and a new attempt come after edits the draft may not hold, so neither moves the start. None when a delete
+    of agent records took that first launch: it leaves an earlier session no launch, and an agent that runs its newest
+    one alone, which can be a relaunch."""
     started = launch
     seen: set[str] = set()
     session_id: str | None = launch.session_id
@@ -1012,10 +1014,11 @@ def _plan_started_at(*, session: Session, launch: FactoryEventRow) -> datetime:
             FactoryEventRow.kind == "session.launching",
         ).order_by(col(FactoryEventRow.seq)).limit(1)).first()
         if first is None:
-            # A records delete removed the earlier session.
-            break
-        started = first
+            return None
         data = SessionLaunchingData.model_validate(first.data)
+        if data.relaunch is not None:
+            return None
+        started = first
         session_id = data.redo_of or data.continues
     return started.at
 
@@ -1030,8 +1033,8 @@ def sign_off_then(
     next agent's ``next_pick`` is the pick its opened ask would propose: the hand-off's opening with ``suggested``
     laid over it, as ``_open`` lays it, and its ``next_start_line_heads`` the opening words of that ask's start line,
     which a Sign off opens with no note and no Library page to update. Plan's ``replaces_edit`` is the newest version
-    of the User story that the user or an outside edit wrote since Plan started (``_plan_started_at``) and since the
-    last signed version, which the signed plan replaces.
+    of the User story that anyone made since Plan started (``_plan_started_at``) and since the last signed version,
+    which the signed plan replaces.
 
     None while the work item has no kind, since no agent follows Plan yet. None too where the agent's own work goes
     on and only Cowork's line would carry it there, on a harness Cowork has no sender for
@@ -1044,7 +1047,7 @@ def sign_off_then(
     send_back_to = send_back_target(item=item, flow_agent=flow_agent)
     replaces_edit = None
     if flow_agent == "start_work" and item.notes_page_id is not None:
-        replaces_edit = newest_edit_since(
+        replaces_edit = newest_version_since(
             session=session, page_id=item.notes_page_id, at=_plan_started_at(session=session, launch=launch),
             signed=signed_story_version(session=session, work_item_id=item.id),
         )
@@ -1072,7 +1075,7 @@ def sign_off_then(
 
 
 def sign_off_buttons(then: SignOffThen | None) -> SignOffThen | None:
-    """What the buttons of a sign-off with ``then`` name, and the edit its card says they replace: all of it but
+    """What the buttons of a sign-off with ``then`` name, and the version its card says they replace: all of it but
     ``next_pick``, the pick the window's picks pill opens on, and ``next_start_line_heads``, the start line its menu
     shows. The one-click Start sends the pick the pill shows, so a pick that changed after the sign-off opened, as when
     the person turned off "Suggest each agent's picks", changes no button, and the answer takes the click as it is. The

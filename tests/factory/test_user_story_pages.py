@@ -24,7 +24,7 @@ from tests.factory import test_start_box as start_box
 from tests.factory.test_handoffs import asks, running
 from tests.factory.test_linear_writes import call, link_nothing, provider, wait_for_ask, world  # noqa: F401 - provider is a fixture
 from tests.factory.test_start_draft_sign_off import answer, version_text
-from tests.factory.test_work_item_note_append import coordinator_of, note_text, versions
+from tests.factory.test_work_item_note_append import note_text, versions
 
 caller = mcp.caller
 api = start_box.api
@@ -257,17 +257,8 @@ async def test_a_sign_off_names_the_edit_made_while_plan_ran_before_it_replaces_
     assert version_text(scope, item, 2) == "Only the nightly sync."
 
 
-async def test_a_sign_off_opened_after_the_edit_names_it_at_once_and_the_coordinators_text_is_no_edit(
-    caller, api, factory_home, factory_work_item_project,
-):
-    item, scope, _, token, client = running(caller, factory_work_item_project)
-    appended = await mcp.library_call(client, coordinator_of(scope), "work_item_note_append", work_item_id=item.id,
-                                      markdown="A finding.")
-    assert appended == {"version": 2}
-    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=PLAN)
-    assert "replaces_edit" not in asks(scope)[0].handoff["then"]
+async def test_a_sign_off_opened_after_the_edit_names_it_at_once(caller, api, factory_work_item_project):
     async with api as web:
-        assert (await answer(web, asks(scope)[0], "send_back", note="Say why.")).status_code == 200
         item, scope, _, token, client = running(caller, factory_work_item_project)
         window_save(scope, item, base=1, markdown="Only the nightly sync.")
         await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=PLAN)

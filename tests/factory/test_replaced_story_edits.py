@@ -1,6 +1,8 @@
-"""Plan's sign-off names the person's edit of the User story that its plan replaces, whatever starts Plan again between
-the edit and the click: a restore after a quit, a Send back, a run again or a continue from a resume card."""
+"""Plan's sign-off names the newest version of the User story made while Plan worked, which its plan replaces: the
+person's edit or the coordinator's, whatever starts Plan again between the edit and the click (a restore after a quit, a
+Send back, a run again or a continue from a resume card), and whatever agent records the person deletes."""
 
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -11,7 +13,8 @@ from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
 from cowork.factory.handoffs import sign_off_then
-from cowork.factory.models import FactoryWorkItemRow
+from cowork.factory.models import FactoryWorkItemRow, PageVersionRow
+from cowork.factory.records_delete import delete_all_records
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.work_items import get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -24,6 +27,7 @@ from tests.factory.test_launch_go import OWNER, _client, store  # noqa: F401 - s
 from tests.factory.test_send_back_starts import ATTEMPT
 from tests.factory.test_start_draft_sign_off import answer
 from tests.factory.test_user_story_pages import PLAN, sign_off, window_save
+from tests.factory.test_work_item_note_append import coordinator_of
 
 caller = mcp.caller
 api = start_box.api
@@ -134,3 +138,88 @@ async def test_an_edit_older_than_the_signed_plan_does_not_count_when_the_same_s
         window_save(scope, item, base=3, markdown=f"{PLAN}\n\nLog each retry.")
         assert (await answer(web, gate, "sign_off")).json() == {"reason": "ask_reopened"}
     assert asks(scope)[-1].handoff["then"]["replaces_edit"] == 4
+
+
+@pytest.mark.parametrize("while_the_draft_waits", [False, True])
+async def test_the_line_the_coordinator_adds_while_plan_works_counts(
+    caller, api, factory_work_item_project, while_the_draft_waits,  # noqa: F811
+):
+    """The person asked the coordinator for that line, and the signed plan takes it off the page too."""
+    item, scope, _, token, client = running(caller, factory_work_item_project)
+
+    async def add_a_line():
+        assert await mcp.library_call(client, coordinator_of(scope), "work_item_note_append", work_item_id=item.id,
+                                      markdown=EDIT) == {"version": 2}
+
+    if not while_the_draft_waits:
+        await add_a_line()
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=PLAN)
+    gate = asks(scope)[-1]
+    async with api as web:
+        if while_the_draft_waits:
+            assert "replaces_edit" not in gate.handoff["then"]
+            await add_a_line()
+            assert (await answer(web, gate, "sign_off")).json() == {"reason": "ask_reopened"}
+            gate = asks(scope)[-1]
+        assert gate.handoff["then"]["replaces_edit"] == 2
+        assert (await answer(web, gate, "sign_off")).status_code == 200
+
+
+def test_a_version_from_before_plan_started_does_not_count(
+    caller, factory_work_item_project,  # noqa: F811
+):
+    item, scope, sid, _, _ = running(caller, factory_work_item_project)
+    window_save(scope, item, base=1, markdown=EDIT)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(PageVersionRow, (item.notes_page_id, 2)).created_at -= timedelta(days=1)
+    with read_transaction(db_uri=scope.db_uri) as db:
+        launch, _ = last_launch_state_in_transaction(session=db, session_id=sid)
+        then = sign_off_then(session=db, item=item, flow_agent="start_work", launch=launch, suggested=None)
+    assert then.replaces_edit is None
+
+
+async def test_an_edit_counts_after_the_person_deletes_every_agents_records(store, monkeypatch):  # noqa: F811
+    """The delete keeps the newest launch of an agent that runs alone, so a restored Plan's start is gone."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    with write_transaction(db_uri=store.db_uri) as db:
+        db.get(FactoryWorkItemRow, store.work_item_id).work_kind = "feature"
+    story = Story(db_uri=store.db_uri, work_item_id=store.work_item_id)
+    async with _client() as client:
+        agent = await launched(client=client, store=store)
+        version = story.edit()
+        await exited(client=client, agent=agent, quitting=True)
+        restored = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
+        assert restored.status_code == 200, restored.text
+        delete_all_records(db_uri=store.db_uri, user_id=OWNER)
+        card = _submit_draft(db_uri=store.db_uri, item=story.work_item, sid=agent.session_id, draft=PLAN)
+    assert card.handoff.then.replaces_edit == version
+
+
+@pytest.mark.parametrize("link", ["redo_of", "continues"])
+async def test_with_plans_first_launch_gone_an_edit_counts_from_the_signed_version_or_the_first(
+    caller, api, factory_work_item_project, link,  # noqa: F811
+):
+    item, scope, _, token, client = running(caller, factory_work_item_project)
+    append_event(db_uri=scope.db_uri, event=ev.SessionLaunching(
+        user_id=scope.user_id, project_id=scope.project_id, session_id="later", work_item_id=item.id,
+        harness=scope.harness, source="launcher",
+        data=ev.SessionLaunchingData(name="later", mode="manual", flow_agent="start_work", **{link: "deleted"}),
+    ))
+
+    def replaced() -> int | None:
+        with read_transaction(db_uri=scope.db_uri) as db:
+            launch, _ = last_launch_state_in_transaction(session=db, session_id="later")
+            return sign_off_then(
+                session=db, item=item, flow_agent="start_work", launch=launch, suggested=None).replaces_edit
+
+    # The text the work item was made with is what Plan started from.
+    assert replaced() is None
+    window_save(scope, item, base=1, markdown=EDIT)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(PageVersionRow, (item.notes_page_id, 2)).created_at -= timedelta(days=1)
+    assert replaced() == 2
+    async with api as web:
+        await sign_off(web, client, token, scope, draft=PLAN)
+    assert replaced() is None
+    window_save(scope, item, base=3, markdown=f"{PLAN}\n\nLog each retry.")
+    assert replaced() == 4

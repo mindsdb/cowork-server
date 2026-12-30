@@ -92,13 +92,14 @@ def newest_user_version(*, session: Session, page_id: str, signed: int | None = 
     )).one()
 
 
-def newest_edit_since(*, session: Session, page_id: str, at: datetime, signed: int | None) -> int | None:
-    """The newest version of the page that the user or an outside edit of its file wrote after both ``at`` and the
-    version ``signed``, which holds the last signed plan, or None when nobody but Cowork's agents wrote it since."""
-    return session.exec(select(func.max(PageVersionRow.version)).where(
-        PageVersionRow.page_id == page_id, PageVersionRow.created_at > at, PageVersionRow.version > (signed or 0),
-        col(PageVersionRow.actor)["kind"].as_string().in_(("user", "external")),
-    )).one()
+def newest_version_since(*, session: Session, page_id: str, at: datetime | None, signed: int | None) -> int | None:
+    """The newest version of the page that anyone made after ``at`` and after the version ``signed``, which holds the
+    last signed plan, or after the page's first version with none signed. None when nobody made one. With no ``at``, it
+    counts from that version alone."""
+    query = select(func.max(PageVersionRow.version)).where(
+        PageVersionRow.page_id == page_id, PageVersionRow.version > (signed or 1),
+    )
+    return session.exec(query if at is None else query.where(PageVersionRow.created_at > at)).one()
 
 
 def versions_by_writer(*, session: Session, work_item_id: str, page_id: str) -> Iterator[StoryVersion]:
