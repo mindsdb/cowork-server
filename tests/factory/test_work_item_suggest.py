@@ -294,7 +294,7 @@ async def test_the_window_reads_each_suggestion_and_none_while_suggestions_are_o
 
     assert served() == {
         todo.id: {"work_kind": "small_fix", "model": None, "depth": "lean", "reason": REASON,
-                  "coordinator_name": COORDINATOR, "repositories": None, "repositories_from": None, "notes": None},
+                  "coordinator_name": COORDINATOR, "repositories": None, "repositories_from": None},
         item.id: None,
     }
     _suggest_picks(scope, on=False)
@@ -307,23 +307,35 @@ async def test_the_window_reads_each_suggestion_and_none_while_suggestions_are_o
     assert served()[item.id]["model"] == OPUS
 
 
-async def test_the_notes_are_stored_with_the_suggestion_and_the_user_story_stays_as_it_was(coordinator, factory_home):
+@pytest.mark.parametrize("suggest_picks", [True, False])
+async def test_the_notes_reach_the_window_and_the_agents_whatever_the_picks_setting_says(
+    coordinator, factory_home, suggest_picks,
+):
+    """The notes are no pick, so they stand beside the suggestion, and the User story stays as it was."""
     scope, token, client = coordinator
     item = _work_item(scope, text="The login test fails.")
     notes = "- The retry is in `sync.py`.\n\n> \"Retry three times.\" (the project's Context)"
     page = library.get_page(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
                             page_id=item.notes_page_id)
+    _suggest_picks(scope, on=suggest_picks)
+
+    async def served() -> tuple[str | None, str | None]:
+        read = await call(client, token, "work_item_get", work_item_id=item.id)
+        shown = read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).model_dump(mode="json")
+        row, = shown["work_items"]
+        assert (row["suggestion"] is not None) is (suggest_picks and read["suggestion"] is not None)
+        return read["coordinator_notes"], row["coordinator_notes"]
+
+    # Both name the notes before there are any.
+    assert await served() == (None, None)
     assert await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
                       notes=f"\n{notes}\u200b\n\n") == {"stored": True}
-    assert (await call(client, token, "work_item_get", work_item_id=item.id))["suggestion"]["notes"] == notes
-    shown, = read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).work_items
-    assert shown.suggestion.notes == notes
+    assert await served() == (notes, notes)
     assert library.get_page(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
                             page_id=item.notes_page_id) == page
     # A newer suggestion replaces the older one whole, its notes included.
     assert await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON) == {"stored": True}
-    shown, = read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).work_items
-    assert shown.suggestion.notes is None
+    assert await served() == (None, None)
 
 
 @pytest.mark.parametrize(("notes", "said"), [

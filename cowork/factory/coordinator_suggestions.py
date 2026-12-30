@@ -12,14 +12,15 @@ at once, so its card lists them and Plan gets folders only there, while the pers
 still holds every repository a new work item takes, or the coordinator's previous pick (``_apply_pick``).
 
 With "Suggest each agent's picks" off (``cowork.factory.work_settings``) the sidecar still stores a suggestion and
-serves it to ``work_item_get``, but serves none to the window, and a start records none. A start of a work item's first
+serves it to ``work_item_get``, but serves none to the window, and a start records none. The notes the coordinator
+stores with it for Plan are no pick, so everyone reads them whatever the setting says (``coordinator_notes``). A start of a work item's first
 agent with a suggestion records the picks the Start box or Plan's card opened on as the proposer's
 ``recommended`` (``suggested_recommendation``), so ``records.launch_pick`` tells whether the person took them.
 """
 
 import logging
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from typing import NamedTuple, get_args
 
@@ -233,8 +234,7 @@ def suggestions_in_transaction(
             work_kind=row.work_kind, model=row.model, depth=row.depth, reason=row.reason,
             # A coordinator whose records were deleted keeps its suggestions, named by their session.
             coordinator_name=names[by_id[row.work_item_id].project_id].get(row.session_id, row.session_id),
-            stored_at=row.stored_at, repositories=row.repositories,
-            repositories_from=row.repositories_from, notes=row.notes,
+            stored_at=row.stored_at, repositories=row.repositories, repositories_from=row.repositories_from,
         )
         for row in rows
     }
@@ -330,17 +330,30 @@ def suggested_recommendation(
     )
 
 
-def coordinator_notes(*, session: Session, work_item_id: str) -> str | None:
-    """The coordinator's newest notes on the work item, whatever "Suggest each agent's picks" says, since they are no
-    pick. Plan's start line quotes them."""
-    row = session.get(FactoryCoordinatorSuggestionRow, work_item_id)
-    return row.notes if row is not None else None
+def coordinator_notes(*, session: Session, work_item_ids: Collection[str]) -> dict[str, str]:
+    """The coordinator's newest notes on each of these work items, by work item id. They are no pick, so "Suggest each
+    agent's picks" hides none of them. A work item with no notes is left out."""
+    rows = session.exec(select(FactoryCoordinatorSuggestionRow.work_item_id, FactoryCoordinatorSuggestionRow.notes).where(
+        col(FactoryCoordinatorSuggestionRow.work_item_id).in_(work_item_ids),
+        col(FactoryCoordinatorSuggestionRow.notes).is_not(None),
+    )).all() if work_item_ids else []
+    return {work_item_id: notes for work_item_id, notes in rows if notes is not None}
 
 
-def read_suggestion(*, db_uri: str, item: WorkItem) -> CoordinatorSuggestion | None:
-    """The work item's suggestion, whatever "Suggest each agent's picks" says, for ``work_item_get``."""
+class CoordinatorWords(NamedTuple):
+    """What the coordinator stored about a work item."""
+
+    suggestion: CoordinatorSuggestion | None
+    notes: str | None
+
+
+def read_coordinator_words(*, db_uri: str, item: WorkItem) -> CoordinatorWords:
+    """The work item's suggestion and notes, whatever "Suggest each agent's picks" says, for ``work_item_get``."""
     with read_transaction(db_uri=db_uri) as session:
-        return suggestions_in_transaction(session=session, owner=item.owner_user_id, items=[item]).get(item.id)
+        return CoordinatorWords(
+            suggestion=suggestions_in_transaction(session=session, owner=item.owner_user_id, items=[item]).get(item.id),
+            notes=coordinator_notes(session=session, work_item_ids=[item.id]).get(item.id),
+        )
 
 
 class KindRowPicks(BaseModel):

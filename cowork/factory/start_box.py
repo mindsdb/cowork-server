@@ -606,7 +606,7 @@ def _record_click(
         # the click picked, and the coordinator's newest notes for Plan.
         start_line = first_proposal(
             item=item, pick=pick, images=note_image_files(session=session, page_id=item.notes_page_id),
-            update_page_id=row.update_page_id, notes=coordinator_notes(session=session, work_item_id=item.id),
+            update_page_id=row.update_page_id, notes=coordinator_notes(session=session, work_item_ids=[item.id]).get(item.id),
         ).start_line
         _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item)
     try:

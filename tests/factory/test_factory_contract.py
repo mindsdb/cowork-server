@@ -1923,11 +1923,11 @@ def test_the_coordinator_prepares_new_work_values():
     assert list(StartOwnPicks.model_fields) == ["harness", "model", "effort"]
     assert Proposal.model_fields["own_picks"].default is None
     assert list(CoordinatorSuggestion.model_fields) == [
-        "work_kind", "model", "depth", "reason", "coordinator_name", "repositories", "repositories_from", "notes",
-        "stored_at",
+        "work_kind", "model", "depth", "reason", "coordinator_name", "repositories", "repositories_from", "stored_at",
     ]
     assert get_args(Depth) == ("lean", "thorough")
     assert SnapshotWorkItem.model_fields["suggestion"].default is None
+    assert SnapshotWorkItem.model_fields["coordinator_notes"].annotation == str | None
     assert "coordinator-prepares-new-work" in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / "coordinator-prepares-new-work.md").read_text(encoding="utf-8") == (
         "work_item_suggest stores the coordinator's suggestion for a work item or a to-do, PUT "

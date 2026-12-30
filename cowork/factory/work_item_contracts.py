@@ -227,7 +227,7 @@ class WorkItem(WorkItemFields):
 Depth = Literal["lean", "thorough"]
 #: The most characters a suggestion's reason keeps, one sentence.
 SUGGESTION_REASON_MAX_CHARS = 300
-#: The most characters a suggestion's notes keep. Plan's start line quotes them, and one part of ``work_item_get``
+#: The most characters ``work_item_suggest``'s notes keep. Plan's start line quotes them, and one part of ``work_item_get``
 #: holds them beside the work item's other fields.
 SUGGESTION_NOTES_MAX_CHARS = 4_000
 #: What the coordinator read to pick a work item's repositories: the ticket, the user's Start text or the project's
@@ -258,9 +258,6 @@ class CoordinatorSuggestion(WorkItemFields):
     repositories: list[str] | None = None
     #: What the pick came from; None with no pick.
     repositories_from: RepositoriesFrom | None = None
-    #: What the coordinator noted for Plan, in Markdown: an agent's reading of the work, never the user's words. Plan's
-    #: start line quotes them. None where it noted nothing.
-    notes: str | None = None
     stored_at: AwareDatetime
 
 

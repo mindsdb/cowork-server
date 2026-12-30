@@ -29,7 +29,7 @@ from cowork.factory.contract import (
     START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
 )
 from cowork.factory.coordinator_suggestions import (
-    WorkItemSuggestRefused, read_kind_rows, read_suggestion, store_suggestion,
+    WorkItemSuggestRefused, read_coordinator_words, read_kind_rows, store_suggestion,
 )
 from cowork.factory.draft_prs import (
     DRAFT_PR_AGENTS, DRAFT_PR_TITLE_MAX_CHARS, DRAFT_PR_TOOL, PUSH_ALLOWANCE_SECONDS, DraftPrInput, DraftPrRefusal,
@@ -953,7 +953,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         return answer(_part_end(texts=texts, start=start, answer=answer))
 
     decisions = read_gate_decisions(db_uri=scope.db_uri, item=item, session_id=caller.session_id)
-    suggestion = read_suggestion(db_uri=scope.db_uri, item=item)
+    suggestion, coordinator_notes = read_coordinator_words(db_uri=scope.db_uri, item=item)
     # The coordinator compares its suggestion with each kind's row and picks its model from the menu, which no other
     # agent needs.
     picks = {}
@@ -977,8 +977,9 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         "prs": [pr.model_dump(include={"repo", "number", "state", "ci", "merge_after"}) for pr in item.prs],
     })
     after = _without_hidden_text({
-        # The coordinator's own suggestion, whatever "Suggest each agent's picks" says.
+        # The coordinator's own suggestion and notes, whatever "Suggest each agent's picks" says.
         "suggestion": suggestion.model_dump(mode="json") if suggestion is not None else None,
+        "coordinator_notes": coordinator_notes,
         **picks,
     })
     sent_with = None if sent_back is None or sent_back.note is None else tray_text(text=sent_back.note)
@@ -1515,8 +1516,8 @@ WORK_ITEM_GET = Tool(
         " of each markdown and each draft in order."
         " repositories are the work item's, where its agents get folders, and project_repositories every"
         " repository of the project a work item can take, by name and owner/name."
-        " suggestion is the coordinator's newest work_item_suggest for it, or null, and its notes are the"
-        " coordinator's reading of the work, never the person's words. The"
+        " suggestion is the coordinator's newest work_item_suggest for it, or null, and coordinator_notes the"
+        " notes it sent with it, or null: the coordinator's reading of the work, never the person's words. The"
         " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
         " box opens its first agent on, where a null model or effort is the harness's own, and"
         " model_menu: the ids of the models work_item_suggest takes, or null while Cowork doesn't know them yet."

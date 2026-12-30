@@ -15,7 +15,7 @@ from cowork.factory.ask_records import Harness
 from cowork.factory.go_records import GoPick
 from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
-from cowork.factory.work_item_contracts import CoordinatorSuggestion, FlowAgent
+from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.work_items import join_work_item
 from cowork.factory.write_path import write_transaction
 from tests.factory import test_factory_mcp as mcp
@@ -291,4 +291,4 @@ def test_the_contract_marker_names_what_the_change_adds():
     text = (FACTORY_API_MARKERS_DIR / "user-story-update.md").read_text(encoding="utf-8")
     assert TOOL in text and "409 user_story_signed with signed_version" in text
     assert "signed_story_version" in text and "signed_story_version" in SnapshotWorkItem.model_fields
-    assert "notes" in text and "notes" in CoordinatorSuggestion.model_fields
+    assert "coordinator_notes" in text and "coordinator_notes" in SnapshotWorkItem.model_fields

@@ -170,6 +170,10 @@ class SnapshotWorkItem(WorkItem):
     #: The project coordinator's newest suggestion for the work item or to-do (``coordinator_suggestions``), or
     #: None, as always while "Suggest each agent's picks" is off.
     suggestion: CoordinatorSuggestion | None = None
+    #: What the project coordinator noted for Plan, in Markdown, or None where it noted nothing: an agent's reading of
+    #: the work, never the user's words. Plan's start line quotes them. They are no pick, so "Suggest each agent's
+    #: picks" hides none of them (``coordinator_suggestions.coordinator_notes``).
+    coordinator_notes: str | None = None
     #: Whether the Linear ticket that a signed Plan waits for can still be created (``handoffs.takes_linear_ticket``).
     #: It says so only while the item is in progress at Plan, where that wait happens, and is False on every other item.
     takes_linear_ticket: bool

@@ -489,7 +489,7 @@ async def test_work_item_reads_follow_membership_and_the_coordinators_project(
         "repositories": [{"resource_id": "remote", "repo": "example/repository", "base_branch": "staging"}],
         # Every repository of the Project with a remote, which repository_add may add.
         "project_repositories": [{"name": "Repository", "repo": "example/repository"}],
-        "combined_from": [], "suggestion": None, "next": None,
+        "combined_from": [], "suggestion": None, "coordinator_notes": None, "next": None,
     }
     assert await read(member, item.id) == (False, expected)
     # The coordinator also reads each kind's row, which its suggestion leaves out where it matches, and the model menu,
