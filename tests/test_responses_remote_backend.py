@@ -5518,10 +5518,15 @@ async def _site_lessons_turn(
         saved["site_lessons_requested"] = kwargs.get("site_lessons")
         yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
         yield "turn_delta", {"text": "Done."}
+        yield "turn_step", {"step": "addon", "addon_id": "a1", "state": "added"}
         yield "turn_site_lessons", {"entries": _LESSON_ENTRIES}
         yield "turn_history", {"rows": _BROWSER_ROWS}
         yield terminal
 
+    async def relayed(*, correlation_id, data):
+        return [SimpleNamespace(text="only near the sea")]
+
+    monkeypatch.setattr(responses_mod, "relay_addon_step", relayed)
     monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
     await handler._produce_remote(
         conv_id=uuid4(), input_text="find a hotel in Lisbon", original_content="find a hotel in Lisbon",
@@ -5537,7 +5542,7 @@ async def test_a_completed_turns_lessons_are_stored_with_its_typed_values(monkey
     [call] = stored
     assert call["entries"] == _LESSON_ENTRIES
     assert [v for v in call["steps"].typed if v] == ["pestana palace"]
-    assert call["user_texts"] == ["find a hotel in Lisbon"]
+    assert call["user_texts"] == ["find a hotel in Lisbon", "only near the sea"]
 
 
 @pytest.mark.asyncio

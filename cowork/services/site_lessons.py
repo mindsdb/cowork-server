@@ -38,7 +38,7 @@ from anton.core.browser.lesson_store import (
     parse,
     render,
 )
-from anton.core.browser.step_log import StepRecord, user_texts
+from anton.core.browser.step_log import StepRecord, site_key, user_texts
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession, TenantScope, scoped_user_storage_root
@@ -65,6 +65,10 @@ class TurnSteps:
     typed: list[str] = field(default_factory=list)
     visited: list[str] = field(default_factory=list)
     opened: list[str] = field(default_factory=list)
+
+    def sites(self) -> set[str]:
+        """The site of every address the turn opened or got a page of."""
+        return {site for site in map(site_key, [*self.opened, *self.visited]) if site}
 
     def records(self) -> list[StepRecord]:
         """The addresses as anton's step records, for its filters: the coded
@@ -176,17 +180,17 @@ def _values_and_words(
     return values, words
 
 
-def apply_turn_site_lessons(
-    folder: Path, entries: object, user_texts: list[str], steps: TurnSteps | None = None,
-) -> int:
+def apply_turn_site_lessons(folder: Path, entries: object, user_texts: list[str], steps: TurnSteps) -> int:
     """Store the site files of one ``turn_site_lessons`` reply in ``folder``,
     one person's lessons. ``user_texts`` are the person's messages and
-    ``steps`` what the turn's browser calls show: no new line may hold a
-    value of either. Returns how many files were stored."""
+    ``steps`` what the turn's browser calls show: only a site the turn
+    reached gets lessons, and no new line may hold a value of either.
+    Returns how many files were stored."""
     if not isinstance(entries, list):
         _dropped("entry", "not_a_list")
         return 0
     storage = FileLessonStorage(folder)
+    reached = steps.sites()
     checked: list[tuple[str, str, str | None]] = []
     for index, entry in enumerate(entries):
         if index >= MAX_ENTRIES:
@@ -197,6 +201,10 @@ def apply_turn_site_lessons(
             _dropped("entry", reason)
             continue
         site = entry["site"]
+        if site not in reached:
+            # A run's own pages are not in the rows: a site it alone reached loses its lessons.
+            _dropped("entry", "not_reached")
+            continue
         current = storage.load(site)
         if (None if current is None else _text_hash(current)) != entry["base"]:
             _dropped("entry", "conflict")
@@ -204,7 +212,7 @@ def apply_turn_site_lessons(
         checked.append((site, entry["text"], current))
     # A literal of a stored shortcut the turn opened is the site's own word.
     templates = [t.text for site, _, current in checked for t in parse(site, current).templates]
-    values, words = _values_and_words(user_texts, steps or TurnSteps(), templates)
+    values, words = _values_and_words(user_texts, steps, templates)
     stored = 0
     for site, incoming, current in checked:
         text = _checked_text(site, incoming, current, values, words)
@@ -236,15 +244,18 @@ def turn_site_lessons_block(scope: TenantScope, *, comparison: bool) -> dict | N
     return {"write": not comparison}
 
 
-def turn_user_texts(history: list, input_text: str) -> list[str]:
+def turn_user_texts(history: list, input_text: str, added_texts: Iterable[str] = ()) -> list[str]:
     """The person's messages the pod's lesson writer reads: the seeded
-    history and this turn's input."""
+    history, this turn's input and the messages added mid-task. Every added
+    message counts, also one the turn did not take, so the check is never
+    looser than the pod's."""
     # Imported here, not at the top: a rename of these private names in anton
     # must break only this feature, never the server's start. Switch to
     # anton.core.session.lesson_user_texts once the locked anton has it.
     from anton.core.session import _COMPACTED_MARKER, _NOTE_PREFIXES
 
-    return user_texts([*history, {"role": "user", "content": input_text}], _NOTE_PREFIXES, _COMPACTED_MARKER)
+    added = [{"role": "user", "content": text} for text in added_texts]
+    return user_texts([*history, {"role": "user", "content": input_text}, *added], _NOTE_PREFIXES, _COMPACTED_MARKER)
 
 
 def turn_steps(rows: object) -> TurnSteps:

@@ -36,8 +36,13 @@ def _stored(folder: Path) -> SiteLessons:
     return parse(SITE, (folder / f"{SITE}.md").read_text(encoding="utf-8"))
 
 
+def _reached(*sites: str) -> service.TurnSteps:
+    return service.TurnSteps(visited=[f"https://{site}/" for site in sites])
+
+
 def _apply(folder: Path, text: str, *, base: str | None = None, user_texts=(), typed=(), visited=(), opened=()) -> int:
-    steps = service.TurnSteps(typed=list(typed), visited=list(visited), opened=list(opened))
+    visited = [f"https://{SITE}/", *visited]
+    steps = service.TurnSteps(typed=list(typed), visited=visited, opened=list(opened))
     return apply_turn_site_lessons(folder, [{"site": SITE, "text": text, "base": base}], list(user_texts), steps)
 
 
@@ -104,7 +109,7 @@ def test_a_template_on_another_site_is_dropped(tmp_path):
 
 def test_a_bad_site_key_is_refused(tmp_path):
     for site in ("../etc", "Shop.Example", "", 5):
-        assert apply_turn_site_lessons(tmp_path, [{"site": site, "text": "x", "base": None}], []) == 0
+        assert apply_turn_site_lessons(tmp_path, [{"site": site, "text": "x", "base": None}], [], _reached(SITE)) == 0
     assert list(tmp_path.iterdir()) == []
 
 
@@ -136,7 +141,7 @@ def test_caps_hold(tmp_path):
 def test_entries_after_the_tenth_are_dropped(tmp_path):
     sites = [f"site{i}.example" for i in range(MAX_ENTRIES + 2)]
     entries = [{"site": s, "text": _file(site=s, pitfalls=["Close the cookie banner first"]), "base": None} for s in sites]
-    assert apply_turn_site_lessons(tmp_path, entries, []) == MAX_ENTRIES
+    assert apply_turn_site_lessons(tmp_path, entries, [], _reached(*sites)) == MAX_ENTRIES
     assert sorted(p.name for p in tmp_path.glob("*.md")) == sorted(f"{s}.md" for s in sites[:MAX_ENTRIES])
 
 
@@ -149,8 +154,17 @@ def test_bad_entry_types_are_dropped(tmp_path):
         {"site": SITE, "text": "x" * (MAX_TEXT_BYTES + 1), "base": None},
         good,
     ]
-    assert apply_turn_site_lessons(tmp_path, entries, []) == 1
-    assert apply_turn_site_lessons(tmp_path, "not a list", []) == 0
+    assert apply_turn_site_lessons(tmp_path, entries, [], _reached(SITE)) == 1
+    assert apply_turn_site_lessons(tmp_path, "not a list", [], _reached(SITE)) == 0
+
+
+def test_a_site_the_turn_never_reached_gets_no_lessons(tmp_path):
+    entries = [
+        {"site": SITE, "text": _file(pitfalls=["Close the cookie banner first"]), "base": None},
+        {"site": "bank.example", "text": _file(site="bank.example", pitfalls=["Close the cookie banner first"]), "base": None},
+    ]
+    assert apply_turn_site_lessons(tmp_path, entries, [], _reached(SITE)) == 1
+    assert [p.name for p in tmp_path.glob("*.md")] == [f"{SITE}.md"]
 
 
 def test_an_unchanged_file_is_not_written_again(tmp_path):
@@ -199,7 +213,7 @@ def _with_project(monkeypatch, name):
 def _store(text=None):
     entries = [{"site": SITE, "text": text or _file(pitfalls=["Close the cookie banner first"]), "base": None}]
     return service.store_turn_site_lessons(
-        _Session(), conv_id=uuid4(), entries=entries, user_texts=[], steps=service.TurnSteps(),
+        _Session(), conv_id=uuid4(), entries=entries, user_texts=[], steps=_reached(SITE),
     )
 
 
@@ -262,6 +276,14 @@ def test_the_user_texts_are_the_history_and_the_input():
     assert service.turn_user_texts(history, "Lisbon") == ["find a hotel", "Lisbon"]
 
 
+def test_a_message_added_mid_turn_counts_as_the_users_words(tmp_path):
+    texts = service.turn_user_texts([], "find a flight to Rome", ["only Lufthansa please"])
+    assert texts == ["find a flight to Rome", "only Lufthansa please"]
+    text = _file(pitfalls=["Lufthansa fares hide under the Partner tab", "Close the cookie banner first"])
+    _apply(tmp_path, text, user_texts=texts)
+    assert [p.text for p in _stored(tmp_path).pitfalls] == ["Close the cookie banner first"]
+
+
 def test_a_compacted_summary_counts_only_its_goal_as_the_users_words(tmp_path):
     from anton.core.session import _COMPACTED_MARKER
 
@@ -273,7 +295,7 @@ def test_a_compacted_summary_counts_only_its_goal_as_the_users_words(tmp_path):
     pitfall = "The Filters panel takes a few seconds to load after Search"
     site = "www.booking.com"
     entry = {"site": site, "text": _file(pitfalls=[pitfall], site=site), "base": None}
-    assert apply_turn_site_lessons(tmp_path, [entry], texts) == 1
+    assert apply_turn_site_lessons(tmp_path, [entry], texts, _reached(site)) == 1
     stored = parse(site, (tmp_path / f"{site}.md").read_text(encoding="utf-8"))
     assert [p.text for p in stored.pitfalls] == [pitfall]
 

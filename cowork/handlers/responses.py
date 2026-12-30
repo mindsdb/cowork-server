@@ -4754,6 +4754,8 @@ class ResponsesHandler:
             ) if learn_from_sites else None
             pod_rows: object = None
             sent_lessons: object = None
+            # The messages added mid-task, as this server recorded them: the user's words too.
+            added_texts: list[str] = []
 
             async for kind, data in stream_remote_replies(
                 conversation_id=str(conv_id),
@@ -4868,6 +4870,8 @@ class ResponsesHandler:
                         # A message added mid-task (ENG-4194): relayed only for
                         # an addon /addon accepted for this turn.
                         for event in await relay_addon_step(correlation_id=corr, data=data):
+                            if isinstance(getattr(event, "text", None), str):
+                                added_texts.append(event.text)
                             yield event
                     if step == ARTIFACT_CHECK_STEP:
                         # The pod's anton asks the open preview (ENG-4227):
@@ -4970,7 +4974,7 @@ class ResponsesHandler:
             if completed_cleanly and site_lessons is not None and site_lessons["write"] and sent_lessons is not None:
                 await save_turn_site_lessons(
                     conv_id=conv_id, entries=sent_lessons, history=seed.history, input_text=pod_input,
-                    pod_rows=pod_rows, scope=scope, request_id=corr,
+                    added_texts=added_texts, pod_rows=pod_rows, scope=scope, request_id=corr,
                 )
             # The reply stream ended without a raise. Every other exit records
             # the artifacts in end_turn, with no publish and no cards, matching
@@ -6123,6 +6127,7 @@ async def save_turn_site_lessons(
     entries: object,
     history: list,
     input_text: str,
+    added_texts: list[str],
     pod_rows: object,
     scope: TenantScope,
     request_id: str | None,
@@ -6131,7 +6136,7 @@ async def save_turn_site_lessons(
     lessons, in a unit on the file store's threads. Never fails the turn:
     the pod's rows and anton's names it reads them with fail here too."""
     try:
-        user_texts = turn_user_texts(history, input_text)
+        user_texts = turn_user_texts(history, input_text, added_texts)
         steps = turn_steps(pod_rows)
         stored = await run_efs_unit(
             partial(store_turn_site_lessons, conv_id=conv_id, entries=entries, user_texts=user_texts, steps=steps),
