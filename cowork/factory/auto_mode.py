@@ -581,7 +581,8 @@ def log_auto_not_started_in_transaction(*, session: Session, row: AskRow, reason
     line = f"{agent} did not start, because {because}." if because is not None else f"{agent} did not start."
     try:
         item = _row_item(session=session, row=row)
-        stage = _asker_stage(session=session, row=row, item=item)
+        # No agent asks a start that the sidecar offers, so the line goes to the agent that did not start.
+        stage = proposal.flow_agent if row.session_id is None else _asker_stage(session=session, row=row, item=item)
         return _append_log_line(session=session, item=item, stage=stage, line=line, summary=line)
     except (LibraryError, WorkItemNotFound):
         return None

@@ -57,6 +57,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event, events_after
+from cowork.factory.findings_stages import section_text
 from cowork.factory.first_start import FactoryStartPick, first_proposal
 from cowork.factory.events import SessionLaunching, SessionLaunchingData
 from cowork.factory.go_records import GoPick, record_go
@@ -64,11 +65,14 @@ from cowork.factory.hooks import create_hook_app
 from cowork.factory.kind_of_work import seed_kind_of_work
 from cowork.factory.kind_pick_contract import FACTORY_START_PREFILL_PATH
 from cowork.factory.launch_frame import factory_frame
-from cowork.factory.library import store_library_folder, write_page
+from cowork.factory.library import (
+    item_findings_id, page_version_markdown_in_transaction, store_library_folder, write_page,
+)
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.measurement_rollups import get_run_rollup
 from cowork.factory.models import (
-    AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation, FactoryWorkItemRow,
+    AskRow, FactoryClaudeHookState, FactoryHostedExit, FactoryHostedTab, FactoryLaunchCancellation,
+    FactoryWorkItemRow, LibraryPageRow,
 )
 from cowork.factory.otlp_store import LaunchSwitches
 from cowork.factory.records import (
@@ -634,6 +638,13 @@ async def test_hosted_go_launches_on_the_recorded_billing_path(store, go_by, ite
             assert (response.status_code, response.json()) == (409, {"detail": "go_changed"})
             assert_nothing_used(store)
             assert (stored_ask(store).state, stored_ask(store).go_by) == ("open", None)
+            # No agent asked this start, so Auto's line stands in the section of the agent that did not start.
+            with read_transaction(db_uri=store.db_uri) as db:
+                page = db.get(LibraryPageRow, item_findings_id(session=db, work_item_id=store.work_item_id))
+                findings = page_version_markdown_in_transaction(
+                    session=db, page_id=page.page_id, version=page.head_version,
+                )
+            assert "Plan did not start, because the work item went back to Manual." in section_text(findings, title="Plan")
             return
         assert response.status_code == 200, response.text
         assert (response.json()["launch_mode"], response.json()["project_id"]) == ("mindshub", store.project_id)
