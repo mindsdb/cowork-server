@@ -37,6 +37,9 @@ from anton.core.browser.lesson_store import (
     render,
 )
 from anton.core.browser.step_log import user_texts
+# The session's own note prefixes and compacted-summary marker, so these user
+# texts are the ones the pod's writer filtered with. anton exports no public names.
+from anton.core.session import _COMPACTED_MARKER, _NOTE_PREFIXES
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession, TenantScope, scoped_user_storage_root
@@ -202,7 +205,7 @@ def turn_site_lessons_block(session: ScopedSession, *, comparison: bool) -> dict
 def turn_user_texts(history: list, input_text: str) -> list[str]:
     """The person's messages the pod's lesson writer reads: the seeded
     history and this turn's input."""
-    return user_texts([*history, {"role": "user", "content": input_text}])
+    return user_texts([*history, {"role": "user", "content": input_text}], _NOTE_PREFIXES, _COMPACTED_MARKER)
 
 
 def typed_values(rows: object) -> list[str]:

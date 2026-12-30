@@ -231,3 +231,19 @@ def test_typed_values_come_from_the_browser_calls_in_the_history_rows():
 def test_the_user_texts_are_the_history_and_the_input():
     history = [{"role": "user", "content": "find a hotel"}, {"role": "assistant", "content": "Which city?"}]
     assert service.turn_user_texts(history, "Lisbon") == ["find a hotel", "Lisbon"]
+
+
+def test_a_compacted_summary_counts_only_its_goal_as_the_users_words(tmp_path):
+    from anton.core.session import _COMPACTED_MARKER
+
+    summary = (
+        f"{_COMPACTED_MARKER}\n## Goal\nFind a cheap hotel.\n"
+        "## Completed\n- Opened www.booking.com and used the Search box; the Filters panel was slow."
+    )
+    texts = service.turn_user_texts([{"role": "user", "content": summary}], "next please")
+    pitfall = "The Filters panel takes a few seconds to load after Search"
+    site = "www.booking.com"
+    entry = {"site": site, "text": _file(pitfalls=[pitfall], site=site), "base": None}
+    assert apply_turn_site_lessons(tmp_path, [entry], texts) == 1
+    stored = parse(site, (tmp_path / f"{site}.md").read_text(encoding="utf-8"))
+    assert [p.text for p in stored.pitfalls] == [pitfall]
