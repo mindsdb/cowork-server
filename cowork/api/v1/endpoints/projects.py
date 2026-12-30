@@ -1674,11 +1674,19 @@ async def remove_project_artifact(
 
     ref = _artifact_delete_ref(slug)
     await run_db(partial(_require_project_owner, project_id=project_id), scope=scope)
-    source, folder = await resolve_artifact_for_request(
-        scope, ref, project_id=project_id, hide_owner_only=False
-    )
+    try:
+        source, folder = await resolve_artifact_for_request(
+            scope, ref, project_id=project_id, hide_owner_only=False, for_return=body.action == "return"
+        )
+    except OSError as error:
+        if body.action != "return":
+            raise
+        logger.warning(
+            "Could not look up the artifact for return", exc_info=True, extra=log_context(project_id=project_id)
+        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_RETURN_FAILED) from error
     folder_name = folder.name
-    await run_db(partial(_others_artifact_owner, source=source, folder_name=folder_name), scope=scope)
+    expected_owner = await run_db(partial(_others_artifact_owner, source=source, folder_name=folder_name), scope=scope)
     if body.action == "delete":
         await delete_artifact_for_request(
             scope, ref, project_id=project_id, principal=principal, removed_by_project_owner=True
@@ -1689,6 +1697,7 @@ async def remove_project_artifact(
         partial(
             _return_artifact,
             project_id=project_id,
+            expected_owner=expected_owner,
             principal=principal,
             source=source,
             folder_name=folder_name,
@@ -1724,10 +1733,7 @@ def _others_artifact_owner(session: ScopedSession, *, source, folder_name: str) 
     return resolution.owner_user_id
 
 
-_RETURN_REFUSED = (
-    "This artifact can't be moved out of the project safely, so it stayed where it is. "
-    "Delete it instead."
-)
+_RETURN_REFUSED = "Could not safely give this artifact back. Refresh the project and try again."
 _RETURN_FAILED = "Could not give this artifact back to its owner. Try again in a moment."
 
 
@@ -1739,6 +1745,7 @@ def _return_artifact(
     source,
     folder_name: str,
     expected_id: str | None,
+    expected_owner: str | None = None,
 ) -> UUID:
     """Give the artifact back in one file store unit: the project's owner,
     the artifact's recorded owner and, for an id, the artifact the folder
@@ -1754,6 +1761,8 @@ def _return_artifact(
     service = ProjectService(session)
     project = service.get_project(project_id)
     try:
+        if expected_owner is not None and owner_id != expected_owner:
+            raise FolderMoveRefused("The artifact owner changed while waiting for the return")
         dest = give_back_artifact(
             service,
             project,

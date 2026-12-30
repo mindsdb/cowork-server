@@ -1393,7 +1393,7 @@ def test_a_give_back_that_fails_leaves_no_personal_project_and_answers_json(clie
     if failure == "folder":
         monkeypatch.setattr(ProjectService, "_mkdir_in_root", _raises(errno.ENOSPC))
     elif failure == "pin":
-        monkeypatch.setattr(artifact_move, "makedirs_below_nofollow", _raises(errno.EIO))
+        monkeypatch.setattr(artifact_move, "dir_mkdir", _raises(errno.EIO))
     elif failure == "rename":
         monkeypatch.setattr(artifact_move, "dir_rename", _raises(errno.EIO))
     else:
@@ -1646,6 +1646,89 @@ def test_a_project_owner_without_artifact_manage_gives_back_but_does_not_delete(
     assert (artifacts / "bobs-chart" / "index.html").is_file()
     assert returned.status_code == 200, returned.text
     assert not (artifacts / "bobs-table").exists()
+
+
+def test_return_rechecks_the_owner_while_waiting_for_a_file_worker(client, org, monkeypatch):
+    from cowork.api.v1.endpoints import projects
+    from cowork.services.artifact_ownership import artifact_resource_key
+    from cowork.services.shared_resources import ARTIFACT
+
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    _project_root_artifact(created, org, BOB, "chart")
+    original = projects._return_artifact
+
+    def after_wait(session, **kwargs):
+        key = artifact_resource_key(UUID(pid), "chart")
+        with Session(_engine()) as raw:
+            row = raw.exec(select(SharedResourceAttribution).where(
+                SharedResourceAttribution.org_id == org,
+                SharedResourceAttribution.resource_kind == ARTIFACT,
+                SharedResourceAttribution.resource_key == key,
+            )).one()
+            row.created_by_id = CAROL
+            raw.commit()
+        return original(session, **kwargs)
+
+    monkeypatch.setattr(projects, "_return_artifact", after_wait)
+    result = client.post(f"/api/v1/projects/{pid}/artifacts/chart/remove", json={"action": "return"}, headers=_h(org, ALICE))
+    assert result.status_code == 409, result.text
+    assert (Path(created["path"]) / ".anton" / "artifacts" / "chart" / "index.html").is_file()
+    for user in (BOB, CAROL):
+        assert not _personal_projects(org, user, created)
+
+
+def test_a_busy_return_does_not_lose_a_share_notice(client, org, monkeypatch):
+    from cowork.models.notice import Notice
+    from cowork.services import project_give_back, shared_resources
+
+    mindshub_sharing_answers(monkeypatch)
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, users=[BOB])
+    conv = client.post("/api/v1/conversations/", json={"topic": "bob", "projectId": pid}, headers=_h(org, BOB))
+    assert conv.status_code == 201
+    attempted = []
+
+    def busy(access, owner_user_id, source):
+        attempted.append(owner_user_id)
+        raise shared_resources._resource_busy()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_give_back, "_personal_project_lock", busy)
+        saved = client.put(
+            f"/api/v1/projects/{pid}/sharing",
+            json={"allowed_user_ids": [CAROL], "notify": True},
+            headers=_h(org, ALICE),
+        )
+    assert saved.status_code == 200, saved.text
+    assert attempted == [BOB]
+    with Session(_engine()) as raw:
+        notices = raw.exec(select(Notice).where(Notice.org_id == org, Notice.kind == "project.shared")).all()
+        assert [n.user_id for n in notices] == [CAROL]
+        assert str(raw.get(Conversation, UUID(conv.json()["id"])).project_id) == pid
+    personal = next(p for p in _listed(client, org, BOB) if p["display_label"] == f"personal-{created['display_name']}")
+    with Session(_engine()) as raw:
+        assert str(raw.get(Conversation, UUID(conv.json()["id"])).project_id) == personal["id"]
+
+
+@pytest.mark.parametrize("failure", [FileNotFoundError("missing parent"), ValueError("no free name")])
+def test_personal_directory_allocation_failure_is_not_a_missing_artifact(client, org, monkeypatch, failure):
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    _project_root_artifact(created, org, BOB, "chart")
+
+    def unavailable(self, base):
+        raise failure
+
+    monkeypatch.setattr(ProjectService, "_allocate_project_dir", unavailable)
+    res = client.post(f"/api/v1/projects/{pid}/artifacts/chart/remove", json={"action": "return"}, headers=_h(org, ALICE))
+    assert res.status_code == 503, res.text
+    assert res.json()["detail"]
+    assert not _personal_projects(org, BOB, created)
+    assert (Path(created["path"]) / ".anton" / "artifacts" / "chart" / "index.html").is_file()
 
 
 def test_sharing_a_project_can_notify_the_people_it_adds(client, org, monkeypatch):

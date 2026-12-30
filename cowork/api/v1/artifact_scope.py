@@ -321,6 +321,32 @@ def _reviewable_among(
     return ResolvedArtifact(held.source, held.folder, held.metadata, False)
 
 
+def _return_matches(
+    plan: RootsPlan, *, artifact_id: str, own_first: bool
+) -> tuple[list[ProjectArtifacts], list[HeldFolder]]:
+    """A return must distinguish a failed read from an absent artifact.
+
+    Read the caller's roots without the best-effort identity cache, then
+    verify matches using only folder names discovered by the server. Other
+    members' legacy roots retain the usual lookup and draft-review rules.
+    """
+    own = discover_roots(plan, own_only=True, strict=True).sources()
+    matches: list[HeldFolder] = []
+    for item in folders_holding_strictly(own, artifact_id=artifact_id):
+        checked = resolve_recorded_folder(item.source, item.folder.name, artifact_id)
+        if checked.check is FolderCheck.UNREADABLE:
+            raise OSError("Could not verify the artifact for return")
+        if checked.check is FolderCheck.HOLDS:
+            matches.append(HeldFolder(item.source, checked.folder, checked.metadata))
+    if plan.owner_filter and (not own_first or not matches):
+        # Include co-members' workspaces when deciding a review grant or
+        # recording every location. Never classify those as our own.
+        readable = set(own)
+        others = [root for root in discover_roots(plan).unfiltered() if root not in readable]
+        matches.extend(artifact_folders_holding(others, artifact_id=artifact_id))
+    return own, matches
+
+
 def _scan_found(
     plan: RootsPlan,
     *,
@@ -329,6 +355,7 @@ def _scan_found(
     read: Callable[[ResolvedArtifact], T],
     own_first: bool,
     recorded: Location | None,
+    for_return: bool = False,
 ) -> _Scanned:
     """A scan of the plan's roots: every folder there that holds the id, a
     co-member's legacy roots included, the caller's answer from those, then
@@ -350,15 +377,19 @@ def _scan_found(
 
     `recorded` is the folder a trusted location row names: among two or more
     folders that would answer 409, it answers (_reviewable_among)."""
-    found = discover_roots(plan, own_only=own_first)
-    matches = artifact_folders_holding(found.sources(), artifact_id=artifact_id) if own_first else []
-    if not matches:
-        if own_first:
-            found = discover_roots(plan)
-        matches = artifact_folders_holding(found.unfiltered(), artifact_id=artifact_id)
+    if for_return:
+        own, matches = _return_matches(plan, artifact_id=artifact_id, own_first=own_first)
+    else:
+        found = discover_roots(plan, own_only=own_first)
+        matches = artifact_folders_holding(found.sources(), artifact_id=artifact_id) if own_first else []
+        if not matches:
+            if own_first:
+                found = discover_roots(plan)
+            matches = artifact_folders_holding(found.unfiltered(), artifact_id=artifact_id)
+        own = found.sources()
     folders = _locations(matches)
     try:
-        artifact = _reviewable_among(matches, own=found.sources(), org_id=org_id, recorded=recorded)
+        artifact = _reviewable_among(matches, own=own, org_id=org_id, recorded=recorded)
     except HTTPException as refusal:
         return _Scanned(folders, refusal=refusal)
     return _Scanned(folders, reviewed=ReviewedRead(artifact, read(artifact)))
@@ -480,6 +511,7 @@ def _open_or_scan(
     org_id: str | None,
     read: Callable[[ResolvedArtifact], T],
     keeps_rows: bool,
+    for_return: bool = False,
 ) -> _Found:
     """The file store half of a lookup: the row's folder (_open_recorded),
     then, unless it answered, the plan's roots (_scan_found). When rows are
@@ -519,6 +551,7 @@ def _open_or_scan(
         read=read,
         own_first=settled,
         recorded=_trusted_row(lookup, opened),
+        for_return=for_return,
     )
     if settled:
         row = lookup.row
@@ -574,6 +607,7 @@ async def _review(
     artifact_id: str,
     read: Callable[[ResolvedArtifact], T],
     hide_owner_only: bool = True,
+    for_return: bool = False,
 ) -> ReviewedRead[T]:
     """The lookup behind review_artifact_for_request and
     review_artifact_and_read: the location row's folder when the row answers
@@ -592,6 +626,7 @@ async def _review(
     found = await run_efs(
         partial(
             _open_or_scan, lookup, artifact_id=artifact_id, org_id=scope.org_id, read=read, keeps_rows=keeps_rows,
+            for_return=for_return,
         ),
         scope=scope,
     )
@@ -623,7 +658,8 @@ async def _review(
 
 
 async def review_artifact_for_request(
-    scope: TenantScope, project_ref: str, artifact_id: str, *, hide_owner_only: bool = True
+    scope: TenantScope, project_ref: str, artifact_id: str, *, hide_owner_only: bool = True,
+    for_return: bool = False,
 ) -> ResolvedArtifact:
     """Resolve an artifact the caller may at least review, and say which it is.
 
@@ -662,6 +698,7 @@ async def review_artifact_for_request(
             artifact_id=artifact_id,
             read=_read_nothing,
             hide_owner_only=hide_owner_only,
+            for_return=for_return,
         )
     ).artifact
 

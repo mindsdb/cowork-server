@@ -6,6 +6,7 @@ agent-produced artifacts.
 """
 from __future__ import annotations
 
+import errno
 import logging
 import mimetypes
 import os
@@ -166,7 +167,7 @@ def _artifact_folder_name(source, folder: Path) -> str:
     return relative.name
 
 
-def _legacy_artifact_for_sources(sources, folder_name: str):
+def _legacy_artifact_for_sources(sources, folder_name: str, *, for_return: bool = False):
     """Find an exact, real directory entry below an authorized pinned root."""
     from cowork.services.artifact_identity import opened_artifact_root
 
@@ -177,17 +178,23 @@ def _legacy_artifact_for_sources(sources, folder_name: str):
                     for entry in entries:
                         if entry.name != folder_name:
                             continue
-                        try:
-                            if entry.is_symlink() or not entry.is_dir(
-                                follow_symlinks=False
-                            ):
-                                break
-                        except OSError:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                             break
                         return source, root.path / entry.name
-        except (OSError, ValueError):
+        except (FileNotFoundError, NotADirectoryError, ValueError):
             continue
+        except OSError as exc:
+            if for_return and exc.errno != errno.ELOOP:
+                raise
     return None, None
+
+
+def _legacy_artifact_for_return(plan: RootsPlan, folder_name: str):
+    """Read only the authorized roots, reporting storage failures to Give back."""
+    from cowork.services.artifact_roots import discover_roots
+
+    sources = discover_roots(plan, own_only=True, strict=True).sources()
+    return _legacy_artifact_for_sources(sources, folder_name, for_return=True)
 
 
 def _legacy_artifact_in_plan(plan: RootsPlan, folder_name: str):
@@ -1046,7 +1053,8 @@ async def take_down_credential(scope: TenantScope) -> tuple[str, str]:
 
 
 async def resolve_artifact_for_request(
-    scope: TenantScope, ref: _ArtifactDeleteRef, *, project_id: UUID, hide_owner_only: bool = True
+    scope: TenantScope, ref: _ArtifactDeleteRef, *, project_id: UUID, hide_owner_only: bool = True,
+    for_return: bool = False,
 ) -> tuple[ProjectArtifacts, Path]:
     """The root and folder of one artifact of one project the caller may at
     least review, by its id or (older desktop clients) its folder name; 404
@@ -1074,7 +1082,7 @@ async def resolve_artifact_for_request(
         from cowork.api.v1.artifact_scope import review_artifact_for_request
 
         source, folder, _metadata, _is_own = await review_artifact_for_request(
-            scope, project_ref, artifact_id, hide_owner_only=hide_owner_only
+            scope, project_ref, artifact_id, hide_owner_only=hide_owner_only, for_return=for_return
         )
     else:
         # The legacy name is compared with entries discovered under each
@@ -1082,9 +1090,8 @@ async def resolve_artifact_for_request(
         # artifact folders are not eligible for mutation.
         assert ref.legacy_slug is not None
         plan = await _scoped_project_plan(scope, project_id)
-        source, folder = await run_efs(
-            partial(_legacy_artifact_in_plan, plan, ref.legacy_slug), scope=scope
-        )
+        lookup = _legacy_artifact_for_return if for_return else _legacy_artifact_in_plan
+        source, folder = await run_efs(partial(lookup, plan, ref.legacy_slug), scope=scope)
     if source is None or folder is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
     return source, folder

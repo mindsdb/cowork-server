@@ -40,12 +40,12 @@ from cowork.common.paths import (
     dir_scandir,
     dir_unlink,
     is_child_name,
-    makedirs_below_nofollow,
 )
 from cowork.services.artifact_identity import (
     _component,
     _holds_no_id,
     _opened_child_directory,
+    _opened_from_trusted_root,
     opened_artifact_root,
     read_full_id,
 )
@@ -108,11 +108,40 @@ def links_refused(what: str) -> Iterator[None]:
 
 
 @contextmanager
+def _opened_destination_child(parent: PinnedDir, name: str) -> Iterator[PinnedDir]:
+    """Open a child, undoing only this call's mkdir if the open or move fails."""
+    name = _child(name)
+    try:
+        dir_mkdir(parent, name)
+    except FileExistsError:
+        created = None
+    else:
+        # Capture identity before the open. Storage may refuse that very open.
+        created = dir_lstat(parent, name)
+    try:
+        with _opened_child_directory(parent, name) as child:
+            if created is not None and _identity(child) != (created.st_dev, created.st_ino):
+                raise FolderMoveRefused(f"{name!r} changed while opening the destination")
+            yield child
+    except BaseException:
+        if created is not None:
+            try:
+                if os.path.samestat(created, dir_lstat(parent, name)):
+                    # Never recurse. A completed move or a concurrent writer
+                    # can have filled the folder even on a failed request.
+                    dir_rmdir(parent, name)
+            except OSError as error:
+                if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                    logger.warning("Could not remove empty destination folder %r", name, exc_info=True)
+        raise
+
+
+@contextmanager
 def pinned_artifact_roots(*, source: Project, dest: Project) -> Iterator[PinnedRoots]:
     """Both projects' ``.anton/artifacts`` folders, opened from the server's
     trusted root with every folder below it opened without following a link
-    (``opened_artifact_root``). The destination's is created first, the same
-    way (``makedirs_below_nofollow``).
+    (``opened_artifact_root``). Create only descendants of an existing project.
+    On failure the stack unwinds those directories from the inside out.
 
     Raises FileNotFoundError when the source has no artifacts folder, and
     FolderMoveRefused when a folder on the way to either one is a link or a
@@ -127,8 +156,9 @@ def pinned_artifact_roots(*, source: Project, dest: Project) -> Iterator[PinnedR
         with links_refused("an artifacts folder"):
             src = stack.enter_context(opened_artifact_root(source_root))
             try:
-                makedirs_below_nofollow(Path(dest.path), target=Path(dest_root.base))
-                dst = stack.enter_context(opened_artifact_root(dest_root))
+                dst = stack.enter_context(_opened_from_trusted_root(Path(dest.path)))
+                for name in dest_root.root_parts:
+                    dst = stack.enter_context(_opened_destination_child(dst, name))
             except FileNotFoundError as error:
                 raise FolderMoveRefused("the destination's artifacts folder is gone") from error
         yield PinnedRoots(src, dst)
