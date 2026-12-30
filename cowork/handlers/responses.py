@@ -4942,12 +4942,6 @@ class ResponsesHandler:
                     close_card_tools()
                     completed_cleanly = True
                     pod_touched = tracked_artifacts_from_reply(data)
-                    if site_lessons is not None and site_lessons["write"] and sent_lessons is not None:
-                        await save_turn_site_lessons(
-                            conv_id=conv_id, entries=sent_lessons,
-                            user_texts=turn_user_texts(seed.history, pod_input), typed=typed_values(pod_rows),
-                            scope=scope, request_id=corr,
-                        )
                     break
                 elif kind == "turn_failed":
                     close_card_tools()
@@ -4973,6 +4967,12 @@ class ResponsesHandler:
                     failure.update(data)
                     raise _RemoteTurnFailed()
 
+            if completed_cleanly and site_lessons is not None and site_lessons["write"] and sent_lessons is not None:
+                await save_turn_site_lessons(
+                    conv_id=conv_id, entries=sent_lessons,
+                    user_texts=turn_user_texts(seed.history, pod_input), typed=typed_values(pod_rows),
+                    scope=scope, request_id=corr,
+                )
             # The reply stream ended without a raise. Every other exit records
             # the artifacts in end_turn, with no publish and no cards, matching
             # the in-process path, where Stop/error produce no cards. Outside
