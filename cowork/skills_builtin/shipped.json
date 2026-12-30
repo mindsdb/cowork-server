@@ -475,13 +475,15 @@
     "version": 25
   },
   "look-into": {
-    "current": "5092c68d9dc12f7e95aec44a3f94f5d71ce288a1dbeb20e41e229f07ee80b0a0",
+    "current": "764f654484e5a464a7a70def2ea2b9a57a40fa50a7e7f7f006e11287303dd9b6",
     "introduced": 25,
     "shipped": [
-      "5092c68d9dc12f7e95aec44a3f94f5d71ce288a1dbeb20e41e229f07ee80b0a0"
+      "5092c68d9dc12f7e95aec44a3f94f5d71ce288a1dbeb20e41e229f07ee80b0a0",
+      "764f654484e5a464a7a70def2ea2b9a57a40fa50a7e7f7f006e11287303dd9b6"
     ],
     "shipped_skills": [
-      "1029ee1ca6f2af70277cb1f465d808d0d49d36764a6b381c6e63d06262ec255f"
+      "1029ee1ca6f2af70277cb1f465d808d0d49d36764a6b381c6e63d06262ec255f",
+      "7a0c6b5d2f930fc35f8351689d173201b2c2be902a33628712c0ecd238ef5120"
     ],
     "version": 25
   },

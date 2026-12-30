@@ -20,7 +20,7 @@ from cowork.factory.contract import (
     FACTORY_SEND_RECORD_PATH, FACTORY_SUB_SESSIONS_PATH, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH,
     SESSION_SUB_SESSION_PATH, SESSION_SUB_SESSION_REPORT_PATH,
 )
-from cowork.factory import events, sub_session_reports
+from cowork.factory import anton_events, anton_ticket_line, events, sub_session_reports
 from cowork.factory.event_stream import append_event
 from cowork.factory.handoffs import current_flow_session, starts_on_their_way
 from cowork.factory.inbox_new import _waits_for_nothing
@@ -669,14 +669,14 @@ async def test_an_anton_sub_session_takes_the_line_in_its_chat_and_not_while_sto
     session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
     _runs_on(build, session_id, "anton")
     seq = _projection(build, session_id).launch_seq
-    monkeypatch.setattr(sub_session_reports, "read_anton_launch", lambda **_: SimpleNamespace(launch_seq=seq))
+    monkeypatch.setattr(anton_events, "read_anton_launch", lambda **_: SimpleNamespace(launch_seq=seq))
     deliveries = []
 
     async def send(*, read, settle, agent_warmup):
         deliveries.append(read())
         return True
 
-    monkeypatch.setattr(sub_session_reports, "send_when_free", send)
+    monkeypatch.setattr(anton_ticket_line, "send_when_free", send)
     path = SESSION_SUB_SESSION_REPORT_PATH.format(session_id=session_id)
     assert (await build.client.post(path, headers=START)).status_code == 204
     while sub_session_reports._sending:

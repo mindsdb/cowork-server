@@ -15,12 +15,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from functools import partial
+from typing import TYPE_CHECKING
 
 from sqlmodel import Session
 
 from cowork.factory import events
-from cowork.factory.anton_events import read_anton_launch
-from cowork.factory.anton_ticket_line import Delivery, send_when_free
 from cowork.factory.ask_answers import AskError
 from cowork.factory.engine_kept_line import desktop_engine, give_line, refuse_blocked
 from cowork.factory.engine_plan_go import sender_lock
@@ -29,6 +28,9 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import active_launch_in_transaction, agent_names, stored_projection
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.write_path import read_transaction, write_transaction
+
+if TYPE_CHECKING:
+    from cowork.factory.anton_ticket_line import Delivery
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +90,9 @@ def _ask(*, db_uri: str, owner: str, session_id: str) -> tuple[str, SessionProje
 
 def _anton_delivery(*, db_uri: str, session_id: str, line: str, launch_seq: int) -> Delivery | None:
     """The line while the chat's agent still runs the launch the person pressed on, and no Stop holds it."""
+    from cowork.factory.anton_events import read_anton_launch
+    from cowork.factory.anton_ticket_line import Delivery
+
     with read_transaction(db_uri=db_uri) as session:
         launch = read_anton_launch(db=session, db_uri=db_uri, session_id=session_id)
         row = stored_projection(session=session, session_id=session_id)
@@ -99,6 +104,9 @@ def _anton_delivery(*, db_uri: str, session_id: str, line: str, launch_seq: int)
 
 async def _send_to_chat(*, db_uri: str, session_id: str, line: str, launch_seq: int,
                         agent_warmup: asyncio.Task | None) -> None:
+    # Every agent's send records load this module, so only an Anton report loads the chat's code.
+    from cowork.factory.anton_ticket_line import send_when_free
+
     try:
         sent = await send_when_free(
             read=partial(_anton_delivery, db_uri=db_uri, session_id=session_id, line=line, launch_seq=launch_seq),
