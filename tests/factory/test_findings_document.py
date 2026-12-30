@@ -600,6 +600,46 @@ def test_a_new_question_goes_below_the_stages_and_above_the_change_log(shared_bu
                                     "- [q1] Keep the archive?\n\n## Change log\n\nLogged.\n")
 
 
+ANSWERED = "- [q1] Which database?\n  **Answer (user):** Postgres, on the shared host"
+
+
+@pytest.mark.parametrize(("page", "sent", "kept"), [
+    ([ANSWERED], [ANSWERED, "- [q2] Which port?"], f"{ANSWERED}\n\n- [q2] Which port?"),
+    ([], ["- [q1] Which database?", "- [q2] Which port?"], "- [q1] Which database?\n\n- [q2] Which port?"),
+    # A copy of an entry adds only what the first one lacks, such as the person's answer.
+    ([ANSWERED], ["- [q1] Which database?", f"{ANSWERED}\n- [q2] Which port?"], f"{ANSWERED}\n\n- [q2] Which port?"),
+    ([ANSWERED, "- [q2] Which port?"], [ANSWERED, "- [q2] Which port?\n- [q3] Which host?"],
+     f"{ANSWERED}\n\n- [q2] Which port?\n\n- [q3] Which host?"),
+    # The save leaves the page's second section out.
+    (["- [q2] Which port?", ANSWERED], ["- [q2] Which port?\n- [q3] Which host?"],
+     f"- [q2] Which port?\n\n- [q3] Which host?\n\n{ANSWERED}"),
+], ids=["a second one added", "two new ones", "a copy without the answer", "the page has two", "one of the pages two left out"])
+def test_every_needs_your_word_section_of_a_save_ends_in_the_pages_one(shared_build, page, sent, kept):
+    _, read, edit, save = shared_build
+
+    def body(parts):
+        return "# T\n\n## Plan\n\nSeen.\n\n" + "".join(f"## Needs your word\n\n{part}\n\n" for part in parts)
+
+    edit(f"{body(page)}## Change log\n")
+    save(f"{body(sent)}## Build\n\nPassed.\n", read().version)
+    assert read().body_markdown == (
+        f"# T\n\n## Plan\n\nSeen.\n\n## Build\n\nPassed.\n\n## Needs your word\n\n{kept}\n\n## Change log\n"
+    )
+
+
+@pytest.mark.parametrize("sent", [
+    ["- [q2] Which port?", "- [q3] Which host?"], ["- [q1] Which database?", "- [q2] Which port?"],
+], ids=["the entry", "the answer"])
+def test_two_needs_your_word_sections_cannot_drop_an_entry_or_an_answer(shared_build, sent):
+    _, read, edit, save = shared_build
+    edit(f"# T\n\n## Needs your word\n\n{ANSWERED}\n")
+    before = read()
+    with pytest.raises(library.LibraryError, match="invalid_argument") as refused:
+        save("# T\n\n" + "\n\n".join(f"## Needs your word\n\n{part}" for part in sent), before.version)
+    assert refused.value.details == {"action": "Keep the existing entries under ## Needs your word."}
+    assert read() == before
+
+
 def test_a_section_the_user_added_can_be_answered_in_place(shared_build):
     _, read, edit, save = shared_build
     edit("# T\n\n## Build\n\nPassed.\n\n## My notes\n\nWhy twice?\n\n## Change log\n")

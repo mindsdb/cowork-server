@@ -12,7 +12,7 @@ unclosed fences or comments reads in linear time.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
@@ -26,6 +26,7 @@ ANSWER_PREFIX = "  **Answer (user):**"
 _ITEM = re.compile(r"- \[(q[1-9][0-9]*)\] (.*)")
 # Linear can reserialize Markdown lists when it saves the shared document.
 _SHARED_ITEM = re.compile(r"[-*+] \[(q[1-9][0-9]*)\] (.*)")
+_LIST_ENTRY = re.compile(r"[-*+][ \t]")
 #: A backtick fence's opening line holds no other backtick, as CommonMark has it, so ```code``` is inline code.
 _FENCE_OPEN = re.compile(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)")
 _LEVEL_1_OR_2_HEADING = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
@@ -237,6 +238,25 @@ def read_needs_your_word(markdown: str, *, shared: bool = False) -> list[NeedsYo
         elif not seen_section and line == SECTION_HEADING:
             in_section = seen_section = True
     return items
+
+
+def merged_questions(texts: Sequence[str]) -> str:
+    """What several ``## Needs your word`` sections hold, as one section's text, with their entries in order. An entry
+    an earlier section has stays once, with the lines that only a later copy has under it, such as its answer."""
+    if len(texts) == 1:
+        return texts[0]
+    entries: list[list[str]] = []
+    for text in texts:
+        lines = page_lines(_appended_text(markdown=text).rstrip())
+        starts = [index for index, line in _visible_lines(lines=lines) if _LIST_ENTRY.match(line)]
+        for start, end in zip([0, *starts], [*starts, len(lines)]):
+            entry = page_lines("\n".join(lines[start:end]).rstrip())
+            earlier = next((held for held in entries if held[0].strip() == entry[0].strip()), None)
+            if earlier is not None:
+                earlier.extend(line for line in entry if line not in earlier)
+            elif any(entry):
+                entries.append(entry)
+    return "\n\n".join("\n".join(entry) for entry in entries)
 
 
 def answer_line(text: str) -> str:

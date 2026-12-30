@@ -76,8 +76,8 @@ from cowork.factory.library_contracts import (
 from cowork.factory.findings_asks import same_question, sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
 from cowork.factory.findings_section import (
-    _LEADING_BLANK_LINES, SECTION_HEADING, _appended_text, _line_ends_before_an_append, _visible_lines, page_lines,
-    read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
+    _LEADING_BLANK_LINES, SECTION_HEADING, _appended_text, _line_ends_before_an_append, _visible_lines, merged_questions,
+    page_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
 )
 from cowork.factory.findings_stages import (
     EARLIER_DESCRIPTION, SESSION_HEADING, dated_decisions, demoted, holds_only_dated_decisions, section_text,
@@ -2376,7 +2376,8 @@ def _added_below(*, kept: str, sent: str) -> str | None:
 
 def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Sequence[str], same_writer: bool) -> str:
     """The Findings page ``head`` with the changes an agent's save of ``markdown`` may make: to the section of its own
-    ``stage``, one of the work item's ``stages``, and to the user's questions.
+    ``stage``, one of the work item's ``stages``, and to the user's questions, which stay in one section
+    (``merged_questions``).
 
     The page is built from ``head``, so its title, its order and every section the save leaves out stay. A save that
     changes the section of another stage or of a session, the earlier description or the text above the first section
@@ -2412,7 +2413,8 @@ def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Se
 
     texts = [text for _, text in page]
     new_sections: dict[int, list[str]] = {}
-    own_text = questions = ""
+    own_text = ""
+    questions: list[str] = []
     previous = first - 1
     for name, text in incoming[sent_first:]:
         group = places.get(name)
@@ -2436,8 +2438,8 @@ def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Se
             if added is None or added and index is None:
                 raise refused(name)
             loose.append(added)
-        elif name == SECTION_HEADING and index is None:
-            questions = sent
+        elif name == SECTION_HEADING:
+            questions.append(sent)
         elif index is not None:
             if sent != kept:
                 texts[index] = _changed_section(name=name, original=texts[index], proposed=text, stage=stage)
@@ -2447,13 +2449,24 @@ def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Se
             loose.append(text)
         previous = previous if index is None else index
 
+    asked = [index for index, (name, _) in enumerate(page) if name == SECTION_HEADING]
+    question_text = ""
+    if questions:
+        # The page keeps one such section, with the entries of each one in the save and of any the save leaves out.
+        question_text = _changed_section(
+            name=SECTION_HEADING, original="".join(texts[index] for index in asked), stage=stage,
+            proposed=merged_questions([*questions, *(section_body(texts[index]) for index in asked[len(questions):])]),
+        )
+        for index in asked[1:]:
+            texts[index] = ""
+
     result: list[str] = []
     for index, text in enumerate(texts):
         for part in (text, *new_sections.get(index, ())):
             if result and result[-1] and not result[-1].endswith(("\r", "\n")):
                 result.append("\n\n")
             result.append(part)
-    body = with_section("".join(result), title=SECTION_HEADING.removeprefix("## "), text=questions, stages=stages)
+    body = with_section("".join(result), title=SECTION_HEADING.removeprefix("## "), text=question_text, stages=stages)
 
     current = section_text(head, title=stage)
     report = demoted("\n\n".join(_LEADING_BLANK_LINES.sub("", part).rstrip() for part in loose if part.strip()))
