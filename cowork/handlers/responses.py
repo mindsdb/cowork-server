@@ -267,6 +267,19 @@ def _own_search_target(settings) -> fast_search.SearchTarget | None:
     return fast_search.SearchTarget(base_url=base_url, api_key=key.get_secret_value(), kind=provider.value)
 
 
+def _strips_citations(web: fast_search.WebHandoff | None, *, grounded: bool) -> bool:
+    """Whether a direct answer's [n] markers for the turn's card numbers are
+    taken out. A grounded answer (given the numbered sources) keeps them only
+    for a client that shows the cards, which link them. An answer that fell
+    back to the model's own web search (the screening wasn't done) was given
+    no numbers: a client that shows the cards has them taken out, so none of
+    the model's own brackets reads as a link to a card it never saw; any
+    other client gets the text as the model wrote it."""
+    if web is None:
+        return False
+    return not web.citations if grounded else web.citations
+
+
 def _web_lead_events(web: fast_search.WebHandoff | None) -> list[dict]:
     """An agent turn's saved events start with its search's
     ``response.web_sources``, when the client shows sources, so a reload
@@ -1485,7 +1498,7 @@ class ResponsesHandler:
                         reset_trace_context(token)
                     if completed is not None:
                         text = completed.text
-                        if web is not None and not web.citations:
+                        if _strips_citations(web, grounded=grounded is not None):
                             text = fast_search.strip_citations(text, len(web.search.results))
                         try:
                             return await self._handle_direct_response(
@@ -3151,9 +3164,8 @@ class ResponsesHandler:
                 found = await web.screened(wait=_SCREEN_WAIT_SECONDS) if web is not None else None
                 web_rows = tuple(fast_search.tool_rows(found)) if found is not None else ()
             return web_rows
-        stripper = (
-            fast_search.CitationStripper(len(web.search.results)) if web is not None and not web.citations else None
-        )
+        # Set once the answer knows whether it is grounded (`_citation_stripper`).
+        stripper: fast_search.CitationStripper | None = None
 
         async def without_citations(chunks):
             """The answer's chunks with their [n] markers taken out, for a
@@ -3285,7 +3297,7 @@ class ResponsesHandler:
                     extra={
                         "event": "direct_answer_delegated",
                         "model": binding.model,
-                        "grounded": web is not None,
+                        "grounded": grounded is not None,
                         **log_context(request_id=corr, conversation_id=conv_id),
                     },
                 )
@@ -3303,6 +3315,8 @@ class ResponsesHandler:
             from cowork.services.content_safety import ContentSafetySettings, MAX_CONTENT_CHARS, check_content
             first_text = answer.first_text
             remaining_text = answer.rest()
+            if _strips_citations(web, grounded=grounded is not None):
+                stripper = fast_search.CitationStripper(len(web.search.results))
             if stripper is not None:
                 first_text = stripper.feed(first_text)
                 remaining_text = without_citations(remaining_text)

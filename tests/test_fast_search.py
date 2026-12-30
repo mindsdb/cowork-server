@@ -1495,3 +1495,84 @@ async def test_a_grounded_answer_waits_briefly_for_the_screening_then_runs_as_be
     # Not screened in time: no unscreened source reached the answer's prompt.
     assert seen["sources"] is None
     assert asyncio.get_running_loop().time() - started < 2
+
+
+async def _fallback_answer(monkeypatch, *, citations: bool, chunks, delegate=False):
+    """A direct answer whose screening isn't done: it runs on the model's own search."""
+    from cowork.handlers import responses
+    from cowork.streaming.registry import TurnLifecycle
+
+    monkeypatch.setattr(responses, "_GROUNDED_SCREEN_WAIT_SECONDS", 0.01)
+    seen = {}
+
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None):
+        seen["sources"] = sources
+        if delegate:
+            return None
+
+        async def events():
+            for chunk in chunks[1:]:
+                yield _text(chunk)
+            yield _complete()
+
+        return direct_answer.DirectAnswer(first_text=chunks[0], _events=events())
+
+    monkeypatch.setattr(direct_answer, "start_answer", fake_start)
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    buffer = _Buffer()
+
+    async def hand_over():
+        await buffer.close("completed")
+
+    await handler._produce_answer(
+        lifecycle=TurnLifecycle(), conv_id=await _conversation(), original_content="q", question="q",
+        route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.9),
+        binding=RouterBinding(provider=_Provider([]), model="m", label="x"), history=_HISTORY,
+        trace_metadata={}, buffer=buffer, delegate=hand_over,
+        web=fast_search.WebHandoff(
+            search=_found(), citations=citations, screening=asyncio.get_running_loop().create_future(),
+        ),
+    )
+    assert seen["sources"] is None
+    deltas = [_payload(f)["delta"] for f in buffer.frames if f.startswith("event: response.output_text.delta")]
+    return "".join(deltas)
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_answer_keeps_its_text_for_a_client_without_cards(monkeypatch):
+    text = await _fallback_answer(monkeypatch, citations=False, chunks=["Flight was in 1903 [1]", " per NASA."])
+
+    # Given no numbered sources, nothing of the model's text is touched.
+    assert text == "Flight was in 1903 [1] per NASA."
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_answer_links_no_card_for_a_client_that_shows_them(monkeypatch):
+    text = await _fallback_answer(monkeypatch, citations=True, chunks=["Flight was in 1903 [1]", " per NASA."])
+
+    # The cards are up, but the model never saw them: no bracket may read as a link to one.
+    assert text == "Flight was in 1903 per NASA."
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_answer_that_delegates_logs_it_as_not_grounded(monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    await _fallback_answer(monkeypatch, citations=True, chunks=["x"], delegate=True)
+
+    (record,) = [r for r in caplog.records if getattr(r, "event", None) == "direct_answer_delegated"]
+    assert record.grounded is False
+
+
+@pytest.mark.parametrize(
+    ("grounded", "citations", "strips"),
+    [(True, True, False), (True, False, True), (False, True, True), (False, False, False)],
+)
+def test_which_answers_lose_their_bracket_numbers(grounded, citations, strips):
+    """Both the streamed and the non-streamed direct answer decide with this."""
+    from cowork.handlers.responses import _strips_citations
+
+    assert _strips_citations(fast_search.WebHandoff(search=_found(), citations=citations), grounded=grounded) is strips
+    assert _strips_citations(None, grounded=False) is False
