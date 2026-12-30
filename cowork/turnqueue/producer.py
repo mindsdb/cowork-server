@@ -1265,7 +1265,8 @@ _JOB_READBACK_COUNT = 5
 # Replies a turn streams to the client before it ends; each needs the
 # workspace authorized first. `TurnReply.kind` lists the kinds it accepts.
 _STREAMED_REPLY_KINDS = (
-    "turn_delta", "turn_step", "turn_memory", "turn_skill", "turn_connector", "turn_history", "turn_compaction",
+    "turn_delta", "turn_step", "turn_memory", "turn_skill", "turn_connector", "turn_site_lessons", "turn_history",
+    "turn_compaction",
 )
 
 

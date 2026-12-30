@@ -2313,6 +2313,22 @@ async def test_turn_compaction_reaches_the_caller(monkeypatch):
     assert items == [("turn_compaction", payload), ("turn_completed", {})]
 
 
+@pytest.mark.asyncio
+async def test_turn_site_lessons_reaches_the_caller(monkeypatch):
+    """Dropped by the same whitelist, a cloud turn's site lessons never reach
+    the handler that checks and stores them."""
+    payload = {"entries": [{"site": "shop.example", "text": "# Site lessons: shop.example\n", "base": None}]}
+    fake = FakeRedis(replies=[
+        ("scratchpad:reply:conv-1", _reply("turn_site_lessons", payload)),
+        ("scratchpad:reply:conv-1", _reply("turn_completed", {})),
+    ])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    items = await _drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m"))
+    assert items == [("turn_site_lessons", payload), ("turn_completed", {})]
+
+
 pytestmark = pytest.mark.usefixtures("granted_product_permissions")
 
 

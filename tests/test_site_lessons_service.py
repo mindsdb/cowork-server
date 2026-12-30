@@ -1,0 +1,154 @@
+"""Site lessons a cloud turn sends back are checked again before they are stored."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import date
+from pathlib import Path
+
+from anton.core.browser.lesson_store import MAX_PITFALLS, Lesson, SiteLessons, parse, render
+
+from cowork.services.site_lessons import MAX_ENTRIES, MAX_TEXT_BYTES, apply_turn_site_lessons
+
+SITE = "shop.example"
+_DAY = date(2026, 12, 1)
+
+
+def _lesson(text: str, **meta) -> Lesson:
+    return Lesson(text=text, created=_DAY, last_success=_DAY, **meta)
+
+
+def _file(*, pitfalls=(), paths=(), templates=(), site=SITE) -> str:
+    return render(SiteLessons(
+        site=site, pitfalls=[_lesson(t) for t in pitfalls], paths=list(paths), templates=list(templates),
+    ))
+
+
+def _hash(text: str | None) -> str | None:
+    return None if text is None else hashlib.sha256(text.encode()).hexdigest()
+
+
+def _stored(folder: Path) -> SiteLessons:
+    return parse(SITE, (folder / f"{SITE}.md").read_text(encoding="utf-8"))
+
+
+def _apply(folder: Path, text: str, *, base: str | None = None, user_texts=(), typed=()) -> int:
+    return apply_turn_site_lessons(folder, [{"site": SITE, "text": text, "base": base}], list(user_texts), typed)
+
+
+def test_a_clean_file_is_stored(tmp_path):
+    text = _file(pitfalls=["The search box needs a click before typing"])
+    assert _apply(tmp_path, text) == 1
+    assert [p.text for p in _stored(tmp_path).pitfalls] == ["The search box needs a click before typing"]
+
+
+def test_a_new_line_with_an_email_is_dropped(tmp_path):
+    _apply(tmp_path, _file(pitfalls=["Sign in as ann@example.com first", "Close the cookie banner first"]))
+    assert [p.text for p in _stored(tmp_path).pitfalls] == ["Close the cookie banner first"]
+
+
+def test_a_new_line_with_a_user_value_is_dropped(tmp_path):
+    text = _file(pitfalls=["Filter by Lisbon in the sidebar", "Close the cookie banner first"])
+    _apply(tmp_path, text, user_texts=["Find a hotel in Lisbon for two"])
+    assert [p.text for p in _stored(tmp_path).pitfalls] == ["Close the cookie banner first"]
+
+
+def test_a_new_line_with_a_typed_value_is_dropped(tmp_path):
+    text = _file(pitfalls=["Type pestana palace in the search box", "Close the cookie banner first"])
+    _apply(tmp_path, text, typed=["pestana palace"])
+    assert [p.text for p in _stored(tmp_path).pitfalls] == ["Close the cookie banner first"]
+
+
+def test_a_stored_line_that_holds_this_turns_value_is_kept(tmp_path):
+    current = _file(pitfalls=["Filter by Lisbon in the sidebar"])
+    (tmp_path / f"{SITE}.md").write_text(current, encoding="utf-8")
+    text = _file(pitfalls=["Filter by Lisbon in the sidebar", "Close the cookie banner first"])
+    assert _apply(tmp_path, text, base=_hash(current), user_texts=["Find a hotel in Lisbon"]) == 1
+    assert [p.text for p in _stored(tmp_path).pitfalls] == ["Filter by Lisbon in the sidebar", "Close the cookie banner first"]
+
+
+def test_a_stored_line_gets_no_new_goal_with_a_user_value(tmp_path):
+    path = _lesson("Search, then open the first result", goal="find a hotel")
+    current = _file(paths=[path])
+    (tmp_path / f"{SITE}.md").write_text(current, encoding="utf-8")
+    changed = _lesson("Search, then open the first result", goal="find a hotel in Lisbon")
+    _apply(tmp_path, _file(paths=[changed]), base=_hash(current), user_texts=["Find a hotel in Lisbon"])
+    assert _stored(tmp_path).paths == []
+
+
+def test_a_new_place_with_a_user_word_is_cleared(tmp_path):
+    pitfall = _lesson("The list loads late", place="/hotels link:ann lee")
+    _apply(tmp_path, render(SiteLessons(SITE, pitfalls=[pitfall])), user_texts=["book for ann lee"])
+    [kept] = _stored(tmp_path).pitfalls
+    assert kept.text == "The list loads late" and kept.place == ""
+
+
+def test_a_new_template_with_the_users_city_is_dropped(tmp_path):
+    in_path = _lesson("https://shop.example/hotels/lisbon?q={query}", goal="hotel search")
+    in_query = _lesson("https://shop.example/stays?city=porto&q={query}", goal="stay search")
+    ok = _lesson("https://shop.example/search?q={query}", goal="product search")
+    _apply(tmp_path, _file(templates=[in_path, in_query, ok]), user_texts=["hotels in Lisbon please, or porto"])
+    assert [t.text for t in _stored(tmp_path).templates] == ["https://shop.example/search?q={query}"]
+
+
+def test_a_template_on_another_site_is_dropped(tmp_path):
+    other = _lesson("https://other.example/search?q={query}", goal="search")
+    assert _apply(tmp_path, _file(templates=[other], pitfalls=["Close the cookie banner first"])) == 1
+    assert _stored(tmp_path).templates == []
+
+
+def test_a_bad_site_key_is_refused(tmp_path):
+    for site in ("../etc", "Shop.Example", "", 5):
+        assert apply_turn_site_lessons(tmp_path, [{"site": site, "text": "x", "base": None}], []) == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_wrong_header_is_rewritten(tmp_path):
+    text = _file(pitfalls=["Close the cookie banner first"], site="evil.example")
+    assert _apply(tmp_path, text) == 1
+    assert (tmp_path / f"{SITE}.md").read_text(encoding="utf-8").startswith(f"# Site lessons: {SITE}\n")
+
+
+def test_a_stale_base_is_dropped(tmp_path):
+    current = _file(pitfalls=["Close the cookie banner first"])
+    (tmp_path / f"{SITE}.md").write_text(current, encoding="utf-8")
+    assert _apply(tmp_path, _file(pitfalls=["Scroll to load more"]), base=_hash("older text")) == 0
+    assert _apply(tmp_path, _file(pitfalls=["Scroll to load more"]), base=None) == 0
+    assert (tmp_path / f"{SITE}.md").read_text(encoding="utf-8") == current
+
+
+def test_a_base_for_a_file_that_is_gone_is_dropped(tmp_path):
+    assert _apply(tmp_path, _file(pitfalls=["Scroll to load more"]), base=_hash("old")) == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_caps_hold(tmp_path):
+    many = [f"Pitfall number {word}" for word in ("one two three four five six seven eight nine ten eleven twelve").split()]
+    _apply(tmp_path, _file(pitfalls=many))
+    assert len(_stored(tmp_path).pitfalls) == MAX_PITFALLS
+
+
+def test_entries_after_the_tenth_are_dropped(tmp_path):
+    sites = [f"site{i}.example" for i in range(MAX_ENTRIES + 2)]
+    entries = [{"site": s, "text": _file(site=s, pitfalls=["Close the cookie banner first"]), "base": None} for s in sites]
+    assert apply_turn_site_lessons(tmp_path, entries, []) == MAX_ENTRIES
+    assert sorted(p.name for p in tmp_path.glob("*.md")) == sorted(f"{s}.md" for s in sites[:MAX_ENTRIES])
+
+
+def test_bad_entry_types_are_dropped(tmp_path):
+    good = {"site": SITE, "text": _file(pitfalls=["Close the cookie banner first"]), "base": None}
+    entries = [
+        "not a dict",
+        {"site": SITE, "text": 5, "base": None},
+        {"site": SITE, "text": "x", "base": 5},
+        {"site": SITE, "text": "x" * (MAX_TEXT_BYTES + 1), "base": None},
+        good,
+    ]
+    assert apply_turn_site_lessons(tmp_path, entries, []) == 1
+    assert apply_turn_site_lessons(tmp_path, "not a list", []) == 0
+
+
+def test_an_unchanged_file_is_not_written_again(tmp_path):
+    current = _file(pitfalls=["Close the cookie banner first"])
+    (tmp_path / f"{SITE}.md").write_text(current, encoding="utf-8")
+    assert _apply(tmp_path, current, base=_hash(current)) == 0
