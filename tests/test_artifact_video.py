@@ -559,6 +559,15 @@ def test_a_video_range_goes_out_while_content_safety_checks_are_required(app_cli
     assert other.status_code == 503
 
 
+def test_a_whole_video_goes_out_while_content_safety_checks_are_required(app_client, served, monkeypatch):
+    monkeypatch.setenv("COWORK_CONTENT_SAFETY_REQUIRED", "true")
+    url = f"/api/v1/artifacts/drafts/local/{ARTIFACT_HEX}"
+    video = app_client.get(f"{url}/promo.mp4")
+    assert video.status_code == 200 and video.content == VIDEO
+    assert video.headers["x-content-type-options"] == "nosniff"
+    assert app_client.get(f"{url}/promo.video.json").status_code == 503
+
+
 @pytest.mark.parametrize("media_type,headers,allowed", [
     ("video/mp4", {"X-Content-Type-Options": "nosniff"}, True),
     ("video/webm", {"X-Content-Type-Options": "nosniff"}, True),
@@ -566,7 +575,8 @@ def test_a_video_range_goes_out_while_content_safety_checks_are_required(app_cli
     ("application/json", {"X-Content-Type-Options": "nosniff"}, False),
     ("text/plain", {"X-Content-Type-Options": "nosniff"}, False),
 ])
-async def test_only_a_nosniff_video_206_skips_the_safety_check(monkeypatch, media_type, headers, allowed):
+@pytest.mark.parametrize("status_code", [200, 206])
+async def test_only_a_nosniff_video_skips_the_safety_check(monkeypatch, media_type, headers, allowed, status_code):
     from contextlib import ExitStack
 
     from cowork.api.v1.pinned_response import PinnedStreamingResponse
@@ -574,7 +584,7 @@ async def test_only_a_nosniff_video_206_skips_the_safety_check(monkeypatch, medi
     monkeypatch.setenv("COWORK_CONTENT_SAFETY_REQUIRED", "true")
     response = PinnedStreamingResponse(
         iter([b"0123456789"]), resources=ExitStack(), scope=LOCAL_SCOPE,
-        media_type=media_type, status_code=206, headers=headers,
+        media_type=media_type, status_code=status_code, headers=headers,
     )
     sent = []
 
@@ -586,7 +596,7 @@ async def test_only_a_nosniff_video_206_skips_the_safety_check(monkeypatch, medi
 
     if allowed:
         await response({"type": "http", "method": "GET", "headers": []}, receive, send)
-        assert sent[0]["status"] == 206 and sent[-1].get("body", b"") in (b"", b"0123456789")
+        assert sent[0]["status"] == status_code and sent[-1].get("body", b"") in (b"", b"0123456789")
     else:
         with pytest.raises(HTTPException) as exc:
             await response({"type": "http", "method": "GET", "headers": []}, receive, send)
