@@ -1748,9 +1748,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     `site_lessons` is ``{"write": bool}`` for a turn whose person has "Learn
     from sites" on, after the caller made their lessons folder
     (cowork.services.site_lessons.turn_site_lessons_block). The controller
-    then mounts the folder read only and the pod reads the lessons from it,
-    with or without a browser this turn, so the mount stays the same between
-    turns. None sends no field.
+    then mounts the folder read only, with or without a browser this turn,
+    so the mount stays the same between turns. The pod reads the lessons only
+    in a turn with a browser. None sends no field.
     `zdr` is the caller's ZDR state when the handler already has it; None reads it here.
     `note_zdr` is handed the state the turn ran with, for its push."""
     settings = TurnQueueSettings()

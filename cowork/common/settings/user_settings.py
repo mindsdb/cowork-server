@@ -916,9 +916,10 @@ class UserSettings(Settings):
         title="Show The Browser Only When Needed",
         description="Show the agent's browser only when it needs the person.",
     )
-    # Untagged like browser_enabled. On, a desktop turn with the app's own
-    # browser shows the agent its lessons for each site and learns new ones
-    # after the turn, into the person's own folder. Apart from memory settings.
+    # Untagged like browser_enabled. On, a turn with a browser shows the agent
+    # its lessons for each site and learns new ones after the turn, into the
+    # person's own folder: the desktop app's browser, and cloud turns, whose
+    # server checks and stores them (cowork.services.site_lessons). Apart from memory settings.
     learn_from_sites: bool = Field(
         default=True,
         title="Learn From Sites",
