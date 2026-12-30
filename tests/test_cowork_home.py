@@ -474,6 +474,7 @@ _PER_ORGANIZATION_OVERRIDES = {
     "COWORK_CODING_DIR",
     "ANTON_SKILLS_ROOT_DIR",
     "ANTON_COWORK_STATE_DIR",
+    "COWORK_SITE_LESSONS_DIR",
 }
 
 
@@ -492,6 +493,8 @@ _APP_SETTINGS_PATH = "cowork/common/settings/app_settings.py"
 _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
     _callsite(*spec)
     for spec in (
+        # The voice loop's round log sits beside the desktop's cowork-server.log: the install's, not an organization's.
+        ("cowork/services/voice_computer.py", "round_log_path", "cowork_home() / 'logs' / ROUND_LOG"),
         # The dotenv and provider config must survive organization switches.
         ("cowork/server.py", "create_app.env_path", "cowork_home() / '.env'"),
         ("cowork/migrations.py", "_ENV_PATH", "cowork_home() / '.env'"),
@@ -575,6 +578,12 @@ _PER_ORGANIZATION_COWORK_HOME_CALLS = {
         (_APP_SETTINGS_PATH, "ConnectorSettings.vault_dir", "str(cowork_home() / 'data-vault')", "COWORK_VAULT_DIR"),
         (_APP_SETTINGS_PATH, "MemorySettings.root_dir", "str(cowork_home() / 'memory')", "COWORK_MEMORY_DIR"),
         (_APP_SETTINGS_PATH, "StreamSettings.dir", "str(cowork_home() / 'streams')", "COWORK_STREAMS_DIR"),
+        (
+            _APP_SETTINGS_PATH,
+            "AppSettings.site_lessons_dir",
+            "str(cowork_home() / 'site_lessons')",
+            "COWORK_SITE_LESSONS_DIR",
+        ),
         (
             "cowork/harnesses/anton_harness/settings.py",
             "AntonHarnessSettings.skills_root_dir",
@@ -779,6 +788,7 @@ def test_every_per_organization_override_is_a_real_knob(monkeypatch, tmp_path):
         "ConnectorSettings.vault_dir": lambda: AppSettings(_env_file=None).connector.vault_dir,
         "MemorySettings.root_dir": lambda: AppSettings(_env_file=None).memory.root_dir,
         "StreamSettings.dir": lambda: StreamSettings(_env_file=None).dir,
+        "AppSettings.site_lessons_dir": lambda: AppSettings(_env_file=None).site_lessons_dir,
         "AntonHarnessSettings.skills_root_dir": lambda: AntonHarnessSettings(
             _env_file=None
         ).skills_root_dir,

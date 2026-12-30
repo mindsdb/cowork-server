@@ -203,21 +203,9 @@ async def get_mcp_identity(engine: str, body: McpIdentityRequest):
     # Only an MCP engine's identity needs a tool call Electron can't make itself.
     if engine not in registry.mcp_engines():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No MCP identity resolution for {engine!r}.")
-    # Capability-gated like the harness's own discovery call. Every anton this
-    # server can start with has anton.core.mcp (ENG-1816): it predates the
-    # anton.core.artifacts.internal_files constants the server imports at
-    # startup. So the 501 serves only an anton too old to start this server,
-    # and says what is true there: this build cannot do MCP identity
-    # resolution at all.
-    try:
-        from anton.core.mcp.servers import mcp_server_url
-        from anton.core.mcp.wiring import call_mcp_tool
-    except ImportError as exc:
-        _log.warning("MCP identity resolution unavailable for %s: installed anton has no anton.core.mcp", engine)
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail=f"This build's anton has no MCP client, so {engine} identity cannot be resolved.",
-        ) from exc
+    from anton.core.mcp.servers import mcp_server_url
+    from anton.core.mcp.wiring import call_mcp_tool
+
     # An anton that predates this engine's server URL would otherwise fail
     # inside call_mcp_tool, and the user would be told to try again.
     if mcp_server_url(engine) is None:

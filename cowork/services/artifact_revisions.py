@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from anton.core.artifacts.internal_files import INLINE_STATE_MAX_BYTES
 from pydantic import ValidationError
 
 from cowork.common.logger import log_context
@@ -94,10 +95,6 @@ INLINE_SNAPSHOT_FILE = "snapshot.json"
 # one re-publishes nothing.
 INLINE_PAGE_FILES = frozenset({INLINE_STATE_FILE, INLINE_SNAPSHOT_FILE})
 INLINE_STATE_TYPE = "html-app"
-try:  # anton's own limit, where the installed anton has it
-    from anton.core.artifacts.internal_files import INLINE_STATE_MAX_BYTES
-except ImportError:  # pragma: no cover - an anton from before ENG-4684
-    INLINE_STATE_MAX_BYTES = 32 * 1024
 MAX_SOURCE_BYTES = 2_000_000
 # Documents (ENG-4687): the binary kinds of file_page.PUBLISHABLE_FILE_SUFFIXES.
 # A document primary is journalled like an editable source, so it gets
@@ -953,12 +950,15 @@ def _protected_revision_ids(folder: Path, manifest: Manifest) -> set[str]:
         if repair.status in {"queued", "ready"}:
             protected.update(i for i in (repair.base_revision_id, repair.revision_id) if i)
     # The journal doesn't know which file is the primary, so each live entry
-    # protects its revision on every path it could name.
-    for published in load_published_map(folder).values():
-        for path in {r.path for r in manifest.revisions}:
-            revision = _published_entry_revision(manifest, published, path)
-            if revision is not None:
-                protected.add(revision.id)
+    # protects its revision on every path it could name. A record sits at the
+    # root or beside its page.
+    paths = {r.path for r in manifest.revisions}
+    for record_dir in {folder, *((folder / path).parent for path in paths)}:
+        for published in load_published_map(record_dir).values():
+            for path in paths:
+                revision = _published_entry_revision(manifest, published, path)
+                if revision is not None:
+                    protected.add(revision.id)
     return protected
 
 
@@ -2431,6 +2431,10 @@ def _published_entry_revision(manifest: Manifest, entry: object, rel_path: str) 
     """published_revision's choice, from a manifest already read: also what
     the byte budget keeps (_protected_revision_ids)."""
     if not isinstance(entry, dict) or not entry.get("report_id") or entry.get("published") is False:
+        return None
+    if "published_revision_id" in entry and entry["published_revision_id"] is None:
+        # The publish looked and could not tell: a guess by time could name
+        # the wrong version.
         return None
     recorded = manifest.revision(entry.get("published_revision_id"))
     if recorded is not None and recorded.path == rel_path:

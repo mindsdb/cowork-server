@@ -8,6 +8,7 @@ revision journal.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from cowork.schemas.artifact_access import ArtifactAccessRequest
 from cowork.services import artifact_locks, artifact_revisions
 from cowork.services.artifact_identity import ensure_full_id
 from cowork.services.artifact_metadata import ArtifactMetadata
+from cowork.services.publish import publish_artifact
 from _async_stub import awaitable
 
 ORG_SCOPE = TenantScope(
@@ -233,3 +235,63 @@ def test_the_workspace_load_says_which_revision_is_live(folder, monkeypatch):
 
     assert state.result["publishedRevision"]["id"] == first["id"]
     assert state.result["revision"]["id"] != first["id"]
+
+
+@pytest.fixture
+def nested_page(folder):
+    (folder / "report.html").unlink()
+    page = folder / "dist" / "report.html"
+    page.parent.mkdir()
+    page.write_text("<html><body>v1</body></html>")
+    (folder / "metadata.json").write_text(
+        json.dumps({"slug": "rep", "type": "html-app", "primary": "dist/report.html"})
+    )
+    return page
+
+
+def _live_revision(folder) -> dict | None:
+    artifact_id, metadata = ensure_full_id(folder)
+    return aw._workspace_state(
+        SimpleNamespace(project_id="proj-1", base=folder.parent), folder, metadata, artifact_id, None,
+        with_export=False,
+    ).result["publishedRevision"]
+
+
+def test_a_nested_pages_publish_names_the_revision_it_put_live(folder, nested_page, monkeypatch):
+    """The revision is captured after the file's mtime, so only the recorded
+    id tells the published v2 from v1."""
+    _clock(monkeypatch, "2026-11-01T10:00:00+00:00", "2026-11-01T11:00:00+00:00", "2026-11-01T12:00:00+00:00")
+    _capture(folder)
+    nested_page.write_text("<html><body>v2</body></html>")
+    mtime = _epoch("2026-11-01T10:30:00")
+    os.utime(nested_page, (mtime, mtime))
+    second = _capture(folder)
+    monkeypatch.setattr(
+        "anton.publisher.publish",
+        lambda *_a, **_kw: {"view_url": "https://view.example/r/1", "report_id": "r1", "md5": "m"},
+    )
+    publish_artifact(
+        folder, artifacts_base=folder.parent, api_key="k", publish_url="https://4nton.ai",
+        access=ArtifactAccessRequest(mode="public"),
+    )
+    nested_page.write_text("<html><body>v3</body></html>")
+
+    assert _live_revision(folder)["id"] == second["id"]
+
+
+def test_a_record_that_could_not_name_its_revision_names_none(folder, nested_page, monkeypatch):
+    """A guess by time could show the wrong version as the live one."""
+    _clock(monkeypatch, "2026-11-01T10:00:00+00:00")
+    _capture(folder)
+    _published(nested_page.parent, published_mtime=_epoch("2026-11-01T10:00:00"), published_revision_id=None)
+
+    assert _live_revision(folder) is None
+
+
+def test_the_workspace_load_reads_the_record_beside_a_nested_page(folder, nested_page, monkeypatch):
+    _clock(monkeypatch, "2026-11-01T10:00:00+00:00", "2026-11-01T11:00:00+00:00")
+    first = _capture(folder)
+    _published(nested_page.parent, published_mtime=_epoch("2026-11-01T10:00:00"))
+    nested_page.write_text("<html><body>v2</body></html>")
+
+    assert _live_revision(folder)["id"] == first["id"]

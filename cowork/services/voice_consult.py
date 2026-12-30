@@ -9,13 +9,13 @@ providers; a turn key minted where the hosted server keeps none). ``plan``
 asks the coding role, the fast one; ``help`` the planning role, the agent's
 own model, which reads the screenshot (a model without vision gets no image:
 anton drops it). Its tools are the voice_step tools over the same ranked
-element table ``/decide`` gives the step loop (``voice_tools``), and the
+element table v1's step reads (``voice_tools``), and the
 ``next`` it calls is checked against that table (``act_request``), so it is
 always a step the client can run. Short prompt, small answer, and
 ``TIMEOUT_S`` (``HELP_TIMEOUT_S`` for help, a reasoning model reading up to
 three pictures): past it, or on any failure, the answer is not confident.
 A confident ``next`` comes with its ``act``, the helper's ``POST /act`` body
-as /decide gives it, so the client runs it like a decided step.
+as a decided step carries it, so the client runs it like one.
 
 The person's lessons and past actions that share words with the objective
 go in the prompt (``voice_memory``). When the client reports that a
@@ -287,17 +287,16 @@ async def consult(
     return out
 
 
-def outcome_action(scope: Any, consult_id: str) -> voice_memory.Action | None:
-    """A consult whose fix worked, as the finished task a lesson is
-    considered from; None for an unknown consult or another person's."""
-    kept = _kept.pop(consult_id, None)
-    if kept is None or kept[0] != _owner(scope):
-        return None
-    _owner_key, objective, app, plan, next_step = kept
-    fix = "; ".join(plan) if plan else ""
-    if next_step:
-        fix = f"{fix}; then {next_step['name']} {json.dumps(next_step['arguments'])}".strip("; ")
-    return voice_memory.Action(
-        call_id=consult_id, tool="operate_computer", arguments={"goal": objective, "app": app},
-        result=f"The steps were stuck; this worked: {fix}",
-    )
+# ── step mode (ENG-5822): one consult of the person's planning model when a step is stuck ──
+#
+# Step mode picks one macro per instruction (``voice_step``, step_macros.json). When a picked step ran and its check
+# failed, the client may ask once for a recovery: the person's planning model reads what was said, the call's memory,
+# a fresh read of the screen, the step tried and what its check saw, and calls exactly one step-macros tool (or ask, a
+# precise question for the person), or says it can't. The answer is checked against the contract, names take the
+# screen's spelling (as ``voice_step.pick``'s), and a risky step still asks: a send or a delete comes back as confirm,
+# a booking, a payment or a risky command as can't. One consult per instruction, and none after a refuse or a confirm.
+
+
+# ── compose: the text the person asked to be written, from their model (step mode's compose picks) ──
+
+

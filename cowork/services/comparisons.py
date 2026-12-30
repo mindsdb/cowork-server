@@ -18,6 +18,7 @@ conversation into a real project, and from then on it is an ordinary task.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -1047,26 +1048,37 @@ def _blocked(engine: str | None) -> bool:
     return spec.category in BLOCKED_CONNECTOR_CATEGORIES or engine in BLOCKED_CONNECTOR_ENGINES
 
 
-async def blocked_connections(scope: TenantScope) -> list[dict]:
-    """The caller's connections a comparison side must not use, as the
-    `{engine, name}` pairs the turn path's `disabled` list already takes.
-
-    Listed from where each surface reads connections: the local vault on
-    desktop, auth's turn-key connection list for a hosted turn. Raises when the
-    list cannot be read, so a caller fails the turn rather than running a side
-    that might still reach a messaging app.
-    """
+async def listed_connections(scope: TenantScope, *, client=None) -> list[dict]:
+    """The caller's connections as `{engine, name}` pairs, listed from where
+    each surface reads them: the local vault on desktop, auth's turn-key
+    connection list for a hosted turn (on ``client`` when given). Raises when
+    the list cannot be read."""
     if scope.org_mode:
         from cowork.common.settings.app_settings import TurnQueueSettings
         from cowork.turnqueue.auth_keys import list_active_connections
 
         items = await list_active_connections(
-            org_id=scope.org_id, user_id=scope.user_id, settings=TurnQueueSettings()
+            org_id=scope.org_id, user_id=scope.user_id, settings=TurnQueueSettings(), client=client,
         )
     else:
         from cowork.services.connectors.connections import ConnectionsService
 
-        items = [{"engine": c.engine, "name": c.name} for c in ConnectionsService(scope).list()]
+        # The vault is read from files: off the event loop.
+        items = await asyncio.to_thread(
+            lambda: [{"engine": c.engine, "name": c.name} for c in ConnectionsService(scope).list()]
+        )
+    return [{"engine": item.get("engine"), "name": item.get("name")} for item in items]
+
+
+async def blocked_connections(scope: TenantScope) -> list[dict]:
+    """The caller's connections a comparison side must not use, as the
+    `{engine, name}` pairs the turn path's `disabled` list already takes.
+
+    Listed by `listed_connections`. Raises when the list cannot be read, so a
+    caller fails the turn rather than running a side that might still reach a
+    messaging app.
+    """
+    items = await listed_connections(scope)
     return [
         {"engine": item.get("engine"), "name": item.get("name")}
         for item in items
@@ -1183,7 +1195,7 @@ def _copy_children(
     with dir_scandir(src) as scan:
         names = sorted(entry.name for entry in scan)
     for name in names:
-        if top_level and org_mode and name == "conversations":
+        if top_level and org_mode and name.casefold() == "conversations":
             continue
         if top_level and parts != "all" and (name == ".anton") != (parts == "agent"):
             continue

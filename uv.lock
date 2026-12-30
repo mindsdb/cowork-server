@@ -3,9 +3,11 @@ revision = 3
 requires-python = ">=3.12, <3.14"
 resolution-markers = [
     "python_full_version >= '3.13' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "(python_full_version >= '3.13' and platform_machine != 'x86_64') or (python_full_version >= '3.13' and sys_platform != 'darwin')",
+    "python_full_version >= '3.13' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version >= '3.13' and sys_platform != 'darwin'",
     "python_full_version < '3.13' and platform_machine == 'x86_64' and sys_platform == 'darwin'",
-    "(python_full_version < '3.13' and platform_machine != 'x86_64') or (python_full_version < '3.13' and sys_platform != 'darwin')",
+    "python_full_version < '3.13' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.13' and sys_platform != 'darwin'",
 ]
 
 [[package]]
@@ -142,7 +144,7 @@ wheels = [
 
 [[package]]
 name = "anton-agent"
-version = "2.26.12.22.1rc7"
+version = "2.26.12.30.1rc6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anthropic" },
@@ -165,9 +167,9 @@ dependencies = [
     { name = "truststore" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/50/da/62f0a7f0049f4cd34942f96c2199fa2d91bf52be4c6a3b6e8b8e8fcb6ddf/anton_agent-2.26.12.22.1rc7.tar.gz", hash = "sha256:f59548a05f0d97f9ec6f4469d421b98823846bf66a964272776e508df57152a1", size = 10438752, upload-time = "2026-12-22T17:22:55.383Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/45/46/c77c4257acaa2ff8e61fb05e3df9d4371561e6ca4c0c38f5ca68f6bbe34b/anton_agent-2.26.12.30.1rc6.tar.gz", hash = "sha256:1a1d6dc4c3331074a6a9d336a89a14fb0e85a5064a8df0a04f9e4626b6d68656", size = 10529503, upload-time = "2026-12-30T15:59:22.235Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/29/3d/d59fb5a03405ac58ad04a63374fa5f63e1ed36de372416b5016eae75b728/anton_agent-2.26.12.22.1rc7-py3-none-any.whl", hash = "sha256:0f22f91a81b0a5c1dd000a1c42f81e846ed6b3c75e22ae0bbc72a4a839f031cc", size = 6943833, upload-time = "2026-12-22T17:22:53.103Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/94/6833874545f322fa555b4d8dc2e0179c7b458aa15a58426b3a3c56376d1d/anton_agent-2.26.12.30.1rc6-py3-none-any.whl", hash = "sha256:265155703664f43a2dbef159718ff59bfaef81d839d3786795d16d2018e30c88", size = 6976709, upload-time = "2026-12-30T15:59:20.195Z" },
 ]
 
 [[package]]
@@ -474,6 +476,7 @@ requires-dist = [
     { name = "discord-py", marker = "extra == 'channels'", specifier = ">=2.3.0" },
     { name = "fastapi", specifier = ">=0.136.1" },
     { name = "google-re2", specifier = ">=1.1" },
+    { name = "google-re2", marker = "sys_platform == 'darwin'", specifier = "<1.1.20261208" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.27" },
     { name = "lxml", specifier = "==6.1.3" },
     { name = "markdown", specifier = "==3.11.2" },
@@ -540,8 +543,10 @@ name = "cryptography"
 version = "50.0.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "(python_full_version >= '3.13' and platform_machine != 'x86_64') or (python_full_version >= '3.13' and sys_platform != 'darwin')",
-    "(python_full_version < '3.13' and platform_machine != 'x86_64') or (python_full_version < '3.13' and sys_platform != 'darwin')",
+    "python_full_version >= '3.13' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version >= '3.13' and sys_platform != 'darwin'",
+    "python_full_version < '3.13' and platform_machine != 'x86_64' and sys_platform == 'darwin'",
+    "python_full_version < '3.13' and sys_platform != 'darwin'",
 ]
 dependencies = [
     { name = "cffi", marker = "platform_python_implementation != 'PyPy'" },

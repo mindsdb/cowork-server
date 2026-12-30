@@ -302,7 +302,7 @@ def test_a_refused_saves_restore_checks_the_stamp_its_narrowing_wrote_on_postgre
     stage = choices._stage_choice
     locked: list = []
 
-    def stage_while_another_session_tries_the_lock(session, *, key, choice):
+    def stage_while_another_session_tries_the_lock(session, *, key, choice, owner_only=None):
         with engine.connect() as other:
             with pytest.raises(OperationalError):
                 other.execute(
@@ -310,7 +310,7 @@ def test_a_refused_saves_restore_checks_the_stamp_its_narrowing_wrote_on_postgre
                     {"key": key},
                 )
             locked.append(key)
-        return stage(session, key=key, choice=choice)
+        return stage(session, key=key, choice=choice, owner_only=owner_only)
 
     monkeypatch.setattr(choices, "_stage_choice", stage_while_another_session_tries_the_lock)
     narrowing = choices.narrow_before_save(key=key, chosen=password, scope=scope)

@@ -16,11 +16,15 @@ import json
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cowork.app_secret import get_app_secret
 from cowork.services.connectors.custom_mcp import CUSTOM_MCP_ENGINE, is_custom_mcp, refuse_generic_write
 from cowork.services.connectors.layered_vault import LABEL_FIELDS, FilteredDataVault, LayeredDataVault
+from cowork.services.connectors import persist
+
+if TYPE_CHECKING:
+    from cowork.db.scoped import TenantScope
 
 MCP_METHOD = "mcp"
 
@@ -301,3 +305,16 @@ def turn_vault(data_vault: Any, *, source_vault: Any, root: Path) -> Any:
             is_own=source_vault.answers_from_own if isinstance(source_vault, LayeredDataVault) else None,
         )
     return FilteredDataVault(source=data_vault, hidden=frozenset(), hidden_engines=frozenset({CUSTOM_MCP_ENGINE}))
+
+
+def scoped_turn_vault(scope: TenantScope | None, hidden: frozenset[tuple[str, str]]) -> Any:
+    """The vault a turn for ``scope`` reads, with the ``(engine, name)``
+    connections in ``hidden`` left out.
+
+    The scope's vault (turn_vault_for_scope, which refuses an unbound scope on
+    a partitioned deployment), filtered, then read through turn_vault. Reads
+    the file store; call it off the event loop.
+    """
+    source_vault = persist.turn_vault_for_scope(scope)
+    data_vault = FilteredDataVault(source=source_vault, hidden=hidden) if hidden else source_vault
+    return turn_vault(data_vault, source_vault=source_vault, root=persist.own_vault_root(scope))

@@ -1,7 +1,6 @@
 """The `desktop` tool of an in-process turn that asked for the computer (ENG-5836).
 
-Offered instead of anton's `computer` tool (one driver) while
-``voice_anton_desktop_tool`` is on; the requests, replies, stop and epoch are
+Offered instead of anton's `computer` tool (one driver); the requests, replies, stop and epoch are
 cowork.services.voice_desktop's. A look's picture comes back as an image
 block after the reply's text, as view_artifact's screenshot does.
 """

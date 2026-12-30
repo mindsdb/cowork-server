@@ -331,7 +331,6 @@
     "tests/test_general_project_root_change.py": 3.44,
     "tests/test_gmail_spec_label_field.py": 0.03,
     "tests/test_handcrafted_form_rule.py": 0.02,
-    "tests/test_harness_anton_mcp_capability_gate.py": 0.01,
     "tests/test_harness_artifact_index_log.py": 0.18,
     "tests/test_harness_autopublish_wiring.py": 0.24,
     "tests/test_harness_connector_usage_notes.py": 0.54,

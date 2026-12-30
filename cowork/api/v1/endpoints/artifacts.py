@@ -450,8 +450,8 @@ def _card_capabilities(session, *, sources, cards: list[_FoundCard]) -> list[Art
             )
     plain = [found.card for found in cards]
     _mark_received_live_apps(session, cards_by_base=cards_by_base, by_base=by_base, cards=plain)
-    # An artifact its owner kept to themselves ("Only me") is not listed to
-    # the other members of its project (ENG-4943).
+    # An artifact its owner kept "Only me" or behind a password is not listed
+    # to the other members of its project.
     from cowork.services.artifact_owner_choice import owner_only_hidden
 
     hidden = owner_only_hidden(session, [card.id for card in plain])
@@ -1051,7 +1051,7 @@ async def resolve_artifact_for_request(
     """The root and folder of one artifact of one project the caller may at
     least review, by its id or (older desktop clients) its folder name; 404
     when there is none. ``hide_owner_only`` off finds an artifact its owner
-    kept to themselves too, for the project owner's removal of it."""
+    hides from others too, for the project owner's removal of it."""
     project_id = UUID(str(project_id))
     # New clients address deletion by artifact id. Keep the slug fallback for
     # older desktop clients, but never use it when the caller supplied a UUID:

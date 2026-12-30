@@ -1,5 +1,5 @@
-"""Voice computer control v2, the server's decisions (ENG-5836), behind
-``voice_v2_enabled``: v1 stays the default.
+"""Voice computer control v2, the server's decisions (ENG-5836), on
+the desktop only: plan is v1's steps under v2's guards, with the person's reasoning model's strategy beside them.
 
 Each job answers in the shared action catalog
 (``evals/voice_agent/datasets/v2/action_catalog.schema.json``) over the
@@ -39,7 +39,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.handlers import jev_route
 from cowork.services import tool_router, voice_apps, voice_tools
 
 logger = logging.getLogger(__name__)
@@ -49,8 +48,6 @@ MAX_ELEMENTS = 40
 MAX_PLAN = 12
 #: Below this p the resolver asks instead of acting.
 ACT_P = 0.25
-#: Two candidates this close are the same pick: ask which.
-TIE = 0.12
 
 Action = dict[str, Any]
 
@@ -70,6 +67,12 @@ class Decision:
     #: Turn answers (draft.12): who handles the request: act (the computer), think (the person's LLM on the screen),
     #: agent (Anton). Set for a command, goal or question only.
     tier: str = ""
+    #: Turn answers (draft.13): a compound request's parts, the computer part first, then the agent part that takes
+    #: its result ({say, tier, after?, input?}); empty otherwise.
+    parts: list[dict] = field(default_factory=list)
+    #: Turn answers (draft.14): {kind: "widget", title} when the agent's work will make a widget (the client opens the
+    #: generating window at once).
+    produces: dict = field(default_factory=dict)
     group: dict = field(default_factory=dict)
     replan: dict = field(default_factory=dict)
     #: Turn and plan answers: whether what follows takes long (the planning model, a replan, consult, the bg lane, an
@@ -115,7 +118,7 @@ class Decision:
             out["slow"], out["expected_ms"] = self.slow, self.expected_ms
             if self.slow_kind:
                 out["slow_kind"] = self.slow_kind
-        for key in ("op", "route", "tier", "picked", "form", "method", "said", "group", "p", "error"):
+        for key in ("op", "route", "tier", "parts", "produces", "picked", "form", "method", "said", "group", "p", "error"):
             value = getattr(self, key)
             if value not in ("", None, [], {}):
                 out[key] = value
@@ -643,6 +646,25 @@ _COMPOSES = re.compile(
     r"(?: [\w'-]+[.:,]?){1,3}? (?:\w-)?(?:whether|if|to|about|that|what|when|why|how|are|is|do|does|did|can|could"
     r"|will|would|know)\b"
     r"|\bmessage (?:to|asking|saying|telling)\b|\bsaying (?:that )?(?:i|we|you|it)\b"
+    # telling, asking, reminding or thanking someone in their words ("tell her I'm running late": indirect speech)
+    r"|^(?:(?:please|can you|could you|now|and|just|then|ok(?:ay)?)[,]? )*(?:tell|ask|remind|inform|warn|thank)"
+    r" (?!me\b|us\b|it\b|this\b|that\b|anton\b|jev\b|cowork\b)[\w'-]+(?: [A-Z][\w'-]+)?[,:]? \S"
+    r"|^(?:(?:please|now|and|just|then)[,]? )*let (?!me\b|us\b)[\w'-]+(?: [A-Z][\w'-]+)? know\b"
+    # a reply or an answer described, not said ("reply that I'll be late", "answer her question about the budget")
+    r"|^(?:(?:please|now|and|just|then)[,]? )*(?:reply|respond|answer|write back)\b.{0,40}?\b(?:that|saying|with|about"
+    r"|thanking|asking|telling|question|questions)\b"
+    # a written thing asked for by its kind or tone ("write a nice reply …", "write an email to Dana about …")
+    r"|\b(?:write|draft|compose)(?: (?:me|her|him|them|us))? (?:a|an)\b"
+    r"|\b(?:write|send|reply|email|message)\b.{0,60}?\babout (?:the|my|our|her|his|their|this|that|it)\b"
+    # a tone or a rewrite ("make it sound professional", "say thanks but make it sound …")
+    r"|\bmake (?:it|this|that|the (?:message|reply|email|draft|text|note))(?: sound)? (?:more |less |a (?:bit|little) "
+    r"(?:more |less )?)?(?:friendl|polite|formal|casual|professional|warm|nice|short|long|clear|concise|kind|fun|serious"
+    r"|gentle|firm|apologetic|enthusiastic)\w*|\b(?:rewrite|reword|rephrase|polish) (?:it|this|that|the)\b"
+    r"|^say\b.{0,60}?\b(?:but|make it|sound|something|politely|nicely|kindly|professionally|about)\b"
+    r"|^say (?:that )?(?:i|i'm|we|we're|she|he|they|it)\b|\bthank(?:ing)? (?:her|him|them|[\w'-]+) for\b"
+    # the same in Spanish ("dile que llego tarde", "respóndele que sí", "escribe un correo a Dana")
+    r"|^(?:dile|pregúntale|recuérdale|avísale|agradécele|contéstale|respóndele)\b|^dile a\b"
+    r"|^(?:responde|contesta)(?:le)? (?:que|diciendo|dando)\b|^(?:escribe|redacta)(?:le)? (?:un|una)\b"
 )
 #: The named input a v1 step types for composed text (an input the client doesn't hold: the server fills its text),
 #: and the resolver's text choice for it.
@@ -1629,17 +1651,6 @@ def is_stop(text: str) -> bool:
     return bool(before) and all(w in STOP_FILLERS or w in STOP_TOKENS for w in before)
 
 
-ROUTES = {
-    "command": "One quick action on the screen now: minimize, scroll, switch to an app or tab, click a named thing.",
-    "goal": "A task with several steps or a result to reach: fill a form, go somewhere and do something, find and read.",
-    "amend": "Changes or adds to the task running now: actually..., instead..., and then..., also..., don't...",
-    "question": "A question to answer: about the task, what's on screen, what happened, or anything else.",
-    "teach": "Showing the app something on screen to name or remember it, before an instruction: see this, look at this, "
-             "watch what I do, this is the revenue chart, remember this window.",
-    "small_talk": "Thanks, greetings, acknowledgements and chat that asks for nothing.",
-}
-
-
 _TEACH = re.compile(r"^(?:see|look at|watch|remember|check out|notice) (?:this|that|what i do|how i)\b|^this (?:one )?is (?:the|our|my)\b")
 _GOAL_VERBS = re.compile(r"^(?:go to|open|copy|grab|fill|find|send|check|take|read|put|post|tell|move|download|get|look up)\b")
 _COMMAND_LEAD = re.compile(r"^(?:please |now |and )?(?:(?:now |and )?(?:my|the) \w+(?: \w+)?(?: again)?$|back to\b|pull up|switch to|flip to|minimi[sz]e|maximi[sz]e|close|scroll|get rid of|"
@@ -1678,72 +1689,7 @@ def route_rule(partial: str, task: dict | None) -> str:
     return ""
 
 
-async def route(access: tool_router.Access, partial: str, *, task: dict | None = None,
-                timeout: float = TIMEOUT_S, groups: dict | None = None, items: list[dict] = ()) -> Decision:
-    if groups is not None:
-        return await route_group(access, partial, groups, items=items, timeout=timeout)
-    started = time.monotonic()
-    if is_stop(partial):
-        return Decision(route="stop", by="grammar", p=1.0, ms=int((time.monotonic() - started) * 1000))
-    if (fixed := route_rule(partial, task)):
-        return Decision(route=fixed, by="grammar", p=1.0, ms=int((time.monotonic() - started) * 1000))
-    asked, state = _intent_ask(partial, task)
-    out = Decision(by="model", model=access.model)
-    result = await _route(access, asked.tools, state, {"instructions": asked.instructions, "none": asked.none},
-                          threshold=asked.threshold, timeout=timeout)
-    _intent_read(result, partial, task, out)
-    out.ms = int((time.monotonic() - started) * 1000)
-    return out
-
-
-def _intent_ask(partial: str, task: dict | None) -> tuple[tool_router.Ask, dict]:
-    tools = [_tool(name, about) for name, about in ROUTES.items() if name != "amend" or task]
-    state = {"words so far (still being said)": partial,
-             "task running now": (task or {}).get("objective") if task else "none"}
-    return tool_router.Ask(tools, instructions="A person is talking to the voice assistant that controls their computer; "
-                                               "their words are cut off mid-sentence. What kind of request is it?",
-                           none="Can't tell yet.", threshold=0.0), state
-
-
-def _intent_read(result: tool_router.RouterResult, partial: str, task: dict | None, out: Decision) -> None:
-    name, _ = _call(result)
-    out.route, out.p, out.error = name, result.p, result.error
-    if not name and result.error:
-        # No answer in the route budget (a timeout, an error): never lose a command.
-        out.route, out.by = route_fallback(partial, task), "fallback"
-    out.route = out.route or "small_talk"
-
-
 _CORRECTION_LEAD = re.compile(r"^(?:(?:never ?mind|actually|no|nope|wait|sorry|ok|okay|oh|um|uh|hmm|please)\b[ ,.!-]*)+")
-_SMALL_TALK = re.compile(r"^(?:thanks?|thank you|cheers|great|cool|nice|perfect|awesome|ok(?:ay)?|got it|sure|yes|yeah|yep|"
-                         r"hi|hello|hey|good (?:morning|afternoon|evening|night)|bye|goodbye|see you|lol|haha|wow)"
-                         r"(?: (?:so much|a lot|very much|you|there|thanks|again))*$")
-
-
-def route_fallback(partial: str, task: dict | None) -> str:
-    """The route when the route model gave none in time: the rules on the
-    words after a correction lead ("never mind, go to my browser": the clear,
-    then the command; with a task running that is an amendment); a question
-    stays a question; plain chat is small talk; anything else is a task, as
-    v1 took every request."""
-    words = _norm(partial)
-    if CLEAR.search(words):
-        return "amend"
-    rest = _CORRECTION_LEAD.sub("", words).strip()
-    if not rest:
-        return "small_talk"
-    corrected = rest != words
-    if task and corrected:
-        return "amend"
-    if (fixed := route_rule(rest, None)) or (_NAV.match(rest) and len(rest.split()) <= 8 and not re.search(r"\b(and|then)\b", rest)
-                                            and (fixed := "command")):
-        return "amend" if task and fixed in ("command", "goal") and lead_op(partial) in ("append", "replace", "interrupt") else fixed
-    if _SMALL_TALK.match(rest):
-        return "small_talk"
-    if (partial or "").strip().endswith("?") or re.match(r"^(?:what|where|when|who|why|how|which)\b", rest):
-        return "question"
-    return "goal"
-
 
 
 # ── request groups: which group an utterance joins ───────────────────────
@@ -1753,71 +1699,12 @@ def route_fallback(partial: str, task: dict | None) -> str:
 # is one decision over the listed groups: rules first, then the decisions
 # model as a choice.
 
-BACKLOG_CAP = 5
 GROUP_DECISIONS = ("new", "related", "amend", "independent", "reorder", "drop", "status", "stop")
-_YES_WORDS = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "go", "do", "please", "si", "sí", "dale", "claro", "ja", "jawohl",
-              "klar", "oui", "ouais", "sim", "pode", "はい", "うん", "ええ", "お願いします", "是", "好"}
-_NO_WORDS = {"no", "nope", "nah", "not", "later", "something", "neither", "nein", "nee", "non", "não", "nao", "いいえ", "いや",
-             "不", "不用"}
-_YES_REST = re.compile(r"^(?:yes|yeah|yep|sure|ok(?:ay)?|go ahead|do it|do that|please|please do|that one|thanks|go for it|sounds good|"
-                       r"dale|claro|hazlo|por favor|mach das|mach mal|gerne|bitte|vas-y|fais-le|s'il te plaît|pode ser|faz isso|"
-                       r"por favor|お願いします|お願い|して)?[ ,.!]*$")
 
 
-def _short_reply(words: str) -> str:
-    """ "yes", "sí, dale", "はい、お願いします": "yes"; "no", "non, rien pour l'instant": "no"; else ""."""
-    parts = re.split(r"[ ,.!、。]+", words.strip(" .!"))
-    first = parts[0] if parts else ""
-    if len(parts) > 6:
-        return ""
-    if first in _NO_WORDS or words.startswith(("not now", "something else", "no thanks")):
-        return "no"
-    if first in _YES_WORDS and _YES_REST.match(" ".join(parts[1:]).strip()):
-        return "yes"
-    return "yes" if re.match(r"^(?:go ahead|do it|sounds good|go for it)\b", words) else ""
-
-
-_DROP = re.compile(r"^(?:(?:actually|ok(?:ay)?|and|oh|um|please|wait|no)[ ,]+)*(?:forget(?: about)?|drop|scrap|scratch|skip|cancel|remove|"
-                   r"never ?mind(?: about)?|don't (?:bother with|do)|no need for|olvida|vergiss|oublie|esquece)\b ?(.*)$")
-_FRONT = re.compile(r"^(?:(?:actually|ok(?:ay)?|and|oh|please)[ ,]+)*(?:(?:do|start with|start|begin with|handle|go with)\s+)?(.+?)"
-                    r"\s+(?:first|next|before (?:that|the rest|anything else)|right now|now)$|^(?:start with|begin with|"
-                    r"move|bring back|bring up|put)\s+(.+?)(?:\s+(?:up|to the front|to the top|first|back))?$")
-_STATUS = re.compile(r"\b(?:what else (?:did|have) i (?:ask|asked|say|said|want)|what (?:did|have) i ask(?:ed)?|"
-                     r"what(?:'s| is) (?:left|next|pending|waiting|in the (?:queue|backlog|list))|what are you (?:doing|working on)|"
-                     r"how(?:'s| is) it going|how far|where are you|are you done|is it done|how (?:much|many) (?:is )?left|"
-                     r"what(?:'s| is) on (?:the|your|my) list|anything else (?:waiting|left|pending)|what(?:'s| is) the status|status)\b")
-_OVERFLOW_ASK = re.compile(r"\b(?:else|earlier|before|forgot|older|other things|the rest)\b")
-_PROGRESS_ASK = re.compile(r"\b(?:doing|working on|going|how far|where are you|done|status|left of)\b")
 _REFERS = re.compile(r"\b(?:it|that|this|there|them|those|the same|its|in it|to it|with it)\b")
 _ORDINAL = {"first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2, "fourth": 3, "4th": 3, "fifth": 4, "5th": 4,
             "last": -1, "latest": -1, "oldest": 0, "newest": -1}
-
-
-def _group_list(groups: dict, items: list[dict] = ()) -> list[dict]:
-    """Every group the words may name: the active one, the backlog, overflow items (from the store)."""
-    out = [dict(groups["active"], where="active")] if groups.get("active") else []
-    out += [dict(g, where="backlog") for g in groups.get("backlog") or []]
-    out += [{"id": it.get("id"), "goal": it.get("goal") or it.get("text", ""), "where": "overflow"} for it in items or []
-            if it.get("id")]
-    return out
-
-
-def _named_group(words: str, groups: list[dict]) -> dict | None:
-    """The one group *words* name: by position ("the second one") or by the words of its goal."""
-    words = words.strip()
-    if not words:
-        return None
-    queued = [g for g in groups if g["where"] == "backlog"]
-    for w, i in _ORDINAL.items():
-        if re.search(rf"\b{w}\b", words) and queued and re.search(r"\b(one|task|thing|item|request)\b", words):
-            return queued[i] if -len(queued) <= i < len(queued) else None
-    asked = _stems(words)
-    if not asked:
-        return None
-    scored = sorted(((len(asked & _stems(g.get("goal", ""))), g) for g in groups), key=lambda x: -x[0])
-    if scored and scored[0][0] and (len(scored) == 1 or scored[0][0] > scored[1][0]):
-        return scored[0][1]
-    return None
 
 
 #: "X and Y" in the nine languages: connectors that only join, and those that also order (the later part waits).
@@ -1881,127 +1768,6 @@ _COMMANDISH = re.compile(r"^(?:please )?(?:mute|unmute|pause|resume|join|leave|p
                          r"abra|envie|escreva|procure)\b")
 
 
-def group_rule(say: str, groups: dict, items: list[dict] = ()) -> dict | None:
-    """The group decision the words decide with no model, or None."""
-    words = _norm(say)
-    active = groups.get("active")
-    listed = _group_list(groups, items)
-    if active and (m := re.match(r"^(?:please )?stop (?:working on|doing) (.+?)(?:,? (?:and )?(?:just )?(?:forget|drop|skip) (?:it|that))?$",
-                                 words)) and _named_group(m.group(1), [dict(active, where="active")]):
-        return {"decision": "drop", "target": active["id"]}  # one group stopped and dropped, not everything
-    if is_stop(say) or KILL.search(words):
-        return {"decision": "stop"}
-    prompted = groups.get("prompted")
-    if prompted and not active:
-        reply = _short_reply(words)
-        if reply == "yes":
-            return {"decision": "new", "target": prompted}
-        if reply == "no":
-            return {"decision": "status", "what": "list"}
-    if _STATUS.search(words) or ((say or "").strip().endswith("?") and re.search(r"\b(queue|backlog|list|left|next|else)\b", words)):
-        what = "overflow" if _OVERFLOW_ASK.search(words) and (groups.get("overflow") or items) else \
-            "progress" if active and _PROGRESS_ASK.search(words) else "list"
-        return {"decision": "status", "what": what}
-    if (m := _DROP.match(words)) and m.group(1) and not CLEAR.search(words):
-        hit = _named_group(m.group(1), listed)
-        if hit:
-            return {"decision": "drop", "target": hit["id"]}
-    if (m := _FRONT.match(words)):
-        hit = _named_group(m.group(1) or m.group(2) or "", [g for g in listed if g["where"] != "active"])
-        if hit:
-            order = [hit["id"]] + [g["id"] for g in groups.get("backlog") or [] if g["id"] != hit["id"]]
-            return {"decision": "reorder", "target": hit["id"], "order": order}
-    if active:
-        op = lead_op(say)
-        if op == "replace" or CLEAR.search(words):
-            return {"decision": "amend", "target": active["id"]}
-        if op == "append":
-            return {"decision": "related", "target": active["id"]}
-    parts = split_request(say)
-    if not active and not prompted and not groups.get("backlog"):
-        return {"decision": "new", **({"split": parts} if len(parts) > 1 else {})}
-    return None
-
-
-async def route_group(access: tool_router.Access, say: str, groups: dict, *, items: list[dict] = (),
-                      timeout: float = TIMEOUT_S) -> Decision:
-    """Which group *say* joins (``group``: decision, target?, order?, split?,
-    what?): the rules, then the decisions model choosing among "part of <each
-    listed group>", "a separate request", "changes how <active> is done";
-    a timeout makes it a separate request, never a lost one."""
-    started = time.monotonic()
-    out = Decision(by="grammar", p=1.0)
-    fixed = group_rule(say, groups, items)
-    if fixed is None:
-        fixed, out = await _group_choice(access, say, groups, timeout=timeout)
-    out.group = fixed
-    out.route = _GROUP_ROUTE.get(fixed["decision"], "goal")
-    out.ms = int((time.monotonic() - started) * 1000)
-    return out
-
-
-async def _group_choice(access: tool_router.Access, say: str, groups: dict, *, timeout: float) -> tuple[dict, Decision]:
-    """The decisions model's pick among the group ops on the groups listed:
-    part of one, change the active one, drop one, do one first or last, a
-    status question, stop everything, start the prompted one, or a separate
-    request. No answer in time: a separate request (never lost)."""
-    asked, picks, state = _group_ask(say, groups)
-    result = await _route(access, asked.tools, state, {"instructions": asked.instructions, "none": asked.none},
-                          threshold=asked.threshold, timeout=timeout)
-    return _group_read(result, picks, say, groups, access)
-
-
-def _group_ask(say: str, groups: dict) -> tuple[tool_router.Ask, dict, dict]:
-    active, prompted = groups.get("active"), groups.get("prompted")
-    backlog = list(groups.get("backlog") or [])
-    listed = ([dict(active, where="active")] if active else []) + [dict(g, where="backlog") for g in backlog]
-    tools, picks = [], {}
-
-    def add(name: str, about: str, decision: dict) -> None:
-        tools.append(_tool(name, about))
-        picks[name] = decision
-
-    for i, g in enumerate(listed):
-        add(f"part_of_{i}", f"Adds to or continues: {g.get('goal', '')}", {"decision": "related", "target": g["id"]})
-        add(f"drop_{i}", f"Forget, cancel or remove: {g.get('goal', '')}", {"decision": "drop", "target": g["id"]})
-    for i, g in enumerate(backlog):
-        rest = [x["id"] for x in backlog if x["id"] != g["id"]]
-        add(f"first_{i}", f"Do this one next, before the others: {g.get('goal', '')}",
-            {"decision": "new" if not active and prompted else "reorder", "target": g["id"], "order": [g["id"], *rest]})
-        if len(backlog) > 1:
-            add(f"last_{i}", f"Do this one last: {g.get('goal', '')}", {"decision": "reorder", "target": g["id"], "order": [*rest, g["id"]]})
-    if active:
-        add("change_active", f"Changes what or how this is being done: {active.get('goal', '')}", {"decision": "amend", "target": active["id"]})
-    if prompted:
-        goal = next((g.get("goal", "") for g in backlog if g["id"] == prompted), "")
-        add("yes_start", f"Yes, start: {goal}", {"decision": "new", "target": prompted})
-    add("status", "A question about what is running, waiting, or was asked earlier.",
-        {"decision": "status", "what": "progress" if active else "list"})
-    add("stop_all", "Stop everything right now.", {"decision": "stop"})
-    add("separate", "A new request, not part of any of these.", {"decision": "independent" if active else "new"})
-    while len(tools) > tool_router.MAX_TOOLS:  # a full backlog: "do it last" goes first, then the rest of the tail
-        drop = next((t for t in reversed(tools) if t["function"]["name"].startswith("last_")), None) or tools[-5]
-        tools.remove(drop)
-    state = {"words": say, "running now": (active or {}).get("goal", "nothing"),
-             "waiting": [g.get("goal", "") for g in backlog], **({"just asked": "Start the next one?"} if prompted else {})}
-    return tool_router.Ask(tools, instructions="A person gives voice requests to an assistant that works on their computer; "
-                                               "one request may be running and others waiting. What does this utterance do?",
-                           none="Can't tell.", threshold=0.0), picks, state
-
-
-def _group_read(result: tool_router.RouterResult, picks: dict, say: str, groups: dict,
-                access: tool_router.Access) -> tuple[dict, Decision]:
-    active = groups.get("active")
-    name, _ = _call(result)
-    out = Decision(by="model", model=access.model, p=result.p, error=result.error)
-    if name not in picks and not name and result.error:
-        out.by = "fallback"
-    fixed = dict(picks.get(name) or {"decision": "independent" if active else "new"})
-    if fixed["decision"] in ("independent", "new") and not fixed.get("target") and len(parts := split_request(say)) > 1:
-        fixed["split"] = parts
-    return fixed, out
-
-
 # ── one turn, one decisions call ─────────────────────────────────────────
 # route, the group op and the single action were three serial calls (four
 # or five with the plan's kind and target). A final utterance is now one:
@@ -2009,8 +1775,6 @@ def _group_read(result: tool_router.RouterResult, picks: dict, say: str, groups:
 # (each choice at most MAX_TOOLS tools); answers that don't apply are
 # ignored (the target of a question, the group op of small talk).
 
-ONE_STEP_QUESTION = {"type": "noul", "instructions": "Can the request be done with one action on the screen as it is now, "
-                                                       "with no plan of several steps?"}
 #: Measured p50s per path, ms (Jev, the tuning and blind runs: rules 0, one decisions call 884, the planning model
 #: 2656). A replan is capped by its budget; consult asks the same reasoning model as the planner. The bg lane and an
 #: Anton task have no measured p50 here: the value is a floor, long enough to always earn the heads-up.
@@ -2029,102 +1793,6 @@ def expect(d: Decision, path: str) -> Decision:
     return d
 
 
-async def decide_turn(access: tool_router.Access, say: str, given: dict, *, task: dict | None = None,
-                      groups: dict | None = None, items: list[dict] = (), timeout: float = TIMEOUT_S,
-                      bearer: str = "") -> Decision:
-    """One utterance's whole decision: ``route`` (command / goal / amend /
-    question / teach / small_talk / stop), ``group`` (with *groups*), and for
-    a command its one action (``actions``, with the text span to type among
-    the action's choices). Rules first with no call; the rest in one
-    decisions call. A goal is then planned (/plan); ``slow`` says whether the
-    plan likely needs the planning model."""
-    started = time.monotonic()
-    given = without_window_buttons(given)
-    out = Decision(by="grammar", p=1.0)
-    if is_stop(say) and groups is None:  # with groups, group_rule decides stop vs "stop working on X" (a drop)
-        out.route = "stop"
-        out.ms = int((time.monotonic() - started) * 1000)
-        return expect(out, "rule")
-    fixed_group = group_rule(say, groups, items) if groups is not None else None
-    route_now = _GROUP_ROUTE.get((fixed_group or {}).get("decision")) or route_rule(say, task) or None
-    if fixed_group is not None and route_now is None:
-        route_now = "goal"  # the rules placed it in the groups: no call just to tell command from goal (plan does)
-    acted = resolve_rules(say, given) if route_now in (None, "command") else None
-    if acted is not None and route_now is None and (groups is None or not groups.get("active")):
-        route_now = "command"  # a fixed phrase or a named control: the one action, as route_rule takes grammar
-    asks: dict[str, tool_router.Ask] = {}
-    state: dict = {}
-    picks: dict = {}
-    if groups is not None and fixed_group is None:
-        asks["group"], picks, group_state = _group_ask(say, groups)
-        state.update(group_state)
-    if route_now is None:
-        asks["intent"], intent_state = _intent_ask(say, task)
-        if groups is None:  # with groups, the group state already says the words and what's running (one telling)
-            state.update(intent_state)
-        elif "group" not in asks:
-            state.update(_group_ask(say, groups)[2])
-    if route_now != "command" and not tier_rule(say, given, route_now or "goal") and route_now not in (
-            "stop", "small_talk", "amend", "teach"):
-        # Who handles it, in the same decisions call (draft.12), when the words don't settle it.
-        asks["tier"], tier_state = _tier_ask(say, given)
-        state.update({k: v for k, v in tier_state.items() if k not in state})
-    if route_now in (None, "command") and acted is None and (given.get("stage") or {}).get("elements"):
-        try:
-            tools = build_tools(given, say=say)
-        except tool_router.ToolSchemaError:
-            tools = []
-        if tools:
-            asks["action"] = tool_router.Ask(tools, RESOLVE_WORDS["instructions"], RESOLVE_WORDS["none"], 0.0)
-            state.update(state_for(say, given))
-    # Text to write for them: the person's LLM starts on it beside the decisions call; dropped if no command types it.
-    writing = _composing(bearer, say, given, list(items)) if "action" in asks else None
-    got, raw = {}, {}
-    if asks:
-        try:
-            got, raw, out.calls = await _route_many(access, asks, state, {"one_step": ONE_STEP_QUESTION}
-                                                    if route_now in (None, "goal") else None, timeout=timeout)
-        except BaseException:
-            if writing is not None:
-                writing.cancel()
-            raise
-        out.by, out.model = "model", access.model
-    if "intent" in got:
-        _intent_read(got["intent"], say, task, out)
-        out.by = out.by if out.by == "fallback" else "model"
-    else:
-        out.route = route_now or "goal"
-    if groups is not None:
-        if fixed_group is None:
-            fixed_group, g = _group_read(got["group"], picks, say, groups, access)
-            out.by = "fallback" if g.by == "fallback" and out.by != "model" else out.by
-        # The group op decides the route, as route_group does; for a new or separate request the intent only
-        # says whether it's one command or a goal.
-        out.route = _GROUP_ROUTE.get(fixed_group["decision"]) or ("command" if out.route == "command" else "goal")
-        out.group = fixed_group
-    if out.route == "command":
-        if acted is not None:
-            out.actions, out.p = acted.actions, out.p if "intent" in got else 1.0
-            out.by = acted.by if not asks else out.by
-        elif "action" in got:
-            sure = out.p
-            _resolve_read(got["action"], say, given, out)
-            out.p = min(x for x in (sure, out.p) if x is not None) if sure is not None or out.p is not None else None
-            out.actions = await _composed_typing(writing, out.actions, out, say, given)
-            writing = None
-    if writing is not None:
-        writing.cancel()
-    out.tier = tier_of(say, given, out.route, _call(got["tier"])[0] if "tier" in got else "")
-    one_step = (raw.get("one_step") or {}).get("noul")
-    several = isinstance(one_step, (int, float)) and not isinstance(one_step, bool) and one_step < 0.5
-    out.ms = int((time.monotonic() - started) * 1000)
-    # What follows the turn: a goal's plan (the planning model when it needs several steps; the person's LLM writing
-    # the text when it asks for text written), else nothing.
-    if out.route == "goal":
-        return expect(out, "reasoner" if several else "compose" if composes(say) else "model")
-    return expect(out, "rule")
-
-
 # ── tier: who handles a request (Jev decides; the person's LLM thinks and writes; Anton is the full agent) ──
 
 TIERS = {
@@ -2137,9 +1805,11 @@ TIERS = {
              "or artifact, or long or background work.",
 }
 #: Making something to look at or keep: always the agent (a widget, a chart, "plot it").
-_BUILDS = re.compile(r"(?i)\b(?:make|create|build|generate|draw|design|put together|set up|turn (?:this|it|that) into)\b"
+_BUILDS = re.compile(r"(?i)\b(?:give me|i want|i need|i'd like|i would like) (?:a |an |some |the )?(?:nice |simple |quick )?"
+                     r"(?:widgets?|charts?|graphs?|plots?|dashboards?|infographics?|visuali[sz]ations?|diagrams?)\b"
+                     r"|\b(?:make|create|build|generate|draw|design|put together|set up|turn (?:this|it|that) into)\b"
                      r"[\w ,'-]{0,40}?\b(?:widgets?|charts?|graphs?|plots?|dashboards?|artifacts?|apps?|spreadsheets?|"
-                     r"documents?|docs?|reports?|slides?|decks?|tables?|visuali[sz]ations?|diagrams?)\b"
+                     r"documents?|docs?|reports?|slides?|decks?|tables?|visuali[sz]ations?|diagrams?|infographics?)\b"
                      r"|\b(?:plot|chart|graph|visuali[sz]e|tabulate)\b (?:it|this|that|them|these|those|the\b)"
                      r"|\b(?:widget|dashboard|artifact)\b")
 #: The person's accounts, the web, files, code, or work that runs on: the agent.
@@ -2158,6 +1828,7 @@ _ON_SCREEN = re.compile(r"(?i)\b(?:this|these|here|on (?:my |the )?screen|in fro
 #: Asking for an answer, a summary or an explanation (not a step).
 _ASKS_ANSWER = re.compile(r"(?i)^(?:(?:hey|ok|okay|so|and|can you|could you|please|now)[ ,]+)*(?:what|which|who|why|how|"
                           r"when|where|is|are|does|do|did|should|summari[sz]e|explain|tell me|read (?:me|it|this)|"
+                          r"look (?:at|over|through)|go over|review|"
                           r"give me (?:a |the )?(?:summary|gist|tl;?dr)|translate|describe|any|anything)\b")
 #: A step on the screen.
 _ACTS = re.compile(r"(?i)^(?:(?:hey|ok|okay|so|and|can you|could you|please|now|then)[ ,]+)*(?:go to|go back|open|close|click|"
@@ -2187,14 +1858,6 @@ def tier_rule(say: str, given: dict, route: str) -> str:
     return ""
 
 
-def _tier_ask(say: str, given: dict) -> tuple[tool_router.Ask, dict]:
-    stage = given.get("stage") or {}
-    tools = [_tool(name, about) for name, about in TIERS.items()]
-    state = {"words": say, "app in front": str(stage.get("app") or ""), "window": str(stage.get("window") or "")[:120]}
-    return tool_router.Ask(tools, instructions="A person is talking to the voice assistant on their computer. Who should "
-                                               "handle this request?", none="Can't tell.", threshold=0.0), state
-
-
 def tier_of(say: str, given: dict, route: str, picked: str = "") -> str:
     """The turn's tier: the rules', else the decisions model's pick, else by route (a goal acts, a question thinks).
     A question about the screen is never the agent's."""
@@ -2209,31 +1872,257 @@ def tier_of(say: str, given: dict, route: str, picked: str = "") -> str:
     return tier
 
 
-#: The route a group op means: a status is a question; joining, changing, dropping or reordering one is an amend.
-_GROUP_ROUTE = {"stop": "stop", "status": "question", "amend": "amend", "related": "amend", "drop": "amend", "reorder": "amend"}
+# ── compound requests, place memory, what's on this computer ──
+
+#: "the channel I told you (about)", "that channel I mentioned", "the same channel": a place named earlier.
+_TOLD_PLACE = re.compile(r"(?i)\b(?:the|that|this|same) (?:same )?(?:channel|chat|dm|conversation|room|place|one)"
+                         r"(?: that)? (?:i|we) (?:told you|mentioned|said|named|talked about|asked about|gave you)\b"
+                         r"|\bthe same (?:channel|chat|dm|conversation|room)\b|\bthat (?:channel|chat|dm|conversation)\b")
+#: A build part after the computer part: "…, and build me a widget …", "… then plot it".
+_THEN_BUILD = re.compile(r"(?i)(?:,? and then|,? and|,? then|,? also|,? plus|,? after that|[.,;!?]) (?:(?:please|can you|could you|"
+                         r"also|then|just|so|now|i want you to|i'd like you to|i need you to) ){0,4}"
+                         r"(?=(?:build|make|create|generate|give me|draw|design|put together|plot|chart|graph|visuali[sz]e|"
+                         r"turn (?:it|this|that) into|i want|i'd like|i need|i would like)\b)"
+                         # "… and summarize it with a chart of the totals": the build part starts at "a chart".
+                         r"|,? (?:with|as|into) (?=(?:a|an|some) (?:chart|graph|plot|widget|dashboard|infographic|table|"
+                         r"spreadsheet|visuali[sz]ation)s?\b)")
+#: Words that put a request on this computer: a place in an app, a window, the screen.
+_LOCAL_PLACE = re.compile(r"(?i)\b(?:channel|dm|direct message|window|tab|folder|desktop|sidebar|on (?:my |the )?screen|"
+                          r"in front of me|this computer|my computer)\b")
 
 
-def next_line(groups: dict, finished: str = "", recent: list[dict] = ()) -> Decision:
-    """The one question when a group finishes with a backlog waiting: "Next:
-    <its goal>, or something else?" Said once (the speech gate drops it if
-    said in the last 20 s); never a start on its own."""
-    started = time.monotonic()
-    backlog = groups.get("backlog") or []
-    out = Decision(by="rule", p=1.0)
-    if backlog and not groups.get("active"):
-        goal = " ".join(str(backlog[0].get("goal") or "").split()).rstrip(".?!")
-        goal = goal[:1].lower() + goal[1:] if goal[:2] != goal[:2].upper() else goal
-        line = f"Next: {_short(goal)}, or something else?"
-        said_before = [(-1000 * int(it.get("ago_s") or 0), str(it.get("text") or "")) for it in recent or []]
-        out.said = speak(line, person="", result="done", recent=said_before, at_ms=0)
-        if out.said:
-            out.group = {"decision": "status", "what": "list", "target": backlog[0].get("id")}
-    out.ms = int((time.monotonic() - started) * 1000)
+#: Wants the screen's text: what it says, the messages, a summary, the information.
+_NEEDS_TEXT = re.compile(r"(?i)\b(?:read|says?|said|messages?|summar(?:y|ize|ise)|information|info|updates?|details|"
+                         r"what(?:'s| is| was) new|tell me (?:what|everything|about)|text|numbers|stats|figures|"
+                         r"report|latest|unread|thread|conversation|highlights|wording|written)\b")
+#: A glance at the picture: colours, images, what's showing, where something is.
+_GLANCE = re.compile(r"(?i)\b(?:colou?rs?|images?|pictures?|photos?|icons?|logos?|look(?:s)? like|shape|layout|"
+                     r"is there an?|are there any|where(?:'s| is)|what(?:'s| is) (?:on|showing on) (?:my |the )?screen|"
+                     r"what do you see|can you see|visible|showing)\b")
+
+
+def needs_text(text: str) -> bool:
+    """Whether a screen question wants text read (think with a read), not only a glance at the picture (a colour, an
+    image, what's on the screen, where something is)."""
+    words = " ".join(str(text or "")[:MAX_SAY * 2].split())
+    return bool(_NEEDS_TEXT.search(words)) and not (_GLANCE.search(words) and not re.search(
+        r"(?i)\b(?:read|summar(?:y|ize|ise)|says?|messages?|highlights)\b", words))
+
+
+def told_place(items: list[dict] | None, given: dict) -> str:
+    """The last place named in the call (its store events, newest first: utterances and goals): "" when none."""
+    for it in reversed(list(items or [])[-64:]):
+        if not isinstance(it, dict) or it.get("kind") not in ("utterance", "goal"):
+            continue
+        text = " ".join(str(it.get("text") or "").split())[:MAX_GOAL_CHARS]
+        if not text:
+            continue
+        # Only a place of that kind (a channel, a chat, a DM, "#x"), never an app's name heard in passing ("take notes",
+        # "check my mail"): a place named in the call outranks those.
+        name = place_named(text) or next((m.group(1).replace("-", " ").replace("_", " ")
+                                          for m in _HASH_PLACE.finditer(text)), "")
+        if not name and any(_THAT_PLACE.match(x.strip(" ,")) for x in re.split(r"[.?!]", text)):
+            # "Daily stats. Acme Daily Stats. Go to that channel": the sentences before name it.
+            name = chat_place(text, {"stage": {"app": "Slack"}})[1]
+        if name and not set(name.casefold().split()) & _APP_WORDS:
+            return name
+    return ""
+
+
+_HASH_PLACE = re.compile(r"#([a-z0-9][\w-]{0,40})", re.I)
+
+
+def names_local(text: str, given: dict, apps: list[str] | None = None) -> bool:
+    """Whether *text* is about something on this computer: a chat app or another app it has (*apps*: installed or
+    running), a place in one (a channel, a window), the screen, or a place named earlier ("the channel I told you")."""
+    words = " ".join(str(text or "")[:MAX_SAY * 2].split()).casefold()
+    if not words:
+        return False
+    if _LOCAL_PLACE.search(words) or _TOLD_PLACE.search(words) or _ON_SCREEN.search(words):
+        return True
+    names = [*CHAT_APPS, *(apps or [])]
+    return any(n and len(n) >= 3 and re.search(rf"\b{re.escape(n.casefold())}\b", words) for n in names[:400])
+
+
+def tier_parts(say: str, given: dict, apps: list[str] | None = None) -> list[dict]:
+    """A compound request as a request group's parts (split_request's shape, draft.13): the computer part first (act
+    or think: go there, read, summarize), then the agent part (a widget, a chart) that waits on it and takes its
+    result as input. [] when it isn't one."""
+    words = " ".join(str(say or "")[:MAX_SAY * 2].split())
+    for m in _THEN_BUILD.finditer(words):
+        first, rest = words[:m.start()].strip(" ,.;"), words[m.end():].strip(" ,.;")
+        if m.group(0).lstrip(", ").startswith(("with", "as", "into")):
+            rest = "make " + rest  # "with a chart of X": make a chart of X
+        if not first or not rest or not _BUILDS.search(rest) or _BUILDS.search(first):
+            continue
+        if not names_local(first, given, apps):
+            continue
+        return [{"goal": first, "tier": first_part_tier(first, given)},
+                {"goal": rest, "tier": "agent", "after": 0, "input": "result"}]
+    return []
+
+
+# ── widgets on screen (draft.14): the app shows, closes, moves and changes its own widgets ──
+
+_WIDGET_NOUN = r"(?:widgets?|charts?|panels?|graphs?|infographics?|dashboards?|hud|gr[aá]ficos?|gr[aá]ficas?|paneles)"
+#: A widget already on screen: "the/that/this/my … widget" ("el/la/este/mi … widget"), "it" after a widget verb.
+_WIDGET_ON_SCREEN = re.compile(rf"(?i)\b(?:the|that|this|those|these|my|our|el|la|los|las|este|esta|ese|esa|mi|mis)\b"
+                               rf"(?: [\w&'.-]+){{0,6}}? {_WIDGET_NOUN}\b")
+#: Minimize (to the dock) and restore from it come before close and show: hiding a widget never closes it.
+WIDGET_MINIMIZE_WORDS = re.compile(r"(?i)\b(?:minimi[sz]e|hide|put (?:it |that |this |the [\w ]{1,40}?)?away|tuck|shrink|dock|"
+                              r"send (?:it|that|this|the [\w ]{1,40}?) to the corner|minimiza\w*|esconde\w*|oculta\w*)\b")
+WIDGET_RESTORE_WORDS = re.compile(r"(?i)\b(?:restore|un-?minimi[sz]e|unhide|restaura\w*|recupera\w*|"
+                             r"(?:open|show|bring back|reopen) (?:the |my )?minimi[sz]ed)\b")
+_WIDGET_OPS = (
+    ("minimize", WIDGET_MINIMIZE_WORDS),
+    ("restore", WIDGET_RESTORE_WORDS),
+    ("close", re.compile(r"(?i)\b(?:close|dismiss|get rid of|kill|shut|cierra\w*|quita\w*)\b")),
+    ("move", re.compile(r"(?i)\b(?:move|put|send|drag|pin|place)\b.{0,60}\b(?:desktops?|here|monitor|all|every|"
+                        r"side|corner|left|right|top|bottom)\b")),
+    ("change", re.compile(r"(?i)\b(?:change|update|edit|add|remove the|make (?:it|the|that|this)|turn (?:it|the|that|this)|"
+                          r"recolou?r|colou?r|sort|rename|resize|bigger|smaller|switch (?:it|the) to)\b")),
+    ("show", re.compile(r"(?i)\b(?:show|open|reopen|bring (?:back|up)|pull up|put back|see|display|where(?:'s| is)|"
+                        r"muestra\w*|abre|ábrelo|trae\w*|vuelve a (?:abrir|mostrar))\b")),
+)
+
+
+def minimized_title(title: str, minimized: list[Any] | None) -> str | None:
+    """The minimized widget a title names, by the shared name rule (its words all in the title shown, or the same
+    name), the newest such; with no title, the newest minimized one; None when none is minimized or none matches."""
+    from cowork.services import voice_step
+
+    shown = [t.get("title") if isinstance(t, dict) else t for t in (minimized or [])]  # [{title, status}] or titles
+    shown = [str(t) for t in shown if isinstance(t, str) and t.strip()]
+    if not shown:
+        return None
+    if not title:
+        return shown[-1]
+    said = set(voice_step.name_tokens(title))
+    for t in reversed(shown):
+        if voice_step.same_name(title, t) or (said and said <= set(voice_step.name_tokens(t))):
+            return t
+    return None
+#: A short title from "the Acme stock widget", "the widget about this performance".
+_WIDGET_TITLE = re.compile(rf"(?i)\b(?:the|that|this|my|our) ((?:[\w&'.-]+ ){{1,5}}?){_WIDGET_NOUN}\b"
+                           rf"|\b{_WIDGET_NOUN} (?:about|for|of|on|with|showing) ((?:the |this |that |my )?[\w&'.-]+(?: [\w&'.-]+){{0,4}})")
+_DESKTOP_N = re.compile(r"(?i)\bdesktop (?:number )?(\d|one|two|three|four|five|six)\b|\b(first|second|third|fourth) desktop\b")
+_ORDINAL = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "first": 1, "second": 2, "third": 3, "fourth": 4}
+
+
+def widget_title(text: str) -> str:
+    """The person's words for a widget ("Acme stock", "this performance"), "" when none."""
+    m = _WIDGET_TITLE.search(" ".join(str(text or "")[:MAX_SAY].split()))
+    if not m:
+        return ""
+    title = (m.group(1) or m.group(2) or "").strip()
+    title = re.sub(r"(?i)^(?:same|new|old|other|last|latest|whole|minimi[sz]ed|docked|hidden)\b ?", "", title).strip()
+    title = re.sub(r"(?i) (?:again|back|please|now|too)$", "", title).strip()
+    return title[:60]
+
+
+_INSIDE_VERB = re.compile(r"(?i)\b(?:hide|show|filter|only show|show only|just show|remove|oculta|muestra|enseña|filtra|quita|"
+                          r"deja solo)\b")
+
+
+def widget_itself(words: str, title: str | None = None) -> bool:
+    """Whether a hide/show/close names the widget window itself ("hide the widget", "close it", "oculta el panel"),
+    not something inside it ("hide the trials in the chart", "show only weekends"). Only the window itself is
+    widget_close or widget_show; anything inside it is its content, a widget_change."""
+    rest = re.sub(r"(?i)\b(?:close|hide|minimi[sz]e|restore|dismiss|get rid of|kill|shut|show|bring back|bring up|pull up|"
+                  r"put back|reopen|open|minimiza|escóndelo|escóndela|esconde|restaura|"
+                  r"cierra|oculta|quita|muestra|enseña|ciérralo|ciérrala|ocúltalo|ocúltala|again|otra vez|de nuevo|please|"
+                  r"por favor|porfa|for me|now|ahora|can you|could you|puedes)\b", " ", words.casefold())
+    rest = re.sub(rf"(?i)\b(?:the|this|that|those|these|my|our|it|its|el|la|lo|los|las|este|esta|ese|esa|mi|me|all|every|"
+                  rf"todos|{_WIDGET_NOUN}|windows?|ventanas?|gráficos?|graficos?|paneles?)\b", " ", rest)
+    if title and not re.search(r"(?i)\b(?:in|on|of|from|at|inside|en|de|del|dentro)\b", title):  # "trials in the" is no title
+        for w in title.casefold().split():
+            rest = re.sub(rf"\b{re.escape(w)}\b", " ", rest)
+    return not re.sub(r"[\W_]+", "", rest)
+
+
+def widget_request(say: str, minimized: list[Any] | None = None) -> dict | None:
+    """A request about a widget already on screen (show, open again, minimize to the dock, restore from it, close,
+    move, change): ``{op, title?, ...}`` for the app's widget tools, or None (making a new one is the agent's).
+    *minimized* (the client's minimized widget titles, newest last): "bring back the chart" restores one of them."""
+    words = " ".join(str(say or "")[:MAX_SAY].split())
+    if not _WIDGET_ON_SCREEN.search(words) or re.search(rf"(?i)\b(?:make|create|build|generate|give) (?:me )?(?:a|an|some|another) "
+                                                         rf"(?:[\w-]+ ){{0,3}}{_WIDGET_NOUN}\b", words):
+        return None
+    op = next((name for name, pat in _WIDGET_OPS if pat.search(words)), "")
+    if (_INSIDE_VERB.search(words) or not op) and re.search(r"(?i)\b(?:hide|show|filter|only|remove)\b", words) and \
+            not widget_itself(words, widget_title(words)):
+        op = "change"  # something inside it (a series, rows, a range): its content, never closing or showing the window
+    if not op:
+        return None
+    out: dict = {"op": op}
+    if (title := widget_title(words)) and not re.search(r"(?i)\b(?:in|on|from|at|inside|en|dentro)\b", title):
+        out["title"] = title  # "the trials in the chart" names no widget
+    if op == "show" and minimized and (docked := minimized_title(out.get("title", ""), minimized)):
+        op = out["op"] = "restore"  # "bring back the chart": the minimized one
+        out["title"] = docked
+    elif op == "restore" and (docked := minimized_title(out.get("title", ""), minimized)):
+        out["title"] = docked
+    if op == "close" and re.search(r"(?i)\b(?:all|every|each)\b.{0,20}" + _WIDGET_NOUN, words):
+        out["all"] = True
+    if op == "move":
+        n = _DESKTOP_N.search(words)
+        if n:
+            val = (n.group(1) or n.group(2) or "").casefold()
+            out.update(to="desktop", desktop=int(val) if val.isdigit() else _ORDINAL.get(val, 1))
+        elif re.search(r"(?i)\b(?:all|every) (?:desktops|spaces|screens)\b", words):
+            out["to"] = "all"
+        else:
+            out["to"] = "here"
+    if op == "change":
+        out["change"] = words[:300]
     return out
 
 
-def _short(goal: str, most: int = 60) -> str:
-    return goal if len(goal) <= most else goal[:most].rsplit(" ", 1)[0]
+def produces_widget(say: str) -> dict | None:
+    """``{kind: "widget", title}`` when an agent request will make a widget, chart, plot, dashboard or infographic,
+    so the client can open the generating window at once; None otherwise."""
+    words = " ".join(str(say or "")[:MAX_SAY * 2].split())
+    m = re.search(r"(?i)\b(?:widget|chart|graph|plot|dashboard|infographic|visuali[sz]ation)s?\b", words)
+    if not m or not (_BUILDS.search(words) or re.search(r"(?i)\bplot\b", words)):
+        return None
+    tail = words[m.end():]
+    t = re.search(r"(?i)^ (?:about|of|for|on|with|showing|that shows) ((?:[\w&%'.-]+ ?){1,6})", tail)
+    title = (t.group(1).strip() if t else widget_title(words)) or m.group(0)
+    title = re.sub(r"(?i)^(?:(?:the|this|that|me|a|an|all) )+", "", title).strip() or m.group(0)
+    return {"kind": "widget", "title": (title[:1].upper() + title[1:])[:40]}
+
+
+#: Going somewhere first: the computer acts before anything is read.
+_GOES = re.compile(r"(?i)\b(?:go to|go into|open|switch to|jump to|navigate to|head to|take me to|bring up|pull up|find|"
+                   r"search (?:for|in)|look (?:up|for))\b")
+#: Asking to be told what's there: a summary, what it says, the highlights.
+_TELL_PART = re.compile(r"(?i)\b(?:summar(?:y|ize|ise)|tell me|what(?:'s| does| did| is)\b.{0,40}\bsays?|what it says|"
+                        r"highlights|the gist|read (?:me|it|this|that|out)|explain|go over|look (?:at|over|through))\b")
+
+
+def first_part_tier(first: str, given: dict) -> str:
+    """A compound's computer part: think when it only asks to be told what's on screen (summarize, tell me, what does
+    it say), act when it goes somewhere first (the plan reads there)."""
+    words = without_lead_filler(first)
+    if _GOES.search(words):
+        return "act"
+    if _TELL_PART.search(words):
+        return "think"
+    tier = tier_rule(words, given, "goal")
+    return tier if tier in ("act", "think") else "act"
+
+
+#: "Also while you work on this, …", "by the way, …", "one more thing, …": a lead that names no step.
+_LEAD_FILLER = re.compile(r"(?i)^(?:(?:also|and|oh|ok|okay|so|hey|by the way|one more thing|another thing|meanwhile|"
+                          r"in the meantime|while (?:you(?:'re| are)? (?:work(?:ing)? on|doing|at) (?:this|that|it)|"
+                          r"you work on (?:this|that|it)|that runs|that's running))[ ,.;-]+){1,4}")
+
+
+def without_lead_filler(say: str) -> str:
+    """The words without a lead that names no step ("Also while you work on this, can you go to Slack" -> "can you go
+    to Slack")."""
+    words = " ".join(str(say or "")[:MAX_SAY * 2].split())
+    return _LEAD_FILLER.sub("", words, count=1) or words
 
 
 # ── the queue op for an amendment ────────────────────────────────────────
@@ -2262,33 +2151,54 @@ def lead_op(say: str) -> str:
     return ""
 
 
-OPS = {
-    "append": "Adds a step after the current plan: and then..., also..., after that...",
-    "replace": "Changes what is still to do, or how: actually..., instead..., no, use..., don't... yet, just...",
-    "interrupt": "Something must happen now, before what's running: first..., a new unrelated request.",
-    "clear": "Keep the current step, drop the rest: never mind the rest.",
-    "kill": "Stop everything now: stop, cancel, wait, hold on.",
-    "nothing": "A question about the task: it changes nothing.",
+# ── a change of mind after a yes ──────────────────────────────────────────
+
+CONFIRM_ACTIONS = ("send", "return", "delete", "buy", "commit", "act")
+CONFIRM_TIMEOUT_S = 3.0
+#: The least sure a proceed may be: anything less, as any doubt, is a stop.
+CONFIRM_PROCEED_P = 0.6
+MAX_HEARD, MAX_HEARD_CHARS = 6, 500
+CONFIRM_CHOICES = {
+    "proceed": "The new words still approve doing it now (\"yeah go\", \"mm-hm\", or talk about something else).",
+    "stop": "They don't want it now (\"wait, no\", \"don't\", \"hold on\").",
+    "change": "They want something changed first (\"actually change X\", \"add Y\", \"delete that\").",
 }
 
 
-async def queue_op(access: tool_router.Access, say: str, queue: dict, *, timeout: float = TIMEOUT_S) -> Decision:
+async def confirm_change(access: tool_router.Access, action: str, question: str, yes: str, said: str, heard: list[str],
+                         *, timeout: float = CONFIRM_TIMEOUT_S) -> dict:
+    """Whether what the person said while "OK, sending it" played still approves the action: ``{choice: proceed |
+    stop | change, why?}`` by the decisions model's pick among the three. Fails closed: no model, a timeout, an error
+    or an unsure proceed is a stop. Nothing heard is a proceed (nothing changed their yes). The words are never
+    logged."""
     started = time.monotonic()
-    words = _norm(say)
-    fixed = "kill" if (is_stop(say) or KILL.search(words)) else "clear" if CLEAR.search(words) else lead_op(say)
-    if fixed:
-        return Decision(op=fixed, by="grammar", p=1.0, ms=int((time.monotonic() - started) * 1000))
-    tools = [_tool(name, about) for name, about in OPS.items()]
-    state = {"words": say, "goal": queue.get("goal", ""),
-             "running now": voice_tools.step_line({"n": 1, "action": _say_action(queue.get("current")), "result": "running"}),
-             "still to do": [_say_action(a) for a in queue.get("pending") or []]}
-    result = await _route(access, tools, state, {
-        "instructions": "A plan is running on the person's computer and they just said this. What does it do to the plan?",
-        "none": "None of these.",
-    }, timeout=timeout)
-    name, _ = _call(result)
-    out = Decision(op="none" if name in ("", "nothing") else name, by="model", model=access.model, p=result.p, error=result.error)
-    out.ms = int((time.monotonic() - started) * 1000)
+    heard = [" ".join(str(h).split())[:MAX_HEARD_CHARS] for h in heard[:MAX_HEARD] if str(h).strip()]
+    out: dict = {"choice": "proceed"} if not heard else {"choice": "stop", "why": "no_model"}
+    if heard and access.target is not None:
+        state = {"action": action if action in CONFIRM_ACTIONS else "act", "asked": question[:300], "their yes": yes[:200],
+                 "we said": said[:200], "they said while we spoke": heard}
+        try:
+            result = await _route(access, [_tool(name, about) for name, about in CONFIRM_CHOICES.items()], state, {
+                "instructions": "The person said yes to an action, then said more while we confirmed it. Do their new "
+                                "words still approve doing it now? Any doubt is stop.",
+                "none": "Unsure."}, timeout=timeout)
+            name, _ = _call(result)
+            if result.error:
+                out["why"] = "timeout" if "timeout" in str(result.error) else "model_failed"
+            elif name == "proceed" and result.p is not None and result.p >= CONFIRM_PROCEED_P:  # no confidence: stop
+                out = {"choice": "proceed"}
+            elif name in ("stop", "change"):
+                out = {"choice": name}
+            else:
+                out["why"] = "unsure"
+        except (TimeoutError, asyncio.TimeoutError):
+            out["why"] = "timeout"
+        except Exception as exc:  # noqa: BLE001 -- fails closed: the client asks again
+            out["why"] = f"model_failed: {type(exc).__name__}"
+    logger.info("voice v2 confirm: %s", out["choice"], extra={
+        "event": "voice_v2_confirm", "choice": out["choice"], "why": out.get("why", ""), "heard": len(heard),
+        "action": action if action in CONFIRM_ACTIONS else "act", "model": access.model if heard else None,
+        "ms": int((time.monotonic() - started) * 1000)})
     return out
 
 
@@ -2302,11 +2212,6 @@ def _say_action(action: Action | None) -> str:
 
 # ── retrieval: history and anchors ───────────────────────────────────────
 
-MAX_RECALL = 16
-#: Kept with the top pick: the others within this share of its p (P4: "what did I copy earlier?" has two).
-RECALL_SHARE = 0.4
-RECALL_MAX = 3
-
 
 def _ago(seconds: int | None) -> str:
     if seconds is None:
@@ -2318,7 +2223,6 @@ def _ago(seconds: int | None) -> str:
     return f"{seconds // 86400 or 1} day ago" if seconds < 2 * 86400 else f"{seconds // 86400} days ago"
 
 
-_WHEN = re.compile(r"\b(just|yesterday|this morning|last time|ago|today|first|last)\b")
 _STOP = {"what", "did", "the", "that", "this", "again", "thing", "with", "from", "where", "which", "when", "have", "were",
          "you", "earlier", "before", "please", "open", "take", "back", "many", "times"}
 
@@ -2330,70 +2234,6 @@ def _stem(word: str) -> str:
 
 def _stems(text: str) -> set[str]:
     return {_stem(w) for w in re.findall(r"[a-z]+", text.casefold()) if len(w) >= 4 and w not in _STOP}
-
-
-def _alike(say: str, ordered: list[dict], ids: list[str]) -> list[str]:
-    """With no time in the words ("what did I copy?", "the Slack thing"),
-    every event that matches the words just as the top pick does; with a
-    time ("yesterday", "two tasks ago"), the one event it names."""
-    if not ids or _WHEN.search(_norm(say)):
-        return ids[:1]
-    asked = _stems(say)
-    top = next(it for it in ordered if it["id"] == ids[0])
-    shared = asked & _stems(top["text"])
-    if not shared:
-        return ids
-    more = [it["id"] for it in ordered if it["id"] not in ids and shared <= _stems(it["text"])]
-    return (ids + more)[:RECALL_MAX]
-
-
-async def retrieve(access: tool_router.Access, say: str, items: list[dict], *, single: bool = False,
-                   timeout: float = TIMEOUT_S) -> Decision:
-    """The *items* ({id, text, ago_s?, call?}: history events or anchors) the
-    request refers to or needs, in one decisions call: a choice over them,
-    newest first, plus "none"; the top pick and the others close to it
-    (*single*: one pick, and two close picks ask which)."""
-    started = time.monotonic()
-    out = Decision(by="model", model=access.model)
-    ordered = sorted(items, key=lambda it: it.get("ago_s", 0))
-    if len(ordered) > MAX_RECALL:
-        words = voice_tools.hint_words(say)
-        keep = sorted(ordered, key=lambda it: voice_tools.relevance(it["text"], words), reverse=True)[:MAX_RECALL]
-        ordered = [it for it in ordered if it in keep]
-    if not ordered:
-        return out
-    criteria = {}
-    for n, it in enumerate(ordered, 1):
-        when = ", ".join(x for x in (_ago(it.get("ago_s")), "this call" if it.get("call") == "now" else
-                                      "an earlier call" if it.get("call") else "") if x)
-        criteria[f"m{n}"] = f"#{n}{' (newest)' if n == 1 else ''}: {it['text']}" + (f" [{when}]" if when else "")
-    criteria["none"] = "None of these: the request is about something new."
-    question = {"type": "choice", "criteria": criteria, "instructions": (
-        "The person said this to the assistant that controls their computer. Which one of the things done before "
-        "(newest first) does it refer to, ask about, or want done again?")}
-    payload = {"model": access.model, "state": {"request": say}, "questions": {"pick": question}}
-    try:
-        body = await jev_route.forward_decision(access.target, payload, timeout_seconds=timeout)
-        answer = body["answers"]["pick"]
-        scores = sorted(((jev_route._probability(answer, k), k) for k in criteria), reverse=True)
-        top_p, top = scores[0]
-        out.p = top_p
-        if top != "none":
-            kept = [(p, k) for p, k in scores if k != "none" and p >= RECALL_SHARE * top_p][:RECALL_MAX]
-            ids = [ordered[int(k[1:]) - 1]["id"] for _, k in kept]
-            if single:
-                if len(kept) > 1 and kept[0][0] - kept[1][0] < TIE:
-                    out.actions = [ask("Which one do you mean?")]
-                else:
-                    out.picked = ids[:1]
-            else:
-                out.picked = _alike(say, ordered, ids)
-    except jev_route.DecisionFailed as failed:
-        out.error = failed.error
-    except (KeyError, TypeError, ValueError, IndexError):
-        out.error = "malformed_response"
-    out.ms = int((time.monotonic() - started) * 1000)
-    return out
 
 
 # ── named anchors: "the revenue chart", "that table", "the first chart" ──
@@ -2463,46 +2303,9 @@ def pick_anchor(say: str, anchors: list[dict]) -> str | None:
     return None
 
 
-async def resolve_anchor(access: tool_router.Access, say: str, anchors: list[dict], *,
-                         timeout: float = TIMEOUT_S) -> Decision:
-    """The anchor *say* refers to: by its words when they name it, else one
-    decisions call over the anchors (two close picks ask)."""
-    started = time.monotonic()
-    if (fixed := pick_anchor(say, anchors)) is not None:
-        out = Decision(by="names", p=1.0, picked=[] if fixed == "ask" else [fixed])
-        if fixed == "ask":
-            out.actions = [ask("Which one do you mean?")]
-        out.ms = int((time.monotonic() - started) * 1000)
-        return out
-    items = [{"id": a["id"], "ago_s": a.get("ago_s"),
-              "text": f"showed {a.get('name') or 'this'} (\"{a.get('words', '')}\"): {(a.get('element') or {}).get('role', '')} "
-                      f"'{(a.get('element') or {}).get('label', '')}' in {a.get('app')} – {a.get('window_title')}"}
-             for a in anchors]
-    return await retrieve(access, say, items, single=True, timeout=timeout)
-
-
 # ── answers from the store, and what is said ─────────────────────────────
 
-STORE_TIMEOUT_S = 6.0
 MAX_STORE_EVENTS = 60
-STORE_PROMPT = (
-    "You answer a person's spoken question about their computer session, from the session's record only. "
-    "The record is numbered events (what they said, the goals, each action's result, progress, what was on "
-    "screen, the clock). Rules: say only what an event states; cite every event you use by its number; if the "
-    "record doesn't say, say you don't know that (never guess: an action not in the record didn't happen as far "
-    "as you know, a result not recorded is unknown, a stacking order or a reason not recorded is unknown). "
-    "Counts and times are the record's own. One or two short spoken sentences, no lists or markdown, and never "
-    "an event number in the answer itself (they go in events). "
-    "Answer with the answer tool."
-)
-_STORE_TOOL = {"type": "function", "function": {
-    "name": "answer", "description": "The spoken answer and the events it rests on.",
-    "parameters": {"type": "object", "properties": {
-        "answer": {"type": "string", "description": "One or two short sentences."},
-        "events": {"type": "array", "items": {"type": "integer"}, "description": "The numbers of the events the answer states."},
-    }, "required": ["answer", "events"]},
-}}
-DONT_KNOW = "That's not in what I've recorded."
 
 
 def store_lines(store: list[dict]) -> list[str]:
@@ -2517,77 +2320,6 @@ def store_lines(store: list[dict]) -> list[str]:
             parts.append(_ago(e["ago_s"]))
         out.append(f"{n}. " + " | ".join(p for p in parts if p))
     return out
-
-
-async def answer_from_store(bearer: str, question: str, store: list[dict], *, model: str = "") -> Decision:
-    """A spoken answer to *question* from *store* (catalog ``store_event``s)
-    on the person's operator model, every claim tied to an event; an answer
-    that cites none says it doesn't know. ``said`` and the cited events in
-    ``picked``."""
-    from cowork.services import voice_operator
-
-    started = time.monotonic()
-    out = Decision(by="model", model=model or get_app_settings().voice_operator_model)
-    if not bearer:
-        out.error = "no_credential"
-        return out
-    lines = store_lines(store)
-    body = {"model": out.model, "messages": [
-        {"role": "system", "content": STORE_PROMPT},
-        {"role": "user", "content": json.dumps({"record": [voice_operator._as_data(x) for x in lines],
-                                                "question": voice_operator._as_data(question)}, ensure_ascii=False)},
-    ], "tools": [_STORE_TOOL], "tool_choice": {"type": "function", "function": {"name": "answer"}}}
-    try:
-        message = await asyncio.wait_for(voice_operator._ask(bearer, body), STORE_TIMEOUT_S)
-        [call] = message.get("tool_calls") or [None]
-        args = json.loads(call["function"]["arguments"] or "{}")
-        said = _CITATION.sub("", " ".join(str(args.get("answer") or "").split())).strip()[:400]
-        cited = [n for n in args.get("events") or [] if isinstance(n, int) and 1 <= n <= len(lines)]
-        out.said = said if (cited or _KNOWS_NOT.search(said)) else DONT_KNOW
-        out.picked = [str(n) for n in cited]
-    except Exception as exc:
-        out.error = type(exc).__name__
-    out.ms = int((time.monotonic() - started) * 1000)
-    return out
-
-
-#: A citation said aloud: "(Event 6)", "[events 2, 3]".
-_CITATION = re.compile(r"\s*[(\[](?:see )?events? [\d, and]+[)\]]", re.I)
-_KNOWS_NOT = re.compile(r"(?i)\b(don't know|do not know|not sure|can't tell|doesn't say|no record|haven't recorded)\b")
-_FAREWELL = re.compile(r"(?i)^(?:ok(?:ay)?,? )?(?:bye|goodbye|good bye|see you|talk (?:to you )?later|have a good)\b")
-_PERSON_DONE = re.compile(r"(?i)\b(bye|goodbye|that's all|hang up|end the call|we're done)\b")
-_ACK = re.compile(r"(?i)^(?:ok(?:ay)?|cool|great|nice|thanks|thank you|thx|got it|perfect|good|alright|yeah|yep|mm+|sure)\b[\w ,.!']{0,20}$")
-_FAILED = re.compile(r"(?i)\b(fail|failed|couldn't|could not|can't|cannot|not found|no match|disabled|error|denied|stuck|blocked|"
-                     r"needs? (?:a |your )?(?:login|password|confirmation)|didn't)\b")
-SPEAK_WINDOW_MS = 20_000
-SPEAK_JACCARD = 0.6
-
-
-def _jaccard(a: str, b: str) -> float:
-    wa, wb = set(re.findall(r"[a-z0-9']+", a.lower())), set(re.findall(r"[a-z0-9']+", b.lower()))
-    return len(wa & wb) / len(wa | wb) if wa | wb else 0.0
-
-
-def speak(line: str, *, person: str, result: str = "", recent: list[tuple[int, str]] = (), at_ms: int = 0) -> str:
-    """What of *line* (the voice model's words after the person said
-    *person* and the app answered *result*) is said aloud; "" is an earcon.
-    A command that worked is heard, not said; a failure, a question's answer
-    or something the person must decide is said. Never a line like one said
-    in the last 20 s, never a goodbye the person didn't start, nothing back
-    to "ok" or "thanks"."""
-    line = " ".join((line or "").split())
-    if not line:
-        return ""
-    if _FAREWELL.search(line):
-        return line if _PERSON_DONE.search(person or "") else ""
-    if _ACK.match((person or "").strip()):
-        return ""
-    if any(at_ms - t <= SPEAK_WINDOW_MS and _jaccard(line, said) >= SPEAK_JACCARD for t, said in recent):
-        return ""
-    asked = (person or "").strip().endswith("?") or bool(_QUESTION_LEAD.match(_norm(person or "")))
-    if asked or _FAILED.search(result or "") or _FAILED.search(line) or line.endswith("?"):
-        return line
-    return ""
 
 
 # ── with no decisions model ──────────────────────────────────────────────
@@ -2622,53 +2354,10 @@ def offline(job: str, say: str, given: dict, *, task: dict | None = None, queue:
     return out
 
 
-def offline_turn(say: str, given: dict, *, task: dict | None = None, groups: dict | None = None,
-                 items: list[dict] = ()) -> Decision:
-    """decide_turn with no decisions model: the rules, and route's fallback (never a lost command)."""
-    started = time.monotonic()
-    given = without_window_buttons(given)
-    stop = is_stop(say)
-    out = Decision(route="stop" if stop else route_rule(say, task) or route_fallback(say, task),
-                   by="grammar" if stop or route_rule(say, task) else "fallback")
-    if groups is not None:
-        out.group = {"decision": "stop"} if stop else group_rule(say, groups, items) or {
-            "decision": "independent" if groups.get("active") else "new"}
-    if out.route == "command" and (acted := resolve_rules(say, given)) is not None:
-        out.actions = acted.actions
-    out.tier = tier_of(say, given, out.route)
-    out.ms = int((time.monotonic() - started) * 1000)
-    return expect(out, "rule")
-
-
 # ── output form ──────────────────────────────────────────────────────────
-
-SPOKEN_MAX_WORDS = 30
-
-
-def output_form(answer: dict) -> Decision:
-    """How a result shows: an interactive or visual answer is a widget; a
-    long or structured one a feed card; a short line is spoken."""
-    kind = str(answer.get("kind") or "text")
-    if answer.get("interactive") or kind in ("chart", "calendar"):
-        form = "widget"
-    elif "diagram" in kind:
-        form = "feed_card" if "text" in kind else "widget"
-    elif kind in ("table", "list") or int(answer.get("words") or 0) > SPOKEN_MAX_WORDS:
-        form = "feed_card"
-    else:
-        form = "spoken"
-    return Decision(form=form, by="rule")
 
 
 # ── background method ────────────────────────────────────────────────────
-
-METHODS = {
-    "connector": "Anton does it through a connector or API it has (mail, calendar, chat, code, web search): no screen.",
-    "own_window": "A website with no connector: Anton uses its own browser window on its own desktop.",
-    "ax_background": "A control in one of the person's open windows that isn't in front (press, read): done without "
-                     "taking focus.",
-    "ask": "It needs the person's screen, pointer or keyboard (drawing, an app with no connector), or a purchase: ask first.",
-}
 
 
 _PURCHASE = re.compile(r"\b(buy|order|purchase|pay|checkout|check out|subscribe to)\b")
@@ -2693,25 +2382,6 @@ def method_rule(say: str, given: dict) -> str:
             and not re.search(r"\b(window|behind|in the back|background)\b", words):
         return "ask"
     return ""
-
-
-async def bg_method(access: tool_router.Access, say: str, given: dict, *, timeout: float = TIMEOUT_S) -> Decision:
-    started = time.monotonic()
-    given = without_window_buttons(given)
-    if (fixed := method_rule(say, given)):
-        return Decision(method=fixed, by="rule", p=1.0, ms=int((time.monotonic() - started) * 1000))
-    tools = [_tool(name, about) for name, about in METHODS.items()]
-    state = {"request": say, "connectors": list(given.get("connectors") or []),
-             "open windows": [window_line(w) for w in given.get("windows") or []][:12],
-             "the person": "typing in " + ((given.get("person") or {}).get("front_app") or "the front app")}
-    result = await _route(access, tools, state, {
-        "instructions": "The person keeps working while the assistant does this in the background. How should it run?",
-        "none": "None of these.",
-    }, timeout=timeout)
-    name, _ = _call(result)
-    out = Decision(method=name or "ask", by="model", model=access.model, p=result.p, error=result.error)
-    out.ms = int((time.monotonic() - started) * 1000)
-    return out
 
 
 # ── planner ──────────────────────────────────────────────────────────────
@@ -3544,7 +3214,10 @@ async def _until_verified(goal: str, given: dict, bearer: str, started: float) -
     target = goal_target(goal, given)
     if not _NAVIGATES.match(_clean(goal)) or not target:
         return None
-    if arrived_at(given, "", target):
+    # The place the resolver finds (sidebar and switcher rows) first, then the words: the app's name never counts.
+    _app, spoken = chat_place(goal, given)
+    label = resolve_place(spoken, [str(e["label"]) for e in _place_labels(given)])[0] if spoken else ""
+    if arrived_at(given, label, spoken or target) or (label and arrived_at(given, "", spoken)):
         return None
     if not any((a.get("action") or {}).get("kind") in TEXT_READS for a in _since_last_read(given) + attempts[-1:]) \
             and not any((a.get("action") or {}).get("kind") == "read.window" and a.get("status") in DONE_STATUSES
@@ -3633,8 +3306,10 @@ async def plan(access: tool_router.Access, goal: str, given: dict, *, timeout: f
     that hasn't started (the client reads none as done): that, and a replan the client may not follow, is an escalate
     with its reason (the replan stays beside it)."""
     given = reads_as_no_change(given)
+    if _TOLD_PLACE.search(_clean(goal)) and (name := told_place(items, given)):
+        given = {**given, "told_place": name}
     d = await _plan_turn(access, goal, given, timeout=timeout, bearer=bearer, items=items,
-                         strategy=strategy if plan_path() == "v1+strategy" else None)
+                         strategy=strategy)
     started_any = any(a.get("status") in DONE_STATUSES and a.get("changed") != "nothing" for a in given.get("attempts") or [])
     if not d.actions and not d.said and (d.replan or not started_any):
         d.actions = [_act("escalate", reason=plain_reason(str((d.replan or {}).get("reason") or d.error or "")))]
@@ -3681,32 +3356,20 @@ async def _plan_turn(access: tool_router.Access, goal: str, given: dict, *, time
     if last.get("status") in DONE_STATUSES and last.get("changed") != "nothing" and not dialog_on_screen(given) \
             and (late := _adopt_late(given)) is not None:
         return _planned(late.actions, late, started)  # the replan that ran past its budget, still valid
-    if plan_path() in ("v1", "v1+strategy") and not attempts and not dialog_on_screen(given) \
+    if not attempts and not dialog_on_screen(given) \
             and re.match(rf"^{_POLITE}(?:{_NEW_DOCUMENT}){_TAIL}$", _norm(goal)) and (new := grammar(goal, given)) is not None:
         return _planned([new], Decision(by="grammar", p=1.0), started)  # the cowork smoke row S7
     if last.get("status") != "replan" and (ruled := await _first_rules(goal, given, bearer=bearer, started=started)) is not None:
-        return ruled  # both plan paths: the rules, the chat place and gather own the goal before any model step
+        return ruled  # the rules, the chat place and gather own the goal before any model step
     if (instruction := help_instruction(given)):
         # The person's answer is a new instruction ("go to the channel that says daily stats"): the steps follow it.
         goal = instruction
-    if plan_path() in ("v1", "v1+strategy") and last.get("status") != "replan":
-        # v1's step decision answers plan turns (blind-5: v2's planner below v1 on P2), still inside the two
-        # constraints: a dialog first, never the failed or no-change step again. A replan stays v2's revision.
-        return await _recover(access, goal, given, dialog_on_screen(given), timeout=timeout, bearer=bearer, started=started,
-                              items=items, strategy=strategy)
-    if last.get("status") == "replan":
+    if last.get("status") == "replan":  # a replan inside a request group: v2's revision of what's left
         return await _revise(access, goal, given, timeout=timeout, bearer=bearer, started=started)
-    box = dialog_on_screen(given)
-    if (box or last.get("status") == "failed" or last.get("changed") == "nothing") and (given.get("stage") or {}).get("elements"):
-        return await _recover(access, goal, given, box, timeout=timeout, bearer=bearer, started=started, items=items)
-    d = await _plan(access, goal, given, timeout=timeout, bearer=bearer)
-    if repeats_failure(d.first, attempts):
-        tried = await plan_with_reasoner(bearer, goal, given) if bearer else Decision()
-        if tried.actions and not repeats_failure(tried.first, attempts):
-            return _planned(tried.actions, tried, started)
-        return _planned([_act("escalate", reason="the last step changed nothing, and it came up again")],
-                        Decision(by=d.by, model=d.model, p=d.p, error=d.error), started)
-    return d
+    # v1's step decision, with the person's reasoning model's strategy beside it (blind-5: v2's planner was below v1
+    # on P2), inside the two constraints: a dialog first, never the failed or no-change step again.
+    return await _recover(access, goal, given, dialog_on_screen(given), timeout=timeout, bearer=bearer, started=started,
+                          items=items, strategy=strategy)
 
 
 async def _recover(access: tool_router.Access, goal: str, given: dict, box: tuple[dict, list[dict]] | None, *,
@@ -3790,8 +3453,9 @@ _CHAT_PLACE = re.compile(r"(?i)\b(?:go to|open|jump to|jump into|switch to|head 
                          r"navigate to) (?:the |my |#)?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?: channel| dm| chat)?"
                          r"(?= (?:in|on) (?:slack|teams|discord)\b|,| and | then |[.?!]|$)")
 #: "the Slack channel named daily dot", "the channel daily stats": the name after the word channel.
-_AFTER_CHANNEL = re.compile(r"(?i)\b(?:channel|chat|dm)(?: named| called| that says| which says| that's called| that is called| that reads)?"
-                            r" #?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?= and | then | to | in |,|[.?!]|$)")
+_AFTER_CHANNEL = re.compile(r"(?i)\b(?:channel|chat|dm)(?: there)?(?: named| called| call| that says| which says| that's called|"
+                            r" that is called| that reads| about| for)?"
+                            r" #?([a-z0-9][\w.-]*(?: [a-z0-9][\w.-]*){0,4}?)(?= and | then | to | in | or |,|[.?!]|$)")
 #: "Daily stats. Acme Daily Stats. Go to that channel": the name said before, then "that channel".
 _THAT_PLACE = re.compile(r"(?i)^(?:(?:please|now|ok|okay) )?(?:go to|open|switch to|jump to|take me to) (?:that|this|the same) "
                          r"(?:channel|one|chat|room)$")
@@ -3875,9 +3539,14 @@ def resolve_place(spoken: str, labels: list[str]) -> tuple[str, list[str]]:
     return "", [scored[0][-1], scored[1][-1]]
 
 
+def _joined_match(pair: str, t: str) -> bool:
+    return len(pair) >= PLACE_MIN_TOKEN and (pair == t or (len(t) >= PLACE_MIN_TOKEN
+                                                           and difflib.SequenceMatcher(None, pair, t).ratio() >= PLACE_FUZZY))
+
+
 def _place_hits(words: list[str], toks: list[str]) -> tuple[list[bool], set[int]]:
-    """Which spoken words a label has, and which of its words were said. Two spoken words run together count as one
-    of the label's ("minds hub" is "mindshub")."""
+    """Which spoken words a label has, and which of its words were said. Words run together count either way: two
+    spoken words as one of the label's ("acme hub" is "acmehub"), and two of the label's as one spoken word."""
     hit = [False] * len(words)
     used: set[int] = set()
     for i, w in enumerate(words):
@@ -3885,12 +3554,30 @@ def _place_hits(words: list[str], toks: list[str]) -> tuple[list[bool], set[int]
             if _token_match(w, t):
                 hit[i] = True
                 used.add(j)
-        if i + 1 < len(words) and (pair := w + words[i + 1]) and len(pair) >= PLACE_MIN_TOKEN:
+        if i + 1 < len(words):
             for j, t in enumerate(toks):
-                if pair == t or (len(t) >= PLACE_MIN_TOKEN and difflib.SequenceMatcher(None, pair, t).ratio() >= PLACE_FUZZY):
+                if _joined_match(w + words[i + 1], t):
                     hit[i] = hit[i + 1] = True
                     used.add(j)
+        for j in range(len(toks) - 1):
+            if _joined_match(toks[j] + toks[j + 1], w):
+                hit[i] = True
+                used.update((j, j + 1))
     return hit, used
+
+
+def _is_place_name(n: str) -> bool:
+    return bool(n and place_tokens(n) and n not in _NOT_A_PLACE and n.split()[0] not in _NOT_A_NAME_START
+                and not set(n.split()) & _APP_WORDS and not set(n.split()) & _NOT_A_PLACE_WORDS)
+
+
+def place_named(words: str) -> str:
+    """The channel the words name ("the daily stats channel", "the Slack channel called daily stats"), never an app's
+    name: "" when none."""
+    words = " ".join(str(words or "")[:MAX_GOAL_CHARS].split())
+    found = [_channel_words(next((g for g in m.groups() if g), "")) for m in _CHANNEL.finditer(words)]
+    found += [_channel_words(m.group(1)) for m in _AFTER_CHANNEL.finditer(words)]
+    return next((n for n in found if _is_place_name(n)), "")
 
 
 def chat_app(goal: str, given: dict) -> str:
@@ -3926,6 +3613,9 @@ def chat_place(goal: str, given: dict) -> tuple[str, str]:
     if not app:
         return "", ""
     found = [_channel_words(next((g for g in m.groups() if g), "")) for m in _CHANNEL.finditer(words)]
+    if _TOLD_PLACE.search(words) and given.get("told_place"):
+        # "the channel I told you about": the last place named in this call (plan sets told_place from items).
+        found.append(_channel_words(str(given["told_place"])))
     sentences = [x.strip(" ,") for x in re.split(r"[.?!]", " ".join(str(goal or "")[:MAX_GOAL_CHARS].split())) if x.strip(" ,")]
     for i, sentence in enumerate(sentences):
         if _THAT_PLACE.match(sentence) and i:
@@ -3938,14 +3628,14 @@ def chat_place(goal: str, given: dict) -> tuple[str, str]:
     found += [_channel_words(m.group(1)) for m in _CHAT_PLACE.finditer(words)
               if (0 <= app_at < m.start()) or not named_apps
               or words.casefold().startswith((f" in {app.casefold()}", f" on {app.casefold()}"), m.end())]
-    name = next((n for n in found if place_tokens(n) and n not in _NOT_A_PLACE and n.split()[0] not in _NOT_A_NAME_START
-                 and not set(n.split()) & _APP_WORDS
-                 and not set(n.split()) & _NOT_A_PLACE_WORDS), "")
+    name = next((n for n in found if _is_place_name(n)), "")
     return (app, name) if name else ("", "")
 
 
 #: A place's name never starts with these (what follows "channel" in "the channel and summarize …").
-_NOT_A_NAME_START = frozenset({"and", "then", "to", "in", "on", "so", "for", "about", "summarize", "tell", "read", "what"})
+_NOT_A_NAME_START = frozenset({"and", "then", "to", "in", "on", "so", "for", "about", "summarize", "tell", "read", "what",
+                               "that", "this", "i", "we", "you", "same", "which", "again", "now", "please", "back", "here",
+                               "there"})
 
 
 _NOT_PLACE_ROLES = frozenset({"textfield", "textarea", "searchfield", "securetextfield", "menubar", "menubaritem",
@@ -3993,7 +3683,7 @@ def arrived_at(given: dict, label: str, spoken: str) -> bool:
     shown = [stage.get("window")] + [e.get("label") for e in stage.get("elements") or [] if _role(e) in ("heading", "header")]
     for text in shown:
         toks = place_tokens(text)
-        if toks and all(any(_token_match(w, t) for t in toks) for w in want):
+        if toks and all(_place_hits(want, toks)[0]):  # the resolver's matching: "acme hub" is "acmehub", either way
             return True
     return False
 
@@ -4233,29 +3923,6 @@ async def judge_pages(bearer: str, question: str, texts: list[str], images: list
     return (got if got and got["answer"] else None), ms, error
 
 
-async def think(say: str, given: dict, *, bearer: str) -> Decision:
-    """The think tier (draft.12): the person's LLM answers *say* from the screen in one call. Nothing read yet: one
-    read.window first; read once and the answer comes from it (and any screenshot sent), never a second read. A
-    failure is one escalate naming what was asked."""
-    started = time.monotonic()
-    texts, images, _cut = _pages(given)
-    reads = [a for a in given.get("attempts") or [] if (a.get("action") or {}).get("kind") in TEXT_READS]
-    if not texts and not images:
-        if not reads and bearer:
-            return _planned([_act("read.window")], Decision(by="rule", p=1.0), started)
-        return _planned([_escalate("I couldn't read the screen", goal_target(say, given) or "it")],
-                        Decision(by="rule", p=1.0, error="nothing_read" if bearer else "no_credential"), started)
-    judged, ms, _error = await judge_pages(bearer, say, texts, images, language=language_of(given),
-                                           where=str((given.get("stage") or {}).get("window") or ""))
-    if judged is None:  # the cause is in judge_pages' log line; the reply carries a code only
-        return _planned([_escalate("I couldn't answer that from the screen", goal_target(say, given) or "it")],
-                        Decision(by="model", error="judge_failed"), started)
-    out = Decision(by="model", model=get_app_settings().voice_operator_model, p=1.0, composed_ms=ms,
-                   said=judged["answer"])
-    out.ms = int((time.monotonic() - started) * 1000)
-    return out
-
-
 def _since_last_read(given: dict) -> list[dict]:
     """The done attempts after the last done read (what changed the screen since)."""
     done = [a for a in given.get("attempts") or [] if a.get("status") in DONE_STATUSES]
@@ -4316,8 +3983,8 @@ def goal_target(goal: str, given: dict | None = None) -> str:
     """What the goal is after, in a few plain words, for the person's help question ("the daily stats channel",
     "Team in the Plan menu"): never a key name. "" when the words name nothing short enough to say."""
     words = " ".join(_clean(goal[:MAX_GOAL_CHARS]).split()).rstrip(".?!")
-    m = _CHANNEL.search(words)
-    if m and (name := _channel_words(next((g for g in m.groups() if g), ""))):
+    if (name := place_named(words)):
+        # "the Slack channel called X" is X: an app's name is never the place.
         return _spoken(f"the {name} channel", 60)
     if (option := option_from(goal)) and (menu := re.search(r"(?i)\b(?:in|from|on) the ([\w ]{1,25}?) (menu|list|popup|dropdown)\b", words)):
         return _spoken(f"{option} in the {menu.group(1)} {menu.group(2)}", 60)
@@ -4367,6 +4034,9 @@ async def _first_rules(goal: str, given: dict, *, bearer: str, started: float) -
                  and (a.get("action") or {}).get("kind") in TEXT_READS | {"see.screenshot"}]
         if flow == "arrived" or reads or (question != goal and attempts):
             return await gather(question, goal, given, bearer=bearer, started=started, arrived=flow == "arrived")
+    if flow == "arrived" and not question and attempts:
+        # A place to go to, and the window is that place: done, by rule (never a model step on a goal already met).
+        return _planned([], Decision(by="rule", p=1.0), started)
     return None
 
 
@@ -4684,9 +4354,6 @@ async def _plan(access: tool_router.Access, goal: str, given: dict, *, timeout: 
 NOT_ACTIONS = ("ask", "cannot", "escalate")
 
 
-def plan_path() -> str:
-    """voice_v2_plan_path: "v1" (v1's step decision answers plan turns) or "v2" (v2's planner)."""
-    return getattr(get_app_settings(), "voice_v2_plan_path", "v1")
 #: The decisions model's kind and target both at least this sure (the lower of the two) to plan a multi-step goal
 #: without the planning model; picked on the tuning rows (RESULTS.md).
 STEP_SURE = 0.9

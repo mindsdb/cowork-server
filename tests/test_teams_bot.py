@@ -39,6 +39,7 @@ DELIVER = "/api/v1/connectors/teams/deliver"
 MEMBER = "/api/v1/connectors/teams/member"
 STATUS = "/api/v1/connectors/teams/status"
 CONTACTS = "/api/v1/connectors/teams/contacts"
+NOW = 1_800_000_000
 
 
 def _settings(**overrides) -> TeamsSettings:
@@ -262,7 +263,7 @@ def test_deliver_refuses_an_incomplete_mention(client, stand_in, mention):
     "headers",
     [
         {},
-        {TIMESTAMP_HEADER: str(int(time.time())), SIGNATURE_HEADER: "0" * 64},
+        {TIMESTAMP_HEADER: str(NOW), SIGNATURE_HEADER: "0" * 64},
         "wrong key",
         "stale",
         "future",
@@ -270,14 +271,16 @@ def test_deliver_refuses_an_incomplete_mention(client, stand_in, mention):
         "not a number",
     ],
 )
-def test_deliver_refuses_a_call_the_proxy_didnt_sign(client, stand_in, headers):
+def test_deliver_refuses_a_call_the_proxy_didnt_sign(client, stand_in, monkeypatch, headers):
+    # A fixed clock: a slow run would bring a timestamp a second too far ahead back inside the limit.
+    monkeypatch.setattr(time, "time", lambda: float(NOW))
     body = _deliver_body()
     if headers == "wrong key":
         headers = _signed("POST", DELIVER, body, key="another-key")
     elif headers == "stale":
-        headers = _signed("POST", DELIVER, body, at=time.time() - 61)
+        headers = _signed("POST", DELIVER, body, at=NOW - 61)
     elif headers == "future":
-        headers = _signed("POST", DELIVER, body, at=time.time() + 61)
+        headers = _signed("POST", DELIVER, body, at=NOW + 61)
     elif headers == "other body":
         headers = _signed("POST", DELIVER, _deliver_body(text="something else"))
     elif headers == "not a number":

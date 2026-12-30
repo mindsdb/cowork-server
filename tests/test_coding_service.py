@@ -30,6 +30,7 @@ from tests.support.coding.service_fakes import (
     wait_for_steerable_turn,
     wait_for_steers,
 )
+from tests.support.waits import HANG_SECONDS
 
 from cowork.coding.engines.base import SteerOutcome
 from cowork.coding.contracts import (
@@ -1293,7 +1294,7 @@ def test_stopped_queue_needs_an_explicit_send_for_the_same_head(tmp_path: Path, 
     task = service.create_session(
         SessionCreateRequest(path=str(repository(tmp_path)), prompt="First"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=2)
+    assert engine.started.wait(timeout=HANG_SECONDS)
     head = service.queue_turn(task.id, "Follow up").queued_instructions[0].id
     if outcome == SessionStatus.cancelled:
         service.cancel(task.id)
@@ -1439,7 +1440,7 @@ def test_interrupted_local_task_resumes_on_a_follow_up_run(tmp_path: Path) -> No
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # the same 10 s budget as the shared helpers: a loaded runner can take over a second
     service.prepare_shutdown()
     engine.release_events.set()
     wait_for_status(service, created.id, SessionStatus.interrupted)
@@ -1641,13 +1642,13 @@ def test_git_mutation_cannot_race_a_new_turn(tmp_path: Path, monkeypatch: pytest
 
     def blocking_branch(workspace_path: str, name: str):
         entered_mutation.set()
-        assert release_mutation.wait(timeout=1)
+        assert release_mutation.wait(timeout=HANG_SECONDS)
         return original(workspace_path, name)
 
     monkeypatch.setattr(service.workspaces, "create_branch", blocking_branch)
     branch_thread = threading.Thread(target=lambda: service.create_branch(created.id, "review-race"))
     branch_thread.start()
-    assert entered_mutation.wait(timeout=1)
+    assert entered_mutation.wait(timeout=HANG_SECONDS)
 
     try:
         with pytest.raises(RuntimeError, match="being updated"):
@@ -1688,7 +1689,7 @@ def test_cancel_during_engine_start_is_not_lost(tmp_path: Path) -> None:
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.opened.wait(timeout=1)
+    assert engine.opened.wait(timeout=HANG_SECONDS)
 
     service.cancel(created.id)
     engine.release_open.set()
@@ -1742,7 +1743,7 @@ def test_service_shutdown_marks_an_active_turn_interrupted(tmp_path: Path) -> No
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     assert service.prepare_shutdown() == 1
     assert service.prepare_shutdown() == 0
@@ -1771,7 +1772,7 @@ def test_a_stream_that_raises_once_shutdown_closes_its_runtime_leaves_the_task_i
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     service.close_all()
     wait_for_turn_thread(created.id)
@@ -1800,7 +1801,7 @@ def test_a_restart_after_the_server_died_mid_turn_interrupts_the_run_too(tmp_pat
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long-running turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
     running = wait_for_run_to_follow(service, created.id)
     assert (running.status, running.run_status) == (SessionStatus.running, "running")
 
@@ -2320,7 +2321,7 @@ def test_immediate_command_reservation_prevents_a_new_turn_from_racing_compactio
 
     compact_thread = threading.Thread(target=lambda: service.submit_turn(created.id, "/compact", CREDS))
     compact_thread.start()
-    assert engine.compact_started.wait(timeout=1)
+    assert engine.compact_started.wait(timeout=HANG_SECONDS)
 
     with pytest.raises(RuntimeError, match="being updated"):
         service.submit_turn(created.id, "Do not race compaction", CREDS)
@@ -2714,7 +2715,7 @@ def _task_with_a_running_turn(tmp_path: Path, engine: FakeEngine, mode: Permissi
         SessionCreateRequest(path=str(repository(tmp_path)), prompt="First turn", permission_mode=mode),
         CREDS, "fake", "fake-model",
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=10)  # a loaded runner with coverage can take over a second to start the turn
     return service, created
 
 
@@ -2839,7 +2840,7 @@ def test_steering_reaches_active_engine_and_is_recorded(tmp_path: Path) -> None:
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     service.steer(created.id, "Focus on tests")
     wait_for_steers(engine)
@@ -2859,7 +2860,7 @@ def test_a_steer_codex_has_not_confirmed_is_recorded_and_followed(tmp_path: Path
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     engine.steer_pending = SteerOutcome()
     service.steer(created.id, "Focus on tests")
@@ -2896,11 +2897,11 @@ def test_steering_during_engine_start_is_queued(tmp_path: Path) -> None:
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.opened.wait(timeout=1)
+    assert engine.opened.wait(timeout=HANG_SECONDS)
 
     service.steer(created.id, "Focus on tests")
     engine.release_open.set()
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     wait_for_steers(engine)
     assert engine.steers == [("turn-1", "Focus on tests")]
@@ -2915,7 +2916,7 @@ def test_native_turn_commands_must_be_queued_while_another_turn_runs(tmp_path: P
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     with pytest.raises(RuntimeError, match=r"Queue /review"):
         service.steer(created.id, "/review")
@@ -2938,7 +2939,7 @@ def test_attachmentless_command_is_rejected_before_it_enters_the_queue(tmp_path:
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     with pytest.raises(ValueError, match=r"/review does not accept file attachments"):
         service.queue_turn(
@@ -2964,7 +2965,7 @@ def test_queued_instruction_runs_as_the_next_turn_and_is_persisted(tmp_path: Pat
     engine.block_until_release = True
     engine.started.clear()
     service.submit_turn(created.id, "Long second turn", CREDS)
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     queued = service.queue_turn(created.id, "Run this after the current work")
     assert [item.prompt for item in queued.queued_instructions] == ["Run this after the current work"]
@@ -2989,7 +2990,7 @@ def test_queued_instruction_can_be_removed_before_it_runs(tmp_path: Path) -> Non
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     queued = service.queue_turn(created.id, "No longer needed")
     instruction_id = queued.queued_instructions[0].id
@@ -3008,7 +3009,7 @@ def test_queued_instruction_can_be_promoted_to_the_active_turn(tmp_path: Path) -
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     queued = service.queue_turn(created.id, "Focus on the Windows build now")
     instruction_id = queued.queued_instructions[0].id
@@ -3029,7 +3030,7 @@ def test_non_steerable_queued_command_remains_queued(tmp_path: Path) -> None:
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
 
     queued = service.queue_turn(created.id, "/review")
     instruction_id = queued.queued_instructions[0].id
@@ -3049,7 +3050,7 @@ def test_failed_queue_promotion_restores_the_instruction(tmp_path: Path) -> None
     created = service.create_session(
         SessionCreateRequest(path=str(repo), prompt="Long turn"), CREDS, "fake", "fake-model"
     )
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
     wait_for_steerable_turn(service, created.id)
 
     queued = service.queue_turn(created.id, "Try this immediately")
@@ -3146,7 +3147,7 @@ def test_a_messages_attachments_are_recorded_with_it(tmp_path: Path) -> None:
     engine.block_until_release = True
     engine.started.clear()
     service.submit_turn(created.id, "Again", CREDS, [InputReference(name="notes.txt", path=str(notes))])
-    assert engine.started.wait(timeout=1)
+    assert engine.started.wait(timeout=HANG_SECONDS)
     assert user_messages(created.id)[-1].data == {"attachments": [{"name": "notes.txt", "kind": "mention"}]}
 
     service.steer(created.id, "Look here too", [InputReference(name="screen.png", path=str(shot), kind="local_image")])

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-from collections import Counter
 
 import httpx
 import pytest
@@ -12,32 +11,6 @@ import pytest
 from cowork.handlers import jev_route
 from cowork.services import voice_tools
 from evals.voice_agent import datasets, metrics, run
-
-
-def test_the_intent_set_is_at_least_120_labelled_utterances_over_every_intent():
-    cases = datasets.load_intents()
-    assert len(cases) >= 120
-    # switch_to (ENG-5822) is offered only with the apps listed: its rows are intent_interrupt.jsonl's.
-    assert set(Counter(c.tool for c in cases)) == datasets.INTENT_CHOICES - {voice_tools.SWITCH_TO}
-    assert any(c.ambiguous for c in cases)
-    assert all(c.tool in c.accept for c in cases)
-
-
-def test_the_interruption_set_covers_every_verdict_mid_task():
-    """ENG-5822: one verdict per utterance mid-task: question, amend, new goal, stop, switch, small talk."""
-    cases = datasets.load_intents(datasets.HERE / "intent_interrupt.jsonl")
-    counts = Counter(c.tool for c in cases)
-    assert set(counts) == datasets.INTENT_CHOICES and min(counts[t] for t in ("answer_question", "update_objective",
-        "new_objective", "stop_task", "switch_to", "none")) >= 5
-    assert all(c.apps for c in cases)
-    said = {c.utterance for c in cases}
-    assert {"wait, what are you doing?", "no, the other one", "go back to what I had before", "never mind"} <= said
-
-
-def test_every_intent_case_has_a_running_task_as_the_client_only_routes_then():
-    for case in datasets.load_intents():
-        assert case.task is not None and case.task["status"] in ("running", "waiting_confirm"), case.id
-        assert voice_tools.tools_for(case.purpose, case.state())
 
 
 def test_the_synthetic_recording_loads_only_when_asked():
@@ -97,42 +70,6 @@ def test_the_summary_counts_coverage_accuracy_and_frames():
     # A sure none decides too: it counts toward coverage.
     assert (s["n"], s["accuracy"], s["coverage"], s["accuracy_at_threshold"]) == (4, 0.5, 0.5, 0.5)
     assert s["frame_rate"] == 0.25 and s["p50_ms"] == 100
-
-
-async def test_a_run_asks_each_case_through_the_router(monkeypatch):
-    seen = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        seen.append(body)
-        pick = "stop_task" if "Stop" in body["state"]["utterance"] else "none"
-        return httpx.Response(200, json={"model": "jev-1.13.0", "usage": {"input_tokens": 50, "output_tokens": 1}, "answers": {
-            "__tool": {"type": "choice", "choice": pick, "probabilities": {pick: 0.9}},
-        }})
-
-    monkeypatch.setattr(jev_route, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    cases = [c for c in datasets.load_intents() if c.utterance in ("Stop.", "Haha, nice.", "Goodbye.")]
-    done = await run.run_set(
-        "intent", cases, target=jev_route.JevTarget.mindshub("https://x/v1", "k"), model="jev-latest",
-        timeout=1.0, concurrency=2, repeat=1,
-    )
-    assert {b["model"] for b in seen} == {"jev-latest"}
-    assert done["summary"]["threshold"] == voice_tools.threshold_for("voice_intent", "jev-latest")
-    assert done["summary"]["n"] == len(cases) == len(seen)
-    assert done["summary"]["input_tokens_mean"] == 50.0
-    assert "| intent | jev-latest |" in run.table([done])
-
-
-def test_the_fresh_intent_set_loads():
-    cases = datasets.load_intents(datasets.HERE / "intent_fresh.jsonl")
-    assert len(cases) == 40 and set(Counter(c.tool for c in cases).values()) == {5}
-
-
-def test_the_held_out_split_is_fixed_by_id():
-    ids = [c.id for c in datasets.load_intents()]
-    held = [i for i in ids if run.held_out(i)]
-    assert held == [i for i in ids if run.held_out(i)]
-    assert 0.2 < len(held) / len(ids) < 0.4
 
 
 def test_the_liquid_provider_is_a_transport_swap(monkeypatch):
@@ -409,3 +346,11 @@ def test_the_open_apps_route_rows_carry_the_running_apps():
     assert "Slack" in cases["oa_02"].open_apps
     state = voice_tools.route_state(request="Switch to Slack.", recent=[], screen="", open_apps=list(cases["oa_02"].open_apps))
     assert state["apps open on their computer, front first"][1] == "Slack"
+
+
+def test_the_desktop_v2_route_set_has_the_smoke_tests_tab_cases():
+    """The 24 Dec smoke test, anonymised: tab changes are operate_computer with the look and widget tools offered."""
+    cases = datasets.load_routes(datasets.HERE / "route_desktop_v2.jsonl")
+    assert {c.capabilities for c in cases} == {"desktop_v2"}
+    tabs = [c for c in cases if "tab" in c.utterance.lower() and not c.utterance.startswith("What")]
+    assert len(tabs) >= 5 and {c.tool for c in tabs} == {"operate_computer"}

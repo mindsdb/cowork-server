@@ -1474,6 +1474,37 @@ class TurnQueueSettings(Settings):
             "direct model can still delegate. See scripts/eval_jev_route before raising it."
         ),
     )  # COWORK_TURN_JEV_ROUTE_MIN_P_DIRECT
+    fast_search_enabled: bool = Field(
+        default=True,
+        description=(
+            "Search the web once for a turn a decision model routes with a web search, where the "
+            "organization's web_search_provider says (MindsHub's '/v1/search', or its own Exa or "
+            "Brave key), and write the direct answer from those results instead of the model's own "
+            "web search tool round; an agent turn gets the ones Jev screened as context "
+            "(cowork.handlers.fast_search). A kill switch, on by default: an inference without the "
+            "endpoint, any failure, or no results in time leaves the turn as it was before. Off: no "
+            "search is made."
+        ),
+    )  # COWORK_TURN_FAST_SEARCH_ENABLED
+    speculative_search_enabled: bool = Field(
+        default=False,
+        description=(
+            "Start that search at the same time as Jev's decision, for a short message, rather than "
+            "after Jev says the reply needs the web. Results Jev says aren't needed are dropped, "
+            "so a dropped search costs one search call, and the message reached the search provider "
+            "though the turn needed no search. Off by default; the chart turns it on for dev and PR "
+            "environments only (deployment.speculativeSearchEnabled). Needs fast_search_enabled."
+        ),
+    )  # COWORK_TURN_SPECULATIVE_SEARCH_ENABLED
+    fast_search_timeout_seconds: float = Field(
+        default=1.5,
+        gt=0,
+        le=10,
+        description=(
+            "How long a turn waits for the search, counted from its start. Past it the turn runs "
+            "without the results, as it did before the search existed."
+        ),
+    )  # COWORK_TURN_FAST_SEARCH_TIMEOUT_SECONDS
     addon_routing_enabled: bool = Field(
         default=True,
         description=(
@@ -1862,6 +1893,12 @@ class AppSettings(Settings):
             "the agent to call doc tools its pod does not have."
         ),
     )
+    doc_coedit: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COWORK_DOC_COEDIT"),
+        description="Several people edit one doc at once: the server keeps a log of applied edits and "
+        "carries a late edit over them. Off, a client's text edits are taken only on the newest doc.",
+    )  # COWORK_DOC_COEDIT
     ws_enabled: bool = Field(
         default=True,
         validation_alias=AliasChoices("COWORK_WS_ENABLED"),
@@ -2174,48 +2211,6 @@ class AppSettings(Settings):
         validation_alias=AliasChoices("COWORK_VOICE_OPERATOR_MODEL"),
         description="The MindsHub model that turns a voice call's requests into app actions (cowork.services.voice_operator).",
     )
-    voice_v2_enabled: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("COWORK_VOICE_V2_ENABLED"),
-        description=(
-            "Serve voice computer control v2's decisions at /api/v1/voice/v2/{job} "
-            "(cowork.services.voice_v2: resolve, plan, queue, route, recall, anchor, "
-            "form, method). Off (default): those routes are 404 and v1 runs as before."
-        ),
-    )
-    voice_v2_plan_path: Literal["v1", "v1+strategy", "v2"] = Field(
-        default="v1",
-        validation_alias=AliasChoices("COWORK_VOICE_V2_PLAN_PATH"),
-        description=(
-            "Which path answers v2's plan for a new goal: v1's step decision, under v2's two guards (default; "
-            "v2's planner scored below v1 on the blind P2 rows, ENG-5836 RESULTS.md blind-5); v1+strategy, the same "
-            "steps with the person's reasoning model's background strategy as an optional opinion "
-            "(cowork.services.voice_strategy); or v2's planner."
-        ),
-    )
-    voice_anton_computer: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("COWORK_VOICE_ANTON_COMPUTER"),
-        description=(
-            "A voice call's hand-off to Anton (a turn sent with origin \"voice\") asks for the computer as the "
-            "floating widget's turns do (computer: true), so Anton gets the computer while the person's computer "
-            "control is on and usable (cowork.services.computer.voice_handoff_computer). A stopgap while the "
-            "desktop tool (voice_anton_desktop_tool) is off by default. Off (default, ENG-5836 tiers): a voice hand-off "
-            "runs as any typed turn does; the computer stays with the voice call (the act tier), and Anton gets the "
-            "agent tier's work (connectors, web, files, code, widgets)."
-        ),
-    )
-    voice_anton_desktop_tool: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("COWORK_VOICE_ANTON_DESKTOP_TOOL"),
-        description=(
-            "Give a turn that asked for the computer Anton's `desktop` tool instead of anton's own `computer` "
-            "tool (one driver): look, do, tell, show and history, answered by the voice call on the desktop "
-            "app over its computer bridge (cowork.services.voice_desktop). Off (default): turns get the "
-            "`computer` tool as before and /api/v1/voice/anton/epoch is 404."
-        ),
-    )
-
     browser_scope_key_file: str = Field(
         default="",
         validation_alias=AliasChoices("COWORK_BROWSER_SCOPE_KEY_FILE"),
@@ -2458,6 +2453,12 @@ class AppSettings(Settings):
         default_factory=lambda: str(cowork_home() / ".master_key"),
         description="Path to the Fernet master key file used to encrypt sensitive settings",
     )  # MASTER_KEY_PATH
+
+    site_lessons_dir: str = Field(
+        default_factory=lambda: str(cowork_home() / "site_lessons"),
+        validation_alias=AliasChoices("COWORK_SITE_LESSONS_DIR"),
+        description="Desktop (local mode) folder for the browser agent's per-site lessons; org mode keeps them under storage.shared_root",
+    )  # COWORK_SITE_LESSONS_DIR
 
     public_base_url: str = Field(
         default="",

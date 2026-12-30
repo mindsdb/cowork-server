@@ -186,7 +186,8 @@ class SharedKind(StrEnum):
 ROLE_RANK = {ShareRole.VIEWER: 0, ShareRole.COMMENTER: 1, ShareRole.EDITOR: 2, ShareRole.OWNER: 3}
 # The roles a share of each kind may give.
 SHARE_ROLES: dict[SharedKind, tuple[ShareRole, ...]] = {
-    SharedKind.ARTIFACT: (ShareRole.VIEWER, ShareRole.COMMENTER),
+    # ``editor`` on a doc only, never by address (the access route checks both).
+    SharedKind.ARTIFACT: (ShareRole.VIEWER, ShareRole.COMMENTER, ShareRole.EDITOR),
     SharedKind.PROJECT: (ShareRole.VIEWER, ShareRole.EDITOR),
     SharedKind.SKILL: (ShareRole.VIEWER, ShareRole.EDITOR),
 }

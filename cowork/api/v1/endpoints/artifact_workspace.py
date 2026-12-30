@@ -7,7 +7,7 @@ import mimetypes
 import os
 import stat
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
@@ -76,9 +76,11 @@ from cowork.schemas.artifact_access import (
 )
 from cowork.schemas.base import CamelResponse
 from cowork.services.sharing_contract import (
+    EMAIL_PRINCIPAL_PREFIX,
     ORG_PRINCIPAL,
     AudienceField,
     SharedKind,
+    ShareRole,
     audience_principals,
     checked_roles,
     team_principal,
@@ -853,13 +855,14 @@ def _published_revision(folder: Path, metadata: ArtifactMetadata, rel_path: str 
     viewer's "Review changes": None when unpublished or unknown. Never raises,
     so the workspace still loads without it."""
     from cowork.services.artifact_revisions import published_revision
-    from cowork.services.artifacts import load_published_map
+    from cowork.services.artifacts import _rel_in_folder, load_published_map, published_page
 
     try:
-        primary = _artifact_primary(folder, metadata)
-        if primary is None:
+        primary_rel = _rel_in_folder(folder, _artifact_primary(folder, metadata))
+        page = published_page(folder, primary_rel, artifact_type=metadata.type)
+        if page is None:
             return None
-        entry = load_published_map(folder).get(primary.name)
+        entry = load_published_map(page.parent).get(page.name)
         return published_revision(folder, entry, rel_path)
     except Exception:
         logger.debug("Could not tell which revision is published", exc_info=True)
@@ -1230,6 +1233,7 @@ class _AccessSaveRoute(APIRoute):
 
 
 OWN_EMAIL_REFUSAL = "Your own email address can't be added: you can always open your own artifact."
+MISPLACED_EDITOR_REFUSAL = "Only a doc can have editors, and only people in your organization can edit it."
 ROLES_UNAVAILABLE_REFUSAL = "Roles are available in organizations only: share with people by email."
 
 
@@ -1460,26 +1464,32 @@ def _refuse_widget(metadata: ArtifactMetadata | None) -> None:
 def _artifact_primary(folder: Path, metadata: ArtifactMetadata | None):
     from cowork.services.artifacts import _pick_primary, _user_files
 
-    return _pick_primary(folder, _user_files(folder), primary_hint=metadata.primary if metadata is not None else None)
+    hint = metadata.primary if metadata is not None else None
+    # A recorded primary that resolves needs no walk of the artifact tree.
+    return _pick_primary(folder, [], primary_hint=hint) or _pick_primary(folder, _user_files(folder))
 
 
 def _access_state(folder: Path, metadata: ArtifactMetadata) -> ArtifactAccessView:
-    """The access state of the folder's primary file, in one file store hop;
-    404 when the folder has no publishable file."""
+    """The access state of the page the folder is published as, in one file
+    store hop; 404 when the folder has no publishable file."""
     from cowork.services.artifacts import published_access_view
+    from cowork.services.publish import _resolve_publish_target
 
-    primary = _artifact_primary(folder, metadata)
-    if primary is None:
+    if _artifact_primary(folder, metadata) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="This artifact has no publishable file.",
         )
-    return published_access_view(folder, primary)
+    # Read under the key a publish writes: a doc's is its page, not its primary.
+    _target, published_dir, published_key, _is_fullstack = _resolve_publish_target(
+        folder, container_dirs=[folder.parent]
+    )
+    return published_access_view(published_dir, published_dir / published_key)
 
 
 class _AccessRead(NamedTuple):
     """What artifact_access reads from the file store in its one hop: the
-    primary file's access state, and in MindsHub mode the keys the artifact's
+    published page's access state, and in MindsHub mode the keys the artifact's
     rule is read under, which only MindsHub then answers."""
 
     state: ArtifactAccessView
@@ -1534,7 +1544,41 @@ async def artifact_access(
     source, folder, metadata, _capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
-    return await _read_access_state(scope, folder, metadata, project_id=source.project_id)
+    state = await _read_access_state(scope, folder, metadata, project_id=source.project_id)
+    return state.model_copy(update={"editor_offered": await _offers_editor(scope, source, folder)})
+
+
+async def _offers_editor(scope: TenantScope, source, folder: Path) -> bool:
+    """Whether the artifact can have editors: a doc that people here edit
+    together, in a project someone else sees."""
+    from cowork.docs import live
+    from cowork.docs.access import project_of
+    from cowork.docs.store import is_doc_folder
+    from cowork.services.project_access import project_audience
+
+    if not scope.org_mode or not source.project_id or not live.available():
+        return False
+    if not await run_efs(partial(is_doc_folder, folder), scope=scope):
+        return False
+
+    def shared(unit) -> bool:
+        project = project_of(unit, source)
+        return project is not None and project_audience(unit, project).mode != "private"
+
+    return await run_db(shared, scope=scope)
+
+
+async def _refuse_misplaced_editors(scope: TenantScope, folder: Path, roles: Mapping[str, str] | None) -> None:
+    """400 for ``editor`` given on anything but a doc, or to an address: such a
+    person can't sign in to this organization's Cowork, where docs are edited."""
+    from cowork.docs.store import is_doc_folder
+
+    editors = [key.strip().lower() for key, role in (roles or {}).items() if role == ShareRole.EDITOR]
+    if editors and (
+        any(key.startswith(EMAIL_PRINCIPAL_PREFIX) for key in editors)
+        or not await run_efs(partial(is_doc_folder, folder), scope=scope)
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=MISPLACED_EDITOR_REFUSAL)
 
 
 async def _read_access_state(
@@ -1745,6 +1789,7 @@ async def save_artifact_access(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="This artifact has no publishable file.",
         )
+    await _refuse_misplaced_editors(scope, folder, access.roles)
     from cowork.services.artifact_audience import share_notify
     from cowork.services.publish import stored_rule_keys, stored_rule_under
 
@@ -2699,14 +2744,7 @@ def _draft_link_file_parts(folder: Path, metadata: ArtifactMetadata) -> tuple[st
     Blocking (path resolution on the file store), so the endpoint runs it in
     the lookup's file store thread.
     """
-    from cowork.services.artifacts import _pick_primary
-
-    hint = metadata.primary
-    # A recorded primary that resolves needs no walk of the artifact tree.
-    primary = _pick_primary(folder, [], primary_hint=hint) if hint else None
-    if primary is None:
-        primary = _artifact_primary(folder, metadata)
-    return _draft_file_parts(_primary_rel_path(folder, primary), metadata)
+    return _draft_file_parts(_primary_rel_path(folder, _artifact_primary(folder, metadata)), metadata)
 
 
 class _DraftLinkBody(BaseModel):

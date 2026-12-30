@@ -81,8 +81,8 @@ class ArtifactAccessRequest(CamelRequest):
     stored, and the publish takes it on its own. ``roles`` (MindsHub mode, a
     restricted save by its owner only) gives each principal of the audience
     its role by principal key (``user:<id>``, ``team:<id>``,
-    ``email:<address>``, ``org``): ``viewer`` or ``commenter``, and
-    ``commenter`` for one it leaves out; None keeps the roles the rule holds
+    ``email:<address>``, ``org``): ``viewer`` or ``commenter``, on a doc
+    ``editor`` too, and ``commenter`` for one it leaves out; None keeps the roles the rule holds
     (cowork.services.sharing_contract.checked_roles). A website (MindsHub mode only)
     carries ``mode`` alone; ``confirmed_by_owner`` is not a field here, so a
     client or an entry that carries it changes nothing.
@@ -242,6 +242,8 @@ class ArtifactAccessView(CamelResponse):
     artifact_key: str = ""
     # The live page's id, for the client's sharing analytics; "" without one.
     report_id: str = ""
+    # Whether the Share dialog offers ``editor``. GET .../access alone tells.
+    editor_offered: bool = False
 
     @classmethod
     def audience_unknown(cls, *, artifact_key: str, report_id: str = "") -> ArtifactAccessView:
