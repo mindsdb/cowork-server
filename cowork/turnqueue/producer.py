@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 from redis.exceptions import RedisError
 
-from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, surface
+from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, supported_kwargs, surface
 from cowork.handlers.turn_errors import (
     BALANCE_USE_CODES,
     BUDGET_EXCEEDED_CODE,
@@ -1427,15 +1427,16 @@ def step_stream_events(data: dict) -> list:
     if step == "compacted":
         return [StreamContextCompacted(message=data.get("message") or "")]
     if step == "browser":
-        # The agent opened the person's browser session. Its id only: any
-        # other field the line carries, a viewer link included, is dropped,
-        # so nothing that opens the browser is ever stored with the turn.
+        # The agent opened the person's browser session. Its id and the show
+        # flag only: any other field the line carries, a viewer link included,
+        # is dropped, so nothing that opens the browser is ever stored with the turn.
         from cowork.services.browser_contract import SESSION_ID
 
         session_id = data.get("session_id")
         if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
             return []
-        return [StreamBrowserSession(session_id=session_id)]
+        show = supported_kwargs(StreamBrowserSession, show=True) if data.get("show") is True else {}
+        return [StreamBrowserSession(session_id=session_id, **show)]
     if step == "round_end":
         # Only stop_reason and tool_calls truthiness drive the formatter's
         # round-break decision; a placeholder call carries the truthiness.
