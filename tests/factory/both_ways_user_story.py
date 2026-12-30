@@ -1100,6 +1100,56 @@ async def user_change_of_builds_line(desk: Desk) -> list[Want]:
     return [Want(where="story holds", text=changed), Want(where="story holds", text=BUILT)]
 
 
+@case("work", "The user types a command between three backticks under State, with a note below it, and Build sets State"
+              " twice")
+async def user_inline_code_under_state(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    typed = f"```make sync``` still runs it by hand.\n\n{NOTE}"
+    assert (await desk.save(f"{PLAN}\n{typed}\n")).saved
+    desk.follow("the user's note", typed)
+    await desk.update(build, state="The retry is written.")
+    await desk.update(build, state=BUILT)
+    return [Want(where="story holds", text=typed), Want(where="story holds", text=BUILT)]
+
+
+@case("work", "The user adds a criterion under State, and Build sets State and checks that criterion in one call")
+async def user_criterion_under_state_checked(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    offline = "It works offline."
+    assert (await desk.save(f"{PLAN}\n### Acceptance criteria\n\n- [ ] {offline}\n")).saved
+    desk.follow("the user's criterion", offline)
+    await desk.update(build, state=BUILT, checks={offline: True})
+    return [Want(where="story holds", text=f"### Acceptance criteria\n\n- [x] {offline}"),
+            Want(where="story holds", text=BUILT)]
+
+
+@case("work", "The user picks one of the choices that Build listed under State, in the same words, and Build sets State")
+async def user_pick_that_repeats_builds_line(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    await desk.update(build, state="Should the hourly run stop too?\n\n- Stop it\n- Keep it")
+    pick = "My pick:\n\n- Keep it"
+    story = (await desk.story())["body_markdown"]
+    assert (await desk.save(f"{story.rstrip()}\n\n{pick}\n")).saved
+    desk.follow("the user's pick", pick)
+    await desk.update(build, state=BUILT)
+    return [Want(where="story holds", text=pick), Want(where="story holds", text=BUILT)]
+
+
+@case("work", "The user's editor saves a code block under State before they typed its end, and Build sets State before"
+              " and after they end it")
+async def user_half_typed_code_block(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    typed = f"The log:\n\n```\nTimeoutError{{}}\n\n### My notes\n\n{NOTE}"
+    assert (await desk.save(f"{PLAN}\n{typed.format('')}\n")).saved
+    opened = (await desk.story())["version"]
+    await desk.update(build, state="The retry is written.")
+    ended = typed.format(": sync\n```")
+    assert (await desk.save(f"{PLAN}\n{ended}\n", base=opened)).saved
+    desk.follow("the user's note", ended)
+    await desk.update(build, state=BUILT)
+    return [Want(where="story holds", text=ended), Want(where="story holds", text=BUILT)]
+
+
 # Must work: the Findings.
 
 BUILD_FOUND = "The retry passed 40 runs. One run took nine minutes."
@@ -1553,8 +1603,8 @@ async def coordinator_adds_before_the_draft(desk: Desk) -> list[Want]:
     return await _coordinator_adds_while_plan_runs(desk, after_the_draft=False)
 
 
-@case("work", "The coordinator adds the user's line while Plan's draft waits, and the user signs the plan off",
-      way_on=a_second_click)
+@case("refuse", "The user signs the plan off on a card that doesn't show the line the coordinator added for them while"
+                " Plan's draft waited", way_on=a_second_click)
 async def coordinator_adds_after_the_draft(desk: Desk) -> list[Want]:
     return await _coordinator_adds_while_plan_runs(desk, after_the_draft=True)
 
@@ -1679,6 +1729,25 @@ async def criterion_ambiguous(desk: Desk) -> list[Want]:
       way_on=the_criterion_by_its_whole_text)
 async def criterion_cut_to_fit_two(desk: Desk) -> list[Want]:
     return await _criterion_that_fits_two(desk, "It retries...")
+
+
+STRICTER = f"{SHOWS.removesuffix('.')} and in the window."
+
+
+async def the_stricter_criterion(desk: Desk) -> list[Want]:
+    await desk.update(desk.last_agent, checks={STRICTER: True})
+    return [Want(where="criterion", text=STRICTER, met=True)]
+
+
+@case("refuse", "Build checks a criterion in the words it read, after the user made that criterion stricter",
+      way_on=the_stricter_criterion)
+async def criterion_the_user_made_stricter(desk: Desk) -> list[Want]:
+    desk.last_agent = build = await desk.building()
+    story = (await desk.story())["body_markdown"]
+    assert (await desk.save(story.replace(SHOWS, STRICTER))).saved
+    desk.follow("the user's criterion", STRICTER)
+    await desk.update(build, checks={SHOWS: True})
+    return [Want(where="story holds", text=f"- [x] {SHOWS.removesuffix('.')}")]
 
 
 @case("refuse", "Build writes State on another work item's story", every_harness=True)

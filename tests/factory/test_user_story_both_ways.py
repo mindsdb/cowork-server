@@ -83,7 +83,7 @@ CHANGED: dict[str, Changed] = {
         "state_by_debug", "state_on_a_long_story", "criterion_that_begins_another", "criterion_quoted_as_it_reads",
         "criterion_with_its_checkbox", "criterion_with_straight_quotes", "criterion_without_bold",
         "criterion_cut_with_dots", "criterion_in_lower_case", "coordinator_adds_a_criterion",
-        "coordinator_adds_a_criterion_with_a_heading",
+        "coordinator_adds_a_criterion_with_a_heading", "user_criterion_under_state_checked",
     )},
     **{case: Changed("elsewhere", "done", _SECOND_STATE) for case in (
         "state_replaced_after_a_code_block", "state_of_the_next_stage",
@@ -105,6 +105,8 @@ CHANGED: dict[str, Changed] = {
     "state_beside_a_criterion_in_other_words": Changed(
         "elsewhere", "refused", "no checkbox has those words, where the base appended one, and a call is all or"
                                 " nothing"),
+    "question_under_a_used_key": Changed(
+        "elsewhere", "refused", "the base saved the question under a key whose first question alone the user is asked"),
     "question_added_beside_an_answer": Changed(
         "refused", "done", "a second Needs your word section joins the first, and the base refused the save"),
     **{case: Changed("done", "lost", _WHOLE_STORY) for case in REPLACED},
@@ -117,6 +119,8 @@ CHANGED: dict[str, Changed] = {
     )},
     **{case: Changed("done", "refused", "the base took any line, so it added a criterion that nobody signed off")
        for case in ("criterion_unknown", "criterion_ambiguous", "criterion_cut_to_fit_two")},
+    "criterion_the_user_made_stricter": Changed(
+        "done", "refused", "the base appended a ticked copy of the criterion as it read before the user's edit"),
     "credential_in_state": Changed("done", "refused", "the base's append never checked for a credential"),
     "state_too_long": Changed("done", "refused", "the base's append took any length"),
     "window_save_older_than_the_signed_plan": Changed(
@@ -140,22 +144,13 @@ WRONG: dict[str, str] = {
     "coordinator_notes_that_name_a_token": f'"Auth token: the user makes it in Linear, so ask first."{_REWORDED}',
     "criteria_without_boxes":
         "State isn't saved either, since the call also ticks a criterion that has no checkbox. Sent alone, it saves.",
-    "coordinator_adds_after_the_draft":
-        "The first Sign off is refused. The card then names the version that holds the line the user asked the"
-        " coordinator to add, and the second one leaves the line in that version alone.",
     "window_save_from_an_editor_older_than_state":
         "Build's State and its check are in an older version alone, at both commits. The save's answer names it.",
     "findings_without_trailing_spaces": _RETYPED,
     "findings_with_plain_quotes": _RETYPED,
-    "question_under_a_used_key":
-        "The question is on the page, and the user is never asked it, at both commits. No answer tells Build so.",
 }
-#: The cases where the head loses a text that the base kept, with what the person sees.
-FAULTS: dict[str, str] = {
-    "state_on_an_older_plan_with_a_design_part_named_state":
-        "Build's State takes the place of the signed plan's own design part, whose level 3 heading reads State. The"
-        " design is in an older version alone, and no answer or card says so.",
-}
+#: The cases where the head loses a text that the base kept, with what the person sees. There is none now.
+FAULTS: dict[str, str] = {}
 
 _KEEP_PLAN = "Keep ## Plan as it is and write only under ## Build."
 #: Words that every refusal of a case holds, where they decide what its reader does next.
@@ -167,7 +162,9 @@ SAYS: dict[str, str] = {
     "state_on_a_done_item": "The work item is done",
     "criteria_without_boxes": "Send state alone",
     "state_beside_a_criterion_in_other_words": "State wasn't saved either.",
+    "question_under_a_used_key": "Give each question a key of its own",
     "question_under_a_used_key_in_a_second_section": "Give each question a key of its own",
+    "criterion_the_user_made_stricter": "It shows the error in the run's log and in the window.",
     "stage_agent_adds_what_the_user_asked": "tell them to type it on the page or to ask the coordinator.",
     "stage_agent_adds_notes": "Record anything else in your section of the Findings",
     "state_after_the_next_stage_started": "Record your work in your section of the Findings",

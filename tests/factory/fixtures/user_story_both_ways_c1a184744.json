@@ -5070,6 +5070,454 @@
    "way_on_worked": null
   },
   {
+   "case": "user_inline_code_under_state",
+   "harness": null,
+   "result": "done",
+   "held": true,
+   "attempts": [
+    {
+     "by": "user",
+     "through": "save",
+     "saved": true,
+     "said": null,
+     "names": null
+    },
+    {
+     "by": "build",
+     "through": "work_item_note_append",
+     "saved": true,
+     "said": null,
+     "names": null
+    },
+    {
+     "by": "build",
+     "through": "work_item_note_append",
+     "saved": true,
+     "said": null,
+     "names": null
+    }
+   ],
+   "texts": {
+    "the user's note": [
+     "User story"
+    ]
+   },
+   "story": [
+    {
+     "heading": "Story",
+     "text": "The person on call wants the nightly sync to go on after an error."
+    },
+    {
+     "heading": "Why this matters",
+     "text": "One bad batch costs the whole night."
+    },
+    {
+     "heading": "What happens today",
+     "text": "The sync stops at the first error."
+    },
+    {
+     "heading": "What should happen",
+     "text": "It tries the batch again, and then goes on with the next one."
+    },
+    {
+     "heading": "Scope",
+     "text": "In scope: `sync/run.py`. Out of scope: the hourly sync."
+    },
+    {
+     "heading": "Security",
+     "text": "Nothing new is exposed."
+    },
+    {
+     "heading": "Acceptance criteria",
+     "text": "- [ ] It retries a failed batch three times.\n- [ ] It shows the error in the run's log.\n- [ ] A finished run says how many batches it retried."
+    },
+    {
+     "heading": "How to test",
+     "text": "Run `make sync` with one bad batch."
+    },
+    {
+     "heading": "Definition of done",
+     "text": "- [ ] The checks pass."
+    },
+    {
+     "heading": "Links",
+     "text": "- [The run that failed](https://example.org/runs/41)"
+    },
+    {
+     "heading": "State",
+     "text": "```make sync``` still runs it by hand.\n\nAsk the data team before the first run."
+    },
+    {
+     "heading": "State",
+     "text": "The retry is written."
+    },
+    {
+     "heading": "State",
+     "text": "The retry is written and its tests pass. The run's summary is next."
+    }
+   ],
+   "findings": [
+    {
+     "heading": "Findings · Make the nightly sync go on after an error",
+     "text": ""
+    },
+    {
+     "heading": "Signed plan",
+     "text": "> ## Story\n> \n> The person on call wants the nightly sync to go on after an error.\n> \n> ## Why this matters\n> \n> One bad batch costs the whole night.\n> \n> ## What happens today\n> \n> The sync stops at the first error.\n> \n> ## What should happen\n> \n> It tries the batch again, and then goes on with the next one.\n> \n> ## Scope\n> \n> In scope: `sync/run.py`. Out of scope: the hourly sync.\n> \n> ## Security\n> \n> Nothing new is exposed.\n> \n> ## Acceptance criteria\n> \n> - [ ] It retries a failed batch three times.\n> - [ ] It shows the error in the run's log.\n> - [ ] A finished run says how many batches it retried.\n> \n> ## How to test\n> \n> Run `make sync` with one bad batch.\n> \n> ## Definition of done\n> \n> - [ ] The checks pass.\n> \n> ## Links\n> \n> - [The run that failed](https://example.org/runs/41)\n> \n> ## State"
+    },
+    {
+     "heading": "Decisions",
+     "text": ""
+    },
+    {
+     "heading": "Findings",
+     "text": ""
+    },
+    {
+     "heading": "Change log",
+     "text": "**<time>** · Plan: The person on call wants the nightly sync to go on after an error."
+    }
+   ],
+   "ticket": null,
+   "way_on": null,
+   "way_on_worked": null
+  },
+  {
+   "case": "user_criterion_under_state_checked",
+   "harness": null,
+   "result": "elsewhere",
+   "held": false,
+   "attempts": [
+    {
+     "by": "user",
+     "through": "save",
+     "saved": true,
+     "said": null,
+     "names": null
+    },
+    {
+     "by": "build",
+     "through": "work_item_note_append",
+     "saved": true,
+     "said": null,
+     "names": null
+    }
+   ],
+   "texts": {
+    "the user's criterion": [
+     "User story"
+    ]
+   },
+   "story": [
+    {
+     "heading": "Story",
+     "text": "The person on call wants the nightly sync to go on after an error."
+    },
+    {
+     "heading": "Why this matters",
+     "text": "One bad batch costs the whole night."
+    },
+    {
+     "heading": "What happens today",
+     "text": "The sync stops at the first error."
+    },
+    {
+     "heading": "What should happen",
+     "text": "It tries the batch again, and then goes on with the next one."
+    },
+    {
+     "heading": "Scope",
+     "text": "In scope: `sync/run.py`. Out of scope: the hourly sync."
+    },
+    {
+     "heading": "Security",
+     "text": "Nothing new is exposed."
+    },
+    {
+     "heading": "Acceptance criteria",
+     "text": "- [ ] It retries a failed batch three times.\n- [ ] It shows the error in the run's log.\n- [ ] A finished run says how many batches it retried."
+    },
+    {
+     "heading": "How to test",
+     "text": "Run `make sync` with one bad batch."
+    },
+    {
+     "heading": "Definition of done",
+     "text": "- [ ] The checks pass."
+    },
+    {
+     "heading": "Links",
+     "text": "- [The run that failed](https://example.org/runs/41)"
+    },
+    {
+     "heading": "State",
+     "text": "### Acceptance criteria\n\n- [ ] It works offline.\n\n- [x] It works offline."
+    },
+    {
+     "heading": "State",
+     "text": "The retry is written and its tests pass. The run's summary is next."
+    }
+   ],
+   "findings": [
+    {
+     "heading": "Findings · Make the nightly sync go on after an error",
+     "text": ""
+    },
+    {
+     "heading": "Signed plan",
+     "text": "> ## Story\n> \n> The person on call wants the nightly sync to go on after an error.\n> \n> ## Why this matters\n> \n> One bad batch costs the whole night.\n> \n> ## What happens today\n> \n> The sync stops at the first error.\n> \n> ## What should happen\n> \n> It tries the batch again, and then goes on with the next one.\n> \n> ## Scope\n> \n> In scope: `sync/run.py`. Out of scope: the hourly sync.\n> \n> ## Security\n> \n> Nothing new is exposed.\n> \n> ## Acceptance criteria\n> \n> - [ ] It retries a failed batch three times.\n> - [ ] It shows the error in the run's log.\n> - [ ] A finished run says how many batches it retried.\n> \n> ## How to test\n> \n> Run `make sync` with one bad batch.\n> \n> ## Definition of done\n> \n> - [ ] The checks pass.\n> \n> ## Links\n> \n> - [The run that failed](https://example.org/runs/41)\n> \n> ## State"
+    },
+    {
+     "heading": "Decisions",
+     "text": ""
+    },
+    {
+     "heading": "Findings",
+     "text": ""
+    },
+    {
+     "heading": "Change log",
+     "text": "**<time>** · Plan: The person on call wants the nightly sync to go on after an error."
+    }
+   ],
+   "ticket": null,
+   "way_on": null,
+   "way_on_worked": null
+  },
+  {
+   "case": "user_pick_that_repeats_builds_line",
+   "harness": null,
+   "result": "done",
+   "held": true,
+   "attempts": [
+    {
+     "by": "build",
+     "through": "work_item_note_append",
+     "saved": true,
+     "said": null,
+     "names": null
+    },
+    {
+     "by": "user",
+     "through": "save",
+     "saved": true,
+     "said": null,
+     "names": null
+    },
+    {
+     "by": "build",
+     "through": "work_item_note_append",
+     "saved": true,
+     "said": null,
+     "names": null
+    }
+   ],
+   "texts": {
+    "the user's pick": [
+     "User story"
+    ]
+   },
+   "story": [
+    {
+     "heading": "",
+     "text": "Make the nightly sync go on after an error"
+    },
+    {
+     "heading": "Story",
+     "text": "The person on call wants the nightly sync to go on after an error."
+    },
+    {
+     "heading": "Why this matters",
+     "text": "One bad batch costs the whole night."
+    },
+    {
+     "heading": "What happens today",
+     "text": "The sync stops at the first error."
+    },
+    {
+     "heading": "What should happen",
+     "text": "It tries the batch again, and then goes on with the next one."
+    },
+    {
+     "heading": "Scope",
+     "text": "In scope: `sync/run.py`. Out of scope: the hourly sync."
+    },
+    {
+     "heading": "Security",
+     "text": "Nothing new is exposed."
+    },
+    {
+     "heading": "Acceptance criteria",
+     "text": "- [ ] It retries a failed batch three times.\n- [ ] It shows the error in the run's log.\n- [ ] A finished run says how many batches it retried."
+    },
+    {
+     "heading": "How to test",
+     "text": "Run `make sync` with one bad batch."
+    },
+    {
+     "heading": "Definition of done",
+     "text": "- [ ] The checks pass."
+    },
+    {
+     "heading": "Links",
+     "text": "- [The run that failed](https://example.org/runs/41)"
+    },
+    {
+     "heading": "State",
+     "text": ""
+    },
+    {
+     "heading": "State",
+     "text": "Should the hourly run stop too?\n\n- Stop it\n- Keep it\n\nMy pick:\n\n- Keep it"
+    },
+    {
+     "heading": "State",
+     "text": "The retry is written and its tests pass. The run's summary is next."
+    }
+   ],
+   "findings": [
+    {
+     "heading": "Findings · Make the nightly sync go on after an error",
+     "text": ""
+    },
+    {
+     "heading": "Signed plan",
+     "text": "> ## Story\n> \n> The person on call wants the nightly sync to go on after an error.\n> \n> ## Why this matters\n> \n> One bad batch costs the whole night.\n> \n> ## What happens today\n> \n> The sync stops at the first error.\n> \n> ## What should happen\n> \n> It tries the batch again, and then goes on with the next one.\n> \n> ## Scope\n> \n> In scope: `sync/run.py`. Out of scope: the hourly sync.\n> \n> ## Security\n> \n> Nothing new is exposed.\n> \n> ## Acceptance criteria\n> \n> - [ ] It retries a failed batch three times.\n> - [ ] It shows the error in the run's log.\n> - [ ] A finished run says how many batches it retried.\n> \n> ## How to test\n> \n> Run `make sync` with one bad batch.\n> \n> ## Definition of done\n> \n> - [ ] The checks pass.\n> \n> ## Links\n> \n> - [The run that failed](https://example.org/runs/41)\n> \n> ## State"
+    },
+    {
+     "heading": "Decisions",
+     "text": ""
+    },
+    {
+     "heading": "Findings",
+     "text": ""
+    },
+    {
+     "heading": "Change log",
+     "text": "**<time>** · Plan: The person on call wants the nightly sync to go on after an error."
+    }
+   ],
+   "ticket": null,
+   "way_on": null,
+   "way_on_worked": null
+  },
+  {
+   "case": "user_half_typed_code_block",
+   "harness": null,
+   "result": "done",
+   "held": true,
+   "attempts": [
+    {
+     "by": "user",
+     "through": "save",
+     "saved": true,
+     "said": null,
+     "names": null
+    },
+    {
+     "by": "build",
+     "through": "work_item_note_append",
+     "saved": true,
+     "said": null,
+     "names": null
+    },
+    {
+     "by": "user",
+     "through": "save",
+     "saved": true,
+     "said": null,
+     "names": 4
+    },
+    {
+     "by": "build",
+     "through": "work_item_note_append",
+     "saved": true,
+     "said": null,
+     "names": null
+    }
+   ],
+   "texts": {
+    "the user's note": [
+     "User story"
+    ]
+   },
+   "story": [
+    {
+     "heading": "Story",
+     "text": "The person on call wants the nightly sync to go on after an error."
+    },
+    {
+     "heading": "Why this matters",
+     "text": "One bad batch costs the whole night."
+    },
+    {
+     "heading": "What happens today",
+     "text": "The sync stops at the first error."
+    },
+    {
+     "heading": "What should happen",
+     "text": "It tries the batch again, and then goes on with the next one."
+    },
+    {
+     "heading": "Scope",
+     "text": "In scope: `sync/run.py`. Out of scope: the hourly sync."
+    },
+    {
+     "heading": "Security",
+     "text": "Nothing new is exposed."
+    },
+    {
+     "heading": "Acceptance criteria",
+     "text": "- [ ] It retries a failed batch three times.\n- [ ] It shows the error in the run's log.\n- [ ] A finished run says how many batches it retried."
+    },
+    {
+     "heading": "How to test",
+     "text": "Run `make sync` with one bad batch."
+    },
+    {
+     "heading": "Definition of done",
+     "text": "- [ ] The checks pass."
+    },
+    {
+     "heading": "Links",
+     "text": "- [The run that failed](https://example.org/runs/41)"
+    },
+    {
+     "heading": "State",
+     "text": "The log:\n\n```\nTimeoutError: sync\n```\n\n### My notes\n\nAsk the data team before the first run."
+    },
+    {
+     "heading": "State",
+     "text": "The retry is written and its tests pass. The run's summary is next."
+    }
+   ],
+   "findings": [
+    {
+     "heading": "Findings · Make the nightly sync go on after an error",
+     "text": ""
+    },
+    {
+     "heading": "Signed plan",
+     "text": "> ## Story\n> \n> The person on call wants the nightly sync to go on after an error.\n> \n> ## Why this matters\n> \n> One bad batch costs the whole night.\n> \n> ## What happens today\n> \n> The sync stops at the first error.\n> \n> ## What should happen\n> \n> It tries the batch again, and then goes on with the next one.\n> \n> ## Scope\n> \n> In scope: `sync/run.py`. Out of scope: the hourly sync.\n> \n> ## Security\n> \n> Nothing new is exposed.\n> \n> ## Acceptance criteria\n> \n> - [ ] It retries a failed batch three times.\n> - [ ] It shows the error in the run's log.\n> - [ ] A finished run says how many batches it retried.\n> \n> ## How to test\n> \n> Run `make sync` with one bad batch.\n> \n> ## Definition of done\n> \n> - [ ] The checks pass.\n> \n> ## Links\n> \n> - [The run that failed](https://example.org/runs/41)\n> \n> ## State"
+    },
+    {
+     "heading": "Decisions",
+     "text": ""
+    },
+    {
+     "heading": "Findings",
+     "text": ""
+    },
+    {
+     "heading": "Change log",
+     "text": "**<time>** · Plan: The person on call wants the nightly sync to go on after an error."
+    }
+   ],
+   "ticket": null,
+   "way_on": null,
+   "way_on_worked": null
+  },
+  {
    "case": "findings_saved_by_their_stage",
    "harness": "claude_code",
    "result": "done",
@@ -11285,6 +11733,108 @@
     {
      "heading": "Signed plan",
      "text": "> ## Story\n> \n> The person on call wants the nightly sync to go on after an error.\n> \n> ## Why this matters\n> \n> One bad batch costs the whole night.\n> \n> ## What happens today\n> \n> The sync stops at the first error.\n> \n> ## What should happen\n> \n> It tries the batch again, and then goes on with the next one.\n> \n> ## Scope\n> \n> In scope: `sync/run.py`. Out of scope: the hourly sync.\n> \n> ## Security\n> \n> Nothing new is exposed.\n> \n> ## Acceptance criteria\n> \n> - [ ] It retries a failed batch three times.\n> - [ ] It retries nothing after midnight.\n> - [ ] A finished run says how many batches it retried.\n> \n> ## How to test\n> \n> Run `make sync` with one bad batch.\n> \n> ## Definition of done\n> \n> - [ ] The checks pass.\n> \n> ## Links\n> \n> - [The run that failed](https://example.org/runs/41)\n> \n> ## State"
+    },
+    {
+     "heading": "Decisions",
+     "text": ""
+    },
+    {
+     "heading": "Findings",
+     "text": ""
+    },
+    {
+     "heading": "Change log",
+     "text": "**<time>** · Plan: The person on call wants the nightly sync to go on after an error."
+    }
+   ],
+   "ticket": null,
+   "way_on": null,
+   "way_on_worked": null
+  },
+  {
+   "case": "criterion_the_user_made_stricter",
+   "harness": null,
+   "result": "done",
+   "held": true,
+   "attempts": [
+    {
+     "by": "user",
+     "through": "save",
+     "saved": true,
+     "said": null,
+     "names": null
+    },
+    {
+     "by": "build",
+     "through": "work_item_note_append",
+     "saved": true,
+     "said": null,
+     "names": null
+    }
+   ],
+   "texts": {
+    "the user's criterion": [
+     "User story"
+    ]
+   },
+   "story": [
+    {
+     "heading": "",
+     "text": "Make the nightly sync go on after an error"
+    },
+    {
+     "heading": "Story",
+     "text": "The person on call wants the nightly sync to go on after an error."
+    },
+    {
+     "heading": "Why this matters",
+     "text": "One bad batch costs the whole night."
+    },
+    {
+     "heading": "What happens today",
+     "text": "The sync stops at the first error."
+    },
+    {
+     "heading": "What should happen",
+     "text": "It tries the batch again, and then goes on with the next one."
+    },
+    {
+     "heading": "Scope",
+     "text": "In scope: `sync/run.py`. Out of scope: the hourly sync."
+    },
+    {
+     "heading": "Security",
+     "text": "Nothing new is exposed."
+    },
+    {
+     "heading": "Acceptance criteria",
+     "text": "- [ ] It retries a failed batch three times.\n- [ ] It shows the error in the run's log and in the window.\n- [ ] A finished run says how many batches it retried."
+    },
+    {
+     "heading": "How to test",
+     "text": "Run `make sync` with one bad batch."
+    },
+    {
+     "heading": "Definition of done",
+     "text": "- [ ] The checks pass."
+    },
+    {
+     "heading": "Links",
+     "text": "- [The run that failed](https://example.org/runs/41)"
+    },
+    {
+     "heading": "State",
+     "text": "- [x] It shows the error in the run's log."
+    }
+   ],
+   "findings": [
+    {
+     "heading": "Findings · Make the nightly sync go on after an error",
+     "text": ""
+    },
+    {
+     "heading": "Signed plan",
+     "text": "> ## Story\n> \n> The person on call wants the nightly sync to go on after an error.\n> \n> ## Why this matters\n> \n> One bad batch costs the whole night.\n> \n> ## What happens today\n> \n> The sync stops at the first error.\n> \n> ## What should happen\n> \n> It tries the batch again, and then goes on with the next one.\n> \n> ## Scope\n> \n> In scope: `sync/run.py`. Out of scope: the hourly sync.\n> \n> ## Security\n> \n> Nothing new is exposed.\n> \n> ## Acceptance criteria\n> \n> - [ ] It retries a failed batch three times.\n> - [ ] It shows the error in the run's log.\n> - [ ] A finished run says how many batches it retried.\n> \n> ## How to test\n> \n> Run `make sync` with one bad batch.\n> \n> ## Definition of done\n> \n> - [ ] The checks pass.\n> \n> ## Links\n> \n> - [The run that failed](https://example.org/runs/41)\n> \n> ## State"
     },
     {
      "heading": "Decisions",
