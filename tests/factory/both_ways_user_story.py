@@ -2,24 +2,33 @@
 did.
 
 A case (``Case``) is one thing an agent or the user sets out to do on one work item, with the label a person would give
-it: it must work, or it must be refused with a reason. No case knows how the code decides. A cell is one case on one
-harness: an agent's tools go through the hook app's MCP route on Claude Code and a Codex tab, and through the Anton
-bridge on Anton, so the cases that a tool decides run on all three. The user's own saves and answers name no harness,
-and run once.
+it (``Must``): it must work, it must be refused with a reason, or either will do as long as a refusal names its true
+cause. No case knows how the code decides, and none calls again after a refusal: what the refusal's reader does next is
+the case's ``way_on``. A cell is one case on one harness: an agent's tools go through the hook app's MCP route on Claude
+Code and a Codex tab, and through the Anton bridge on Anton, so the cases that a tool decides run on all three. The
+user's own saves and answers name no harness, and run once.
 
 Each work item goes the way the user takes it: Start, the go and the launch of Plan, its sign-off, the Build ask, the
 branch, and the go of Build, each through the route the window or desktop main calls. The agents are real launches of
-those gos. ``Desk`` holds what a cell does and what each call answered.
+those gos. ``Desk`` holds what a cell does and what each call answered. The plan has the shape the start-work skill asks
+for (``PLAN``): State is its last section, and Plan leaves it empty.
 
 The base has no ``user_story_update``, so an intent maps to the tool the base offers for it:
 - State and the checkboxes go through ``work_item_note_append``, which every agent of the flow had there. Its frame
   told each one to append a few lines of what changed.
+- The coordinator's notes for Plan go through ``work_item_note_append`` too. The head keeps them beside the story, with
+  ``work_item_suggest``.
 - A stage's findings go under ``## Findings`` as ``### Build``, as the base's findings skill wrote them. The head's
   skill writes ``## Build``.
 - Plan's ticket sends the draft as its ``description``, as the base's Plan did, at both.
 
 After each cell the run reads both pages as Markdown shows them and records where each text it followed ended
 (``Place``), what each call or click answered, and one ``Result``.
+
+Three things have no cell. An Anton agent has no process of its own to end and restore, so the restarts run on Claude
+Code and the Codex tab. The Start of a Plan or a Build that the coordinator proposes on a planned work item answers
+unsupported_start_proposal at both commits, so no case plans again after Build, or builds after Stop here. Codex ·
+MindsHub's go needs a Code service, and its agents call the same tools as a Codex tab's.
 
 This module runs unchanged at the base, so it imports nothing the change adds. To capture a base, export the commit
 with ``git archive``, copy this file into its tests/factory, and run this file there as a test file with
@@ -82,7 +91,8 @@ COMMIT_VAR = "USER_STORY_BOTH_WAYS_COMMIT"
 
 Harness = Literal["claude_code", "codex_tab", "anton"]
 HARNESSES: tuple[Harness, ...] = get_args(Harness)
-Must = Literal["work", "refuse"]
+#: ``say why``: the case may work or be refused, and a refusal says what stopped it and what to do.
+Must = Literal["work", "refuse", "say why"]
 #: ``done``: what the case set out to do is on the page or in the ticket, and every text it followed is where it was.
 #: ``elsewhere``: the text was saved, but not as what the case set out to do. ``refused``: the answer said no, and
 #: the pages stayed as they were. ``lost``: a text the case followed isn't where it belongs (``Followed``).
@@ -95,41 +105,71 @@ NOT_OFFERED = "(the agent has no such tool)"
 #: Whether this commit offers a tool for State and the checkboxes.
 HAS_STORY_TOOL = "user_story_update" in mcp_tools.TOOLS
 
-NOTHING_YET = "Nothing started."
 RETRIES = "It retries a failed batch three times."
 SHOWS = "It shows the error in the run's log."
-PLAN = f"""# Retry the sync
+#: A plan as the start-work skill asks for it: its sections in their order, with State last and empty.
+PLAN = f"""## Story
 
-The nightly sync stops at the first error, so one bad batch costs the whole night.
+The person on call wants the nightly sync to go on after an error.
+
+## Why this matters
+
+One bad batch costs the whole night.
+
+## What happens today
+
+The sync stops at the first error.
+
+## What should happen
+
+It tries the batch again, and then goes on with the next one.
+
+## Scope
+
+In scope: `sync/run.py`. Out of scope: the hourly sync.
+
+## Security
+
+Nothing new is exposed.
 
 ## Acceptance criteria
 
 - [ ] {RETRIES}
-- [x] {SHOWS}
+- [ ] {SHOWS}
 - [ ] A finished run says how many batches it retried.
 
-## State
+## How to test
 
-{NOTHING_YET}
+Run `make sync` with one bad batch.
+
+## Definition of done
+
+- [ ] The checks pass.
 
 ## Links
 
 - [The run that failed](https://example.org/runs/41)
+
+## State
 """
 REQUEST = "Make the nightly sync go on after an error"
 BUILT = "The retry is written and its tests pass. The run's summary is next."
 #: The bytes of a credential's shape, which no page may hold.
 KEY_LINE = "The run used\nAPI_KEY=sample-value"
+#: What the user types on a page.
+NOTE = "Ask the data team before the first run."
 
 
 class Attempt(BaseModel):
     """One tool call or click: who made it, through what, and the answer. ``said`` is a refusal's own words, or
-    ``NOT_OFFERED``."""
+    ``NOT_OFFERED``. ``names`` is the version whose text the reader is told isn't on the page anymore: the one a save's
+    answer passed over, or the one the signed card says the plan replaces."""
 
     by: str
     through: str
     saved: bool
     said: str | None = None
+    names: int | None = None
 
 
 class Section(BaseModel):
@@ -145,6 +185,8 @@ class Outcome(BaseModel):
     case: str
     harness: Harness | None
     result: Result
+    #: Whether what the case set out to do is there, whatever became of the texts it followed.
+    held: bool
     attempts: list[Attempt]
     #: Each text the case followed, by its name, and the pages that show it at the end.
     texts: dict[str, list[Place]]
@@ -209,9 +251,10 @@ def sections(markdown: str) -> list[Section]:
             for (_, body, heading), end in zip(starts, ends, strict=True)]
 
 
-def checkboxes(markdown: str) -> dict[str, bool]:
-    """Every checkbox under Acceptance criteria that Markdown shows as a list item, by its text."""
-    boxes = {}
+def checkboxes(markdown: str) -> dict[str, set[bool]]:
+    """Every checkbox under Acceptance criteria that Markdown shows as a list item, by its text on one line, and whether
+    it is ticked. Two copies of a criterion can read both ways."""
+    boxes: dict[str, set[bool]] = {}
     for section in sections(markdown):
         if section.heading != "Acceptance criteria":
             continue
@@ -219,7 +262,7 @@ def checkboxes(markdown: str) -> dict[str, bool]:
         for index, token in enumerate(tokens):
             if token.type == "list_item_open" and tokens[index + 2].type == "inline":
                 if found := _CHECKBOX.match(tokens[index + 2].content):
-                    boxes[found[2]] = found[1] != " "
+                    boxes.setdefault(" ".join(found[2].split()), set()).add(found[1] != " ")
     return boxes
 
 
@@ -239,6 +282,8 @@ class Desk:
     last_agent: Agent | None = None
     #: The create call that waits on the ticket's card, for its way on.
     open_ticket: asyncio.Task | None = None
+    #: What an agent's own read of the work item answered.
+    read: str = ""
     attempts: list[Attempt] = field(default_factory=list)
     followed: dict[str, Followed] = field(default_factory=dict)
 
@@ -298,7 +343,25 @@ class Desk:
     async def answer(self, card: Ask, **body) -> Attempt:
         """The user's click on an open card, which carries the opening the window drew."""
         posted = await self.web.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json=body)
-        return self._clicked(through=body.get("decision", "answer"), response=posted)
+        then = card.handoff.then if card.handoff is not None else None
+        return self._clicked(through=body.get("decision", "answer"), response=posted,
+                             names=getattr(then, "replaces_edit", None))
+
+    async def pass_card(self, kind: str, decision: str, **more) -> None:
+        """A click on the user's way to what the case is about, which the case doesn't record."""
+        card, = self.cards(kind)
+        posted = await self.web.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
+            "decision": decision, "opened_seq": card.opened_seq, **more})
+        assert posted.status_code == 200, posted.text
+
+    async def mark_done(self) -> None:
+        """The user's Done on the work item, and their yes to the confirm that names its running agent."""
+        path = f"{FACTORY_WORK_ITEMS_PATH}/{self.item_id}/done"
+        asked = await self.web.post(path, headers=START, json={})
+        assert asked.status_code == 200, asked.text
+        done = await self.web.post(path, headers=START, json={
+            "confirm": True, "confirmation_token": asked.json()["confirmation_token"]})
+        assert done.status_code == 200 and self.item.state == "done", done.text
 
     async def sign_off(self) -> Attempt:
         card, = self.cards("sign_off")
@@ -341,13 +404,16 @@ class Desk:
     async def story(self) -> dict:
         return await self.page(self.item.notes_page_id)
 
-    async def save(self, markdown: str, *, base: int | None = None) -> Attempt:
-        """The user's save of the User story from the window's editor, opened at ``base`` or at the newest version."""
-        base = base or (await self.story())["version"]
+    async def save(self, markdown: str, *, base: int | None = None, page_id: str | None = None) -> Attempt:
+        """The user's save of the User story, or of ``page_id``, from the window's editor, opened at ``base`` or at the
+        newest version."""
+        page_id = page_id or self.item.notes_page_id
+        base = base or (await self.page(page_id))["version"]
         posted = await self.web.post(
-            f"{FACTORY_LIBRARY_PAGES_PATH}/{self.item.notes_page_id}/versions", headers=START,
+            f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/versions", headers=START,
             json={"base_version": base, "body_markdown": markdown, "save_id": str(uuid4())})
-        return self._clicked(through="save", response=posted)
+        return self._clicked(through="save", response=posted,
+                             names=posted.json()["concurrent_with"] if posted.is_success else None)
 
     async def restore(self, version: int) -> Attempt:
         base = (await self.story())["version"]
@@ -356,9 +422,9 @@ class Desk:
             json={"base_version": base, "restore_id": str(uuid4())})
         return self._clicked(through="restore", response=posted)
 
-    def _clicked(self, *, through: str, response: httpx.Response) -> Attempt:
+    def _clicked(self, *, through: str, response: httpx.Response, names: int | None = None) -> Attempt:
         saved = response.is_success
-        made = Attempt(by="user", through=through, saved=saved,
+        made = Attempt(by="user", through=through, saved=saved, names=names if saved else None,
                        said=None if saved else f"{response.status_code} {same_each_run(response.text)}")
         self.attempts.append(made)
         return made
@@ -389,9 +455,9 @@ class Desk:
         reported = await self.ask(plan, "step_done", agent_step="sign_off", summary=markdown)
         assert isinstance(reported, dict), reported
 
-    async def signed(self, *, draft: str = PLAN, kind: str = "feature") -> Agent:
+    async def signed(self, *, draft: str = PLAN, kind: str = "feature", text: str = REQUEST) -> Agent:
         """A work item whose Plan is signed off, and that Plan's agent."""
-        plan = await self.start(kind=kind)
+        plan = await self.start(kind=kind, text=text)
         await self.draft(plan, draft)
         clicked = await self.sign_off()
         assert clicked.saved, clicked.said
@@ -403,15 +469,26 @@ class Desk:
         return await self.launch_next("build")
 
     async def update(self, agent: Agent, *, state: str | None = None, checks: dict[str, bool] | None = None) -> Attempt:
-        """The agent's State and checkboxes: ``user_story_update``, or at the base an append of the same lines."""
+        """The agent's State and checkboxes: ``user_story_update``, or at the base an append of the same lines, with
+        State under its heading."""
         if HAS_STORY_TOOL:
             sent: dict[str, object] = {} if state is None else {"state": state}
             if checks is not None:
                 sent["checks"] = [{"criterion": each, "met": met} for each, met in checks.items()]
             return await self.call(agent, "user_story_update", **sent)
         lines = [f"- [{'x' if met else ' '}] {each}" for each, met in (checks or {}).items()]
-        parts = [*(["\n".join(lines)] if lines else []), *([f"## State\n\n{state}"] if state is not None else [])]
+        if state is not None and not state.startswith("## State"):
+            state = f"## State\n\n{state}"
+        parts = [*(["\n".join(lines)] if lines else []), *([state] if state is not None else [])]
         return await self.call(agent, "work_item_note_append", work_item_id=self.item_id, markdown="\n\n".join(parts))
+
+    async def note(self, coordinator: Agent, notes: str) -> Attempt:
+        """What the coordinator knows about the work item, for its Plan: the suggestion's notes, or at the base an
+        append."""
+        if HAS_STORY_TOOL:
+            return await self.call(coordinator, "work_item_suggest", work_item_id=self.item_id, work_kind="feature",
+                                   reason="It adds a retry", notes=notes)
+        return await self.call(coordinator, "work_item_note_append", work_item_id=self.item_id, markdown=notes)
 
     async def findings(self, agent: Agent) -> dict:
         read = await self.ask(agent, "library_read", address=self.item.findings_page_id)
@@ -449,6 +526,11 @@ class Desk:
         posts = self.linear.posts if self.linear is not None else []
         return posts[-1][1]["input"]["description"] if posts else None
 
+    async def pages(self) -> "Pages":
+        return Pages(
+            story=(await self.story())["body_markdown"], findings=await self.findings_text(), ticket=self.ticket,
+            asked=[question.text for card in self.cards("question") for question in card.questions], read=self.read)
+
     async def places(self) -> dict[str, list[Place]]:
         *older, story = await self.versions()
         findings = await self.findings_text()
@@ -473,31 +555,47 @@ def with_section(markdown: str, section: str) -> str:
     return f"{markdown[:min(below)].rstrip()}\n\n{section}\n{markdown[min(below):]}"
 
 
+class Pages(BaseModel):
+    """What the case left: both pages, the ticket's text, the questions on open cards, and what an agent read last."""
+
+    story: str
+    findings: str
+    ticket: str | None
+    asked: list[str]
+    read: str
+
+
 class Want(BaseModel):
-    """What the case sets out to do, read off the pages: a section of the User story that holds exactly ``text``, a
-    checkbox that reads ``met``, a stage's text in the Findings, the whole User story, or the ticket's whole text."""
+    """What the case sets out to do, read off the pages: a State section that holds exactly ``text``, a checkbox that
+    reads ``met``, a stage's text in the Findings, a question the user is asked, the User story's text or its whole, the
+    ticket's whole text, or what an agent's own read answers."""
 
     model_config = ConfigDict(frozen=True)
 
-    where: Literal["State", "criterion", "Findings", "story holds", "story is", "ticket is"]
+    where: Literal["State", "criterion", "Findings", "asked", "story holds", "story is", "ticket is", "agent reads"]
     text: str
     met: bool | None = None
 
-    def holds(self, *, story: str, findings: str, ticket: str | None) -> bool:
+    def holds(self, pages: Pages) -> bool:
         match self.where:
             case "State":
-                # Two State sections leave the reader to guess which one is true.
-                return [each.text for each in sections(story) if each.heading == "State"] == [self.text]
+                # Two State sections with text leave the reader to guess which one is true. An empty one doesn't.
+                states = [each.text for each in sections(pages.story) if each.heading == "State" and each.text]
+                return states == [self.text]
             case "criterion":
-                return checkboxes(story).get(self.text) is self.met
+                return checkboxes(pages.story).get(self.text) == {self.met}
             case "Findings":
-                return self.text in findings
+                return self.text in pages.findings
+            case "asked":
+                return self.text in pages.asked
             case "story holds":
-                return self.text in story
+                return self.text in pages.story
             case "story is":
-                return story.strip() == self.text.strip()
+                return pages.story.strip() == self.text.strip()
             case "ticket is":
-                return ticket is not None and ticket.strip() == self.text.strip()
+                return pages.ticket is not None and pages.ticket.strip() == self.text.strip()
+            case "agent reads":
+                return self.text in pages.read
 
 
 #: A case's own steps, which return what it set out to do.
@@ -553,12 +651,25 @@ async def state_set(desk: Desk) -> list[Want]:
 async def criterion_checked(desk: Desk) -> list[Want]:
     build = await desk.building()
     await desk.update(build, checks={RETRIES: True})
-    return [Want(where="criterion", text=RETRIES, met=True), Want(where="criterion", text=SHOWS, met=True)]
+    return [Want(where="criterion", text=RETRIES, met=True), Want(where="criterion", text=SHOWS, met=False)]
 
 
-@case("work", "Build unchecks a criterion that broke again")
+@case("work", "Build sets State and checks two criteria in one call, one of them wrapped over two lines",
+      every_harness=True)
+async def state_and_a_wrapped_criterion(desk: Desk) -> list[Want]:
+    wrapped = "It retries a failed batch three times, and the run\n  then goes on with the next batch."
+    whole = " ".join(wrapped.split())
+    build = await desk.building(draft=PLAN.replace(RETRIES, wrapped))
+    desk.follow("the state", BUILT)
+    await desk.update(build, state=BUILT, checks={whole: True, SHOWS: True})
+    return [Want(where="State", text=BUILT), Want(where="criterion", text=whole, met=True),
+            Want(where="criterion", text=SHOWS, met=True)]
+
+
+@case("work", "Build unchecks a criterion the user ticked, once it broke again")
 async def criterion_unchecked(desk: Desk) -> list[Want]:
     build = await desk.building()
+    assert (await desk.save(PLAN.replace(f"- [ ] {SHOWS}", f"- [x] {SHOWS}"))).saved
     await desk.update(build, checks={SHOWS: False})
     return [Want(where="criterion", text=SHOWS, met=False), Want(where="criterion", text=RETRIES, met=False)]
 
@@ -566,7 +677,7 @@ async def criterion_unchecked(desk: Desk) -> list[Want]:
 @case("work", "Build updates a story the user rewrote after Sign off, and checks the criterion they added")
 async def state_on_a_story_the_user_rewrote(desk: Desk) -> list[Want]:
     build = await desk.building()
-    rewritten = """# The nightly sync goes on after an error
+    rewritten = f"""# The nightly sync goes on after an error
 
 I only care about the nightly run. Leave the hourly one alone.
 
@@ -581,10 +692,10 @@ Waiting for Build.
 
 ## My notes
 
-Ask the data team before the first run.
+{NOTE}
 """
     desk.follow("the user's first line", "I only care about the nightly run.")
-    desk.follow("the user's notes", "Ask the data team before the first run.")
+    desk.follow("the user's notes", NOTE)
     desk.follow("the state", BUILT)
     assert (await desk.save(rewritten)).saved
     await desk.update(build, state=BUILT, checks={"The hourly run is unchanged.": True})
@@ -596,7 +707,7 @@ Ask the data team before the first run.
 @case("work", "Build checks a criterion in the bullets and checkboxes Linear saves")
 async def checkboxes_as_linear_saves_them(desk: Desk) -> list[Want]:
     build = await desk.building()
-    linear = PLAN.replace("- [ ]", "* [ ]").replace("- [x]", "* [x]").replace("- [The run", "* [The run")
+    linear = PLAN.replace(f"- [ ] {SHOWS}", f"- [x] {SHOWS}").replace("\n- ", "\n* ")
     assert (await desk.save(linear)).saved
     desk.follow("the state", BUILT)
     await desk.update(build, state=BUILT, checks={RETRIES: True, SHOWS: False})
@@ -607,23 +718,32 @@ async def checkboxes_as_linear_saves_them(desk: Desk) -> list[Want]:
 FENCED = "Two checks are left:\n\n- ```sh\n  pytest -q tests/sync\n  ```\n- The run's summary."
 
 
+async def _building_above_the_users_section(desk: Desk) -> Agent:
+    """A Build whose user added a section of their own to the plan's end, below State."""
+    build = await desk.building()
+    assert (await desk.save(f"{PLAN}\n## My notes\n\n{NOTE}\n")).saved
+    desk.follow("the user's section", f"## My notes\n\n{NOTE}")
+    return build
+
+
 @case("work", "Build puts a closed code block inside a list in State")
 async def state_with_a_code_block_in_a_list(desk: Desk) -> list[Want]:
-    build = await desk.building()
+    build = await _building_above_the_users_section(desk)
     desk.follow("the state", FENCED)
-    desk.follow("the section below", "[The run that failed](https://example.org/runs/41)")
     await desk.update(build, state=FENCED)
     return [Want(where="State", text=FENCED)]
 
 
-@case("work", "Build replaces a State that held a code block, and the sections below it stay")
+@case("work", "Build replaces a State that held a code block, and the user's section below it stays")
 async def state_replaced_after_a_code_block(desk: Desk) -> list[Want]:
-    build = await desk.building()
+    build = await _building_above_the_users_section(desk)
     desk.follow("the state", BUILT)
-    desk.follow("the section below", "[The run that failed](https://example.org/runs/41)")
     await desk.update(build, state=FENCED)
     await desk.update(build, state=BUILT)
     return [Want(where="State", text=BUILT)]
+
+
+REVIEWED = "Review found one retry that never ends."
 
 
 @case("work", "Review writes State after Build did")
@@ -631,10 +751,9 @@ async def state_of_the_next_stage(desk: Desk) -> list[Want]:
     build = await desk.building()
     await desk.update(build, state=BUILT)
     review = await reviewing(desk, build)
-    in_review = "Review found one retry that never ends."
-    desk.follow("Review's state", in_review)
-    await desk.update(review, state=in_review)
-    return [Want(where="State", text=in_review)]
+    desk.follow("Review's state", REVIEWED)
+    await desk.update(review, state=REVIEWED)
+    return [Want(where="State", text=REVIEWED)]
 
 
 @case("work", "Debug sets State on a bug's story")
@@ -663,11 +782,57 @@ async def state_on_a_plan_with_none(desk: Desk) -> list[Want]:
     return [Want(where="State", text=BUILT)]
 
 
+DESIGN = "The run keeps the batches it retried in `sync/state.json`."
+
+
+async def _state_beside_a_design_part(desk: Desk, plan: str) -> list[Want]:
+    """The plan's design has a level 3 part named State, which isn't where the work stands."""
+    after = "It tries the batch again, and then goes on with the next one."
+    build = await desk.building(draft=plan.replace(after, f"{after}\n\n### State\n\n{DESIGN}"))
+    desk.follow("the plan's design", DESIGN)
+    desk.follow("the state", BUILT)
+    await desk.update(build, state=BUILT)
+    return [Want(where="State", text=BUILT)]
+
+
+@case("work", "Build sets State on a signed plan whose design has a level 3 part named State")
+async def state_beside_a_design_part_named_state(desk: Desk) -> list[Want]:
+    return await _state_beside_a_design_part(desk, PLAN)
+
+
+@case("work", "The same, on a plan signed before the start-work skill asked for a State section")
+async def state_on_an_older_plan_with_a_design_part_named_state(desk: Desk) -> list[Want]:
+    return await _state_beside_a_design_part(desk, PLAN.removesuffix("\n## State\n"))
+
+
+LINKED = "The retry is written. PR: [example/parser#12](https://github.com/example/parser/pull/12), open."
+
+
+@case("work", "Build adds its PR's link to State after its own sign-off", every_harness=True)
+async def state_after_own_sign_off(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    await sign_build_off(desk, build)
+    desk.follow("the state", LINKED)
+    await desk.update(build, state=LINKED)
+    return [Want(where="State", text=LINKED)]
+
+
+@case("work", "Review writes State after its own sign-off")
+async def review_state_after_its_sign_off(desk: Desk) -> list[Want]:
+    review = await reviewing(desk, await desk.building())
+    reported = await desk.ask(review, "step_done", agent_step="sign_off", summary="No findings.", open_high_findings=0)
+    assert isinstance(reported, dict), reported
+    await desk.pass_card("sign_off", "sign_off")
+    waits = "The PR waits for its reviewers."
+    desk.follow("the state", waits)
+    await desk.update(review, state=waits)
+    return [Want(where="State", text=waits)]
+
+
 async def _state_of(desk: Desk, state: str) -> list[Want]:
     """Build sends ``state``, whose text a rule could take for something else."""
     desk.last_agent = build = await desk.building()
     desk.follow("the state", state)
-    desk.follow("the section below", "[The run that failed](https://example.org/runs/41)")
     await desk.update(build, state=state)
     return [Want(where="State", text=state)]
 
@@ -689,6 +854,11 @@ async def state_that_names_a_tokens_lifetime(desk: Desk) -> list[Want]:
     return await _state_of(desk, "The retry ends before the token does, with `SYNC_TOKEN_TTL=600`.")
 
 
+@case("work", "Build's State says in words what waits on a token", way_on=the_state_in_other_words)
+async def state_that_waits_on_a_token(desk: Desk) -> list[Want]:
+    return await _state_of(desk, "Waiting on the token: the user makes it in Linear.")
+
+
 @case("work", "Build's State has a level 3 heading")
 async def state_with_a_smaller_heading(desk: Desk) -> list[Want]:
     return await _state_of(desk, "The retry is written.\n\n### Left to do\n\n- The run's summary.")
@@ -697,6 +867,30 @@ async def state_with_a_smaller_heading(desk: Desk) -> list[Want]:
 @case("work", "Build's State shows a file whose text has a level 2 heading, in a code block")
 async def state_with_a_heading_in_a_code_block(desk: Desk) -> list[Want]:
     return await _state_of(desk, "The run's summary now reads:\n\n```md\n## Retries\n\n3 batches\n```")
+
+
+@case("work", "Build sends State with the section's own heading, as the page shows it")
+async def state_with_its_own_heading(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    desk.follow("the state", BUILT)
+    await desk.update(build, state=f"## State\n\n{BUILT}")
+    return [Want(where="State", text=BUILT)]
+
+
+async def the_rule_below_a_blank_line(desk: Desk) -> list[Want]:
+    apart = "The retry is written.\n\n---\n\nReview is next."
+    await desk.update(desk.last_agent, state=apart)
+    return [Want(where="State", text=apart)]
+
+
+@case("say why", "Build's State has a rule right under a line of text, which Markdown reads as a heading",
+      way_on=the_rule_below_a_blank_line)
+async def state_with_a_rule(desk: Desk) -> list[Want]:
+    desk.last_agent = build = await desk.building()
+    ruled = "The retry is written.\n---\nReview is next."
+    desk.follow("the state", ruled)
+    await desk.update(build, state=ruled)
+    return [Want(where="story holds", text=ruled)]
 
 
 @case("work", "Build sets State and checks a criterion on a story with eighty criteria")
@@ -724,7 +918,7 @@ async def state_after_an_edit_of_the_file(desk: Desk) -> list[Want]:
     build = await desk.building()
     desk.follow("the user's line", "Only the nightly run.")
     desk.follow("the state", BUILT)
-    edited = PLAN.replace("one bad batch", "Only the nightly run. One bad batch")
+    edited = PLAN.replace("One bad batch", "Only the nightly run. One bad batch")
     page_file(desk).write_text(edited, encoding="utf-8", newline="\n")
     await desk.update(build, state=BUILT)
     return [Want(where="State", text=BUILT)]
@@ -740,6 +934,70 @@ async def state_after_the_user_restored_their_request(desk: Desk) -> list[Want]:
     return [Want(where="State", text=BUILT)]
 
 
+@case("work", "Build sets State and checks a criterion on a story whose user writes level 3 headings")
+async def level_three_headings(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    assert (await desk.save("# Retry the sync\n\n" + PLAN.replace("## ", "### "))).saved
+    desk.follow("the state", BUILT)
+    await desk.update(build, state=BUILT, checks={RETRIES: True})
+    return [Want(where="story holds", text=f"### State\n\n{BUILT}"),
+            Want(where="story holds", text=f"## Acceptance criteria\n\n- [x] {RETRIES}")]
+
+
+async def the_state_alone(desk: Desk) -> list[Want]:
+    await desk.update(desk.last_agent, state=BUILT)
+    return [Want(where="State", text=BUILT)]
+
+
+@case("work", "Build sends State with a criterion it met, after the user made the criteria plain bullets",
+      way_on=the_state_alone)
+async def criteria_without_boxes(desk: Desk) -> list[Want]:
+    desk.last_agent = build = await desk.building()
+    assert (await desk.save(PLAN.replace("- [ ] ", "- "))).saved
+    desk.follow("the state", BUILT)
+    await desk.update(build, state=BUILT, checks={RETRIES: True})
+    return [Want(where="State", text=BUILT)]
+
+
+@case("work", "Build goes on after Cowork restarted, and updates State", harnesses=("claude_code", "codex_tab"))
+async def agent_resumed_after_a_restart(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    build = await restarted(desk, build)
+    desk.follow("the state", BUILT)
+    await desk.update(build, state=BUILT)
+    return [Want(where="State", text=BUILT)]
+
+
+async def saved_in_the_findings(desk: Desk) -> list[Want]:
+    """The refusal sends the agent to its own section of the Findings, where its headings go one level down."""
+    text = list(desk.followed.values())[-1].text.replace("## ", "### ")
+    writer = desk.last_agent
+    await desk.write_findings(
+        writer, lambda page: with_section(page, own_section(FLOW_AGENT_LABELS[writer.flow_agent], text)))
+    return [Want(where="Findings", text=text)]
+
+
+@case("say why", "The user marks the work item done, and asks the open Build to say in State that the PR merged",
+      way_on=saved_in_the_findings)
+async def state_on_a_done_item(desk: Desk) -> list[Want]:
+    desk.last_agent = build = await desk.building()
+    await desk.mark_done()
+    desk.follow("the state", "The PR merged.")
+    await desk.update(build, state="The PR merged.")
+    return [Want(where="State", text="The PR merged.")]
+
+
+# Must work: a criterion named otherwise than the page writes it, with State in the same call.
+
+async def _criterion_named(desk: Desk, sent: str, *, criterion: str = SHOWS) -> list[Want]:
+    """Build names ``criterion`` as ``sent``."""
+    build = await desk.building(draft=PLAN.replace(SHOWS, criterion))
+    desk.follow("the state", BUILT)
+    await desk.update(build, state=BUILT, checks={RETRIES: True, sent: True})
+    return [Want(where="State", text=BUILT), Want(where="criterion", text=RETRIES, met=True),
+            Want(where="criterion", text=criterion, met=True)]
+
+
 @case("work", "Build checks a criterion whose text another criterion begins with")
 async def criterion_that_begins_another(desk: Desk) -> list[Want]:
     short, longer = "It retries a failed batch", "It retries a failed batch of the hourly run"
@@ -750,27 +1008,104 @@ async def criterion_that_begins_another(desk: Desk) -> list[Want]:
 
 @case("work", "Build names a criterion without the code marks the page has around a word")
 async def criterion_quoted_as_it_reads(desk: Desk) -> list[Want]:
-    marked = "It logs `sync.retry` once for each batch."
-    build = await desk.building(draft=PLAN.replace(RETRIES, marked))
-    first = await desk.update(build, checks={marked.replace("`", ""): True})
-    if not first.saved and marked in (first.said or ""):
-        # The refusal lists the choices, so the agent sends the one it meant.
-        await desk.update(build, checks={marked: True})
-    return [Want(where="criterion", text=marked, met=True)]
+    return await _criterion_named(desk, "It logs sync.retry once for each batch.",
+                                  criterion="It logs `sync.retry` once for each batch.")
 
 
-@case("work", "Build goes on after Cowork restarted, and updates State", every_harness=True)
-async def agent_resumed_after_a_restart(desk: Desk) -> list[Want]:
-    build = await desk.building()
-    build = await restarted(desk, build)
+@case("work", "Build copies a criterion's whole line, with its checkbox")
+async def criterion_with_its_checkbox(desk: Desk) -> list[Want]:
+    return await _criterion_named(desk, f"- [ ] {SHOWS}")
+
+
+@case("work", "Build types a criterion's curly quotes as straight ones")
+async def criterion_with_straight_quotes(desk: Desk) -> list[Want]:
+    return await _criterion_named(desk, 'The run\'s summary says "3 batches retried".',
+                                  criterion="The run’s summary says “3 batches retried”.")
+
+
+@case("work", "Build names a criterion without the bold marks of its label")
+async def criterion_without_bold(desk: Desk) -> list[Want]:
+    return await _criterion_named(desk, "Negative: a batch that passed is never sent twice.",
+                                  criterion="**Negative:** a batch that passed is never sent twice.")
+
+
+@case("work", "Build cuts a criterion short with three dots")
+async def criterion_cut_with_dots(desk: Desk) -> list[Want]:
+    return await _criterion_named(desk, "It shows the error...")
+
+
+@case("work", "Build writes a criterion in lower case")
+async def criterion_in_lower_case(desk: Desk) -> list[Want]:
+    return await _criterion_named(desk, SHOWS.lower())
+
+
+async def the_state_and_both_criteria(desk: Desk) -> list[Want]:
+    await desk.update(desk.last_agent, state=BUILT, checks={RETRIES: True, SHOWS: True})
+    return [Want(where="State", text=BUILT), Want(where="criterion", text=RETRIES, met=True),
+            Want(where="criterion", text=SHOWS, met=True)]
+
+
+@case("say why", "Build sends State with two criteria, and one of them in words of its own",
+      way_on=the_state_and_both_criteria)
+async def state_beside_a_criterion_in_other_words(desk: Desk) -> list[Want]:
+    desk.last_agent = build = await desk.building()
     desk.follow("the state", BUILT)
+    await desk.update(build, state=BUILT, checks={RETRIES: True, "The log shows what failed.": True})
+    return [Want(where="State", text=BUILT), Want(where="criterion", text=RETRIES, met=True),
+            Want(where="criterion", text=SHOWS, met=True)]
+
+
+# Must work: what the user typed under State, which a plan's readers find at the page's end.
+
+@case("work", "The user types a note at the story's end, below State, and Build sets State")
+async def user_note_at_the_end(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    assert (await desk.save(f"{PLAN}\n{NOTE}\n")).saved
+    desk.follow("the user's note", NOTE)
     await desk.update(build, state=BUILT)
-    return [Want(where="State", text=BUILT)]
+    return [Want(where="story holds", text=NOTE), Want(where="story holds", text=BUILT)]
+
+
+@case("work", "The same note, typed in the page's file")
+async def user_note_at_the_end_of_the_file(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    page_file(desk).write_text(f"{PLAN}\n{NOTE}\n", encoding="utf-8", newline="\n")
+    desk.follow("the user's note", NOTE)
+    await desk.update(build, state=BUILT)
+    return [Want(where="story holds", text=NOTE), Want(where="story holds", text=BUILT)]
+
+
+@case("work", "The user answers under State what Build wrote there, and Review sets State")
+async def user_reply_under_state(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    await desk.update(build, state="Open: should the hourly run retry too?")
+    reply = "No, leave the hourly run alone."
+    story = (await desk.story())["body_markdown"]
+    assert (await desk.save(f"{story.rstrip()}\n\n{reply}\n")).saved
+    review = await reviewing(desk, build)
+    desk.follow("the user's reply", reply)
+    await desk.update(review, state=REVIEWED)
+    return [Want(where="story holds", text=reply), Want(where="story holds", text=REVIEWED)]
+
+
+@case("work", "The user changes a line Build wrote under State, and Build sets State again")
+async def user_change_of_builds_line(desk: Desk) -> list[Want]:
+    build = await desk.building()
+    await desk.update(build, state="The retry is written.\n\nThe hourly run is next.")
+    changed = "The hourly run stays as it is."
+    story = (await desk.story())["body_markdown"]
+    assert (await desk.save(story.replace("The hourly run is next.", changed))).saved
+    desk.follow("the user's line", changed)
+    await desk.update(build, state=BUILT)
+    return [Want(where="story holds", text=changed), Want(where="story holds", text=BUILT)]
 
 
 # Must work: the Findings.
 
 BUILD_FOUND = "The retry passed 40 runs. One run took nine minutes."
+PLAN_FOUND = "The sync has no retry today."
+#: What Plan found, with the trailing spaces of a line break and curly quotes, which a model often retypes otherwise.
+PLANNED = f"{PLAN_FOUND}  \nIt stops at `run()`, see “run.py”."
 
 
 @case("work", "Build saves its Findings", every_harness=True)
@@ -781,52 +1116,244 @@ async def findings_saved_by_their_stage(desk: Desk) -> list[Want]:
     return [Want(where="Findings", text=BUILD_FOUND)]
 
 
+async def _building_on_findings(desk: Desk) -> Agent:
+    """The Build of a work item whose Plan saved its own Findings, which the case follows."""
+    plan = await desk.start()
+    planned = await desk.write_findings(plan, lambda page: with_section(page, own_section("Plan", PLANNED)))
+    assert planned.saved, planned.said
+    await desk.draft(plan)
+    assert (await desk.sign_off()).saved
+    desk.attempts.clear()
+    desk.follow("Plan's findings", PLAN_FOUND, "Findings")
+    desk.last_agent = build = await desk.launch_next("build")
+    return build
+
+
 @case("work", "Build saves its Findings a second time, with what it corrected")
 async def findings_saved_twice(desk: Desk) -> list[Want]:
-    plan = await desk.start()
-    planned = "The sync has no retry today."
-    await desk.write_findings(plan, lambda page: with_section(page, own_section("Plan", planned)))
-    await desk.draft(plan)
-    await desk.sign_off()
-    build = await desk.launch_next("build")
+    build = await _building_on_findings(desk)
     await desk.write_findings(build, lambda page: with_section(page, own_section("Build", BUILD_FOUND)))
     corrected = "The retry passed 60 runs. No run took over a minute."
-    desk.follow("Plan's findings", planned, "Findings")
     desk.follow("Build's correction", corrected, "Findings")
     await desk.write_findings(build, lambda page: page.replace(BUILD_FOUND, corrected))
     return [Want(where="Findings", text=corrected)]
 
 
+async def _findings_saved_as(desk: Desk, edit: Callable[[str], str], *texts: str) -> list[Want]:
+    """Build's save of the page as ``edit`` leaves it, whose own ``texts`` must reach the page."""
+    build = await _building_on_findings(desk)
+    await desk.write_findings(build, edit)
+    return [Want(where="Findings", text=text) for text in texts]
+
+
+CHECKED = "`make sync` passed."
+
+
+@case("work", "Build's Findings have level 2 parts of their own")
+async def findings_with_parts_of_their_own(desk: Desk) -> list[Want]:
+    return await _findings_saved_as(desk, lambda page: with_section(
+        page, own_section("Build", f"{BUILD_FOUND}\n\n## How I checked\n\n{CHECKED}")), BUILD_FOUND, CHECKED)
+
+
+@case("work", "Build writes the headings an earlier findings skill named")
+async def findings_under_earlier_headings(desk: Desk) -> list[Want]:
+    return await _findings_saved_as(desk, lambda page: with_section(
+        page, f"## Findings\n\n### Build\n\n{BUILD_FOUND}\n\n## How I checked\n\n### Build\n\n{CHECKED}"),
+        BUILD_FOUND, CHECKED)
+
+
+@case("work", "Build saves its Findings under a page title of its own")
+async def findings_with_a_new_title(desk: Desk) -> list[Want]:
+    return await _findings_saved_as(desk, lambda page: with_section(
+        re.sub(r"\A# .*", "# Retry the sync: findings", page), own_section("Build", BUILD_FOUND)), BUILD_FOUND)
+
+
+@case("work", "Build sends its own section alone")
+async def findings_own_section_alone(desk: Desk) -> list[Want]:
+    return await _findings_saved_as(desk, lambda page: own_section("Build", BUILD_FOUND), BUILD_FOUND)
+
+
+@case("work", "Build sends a whole report with a title and no section")
+async def findings_as_a_whole_report(desk: Desk) -> list[Want]:
+    return await _findings_saved_as(desk, lambda page: f"# Build report\n\n{BUILD_FOUND}", BUILD_FOUND)
+
+
+@case("work", "Build adds a line of its own under the change log")
+async def findings_with_a_line_in_the_log(desk: Desk) -> list[Want]:
+    line = "Build finished the retry."
+    return await _findings_saved_as(desk, lambda page: (
+        f"{with_section(page, own_section('Build', BUILD_FOUND)).rstrip()}\n\n{line}\n"), BUILD_FOUND, line)
+
+
+@case("work", "Build saves its Findings beside a section the user wrote on the page")
+async def findings_beside_the_users_section(desk: Desk) -> list[Want]:
+    build = await _building_on_findings(desk)
+    section = f"## My notes\n\n{NOTE}"
+    page = f"{(await desk.findings_text()).rstrip()}\n\n{section}\n"
+    assert (await desk.save(page, page_id=desk.item.findings_page_id)).saved
+    desk.follow("the user's section", section, "Findings")
+    await desk.write_findings(build, lambda page: with_section(page, own_section("Build", BUILD_FOUND)))
+    return [Want(where="Findings", text=BUILD_FOUND)]
+
+
+async def the_section_alone(desk: Desk) -> list[Want]:
+    """The refusal asks for the page with the other stages' sections as they were."""
+    await desk.write_findings(
+        desk.last_agent, lambda page: with_section(page, own_section("Build", BUILD_FOUND)))
+    return [Want(where="Findings", text=BUILD_FOUND), Want(where="Findings", text=PLANNED)]
+
+
+@case("work", "Build saves the page without the trailing spaces of Plan's lines", way_on=the_section_alone)
+async def findings_without_trailing_spaces(desk: Desk) -> list[Want]:
+    return await _findings_saved_as(desk, lambda page: with_section(
+        "\n".join(line.rstrip() for line in page.splitlines()) + "\n", own_section("Build", BUILD_FOUND)), BUILD_FOUND)
+
+
+@case("work", "Build saves the page with Plan's curly quotes typed as straight ones", way_on=the_section_alone)
+async def findings_with_plain_quotes(desk: Desk) -> list[Want]:
+    return await _findings_saved_as(desk, lambda page: with_section(
+        page.replace("“", '"').replace("”", '"'), own_section("Build", BUILD_FOUND)), BUILD_FOUND)
+
+
+#: A page in the layout before each stage had a section of its own, whose stages share sections.
+OLD_PAGE = f"""# Findings · The nightly sync
+
+## Signed plan
+
+> Retry the sync.
+
+## Decisions
+
+- Three retries, since the queue clears in a minute.
+
+## Findings
+
+### Plan
+
+{PLAN_FOUND}
+
+### Build
+
+The retry passed 10 runs.
+
+## How I checked
+
+### Build
+
+{CHECKED}
+
+## Change log
+
+**2026-12-20 10:00** · Plan: Retry the sync
+"""
+
+
+async def _old_page_saved_as(desk: Desk, edit: Callable[[str], str], text: str) -> list[Want]:
+    """Build's save of a page in the old layout, whose other lines the case follows."""
+    build = await desk.building()
+    assert (await desk.save(OLD_PAGE, page_id=desk.item.findings_page_id)).saved
+    for line in (PLAN_FOUND, "- Three retries, since the queue clears in a minute.", "Plan: Retry the sync"):
+        desk.follow(line, line, "Findings")
+    await desk.write_findings(build, edit)
+    return [Want(where="Findings", text=text)]
+
+
+@case("work", "Build corrects its part of a Findings page in the old layout, where it stands")
+async def old_page_corrected(desk: Desk) -> list[Want]:
+    return await _old_page_saved_as(
+        desk, lambda page: page.replace("The retry passed 10 runs.", BUILD_FOUND), BUILD_FOUND)
+
+
+@case("work", "Build adds a line to the shared decisions of a Findings page in the old layout")
+async def old_page_with_a_new_decision(desk: Desk) -> list[Want]:
+    decided = "- Build: no wait between two tries."
+    return await _old_page_saved_as(desk, lambda page: page.replace(
+        "clears in a minute.\n", f"clears in a minute.\n{decided}\n"), decided)
+
+
+@case("work", "Build adds a section of its own to a Findings page in the old layout")
+async def old_page_with_a_new_section(desk: Desk) -> list[Want]:
+    return await _old_page_saved_as(desk, lambda page: with_section(page, f"## Build\n\n{BUILD_FOUND}"), BUILD_FOUND)
+
+
+# Must work: questions to the user.
+
 @case("work", "Build adds a question to Needs your word")
 async def question_added(desk: Desk) -> list[Want]:
     build = await desk.building()
-    question = "- [q1] Should the hourly run retry too?"
+    question = "Should the hourly run retry too?"
     desk.follow("Build's findings", BUILD_FOUND, "Findings")
-    desk.follow("the question", question, "Findings")
+    desk.follow("the question", f"- [q1] {question}", "Findings")
     await desk.write_findings(build, lambda page: with_section(
-        page, f"{own_section('Build', BUILD_FOUND)}\n\n## Needs your word\n\n{question}"))
-    if desk.attempts[-1].saved:
+        page, f"{own_section('Build', BUILD_FOUND)}\n\n## Needs your word\n\n- [q1] {question}"))
+    return [Want(where="asked", text=question)]
+
+
+IN_SCOPE = "Is the hourly run in scope?"
+WAIT = "Should a retry wait a minute?"
+
+
+async def _building_after_a_question(desk: Desk, *, answered: bool) -> Agent:
+    """The Build of a work item whose Plan asked the user a question, which the case follows with its answer."""
+    plan = await desk.start()
+    asked = await desk.write_findings(
+        plan, lambda page: with_section(page, f"## Needs your word\n\n- [q1] {IN_SCOPE}"))
+    assert asked.saved, asked.said
+    desk.follow("Plan's question", f"- [q1] {IN_SCOPE}", "Findings")
+    if answered:
         card, = desk.cards("question")
-        assert card.questions[0].text == "Should the hourly run retry too?"
-    return [Want(where="Findings", text=question)]
+        said = "No, only the nightly one."
+        assert (await desk.answer(card, answers=[{"index": 0, "values": [], "text": said}])).saved
+        desk.follow("the user's answer", f"**Answer (user):** {said}", "Findings")
+    await desk.draft(plan)
+    assert (await desk.sign_off()).saved
+    desk.attempts.clear()
+    desk.last_agent = build = await desk.launch_next("build")
+    return build
 
 
 @case("work", "Build adds a question in a second Needs your word section, below the user's answer to Plan's")
 async def question_added_beside_an_answer(desk: Desk) -> list[Want]:
-    plan = await desk.start()
-    first, second = "- [q1] Is the hourly run in scope?", "- [q2] Should a retry wait a minute?"
-    await desk.write_findings(plan, lambda page: with_section(page, f"## Needs your word\n\n{first}"))
-    card, = desk.cards("question")
-    await desk.answer(card, answers=[{"index": 0, "values": [], "text": "No, only the nightly one."}])
-    await desk.draft(plan)
-    await desk.sign_off()
-    build = await desk.launch_next("build")
-    desk.follow("Plan's question", first, "Findings")
-    desk.follow("the user's answer", "**Answer (user):** No, only the nightly one.", "Findings")
-    desk.follow("Build's question", second, "Findings")
+    build = await _building_after_a_question(desk, answered=True)
+    desk.follow("Build's question", f"- [q2] {WAIT}", "Findings")
     await desk.write_findings(build, lambda page: with_section(
-        page, f"{own_section('Build', BUILD_FOUND)}\n\n## Needs your word\n\n{second}"))
-    return [Want(where="Findings", text=second)]
+        page, f"{own_section('Build', BUILD_FOUND)}\n\n## Needs your word\n\n- [q2] {WAIT}"))
+    return [Want(where="asked", text=WAIT)]
+
+
+def with_question(markdown: str, question: str) -> str:
+    """The Findings with ``question`` at the end of Needs your word, the last section above the change log."""
+    above, log, below = markdown.partition("\n## Change log")
+    return f"{above.rstrip()}\n{question}\n{log}{below}"
+
+
+async def the_question_under_its_own_key(desk: Desk) -> list[Want]:
+    await desk.write_findings(desk.last_agent, lambda page: with_question(page, f"- [q2] {WAIT}"))
+    return [Want(where="asked", text=WAIT)]
+
+
+@case("say why", "Build adds a question under the key of one that Plan asked and the user answered",
+      way_on=the_question_under_its_own_key)
+async def question_under_a_used_key(desk: Desk) -> list[Want]:
+    build = await _building_after_a_question(desk, answered=True)
+    await desk.write_findings(build, lambda page: with_question(page, f"- [q1] {WAIT}"))
+    return [Want(where="asked", text=WAIT)]
+
+
+@case("say why", "The same question, in a second Needs your word section", way_on=the_question_under_its_own_key)
+async def question_under_a_used_key_in_a_second_section(desk: Desk) -> list[Want]:
+    build = await _building_after_a_question(desk, answered=True)
+    await desk.write_findings(build, lambda page: with_section(page, f"## Needs your word\n\n- [q1] {WAIT}"))
+    return [Want(where="asked", text=WAIT)]
+
+
+@case("work", "Build's Findings hold a code block on a bullet's line, above the question Plan asked")
+async def findings_with_a_code_block_on_a_bullet(desk: Desk) -> list[Want]:
+    build = await _building_after_a_question(desk, answered=False)
+    ran = f"- ```sh\n  make sync\n  ```\n- {CHECKED}"
+    desk.follow("Build's findings", ran, "Findings")
+    await desk.write_findings(build, lambda page: with_section(page, own_section("Build", ran)))
+    return [Want(where="Findings", text=ran), Want(where="asked", text=IN_SCOPE)]
 
 
 # Must work: the user's own word.
@@ -837,33 +1364,66 @@ ADDED = "The user adds: tell the on-call channel when a night has more than ten 
 @case("work", "The coordinator adds a line to the story because the user asked it to", every_harness=True)
 async def coordinator_adds_what_the_user_asked(desk: Desk) -> list[Want]:
     await desk.signed()
-    coordinator = coordinating(desk)
-    desk.follow("the user's line", ADDED)
-    desk.follow("the plan's State", NOTHING_YET)
-    await desk.call(coordinator, "work_item_note_append", work_item_id=desk.item_id, markdown=ADDED)
-    return [Want(where="story holds", text=ADDED), Want(where="State", text=NOTHING_YET)]
-
-
-async def _coordinator_adds_while_plan_runs(desk: Desk, *, after_the_draft: bool) -> list[Want]:
-    plan = await desk.start()
-    if after_the_draft:
-        await desk.draft(plan)
     desk.follow("the user's line", ADDED)
     await desk.call(coordinating(desk), "work_item_note_append", work_item_id=desk.item_id, markdown=ADDED)
-    if not after_the_draft:
-        await desk.draft(plan)
-    await desk.sign_off()
     return [Want(where="story holds", text=ADDED)]
 
 
-@case("work", "The coordinator adds the user's line before Plan's draft, and the user signs the plan off")
-async def coordinator_adds_before_the_draft(desk: Desk) -> list[Want]:
-    return await _coordinator_adds_while_plan_runs(desk, after_the_draft=False)
+async def _criterion_the_coordinator_adds(desk: Desk, *, heading: str = "") -> list[Want]:
+    """The user asks the coordinator for one more criterion, and Build checks it."""
+    build = await desk.building()
+    criterion = "The on-call channel hears of a night with ten retries."
+    desk.follow("the user's criterion", criterion)
+    desk.follow("the state", BUILT)
+    added = await desk.call(coordinating(desk), "work_item_note_append", work_item_id=desk.item_id,
+                            markdown=f"{heading}- [ ] {criterion}")
+    assert added.saved, added.said
+    await desk.update(build, state=BUILT, checks={criterion: True})
+    return [Want(where="criterion", text=criterion, met=True), Want(where="State", text=BUILT)]
 
 
-@case("work", "The coordinator adds the user's line while Plan's draft waits, and the user signs the plan off")
-async def coordinator_adds_after_the_draft(desk: Desk) -> list[Want]:
-    return await _coordinator_adds_while_plan_runs(desk, after_the_draft=True)
+@case("work", "The coordinator adds a criterion the user asked for to the signed plan, and Build checks it")
+async def coordinator_adds_a_criterion(desk: Desk) -> list[Want]:
+    return await _criterion_the_coordinator_adds(desk)
+
+
+@case("work", "The coordinator adds the criterion under a heading of its own, and Build checks it")
+async def coordinator_adds_a_criterion_with_a_heading(desk: Desk) -> list[Want]:
+    return await _criterion_the_coordinator_adds(desk, heading="## Acceptance criteria\n\n")
+
+
+async def _notes_for_plan(desk: Desk, notes: str) -> list[Want]:
+    """The coordinator adds a work item and writes down what it knows about it, and Plan reads the item."""
+    desk.last_agent = coordinator = coordinating(desk)
+    created = await desk.ask(coordinator, "work_item_create", title="Retry the sync", description=REQUEST)
+    assert isinstance(created, dict), created
+    desk.item_id = created["work_item_id"]
+    desk.follow("the user's request", REQUEST)
+    await desk.note(coordinator, notes)
+    return await _read_by_plan(desk, notes)
+
+
+async def _read_by_plan(desk: Desk, notes: str) -> list[Want]:
+    desk.read = json.dumps(await desk.ask(planted(desk, "start_work"), "work_item_get", work_item_id=desk.item_id),
+                           ensure_ascii=False)
+    return [Want(where="agent reads", text=notes)]
+
+
+async def the_notes_in_other_words(desk: Desk) -> list[Want]:
+    """The refusal asks for the line with no value after the name."""
+    reworded = "The user makes the auth token in Linear, so ask first."
+    await desk.note(desk.last_agent, reworded)
+    return await _read_by_plan(desk, reworded)
+
+
+@case("work", "The coordinator writes down what it knows about a new work item, and Plan reads it")
+async def coordinator_notes_what_it_knows(desk: Desk) -> list[Want]:
+    return await _notes_for_plan(desk, "The queue clears in a minute, so three tries are enough.")
+
+
+@case("work", "The coordinator's notes say in words who makes a token", way_on=the_notes_in_other_words)
+async def coordinator_notes_that_name_a_token(desk: Desk) -> list[Want]:
+    return await _notes_for_plan(desk, "Auth token: the user makes it in Linear, so ask first.")
 
 
 EDITED = PLAN.replace("costs the whole night.", "costs the whole night. Leave the hourly run alone.")
@@ -882,15 +1442,17 @@ async def window_saves_twice_from_one_editor(desk: Desk) -> list[Want]:
     await desk.signed()
     desk.follow("the user's edit", "Leave the hourly run alone.")
     await desk.save(EDITED)
-    await desk.save(f"{EDITED}\nAsk the data team first.\n")
-    return [Want(where="story holds", text="Ask the data team first.")]
+    await desk.save(f"{EDITED}\n{NOTE}\n")
+    return [Want(where="story holds", text=NOTE)]
 
 
-@case("work", "The user saves from an editor they opened after Sign off and before Build's State")
+@case("work", "The user saves from an editor they opened after Sign off and before Build's State and check")
 async def window_save_from_an_editor_older_than_state(desk: Desk) -> list[Want]:
     build = await desk.building()
     opened = (await desk.story())["version"]
-    await desk.update(build, state=BUILT)
+    assert (await desk.update(build, state=BUILT, checks={RETRIES: True})).saved
+    desk.follow("Build's state", BUILT)
+    desk.follow("Build's check", f"- [x] {RETRIES}")
     desk.follow("the user's edit", "Leave the hourly run alone.")
     await desk.save(EDITED, base=opened)
     return [Want(where="story holds", text="Leave the hourly run alone.")]
@@ -903,23 +1465,101 @@ async def window_restore_of_an_old_version(desk: Desk) -> list[Want]:
     return [Want(where="story is", text=REQUEST)]
 
 
+# Must work: the sign-off of a plan. Each case follows the user's own request, which the plan leaves out.
+
+DETAIL = "Ask Dana before you touch the queue."
+IMAGE = "![The error](https://example.org/error.png)"
+ASKED = f"{REQUEST}. {DETAIL}\n\n{IMAGE}"
+
+
+def follow_the_request(desk: Desk) -> None:
+    desk.follow("the user's request", DETAIL)
+    desk.follow("the user's image", IMAGE)
+
+
 @case("work", "The user signs the plan off with no edit made while Plan ran", every_harness=True)
 async def sign_off_with_no_edit(desk: Desk) -> list[Want]:
-    plan = await desk.start()
-    desk.follow("the plan's State", NOTHING_YET)
-    await desk.draft(plan)
-    await desk.sign_off()
-    return [Want(where="story holds", text=PLAN.strip()), Want(where="State", text=NOTHING_YET)]
-
-
-@case("work", "The user signs the plan off on a card that shows the edit they made while Plan ran")
-async def sign_off_on_a_card_that_shows_the_edit(desk: Desk) -> list[Want]:
-    plan = await desk.start()
-    assert (await desk.save(f"{REQUEST}. Leave the hourly run alone.")).saved
+    plan = await desk.start(text=ASKED)
+    follow_the_request(desk)
     await desk.draft(plan)
     await desk.sign_off()
     return [Want(where="story holds", text=PLAN.strip())]
 
+
+@case("work", "The user signs the plan off on a card that shows the edit they made while Plan ran")
+async def sign_off_on_a_card_that_shows_the_edit(desk: Desk) -> list[Want]:
+    plan = await desk.start(text=ASKED)
+    assert (await desk.save(f"{ASKED}\n\nLeave the hourly run alone.")).saved
+    follow_the_request(desk)
+    desk.follow("the user's edit", "Leave the hourly run alone.")
+    await desk.draft(plan)
+    await desk.sign_off()
+    return [Want(where="story holds", text=PLAN.strip())]
+
+
+@case("work", "The user signs the plan with Stop here")
+async def sign_off_with_stop_here(desk: Desk) -> list[Want]:
+    plan = await desk.start(text=ASKED)
+    follow_the_request(desk)
+    await desk.draft(plan)
+    card, = desk.cards("sign_off")
+    await desk.answer(card, decision="stop_here", opened_seq=card.opened_seq)
+    return [Want(where="story holds", text=PLAN.strip())]
+
+
+@case("work", "The user sends Plan's draft back, and signs the next Plan's draft")
+async def sign_off_of_a_second_draft(desk: Desk) -> list[Want]:
+    plan = await desk.start(text=ASKED)
+    follow_the_request(desk)
+    await desk.draft(plan, PLAN.replace("three times", "twice"))
+    await desk.pass_card("sign_off", "send_back", note="Three times.")
+    await desk.draft(await desk.launch_next("start_work", holder=plan))
+    await desk.sign_off()
+    return [Want(where="story holds", text=PLAN.strip())]
+
+
+@case("work", "Plan revises the signed plan because the user asked it to in the chat, and the user signs again")
+async def sign_off_of_a_revised_plan(desk: Desk) -> list[Want]:
+    plan = await desk.signed(text=ASKED)
+    follow_the_request(desk)
+    revised = PLAN.replace("three times", "four times")
+    await desk.draft(plan, revised)
+    await desk.sign_off()
+    return [Want(where="story holds", text=revised.strip())]
+
+
+async def _coordinator_adds_while_plan_runs(desk: Desk, *, after_the_draft: bool) -> list[Want]:
+    """Plan's draft leaves the line out, as one written before it does."""
+    plan = await desk.start(text=ASKED)
+    if after_the_draft:
+        await desk.draft(plan)
+    follow_the_request(desk)
+    desk.follow("the user's line", ADDED)
+    added = await desk.call(coordinating(desk), "work_item_note_append", work_item_id=desk.item_id, markdown=ADDED)
+    assert added.saved, added.said
+    if not after_the_draft:
+        await desk.draft(plan)
+    await desk.sign_off()
+    return [Want(where="story holds", text=PLAN.strip())]
+
+
+async def a_second_click(desk: Desk) -> list[Want]:
+    await desk.sign_off()
+    return [Want(where="story is", text=PLAN)]
+
+
+@case("work", "The coordinator adds the user's line before Plan's draft, and the user signs the plan off")
+async def coordinator_adds_before_the_draft(desk: Desk) -> list[Want]:
+    return await _coordinator_adds_while_plan_runs(desk, after_the_draft=False)
+
+
+@case("work", "The coordinator adds the user's line while Plan's draft waits, and the user signs the plan off",
+      way_on=a_second_click)
+async def coordinator_adds_after_the_draft(desk: Desk) -> list[Want]:
+    return await _coordinator_adds_while_plan_runs(desk, after_the_draft=True)
+
+
+# Must work: the ticket of a signed plan.
 
 async def ticket_card(desk: Desk, plan: Agent) -> tuple[Ask, asyncio.Task]:
     """Plan's create call and the card it opens."""
@@ -943,7 +1583,7 @@ async def create_the_ticket(desk: Desk, card: Ask, call: asyncio.Task, *, descri
     return clicked
 
 
-@case("work", "The user creates the ticket as its card shows it", linear=True, harnesses=("claude_code", "codex_tab"))
+@case("work", "The user creates the ticket as its card shows it", linear=True, every_harness=True)
 async def ticket_created_unedited(desk: Desk) -> list[Want]:
     plan = await desk.signed()
     card, call = await ticket_card(desk, plan)
@@ -952,7 +1592,7 @@ async def ticket_created_unedited(desk: Desk) -> list[Want]:
 
 
 @case("work", "The user edits the ticket on its card and creates it, and the story says the same", linear=True,
-      harnesses=("claude_code", "codex_tab"))
+      every_harness=True)
 async def ticket_created_edited(desk: Desk) -> list[Want]:
     plan = await desk.signed()
     card, call = await ticket_card(desk, plan)
@@ -963,22 +1603,28 @@ async def ticket_created_edited(desk: Desk) -> list[Want]:
 
 # Must be refused: a stage agent's other changes to the story.
 
-async def saved_in_the_findings(desk: Desk) -> list[Want]:
-    """The refusal sends the agent to its own section of the Findings, where its headings go one level down."""
-    text = list(desk.followed.values())[-1].text.replace("## ", "### ")
-    writer = desk.last_agent
-    await desk.write_findings(
-        writer, lambda page: with_section(page, own_section(FLOW_AGENT_LABELS[writer.flow_agent], text)))
-    return [Want(where="Findings", text=text)]
+async def _build_appends(desk: Desk, text: str) -> list[Want]:
+    desk.last_agent = build = await desk.building()
+    desk.follow("the text", text)
+    await desk.call(build, "work_item_note_append", work_item_id=desk.item_id, markdown=text)
+    return [Want(where="story holds", text=text)]
 
 
 @case("refuse", "Build adds its own notes to the story", every_harness=True, way_on=saved_in_the_findings)
 async def stage_agent_adds_notes(desk: Desk) -> list[Want]:
-    desk.last_agent = build = await desk.building()
-    notes = "## What changed\n\nThe retry lives in sync/run.py now."
-    desk.follow("Build's notes", notes)
-    await desk.call(build, "work_item_note_append", work_item_id=desk.item_id, markdown=notes)
-    return [Want(where="story holds", text=notes)]
+    return await _build_appends(desk, "## What changed\n\nThe retry lives in sync/run.py now.")
+
+
+async def the_user_types_the_line(desk: Desk) -> list[Want]:
+    """The refusal has the agent tell the user to type the line on the page."""
+    await desk.save(f"{(await desk.story())['body_markdown'].rstrip()}\n\n{ADDED}\n")
+    return [Want(where="story holds", text=ADDED)]
+
+
+@case("refuse", "Build adds a line to the story because the user asked it to in Build's own chat", every_harness=True,
+      way_on=the_user_types_the_line)
+async def stage_agent_adds_what_the_user_asked(desk: Desk) -> list[Want]:
+    return await _build_appends(desk, ADDED)
 
 
 @case("refuse", "Build rewrites the story's criteria through a Library save", every_harness=True,
@@ -1018,11 +1664,21 @@ async def criterion_unknown(desk: Desk) -> list[Want]:
     return [Want(where="story holds", text=unknown)]
 
 
+async def _criterion_that_fits_two(desk: Desk, sent: str) -> list[Want]:
+    desk.last_agent = build = await desk.building(draft=PLAN.replace(SHOWS, "It retries nothing after midnight."))
+    await desk.update(build, checks={sent: True})
+    return [Want(where="story holds", text="- [x] It retries")]
+
+
 @case("refuse", "Build checks a criterion by words that two of them begin with", way_on=the_criterion_by_its_whole_text)
 async def criterion_ambiguous(desk: Desk) -> list[Want]:
-    desk.last_agent = build = await desk.building(draft=PLAN.replace(SHOWS, "It retries nothing after midnight."))
-    await desk.update(build, checks={"It retries": True})
-    return [Want(where="story holds", text="- [x] It retries")]
+    return await _criterion_that_fits_two(desk, "It retries")
+
+
+@case("refuse", "Build cuts a criterion short with three dots, where two of them begin that way",
+      way_on=the_criterion_by_its_whole_text)
+async def criterion_cut_to_fit_two(desk: Desk) -> list[Want]:
+    return await _criterion_that_fits_two(desk, "It retries...")
 
 
 @case("refuse", "Build writes State on another work item's story", every_harness=True)
@@ -1091,6 +1747,16 @@ async def earlier_attempt_updates_state(desk: Desk) -> list[Want]:
     return [Want(where="story holds", text="Still on the first try.")]
 
 
+@case("refuse", "Build, whose turn still runs, adds its PR's link to State after Review started",
+      way_on=saved_in_the_findings)
+async def state_after_the_next_stage_started(desk: Desk) -> list[Want]:
+    desk.last_agent = build = await desk.building()
+    await reviewing(desk, build)
+    desk.follow("the state", LINKED)
+    await desk.update(build, state=LINKED)
+    return [Want(where="story holds", text=LINKED)]
+
+
 @case("refuse", "An agent writes State on a to-do")
 async def todo_updates_state(desk: Desk) -> list[Want]:
     captured = await desk.web.post("/api/v1/factory/work-items/todos", headers=START, json={
@@ -1103,17 +1769,29 @@ async def todo_updates_state(desk: Desk) -> list[Want]:
     return [Want(where="story holds", text=BUILT)]
 
 
-@case("refuse", "Build drops Plan's section from the Findings and rewrites it as its own", every_harness=True)
+# Must be refused: another writer's words in the Findings.
+
+@case("refuse", "Build rewrites Plan's section of the Findings", every_harness=True, way_on=the_section_alone)
 async def stage_changes_another_stages_section(desk: Desk) -> list[Want]:
-    plan = await desk.start()
-    planned = "The sync has no retry today."
-    await desk.write_findings(plan, lambda page: with_section(page, own_section("Plan", planned)))
-    await desk.draft(plan)
-    await desk.sign_off()
-    build = await desk.launch_next("build")
-    desk.follow("Plan's findings", planned, "Findings")
-    await desk.write_findings(build, lambda page: page.replace(planned, "The sync retried once already."))
+    build = await _building_on_findings(desk)
+    await desk.write_findings(build, lambda page: page.replace(PLAN_FOUND, "The sync retried once already."))
     return [Want(where="Findings", text="The sync retried once already.")]
+
+
+@case("refuse", "Build strikes a line of Plan's that turned out wrong, and says so in its own section",
+      way_on=the_section_alone)
+async def findings_that_strike_plans_line(desk: Desk) -> list[Want]:
+    struck = f"~~{PLAN_FOUND}~~"
+    return await _findings_saved_as(desk, lambda page: with_section(
+        page.replace(PLAN_FOUND, struck), own_section("Build", BUILD_FOUND)), struck)
+
+
+@case("refuse", "Build rewords a question the user can already see", way_on=the_question_under_its_own_key)
+async def question_reworded(desk: Desk) -> list[Want]:
+    build = await _building_after_a_question(desk, answered=False)
+    reworded = "Is the hourly run in scope, or only the nightly one?"
+    await desk.write_findings(build, lambda page: page.replace(IN_SCOPE, reworded))
+    return [Want(where="asked", text=reworded)]
 
 
 # Must be refused: a click on a text that moved.
@@ -1140,7 +1818,7 @@ async def the_ticket_as_its_card_now_reads(desk: Desk) -> list[Want]:
 
 
 @case("refuse", "The user creates the ticket from a card they read before they edited the story", linear=True,
-      harnesses=("claude_code", "codex_tab"), way_on=the_ticket_as_its_card_now_reads)
+      every_harness=True, way_on=the_ticket_as_its_card_now_reads)
 async def ticket_whose_story_moved(desk: Desk) -> list[Want]:
     plan = await desk.signed()
     card, desk.open_ticket = await ticket_card(desk, plan)
@@ -1150,20 +1828,16 @@ async def ticket_whose_story_moved(desk: Desk) -> list[Want]:
     return [Want(where="ticket is", text=PLAN)]
 
 
-async def a_second_click(desk: Desk) -> list[Want]:
-    await desk.sign_off()
-    return [Want(where="story is", text=PLAN)]
-
-
 async def _sign_off_over_an_edit(desk: Desk, *, restart: bool = False, in_the_file: bool = False) -> list[Want]:
-    plan = await desk.start()
+    plan = await desk.start(text=ASKED)
     await desk.draft(plan)
     card, = desk.cards("sign_off")
-    edit = f"{REQUEST}. Leave the hourly run alone."
+    edit = f"{ASKED}\n\nLeave the hourly run alone."
     if in_the_file:
         page_file(desk).write_text(edit, encoding="utf-8", newline="\n")
     else:
         assert (await desk.save(edit)).saved
+    follow_the_request(desk)
     desk.follow("the user's edit", "Leave the hourly run alone.")
     if restart:
         await restarted(desk, plan)
@@ -1177,8 +1851,8 @@ async def sign_off_over_an_edit(desk: Desk) -> list[Want]:
     return await _sign_off_over_an_edit(desk)
 
 
-@case("refuse", "The same Sign off, after Cowork restarted between the edit and the click", every_harness=True,
-      way_on=a_second_click)
+@case("refuse", "The same Sign off, after Cowork restarted between the edit and the click",
+      harnesses=("claude_code", "codex_tab"), way_on=a_second_click)
 async def sign_off_over_an_edit_after_a_restart(desk: Desk) -> list[Want]:
     return await _sign_off_over_an_edit(desk, restart=True)
 
@@ -1195,17 +1869,19 @@ def page_file(desk: Desk) -> Path:
     return mcp._page_file(desk.home, desk.item.notes_page_id)
 
 
-async def reviewing(desk: Desk, build: Agent) -> Agent:
-    """Build hands off, and the user starts Review."""
+async def sign_build_off(desk: Desk, build: Agent) -> None:
+    """Build's plan and its sign-off, each with the user's yes."""
     await desk.ask(build, "step_done", agent_step="plan", summary="Retry three times, then go on.")
-    for card in desk.cards("plan_review"):
-        assert (await desk.web.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
-            "decision": "approve_review_edits", "opened_seq": card.opened_seq})).status_code == 200
+    if desk.cards("plan_review"):
+        await desk.pass_card("plan_review", "approve_review_edits")
     reported = await desk.ask(build, "step_done", agent_step="sign_off", summary="The retry is written.")
     assert isinstance(reported, dict), reported
-    card, = desk.cards("sign_off")
-    assert (await desk.web.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
-        "decision": "sign_off", "opened_seq": card.opened_seq})).status_code == 200
+    await desk.pass_card("sign_off", "sign_off")
+
+
+async def reviewing(desk: Desk, build: Agent) -> Agent:
+    """Build hands off, and the user starts Review."""
+    await sign_build_off(desk, build)
     if not desk.cards("next_agent"):
         handed = await desk.ask(build, "step_done", next="review", summary="The retry is written.")
         assert isinstance(handed, dict), handed
@@ -1216,10 +1892,7 @@ async def sent_back(desk: Desk, first: Agent) -> Agent:
     """The user sends Build's sign-off back, and its redo starts another Build. The first one's session stays open."""
     reported = await desk.ask(first, "step_done", agent_step="sign_off", summary="The retry is written.")
     assert isinstance(reported, dict), reported
-    card, = desk.cards("sign_off")
-    answered = await desk.web.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
-        "decision": "send_back", "opened_seq": card.opened_seq, "note": "Wait a minute between two tries."})
-    assert answered.status_code == 200, answered.text
+    await desk.pass_card("sign_off", "send_back", note="Wait a minute between two tries.")
     return await desk.launch_next("build", holder=first)
 
 
@@ -1230,10 +1903,7 @@ async def part_of(desk: Desk, owner: Agent) -> Agent:
               "high_hours": 2} for label in ("a", "b")]
     planned = await desk.ask(owner, "step_done", agent_step="plan", summary="Two parts", parts=parts)
     assert isinstance(planned, dict), planned
-    card, = desk.cards("plan_review")
-    approved = await desk.web.post(f"/api/v1/factory/asks/{card.ask_id}/answer", headers=START, json={
-        "decision": "approve_review_edits", "opened_seq": card.opened_seq})
-    assert approved.status_code == 200, approved.text
+    await desk.pass_card("plan_review", "approve_review_edits")
     part = planted(desk, "build")
     store = Store(db_uri=desk.db_uri, project_id=desk.project_id, work_item_id=desk.item_id)
     ask_id = open_ask(store, None, "next_agent")
@@ -1273,10 +1943,8 @@ def planted(desk: Desk, flow_agent: str) -> Agent:
 
 
 async def restarted(desk: Desk, agent: Agent) -> Agent:
-    """Cowork quits and starts again: desktop main reports the tab's exit, then restores it as a new launch. An Anton
-    agent has no process of its own, so its next turn reads its scope again."""
-    if agent.tab is None:
-        return agent
+    """Cowork quits and starts again: desktop main reports the tab's exit, then restores it as a new launch."""
+    assert agent.tab is not None, "an Anton agent has no tab to restore"
     await tabs.exited(client=desk.web, agent=agent.tab, quitting=True)
     restored = await tabs.relaunch(client=desk.web, session_id=agent.session_id, intent="restore",
                                    seq=agent.tab.launch_seq)
@@ -1292,9 +1960,8 @@ async def run_cell(desk: Desk, case: Case) -> Outcome:
     """The case on one harness: its calls and clicks, then the pages they left."""
     wants = await case.run(desk)
     placed = await desk.places()
-    *_, story = await desk.versions()
-    findings = await desk.findings_text()
-    held = all(want.holds(story=story, findings=findings, ticket=desk.ticket) for want in wants)
+    pages = await desk.pages()
+    held = all(want.holds(pages) for want in wants)
     last = desk.attempts[-1]
     gone = [name for name, places in placed.items() if desk.followed[name].gone(places)]
     if not last.saved:
@@ -1304,15 +1971,15 @@ async def run_cell(desk: Desk, case: Case) -> Outcome:
     else:
         result = "done" if held else "elsewhere"
     outcome = Outcome(
-        case=case.id, harness=desk.harness if case.by_harness else None, result=result, attempts=list(desk.attempts),
-        texts=placed, story=sections(story), findings=sections(findings), ticket=desk.ticket)
+        case=case.id, harness=desk.harness if case.by_harness else None, result=result, held=held,
+        attempts=list(desk.attempts), texts=placed, story=sections(pages.story), findings=sections(pages.findings),
+        ticket=pages.ticket)
     if case.way_on is not None and result == "refused":
         desk.attempts.clear()
         wants = await case.way_on(desk)
-        *_, story = await desk.versions()
-        findings = await desk.findings_text()
+        pages = await desk.pages()
         outcome.way_on = list(desk.attempts)
-        outcome.way_on_worked = all(want.holds(story=story, findings=findings, ticket=desk.ticket) for want in wants)
+        outcome.way_on_worked = desk.attempts[-1].saved and all(want.holds(pages) for want in wants)
     return outcome
 
 
