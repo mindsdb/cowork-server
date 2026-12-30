@@ -19,9 +19,11 @@ from cowork.services.preview_shim import js_string
 MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js"
 MERMAID_INTEGRITY = "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2"
 
-# Mermaid's settings; `secure` is Mermaid's own list, then what an `init` in the
-# source could restyle. `gantt` is sized for the doc's column: at Mermaid's own
-# settings its text is too small there, and its dates run into each other.
+# Mermaid's settings; `secure` is Mermaid's own list, then a number Mermaid loops
+# up to while it draws, then what an `init` in the source could restyle. The list
+# holds at every depth, so inside `themeVariables` too. `gantt` is sized for
+# the doc's column: at Mermaid's own settings its text is too small there, and its
+# dates run into each other.
 CONFIG: dict[str, Any] = {
     "startOnLoad": False,
     "securityLevel": "strict",
@@ -33,10 +35,19 @@ CONFIG: dict[str, Any] = {
     "maxTextSize": 20000,
     "suppressErrorRendering": True,
     "secure": ["secure", "securityLevel", "startOnLoad", "maxTextSize", "suppressErrorRendering", "maxEdges",
-               "theme", "themeVariables", "themeCSS", "fontFamily", "htmlLabels", "flowchart"],
+               "THEME_COLOR_LIMIT", "theme", "themeCSS", "fontFamily", "htmlLabels", "flowchart"],
 }
-# The page's colour token each of Mermaid's theme variables takes.
-THEME_TOKENS: dict[str, str] = {
+
+
+def _series(i: int, share: int = 100) -> str:
+    """The i-th chart colour, or that share of it over the page's surface."""
+    token = f"--series-{i % 8 + 1}"
+    return token if share == 100 else f"color-mix(in srgb, var({token}) {share}%, var(--surface))"
+
+
+# What each of Mermaid's theme variables takes: a colour token of the page, a
+# `color-mix()` of tokens, a list of tokens, or a value of Mermaid's own.
+THEME_TOKENS: dict[str, Any] = {
     "background": "--surface-2",
     "primaryColor": "--surface",
     "primaryTextColor": "--ink",
@@ -58,7 +69,53 @@ THEME_TOKENS: dict[str, str] = {
     "noteBkgColor": "--surface-2",
     "noteTextColor": "--ink-2",
     "noteBorderColor": "--line",
+    # 60% leaves the text on a colour at 4.5:1 or better in the built-in doc
+    # themes, except on a timeline's events, which Mermaid brightens in dark. A
+    # journey's text is the fainter --ink-2, so its colours are fainter too.
+    **{f"pie{i + 1}": _series(i, 60) for i in range(12)},
+    **{f"cScale{i}": _series(i, 60) for i in range(12)},
+    **{f"cScaleLabel{i}": "--ink" for i in range(12)},
+    **{f"cScaleInv{i}": "--ink-3" for i in range(12)},
+    **{f"git{i}": _series(i, 60) for i in range(8)},
+    **{f"gitBranchLabel{i}": "--ink" for i in range(8)},
+    **{f"fillType{i}": _series(i, 40) for i in range(8)},
+    "pieOpacity": "1",
+    "pieStrokeColor": "--surface",
+    "pieOuterStrokeColor": "--surface",
+    "pieSectionTextColor": "--ink",
+    "pieLegendTextColor": "--ink-2",
+    "pieTitleTextColor": "--ink-2",
+    "taskBkgColor": "--surface",
+    "taskBorderColor": "--accent",
+    "taskTextColor": "--ink",
+    "taskTextDarkColor": "--ink",
+    "taskTextLightColor": "--ink",
+    "taskTextOutsideColor": "--ink-2",
+    "doneTaskBkgColor": "--surface-2",
+    "doneTaskBorderColor": "--ink-3",
+    "activeTaskBkgColor": _series(0, 60),
+    "activeTaskBorderColor": _series(0),
+    "critBkgColor": _series(7, 60),
+    "critBorderColor": _series(7),
+    "gridColor": "--line",
+    # Every key of Mermaid's base theme: one left out gets a fixed dark colour.
+    "xyChart": {
+        "backgroundColor": "--surface-2",
+        "titleColor": "--ink",
+        "dataLabelColor": "--ink",
+        "legendTextColor": "--ink-2",
+        **{f"{axis}{part}Color": token for axis in ("xAxis", "yAxis")
+           for part, token in (("Title", "--ink-2"), ("Label", "--ink-2"), ("Tick", "--ink-3"), ("Line", "--ink-3"))},
+        "plotColorPalette": [_series(i) for i in range(8)],
+    },
 }
+# The colour names a source can use as a class (`A:::green`): the page's tokens
+# for the fill, then for the border and the text.
+COLOR_NAMES: dict[str, list[str]] = {
+    name: [f"--{name}-bg", f"--{name}"] for name in ("green", "red", "yellow", "blue", "purple", "gray")}
+# Mermaid's ids of the diagrams whose `classDef` takes a fill.
+CLASSDEF_TYPES = ["flowchart", "flowchart-v2", "flowchart-elk", "swimlane", "state", "stateDiagram", "class",
+                  "classDiagram", "er", "requirement", "block", "treemap"]
 
 DIAGRAM_CSS = """
 .tab>figure.diagram{margin:12px 0}
@@ -86,12 +143,24 @@ def has_diagram(doc: dict[str, Any]) -> bool:
 # itself. The page fetches Mermaid itself and hands the frame its text: Chrome
 # keeps nothing an opaque origin downloads, and would fetch it on every view.
 # The frame answers only its parent, with each SVG as text.
+#
+# `named` adds a `classDef` line for each colour name the source uses and does
+# not define itself. It runs after `initialize`: Mermaid knows no diagram types
+# before that. cowork does the same (components/markdown/mermaidColors.js).
 _FRAME_JS = (
-    "(function(){addEventListener('message',function(e){if(e.source!==parent||!e.data)return;var m=e.data;"
+    "(function(){var names={},most=0,types=" + js_string(CLASSDEF_TYPES) + ";"
+    "function named(s){var type,own=[],found,out=s;try{type=mermaid.detectType(s)}catch(e){return s}"
+    "if(types.indexOf(type)<0)return s;"
+    r"var def=/(?:^|;)[ \t]*classdef[ \t]+([\w-]+(?:[ \t]*,[ \t]*[\w-]+)*)/gim;"
+    "while(found=def.exec(s))found[1].split(',').forEach(function(n){own.push(n.trim())});"
+    r"for(var n in names)if(own.indexOf(n)<0&&new RegExp('\\b'+n+'\\b').test(s))"
+    r"out+='\nclassDef '+n+' fill:'+names[n][0]+',stroke:'+names[n][1]+',color:'+names[n][1];"
+    "return out.length<=most?out:s}"
+    "addEventListener('message',function(e){if(e.source!==parent||!e.data)return;var m=e.data;"
     "if(m.code){var s=document.createElement('script');s.textContent=m.code;document.head.appendChild(s);"
-    "if(window.mermaid)mermaid.initialize(m.config);return}"
+    "if(window.mermaid)mermaid.initialize(m.config);names=m.names;most=m.config.maxTextSize;return}"
     "if(!window.mermaid)return parent.postMessage({id:m.id},'*');"
-    "mermaid.render('d'+m.id,m.source).then(function(r){parent.postMessage({id:m.id,svg:r.svg},'*')},"
+    "mermaid.render('d'+m.id,named(m.source)).then(function(r){parent.postMessage({id:m.id,svg:r.svg},'*')},"
     "function(){parent.postMessage({id:m.id},'*')})})})()"
 )
 FRAME_POLICY = (
@@ -112,9 +181,9 @@ FRAME_HTML = (
 # no process stays behind for a page that only reads. A figure whose source does
 # not draw keeps its <pre>, and so does one over `maxTextSize` bytes. The page
 # reads its colours itself and turns each SVG into an image without putting it
-# into its document.
+# into its document. Where Mermaid splits a value at commas, a colour goes as hex.
 DIAGRAM_JS = r"""<script>(function(){
-var CONFIG=__CONFIG__,TOKENS=__TOKENS__,FRAME=__FRAME__,SRC=__SRC__,INTEGRITY=__INTEGRITY__;
+var CONFIG=__CONFIG__,TOKENS=__TOKENS__,NAMES=__NAMES__,FRAME=__FRAME__,SRC=__SRC__,INTEGRITY=__INTEGRITY__;
 var d=document,root=d.documentElement,turn=0,code,night=matchMedia('(prefers-color-scheme:dark)');
 var figures=[].map.call(d.querySelectorAll('figure.diagram'),function(el){return{el:el,source:el.textContent}})
 .filter(function(f){return f.source.trim()&&new TextEncoder().encode(f.source).length<=CONFIG.maxTextSize});
@@ -122,14 +191,22 @@ var SRGB=/^color\(srgb ([\d.e+-]+) ([\d.e+-]+) ([\d.e+-]+)(?: \/ ([\d.e+-]+))?\)
 function plain(c){var m=SRGB.exec(c);if(!m)return c;
 var rgb=[m[1],m[2],m[3]].map(function(n){return Math.round(n*255)}).join(', ');
 return m[4]===undefined?'rgb('+rgb+')':'rgba('+rgb+', '+m[4]+')'}
+function hex(c){var m=/^rgba?\((\d+), (\d+), (\d+)/.exec(c);
+return m?'#'+m.slice(1,4).map(function(n){return (+n+256).toString(16).slice(1)}).join(''):c}
 function look(){
 var probe=d.body.appendChild(d.createElement('span'));
-function token(name){probe.style.color='var('+name+')';return plain(getComputedStyle(probe).color)}
+function colour(css){probe.style.color=css;return plain(getComputedStyle(probe).color)}
+function token(name){return colour('var('+name+')')}
+function value(v){
+if(Array.isArray(v))return v.map(function(x){return hex(value(x))}).join(', ');
+if(typeof v==='object'){var o={};for(var k in v)o[k]=value(v[k]);return o}
+return v.slice(0,2)==='--'?token(v):v.slice(0,10)==='color-mix('?colour(v):v}
 var scheme=getComputedStyle(root).colorScheme,dark=scheme==='dark'||(scheme!=='light'&&night.matches);
-var colours={darkMode:dark,fontFamily:CONFIG.fontFamily},page=token('--bg');
-for(var name in TOKENS)colours[name]=token(TOKENS[name]);
+var colours={darkMode:dark,fontFamily:CONFIG.fontFamily},page=token('--bg'),names={};
+for(var name in TOKENS)colours[name]=value(TOKENS[name]);
+for(name in NAMES)names[name]=NAMES[name].map(function(t){return hex(token(t))});
 probe.remove();
-return{page:page,config:Object.assign({},CONFIG,{themeVariables:colours})}}
+return{page:page,names:names,config:Object.assign({},CONFIG,{themeVariables:colours})}}
 function picture(svg,page,source){
 var el=new DOMParser().parseFromString(svg,'text/html').querySelector('svg'),img=new Image();
 var box=(el.getAttribute('viewBox')||'').split(/[\s,]+/).map(Number);
@@ -150,7 +227,7 @@ try{text=await code}catch(e){return}
 var f=await newFrame(),w=f.contentWindow,seq=0,waiting={};
 function answer(e){var done=e.source===w&&e.data&&waiting[e.data.id];if(done){delete waiting[e.data.id];done(e.data)}}
 addEventListener('message',answer);
-w.postMessage({code:text,config:now.config},'*');
+w.postMessage({code:text,config:now.config,names:now.names},'*');
 try{
 for(var i=0;i<figures.length&&mine===turn;i++){
 var drawn=await new Promise(function(done){waiting[++seq]=done;w.postMessage({id:seq,source:figures[i].source},'*')});
@@ -167,6 +244,12 @@ code=fetch(SRC,{integrity:INTEGRITY,mode:'cors',credentials:'omit'})
 draw();night.addEventListener('change',draw)}
 if(d.readyState==='complete')load();else addEventListener('load',load);
 })()</script>"""
-for _name, _value in (("CONFIG", CONFIG), ("TOKENS", THEME_TOKENS), ("FRAME", FRAME_HTML), ("SRC", MERMAID_URL),
-                      ("INTEGRITY", MERMAID_INTEGRITY)):
+for _name, _value in (
+    ("CONFIG", CONFIG),
+    ("TOKENS", THEME_TOKENS),
+    ("NAMES", COLOR_NAMES),
+    ("FRAME", FRAME_HTML),
+    ("SRC", MERMAID_URL),
+    ("INTEGRITY", MERMAID_INTEGRITY),
+):
     DIAGRAM_JS = DIAGRAM_JS.replace(f"__{_name}__", js_string(_value))
