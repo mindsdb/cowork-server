@@ -83,6 +83,19 @@ def test_open_asks_and_inactive_gaps_partition_the_wall_clock(store):
     assert credited(store) == [("first", 20)]
 
 
+def test_a_turns_seconds_hold_the_microseconds_of_its_timestamps(store):
+    """Each span adds its seconds as a float, and 0.1 s then 0.2 s of waiting
+    would read 0.30000000000000004 s."""
+    emit(store, "turn.started", 0, turn_index=0, opened_by="user")
+    call(store, "first", 0)
+    for ask_id, opened, answered in (("one", 10, 10.1), ("two", 20, 20.2)):
+        emit(store, "ask.opened", opened, ask_id=ask_id, kind="permission", summary="Continue?", answerable_in=["inbox"])
+        emit(store, "ask.answered", answered, ask_id=ask_id, answered_in="inbox", decision="allow")
+    emit(store, "turn.ended", 30, turn_index=0, reason="stop")
+    flush_due_requests(db_uri=store.db_uri, now=when(60))
+    assert store.rows(sql="SELECT working_seconds, waiting_on_person_seconds FROM factory_turn_records") == [(29.7, 0.3)]
+
+
 def test_only_turn_intersecting_reported_gap_is_incomplete(store):
     for index, start in enumerate([0, 20, 40]):
         emit(store, "turn.started", start, turn_index=index, opened_by="user")
