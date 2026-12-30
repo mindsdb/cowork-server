@@ -75,6 +75,10 @@ async def test_a_click_on_a_text_the_card_moved_on_from_creates_nothing(signed_p
             ask_answer(scope, row.ask_id, decision="allow_once", title=TITLE.title, description=PLAN,
                        story_version=version)
         assert (refused.value.status_code, refused.value.body) == (409, {"reason": "linear_changed"})
+    # An answer that names no version, as an older window sends it, is refused with the card's own text too.
+    with pytest.raises(AskError) as refused:
+        ask_answer(scope, row.ask_id, decision="allow_once", title=TITLE.title, description=EDITED, story_version=None)
+    assert (refused.value.status_code, refused.value.body) == (409, {"reason": "linear_changed"})
     assert provider.created == [] and note_text(factory_home, item.notes_page_id) == EDITED
     ask_answer(scope, row.ask_id, decision="allow_once", title=TITLE.title, description=EDITED)
     await task

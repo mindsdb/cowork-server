@@ -10,6 +10,7 @@ from sqlmodel import select
 
 from cowork.factory import mcp_tools
 from cowork.factory.anton_bridge import agent_scope, agent_tools
+from cowork.factory.ask_answers import LinearTicketAnswer
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import Harness
 from cowork.factory.go_records import GoPick
@@ -292,3 +293,4 @@ def test_the_contract_marker_names_what_the_change_adds():
     assert TOOL in text and "409 user_story_signed with signed_version" in text
     assert "signed_story_version" in text and "signed_story_version" in SnapshotWorkItem.model_fields
     assert "coordinator_notes" in text and "coordinator_notes" in SnapshotWorkItem.model_fields
+    assert "needs story_version" in text and "story_version" in LinearTicketAnswer.model_fields
