@@ -279,20 +279,55 @@ def test_an_endpoint_reaches_an_anton_that_takes_one():
     assert (anton.external_search_provider, anton.exa_base_url) == ("exa", "http://localhost:8080")
 
 
-def test_an_endpoint_an_anton_cant_take_keeps_the_key_from_going_anywhere(monkeypatch):
-    from anton.config.settings import AntonSettings
+def test_an_endpoint_an_anton_cant_take_keeps_the_key_from_going_anywhere():
+    """An anton older than exa_base_url (before 2.26.12.30.1rc2): the key
+    is not silently sent to Exa's own endpoint instead."""
+    from pydantic import BaseModel
 
     from cowork.harnesses.anton_harness.harness import _apply_web_search_provider
 
-    if "exa_base_url" in AntonSettings.model_fields:
-        pytest.skip("the pinned anton takes exa_base_url")
-    anton = AntonSettings()
-    before = _anton_search_fields(anton)
+    class OlderAntonSettings(BaseModel):
+        external_search_provider: str | None = None
+        exa_api_key: str | None = None
+        brave_api_key: str | None = None
+
+    anton = OlderAntonSettings()
 
     _apply_web_search_provider(anton, _exa_user("https://search.example"))
 
-    # Not silently sent to Exa's own endpoint instead.
-    assert _anton_search_fields(anton) == before
+    assert _anton_search_fields(anton) == {"external_search_provider": None, "exa_api_key": None, "brave_api_key": None}
+
+
+def test_the_pinned_anton_takes_the_endpoint_so_saving_one_is_allowed():
+    from anton.config.settings import AntonSettings
+
+    from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+
+    assert {"external_search_provider", "exa_api_key", "exa_base_url", "brave_api_key"} <= set(AntonSettings.model_fields)
+    assert AntonSettings.model_config.get("env_prefix") == "ANTON_"
+    _reject_web_search_url_without_host(updates={"web_search_provider": "exa", "web_search_base_url": "https://search.example"})
+
+
+@pytest.mark.parametrize(
+    ("user", "expected"),
+    [
+        (_exa_user("https://search.example"),
+         {"external_search_provider": "exa", "exa_api_key": "exa-key", "exa_base_url": "https://search.example"}),
+        (_settings(Provider.OPENAI_COMPATIBLE, web_search_provider=WebSearchProvider.BRAVE, web_search_api_key=SecretStr("b")),
+         {"external_search_provider": "brave", "brave_api_key": "b"}),
+    ],
+)
+def test_an_in_process_turns_anton_settings_carry_the_provider(user, expected):
+    """The fields anton reads as ANTON_EXTERNAL_SEARCH_PROVIDER, ANTON_EXA_API_KEY,
+    ANTON_EXA_BASE_URL and ANTON_BRAVE_API_KEY, set by the turn's credential overlay."""
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness.harness import _apply_user_credentials
+
+    anton = AntonSettings()
+    _apply_user_credentials(anton, user)
+
+    assert {field: getattr(anton, field) for field in expected} == expected
 
 
 @pytest.mark.parametrize(
