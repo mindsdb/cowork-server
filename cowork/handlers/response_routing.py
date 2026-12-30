@@ -324,6 +324,58 @@ def asks_user_question(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+# Told to both direct-answer prompts on a scheduled run.
+UNATTENDED_NOTE = (
+    "This is a scheduled run: nobody is there to reply. Never ask the user for anything or offer a "
+    "follow-up. When something you need is missing, or you would decline any part of the request, call the "
+    "delegate tool. Only when your reply fully completes the task, end it with <task-complete> on its own "
+    "last line. A reply without that line is thrown away."
+)
+_TASK_COMPLETE_RE = re.compile(r"([`*]{0,3})<task-complete ?/?>\1\Z", re.IGNORECASE)
+# Asking without a question mark, or declining. Wide on purpose: a wrong match
+# only sends the task to the agent, which records how such a run ended.
+_TASK_LEFT_OPEN_RE = re.compile(
+    r"\b(?:please|kindly|bitte|por favor|merci de)\b|\blet (?:me|us) know\b"
+    r"|\b(?:tell|give|send|show) (?:me|us)\b|\bI(?:['’]d| would| will|['’]ll)?(?: still)? need\b"
+    r"|\bif you(?:['’]d like| (?:share|provide|send|paste|tell|give|upload|want|like|would like))\b"
+    r"|\b(?:do|did) you mean\b"
+    r"|\b(?:once|when|after|until|as soon as) you(?:['’]ve| have)? "
+    r"(?:shared?|provided?|sen[dt]|pasted?|tell|told|give|given|upload(?:ed)?|attach(?:ed)?|confirm(?:ed)?|connect(?:ed)?)\b"
+    r"|\byou(?:['’]ll| will)? need to (?:share|provide|send|paste|tell|give|upload|attach|confirm|connect)\b"
+    r"|(?:^|[.!:]\s+)(?:share|paste|send|upload|provide|specify|attach|enter)\b"
+    r"|\bI (?:can['’]?t|cannot|can not|won['’]?t|don['’]t have|do not have)\b|\bI(?:['’]m| am) (?:unable|not able)\b"
+    # Japanese か and ください, Chinese 请, Korean 주세요, and the Greek question mark, typed as a semicolon.
+    r"|か(?:[。．！!]|\s*$)|ください|[请請]|주세요|[\u0370-\u03ff\u1f00-\u1fff][;\u037e]",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def leaves_task_open(text: str) -> str | None:
+    """What in ``text`` asks the user for anything or declines, at any length, or None.
+
+    For a scheduled run, which would otherwise be recorded as finished."""
+    prose = _NOT_PROSE_RE.sub(" ", text or "")
+    match = _QUESTION_RE.search(prose) or _TASK_LEFT_OPEN_RE.search(prose)
+    return match.group(0) if match else None
+
+
+def finished_answer(text: str) -> str | None:
+    """A scheduled run's answer without its completion mark, or None to delegate:
+    unmarked, empty, marked twice, or marked though it asks for something or
+    declines."""
+    text = text.strip()
+    mark = _TASK_COMPLETE_RE.search(text)
+    answer = text[:mark.start()].strip() if mark else ""
+    if not answer or "task-complete" in answer.lower():
+        return None
+    return answer if leaves_task_open(answer) is None else None
+
+
+# Stop reasons that leave a reply unfinished: the token limit, or the
+# provider's own filter or refusal, which can follow part of an answer.
+CUT_OFF_REASONS = frozenset({"max_tokens", "length", "content_filter", "refusal"})
+
+
 class _RejectedAnswer(Exception):
     """The gate produced an answer we will not ship; delegate instead.
 
@@ -629,7 +681,8 @@ def answer_rejection(
     scrubber has seen, so callers log only the reason.
 
     The gate also delegates a long answer that asks the user a question
-    (`asks_user_question`); the direct answer does not, see `_gate`.
+    (`asks_user_question`); the direct answer does not, see `_gate`. On a
+    scheduled run both need an answer marked complete (`finished_answer`).
     """
     if names_gate_tool(answer) is not None:
         return _RejectedAnswer("router_answer_named_gate_tool", "gate tool")
@@ -645,7 +698,9 @@ def answer_rejection(
     return None
 
 
-async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str | None = None) -> str | None:
+async def _gate(
+    binding: RouterBinding, *, history: list[dict], ui_locale: str | None = None, unattended: bool = False,
+) -> str | None:
     """One gating call on the router role, streamed, decided when it ends.
 
     Returns the direct answer, or None to delegate — on a tool call (as an
@@ -656,7 +711,8 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     delegations, but raised rather than returned as None so the decision can
     carry its own reason instead of reporting that the model declined, which it
     did not. An answer naming the gate's own tool, or a long one asking the
-    user a question, raises it the same way.
+    user a question, raises it the same way; when ``unattended``, so does one
+    `finished_answer` turns down.
 
     Streaming is what makes the budget meetable: the delegate decision is the
     first event, so the ~100% delegate path pays only
@@ -672,9 +728,12 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     """
     from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
 
+    system = with_deployment_identity(_SYSTEM_PROMPT)
+    if unattended:
+        system = f"{system}\n\n{UNATTENDED_NOTE}"
     events = binding.provider.stream(
         model=binding.model,
-        system=with_reply_language(with_deployment_identity(_SYSTEM_PROMPT), ui_locale),
+        system=with_reply_language(system, ui_locale),
         messages=history,
         tools=[_DELEGATE_TOOL],
         max_tokens=_DIRECT_MAX_TOKENS,
@@ -710,7 +769,7 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
                 # outcome this gate must never produce.
                 response = event.response
                 if (getattr(response, "tool_calls", None)
-                        or response.stop_reason in {"max_tokens", "length"}):
+                        or response.stop_reason in CUT_OFF_REASONS):
                     return None
                 break
             if isinstance(event, StreamTextDelta):
@@ -723,6 +782,12 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     answer = text.strip()
     if not answer:
         return None
+    if unattended:
+        finished = finished_answer(answer)
+        if finished is None:
+            logger.info("[gate] discarding a direct answer; delegating", extra={"reason": "router_answer_left_task_open"})
+            raise _RejectedAnswer("router_answer_left_task_open", "unfinished")
+        answer = finished
     rejection = answer_rejection(answer)
     # The question check is the gate's own, not in `answer_rejection`: the
     # direct answer on the user's own model checks a 300-character opening,
@@ -1097,6 +1162,8 @@ async def decide_route(
     jev: Callable[[list[dict]], Awaitable[JevRoute]] | None = None,
     jev_may_fall_back: Callable[[], Awaitable[bool]] | None = None,
     ui_locale: str | None = None,
+    scheduled_prompt: str | None = None,
+    unattended: bool = False,
 ) -> RouteDecision:
     """Choose a direct answer or safe delegation.
 
@@ -1119,6 +1186,13 @@ async def decide_route(
     The project's files and the connected connectors no longer send a turn to
     the agent by being there: Jev reads their names (`context_note`, given by
     the `jev` callable) and decides whether the message is about them.
+
+    `scheduled_prompt` is a scheduled run's own prompt, read for a change
+    request in place of the history's latest message: that one starts with the
+    server's clock note, whose words ("scheduled run") are not a request.
+
+    `unattended` says nobody is there to reply (a scheduled run), so only an
+    answer marked complete is used (`finished_answer`).
 
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
@@ -1155,7 +1229,8 @@ async def decide_route(
     ) is not None):
         return RouteDecision(route=DELEGATED_AGENTIC, reason="follow_up_to_router_answer")
 
-    if names_change_or_approval(_latest_text(history, "user")) is not None:
+    request_text = _latest_text(history, "user") if scheduled_prompt is None else scheduled_prompt
+    if names_change_or_approval(request_text) is not None:
         return RouteDecision(route=DELEGATED_AGENTIC, reason="write_or_approval_request")
 
     messages = _text_history(history)
@@ -1201,7 +1276,7 @@ async def decide_route(
                 route=DELEGATED_AGENTIC, reason="router_model_unavailable", fallback=True
             )
         try:
-            text = await _gate(binding, history=messages, ui_locale=ui_locale)
+            text = await _gate(binding, history=messages, ui_locale=ui_locale, unattended=unattended)
         except TimeoutError:
             return RouteDecision(
                 route=DELEGATED_AGENTIC,

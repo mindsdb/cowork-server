@@ -51,6 +51,8 @@ from cowork.api.v1.endpoints import (
     skill_sharing,
     skills,
     styles,
+    videos,
+    audio,
     voice,
 )
 from cowork.api.v1.endpoints.connectors import (
@@ -139,6 +141,8 @@ V1_ROUTERS = (
     (comments.router, "/artifact-comments", ["artifact-comments"]),
     (live_apps.router, "/live-apps", ["live-apps"]),
     (docs.router, "/docs", ["docs"]),
+    (videos.router, "/videos", ["videos"]),
+    (audio.router, "/audio", ["audio"]),
     (doc_themes.router, "/doc-themes", ["docs"]),
     (publish.router, "/publish", ["publish"]),
     (settings.router, "/settings", ["settings"]),
