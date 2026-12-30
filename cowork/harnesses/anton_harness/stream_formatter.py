@@ -963,6 +963,9 @@ async def format_responses_stream(
 
     tool_json_parts: dict[str, list[str]] = {}
     tool_names: dict[str, str] = {}
+    # Every step this turn started, by tool_use_id: an agent search's sources
+    # attach to one of these, or to the step running when they arrive.
+    step_ids: set[str] = set()
     # Tool-use ids that have emitted at least one tool_progress phase —
     # only these get closed via thought.tool_call.end when their tool_done
     # arrives. Every other generic tool keeps falling through to the plain
@@ -1054,6 +1057,7 @@ async def format_responses_stream(
 
         elif isinstance(event, StreamToolUseStart):
             answer_from = len(collected_text)
+            step_ids.add(event.id)
             tool_names[event.id] = event.name
             tool_json_parts[event.id] = []
             if is_evidence_tool(name=event.name):
@@ -1390,7 +1394,7 @@ async def format_responses_stream(
         elif isinstance(event, WEB_SOURCE_EVENTS):
             # What one of the agent's searches found, for the step that made
             # it (ENG-6076). Only for a client that shows sources.
-            payload = web_sources.update_event(event) if web_sources is not None else None
+            payload = web_sources.update_event(event, step_ids=step_ids) if web_sources is not None else None
             if payload is not None:
                 seq += 1
                 yield _event("response.web_sources", {**payload, "sequence_number": seq})

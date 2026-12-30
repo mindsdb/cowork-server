@@ -42,6 +42,12 @@ def _no_icon_fetches(monkeypatch):
     monkeypatch.setattr(favicons, "warm", lambda hosts, budget_seconds: None)
 
 
+def _start(tool_id: str):
+    from anton.core.llm.provider import StreamToolUseStart
+
+    return StreamToolUseStart(id=tool_id, name="scratchpad")
+
+
 async def _events(*items):
     for item in items:
         yield item
@@ -71,7 +77,7 @@ async def test_an_in_process_search_becomes_an_agent_step_update(anton_event):
         tool_use_id="toolu_1", query="first flight", sources=_HITS, cited_urls=["https://www.nasa.gov/first-flight"],
     )
 
-    sent, saved = await _updates(StreamTextDelta(text="Looking."), event, sources=TurnSources())
+    sent, saved = await _updates(StreamTextDelta(text="Looking."), _start("toolu_1"), event, sources=TurnSources())
 
     (update,) = sent
     assert update["origin"] == "agent_step"
@@ -93,9 +99,10 @@ async def test_a_pods_web_sources_line_crosses_to_the_same_update():
         "cited_urls": ["https://airandspace.si.edu/wright", 42, "ftp://x"],
     })
 
-    sent, saved = await _updates(event, sources=TurnSources())
+    sent, saved = await _updates(_start("toolu_9"), event, sources=TurnSources())
 
     assert isinstance(event, WebSourcesStep)
+    assert sent[0]["tool_use_id"] == "toolu_9"
     (update,) = sent
     assert [s["url"] for s in update["sources"]] == [h["url"] for h in _HITS]
     assert update["cited_urls"] == ["https://airandspace.si.edu/wright"]
@@ -190,3 +197,29 @@ def test_the_producers_pass_the_turns_sources_only_to_a_client_that_shows_them()
     for producer in (responses.ResponsesHandler._run_turn, responses.ResponsesHandler._run_remote_turn,
                      responses.ResponsesHandler._collect):
         assert "**self._formatter_sources(web)" in inspect.getsource(producer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_id", ["srvtoolu_01AbC", "ws_68ab12", "toolu_never_started"])
+async def test_an_id_no_step_has_goes_out_as_null(anton_event, provider_id):
+    """A native search inside a model call carries the provider's own id: the
+    app attaches its sources to the running step instead."""
+    event = anton_event(tool_use_id=provider_id, query="q", sources=_HITS)
+
+    sent, saved = await _updates(_start("toolu_1"), event, sources=TurnSources())
+
+    assert sent[0]["tool_use_id"] is None
+    assert saved[0]["tool_use_id"] is None
+
+
+def test_the_pod_line_reader_matches_antons_wire_fields():
+    """anton#1040's pod line (anton.cloud_turn.contract, web_sources_wire):
+    tool_use_id, query, sources [{url, title, snippet, published_date}], cited_urls."""
+    (event,) = step_stream_events({
+        "step": "web_sources", "tool_use_id": "toolu_1", "query": "q",
+        "sources": [{"url": "https://a.example/", "title": "A", "snippet": "s", "published_date": "2026-01-02"}],
+        "cited_urls": ["https://a.example/"],
+    })
+
+    assert (event.tool_use_id, event.query, event.cited_urls) == ("toolu_1", "q", ("https://a.example/",))
+    assert event.sources[0]["title"] == "A" and event.sources[0]["published_date"] == "2026-01-02"

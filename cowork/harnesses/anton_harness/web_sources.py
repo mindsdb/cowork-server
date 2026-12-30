@@ -116,11 +116,16 @@ class TurnSources:
     def number(self, url: str) -> int:
         return self._numbers.setdefault(url, len(self._numbers) + 1)
 
-    def update_event(self, event) -> dict | None:
+    def update_event(self, event, *, step_ids: set[str] | frozenset[str] = frozenset()) -> dict | None:
         """The ``response.web_sources`` payload for one agent search, or None
         when it carries no usable source. A source's ``icon`` is there only
         when the site's icon is cached: the stream never waits for one, and
-        the rest are fetched in the background for later events."""
+        the rest are fetched in the background for later events.
+
+        ``tool_use_id`` is kept only when it names a step this turn started
+        (``step_ids``). A native search inside a model call carries the
+        provider's own id (``srvtoolu_…``, ``ws_…``), which no step has: it
+        goes out as null, and the app attaches it to the running step."""
         from cowork.handlers.fast_search import SearchResult, _quote, _site
         from cowork.services import favicons
 
@@ -157,7 +162,7 @@ class TurnSources:
         return {
             "type": "response.web_sources",
             "origin": "agent_step",
-            "tool_use_id": tool_use_id if isinstance(tool_use_id, str) and tool_use_id else None,
+            "tool_use_id": tool_use_id if isinstance(tool_use_id, str) and tool_use_id in step_ids else None,
             "query": _text(query, 2000) or None,
             "sources": payload_sources,
             "cited_urls": list(clean_cited(getattr(event, "cited_urls", None))),
