@@ -36,7 +36,7 @@ from cowork.services.preview_shim import js_string
 # Shared with cowork (components/markdown/drawMermaid.js); see its README. The
 # same digest is pinned in cowork's components/markdown/drawMermaid.test.js.
 _CONTRACT_BYTES = (Path(__file__).parent / "fixtures" / "docs_diagram" / "contract.json").read_bytes()
-_CONTRACT_SHA256 = "996771ab775ad24e2749af85baa0ed266231b3e5dbb335d42e92365415b47916"
+_CONTRACT_SHA256 = "cf7ddc201c460c02fa430a65fbf7f6095b30201927f70e19a064ccc71d2a64d3"
 _CONTRACT = json.loads(_CONTRACT_BYTES)
 
 SOURCE = "flowchart LR\n  A[Start] --> B[End]"
@@ -383,7 +383,7 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
         top: () => String(top.location.href),
         cookie: () => document.cookie,
         storage: () => localStorage.length,
-        fetch: () => fetch('https://cdn.jsdelivr.net/npm/mermaid@11.17.2/package.json'),
+        fetch: () => fetch('__MERMAID_URL__'),
         image: () => new Promise((ok, no) => {
           const i = new Image(); i.onload = ok; i.onerror = no; i.src = 'https://doc.test/x.png';
         }),
@@ -414,7 +414,7 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
   }
   console.log(JSON.stringify(out));
 })();
-"""
+""".replace("__MERMAID_URL__", MERMAID_URL)
 # A published host's policy (mindshub_services, artifact_gateway/zone_headers.py):
 # the frame lives inside its sandbox.
 _PUBLISHED_CSP = (
@@ -451,8 +451,9 @@ def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
 
 # Sources drawn in one page, in light and then in dark; the check answers with
 # each picture's SVG and every request that left the page. Where the style sheet
-# has a say too, the SVG is also opened on its own and asked what its parts show.
-_COLOUR_CHECK = r"""
+# has a say too, the SVG is also opened on its own and asked what its parts show,
+# and so is the mind map, for how far each label is from the middle of its shape.
+_PICTURE_CHECK = r"""
 const fs = require('fs');
 const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
 const [page_file, csp] = process.argv.slice(1);
@@ -471,7 +472,7 @@ const SHOWN = {
     await page.route('https://outside.test/**', (r) => { outside.push(r.request().url()); return r.abort(); });
     await page.route('https://doc.test/**', (r) => r.fulfill({
       headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp }, body: fs.readFileSync(page_file) }));
-    out[name] = { outside, shown: { light: {}, dark: {} } };
+    out[name] = { outside, shown: { light: {}, dark: {} }, offsets: {} };
     const alone = await browser.newPage();
     for (const scheme of ['light', 'dark']) {
       await page.emulateMedia({ colorScheme: scheme });
@@ -487,6 +488,14 @@ const SHOWN = {
         out[name].shown[scheme][id] = await alone.evaluate((all) => all.map((part) => (
           [...new Set([...document.querySelectorAll(part)].map((el) => getComputedStyle(el).fill))].filter((fill) => fill !== 'none').join())), parts);
       }
+      await alone.setContent(out[name][scheme].b_mindmap || '');
+      out[name].offsets[scheme] = await alone.evaluate(() => {
+        const middle = (part) => { const box = part.getBoundingClientRect(); return box.x + box.width / 2; };
+        return Object.fromEntries([...document.querySelectorAll('.mindmap-node')].map((node) => {
+          const label = node.querySelector('text');
+          return [label.textContent.trim(), Math.abs(middle(label) - middle(node.querySelector('.label-container, .node-bkg')))];
+        }));
+      });
     }
     await browser.close();
   }
@@ -537,7 +546,7 @@ _EVERY_BOX = {
         "gantt\n  dateFormat YYYY-MM-DD\n  Plain :a, 2026-01-01, 9d\n  Active :active, b, after a, 9d\n"
         "  Done :done, c, after b, 9d\n  Crit :crit, d, after c, 9d"),
 }
-_COLOURED = {
+_DRAWN = {
     **_NAMED,
     **_EVERY_BOX,
     "pie": _PIE,
@@ -552,6 +561,9 @@ _COLOURED = {
                              "xychart-beta\n  x-axis [a]\n  bar [3]"),
     # Mermaid would loop up to this number: a frozen tab.
     "runaway": _front_matter("THEME_COLOR_LIMIT: 1000000", "gitGraph\n  commit"),
+    "mindmap": "mindmap\n  root((Product launch))\n    [Square]\n    (Rounded)\n    {{Hexagon}}\n    Plain",
+    # Mermaid carries this layout engine itself: the frame can load nothing.
+    "elk": "---\nconfig:\n  layout: elk\n---\nflowchart LR\n  A --> B",
 }
 
 
@@ -559,9 +571,9 @@ def _rgb(colour: str) -> str:
     return f"rgb({', '.join(str(byte) for byte in bytes.fromhex(colour[1:]))})"
 
 
-def test_colours_are_drawn_in_light_and_dark(tmp_path):
-    diagrams = [_diagram(source, id_=f"b_{name}") for name, source in _COLOURED.items()]
-    for browser, seen in _in_browsers(tmp_path, _COLOUR_CHECK, diagrams).items():
+def test_diagrams_are_drawn_in_light_and_dark(tmp_path):
+    diagrams = [_diagram(source, id_=f"b_{name}") for name, source in _DRAWN.items()]
+    for browser, seen in _in_browsers(tmp_path, _PICTURE_CHECK, diagrams).items():
         assert seen["outside"] == [], browser
         for scheme in ("light", "dark"):
             drawn = {name.removeprefix("b_"): (svg or "").lower() for name, svg in seen[scheme].items()}
@@ -585,3 +597,6 @@ def test_colours_are_drawn_in_light_and_dark(tmp_path):
             assert len(drawn["runaway"]) < 100_000, (browser, scheme)
             # The address got into the drawing, so nothing fetching it means something.
             assert "outside.test" in drawn["address"], (browser, scheme)
+            offsets = seen["offsets"][scheme]
+            assert offsets.keys() == {"Product launch", "Square", "Rounded", "Hexagon", "Plain"}, (browser, scheme)
+            assert all(offset < 2 for offset in offsets.values()), (browser, scheme, offsets)
