@@ -15,6 +15,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 import yaml
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -44,7 +45,7 @@ from _artifact_cards import make_card
 FIXTURES = Path(__file__).parent / "fixtures" / "artifact_export"
 FORMAT_CASES = yaml.safe_load((FIXTURES / "formats.yaml").read_text(encoding="utf-8"))["cases"]
 
-pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "cleanup_tmp_projects")
 
 
 @pytest.mark.parametrize("case", FORMAT_CASES, ids=[case["id"] for case in FORMAT_CASES])

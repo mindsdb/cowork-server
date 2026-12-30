@@ -2,6 +2,7 @@
 a private draft, and the sharing rule of a published artifact."""
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -11,10 +12,27 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError
 from cowork.common.settings.app_settings import TurnQueueSettings
 from cowork.db.scoped import TenantScope
 from cowork.services.artifact_identity import artifact_key
-from cowork.services.sharing_contract import SharedKind, ShareRole, audience_principals, checked_roles, role_or_viewer
+from cowork.services.mindshub_client import canonical_uuid
+from cowork.services.sharing_contract import (
+    MAX_ARTIFACTS_PER_CHECK,
+    SharedKind,
+    ShareRole,
+    audience_principals,
+    checked_roles,
+    role_or_viewer,
+)
 
 if TYPE_CHECKING:
     from cowork.services.artifact_audience import ShareNotice
+
+# How long a list or an open waits to learn who artifacts are shared with.
+_CHECK_TIMEOUT_S = 3.0
+# For every batch of one check together.
+_CHECK_BUDGET_S = 6.0
+# A preview asks once per file, so a yes is reused this long.
+_ALLOWED_TTL_S = 5.0
+_ALLOWED_MAX = 10_000
+_allowed_until: dict[tuple[str | None, str, str], float] = {}
 
 
 class ArtifactAccessUnavailable(RuntimeError):
@@ -106,6 +124,13 @@ class _ArtifactRuleKey(BaseModel):
     artifact_id: str
     owner_keycloak_id: str
     organization_id: str
+
+
+class _ArtifactCheck(BaseModel):
+    """Which artifacts a person asks to see."""
+
+    viewer_sub: str
+    artifact_ids: list[str]
 
 
 class _ArtifactRuleWrite(_ArtifactRuleKey):
@@ -218,7 +243,7 @@ def draft_review_access_key(artifact_id: str) -> str:
     """Internal auth rule for draft collaborators, separate from sharing.
 
     Comments remain keyed by ``artifact/<uuid>``. This second key exists only
-    inside the access service so enabling same-org draft review can never
+    inside the access service so enabling draft comments can never
     broaden an email-only or owner-only published link.
     """
     return f"artifact-draft/{UUID(artifact_id)}"
@@ -232,7 +257,10 @@ async def provision_draft_review_access(
     settings: TurnQueueSettings | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> str:
-    """Upsert owner + same-org review access for an already-issued global id.
+    """Upsert the owner's draft comment access for an already-issued global id.
+
+    The rule names nobody else: others comment through the artifact's own
+    sharing rule, so opening a draft shares it with no one (ENG-4337).
 
     The caller resolves agent metadata through the trusted SQL identity alias
     before entering this helper; auth requires a matching durable binding.
@@ -261,7 +289,7 @@ async def provision_draft_review_access(
                 "owner_keycloak_id": str(owner_user_id),
                 "organization_id": str(scope.org_id),
                 "allowed_emails": [],
-                "org_allowed": True,
+                "org_allowed": False,
                 "access_version": 1,
             },
             headers={"X-Internal-Auth": settings.auth_internal_secret},
@@ -330,6 +358,57 @@ def _internal_settings(scope: TenantScope, settings: TurnQueueSettings | None) -
     if not settings.auth_internal_base_url or not settings.auth_internal_secret:
         raise ArtifactAccessUnavailable("Sharing with the organization is not configured")
     return settings
+
+
+def allowed_artifacts(
+    artifact_ids: set[str], *, scope: TenantScope, settings: TurnQueueSettings | None = None,
+    client: httpx.Client | None = None,
+) -> set[str]:
+    """Which of ``artifact_ids`` (MindsHub's keys) its sharing rules let the
+    scope's user see. Raises when MindsHub gives no usable answer."""
+    viewer = canonical_uuid(scope.user_id)
+    if viewer is None:
+        raise ArtifactAccessUnavailable("Artifact sharing requires a signed-in person")
+    settings = _internal_settings(scope, settings)
+    failure = "Could not read who the artifacts are shared with"
+    owns_client = client is None
+    now = time.monotonic()
+    allowed = {
+        name for name in artifact_ids
+        if owns_client and _allowed_until.get((scope.org_id, viewer, name), 0.0) > now
+    }
+    wanted = sorted(artifact_ids - allowed)
+    if not wanted:
+        return allowed
+    # Short: a list waits for this.
+    client = client or httpx.Client(timeout=_CHECK_TIMEOUT_S)
+    try:
+        for start in range(0, len(wanted), MAX_ARTIFACTS_PER_CHECK):
+            if time.monotonic() - now > _CHECK_BUDGET_S:
+                raise ArtifactAccessUnavailable(failure)
+            asked = wanted[start : start + MAX_ARTIFACTS_PER_CHECK]
+            response = _post_internal(
+                "check-batch/",
+                _ArtifactCheck(viewer_sub=viewer, artifact_ids=asked),
+                settings=settings,
+                client=client,
+                failure=failure,
+                refused="to say who the artifacts are shared with",
+            )
+            answer = (_json_body(response) or {}).get("allowed") if response.is_success else None
+            if not isinstance(answer, list):
+                raise ArtifactAccessUnavailable(failure)
+            allowed.update(name for name in asked if name in answer)
+    finally:
+        if owns_client:
+            client.close()
+    if owns_client:
+        if len(_allowed_until) > _ALLOWED_MAX:
+            _allowed_until.clear()
+        _allowed_until.update(
+            {(scope.org_id, viewer, name): now + _ALLOWED_TTL_S for name in allowed.intersection(wanted)}
+        )
+    return allowed
 
 
 def read_artifact_access(
