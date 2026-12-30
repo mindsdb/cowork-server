@@ -22,6 +22,8 @@ from cowork.factory.library_linear_contracts import PageSyncTarget
 from cowork.factory.models import AskRow, FactoryFindingsHandoff, FactoryWorkItemRow, FindingsSyncRow, LibraryPageRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.todos import capture_todo, delete_todo
+from cowork.factory.user_story import agent_state_version
+from cowork.factory.user_story_text import state_lines, with_update
 from cowork.factory.work_item_contracts import TodoCapture, WorkItem, WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item
 from cowork.factory.write_path import publish_library_page_after_commit, read_transaction, write_transaction
@@ -208,6 +210,24 @@ def test_a_plan_the_user_edited_or_repeated_stays_with_all_its_text(store, chang
     # The quote goes, since a version of the User story still holds the plan as the user signed it.
     assert store.head(item.findings_page_id) == findings_page(plan="The signed plan is in version 2 of the User story.")
     assert before[1][1] == f"{REQUEST}\n\n{PLAN}"
+
+
+def test_an_update_after_the_conversion_takes_the_plans_state_and_leaves_the_users_text(store):
+    plan = f"{PLAN}\n\n## State\n\nNothing started.\n\nBuild is next."
+    item = store.item(plan=plan)
+    empty = store.item(title="With no State", plan=PLAN)
+    store.start()
+    counted = "SELECT version, agent_state_lines FROM page_versions WHERE page_id = ? ORDER BY version"
+    # The request, the plan the earlier build added, the coordinator's text and the plan alone.
+    assert store.home.rows(sql=counted, parameters=(item.notes_page_id,)) == [(1, None), (2, None), (3, None), (4, 3)]
+    assert store.home.rows(sql=counted, parameters=(empty.notes_page_id,))[-1] == (4, 0)
+    store.edit(item.notes_page_id, f"{plan}\n\nMine.")
+    with read_transaction(db_uri=store.home.db_uri) as db:
+        wrote = agent_state_version(session=db, page_id=item.notes_page_id)
+    assert wrote == (4, 3)
+    agent = state_lines(store.versions(item.notes_page_id)[wrote.version - 1][1])[:wrote.lines]
+    updated = with_update(markdown=store.head(item.notes_page_id), state="Built.", checks=[], agent=agent)
+    assert updated.markdown == f"{PLAN}\n\n## State\n\nBuilt.\n\nMine."
 
 
 def test_a_quote_of_a_plan_the_user_story_never_held_stays(store):
@@ -627,7 +647,10 @@ def test_a_rollback_and_a_second_update_convert_what_was_signed_between_them(sto
     write_path.dispose_engines()
     downgrade_to(db_uri=store.home.db_uri, revision=BEFORE)
     assert store.home.rows(sql="SELECT * FROM factory_findings_handoffs WHERE handoff_id = 'user-story:converted'") == []
+    columns = "SELECT name FROM pragma_table_info('page_versions') WHERE name = 'agent_state_lines'"
+    assert store.home.rows(sql=columns) == []
     start.run_factory_migrations(db_uri=store.home.db_uri)
+    assert store.home.rows(sql=columns) == [("agent_state_lines",)]
     store.sign(signed_between, plan=PLAN)
     before = store.versions(signed_here.notes_page_id)
     store.start()

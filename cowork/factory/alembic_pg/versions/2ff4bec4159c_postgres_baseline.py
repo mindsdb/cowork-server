@@ -7,7 +7,7 @@ module and run the script, never this file.
 
 from alembic import op
 
-revision = 'e687f8e542cb'
+revision = '2ff4bec4159c'
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -193,7 +193,7 @@ STATEMENTS = (
     'CREATE INDEX ix_library_tray_sends_page ON library_tray_sends (page_id, created_at)',
     'CREATE INDEX ix_library_tray_sends_recipient ON library_tray_sends (session_id, state)',
     'CREATE INDEX ix_library_tray_sends_work_item ON library_tray_sends (owner_user_id, work_item_id, created_at)',
-    "CREATE TABLE page_versions (\n\tpage_id VARCHAR NOT NULL, \n\tversion BIGINT NOT NULL, \n\tsha256 VARCHAR NOT NULL, \n\tbase_version BIGINT, \n\tactor JSONB NOT NULL, \n\tsummary VARCHAR, \n\trestored_from BIGINT, \n\tcreated_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tsave_id VARCHAR, \n\torg_id UUID DEFAULT NULLIF(current_setting('cowork.org_id', true), '')::uuid NOT NULL, \n\tPRIMARY KEY (org_id, page_id, version), \n\tCONSTRAINT ck_page_version_positive CHECK (version >= 1), \n\tFOREIGN KEY(org_id, page_id) REFERENCES library_pages (org_id, page_id), \n\tFOREIGN KEY(org_id, sha256) REFERENCES page_blobs (org_id, sha256)\n)",
+    "CREATE TABLE page_versions (\n\tpage_id VARCHAR NOT NULL, \n\tversion BIGINT NOT NULL, \n\tsha256 VARCHAR NOT NULL, \n\tbase_version BIGINT, \n\tactor JSONB NOT NULL, \n\tsummary VARCHAR, \n\trestored_from BIGINT, \n\tcreated_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tsave_id VARCHAR, \n\tagent_state_lines BIGINT, \n\torg_id UUID DEFAULT NULLIF(current_setting('cowork.org_id', true), '')::uuid NOT NULL, \n\tPRIMARY KEY (org_id, page_id, version), \n\tCONSTRAINT ck_page_version_positive CHECK (version >= 1), \n\tFOREIGN KEY(org_id, page_id) REFERENCES library_pages (org_id, page_id), \n\tFOREIGN KEY(org_id, sha256) REFERENCES page_blobs (org_id, sha256)\n)",
     'CREATE UNIQUE INDEX ux_page_versions_save_id ON page_versions (org_id, page_id, save_id) WHERE save_id IS NOT NULL',
     "CREATE TABLE factory_branch_worktrees (\n\tworktree_id BIGINT NOT NULL, \n\twork_item_id VARCHAR NOT NULL, \n\tresource_id VARCHAR NOT NULL, \n\tbranch VARCHAR NOT NULL, \n\tholder_session_id VARCHAR, \n\tbranch_generation VARCHAR, \n\tbranch_retired_at TIMESTAMP WITH TIME ZONE, \n\torg_id UUID DEFAULT NULLIF(current_setting('cowork.org_id', true), '')::uuid NOT NULL, \n\tPRIMARY KEY (org_id, worktree_id), \n\tFOREIGN KEY(org_id, work_item_id) REFERENCES factory_work_items (org_id, id) ON DELETE CASCADE, \n\tFOREIGN KEY(org_id, worktree_id) REFERENCES factory_worktrees (org_id, id) ON DELETE CASCADE, \n\tUNIQUE (org_id, work_item_id, resource_id, branch)\n)",
     "CREATE TABLE factory_work_item_prompts (\n\tid BIGSERIAL NOT NULL, \n\tmember_id BIGINT NOT NULL, \n\tlaunch_id VARCHAR NOT NULL, \n\ttext TEXT NOT NULL, \n\tsaved_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\torg_id UUID DEFAULT NULLIF(current_setting('cowork.org_id', true), '')::uuid NOT NULL, \n\tPRIMARY KEY (org_id, id), \n\tFOREIGN KEY(org_id, member_id) REFERENCES factory_work_item_members (org_id, id) ON DELETE CASCADE, \n\tUNIQUE (org_id, member_id, launch_id)\n)",

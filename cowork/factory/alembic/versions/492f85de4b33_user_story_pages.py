@@ -1,4 +1,5 @@
-"""Name the kind of a work item's description page ``user_story``, and keep the notes of a coordinator's suggestion.
+"""Name the kind of a work item's description page ``user_story``, count the lines of State an agent wrote in each of
+its versions, and keep the notes of a coordinator's suggestion.
 
 The pages' stored paths and files stay in ``note/``, which ``library_contracts.page_folder`` gives the kind."""
 
@@ -20,6 +21,7 @@ ASK_FIELDS = (
 def upgrade() -> None:
     op.execute("UPDATE library_pages SET kind = 'user_story' WHERE kind = 'note'")
     op.add_column("factory_coordinator_suggestions", sa.Column("notes", sa.String(), nullable=True))
+    op.add_column("page_versions", sa.Column("agent_state_lines", sa.Integer(), nullable=True))
 
 
 def downgrade() -> None:
@@ -29,5 +31,6 @@ def downgrade() -> None:
     # The sidecar before this revision adds a signed plan to the page's other text again, so the next upgrade's start
     # looks at each work item once more (``cowork.factory.user_story_conversion``).
     op.execute("DELETE FROM factory_findings_handoffs WHERE handoff_id = 'user-story:converted'")
+    op.drop_column("page_versions", "agent_state_lines")
     op.drop_column("factory_coordinator_suggestions", "notes")
     op.execute("UPDATE library_pages SET kind = 'note' WHERE kind = 'user_story'")

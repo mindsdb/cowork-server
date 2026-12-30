@@ -115,7 +115,7 @@ from cowork.factory.session_rows import agents_row_name
 from cowork.factory.shared_context import SHARED_PAGE_KINDS, shared_context_enabled
 from cowork.factory.source_page_body import inline_text
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
-from cowork.factory.user_story import signed_story_version
+from cowork.factory.user_story import StoryUpdate, signed_story_version
 from cowork.factory.watch_inventory import FileStamp, child_stamp
 from cowork.factory.watched_files import (
     FileRead,
@@ -276,6 +276,7 @@ def stored_file_stamp(*, page: LibraryPageRow) -> FileStamp | None:
 def _append_version_to_history(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor, base_version: int | None,
     at: datetime, restored_from: int | None = None, summary: str | None = None, save_id: str | None = None,
+    agent_state_lines: int | None = None,
 ) -> int:
     """Allocate the next immutable version. The caller installs the visible head in the same transaction."""
     digest = save_body_blob(session=session, body=body)
@@ -285,6 +286,7 @@ def _append_version_to_history(
     session.add(PageVersionRow(
         page_id=page.page_id, version=page.head_version, sha256=digest, actor=actor.model_dump(),
         base_version=base_version, created_at=at, restored_from=restored_from, summary=summary, save_id=save_id,
+        agent_state_lines=agent_state_lines,
     ))
     return page.head_version
 
@@ -292,7 +294,7 @@ def _append_version_to_history(
 def _save_version(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor,
     base_version: int | None, at: datetime, restored_from: int | None = None, summary: str | None = None,
-    save_id: str | None = None, writer_save: bool = False, keep_read: bool = False,
+    save_id: str | None = None, writer_save: bool = False, keep_read: bool = False, agent_state_lines: int | None = None,
 ) -> SavedVersion:
     """Store ``body`` as the page's new head.
 
@@ -321,7 +323,7 @@ def _save_version(
     store_file_stamp(session=session, page=page, stamp=None)
     version = _append_version_to_history(session=session, page=page, body=body, actor=actor,
                                          base_version=base_version, at=at, restored_from=restored_from,
-                                         summary=summary, save_id=save_id)
+                                         summary=summary, save_id=save_id, agent_state_lines=agent_state_lines)
     page.pending_version = version if pages_have_files() else None
     markdown = _markdown(body=body)
     replace_page_text(session=session, page_id=page.page_id, text=markdown)
@@ -2142,7 +2144,7 @@ def _own_user_story(
 
 def _save_user_story_by_session(
     *, session: Session, page: LibraryPageRow, body: bytes, session_id: str, harness: Harness, source: EventSource,
-    at: datetime, summary: str | None = None, save_id: str | None = None,
+    at: datetime, agent_state_lines: int | None, summary: str | None = None, save_id: str | None = None,
 ) -> UserStorySaved:
     """Save ``body`` as the User story's new head by the session ``session_id``, and append that session's
     ``report.written`` in the same write, with ``report_kind`` ``user_story``, ``source`` and the name of the
@@ -2150,7 +2152,7 @@ def _save_user_story_by_session(
     (``publish_pending_page``)."""
     saved = _save_version(
         session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
-        base_version=page.head_version, at=at, summary=summary, save_id=save_id,
+        base_version=page.head_version, at=at, summary=summary, save_id=save_id, agent_state_lines=agent_state_lines,
     )
     actor_name = session.exec(_launch_name(
         user_id=page.owner_user_id, project_id=page.project_id, session_id=session_id, before=at,
@@ -2166,7 +2168,7 @@ def _save_user_story_by_session(
 
 def change_user_story(
     *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, page_id: str | None,
-    change: Callable[[str], str], session_id: str, harness: Harness,
+    change: Callable[[str], StoryUpdate], session_id: str, harness: Harness,
 ) -> UserStorySaved:
     """Save what ``change`` makes of the work item's User story as one version in the caller's write, for an agent
     over MCP, and answer the page and that version. Text that ``change`` returns as it was makes no version, and the
@@ -2185,15 +2187,15 @@ def change_user_story(
     at = datetime.now(UTC)
     _keep_outside_edit_before_save(session=session, page=page, at=at)
     head = _markdown(body=_head_body(session=session, page=page))
-    markdown = change(head)
-    if markdown == head:
+    update = change(head)
+    if update.markdown == head:
         return UserStorySaved(page_id=page.page_id, version=page.head_version)
     saved = _save_user_story_by_session(
-        session=session, page=page, body=_body_bytes(markdown=markdown), session_id=session_id, harness=harness,
-        source="mcp", at=at,
+        session=session, page=page, body=_body_bytes(markdown=update.markdown), session_id=session_id, harness=harness,
+        source="mcp", at=at, agent_state_lines=update.agent_state_lines,
     )
     answer_sends_with_version(
-        session=session, page=page, session_id=session_id, version=saved.version, markdown=markdown,
+        session=session, page=page, session_id=session_id, version=saved.version, markdown=update.markdown,
     )
     return saved
 
@@ -2205,13 +2207,16 @@ def save_signed_user_story(
     answer's write, and answer the page and that version.
 
     The version's actor is Plan's session, which wrote the draft, and its ``save_id`` is ``ask_id``, the sign-off's
-    id, which marks the text as the user's word and the version as the signed one (``signed_story_versions``). What
-    the page held before stays in its versions, with an edit made to its file outside Cowork kept first as its own.
+    id, which marks the text as the user's word and the version as the signed one (``signed_story_versions``). Its
+    State counts whole as Plan's text (``PageVersionRow.agent_state_lines``). What the page held before stays in its
+    versions, with an edit made to its file outside Cowork kept first as its own.
     Its ``report.written`` carries the source ``window``, as the answer that causes it does, and it answers no send,
     since a Sign off is the user's click and not a save in the agent's turn.
 
     Every refusal is a ``LibraryError`` raised before the save, so a caller that lets it end its write changes
     nothing."""
+    from cowork.factory.user_story_text import state_lines
+
     page = _own_user_story(
         session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
         page_id=item.notes_page_id,
@@ -2220,7 +2225,7 @@ def save_signed_user_story(
     _keep_outside_edit_before_save(session=session, page=page, at=at)
     return _save_user_story_by_session(
         session=session, page=page, body=_body_bytes(markdown=draft), session_id=session_id, harness=harness,
-        source="window", at=at, summary="Plan signed off", save_id=ask_id,
+        source="window", at=at, summary="Plan signed off", save_id=ask_id, agent_state_lines=len(state_lines(draft)),
     )
 
 

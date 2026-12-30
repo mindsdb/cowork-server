@@ -29,6 +29,7 @@ from cowork.factory.models import (
     AskRow, FactoryFindingsHandoff, FactoryWorkItemRow, FindingsSyncRow, LibraryPageRow, PageBlobRow, PageVersionRow,
 )
 from cowork.factory.user_story import newest_plan_sign_off, signed_version_line
+from cowork.factory.user_story_text import state_lines
 from cowork.factory.write_path import startup_sessions
 
 logger = logging.getLogger(__name__)
@@ -183,6 +184,7 @@ def _keep_the_plan_alone(*, session: Session, story: LibraryPageRow, signed: Ask
     library._save_version(
         session=session, page=story, body=library._body_bytes(markdown=signed.summary), actor=_COWORK,
         base_version=story.head_version, at=at, summary="Kept the signed plan alone", save_id=signed.ask_id,
+        agent_state_lines=len(state_lines(signed.summary)),
     )
     return earlier
 

@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from cowork.factory.user_story import StoryVersion
+from cowork.factory.user_story import StoryUpdate
 from cowork.factory.user_story_text import (
-    AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_added_text, with_update,
+    AcceptanceCheck, StoryUpdateRefused, state_lines, with_added_text, with_update,
 )
 
 STORY = """# Retry the sync
@@ -35,123 +35,178 @@ def check(criterion, met=True):
     return AcceptanceCheck(criterion=criterion, met=met)
 
 
+def after_update(markdown, *, state=None, checks=()):
+    """The page after an update, where the whole of its State is an agent's text."""
+    return with_update(markdown=markdown, state=state, checks=checks, agent=state_lines(markdown)).markdown
+
+
 def refusal(markdown, *, state=None, checks=()):
     with pytest.raises(StoryUpdateRefused) as refused:
-        with_update(markdown=markdown, state=state, checks=checks)
+        after_update(markdown, state=state, checks=checks)
     return refused.value
 
 
 def test_state_replaces_its_own_body_and_nothing_else():
-    updated = with_update(markdown=STORY, state="\n\nCode is done. [The PR](https://example.com/1) waits.\n\n", checks=[])
+    updated = after_update(STORY, state="\n\nCode is done. [The PR](https://example.com/1) waits.\n\n")
     assert updated == STORY.replace("Nothing started.", "Code is done. [The PR](https://example.com/1) waits.")
     middle = STORY + "\n## Links\n\nA link.\n"
-    assert with_update(markdown=middle, state="Code is done.", checks=[]) == middle.replace("Nothing started.", "Code is done.")
-    assert with_update(markdown=STORY, state="Nothing started.", checks=[]) == STORY
+    assert after_update(middle, state="Code is done.") == middle.replace("Nothing started.", "Code is done.")
+    assert after_update(STORY, state="Nothing started.") == STORY
 
 
-def by_agent(state, *, signed=False):
-    return StoryVersion(markdown=f"# Plan\n\n## State\n\n{state}\n", by_user=False, signed=signed)
+def section(state):
+    return f"# Plan\n\n## State\n\n{state}\n"
 
 
-def by_user(state):
-    return by_agent(state)._replace(by_user=True)
-
-
-def after(state, *versions):
-    """The State section below an agent's update to ``state`` of a page whose history is ``versions``."""
-    lines = users_state_lines(versions)
-    page = versions[-1].markdown
-    updated = with_update(markdown=page, state=state, checks=[], user_lines=lines)
-    kept = kept_user_text(markdown=page, state=state, user_lines=lines)
-    assert updated.rstrip() == "# Plan\n\n## State\n\n" + "\n\n".join(part for part in (state, kept) if part)
+def after(state, *, typed, agent="Nothing started."):
+    """The user's text that an update to ``state`` keeps on a page whose State reads ``typed``, where an agent wrote
+    ``agent``. The next update keeps the same."""
+    page = section(typed)
+    for text in (state, "Shipped."):
+        update = with_update(markdown=page, state=text, checks=[], agent=agent.split("\n"))
+        shown = section("\n\n".join(part for part in (text, update.kept_user_text) if part))
+        assert update.markdown.rstrip("\n") == shown.rstrip("\n")
+        # The lines the version counts as the agent's are its text, whatever stands below them.
+        page, agent = update.markdown, "\n".join(state_lines(update.markdown)[:update.agent_state_lines])
+        assert agent == text
+        assert with_update(markdown=page, state=text, checks=[], agent=text.split("\n")) == update
+        if text == state:
+            kept = update.kept_user_text
+    assert update.kept_user_text == kept
     return kept
-
-
-SIGNED = by_agent("Nothing started.", signed=True)
 
 
 @pytest.mark.parametrize(("typed", "kept"), [
     ("Nothing started.\n\nMy note.", "My note."),
     ("My note.\n\nNothing started.\n\nAnother one.", "My note.\n\nAnother one."),
     ("Nothing started.\nMy note\nover two lines.", "My note\nover two lines."),
-    ("Nothing started.\n\n  My note.", "My note."),
-    ("Nothing started.\n\n---\n\nMy note.", "My note."),
+    ("  Nothing started.\t\n\n  My note.", "My note."),
+    ("Nothing started.\n\nOne.\n\n\n \nTwo.", "One.\n\n\n \nTwo."),
+    ("Nothing started.\n\n---\n\nMy note.", "---\n\nMy note."),
     ("Nothing started.\n\n```sh\npytest -q\n\n# Then\n```\n\nAnd this.", "```sh\npytest -q\n\n# Then\n```\n\nAnd this."),
     ("Nothing started.\n\n```sh\npytest -q", "```sh\npytest -q\n```"),
     ("Nothing started.\n\n- ```sh\n  pytest -q\n  ```\n- Passed", "- ```sh\n  pytest -q\n  ```\n- Passed"),
-    ("Nothing started.\n\n    pytest -q\n\n    npm test", "    pytest -q\n\n    npm test"),
+    ("Nothing started.\n\n    pytest -q\n\n    npm test", "```\npytest -q\n\nnpm test\n```"),
+    ("Nothing started.\n\n\t```\n\n    # Then\nMine.", "````\n```\n\n# Then\n````\nMine."),
+    ("Nothing started.\n\nMine:\n\n    pytest -q", "Mine:\n\n    pytest -q"),
+    ("Nothing started.\n    # Mine", "```\n# Mine\n```"),
+    ("Nothing started.\n\n  - One\n    - Two\n  * Three\n\n Four\n     # Five", "- One\n  - Two\n* Three\n\nFour\n     # Five"),
+    ("Nothing started.\n\n One.\n\n- Two\n  - Three", "One.\n\n- Two\n  - Three"),
     ("Nothing started.\n\n> Quoted\n> twice", "> Quoted\n> twice"),
     ("Nothing started.\n\n<!-- later", "<!-- later\n-->"), ("Nothing started.\n\n<pre>\npytest", "<pre>\npytest\n</pre>"),
     ("Nothing started.\n\n| Region | Runs |\n| --- | --- |\n| us | yes |", "| Region | Runs |\n| --- | --- |\n| us | yes |"),
     ("Nothing started.\n\n#### Mine\n\nA line.", "#### Mine\n\nA line."),
-    ("Nothing started.\n\n[1]: https://example.com", "[1]: https://example.com"), ("Nothing started.\n\n👍", "👍"),
-    ("Nothing started.\n\n---", None), ("Nothing started.\n\n\n", None), ("", None),
+    ("Nothing started.\n\n  [1]: https://example.com\n\n    make", "[1]: https://example.com\n\n    make"), ("Nothing started.\n\n👍", "👍"),
+    ("Nothing started.\n\nNothing started.", "Nothing started."), ("Nothing.", "Nothing."),
+    ("Nothing started.\n\n\n", None), ("", None),
 ], ids=[
-    "a note below", "a note above and one below", "a note right under", "an indented note", "a note below a line of dashes",
-    "a code block", "an open code block", "a code block in a list", "an indented code block", "a quote", "an open comment",
-    "an open pre", "a table", "a small heading", "a link's address", "an emoji", "a line of dashes", "blank lines", "nothing",
+    "a note below", "a note above and one below", "a note right under", "an indented note", "blank lines between two notes",
+    "a note below a line of dashes", "a code block", "an open code block", "a code block in a list", "an indented code block",
+    "an indented code block that holds a fence", "an indented code block below a note", "an indented line right under",
+    "an indented list", "a list below an indented note", "a quote", "an open comment", "an open pre", "a table", "a small heading", "a link's address",
+    "an emoji", "the agent's line again", "the agent's line changed", "blank lines", "nothing",
 ])
-def test_what_the_user_types_under_state_stays_whole_below_the_new_text(typed, kept):
-    assert after("Built.", SIGNED, by_user(typed)) == kept
-    if kept is not None:
-        # Every later update keeps it again, and nothing of an earlier State with it.
-        assert after("Shipped.", SIGNED, by_user(typed), by_agent(f"Built.\n\n{kept}")) == kept
+def test_what_the_user_types_under_state_stays_below_the_new_text(typed, kept):
+    assert after("Built.", typed=typed) == kept
+    # A list that ends the agent's text takes none of it in.
+    assert after("Built:\n\n- the retry\n- the message", typed=typed) == kept
 
 
 def test_the_users_line_takes_the_list_item_the_quote_or_the_code_block_around_it():
     listed = "- The PR waits.\n- Which region?\n  - us-east-1\n\n1. Ran\n2. Passed"
-    versions = (SIGNED, by_agent(listed.replace("\n  - us-east-1", "")), by_user(listed))
-    assert after("Built.", *versions) == "- Which region?\n  - us-east-1"
-    fenced = by_agent("```sh\npytest\n```\n\n> A finding")
-    assert after("Built.", SIGNED, fenced, by_user("```sh\npytest\nnpm test\n```\n\n> A finding\n> Fixed?")) == (
-        "```sh\npytest\nnpm test\n```\n\n> A finding\n> Fixed?")
+    assert after("Built.", typed=listed, agent=listed.replace("\n  - us-east-1", "")) == "- Which region?\n  - us-east-1"
+    fenced = "```sh\npytest\nnpm test\n```\n\n> A finding\n> Fixed?"
+    assert after("Built.", typed=fenced, agent="```sh\npytest\n```\n\n> A finding") == fenced
 
 
-def test_state_text_that_repeats_the_users_line_holds_it_once():
-    typed = by_user("Nothing started.\n\nUse the old command.\n\nAnd test it.")
-    assert after("Built.\n\nUse the old command.", SIGNED, typed) == "And test it."
-    # The line is still the user's, so an update that leaves it out keeps it.
-    repeated = by_agent("Built.\n\nUse the old command.\n\nAnd test it.")
-    assert after("Shipped.", SIGNED, typed, repeated) == "Use the old command.\n\nAnd test it."
+@pytest.mark.parametrize(("agent", "typed", "kept"), [
+    ("Pick:\n- Stop it\n- Keep it", "Pick:\n- Stop it\n- Keep it\n\nMine:\n- Keep it", "Mine:\n- Keep it"),
+    ("Pick:\n- Stop it\n- Keep it", "- Keep it\n\nPick:\n- Stop it\n- Keep it", "- Keep it"),
+    ("One.\nTwo.", "Two.\nOne.", "Two."),
+    ("```\na\n}\n```", "```\na\n}\n```\n\n```\nb\n}\n```", "```\nb\n}\n```"),
+    ("```\na\n}\n```", "```\nb\n}\n```\n\n```\na\n}\n```", "```\nb\n}\n```"),
+    ("One.\n\nTwo.\n\nThree.", "Mine 1.\n\nOne.\n\nMine 2.\nTwo.\nMine 3.\n\nThree.", "Mine 1.\n\nMine 2.\n\nMine 3."),
+    ("| PR | Status |\n| --- | --- |\n| 12 | open |", "| PR | Merged |\n| --- | --- |\n| 12 | yes |",
+     "| PR | Merged |\n| --- | --- |\n| 12 | yes |"),
+    ("\n".join(["- the same"] * 300), "\n".join(["Mine.", "", *["- the same"] * 300]), "Mine."),
+    ("👍", "👍\n\nMine.", "Mine."), ("", "Mine.\n\n- [ ] And this", "Mine.\n\n- [ ] And this"),
+], ids=["a pick below", "a pick above", "another order", "a block below that ends the same", "a block above that ends the same",
+        "lines among the agent's", "a table whose words changed", "a long list of one line", "marks alone", "no line of an agent's"])
+def test_only_the_lines_the_agent_wrote_go_each_once_and_in_order(agent, typed, kept):
+    assert after("Built.", typed=typed, agent=agent) == kept
 
 
-def test_a_line_that_an_agent_wrote_first_is_the_agents_whoever_saves_it_again():
-    built = by_agent("Built.")
-    assert after("Shipped.", SIGNED, built, by_user("Nothing started.\n\nBuilt.")) is None
-    # A mark on a line of its own is nobody's text, so the user's fence never makes an agent's block theirs.
-    typed, later = by_user("Built.\n\n```\nmine\n```"), by_agent("Built.\n\n```\npytest\n```\n\n```\nmine\n```")
-    assert after("Shipped.", SIGNED, built, typed, later) == "```\nmine\n```"
-    # The signed plan's State is Plan's text, the user's earlier words in it included.
-    assert after("Built.", by_user("From my request."), by_agent("From my request.", signed=True)) is None
-    # A line the user took off is nobody's, so an agent that writes it later owns it.
-    assert after("Built.", SIGNED, by_user("Retry it."), by_user("Nothing started."), by_agent("Retry it.")) is None
+def test_state_text_that_repeats_the_users_line_leaves_theirs_on_the_page():
+    """Were theirs left out, the line would be the agent's, and its next update would take it off."""
+    assert after("Built.\n\nUse the old command.", typed="Nothing started.\n\nUse the old command.") == "Use the old command."
 
 
-def test_a_long_line_of_marks_is_read_at_once():
-    long = "- " * 100_000 + "mine"
+def test_the_kept_text_has_the_checkboxes_as_the_page_has_them():
+    page = section("Nothing started.\n\n### Acceptance criteria\n\n- [ ] It works offline.")
+    kept = "### Acceptance criteria\n\n- [x] It works offline."
+    checks = [check("It works offline.")]
+    assert with_update(markdown=page, state="Built.", checks=checks, agent=["Nothing started."]) == StoryUpdate(
+        section(f"Built.\n\n{kept}"), agent_state_lines=1, kept_user_text=kept)
+    assert with_update(markdown=page, state=None, checks=checks, agent=["Nothing started."]) == StoryUpdate(
+        page.replace("[ ]", "[x]"), agent_state_lines=None, kept_user_text=kept)
+
+
+@pytest.mark.parametrize("end", [" ", "  ", "\t", " \n\n  "])
+def test_the_spaces_at_the_end_of_the_users_text_stay_as_they_are(end):
+    page = f"# Plan\n\n## State\n\nOld.\n\nMine.{end}\n\n## Links\n"
+    update = with_update(markdown=page, state="New.", checks=[], agent=["Old."])
+    assert update.markdown == page.replace("Old.", "New.")
+    assert with_update(markdown=update.markdown, state="New.", checks=[], agent=["New."]) == update
+
+
+def test_a_page_that_holds_the_text_already_stays_as_it_is():
+    """The user's text below it stays as typed, an indented code block or an open one included."""
+    page = "## State\n\nBuilt.\n\n\n    make sync\n\n```\nhalf\n"
+    assert with_update(markdown=page, state="Built.", checks=[], agent=["Built."]).markdown == page
+    # The user typed the same words, so the agent's own go above them.
+    assert with_update(markdown=section("Built."), state="Built.", checks=[], agent=[]).markdown == section("Built.\n\nBuilt.")
+
+
+def test_the_lines_of_state_run_from_its_first_line_of_text_to_its_last():
+    page = "# Plan\n\n## State\n \n\n  One.\n\nTwo. \n\n\n## Links\n\nA link.\n"
+    assert state_lines(page) == ["  One.", "", "Two. "]
+    assert state_lines(page.replace("\n", "\r\n")) == state_lines(page)
+    for without in ("", "# Plan\n", "## State\n\n \n## Links\n\nA link.\n"):
+        assert state_lines(without) == []
+    # A blank first line that Markdown shows as text counts for neither side.
+    update = with_update(markdown=section("Old.\n\nMine."), state="\u00a0\n\u00a0\nNew.", checks=[], agent=["Old."])
+    assert (update.markdown, update.agent_state_lines) == (section("New.\n\nMine."), 1)
+
+
+def test_a_long_state_is_read_at_once():
+    """Each line reads the same, so every one of the agent's fits every one of the user's."""
+    typed = "\n".join(["- x", *["- y", "}"] * 5_000])
     started = time.perf_counter()
-    assert users_state_lines([SIGNED, by_user(long)]) == {long}
-    assert time.perf_counter() - started < 5
+    update = with_update(markdown=section(f"{'}\n' * 999}}}\n\n{typed}"), state="Built.", checks=[], agent=["}"] * 1_000)
+    assert update.kept_user_text == typed
+    assert time.perf_counter() - started < 10
 
 
 def test_the_users_text_keeps_the_pages_line_ends_and_its_place_above_the_next_section():
     page = "# Plan\r\n\r\n## State\r\n\r\nOld.\r\n\r\nMine\r\nand mine.\r\n\r\n## Links\r\n"
-    assert with_update(markdown=page, state="New.", checks=[], user_lines={"Mine", "and mine."}) == page.replace("Old.", "New.")
-    assert kept_user_text(markdown=page, state=None, user_lines={"Mine", "and mine."}) == "Mine\nand mine."
-    assert kept_user_text(markdown="# Plan\n", state=None, user_lines={"Mine"}) is None
+    update = with_update(markdown=page, state="New.", checks=[], agent=["Old."])
+    assert update == StoryUpdate(page.replace("Old.", "New."), agent_state_lines=1, kept_user_text="Mine\nand mine.")
+    assert with_update(markdown=page, state=None, checks=[], agent=["Old."]) == StoryUpdate(
+        page, agent_state_lines=None, kept_user_text="Mine\nand mine.")
+    assert with_update(markdown="# Plan\n", state=None, checks=[], agent=["Old."]) == StoryUpdate("# Plan\n")
 
 
 @pytest.mark.parametrize("bullet", ["-", "*", "+", "1.", "2)", "  -", "\t*"])
 def test_a_check_changes_one_character_whatever_marks_the_list(bullet):
     page = f"## Acceptance criteria\n\n{bullet} [ ] It retries.\n{bullet} [X] It shows the error.\n"
-    assert with_update(markdown=page, state=None, checks=[check("It retries.")]) == page.replace("[ ]", "[x]")
-    assert with_update(markdown=page, state=None, checks=[check("It shows the error.", False)]) == page.replace("[X]", "[ ]")
+    assert after_update(page, checks=[check("It retries.")]) == page.replace("[ ]", "[x]")
+    assert after_update(page, checks=[check("It shows the error.", False)]) == page.replace("[X]", "[ ]")
     # A checkbox that already says so keeps its own mark, so the page is unchanged.
-    assert with_update(markdown=page, state=None, checks=[check("It shows the error."), check("It retries.", False)]) == page
+    assert after_update(page, checks=[check("It shows the error."), check("It retries.", False)]) == page
 
 
 def test_only_the_acceptance_criteria_are_checked():
-    updated = with_update(markdown=STORY, state=None, checks=[check("It retries three times.")])
+    updated = after_update(STORY, checks=[check("It retries three times.")])
     assert updated == STORY.replace("- [ ] It retries", "- [x] It retries", 1)
     refused = refusal(STORY, checks=[check("Not a criterion")])
     assert str(refused) == "criterion_not_found"
@@ -162,9 +217,9 @@ def test_only_the_acceptance_criteria_are_checked():
 
 def test_a_check_matches_the_whole_text_first_and_else_one_beginning():
     page = "## Acceptance criteria\n\n- [ ] It retries\n- [ ] It retries   three times, then\n  shows the error\n- [ ] It logs\n"
-    assert with_update(markdown=page, state=None, checks=[check("It retries")]) == page.replace("[ ]", "[x]", 1)
+    assert after_update(page, checks=[check("It retries")]) == page.replace("[ ]", "[x]", 1)
     for text in ("It retries three times, then shows the error", " It  retries three", "It retries three times, then"):
-        assert with_update(markdown=page, state=None, checks=[check(text)]) == page.replace(
+        assert after_update(page, checks=[check(text)]) == page.replace(
             "[ ] It retries   three", "[x] It retries   three")
     refused = refusal(page, checks=[check("It")])
     assert str(refused) == "criterion_ambiguous" and '"It retries three times, then shows the error"' in refused.hint
@@ -193,14 +248,14 @@ def test_criteria_that_read_the_same_are_never_guessed():
 ])
 def test_a_criterion_is_found_when_only_its_marks_differ(written, sent):
     page = f"## Acceptance criteria\n\n- [ ] {written}\n- [ ] Another one\n"
-    assert with_update(markdown=page, state=None, checks=[check(sent)]) == page.replace("- [ ] ", "- [x] ", 1)
+    assert after_update(page, checks=[check(sent)]) == page.replace("- [ ] ", "- [x] ", 1)
 
 
 def test_a_criterion_whose_marks_differ_is_never_guessed():
     page = "## Acceptance criteria\n\n- [ ] It works.\n- [ ] It works offline\n- [ ] `It` logs\n- [ ] *It* logs\n"
     # The whole text wins over a beginning, with its marks and without them.
     for sent in ("It works", "it works", "- [ ] It works"):
-        assert with_update(markdown=page, state=None, checks=[check(sent)]) == page.replace("[ ]", "[x]", 1)
+        assert after_update(page, checks=[check(sent)]) == page.replace("[ ]", "[x]", 1)
     for sent in ("It works...", "It logs", "it"):
         assert str(refusal(page, checks=[check(sent)])) == "criterion_ambiguous"
     for sent in ("...", "- [ ]", "**", "It fails", "works"):
@@ -224,17 +279,17 @@ def test_one_refused_check_refuses_the_whole_update():
 @pytest.mark.parametrize("fold", [">>> The full plan", "+++ The full plan", "<details>", "  <DETAILS open>"])
 def test_state_ends_at_a_fold_so_what_the_fold_holds_stays(fold):
     page = f"{STORY}\n{fold}\n\nSix steps.\n"
-    assert with_update(markdown=page, state="Done.", checks=[]) == page.replace("Nothing started.", "Done.")
+    assert after_update(page, state="Done.") == page.replace("Nothing started.", "Done.")
     # A fold in a fenced example is State's own text.
     example = f"{STORY}\n```\n{fold}\n```\n\n## Links\n"
-    assert with_update(markdown=example, state="Done.", checks=[]) == f"{STORY}\n## Links\n".replace("Nothing started.", "Done.")
+    assert after_update(example, state="Done.") == f"{STORY}\n## Links\n".replace("Nothing started.", "Done.")
 
 
 @pytest.mark.parametrize("heading", ["# Notes", "## Notes", "Notes\n=====", "Notes\n---"])
-def test_state_ends_at_the_next_heading_however_it_is_written(heading):
+def test_state_ends_at_the_next_heading_however_it_is_after_update(heading):
     page = f"{STORY}\n{heading}\n\nThe user's own notes.\n"
-    assert with_update(markdown=page, state="Done.", checks=[]) == page.replace("Nothing started.", "Done.")
-    assert with_update(markdown=page, state="### Now\n\nDone.\n\n---", checks=[]) == page.replace(
+    assert after_update(page, state="Done.") == page.replace("Nothing started.", "Done.")
+    assert after_update(page, state="### Now\n\nDone.\n\n---") == page.replace(
         "Nothing started.", "### Now\n\nDone.\n\n---")
 
 
@@ -249,15 +304,14 @@ def test_state_takes_no_heading_and_no_fold(state):
 
 @pytest.mark.parametrize("heading", ["# State", "## State", "### **State:**", "#### state ##", "State\n---", "\n\n## State"])
 def test_states_own_heading_is_dropped(heading):
-    assert with_update(markdown=STORY, state=f"{heading}\n\nDone.", checks=[]) == STORY.replace("Nothing started.", "Done.")
-    assert kept_user_text(markdown=f"{STORY}\nMine.\n", state=f"{heading}\nMine.", user_lines={"Mine."}) is None
+    assert after_update(STORY, state=f"{heading}\n\nDone.") == STORY.replace("Nothing started.", "Done.")
     assert "holds no text" in refusal(STORY, state=heading).hint
 
 
 def test_only_a_first_heading_that_reads_state_is_dropped():
     for state in ("Done.\n\n## State", "## State of the work\n\nDone.", "## State\n\n## State\n\nDone."):
         assert refusal(STORY, state=state).hint.startswith("State holds a level 1 or 2 heading")
-    assert "\nState\n\nDone.\n" in with_update(markdown=STORY, state="State\n\nDone.", checks=[])
+    assert "\nState\n\nDone.\n" in after_update(STORY, state="State\n\nDone.")
 
 
 @pytest.mark.parametrize("line", ["---", "===", "-"])
@@ -267,12 +321,12 @@ def test_text_right_above_a_line_of_dashes_is_refused_with_the_rule_named(line):
         f'invalid_argument: State holds a line of text right above "{line}", which Markdown reads as a level'
         f' {1 if line == "===" else 2} heading. Leave a blank line between them.')
     fixed = f"The tests pass.\n\n---\nReview is next."
-    assert with_update(markdown=STORY, state=fixed, checks=[]) == STORY.replace("Nothing started.", fixed)
+    assert after_update(STORY, state=fixed) == STORY.replace("Nothing started.", fixed)
 
 
 def test_state_may_quote_a_heading_in_a_fence():
     text = "The page starts with:\n\n```\n## Setup\n```"
-    assert with_update(markdown=STORY, state=text, checks=[]) == STORY.replace("Nothing started.", text)
+    assert after_update(STORY, state=text) == STORY.replace("Nothing started.", text)
 
 
 @pytest.mark.parametrize(("state", "stored"), [
@@ -280,9 +334,9 @@ def test_state_may_quote_a_heading_in_a_fence():
 ])
 def test_a_fence_or_a_comment_state_leaves_open_is_closed(state, stored):
     page = STORY + "\n## Links\n\nA link.\n"
-    updated = with_update(markdown=page, state=state, checks=[])
+    updated = after_update(page, state=state)
     assert updated == page.replace("Nothing started.", stored)
-    assert with_update(markdown=updated, state="Done.", checks=[]) == page.replace("Nothing started.", "Done.")
+    assert after_update(updated, state="Done.") == page.replace("Nothing started.", "Done.")
 
 
 #: A page whose State has a fold and two sections below it, which no text above them may take.
@@ -301,13 +355,13 @@ in_a_list = pytest.mark.parametrize("text", [
 
 @in_a_list
 def test_a_block_that_ends_with_its_list_item_saves_as_sent_and_hides_nothing_below(text):
-    updated = with_update(markdown=FULL_STORY, state=text, checks=[])
+    updated = after_update(FULL_STORY, state=text)
     assert updated == FULL_STORY.replace("Nothing started.", text)
-    assert with_update(markdown=updated, state="Done.", checks=[]) == FULL_STORY.replace("Nothing started.", "Done.")
+    assert after_update(updated, state="Done.") == FULL_STORY.replace("Nothing started.", "Done.")
 
     added = with_added_text(markdown=FULL_STORY, text=text)
     assert added == FULL_STORY.replace("## State", f"{text}\n\n## State")
-    assert with_update(markdown=added, state="Done.", checks=[]) == added.replace("Nothing started.", "Done.")
+    assert after_update(added, state="Done.") == added.replace("Nothing started.", "Done.")
 
 
 @pytest.mark.parametrize("text", ["<pre>\npytest", "Ran:\n\n<script>\nrun()", "<![CDATA[\nx"])
@@ -321,7 +375,7 @@ def test_a_block_that_no_line_of_coworks_closes_is_refused(text):
 
 def test_a_text_that_would_change_a_heading_outside_it_is_refused_and_names_it():
     # An HTML block runs to the next blank line, so one stands between State and what follows it.
-    assert with_update(markdown="## State\nOld.\n## Links\n", state="<div>\nDone.", checks=[]) == (
+    assert after_update("## State\nOld.\n## Links\n", state="<div>\nDone.") == (
         "## State\n<div>\nDone.\n\n## Links\n")
     # A list takes in an indented heading below it.
     refused = refusal("## State\n\nOld.\n\n  ## Links\n", state="- Done.")
@@ -341,7 +395,7 @@ def test_a_text_that_would_change_a_heading_outside_it_is_refused_and_names_it()
 def test_a_section_is_found_at_each_level_and_ends_at_the_next_heading_of_its_own_level(level):
     page = f"{level} Acceptance criteria\n\n- [ ] It retries.\n\n#### Later\n\n- [ ] It logs.\n\n{level} State\n\nOld.\n\n"
     page += f"#### Then\n\nMore of it.\n\n{level} Links\n\nA link.\n"
-    updated = with_update(markdown=page, state="Done.", checks=[check("It retries."), check("It logs.")])
+    updated = after_update(page, state="Done.", checks=[check("It retries."), check("It logs.")])
     assert updated == page.replace("[ ]", "[x]").replace("Old.\n\n#### Then\n\nMore of it.", "Done.")
     assert with_added_text(markdown=page, text="A line.") == page.replace(f"{level} State", f"A line.\n\n{level} State")
 
@@ -349,61 +403,81 @@ def test_a_section_is_found_at_each_level_and_ends_at_the_next_heading_of_its_ow
 def test_smaller_headings_are_part_of_their_section():
     page = ("## Acceptance criteria\n\n### Must\n\n- [ ] It retries.\n\n### Should\n\n- [ ] It logs.\n\n"
             "## State\n\n### Now\n\nOld.\n\n### Next\n\nMore of it.\n\n## Links\n")
-    updated = with_update(markdown=page, state="Done.", checks=[check("It logs.")])
+    updated = after_update(page, state="Done.", checks=[check("It logs.")])
     assert updated == page.replace("[ ] It logs", "[x] It logs").replace("### Now\n\nOld.\n\n### Next\n\nMore of it.", "Done.")
 
 
 def test_a_smaller_state_heading_ends_at_every_larger_one_and_takes_none():
-    page = "## Notes\n\n### State\n\nOld.\n\n## Links\n\nA link.\n"
-    assert with_update(markdown=page, state="Done.\n\n#### Next", checks=[]) == page.replace("Old.", "Done.\n\n#### Next")
+    page = "# Plan\n\n### State\n\nOld.\n\n## Links\n\nA link.\n"
+    assert after_update(page, state="Done.\n\n#### Next") == page.replace("Old.", "Done.\n\n#### Next")
     refused = refusal(page, state="Done.\n\n### Next")
     assert refused.hint == "State holds a level 1 to 3 heading. Send the section's text without one."
     assert "level 1 or 2 heading" in refusal(STORY, state="## Next").hint
     # A section below State stays, though State's own heading is larger.
     larger = "# State\n\nOld.\n\n## Links\n\nA link.\n"
-    assert with_update(markdown=larger, state="Done.", checks=[]) == larger.replace("Old.", "Done.")
+    assert after_update(larger, state="Done.") == larger.replace("Old.", "Done.")
+
+
+@pytest.mark.parametrize("above", ["## Design\n\n", "## Design\n\n### API\n\n", "Design\n---\n\n", "## Design\n\n# More\n\n"])
+def test_a_level_three_state_below_a_level_two_heading_is_a_part_of_that_section(above):
+    part = f"# Plan\n\n{above}### State\n\nIt keeps the cursor.\n"
+    assert state_lines(part) == []
+    # With no State section of its own, the page gets one at its end, and added text goes to the end too.
+    assert after_update(part, state="Done.") == f"{part}\n## State\n\nDone.\n"
+    assert with_added_text(markdown=part, text="A line.") == f"{part}\nA line."
     # A level 2 heading is the section, whatever a smaller one of that name above it holds.
-    both = "## Design\n\n### State\n\nIt keeps the cursor.\n\n## State\n\nOld.\n"
-    assert with_update(markdown=both, state="Done.", checks=[]) == both.replace("Old.", "Done.")
+    both = f"{part}\n## State\n\nOld.\n"
+    assert after_update(both, state="Done.") == both.replace("Old.", "Done.")
+    assert with_added_text(markdown=both, text="A line.") == both.replace("## State\n\nOld", "A line.\n\n## State\n\nOld")
 
 
 @pytest.mark.parametrize("opened", ["```sh\npytest -q", "~~~\nok", "<!-- later", "<pre>\nok", "Ran:\n\n```"])
 @pytest.mark.parametrize("below", ["## Links\n\nA link.\n", "# Links\n", "My links\n---\n", ">>> The plan\n\nSix steps.\n"])
 def test_a_block_that_the_pages_state_leaves_open_costs_nothing_below_it(opened, below):
     page = f"# Plan\n\n## State\n\n{opened}\n\n{below}"
-    assert with_update(markdown=page, state="Done.", checks=[]) == f"# Plan\n\n## State\n\nDone.\n\n{below}"
-    typed = users_state_lines([SIGNED, StoryVersion(markdown=page, by_user=True, signed=False)])
-    updated = with_update(markdown=page, state="Done.", checks=[], user_lines=typed)
-    assert updated.endswith(f"\n\n{below}")
-    assert with_update(markdown=updated, state="Shipped.", checks=[]) == f"# Plan\n\n## State\n\nShipped.\n\n{below}"
+    assert after_update(page, state="Done.") == f"# Plan\n\n## State\n\nDone.\n\n{below}"
+    # The user's own block stays, closed, and what stands below it still does under the next text.
+    for state in ("Done.", "Shipped."):
+        update = with_update(markdown=page, state=state, checks=[], agent=[] if state == "Done." else ["Done."])
+        assert update.markdown.startswith(f"# Plan\n\n## State\n\n{state}\n\n{opened}\n")
+        assert update.markdown.endswith(f"\n\n{below}") and update.markdown.count(opened) == 1
+        page = update.markdown
 
 
-def test_a_small_heading_ends_an_open_block_too():
-    page = "## State\n\n```sh\npytest -q\n\n### Links\n\n## More\n"
-    assert with_update(markdown=page, state="Done.", checks=[]) == "## State\n\nDone.\n\n### Links\n\n## More\n"
+def test_a_small_heading_ends_an_open_block_too_and_is_the_users_from_then_on():
+    page = "## State\n\n```sh\npytest -q\n\n  ### Links\n\n    A line.\n\n## More\n"
+    updated = "## State\n\nDone.\n\n  ### Links\n\n    A line.\n\n## More\n"
+    assert after_update(page, state="Done.") == updated
+    # With the block gone, the heading is a part of State. The same call again leaves it as it is.
+    assert with_update(markdown=updated, state="Done.", checks=[], agent=["Done."]).markdown == updated
+    assert with_update(markdown=updated, state="Shipped.", checks=[], agent=["Done."]).markdown == (
+        "## State\n\nShipped.\n\n### Links\n\n    A line.\n\n## More\n")
 
 
 def test_a_list_nested_deeper_than_the_parser_reads_costs_nothing_below_it():
     deep = "- " * 30 + "mine"
     page = f"## State\n\n{deep}\n\n## Links\n"
-    assert with_update(markdown=page, state="Done.", checks=[]) == "## State\n\nDone.\n\n## Links\n"
-    assert kept_user_text(markdown=page, state="Done.", user_lines={deep}) == deep
+    assert after_update(page, state="Done.") == "## State\n\nDone.\n\n## Links\n"
+    # The user's own list of that depth stays too, so the call is refused, and the user can move it.
+    with pytest.raises(StoryUpdateRefused) as refused:
+        with_update(markdown=page, state="Done.", checks=[], agent=[])
+    assert 'would change the heading "## Links"' in refused.value.hint
     assert refusal(page, state=deep).agent_text().startswith(LEFT_OPEN)
 
 
 def test_a_block_that_the_pages_state_leaves_open_ends_with_the_page_when_no_section_follows():
     page = "## State\n\n```sh\npytest -q\n\n#!/bin/sh\n"
-    assert with_update(markdown=page, state="Done.", checks=[]) == "## State\n\nDone.\n"
+    assert after_update(page, state="Done.") == "## State\n\nDone.\n"
 
 
 def test_a_checkbox_below_a_fence_in_a_list_is_found_and_one_in_the_fence_is_not():
     page = "## Acceptance criteria\n\n- ```\n  - [ ] An example\n  ```\n- [ ] The real one\n"
-    assert with_update(markdown=page, state=None, checks=[check("The real one")]) == page.replace("[ ] The", "[x] The")
+    assert after_update(page, checks=[check("The real one")]) == page.replace("[ ] The", "[x] The")
     assert str(refusal(page, checks=[check("An example")])) == "criterion_not_found"
 
 
 def test_state_drops_hidden_characters_and_refuses_text_that_holds_nothing_else():
-    assert "\nDone.\n" in with_update(markdown=STORY, state="Do\u202ene.\x07", checks=[])
+    assert "\nDone.\n" in after_update(STORY, state="Do\u202ene.\x07")
     assert "holds no text" in refusal(STORY, state=" \n\u200e\n").hint
 
 
@@ -416,9 +490,9 @@ def test_state_drops_hidden_characters_and_refuses_text_that_holds_nothing_else(
 ])
 def test_a_plan_with_no_state_section_gets_one_at_its_end(page, joined):
     newline = "\r\n" if "\r\n" in page else "\n"
-    updated = with_update(markdown=page, state="Line one.\nLine two.", checks=[])
+    updated = after_update(page, state="Line one.\nLine two.")
     assert updated == f"{joined}## State\n\nLine one.\nLine two.\n".replace("\r\n", "\n").replace("\n", newline)
-    assert with_update(markdown=updated, state="Line one.\nLine two.", checks=[]) == updated
+    assert after_update(updated, state="Line one.\nLine two.") == updated
 
 
 @pytest.mark.parametrize(("page", "updated"), [
@@ -430,17 +504,17 @@ def test_a_plan_with_no_state_section_gets_one_at_its_end(page, joined):
     ("```\n## State\n```\n\n## State\n\nOld.\n", "```\n## State\n```\n\n## State\n\nDone.\n"),
 ])
 def test_an_empty_or_restyled_state_section_is_found(page, updated):
-    assert with_update(markdown=page, state="Done.", checks=[]) == updated
+    assert after_update(page, state="Done.") == updated
 
 
 @pytest.mark.parametrize("heading", ["## State:", "## **State:** ##", "## State :", "State:\n---"])
 def test_a_heading_typed_with_a_colon_is_the_section_it_names(heading):
     page = STORY.replace("## State", heading).replace("## Acceptance criteria", "## Acceptance criteria:")
-    updated = with_update(markdown=page, state="Done.", checks=[check("It retries three times.")])
+    updated = after_update(page, state="Done.", checks=[check("It retries three times.")])
     assert updated == page.replace("Nothing started.", "Done.").replace("- [ ] It retries", "- [x] It retries", 1)
     assert with_added_text(markdown=page, text="A line.") == page.replace(heading, f"A line.\n\n{heading}")
     # Only one colon is dropped, so another name stays another name.
-    assert with_update(markdown="## State::\n\nOld.\n", state="Done.", checks=[]).endswith("\n\n## State\n\nDone.\n")
+    assert after_update("## State::\n\nOld.\n", state="Done.").endswith("\n\n## State\n\nDone.\n")
 
 
 def test_a_page_with_only_a_request_has_no_checkbox_to_tick():
@@ -456,7 +530,7 @@ def test_text_the_user_changed_is_kept_and_named_in_the_refusal():
             .replace("## How to test", "My own note.\n\n## How to test").replace("\n", "\r\n"))
     refused = refusal(page, checks=[check("It retries three times.")])
     assert '"It retries five times."' in refused.hint
-    updated = with_update(markdown=page, state="One.\n\nTwo.", checks=[check("It retries five")])
+    updated = after_update(page, state="One.\n\nTwo.", checks=[check("It retries five")])
     assert updated == page.replace("* [ ] It retries five", "* [x] It retries five").replace(
         "Nothing started.", "One.\r\n\r\nTwo.")
 
@@ -492,7 +566,7 @@ CRITERIA = "# Plan\n\n## Acceptance criteria\n\n- [ ] It retries.\n- [x] It logs
 def test_an_added_criterion_goes_at_the_end_of_the_criteria_where_it_can_be_checked(text):
     added = with_added_text(markdown=CRITERIA, text=text)
     assert added == CRITERIA.replace("It logs.\n", "It logs.\n- [ ] It works offline.\n")
-    assert with_update(markdown=added, state=None, checks=[check("It works offline.")]) == added.replace(
+    assert after_update(added, checks=[check("It works offline.")]) == added.replace(
         "[ ] It works", "[x] It works")
 
 
@@ -529,6 +603,6 @@ def test_added_criteria_go_before_state_on_a_page_that_has_none():
 
 def test_the_checkboxes_of_every_acceptance_criteria_section_are_read():
     page = CRITERIA + "\n### Acceptance criteria\n\n- [ ] It works offline.\n\n## Acceptance criteria\n\n### Acceptance criteria\n\n- [ ] It is fast.\n"
-    updated = with_update(markdown=page, state=None, checks=[check("It works offline."), check("It is fast."), check("It retries.")])
+    updated = after_update(page, checks=[check("It works offline."), check("It is fast."), check("It retries.")])
     assert updated == page.replace("[ ]", "[x]")
     assert refusal(page, checks=[check("It sings.")]).hint.count('"It is fast."') == 1

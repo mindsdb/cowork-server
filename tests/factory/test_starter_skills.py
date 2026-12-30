@@ -467,7 +467,7 @@ def test_start_work_drafts_the_whole_ticket_within_its_bound():
 def test_a_draft_in_the_ticket_shape_takes_the_user_storys_update():
     draft = "\n\n".join(f"## {name}\n\n- [ ] It retries." if name == "Acceptance criteria" else f"## {name}"
                         for name in TICKET_SECTIONS) + "\n"
-    updated = with_update(markdown=draft, state="Built.", checks=[AcceptanceCheck(criterion="It retries.", met=True)])
+    updated = with_update(markdown=draft, state="Built.", checks=[AcceptanceCheck(criterion="It retries.", met=True)], agent=[]).markdown
     assert updated == draft.replace("- [ ]", "- [x]") + "\nBuilt.\n"
 
 

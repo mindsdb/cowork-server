@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlmodel import select
 
-from cowork.factory import library, mcp_tools, user_story_text
+from cowork.factory import library, mcp_tools
 from cowork.factory.anton_bridge import agent_scope, agent_tools
 from cowork.factory.ask_answers import LinearTicketAnswer
 from cowork.factory.ask_broker import settle_in_transaction
@@ -357,23 +357,18 @@ async def test_a_restored_version_brings_back_the_users_text_and_no_agents_line(
     window_save(scope, item, base=3, markdown=f"{note_text(factory_home, item.notes_page_id)}\n{NOTE}\n")
     await mcp.library_call(client, builder, TOOL, state="In review.")
 
-    def restore(version, *, base):
-        library.restore_page_version(db_uri=scope.db_uri, owner_user_id=scope.user_id, page_id=item.notes_page_id,
-                                     version=version, base_version=base, restore_id=str(uuid4()))
-
     # The signed plan's own State and Build's first one are both text that agents wrote.
-    restore(2, base=5)
+    restore(scope, item, 2, base=5)
     assert await mcp.library_call(client, builder, TOOL, state="Shipped.") == saved_as(7)
-    restore(3, base=7)
+    restore(scope, item, 3, base=7)
     assert await mcp.library_call(client, builder, TOOL, state="Shipped.") == saved_as(9)
     assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", "Shipped.")
-    restore(4, base=9)
+    restore(scope, item, 4, base=9)
     assert await mcp.library_call(client, builder, TOOL, state="Shipped.") == saved_as(11, kept=NOTE)
     assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", f"Shipped.\n\n{NOTE}")
 
 
-async def test_a_long_history_is_read_at_the_versions_that_count(signed_story, factory_home, monkeypatch):
-    """The user's saves one after another count as the last of them, so 200 of them cost one read of the page."""
+async def test_a_long_history_costs_one_read_of_an_older_version(signed_story, factory_home, monkeypatch):
     item, scope, _, client = await signed_story()
     builder = started(scope, "builder")
     await mcp.library_call(client, builder, TOOL, state="Built.")
@@ -381,11 +376,167 @@ async def test_a_long_history_is_read_at_the_versions_that_count(signed_story, f
     for number in range(200):
         window_save(scope, item, base=3 + number, markdown=f"{built}\nMy note {number}.\n")
     read = []
-    monkeypatch.setattr(user_story_text, "_state_lines",
-                        lambda markdown, lines=user_story_text._state_lines: read.append(markdown) or lines(markdown))
+    text = mcp_tools.page_version_markdown_in_transaction
+    monkeypatch.setattr(mcp_tools, "page_version_markdown_in_transaction",
+                        lambda **page: read.append(page["version"]) or text(**page))
     assert await mcp.library_call(client, builder, TOOL, state="Shipped.") == saved_as(204, kept="My note 199.")
-    assert len(read) == 4 and note_text(factory_home, item.notes_page_id) == PLAN.replace(
+    assert read == [3] and note_text(factory_home, item.notes_page_id) == PLAN.replace(
         "Nothing started.", "Shipped.\n\nMy note 199.")
+
+
+def restore(scope, item, version, *, base):
+    library.restore_page_version(db_uri=scope.db_uri, owner_user_id=scope.user_id, page_id=item.notes_page_id,
+                                 version=version, base_version=base, restore_id=str(uuid4()))
+
+
+async def test_a_restore_of_a_restore_still_tells_whose_text_it_brings_back(signed_story, factory_home):
+    item, scope, _, client = await signed_story()
+    builder = started(scope, "builder")
+    await mcp.library_call(client, builder, TOOL, state="Built.")
+    window_save(scope, item, base=3, markdown=f"{note_text(factory_home, item.notes_page_id)}\n{NOTE}\n")
+    await mcp.library_call(client, builder, TOOL, state="In review.")
+    # Version 6 holds version 4's text, version 7 the signed plan's, and version 8 version 6's.
+    for version, base in ((4, 5), (2, 6), (6, 7)):
+        restore(scope, item, version, base=base)
+    assert await mcp.library_call(client, builder, TOOL, state="Shipped.") == saved_as(9, kept=NOTE)
+    assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", f"Shipped.\n\n{NOTE}")
+
+
+async def test_a_save_from_a_window_opened_before_the_last_update_brings_back_no_agents_text(signed_story, factory_home):
+    """The window saves on the version it opened, so its text holds the State of that version."""
+    item, scope, _, client = await signed_story()
+    builder = started(scope, "builder")
+    await mcp.library_call(client, builder, TOOL, state="Built.")
+    opened = note_text(factory_home, item.notes_page_id)
+    await mcp.library_call(client, builder, TOOL, state="In review.")
+    window_save(scope, item, base=3, markdown=f"{opened}\n{NOTE}\n\nIn review.\n")
+    kept = f"{NOTE}\n\nIn review."
+    assert await mcp.library_call(client, builder, TOOL, state="Merged.") == saved_as(6, kept=kept)
+    assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", f"Merged.\n\n{kept}")
+
+
+async def test_a_second_signed_plan_makes_its_whole_state_the_agents(
+    caller, api, factory_home, factory_work_item_project,  # noqa: F811
+):
+    item, scope, _, plan, client = running(caller, factory_work_item_project)
+    revised = PLAN.replace("three times", "five times").replace("Nothing started.", f"Nothing started.\n\n{NOTE}")
+    async with api as web:
+        await sign_off(web, client, plan, scope, draft=PLAN)
+        window_save(scope, item, base=2, markdown=f"{PLAN}\n{NOTE}\n")
+        await sign_off(web, client, plan, scope, draft=revised)
+    window_save(scope, item, base=4, markdown=f"{revised}\nAnd a second note.\n")
+    builder = started(scope, "builder")
+    assert await mcp.library_call(client, builder, TOOL, state="Built.") == saved_as(6, kept="And a second note.")
+    assert note_text(factory_home, item.notes_page_id) == revised.replace(
+        f"Nothing started.\n\n{NOTE}", "Built.\n\nAnd a second note.")
+
+
+async def test_only_the_versions_in_which_an_agent_wrote_state_count_its_lines(signed_story, factory_home):
+    item, scope, _, client = await signed_story()
+    builder, coordinator = started(scope, "builder"), coordinator_of(scope)
+    await mcp.library_call(client, builder, TOOL, state="Built.\n\n```sh\npytest -q")
+    await mcp.library_call(client, builder, TOOL, checks=[{"criterion": "It shows the error.", "met": True}])
+    await mcp.library_call(client, coordinator, "work_item_note_append", work_item_id=item.id, markdown=NOTE)
+    window_save(scope, item, base=5, markdown=f"{note_text(factory_home, item.notes_page_id)}\nMine.\n")
+    outside_edit(factory_home, item, f"{note_text(factory_home, item.notes_page_id)}\nMine too.\n")
+    # The code block that State left open got a last line, and the update that keeps the user's text counts its own alone.
+    await mcp.library_call(client, builder, TOOL, state="Shipped.")
+    restore(scope, item, 2, base=8)
+    assert factory_home.rows(sql="SELECT version, agent_state_lines FROM page_versions WHERE page_id = ? ORDER BY version",
+                             parameters=(item.notes_page_id,)) == [
+        (1, None), (2, 1), (3, 5), (4, None), (5, None), (6, None), (7, None), (8, 1), (9, None)]
+
+
+#: A plan as the start-work skill asks for it, with State last and empty.
+EMPTY_STATE = PLAN.replace("## State\n\nNothing started.\n", "## Links\n\n- https://example.com/design\n\n## State\n")
+OFFLINE = "### Acceptance criteria\n\n- [ ] It works offline."
+MET = [{"criterion": "It works offline.", "met": True}]
+
+
+@pytest.mark.parametrize("typed", [
+    "Run this first:\n\n```npm run migrate```", "```npm run migrate``` and then restart the worker.", "1. ```make a```",
+    "> ```x```", "---\n\nMine.", "Keep the old command. ", "Keep the old command.  ", "| a | b |\n| --- | --- |\n| 1 | 2 |",
+    "```json\n{\n  \"retries\": 5\n}\n```",
+], ids=["inline code", "inline code and words", "inline code in an item", "inline code in a quote", "a line of dashes",
+        "a space at the end", "two spaces at the end", "a table", "a code block"])
+async def test_every_line_the_user_types_under_state_stays_as_typed(signed_story, factory_home, typed):
+    """Build's own code block ends with the same lines as the user's, and the same call again makes no version."""
+    item, scope, _, client = await signed_story(draft=EMPTY_STATE)
+    builder = started(scope, "builder")
+    window_save(scope, item, base=2, markdown=f"{EMPTY_STATE}\n{typed}\n")
+    for version, state in enumerate(("Queued:\n\n```json\n{\n  \"state\": \"queued\"\n}\n```", "Sent:\n\n```json\n{\n  \"state\": \"sent\"\n}\n```",
+                                     "Merged."), start=4):
+        for _ in range(2):
+            assert await mcp.library_call(client, builder, TOOL, state=state) == saved_as(version, kept=typed)
+            assert note_text(factory_home, item.notes_page_id) == f"{EMPTY_STATE}\n{state}\n\n{typed}\n"
+
+
+@pytest.mark.parametrize("by", ["user", "coordinator"])
+@pytest.mark.parametrize("calls", [1, 2])
+async def test_a_criterion_under_state_stays_when_an_agent_checks_it(signed_story, factory_home, by, calls):
+    item, scope, _, client = await signed_story(draft=EMPTY_STATE.replace("## Acceptance criteria\n", "## Checks\n"))
+    head = note_text(factory_home, item.notes_page_id)
+    builder = started(scope, "builder")
+    if by == "user":
+        window_save(scope, item, base=2, markdown=f"{head}\n{OFFLINE}\n")
+    else:
+        window_save(scope, item, base=2, markdown=f"{head}\n### Acceptance criteria\n")
+        assert await mcp.library_call(client, coordinator_of(scope), "work_item_note_append", work_item_id=item.id,
+                                      markdown="- [ ] It works offline.") == {"version": 4}
+    checked = OFFLINE.replace("[ ]", "[x]")
+    first = 4 if by == "user" else 5
+    if calls == 1:
+        assert await mcp.library_call(client, builder, TOOL, state="Built.", checks=MET) == saved_as(first, kept=checked)
+    else:
+        assert await mcp.library_call(client, builder, TOOL, checks=MET) == saved_as(first, kept=checked)
+        assert await mcp.library_call(client, builder, TOOL, state="Built.") == saved_as(first + 1, kept=checked)
+    assert note_text(factory_home, item.notes_page_id) == f"{head}\nBuilt.\n\n{checked}\n"
+
+
+async def test_the_users_section_below_an_open_code_block_stays_under_every_state(signed_story, factory_home):
+    item, scope, _, client = await signed_story(draft=EMPTY_STATE)
+    builder = started(scope, "builder")
+    opened, below = "I see this error:\n\n```\nTimeoutError: sync", "### My notes\n\nKeep the old command."
+    window_save(scope, item, base=2, markdown=f"{EMPTY_STATE}\n{opened}\n\n{below}\n")
+    # The first update closes the block, so the user's section is under State from then on.
+    for version, state, kept in ((4, "Built.", f"{opened}\n```"), (5, "In review.", f"{opened}\n```\n\n{below}"),
+                                 (6, "Merged.", f"{opened}\n```\n\n{below}")):
+        assert await mcp.library_call(client, builder, TOOL, state=state) == saved_as(version, kept=kept)
+        assert note_text(factory_home, item.notes_page_id) == f"{EMPTY_STATE}\n{state}\n\n{opened}\n```\n\n{below}\n"
+
+
+async def test_an_autosave_in_a_half_typed_block_costs_no_text(signed_story, factory_home):
+    item, scope, _, client = await signed_story(draft=EMPTY_STATE)
+    builder = started(scope, "builder")
+    typed = "The log:\n\n{}\n### My notes\n\nKeep the old command."
+    window_save(scope, item, base=2, markdown=f"{EMPTY_STATE}\n{typed.format('```\nTimeoutError')}\n")
+    await mcp.library_call(client, builder, TOOL, state="Built.")
+    closed = typed.format("```\nTimeoutError: sync\n```\n")
+    window_save(scope, item, base=3, markdown=f"{EMPTY_STATE}\n{closed}\n")
+    for version, state in ((6, "Tests pass."), (7, "Merged.")):
+        assert await mcp.library_call(client, builder, TOOL, state=state) == saved_as(version, kept=closed)
+        assert note_text(factory_home, item.notes_page_id) == f"{EMPTY_STATE}\n{state}\n\n{closed}\n"
+
+
+async def test_the_users_pick_that_repeats_the_agents_line_stays(signed_story, factory_home):
+    item, scope, _, client = await signed_story(draft=EMPTY_STATE)
+    builder = started(scope, "builder")
+    await mcp.library_call(client, builder, TOOL, state="Should the hourly run stop? Pick one:\n\n- Stop it\n- Keep it")
+    window_save(scope, item, base=3, markdown=f"{note_text(factory_home, item.notes_page_id)}\nMy pick:\n\n- Keep it\n")
+    pick = "My pick:\n\n- Keep it"
+    # The second State repeats the user's own line, which stays the user's.
+    for version, state in ((5, "Working on it."), (6, "Done:\n\n- Keep it"), (7, "Merged.")):
+        assert await mcp.library_call(client, builder, TOOL, state=state) == saved_as(version, kept=pick)
+        assert note_text(factory_home, item.notes_page_id) == f"{EMPTY_STATE}\n{state}\n\n{pick}\n"
+
+
+async def test_the_users_indented_code_never_joins_the_agents_list(signed_story, factory_home):
+    item, scope, _, client = await signed_story(draft=EMPTY_STATE)
+    builder = started(scope, "builder")
+    window_save(scope, item, base=2, markdown=f"{EMPTY_STATE}\n    make sync\n")
+    for version, state in ((4, "Built:\n\n- the retry\n- the message"), (5, "Merged.")):
+        assert await mcp.library_call(client, builder, TOOL, state=state) == saved_as(version, kept="```\nmake sync\n```")
+        assert note_text(factory_home, item.notes_page_id) == f"{EMPTY_STATE}\n{state}\n\n```\nmake sync\n```\n"
 
 
 async def test_kept_text_that_someone_else_may_have_written_is_marked_as_reference_data(
@@ -401,8 +552,8 @@ async def test_kept_text_that_someone_else_may_have_written_is_marked_as_referen
     assert await mcp.library_call(client, builder, TOOL, state="Built.") == {
         **mcp_tools.UNTRUSTED_REFERENCE, **saved_as(4, kept=NOTE)}
     # The user's own save takes the text as theirs.
-    window_save(scope, item, base=4, markdown=f"{PLAN}\n{NOTE} Yes.\n")
-    assert await mcp.library_call(client, builder, TOOL, state="Built.") == saved_as(6, kept=f"{NOTE} Yes.")
+    window_save(scope, item, base=4, markdown=f"{PLAN.replace('Nothing started.', 'Built.')}\n{NOTE} Yes.\n")
+    assert await mcp.library_call(client, builder, TOOL, state="Merged.") == saved_as(6, kept=f"{NOTE} Yes.")
 
 
 async def test_a_signed_plan_with_no_state_section_gets_one_at_its_end(signed_story, factory_home):

@@ -3,25 +3,33 @@
 Nothing here writes. ``library`` saves the page's versions, and the sign-off, the ticket card, ``work_item_get`` and
 the snapshot all find the signed version with ``signed_story_versions``."""
 
-from collections.abc import Collection, Iterator
+from collections.abc import Collection
 from datetime import datetime
 from typing import NamedTuple
 
 from sqlalchemy import ColumnElement, and_, func, or_
 from sqlmodel import Session, col, select
 
-from cowork.factory.models import AskRow, FactoryWorkItemRow, PageBlobRow, PageVersionRow
+from cowork.factory.models import AskRow, FactoryWorkItemRow, PageVersionRow
 from cowork.factory.work_item_contracts import WorkItem
 
 
-class StoryVersion(NamedTuple):
-    """One version of a User story, and whose text it brought."""
+class StoryUpdate(NamedTuple):
+    """A User story as an agent changes it."""
 
     markdown: str
-    #: Whether the user saved it, or an edit of the page's file made it, and no agent or Cowork.
-    by_user: bool
-    #: Whether it holds the plan the user signed off last.
-    signed: bool
+    #: How many lines of its State section, from its first line of text on, are the agent's own
+    #: (``PageVersionRow.agent_state_lines``), or None when the change writes no State.
+    agent_state_lines: int | None = None
+    #: The user's own text under State, which stays there, or None when there is none.
+    kept_user_text: str | None = None
+
+
+class AgentStateVersion(NamedTuple):
+    """The version that holds the State text an agent wrote last, and how many of its lines are the agent's."""
+
+    version: int
+    lines: int
 
 
 def plan_signed_off() -> ColumnElement[bool]:
@@ -102,19 +110,17 @@ def newest_version_since(*, session: Session, page_id: str, at: datetime | None,
     return session.exec(query if at is None else query.where(PageVersionRow.created_at > at)).one()
 
 
-def versions_by_writer(*, session: Session, work_item_id: str, page_id: str) -> Iterator[StoryVersion]:
-    """The versions of the work item's User story that show who wrote which line, from the first. Of the user's
-    versions one after another only the last does, so a long run of their saves costs one read."""
-    signed = signed_story_version(session=session, work_item_id=work_item_id)
-    by_user = {version: actor["kind"] in ("user", "external") for version, actor in session.exec(
-        select(PageVersionRow.version, PageVersionRow.actor).where(PageVersionRow.page_id == page_id)
-    )}
-    counted = [version for version, users in by_user.items() if not users or not by_user.get(version + 1, False)]
-    for version, body in session.exec(
-        select(PageVersionRow.version, PageBlobRow.body).join(PageBlobRow, col(PageBlobRow.sha256) == PageVersionRow.sha256)
-        .where(PageVersionRow.page_id == page_id, col(PageVersionRow.version).in_(counted))
-        .order_by(col(PageVersionRow.version))
-    ):
-        yield StoryVersion(
-            markdown=body.decode("utf-8", errors="replace"), by_user=by_user[version], signed=version == signed,
-        )
+def agent_state_version(*, session: Session, page_id: str) -> AgentStateVersion | None:
+    """The version that shows which lines under State in the User story's newest version are an agent's, or None when no
+    agent wrote any there. It is the newest one with ``agent_state_lines`` that the newest version's text comes from: a
+    restore holds the text of the version it restored, and any other version that of the one it was saved on, which is
+    older than the one before it when the window opened the page before that one landed."""
+    versions = {row.version: row for row in session.exec(select(
+        PageVersionRow.version, PageVersionRow.agent_state_lines, PageVersionRow.restored_from, PageVersionRow.base_version,
+    ).where(PageVersionRow.page_id == page_id))}
+    at = max(versions, default=0)
+    while (row := versions.pop(at, None)) is not None:
+        if row.agent_state_lines is not None:
+            return AgentStateVersion(version=row.version, lines=row.agent_state_lines)
+        at = row.restored_from or row.base_version or row.version - 1
+    return None

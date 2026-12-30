@@ -53,6 +53,7 @@ from cowork.factory.library import (
     library_roots,
     linked_image_files,
     outside_edit_in_own_folder,
+    page_version_markdown_in_transaction,
     publish_pending_page,
     write_page,
     write_resume_card,
@@ -110,9 +111,9 @@ from cowork.factory.tray import (
     send_key,
 )
 from cowork.factory.tray_message import tray_text
-from cowork.factory.user_story import versions_by_writer
+from cowork.factory.user_story import StoryUpdate, agent_state_version
 from cowork.factory.user_story_text import (
-    AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_added_text, with_update,
+    AcceptanceCheck, StoryUpdateRefused, state_lines, with_added_text, with_update,
 )
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, ORIGIN_URL_MAX_CHARS, SUGGESTION_NOTES_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth,
@@ -1066,7 +1067,7 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
         try:
             appended = change_user_story(
                 session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
-                page_id=item.notes_page_id, change=lambda head: with_added_text(markdown=head, text=args.markdown),
+                page_id=item.notes_page_id, change=lambda head: StoryUpdate(with_added_text(markdown=head, text=args.markdown)),
                 session_id=caller.session_id, harness=scope.harness,
             )
         except StoryUpdateRefused as refusal:
@@ -1104,15 +1105,17 @@ def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryU
             )
         kept: str | None = None
 
-        def change(head: str) -> str:
+        def change(head: str) -> StoryUpdate:
             nonlocal kept
             assert item.notes_page_id is not None
-            typed = users_state_lines(versions_by_writer(
-                session=session, work_item_id=item.id, page_id=item.notes_page_id,
-            ))
-            updated = with_update(markdown=head, state=args.state, checks=args.checks, user_lines=typed)
-            kept = kept_user_text(markdown=head, state=args.state, user_lines=typed)
-            return updated
+            wrote = agent_state_version(session=session, page_id=item.notes_page_id)
+            text = None if wrote is None else page_version_markdown_in_transaction(
+                session=session, page_id=item.notes_page_id, version=wrote.version,
+            )
+            agent = [] if wrote is None or text is None else state_lines(text)[:wrote.lines]
+            update = with_update(markdown=head, state=args.state, checks=args.checks, agent=agent)
+            kept = update.kept_user_text
+            return update
 
         try:
             saved = change_user_story(

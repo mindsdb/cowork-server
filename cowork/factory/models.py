@@ -1771,6 +1771,11 @@ class PageVersionRow(FactoryModel, table=True):
     #: with one holds the person's own word on its text
     #: (``outside_edit_in_own_folder``).
     save_id: str | None = None
+    #: How many lines of a User story's State section are the agent's own in this version, counted from the section's
+    #: first line of text (``cowork.factory.user_story_text.state_lines``). Set only on a version in which an agent
+    #: wrote State: an update of State, and a signed plan, whose whole State it counts. The lines below them, and each
+    #: line a version without it adds, are the user's (``cowork.factory.user_story.agent_state_version``).
+    agent_state_lines: int | None = None
 
 
 #: The FTS5 table that holds the words of each page ``LibraryPageTextRow``
