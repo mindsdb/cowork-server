@@ -171,7 +171,7 @@ class _Session:
     async def _edit(self, sub: Subscription, message: dict[str, Any]) -> DocError | None:
         """Save an edit; the subscription shows it. Or why it is refused."""
         if not sub.claims.can_edit:
-            return DocError("forbidden", "only the doc's owner can edit it.")
+            return DocError("forbidden", "only the doc's owner and editors can edit it.")
         try:
             given = _Ops.model_validate(message)
         except ValidationError:
