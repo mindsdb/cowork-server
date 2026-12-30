@@ -52,8 +52,11 @@ ROUTE_QUESTION: dict[str, Any] = {
         "and can run a web search; it cannot use the user's data, files, accounts "
         "or code. A line '[ran tool: X]' means the agent did work with tool X; "
         "'[tool output omitted]' means that output is NOT visible to the fast "
-        "responder. Choose answer_directly when the fast responder can write a good "
-        "reply; otherwise choose needs_agent."
+        "responder. 'context', when present, names the user's connected connectors, "
+        "the files in their project and the start of the project's instructions; the "
+        "fast responder cannot open any of them, and they matter only when the latest "
+        "message is about them. Choose answer_directly when the fast responder can "
+        "write a good reply; otherwise choose needs_agent."
     ),
     "criteria": {
         "answer_directly": (
@@ -314,9 +317,13 @@ def _elapsed_ms(started: float) -> int:
     return round((time.monotonic() - started) * 1000)
 
 
-def route_state(messages: list[dict]) -> dict:
-    """The gate's text history as Jev state, the latest message apart."""
-    return {"latest_user_message": messages[-1]["content"], "earlier_conversation": messages[:-1]}
+def route_state(messages: list[dict], context: str = "") -> dict:
+    """The gate's text history as Jev state, the latest message apart, and
+    the turn's context note (`response_routing.context_note`) when it has one."""
+    state = {"latest_user_message": messages[-1]["content"], "earlier_conversation": messages[:-1]}
+    if context:
+        state["context"] = context
+    return state
 
 
 def _trace_headers() -> dict[str, str]:
@@ -555,14 +562,16 @@ async def decide(
     model: str,
     timeout_seconds: float,
     min_p_direct: float,
+    context: str = "",
 ) -> JevRoute:
     """One `/v1/decisions` call: direct when Jev gives a direct answer at
     least `min_p_direct`, and whether the reply needs a web search. Never
-    raises.
+    raises. `context` is the turn's context note, in the state beside the
+    conversation.
     """
     payload = {
         "model": model,
-        "state": route_state(messages),
+        "state": route_state(messages, context),
         "questions": {"route": ROUTE_QUESTION, "search": SEARCH_QUESTION},
     }
     started = time.monotonic()

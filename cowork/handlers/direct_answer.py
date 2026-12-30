@@ -15,6 +15,13 @@ an approval card or names another AI product shows it there. Before the
 opening is released, a tool call, a failure, a timeout, an empty or cut-off
 reply, or a rejected opening delegates, so a broken fast path only costs time.
 After it, the answer streams, and a failure ends the turn like any other.
+
+With search results the turn already has (`fast_search`, ENG-6076), the answer
+is grounded: the results are numbered sources in its system prompt, cited as
+[n], and the model's own web search is off, so no tool round runs before its
+first word. Its opening hold is shorter (`_GROUNDED_HOLD_CHARS`): with no tool
+round the hold is most of what stands between the model's first token and the
+screen.
 """
 from __future__ import annotations
 
@@ -27,6 +34,7 @@ from dataclasses import dataclass
 from cowork.build_info import surface
 from cowork.common.ui_locale import reply_language_line
 from cowork.deployment_identity import identity_for_turn
+from cowork.handlers.fast_search import PROVENANCE_NOTE, UNTRUSTED_NOTE, WebSearch, prompt_sources
 from cowork.handlers.response_routing import (
     ANSWER_HISTORY_MESSAGES,
     ANSWER_MESSAGE_CHARS,
@@ -47,6 +55,10 @@ logger = logging.getLogger(__name__)
 _MAX_TOKENS = 16_384
 # The answer's opening held back and checked before anything is shown.
 _HOLD_CHARS = 300
+# The same hold on a grounded answer (with search results) that is the
+# conversation's first. Kept only while the rejection rate on grounded answers
+# does not rise.
+_GROUNDED_HOLD_CHARS = 150
 # The opening extends to the next word boundary, so a name split across the
 # hold point ("Cla" | "ude") is checked whole. Capped, for scripts written
 # without spaces.
@@ -98,8 +110,24 @@ _WEB_OFF = (
 )
 
 
-def system_prompt(*, model: str, web_search: bool = True, ui_locale: str | None = None) -> str:
-    """The direct answer's system prompt: role, runtime identity, product facts."""
+_WEB_SOURCES = "the web sources listed at the end of these instructions"
+
+_SOURCES_SECTION = """WEB SOURCES (a web search made just now for the latest user message). {provenance} {untrusted}
+{sources}
+
+Write the reply from these sources where they answer it. You must cite every fact
+you take from a source with its number in square brackets right after it, like
+[1] or [2][3]: an answer that uses the sources without citing them is wrong. Cite
+only these numbers, and never list the sources at the end. When the sources don't
+answer the question, answer from general knowledge if it is stable, or call the
+delegate tool when it needs current facts they don't give."""
+
+
+def system_prompt(
+    *, model: str, web_search: bool = True, ui_locale: str | None = None, sources: str | None = None,
+) -> str:
+    """The direct answer's system prompt: role, runtime identity, product
+    facts, and on a grounded answer the numbered `sources`."""
     from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE, product_lines, serving_model_lines
 
     identity = identity_for_turn()
@@ -112,13 +140,16 @@ def system_prompt(*, model: str, web_search: bool = True, ui_locale: str | None 
     facts = product_facts()
     if identity is not None:
         facts = DEPLOYMENT_PRODUCT_SKILL_PREFACE + "\n" + facts
+    web = _WEB_SOURCES if sources else _WEB_ON if web_search else _WEB_OFF
     sections = [
-        _SYSTEM_PROMPT.format(web=_WEB_ON if web_search else _WEB_OFF),
+        _SYSTEM_PROMPT.format(web=web),
         "RUNTIME IDENTITY:\n" + "\n".join(serving_model_lines(requested=model, served=None)),
         "PRODUCT (what you are, not what model is serving you):\n" + product,
         "PRODUCT FACTS (answer questions about the product from these, never from "
         "general knowledge or a web search):\n" + facts,
     ]
+    if sources:
+        sections.append(_SOURCES_SECTION.format(sources=sources, provenance=PROVENANCE_NOTE, untrusted=UNTRUSTED_NOTE))
     # The app's language (ENG-4149), last so the sections above stay one prefix.
     line = reply_language_line(ui_locale)
     if line:
@@ -229,12 +260,12 @@ def allowed_products(*, model: str, history: list[dict]) -> frozenset[str]:
     return frozenset(allowed)
 
 
-def _opening_ends(text: str) -> bool:
+def _opening_ends(text: str, hold: int = _HOLD_CHARS) -> bool:
     """Whether the held text is a whole opening: past the hold point, and
     either at a word boundary after it or at the cap."""
-    if len(text.strip()) < _HOLD_CHARS:
+    if len(text.strip()) < hold:
         return False
-    return len(text) >= _HOLD_MAX_CHARS or _BOUNDARY.search(text, _HOLD_CHARS) is not None
+    return len(text) >= _HOLD_MAX_CHARS or _BOUNDARY.search(text, hold) is not None
 
 
 def first_event_seconds(*, needs_search: bool) -> float:
@@ -258,16 +289,19 @@ def _search_dropped(event) -> bool:
 
 async def start_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
-    ui_locale: str | None = None, search_dropped: bool = False,
+    ui_locale: str | None = None, sources: WebSearch | None = None, search_dropped: bool = False,
 ) -> DirectAnswer | None:
     """Start the direct answer: a `DirectAnswer` once it begins with text, or
     None to delegate. Never raises, except the caller's cancel, which closes
     the model call first.
 
-    Web search stays available either way; `needs_search` (Jev's expectation)
-    sets how long the answer may take to start, and what a gateway that drops
-    the search does: delegate when one was expected, else ask again without it
-    (`search_dropped`)."""
+    Without `sources`, web search stays available either way; `needs_search`
+    (Jev's expectation) sets how long the answer may take to start, and what a
+    gateway that drops the search does: delegate when one was expected, else
+    ask again without it (`search_dropped`). With `sources` the answer is
+    grounded: they are in its prompt, its native web tools are off, it starts
+    as fast as a no-search answer must, and, as a conversation's first answer,
+    its opening hold is `_GROUNDED_HOLD_CHARS`."""
     from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
 
     from anton.core.llm.provider import StreamReasoningDelta
@@ -284,11 +318,21 @@ async def start_answer(
         web_tools &= binding.web_tools
     if search_dropped:
         web_tools.discard("web_search")
+    if sources is not None:
+        # The results are in the prompt: no search round on the gateway.
+        web_tools = set()
+        needs_search = False
+    # The shorter hold only on a conversation's first answer: a follow-up can
+    # be a reply to something an earlier answer offered, which the full
+    # opening is checked for.
+    first_answer = not any(m.get("role") == "assistant" for m in history)
+    hold = _GROUNDED_HOLD_CHARS if sources is not None and first_answer else _HOLD_CHARS
     try:
         events = provider.stream(
             model=binding.model,
             system=system_prompt(
                 model=binding.model, web_search="web_search" in web_tools, ui_locale=ui_locale,
+                sources=prompt_sources(sources) if sources is not None else None,
             ),
             messages=messages,
             tools=[_DELEGATE_TOOL],
@@ -326,7 +370,7 @@ async def start_answer(
                 await _close(events)
                 return await start_answer(
                     binding, history=history, needs_search=needs_search,
-                    ui_locale=ui_locale, search_dropped=True,
+                    ui_locale=ui_locale, sources=sources, search_dropped=True,
                 )
             if isinstance(event, StreamToolUseStart):
                 return await _delegated(events, "tool_call")
@@ -349,7 +393,7 @@ async def start_answer(
                 continue
             if isinstance(event, StreamTextDelta) and event.text:
                 text += event.text
-                if _opening_ends(text):
+                if _opening_ends(text, hold):
                     break
     except asyncio.CancelledError:
         # A Stop or shutdown while the answer starts: close the model call
@@ -363,6 +407,7 @@ async def start_answer(
                 "event": "direct_answer_timeout",
                 "timeout_seconds": timeout_seconds,
                 "needs_search": needs_search,
+                "grounded": sources is not None,
             },
         )
         await _close(events)
@@ -396,13 +441,14 @@ def _delegating(why: str) -> None:
 
 async def complete_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
+    sources: WebSearch | None = None,
 ) -> CompletedAnswer | None:
     """The whole direct answer, for a turn that does not stream, or None to
     delegate. Nothing is shown or saved before it returns, so everything the
     streamed answer can only log after its opening delegates here instead: a
     failure part way, a late tool call or cut-off, and a rejected answer,
     checked whole."""
-    answer = await start_answer(binding, history=history, needs_search=needs_search)
+    answer = await start_answer(binding, history=history, needs_search=needs_search, sources=sources)
     if answer is None:
         return None
     parts = [answer.first_text]

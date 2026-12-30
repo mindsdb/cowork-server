@@ -156,6 +156,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/kind-of-work/{work_kind}", ("PUT",)): "change the harness, model and starting mode for future work",
     ("/api/v1/factory/kind-of-work/{work_kind}", ("DELETE",)): "remove the user's picks for this kind of work",
     ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
+    ("/api/v1/factory/kind-stages/{work_kind}/{flow_agent}", ("PUT",)): (
+        "change the skill a stage runs, or take away the stops at which its agent waits for the person"
+    ),
+    ("/api/v1/factory/kind-stages/{work_kind}/reset", ("POST",)): (
+        "delete the user's version of a kind, and the stops it gives the kind's stages"
+    ),
     ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
     ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
     ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "archive another session's Library page, out of every list and agent read",
@@ -963,6 +969,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
         "desktop main registers its capability hashes using the loopback bearer for an existing "
         "hosted launch in this store; adding an inference hash also requires the window proof"
     ),
+    ("/api/v1/factory/sessions/{session_id}/stop", ("POST",)): (
+        "MindsHub mode only: the desktop answers it 404, and the write itself checks that the signed-in person is the "
+        "agent's author, its project's owner or an organization admin (cloud_stops._stoppable)"
+    ),
     ("/api/v1/factory/sessions/{session_id}/tokens", ("DELETE",)): (
         "desktop main revokes the session's capabilities when its process exits"
     ),
@@ -1054,6 +1064,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/settings/validate", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-providers", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-decision-model", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/settings/test-web-search", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/validate-provider", ("POST",)): CHANGES_NOTHING,
     # Skills: sharing needs a signed-in person. The rest ask for the proof.
     ("/api/v1/skills/{skill_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,

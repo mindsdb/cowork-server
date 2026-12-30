@@ -113,6 +113,8 @@ async def test_the_chat_route_gate_asks_the_chosen_model(monkeypatch):
         jev_decisions_enabled=True, minds_url="https://api.mindshub.ai", resolved_planning_model="opus",
         decision_model_url="", decision_model_api_key=None, decision_model="jev-1.13.0",
         _minds_decision_enabled_map=lambda: DECISIONS,
+        resolved_web_search_provider=responses.WebSearchProvider.MINDSHUB, web_search_api_key=None,
+        web_search_base_url="",
     )
     monkeypatch.setattr(responses, "get_user_settings", lambda *_a, **_k: settings)
     monkeypatch.setattr(responses, "inference_api_key_str", lambda *_a, **_k: "stored")

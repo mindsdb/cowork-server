@@ -28,6 +28,7 @@ fixture keeps the base's text, and ``test_the_draft_pr_hand_off_changes_only_the
 which launches change.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,7 @@ from cowork.factory.launch_frame import FINDINGS_FIRST_AGENTS
 from cowork.factory.launch_memory import extra_folders_instruction
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.work_item_contracts import short_work_item_id
+from tests.codex_globs import changed, codex_denies
 from tests.factory import test_engine_launch
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_extra_folders import (
@@ -179,6 +181,94 @@ def _without_deny_trees(table: dict[str, str]) -> dict[str, str]:
     }
 
 
+_GLOB = set("*?[{")
+#: A branch worktree's folder name as the capture writes it.
+_BRANCH_FOLDER = re.compile(r"bw_x+")
+
+
+def _folder(key: str) -> str:
+    """The folder whose children a deny rule names: ``key`` up to its last ``/`` outside a character class."""
+    depth, cut = 0, 0
+    for index, char in enumerate(key):
+        depth += char == "["
+        depth -= char == "]" and depth > 0
+        if char == "/" and not depth:
+            cut = index
+    return key[:cut]
+
+
+def _denial_differences(head: dict[str, str], base: dict[str, str]) -> list[str]:
+    """How the two profile tables differ in what they grant and deny.
+
+    Every entry that grants something must be the same. So must every ``none`` path outside the folders whose
+    children the tables deny one by one, such as the master key or a private home. Inside those folders, the head
+    writes the base's denials in another shape, so the rules are compared by what they deny: each child name either
+    table names there, plus ``.git``, which the cache rule in ``codex_config.task_private_rules`` keeps, with each of
+    its prefixes, each one-character change and one longer, each as a folder and with a file below it. A ``*`` in a
+    folder reads as ``x``.
+
+    The capture writes a branch worktree's digest as x only where its letters follow ``bw_``, and the head's brace rules
+    split the digest into pieces that keep their letters. So in the folder of branch worktrees, the two tables must
+    only both deny a child that isn't granted. ``test_factory_rules_open_only_the_granted_worktrees`` in
+    tests/test_coding_private_state.py checks that folder's rules with real digests.
+    """
+    def granted(table: dict[str, str]) -> dict[str, str]:
+        return {key: access for key, access in table.items() if access != "none"}
+
+    def folders(table: dict[str, str]) -> set[str]:
+        return {_folder(key) for key, access in table.items() if access == "none" and _GLOB & set(key)}
+
+    denying = folders(head) | folders(base)
+
+    def fixed(table: dict[str, str]) -> set[str]:
+        return {key for key, access in table.items() if access == "none" and _folder(key) not in denying}
+
+    differences = [f"granted {key}: head {head.get(key)}, base {base.get(key)}"
+                   for key in sorted({key for key, _ in granted(head).items() ^ granted(base).items()})]
+    differences += [f"denied path {key}: in the head only" for key in sorted(fixed(head) - fixed(base))]
+    differences += [f"denied path {key}: in the base only" for key in sorted(fixed(base) - fixed(head))]
+
+    def by_folder(table: dict[str, str]) -> dict[str, dict[str, str]]:
+        groups: dict[str, dict[str, str]] = {}
+        for key, access in table.items():
+            if access == "none" and _folder(key) in denying:
+                groups.setdefault(_folder(key).replace("*", "x"), {})[key] = access
+        return groups
+
+    rules = {"head": by_folder(head), "base": by_folder(base)}
+    probes: set[Path] = set()
+    for folder in denying:
+        names = {".git"} | {
+            key[len(folder) + 1:].split("/")[0] for key in (*head, *base) if key.startswith(folder + "/")
+        }
+        names = {name for name in names if name and not _GLOB & set(name)}
+        if any(_BRANCH_FOLDER.fullmatch(name) for name in names):
+            for side, table in (("head", head), ("base", base)):
+                if not codex_denies(table, Path(folder) / "another"):
+                    differences.append(f"{folder}/another: the {side} doesn't deny it")
+            for groups in rules.values():
+                groups.pop(folder.replace("*", "x"), None)
+            continue
+        for name in names:
+            near = {name, name + "0", *(name[:length] for length in range(1, len(name)))}
+            near |= {changed(name, index) for index in range(len(name))}
+            probes |= {Path(folder.replace("*", "x")) / sibling for sibling in near - {".", ".."}}
+    probes |= {Path(key) for groups in rules.values() for group in groups.values() for key in group
+               if not _GLOB & set(key)}
+    # The branch folder's own rules are left out above, so a probe there would read only the other side's literals.
+    probes = {probe for probe in probes if str(probe.parent).replace("*", "x") in {*rules["head"], *rules["base"]}}
+    for probe in sorted(probes | {probe / "file" for probe in probes}):
+        ancestors = [str(path) for path in probe.parents]
+        denied = {
+            side: codex_denies({key: access for folder in ancestors for key, access in groups.get(folder, {}).items()},
+                               probe)
+            for side, groups in rules.items()
+        }
+        if denied["head"] != denied["base"]:
+            differences.append(f"{probe}: head denies {denied['head']}, base denies {denied['base']}")
+    return differences
+
+
 def _base(mode: PermissionMode) -> EngineLaunches:
     """The base launches with the note's append, repository facts, the draft PR hand-off, Review's findings
     instructions, the task model header, the plan tool, the per-command approvals and the wait of a held question. The
@@ -280,9 +370,12 @@ async def test_no_extra_folders_launch_as_the_base(
     assert [launch.model_copy(update={"extra_folders": None, "filesystem": None}) for launch in head.launches] == [
         launch.model_copy(update={"filesystem": None}) for launch in base.launches
     ]
-    assert [launch.filesystem and _without_deny_trees(head.filesystems[launch.filesystem]) for launch in head.launches] == [
-        launch.filesystem and BASE.filesystems[launch.filesystem] for launch in base.launches
-    ]
+    assert [launch.filesystem is None for launch in head.launches] == [launch.filesystem is None for launch in base.launches]
+    for launch, before in zip(head.launches, base.launches, strict=True):
+        if before.filesystem is not None:
+            assert _denial_differences(
+                _without_deny_trees(head.filesystems[launch.filesystem]), BASE.filesystems[before.filesystem],
+            ) == []
 
 
 @pytest.mark.parametrize("mode", list(PermissionMode), ids=lambda mode: mode.value)
@@ -297,4 +390,17 @@ async def test_two_extra_folders_add_only_the_folders(
         assert launch.model_copy(update={"filesystem": None}) == _with_folders(before)
         assert (launch.filesystem is None) is (before.filesystem is None)
         if before.filesystem is not None:
-            assert _without_deny_trees(head.filesystems[launch.filesystem]) == _table_with_folders(BASE.filesystems[before.filesystem])
+            assert _denial_differences(
+                _without_deny_trees(head.filesystems[launch.filesystem]),
+                _table_with_folders(BASE.filesystems[before.filesystem]),
+            ) == []
+
+
+def test_the_denial_comparison_finds_a_changed_denial():
+    """The comparison passes a table against itself, and finds a child denial taken away and an entry that grants."""
+    table = next(table for table in BASE.filesystems.values() if any(_GLOB & set(key) for key in table))
+    assert _denial_differences(table, table) == []
+    rule = next(key for key, access in table.items() if access == "none" and "[!" in key)
+    assert _denial_differences({key: access for key, access in table.items() if key != rule}, table)
+    folder = _folder(rule)
+    assert _denial_differences({**table, f"{folder}/another": "read"}, table)

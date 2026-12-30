@@ -1,15 +1,16 @@
 """The work item page's read of its history (``WORK_ITEM_EVENTS_PATH``).
 
 It acts for the signed-in account (``require_factory_owner``), as the
-Library's list does, and decides nothing, so it takes no window proof.
+Library's list does, and decides nothing, so it takes no window proof. In org
+mode everyone who sees the work item's project reads it.
 """
 
-import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.cloud import learn_callers_teams, run_factory_read
 from cowork.factory.contract import (
     WORK_ITEM_EVENTS_DEFAULT_LIMIT,
     WORK_ITEM_EVENTS_MAX_LIMIT,
@@ -30,7 +31,7 @@ router = APIRouter()
     responses={
         200: {"model": WorkItemEventsPage},
         401: {"description": "signed_in_account_required: no signed-in account in the Factory desktop"},
-        404: {"description": "work_item_not_found: the work item isn't one of the signed-in account's"},
+        404: {"description": "work_item_not_found: the work item isn't one the signed-in account may read"},
         409: {"description": "cursor_stale: ?epoch= names another epoch, or ?after= is past the newest event"},
     },
 )
@@ -52,12 +53,13 @@ async def get_work_item_events(
     holds the event loop that serves the stream."""
     def page_json() -> str:
         return read_work_item_events(
-            db_uri=get_app_settings().database.uri, owner_user_id=owner, work_item_id=work_item_id, after=after,
+            db_uri=get_app_settings().database.uri, reader=owner, work_item_id=work_item_id, after=after,
             limit=limit, epoch=epoch,
         ).model_dump_json()
 
+    await learn_callers_teams()
     try:
-        body = await asyncio.to_thread(page_json)
+        body = await run_factory_read(page_json)
     except WorkItemNotFound:
         raise HTTPException(status_code=404, detail="work_item_not_found") from None
     except CursorStale:
