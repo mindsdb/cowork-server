@@ -93,6 +93,8 @@ class StartPrefill(BaseModel):
 
     prefill: HarnessPick
     prefill_source: PrefillSource
+    # Keep the family separate from the displayed release so a sign-in change can resolve it again.
+    model_alias: ModelId | None = Field(default=None, exclude_if=lambda alias: alias is None)
 
     def for_handoff_storage(self) -> dict[str, Any]:
         opening = self.model_dump(mode="json")

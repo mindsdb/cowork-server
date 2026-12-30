@@ -229,6 +229,33 @@ async def test_a_todo_with_a_suggestion_starts_at_once_and_records_the_suggestio
     assert (record.launch.recommended_ultracode, record.launch.took) == (ultracode, took)
 
 
+@pytest.mark.parametrize("model", [None, "claude-sonnet-5-5"])
+async def test_a_coordinator_suggests_an_exact_catalog_release_or_keeps_the_personal_family(
+    api, body, factory_home, model,
+):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    menu = _menu({"claude-sonnet-5-5": ["medium", "high"], "claude-opus-5-6": CLAUDE_LEVELS})
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=menu)
+    # With only depth, the personal Sonnet alias offers Low independently of the versioned catalog.
+    selected = {"model": model or "sonnet", "effort": "medium" if model else "low"}
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        _suggest(factory_home, body["project_id"], todo["id"], model=model, depth="lean")
+        opening = await _opening(client, body["project_id"], "small_fix")
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_item_id": todo["id"], "text": todo["title"], "work_kind": "small_fix", "opening": opening,
+            "pick": {**selected, "ultracode": False},
+        })
+        assert posted.status_code == 201, posted.text
+        session_id = str(uuid4())
+        result = await check(client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"])
+        assert result.status_code == 200, result.text
+    launch = read_session_record(db_uri=factory_home.db_uri, session_id=session_id).launch
+    assert (launch.prefill.launch_mode, launch.prefill.model) == ("own_login", "sonnet")
+    assert launch.recommended.model_dump() == selected
+    assert (launch.launched.launch_mode, launch.launched.model, launch.took) == ("own_login", selected["model"], "recommendation")
+
+
 async def test_with_suggestions_off_a_start_records_no_suggestion(api, body, factory_home):
     _launch_coordinator(factory_home.db_uri, body["project_id"])
     async with api as client:
@@ -533,8 +560,7 @@ async def test_a_start_takes_the_suggestion_only_on_the_rows_harness(api, body, 
 
 @pytest.mark.parametrize("source", ["menu", "catalog"])
 @pytest.mark.parametrize(("levels", "row_effort", "depth", "expected"), [
-    # A Codex engine model that takes only minimal: Lean finds no level from low up, and Thorough lands on minimal,
-    # which a start's proposal can't keep as recommended, so each records the harness's own effort and never the row's.
+    # Lean finds no level from Low up. Thorough lands on Minimal. Both record the harness's own effort.
     (["minimal"], "minimal", "lean", None),
     (["minimal"], "minimal", "thorough", None),
     (["minimal"], "high", "lean", None),
@@ -545,7 +571,7 @@ async def test_a_start_takes_the_suggestion_only_on_the_rows_harness(api, body, 
     (["minimal", "low"], "high", "lean", "low"),
     (["minimal", "low"], "high", "thorough", "low"),
 ])
-def test_a_depth_never_records_an_effort_the_proposal_refuses(
+def test_a_coordinator_depth_never_records_an_effort_below_low(
     factory_home, factory_work_item_project, monkeypatch, source, levels, row_effort, depth, expected,
 ):
     """The model's levels come from the Codex engine's menu, or from its catalog where no menu names them."""

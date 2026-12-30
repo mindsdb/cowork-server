@@ -471,7 +471,9 @@ def test_effort_only_edits_follow_the_next_release_until_a_model_is_pinned(
     release(model="claude-sonnet-5-5")
     assert _opening(picks, "feature")["prefill"]["model"] == "opus"
     release(model="claude-opus-5-6")
-    displayed = _opening(picks, "feature", project)["prefill"]
+    opening = _opening(picks, "feature", project)
+    assert opening["model_alias"] == "opus"
+    displayed = opening["prefill"]
     assert displayed == {**row, "model": "claude-opus-5-6"}
     saved = picks.put(path, params=params, json={**displayed, "effort": "max"}, headers=WINDOW)
     assert (saved.json()["model"], saved.json()["model_alias"]) == ("claude-opus-5-6", "opus")
@@ -495,7 +497,9 @@ def test_effort_only_edits_follow_the_next_release_until_a_model_is_pinned(
     release(model=pinned["model"])
     assert picks.put(path, params=params, json={**pinned, "effort": "max"}, headers=WINDOW).status_code == 200
     release(model="claude-opus-5-7")
-    assert _opening(picks, "feature", project)["prefill"]["model"] == pinned["model"]
+    opening = _opening(picks, "feature", project)
+    assert opening["prefill"]["model"] == pinned["model"]
+    assert "model_alias" not in opening
     assert picks.post(path + "/reset", params=params, headers=WINDOW).json()["model"] == "opus"
 
 

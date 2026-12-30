@@ -832,7 +832,10 @@ PLAN_LINE = "suggested for the build: effort high, ultracode off."
 def test_sign_off_suggests_the_next_agents_picks(name):
     body = prose(name)
     in_order(body, 'step_done(agent_step="sign_off", summary=', SIGN_OFF_PICKS,
-             "leave a field out to keep the user's own pick", "the user can change it")
+             "omitted fields keep the opening pick", "your harness and sign-in",
+             "the kind's model and effort when the harness matches",
+             "claude defaults and suggestions follow the newest release in each family",
+             "versions the user chose stay pinned unless they accept a change", "the user can change the suggestion")
     assert HAND_OFF_TAKES_THE_PICKS in body
 
 

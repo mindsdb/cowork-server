@@ -39,13 +39,16 @@ answer. So the window's proof still gates every answer, a first Build start stil
 window's route, and no agent's token can answer an ask.
 """
 
+import logging
 from datetime import UTC, datetime
 from typing import Literal, Protocol, get_args
 
 from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
+from cowork.common.encryption import KeyFileError, UnopenableSettingError
 from cowork.factory import handoffs, skill_stops
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, WindowAnswer, hook_plan
 from cowork.factory.ask_records import (
@@ -69,6 +72,8 @@ from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, Wor
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, repositories_to_pick_from
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.harnesses.anton_harness.settings import anton_write_approval
+
+logger = logging.getLogger(__name__)
 
 #: The agents whose Sign-off Auto gives, the writers whose own plan it approves too
 #: (``plan_picks.plan_writer_launch``). Plan's draft, PR review's and Answer's wait on the user.
@@ -198,6 +203,18 @@ def _asker_label(*, session: Session, row: AskRow, item: WorkItem) -> str:
     return FLOW_AGENT_LABELS[item.flow_step]
 
 
+def _engine_offers_effort(*, session: Session, model: str | None, effort: str | None) -> bool:
+    """Leave the card open when Auto cannot check an inherited engine pick. Isolate the read from the snapshot."""
+    if effort is None:
+        return True
+    try:
+        with session.begin_nested():
+            return EngineStartEfforts(session).offers(model, effort)
+    except (ValidationError, SQLAlchemyError, UnopenableSettingError, KeyFileError) as error:
+        logger.warning("Auto could not check the Codex engine's effort levels", extra={"error_type": type(error).__name__})
+        return False
+
+
 def _waits_for_a_repository(*, session: Session, item: WorkItem, proposal: Proposal) -> bool:
     """Whether the proposed agent makes the work item's branch and the person has yet to pick a repository for it,
     which its Start refuses (``work_item_branch.NoRepository``)."""
@@ -221,7 +238,7 @@ def _start_pick(
     # An agent's own hand-off, or the sign-off before it, opened the ask. The window opens the ask of the
     # work item page's Start and of an agent that ended without a hand-off, and a send back opens a run again.
     if (handoff is None or handoff.kind != "next" or handoff.redo_of is not None or row.source != "sidecar"
-            or proposal is None or proposal.proposed_by_session_id is not None):
+            or proposal is None or proposal.proposed_by_session_id is not None or proposal.unavailable_suggested_model):
         return None
     assert row.session_id is not None
     if (item.flow_step == "start_work" and proposal.flow_agent != "start_work"
@@ -281,7 +298,7 @@ def _start_pick(
             return None
     elif proposal.harness == "codex_engine":
         if (opening.prefill_source == "previous_launch"
-                and not EngineStartEfforts(session).offers(proposal.model, proposal.effort)):
+                and not _engine_offers_effort(session=session, model=proposal.model, effort=proposal.effort)):
             return None
         try:
             project_mode = project_permission_mode(session=session, project_id=row.project_id)

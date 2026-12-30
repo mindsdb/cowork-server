@@ -312,7 +312,7 @@ def resolve_start_prefill(
                 pick = ResolvedKindPick(**fields, personal_row_behind_override=row.project_id is None and len(rows) == 2)
             else:
                 pick = HarnessPick.model_validate(fields)
-            return StartPrefill(prefill=pick, prefill_source="kind_of_work_table")
+            return StartPrefill(prefill=pick, prefill_source="kind_of_work_table", model_alias=row.model_alias)
 
     default = user_default if user_default is not None and available(user_default) else None
     if fallback_harness not in supported_harnesses:
@@ -344,11 +344,13 @@ def resolve_start_prefill(
         else:
             keeps_harness_defaults = stored is not None
     if default is not None:
+        original_model = default.model
         if default.harness == "claude_code" and default.launch_mode and default.model:
             model = resolve_claude_alias(menu=model_menu_in_transaction(session=session, owner=owner),
                                          launch_mode=default.launch_mode, model=default.model)
             default = default.model_copy(update={"model": model})
-        return StartPrefill(prefill=default.model_copy(update={"mode": mode}), prefill_source="user_default")
+        return StartPrefill(prefill=default.model_copy(update={"mode": mode}), prefill_source="user_default",
+                            model_alias=original_model if original_model != default.model else None)
     if not keeps_harness_defaults:
         recommended = RECOMMENDED_PICKS[selected]
         model = recommended.model
@@ -359,6 +361,7 @@ def resolve_start_prefill(
         if available(pick) and _menu_offers_model_at_effort(
             session=session, owner=owner, harness=selected, model=model, effort=recommended.effort,
         ):
-            return StartPrefill(prefill=pick, prefill_source="recommended")
+            return StartPrefill(prefill=pick, prefill_source="recommended",
+                                model_alias=recommended.model if model != recommended.model else None)
     pick = HarnessPick(harness=selected, launch_mode=launch_mode, mode=mode)
     return StartPrefill(prefill=pick, prefill_source="harness_default")

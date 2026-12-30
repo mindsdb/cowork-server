@@ -1,13 +1,9 @@
-"""The models the default harness's model menu lists, with the effort levels it offers each, as the window last named
-them.
+"""The window publishes the newest Claude release in each MindsHub family and its effort levels.
 
-The window names the default harness's id and each model its menu lists, with that model's levels, whenever that menu
-loads or changes (``PUT FACTORY_MODEL_MENU_PATH``, ``cowork.factory.start_routes``). The sidecar has no model catalog of
-its own: it keeps the newest menu per user and store in memory, so a restart forgets it until the window names it
-again. The coordinator's ``work_item_suggest`` refuses a model outside that menu, and any model while no menu is known,
-a start maps a suggested depth onto the levels the menu offers the start's model
-(``cowork.factory.coordinator_suggestions``), and a Draft's change of kind keeps the effort the user picked only on a
-model that takes it (``cowork.factory.first_start``).
+The sidecar keeps the latest menu per user and store in memory until restart. The coordinator's
+``work_item_suggest`` requires an exact ID from that menu even for a personal start. A ``step_done`` hand-off
+chooses a family and follows the destination sign-in. The menu also supplies the effort levels used to apply a
+coordinator's depth and to carry a person's effort across a Draft's change of kind.
 """
 
 import threading
@@ -17,11 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlmodel import Session
 
 from cowork.coding.contracts import ReasoningEffort
-from cowork.factory.ask_records import harness_offers
+from cowork.factory.ask_records import SuggestedPicks, harness_offers
 from cowork.factory.contract import (
     CLAUDE_MODEL_ALIASES, ClaudeStartEffort, CodexEffort, LaunchMode, ModelId, StartHarness, claude_model_version,
 )
 from cowork.factory.dialect import bound_db_uri
+from cowork.factory.events import HarnessPick
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
 from cowork.factory.suggested_picks import SuggestionRefused
 
@@ -45,8 +42,7 @@ class FactoryModelMenu(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    #: The default harness, as the Start box names it: the first harness it can launch, in the order Claude Code,
-    #: Codex, Anton.
+    #: The harness whose menu the window publishes, currently Claude Code on MindsHub.
     harness: StartHarness
     #: The models the harness's model menu lists, in the menu's order.
     models: list[ModelMenuEntry] = Field(max_length=MODEL_MENU_MAX_MODELS)
@@ -108,9 +104,12 @@ def resolve_claude_alias(*, menu: FactoryModelMenu | None, launch_mode: LaunchMo
     return _claude_models(menu=menu, launch_mode=launch_mode).get(model, model)
 
 
-def resolve_suggested_claude_model(*, session: Session, owner: str, launch_mode: LaunchMode, model: str) -> str:
+class ClaudeSuggestionUnavailable(SuggestionRefused):
+    """The destination no longer offers a suggested family or effort. A signed report needs a fresh Start."""
+
+
+def resolve_suggested_claude_model(*, menu: FactoryModelMenu | None, launch_mode: LaunchMode, model: str) -> str:
     """A hand-off suggests a family even when the agent named a particular release."""
-    menu = model_menu_in_transaction(session=session, owner=owner)
     models = _claude_models(menu=menu, launch_mode=launch_mode)
     version = claude_model_version(model=model)
     family = version.family if version else model
@@ -119,20 +118,41 @@ def resolve_suggested_claude_model(*, session: Session, owner: str, launch_mode:
     hint = f"Suggest one of {', '.join(models.values())}, or leave recommended_model out." if models else (
         "No Claude models are listed yet. Leave recommended_model out."
     )
-    raise SuggestionRefused(f"Claude Code does not list that model family. {hint}")
+    raise ClaudeSuggestionUnavailable(f"Claude Code does not list that model family. {hint}")
+
+
+def claude_handoff_pick(
+    *, session: Session, menu: FactoryModelMenu | None, pick: HarnessPick, suggested: SuggestedPicks | None = None,
+) -> HarnessPick:
+    """Clear unsupported inherited levels and tell the agent when an explicit choice cannot run."""
+    # The window offers family aliases independently of any releases listed on MindsHub.
+    if pick.model in CLAUDE_MODEL_ALIASES:
+        menu = None
+    levels = model_levels(session=session, menu=menu, harness=pick.harness, model=pick.model)
+    if suggested and suggested.effort is not None and suggested.effort not in levels:
+        choices = f" Choose from {', '.join(levels)}." if levels else ""
+        raise ClaudeSuggestionUnavailable(
+            f"Claude Code does not offer that effort for this model.{choices} You can leave recommended_effort out."
+        )
+    if suggested and suggested.ultracode and "xhigh" not in levels:
+        raise ClaudeSuggestionUnavailable("This model does not offer Ultracode. Leave recommended_ultracode out.")
+    return pick.model_copy(update={
+        "effort": pick.effort if pick.effort in levels else None,
+        "ultracode": pick.ultracode and "xhigh" in levels,
+    })
 
 
 def model_levels(*, session: Session, menu: FactoryModelMenu | None, harness: str, model: str | None) -> list[str]:
     """The effort levels ``harness`` takes for ``model``, lowest first: the levels the newest model menu offers the
     model when the menu is that harness's and lists it, none when the menu lists it with no levels (the window
-    launches it on the harness's own effort), and otherwise the harness's own. Claude Code offers every
-    Claude level, a Codex engine model the levels its catalog advertises (``kind_of_work.EngineStartEfforts``), and a
+    launches it on the harness's own effort), and otherwise the harness's own. The Haiku alias takes no level.
+    Other Claude aliases offer every Claude level, a Codex engine model the levels its catalog advertises, and a
     Codex tab and Anton every Codex level."""
     if menu is not None and menu.harness == harness and model is not None and model in menu.ids:
         listed = menu.efforts_of(model=model)
         return [effort for effort in CODEX_START_EFFORTS if effort in listed]
     if harness == "claude_code":
-        return list(get_args(ClaudeStartEffort))
+        return [] if model == "haiku" else list(get_args(ClaudeStartEffort))
     if harness == "codex_engine":
         from cowork.factory.kind_of_work import EngineStartEfforts
 

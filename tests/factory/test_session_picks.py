@@ -14,6 +14,7 @@ composer shows, and a null effort is the user's Default effort.
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import httpx
@@ -848,6 +849,23 @@ def test_personal_claude_shows_its_reported_release_and_records_what_started(sto
     record = read_session_record(db_uri=store.db_uri, session_id=agent.session_id)
     assert record.launch.launched.model == shown
     assert not window_events(store, agent.session_id)
+
+
+def test_a_resume_at_the_same_time_cannot_fill_in_a_missing_first_report(store, monkeypatch):
+    now = datetime.now(UTC)
+
+    class FrozenClock:
+        @staticmethod
+        def now(tz):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("cowork.factory.event_stream.datetime", FrozenClock)
+    agent = launched(store, pick=PLAIN.model_copy(update={"model": "opus"}))
+    resumed = respawned(store, agent, quit_and_relaunch(store, agent), reported_model=OPUS)
+    launches = [event for event in events_after(db_uri=store.db_uri, after=0) if event.kind == "session.launching"]
+    assert [event.at for event in launches] == [now, now]
+    assert row_pick(store, resumed.session_id) == (OPUS, "high", False)
+    assert read_session_record(db_uri=store.db_uri, session_id=agent.session_id).launch.launched.model == "opus"
 
 
 async def test_changing_family_passes_the_alias_on_resume_then_shows_the_release(store):

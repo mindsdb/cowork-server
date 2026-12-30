@@ -198,6 +198,10 @@ class Proposal(BaseModel):
     flow_agent: FlowAgent
     work_item_id: str | None = None
     work_kind: WorkKind | None = None
+    # A resolved family follows the active sign-in until the user chooses a model.
+    model_alias: ModelId | None = Field(default=None, exclude_if=lambda alias: alias is None)
+    # The signed preview can no longer start as shown. Wait for the person to confirm the new pick.
+    unavailable_suggested_model: bool = Field(default=False, exclude_if=lambda value: not value)
     start_line: str
     harness: Harness
     launch_mode: Literal["own_login", "mindshub"] | None = None
@@ -223,7 +227,8 @@ class Proposal(BaseModel):
     #: so no card shows them and no launch records them.
     recommended_harness: Harness | None = None
     recommended_model: ModelId | None = None
-    recommended_effort: ClaudeStartEffort | CodexEffort | None = None
+    #: An engine hand-off can inherit "none" or "minimal" even though agents cannot request those levels.
+    recommended_effort: ReasoningEffort | None = None
     recommended_ultracode: bool | None = None
     recommended_mode: WorkItemMode | None = None
     parts_requested: int | None = Field(default=None, ge=1)
@@ -311,6 +316,7 @@ class NextStagePick(BaseModel):
     model: ModelId | None = None
     effort: ReasoningEffort | None = None
     ultracode: bool = False
+    model_alias: ModelId | None = Field(default=None, exclude_if=lambda alias: alias is None)
 
 
 class SignOffThen(BaseModel):

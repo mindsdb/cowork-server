@@ -22,10 +22,9 @@ from cowork.factory.ask_records import (
     SuggestedPicks, ask_from_row, proposal_of,
 )
 from cowork.factory.contract import (
-    DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
-    ModelId, StartHarness,
+    CLAUDE_MODEL_ALIASES, DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS,
+    ClaudeStartEffort, CodexEffort, LaunchFailedReason, ModelId, StartHarness, claude_model_version,
 )
-from cowork.factory.coordinator_suggestions import recordable_effort
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
 from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
@@ -37,7 +36,9 @@ from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_contracts import FindingCounts
 from cowork.factory.measurement_rollups import sync_session_findings
 from cowork.factory.mindshub_reads import mark_read_due
-from cowork.factory.model_menu import resolve_suggested_claude_model
+from cowork.factory.model_menu import (
+    ClaudeSuggestionUnavailable, claude_handoff_pick, model_menu_in_transaction, resolve_suggested_claude_model,
+)
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
     LibraryPageRow, PageVersionRow,
@@ -673,6 +674,8 @@ class Suggestion(NamedTuple):
 
     pick: HarnessPick
     by: FlowAgent
+    model_alias: str | None = None
+    unavailable_suggested_model: bool = False
 
 
 def _proposal(
@@ -689,9 +692,10 @@ def _proposal(
     if note:
         start_line += "\n" + note
     heads = _start_line_heads(item=item, next_agent=next_agent, update_page_id=update_page_id)
-    recommended = {} if suggestion is None else {
+    unavailable = suggestion is not None and suggestion.unavailable_suggested_model
+    recommended = {} if suggestion is None or unavailable else {
         "recommended_harness": pick.harness, "recommended_model": pick.model,
-        "recommended_effort": recordable_effort(pick.effort), "recommended_ultracode": pick.ultracode,
+        "recommended_effort": pick.effort, "recommended_ultracode": pick.ultracode,
         "suggested_by": suggestion.by,
     }
     # Validated with extra keys forbidden, so a key ``Proposal`` lacks fails here rather than being dropped. Built
@@ -699,7 +703,8 @@ def _proposal(
     return Proposal.model_validate(dict(
         flow_agent=next_agent, work_item_id=item.id, work_kind=kind, start_line=start_line,
         repositories=item.repositories, branch=item.branch, working_folder="", start_line_heads=heads,
-        **pick.model_dump(exclude={"mode"}), **recommended,
+        model_alias=suggestion.model_alias if suggestion else opening.model_alias,
+        unavailable_suggested_model=unavailable, **pick.model_dump(exclude={"mode"}), **recommended,
     ), extra="forbid")
 
 
@@ -719,8 +724,10 @@ def _suggestion(
     is ``launch``. Refuses, with a hint for that agent, picks no start on the landing harness takes.
     ``signed_off`` marks the suggestion of a sign-off the person just signed: the agent's call checked it against
     the kind's picks of that moment, so one that no longer fits them is dropped, and the person's Sign off stands."""
-    suggested = kept_suggestion(session=session, suggested=suggested)
-    if suggested is None:
+    enabled = kept_suggestion(session=session, suggested=suggested) is not None
+    # A click can still carry the original preview after suggestions were turned off. Check that the
+    # preview can run, but do not put a disabled suggestion on the new card.
+    if suggested is None or (not enabled and not signed_off):
         return None
     try:
         pick = suggested_pick(
@@ -729,21 +736,30 @@ def _suggestion(
                 session=session, harness=launch.harness, launch_mode=launch.data.get("launch_mode"),
             ),
         )
-        if pick.harness == "claude_code" and suggested.model is not None:
+        model_alias = opening.model_alias if suggested.model is None and pick.harness == opening.prefill.harness else None
+        if pick.harness == "claude_code":
             assert pick.launch_mode is not None
-            model = resolve_suggested_claude_model(
-                session=session, owner=launch.user_id, launch_mode=pick.launch_mode, model=suggested.model,
-            )
-            pick = pick.model_copy(update={"model": model})
+            menu = model_menu_in_transaction(session=session, owner=launch.user_id)
+            if suggested.model is not None:
+                model = resolve_suggested_claude_model(menu=menu, launch_mode=pick.launch_mode, model=suggested.model)
+                version = claude_model_version(model=model)
+                model_alias = version.family if version else None
+                pick = pick.model_copy(update={"model": model})
+            pick = claude_handoff_pick(session=session, menu=menu, pick=pick, suggested=suggested)
+        if not enabled:
+            return None
         if pick.harness == "codex_engine" and not EngineStartEfforts(session).offers(pick.model, pick.effort):
             raise SuggestionRefused(
                 "Codex · MindsHub offers no such effort for that model. Suggest a lower effort, or leave it out."
             )
     except SuggestionRefused as refused:
         if signed_off:
+            if isinstance(refused, ClaudeSuggestionUnavailable):
+                return Suggestion(pick=opening.prefill, by=flow_agent, model_alias=opening.model_alias,
+                                  unavailable_suggested_model=True)
             return None
         raise HandoffError("invalid_argument", hint=str(refused)) from None
-    return Suggestion(pick=pick, by=flow_agent)
+    return Suggestion(pick=pick, by=flow_agent, model_alias=model_alias)
 
 
 def _sign_off_suggestion(
@@ -792,7 +808,7 @@ def _handoff_opening(*, session: Session, item: WorkItem, launch: FactoryEventRo
     if first and first.start_opening:
         original = StartPrefill.model_validate(first.start_opening)
         if original.prefill_source == "user_default":
-            default = original.prefill
+            default = original.prefill.model_copy(update={"model": original.model_alias or original.prefill.model})
         elif original.prefill_source in ("project_default", "recommended", "harness_default"):
             # None of these is a pick the user saved, so the hand-off keeps only the harness and reads its
             # defaults as they stand now.
@@ -803,6 +819,11 @@ def _handoff_opening(*, session: Session, item: WorkItem, launch: FactoryEventRo
         user_default=default, fallback_harness=fallback_harness, record_handoff_scope=True,
         claude_launch_mode=previous.launch_mode if previous is not None else None,
     )
+    # A family can now resolve to a release with fewer levels than the original pick.
+    if opening.prefill.harness == "claude_code" and (opening.model_alias or opening.prefill.model in CLAUDE_MODEL_ALIASES):
+        menu = model_menu_in_transaction(session=session, owner=item.owner_user_id)
+        shown = claude_handoff_pick(session=session, menu=menu, pick=opening.prefill)
+        opening = opening.model_copy(update={"prefill": shown})
     if previous is None:
         return opening
     kind = opening.prefill
@@ -812,7 +833,7 @@ def _handoff_opening(*, session: Session, item: WorkItem, launch: FactoryEventRo
         if kind.launch_mode == previous.launch_mode:
             return opening
         shown = kind.model_copy(update={"launch_mode": previous.launch_mode, "kind_pick": kind})
-        return StartPrefill(prefill=shown, prefill_source="kind_of_work_table")
+        return opening.model_copy(update={"prefill": shown})
     shown = kind.model_copy(update={**previous.model_dump(), "kind_pick": kind})
     return StartPrefill(prefill=shown, prefill_source="previous_launch")
 
@@ -1053,7 +1074,10 @@ def sign_off_then(
             suggestion = _suggestion(session=session, launch=launch, flow_agent=flow_agent, opening=opening,
                                      suggested=suggested, signed_off=True)
             pick = suggestion.pick if suggestion else opening.prefill
-            next_pick = NextStagePick.model_validate(pick.model_dump(include=set(NextStagePick.model_fields)))
+            next_pick = NextStagePick(
+                **pick.model_dump(include=set(NextStagePick.model_fields)),
+                model_alias=suggestion.model_alias if suggestion else opening.model_alias,
+            )
             return SignOffThen(
                 next_agent=next_agent, send_back_to=send_back_to, next_pick=next_pick,
                 next_start_line_heads=_start_line_heads(item=item, next_agent=next_agent, update_page_id=None),

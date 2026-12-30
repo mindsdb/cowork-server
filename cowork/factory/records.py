@@ -225,6 +225,7 @@ def launch_pick(
     approved: HarnessPick | None = None,
     prefill: HarnessPick | None = None,
     prefill_source: PrefillSource = "harness_default",
+    resolved_prefill_model: str | None = None,
     recommended: SuggestedModelEffort | None = None,
     recommended_ultracode: bool | None = None,
     recommended_harness: Harness | None = None,
@@ -246,10 +247,13 @@ def launch_pick(
     """
     selected = approved or launched
     opened_on = prefill or harness_default_pick(launched=selected)
+    as_opened = selected.model_copy(update={"mode": opened_on.mode})
+    if resolved_prefill_model is not None and selected.model == resolved_prefill_model:
+        as_opened = as_opened.model_copy(update={"model": opened_on.model})
     if by_auto:
         took = "auto_mode"
     # The mode is the work item's, which no start picks, so a start in Auto on the picks it opened on took them.
-    elif selected.model_copy(update={"mode": opened_on.mode}) == opened_on:
+    elif as_opened == opened_on:
         took = "prefill"
     elif recommended is not None and (selected.model, selected.effort) == (recommended.model, recommended.effort) and (
         recommended_ultracode is None or selected.ultracode == recommended_ultracode
@@ -539,12 +543,12 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
                 original = LaunchPick.model_validate(record.launch)
                 launched = original.launched.with_reported_model(model=event.data.model)
                 if launched != original.launched:
-                    # The record describes the first start. A resume can report its own, different pick.
-                    latest = session.exec(select(FactoryEventRow.at).where(
+                    # Two launches can share a timestamp. Only the first can supply the record's release.
+                    launches = session.exec(select(FactoryEventRow.seq).where(
                         FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "session.launching",
                         FactoryEventRow.source == "launcher",
-                    ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-                    if latest == record.started_at:
+                    ).limit(2)).all()
+                    if len(launches) == 1:
                         record.launch = {**record.launch, "launched": launched.model_dump(mode="json")}
             _current_conversation(session=session, record=record, at=at, harness_session_id=event.harness_session_id)
         case "conversation.started":
