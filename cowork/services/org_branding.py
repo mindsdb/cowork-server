@@ -406,14 +406,10 @@ def _refusal(reply: MindsHubReply) -> AuthAppearanceError:
     return AuthAppearanceError(code, message or APPEARANCE_UNREACHABLE)
 
 
-def style_catalog() -> Any | None:
-    """anton's style catalog module (``anton.core.artifacts.styles.catalog``),
-    or None on an anton that predates it. Imported when asked, not at module
-    load, so this server runs on either."""
-    try:
-        from anton.core.artifacts.styles import catalog
-    except ImportError:
-        return None
+def style_catalog() -> Any:
+    """anton's style catalog module, imported when asked."""
+    from anton.core.artifacts.styles import catalog
+
     return catalog
 
 
@@ -425,17 +421,16 @@ async def check_style_changes(
     changes: dict[str, Any], *, bearer_token: str, org_id: str, user_id: str
 ) -> None:
     """Refuse (AuthAppearanceError 422) style changes the catalog doesn't
-    know, when the installed anton has one, and a house style outside the
-    allowed styles as they will be saved: these ``changes`` over the org's
+    know, and a house style outside the allowed styles as they will be
+    saved: these ``changes`` over the org's
     current look (fetch_auth_branding). With the current look unknown, only
     the changes themselves are checked; auth keeps the shape."""
     if "house_style" not in changes and "allowed_styles" not in changes:
         return
     catalog = style_catalog()
-    if catalog is not None:
-        for slug in [changes.get("house_style"), *(changes.get("allowed_styles") or ())]:
-            if slug is not None and not catalog.is_slug(slug):
-                raise AuthAppearanceError(422, UNKNOWN_STYLE.format(slug=slug))
+    for slug in [changes.get("house_style"), *(changes.get("allowed_styles") or ())]:
+        if slug is not None and not catalog.is_slug(slug):
+            raise AuthAppearanceError(422, UNKNOWN_STYLE.format(slug=slug))
     current = await fetch_auth_branding(bearer_token=bearer_token, org_id=org_id, user_id=user_id)
     look = current.look if current.known else STOCK_LOOK
     house = changes["house_style"] if "house_style" in changes else look.house_style

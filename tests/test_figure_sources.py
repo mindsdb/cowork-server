@@ -899,27 +899,6 @@ class TestConnectorTools:
         assert _origins(sources) == [("$48,250", FigureOrigin.none)]
         assert sources.steps == []
 
-    def test_an_anton_that_cannot_classify_connector_tools_counts_none(self, tmp_path: Path):
-        """An anton older than mindsdb/anton#585 has an anton.core.mcp with no
-        returns_records and no names module. The module still imports there,
-        and only the tools anton runs itself are evidence."""
-        program = textwrap.dedent(f"""
-            import sys
-            import anton.core.mcp.access
-            del anton.core.mcp.access.returns_records
-            sys.modules["anton.core.mcp.names"] = None
-            from cowork.harnesses.anton_harness.figure_sources import is_evidence_tool
-            print([is_evidence_tool(name=name) for name in ({SEARCH_CRM_OBJECTS!r}, "web_fetch")])
-        """)
-
-        result = subprocess.run(
-            [sys.executable, "-c", program], capture_output=True, text=True, timeout=60, check=False,
-            env={**os.environ, "COWORK_HOME": str(tmp_path), "DATABASE_URI": "sqlite://"},
-        )
-
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.splitlines()[-1] == "[False, True]"
-
     def test_importing_the_module_does_not_import_the_mcp_sdk(self, tmp_path: Path):
         """The module splits a connector tool's name with anton's
         anton.core.mcp.names, which does not import the MCP SDK, rather than

@@ -94,21 +94,13 @@ def _http_status_error_types() -> tuple[type[BaseException], ...]:
     return tuple(types)
 
 
-def _token_rejected_type() -> type[BaseException] | None:
-    # anton raises this for a 401/403, which the MCP SDK otherwise reports
-    # with no HTTP status; older antons don't have it.
-    try:
-        from anton.core.mcp.errors import McpTokenRejected
-    except ImportError:
-        return None
-    return McpTokenRejected
-
-
 def is_token_rejection(exc: BaseException) -> bool:
     """True when the MCP server answered 401/403, looking through the
     exception groups, causes and contexts the MCP client wraps it in."""
+    # Imported here because it loads the MCP SDK, which figure_sources must load without.
+    from anton.core.mcp.errors import McpTokenRejected
+
     status_errors = _http_status_error_types()
-    rejected = _token_rejected_type()
     seen: list[BaseException] = [exc]
     visited: set[int] = set()
     while seen:
@@ -116,7 +108,7 @@ def is_token_rejection(exc: BaseException) -> bool:
         if id(e) in visited:
             continue
         visited.add(id(e))
-        if rejected is not None and isinstance(e, rejected):
+        if isinstance(e, McpTokenRejected):
             return True
         if isinstance(e, status_errors) and e.response.status_code in (401, 403):
             return True
@@ -128,12 +120,10 @@ def is_token_rejection(exc: BaseException) -> bool:
 
 
 async def _call_notion(access_token: str, tool_name: str, **kwargs: Any) -> Any:
-    try:
-        from anton.core.mcp.errors import McpPermanentError
-        from anton.core.mcp.servers import mcp_server_url
-        from anton.core.mcp.wiring import call_mcp_tool
-    except ImportError as exc:
-        raise NotionSearchUnavailable("installed anton has no MCP client") from exc
+    from anton.core.mcp.errors import McpPermanentError
+    from anton.core.mcp.servers import mcp_server_url
+    from anton.core.mcp.wiring import call_mcp_tool
+
     if mcp_server_url("notion") is None:
         raise NotionSearchUnavailable("installed anton has no Notion MCP server URL")
     try:

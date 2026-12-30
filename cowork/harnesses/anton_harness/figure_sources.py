@@ -123,6 +123,8 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlsplit
 
+from anton.core.mcp.access import returns_records
+from anton.core.mcp.names import parse_namespaced_tool_name
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, ValidationError
 
 from cowork.common.history_scrub import scrub_credentials
@@ -149,16 +151,6 @@ from cowork.schemas.project_files import CANONICAL_PROJECT_MEMORY_PATHS
 
 if TYPE_CHECKING:
     from anton.core.mcp.names import ToolNameParts
-
-try:
-    from anton.core.mcp.access import returns_records
-    from anton.core.mcp.names import parse_namespaced_tool_name
-except ImportError:
-    # An anton older than mindsdb/anton#585 cannot say which connector tools
-    # return the customer's records. There no connector tool is evidence
-    # (_records_tool).
-    returns_records = None
-    parse_namespaced_tool_name = None
 
 logger = get_logger(__name__)
 
@@ -1045,10 +1037,7 @@ def _records_tool(*, name: str) -> ToolNameParts | None:
     ``returns_records`` says the tool returns the customer's records, such
     as CRM objects or campaign analytics. None for any other name: a tool
     anton runs itself, a connector tool that returns docs, schema or account
-    details, a write tool, a tool of an engine anton has not classified, and
-    every name when the installed anton cannot classify them."""
-    if parse_namespaced_tool_name is None:
-        return None
+    details, a write tool, or a tool of an engine anton has not classified."""
     parts = parse_namespaced_tool_name(name=name)
     if parts is None or not returns_records(engine=parts.engine, tool=parts.tool_name):
         return None

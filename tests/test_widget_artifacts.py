@@ -6,6 +6,7 @@ leaves it out unless asked."""
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -191,6 +192,98 @@ def test_publish_artifact_refuses_a_widget_before_anything_is_built(widget_folde
     # A ValueError: 400 on the REST paths, a failed tool result for the agent.
     assert isinstance(refused.value, ValueError)
     assert str(refused.value) == WIDGET_PUBLISH_REFUSAL
+
+
+@pytest.fixture
+def nested_widget_page(tmp_path, local_mode, monkeypatch):
+    """A desktop widget whose page sits in a subfolder, with a live publish
+    record, so /publish/update gets as far as the publish."""
+    folder = tmp_path / "proj" / ".anton" / "artifacts" / "picker"
+    page = folder / "dist" / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("<html><body>pick</body></html>")
+    (folder / "metadata.json").write_text(json.dumps(
+        {"slug": "picker", "type": "html-app", "primary": "dist/index.html", "display": "widget"}
+    ))
+    (page.parent / ".published.json").write_text(json.dumps({"index.html": {
+        "published": True, "report_id": "rid-1", "url": "https://view.example/r/1", "mode": "public",
+    }}))
+
+    def no_upload(*_a, **_kw):
+        raise AssertionError("a widget is never uploaded")
+
+    for module in ("artifacts", "publish"):
+        monkeypatch.setattr(f"cowork.services.{module}._scan_artifact_dirs", lambda *, scope: [folder.parent])
+    monkeypatch.setattr("anton.publisher.publish", no_upload)
+    monkeypatch.setattr(publish, "desktop_publish_credential", lambda: ("k", "https://api.example"))
+    return page
+
+
+@pytest.mark.parametrize("addressed_by", ["folder", "page"])
+@pytest.mark.parametrize("route", ["/api/v1/publish/", "/api/v1/publish/update"])
+def test_the_desktop_routes_refuse_a_widget_with_a_nested_page(nested_widget_page, route, addressed_by):
+    from fastapi.testclient import TestClient
+
+    from cowork.server import create_app
+
+    path = nested_widget_page if addressed_by == "page" else nested_widget_page.parent.parent
+
+    refused = TestClient(create_app(), raise_server_exceptions=False).post(route, json={"path": str(path)})
+
+    assert (refused.status_code, refused.json().get("detail")) == (400, WIDGET_PUBLISH_REFUSAL)
+
+
+def test_the_agents_desktop_publish_refuses_a_widget_with_a_nested_page(nested_widget_page):
+    from cowork.harnesses.anton_harness.tools import _publish_artifact
+
+    with pytest.raises(publish.WidgetPublishRefused):
+        _publish_artifact(str(nested_widget_page))
+
+
+@pytest.mark.parametrize("inner", ["dist", "app"])
+@pytest.mark.parametrize("root_display,inner_display", [("widget", None), (None, "widget")])
+def test_only_the_artifacts_own_metadata_makes_it_a_widget(tmp_path, monkeypatch, inner, root_display, inner_display):
+    """A build can leave a metadata.json of its own beside the page or above it."""
+    folder = tmp_path / "artifacts" / "picker"
+    page = folder / inner / "index.html" if inner == "dist" else folder / inner / "dist" / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("<html></html>")
+    (folder / "metadata.json").write_text(json.dumps({"slug": "picker", "type": "html-app", "display": root_display}))
+    (folder / inner / "metadata.json").write_text(json.dumps({"title": "build", "display": inner_display}))
+
+    class PastTheWidgetCheck(Exception):
+        pass
+
+    def stop(*_a, **_kw):
+        raise PastTheWidgetCheck
+
+    monkeypatch.setattr(publish, "_a_hard_linked_file", stop)
+
+    with pytest.raises(publish.WidgetPublishRefused if root_display else PastTheWidgetCheck):
+        publish.publish_artifact(page, artifacts_base=folder.parent, api_key="k", publish_url="https://api.example")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege on Windows")
+def test_a_widget_doc_is_refused_when_its_page_links_to_another_artifact(tmp_path, monkeypatch):
+    def no_upload(*_a, **_kw):
+        raise AssertionError("a widget is never uploaded")
+
+    monkeypatch.setattr("anton.publisher.publish", no_upload)
+    base = tmp_path / "artifacts"
+    for slug, meta in (
+        ("picker", {"type": "document", "primary": "doc.cdoc.json", "display": "widget"}),
+        ("other", {"type": "html-app"}),
+    ):
+        (base / slug).mkdir(parents=True)
+        (base / slug / "metadata.json").write_text(json.dumps({"slug": slug, **meta}))
+    (base / "other" / "index.html").write_text("<html></html>")
+    (base / "picker" / "doc.cdoc.json").write_text("{}")
+    (base / "picker" / "doc.html").symlink_to(base / "other" / "index.html")
+
+    with pytest.raises(publish.WidgetPublishRefused):
+        publish.publish_artifact(
+            base / "picker", artifacts_base=base, api_key="k", publish_url="https://api.example",
+        )
 
 
 def test_autopublish_and_the_publishable_list_skip_a_widget(widget_folder, monkeypatch):
