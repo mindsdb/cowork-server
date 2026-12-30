@@ -296,64 +296,18 @@ def test_schema_migrations_rejects_database_from_newer_build(tmp_path, monkeypat
 
 
 def test_schema_migrations_upgrade_pre_alembic_database(tmp_path, monkeypatch):
+    """A pre-Alembic database holds the first revision's tables and no stamp.
+    One with later tables too is refused (tests/test_data_store_refusal.py)."""
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
     get_app_settings.cache_clear()
 
     db_path = tmp_path / "legacy.db"
     uri = _sqlite_uri(db_path)
     engine = create_engine(uri)
-    SQLModel.metadata.create_all(engine)
-
+    _upgrade_to(engine, uri, INITIAL_REVISION)
     with engine.begin() as connection:
-        connection.execute(text("ALTER TABLE messages DROP COLUMN harness"))
-        # A real pre-Alembic database predates the channel tables too; drop them
-        # so the upgrade path recreates them via the channels migration.
-        for table in (
-            "task_objects",
-            "channel_events",
-            "channel_sessions",
-            "channel_bindings",
-            "channel_installations",
-        ):
-            connection.execute(text(f"DROP TABLE IF EXISTS {table}"))
-        # It also predates the tenancy columns (a3f9c2e8b1d4); drop them (and
-        # their indexes — SQLite can't drop an indexed column) so that
-        # migration recreates them. uq_pins_item_user (d2e8f1a4c7b9) rides on
-        # pins.user_id and must go for the same reason.
-        for index in (
-            "ix_projects_org_id",
-            "ix_conversations_org_id",
-            # Rides on conversations.created_by (dce94d4bafc0).
-            "ix_conversations_org_id_created_by",
-            "ix_files_org_id",
-            "ix_schedules_org_id",
-            "ix_pins_user_id_org_id",
-            "uq_pins_item_user",
-            # The settings scope-split partial indexes (c8e1a4f7b2d9) filter on
-            # settings.scope, so they must go before that column is dropped too.
-            "uq_settings_key_global",
-            "uq_settings_key_org",
-            "uq_settings_key_user",
-        ):
-            connection.execute(text(f"DROP INDEX IF EXISTS {index}"))
-        # The settings row-shape CHECK (c8e1a4f7b2d9) references scope/org_id/
-        # user_id, so SQLite won't let those columns drop while it exists.
-        # Rebuild the table without it (batch) before the DROP COLUMN loop.
-        from alembic.migration import MigrationContext
-        from alembic.operations import Operations
-        _ops = Operations(MigrationContext.configure(connection))
-        with _ops.batch_alter_table("settings") as _batch:
-            _batch.drop_constraint("ck_settings_scope_shape", type_="check")
-        for table, column in (
-            ("projects", "org_id"), ("projects", "created_by"),
-            ("conversations", "org_id"), ("conversations", "created_by"),
-            ("messages", "created_by"),
-            ("files", "org_id"), ("files", "created_by"),
-            ("schedules", "org_id"), ("schedules", "created_by"),
-            ("pins", "user_id"), ("pins", "org_id"),
-            ("settings", "scope"), ("settings", "user_id"), ("settings", "org_id"),
-        ):
-            connection.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+        connection.execute(text("DROP TABLE alembic_version"))
+    assert "harness" not in _message_columns(db_path)
 
     run_schema_migrations(engine, uri)
 
@@ -1828,3 +1782,182 @@ def test_artifact_datasource_approvals_upgrade_and_downgrade(tmp_path, monkeypat
     assert not _has_table(db_path, "artifact_datasource_approvals")
     _upgrade_to(engine, uri, "head")
     assert _has_table(db_path, "artifact_datasource_approvals")
+
+
+def test_doc_theme_upgrade_and_downgrade(tmp_path, monkeypatch):
+    """A person's saved doc themes: one name per person whatever its case
+    (name_key), within an org and, for rows with no org (the desktop, and
+    settings left shared), through the partial index."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "doc-theme.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    assert _has_table(db_path, "doc_theme")
+    columns = {column["name"]: column for column in inspect(engine).get_columns("doc_theme")}
+    # SQLite holds sa.Uuid as CHAR(32), the 32 hex digits.
+    assert (str(columns["org_id"]["type"]), str(columns["user_id"]["type"])) == ("CHAR(32)", "CHAR(32)")
+    assert (columns["org_id"]["nullable"], columns["user_id"]["nullable"]) == (True, False)
+    theme = text(
+        "INSERT INTO doc_theme (id, org_id, user_id, name, name_key, font, text, background, page_width, tabs) "
+        "VALUES (:id, :org, :user, :name, :key, 'inter', '#e6e6e6', '#1e1f22', 760, 'left')"
+    )
+    with engine.begin() as connection:
+        connection.execute(theme, {"id": "a" * 32, "org": _ORG, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "b" * 32, "org": None, "user": _LOCAL_PERSON, "name": "Ocean", "key": "ocean"})
+        # Another org's row, the same person's no-org row and another person's row are distinct.
+        connection.execute(theme, {"id": "c" * 32, "org": _OTHER_ORG, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "d" * 32, "org": None, "user": _ALICE, "name": "Ocean", "key": "ocean"})
+        connection.execute(theme, {"id": "e" * 32, "org": _ORG, "user": _LOCAL_PERSON, "name": "Ocean", "key": "ocean"})
+        for duplicate in (
+            {"id": "1" * 32, "org": _ORG, "user": _ALICE, "name": "OCEAN", "key": "ocean"},
+            {"id": "2" * 32, "org": None, "user": _LOCAL_PERSON, "name": "ocean", "key": "ocean"},
+        ):
+            with pytest.raises(IntegrityError):
+                with connection.begin_nested():
+                    connection.execute(theme, duplicate)
+
+    down = ScriptDirectory.from_config(_alembic_config(uri)).get_revision("b4e7d1a9c3f2").down_revision
+    _downgrade_to(engine, uri, down)
+    assert not _has_table(db_path, "doc_theme")
+    _upgrade_to(engine, uri, "head")
+    assert _has_table(db_path, "doc_theme")
+
+
+def test_share_roles_backfill_what_each_could_do_before_and_go_on_downgrade(tmp_path, monkeypatch):
+    """ENG-5283 (e5283a1b2c3d): every principal a project or a skill was
+    shared with before roles keeps what it could do. A project's people,
+    teams and everyone are editors. A skill's people and everyone are
+    viewers, its teams editors, except beside everyone, where only
+    skills.write_org changed it, so they are viewers. The downgrade drops
+    the columns; the upgrade puts them back the same way."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "share-roles.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    _downgrade_to(engine, uri, "b4e7d1a9c3f2")
+    assert "org_role" not in {c["name"] for c in inspect(engine).get_columns("project_access")}
+
+    team, person = str(uuid.UUID(int=10)), str(uuid.UUID(int=11))
+    project = uuid.UUID(int=20).hex
+    with engine.begin() as connection:
+        connection.execute(
+            text("INSERT INTO projects (id, name, path, is_active) VALUES (:id, 'shared', '', 0)"), {"id": project},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO project_access (id, project_id, org_id, owner_user_id, org_allowed, allowed_team_ids,"
+                " allowed_user_ids, shared_notice, is_default) VALUES (:id, :project, :org, :owner, 1, :teams,"
+                " :users, 0, 0)"
+            ),
+            {"id": "a" * 32, "project": project, "org": _ORG, "owner": _ALICE,
+             "teams": json.dumps([team]), "users": json.dumps([person])},
+        )
+        # A person's own General: private, shared with nobody.
+        own = uuid.UUID(int=21).hex
+        connection.execute(
+            text("INSERT INTO projects (id, name, path, is_active) VALUES (:id, '_general-x', '', 0)"), {"id": own},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO project_access (id, project_id, org_id, owner_user_id, org_allowed, allowed_team_ids,"
+                " allowed_user_ids, shared_notice, is_default) VALUES (:id, :project, :org, :owner, 0, '[]', '[]',"
+                " 0, 1)"
+            ),
+            {"id": "d" * 32, "project": own, "org": _ORG, "owner": _ALICE},
+        )
+        skill = text(
+            "INSERT INTO skill_access (id, org_id, skill_slug, org_allowed, always_on, allowed_team_ids,"
+            " allowed_user_ids) VALUES (:id, :org, :slug, :everyone, 0, :teams, :users)"
+        )
+        connection.execute(skill, {"id": "b" * 32, "org": _ORG, "slug": "team-skill", "everyone": 0,
+                                   "teams": json.dumps([team]), "users": json.dumps([person])})
+        connection.execute(skill, {"id": "c" * 32, "org": _ORG, "slug": "org-skill", "everyone": 1,
+                                   "teams": json.dumps([team]), "users": "[]"})
+
+    _upgrade_to(engine, uri, "head")
+
+    def roles(table: str, where: str = "1=1") -> tuple:
+        with engine.connect() as connection:
+            row = connection.execute(
+                text(f"SELECT org_role, team_roles, user_roles FROM {table} WHERE {where}")
+            ).one()
+        return row[0], json.loads(row[1]), json.loads(row[2])
+
+    assert roles("project_access", "is_default = 0") == ("editor", {team: "editor"}, {person: "editor"})
+    # Nobody but its owner gets a role on a person's own General: it names no
+    # one, and everyone's role applies only with org_allowed, which it never has.
+    assert roles("project_access", "is_default = 1") == ("editor", {}, {})
+    assert roles("skill_access", "skill_slug = 'team-skill'") == ("viewer", {team: "editor"}, {person: "viewer"})
+    assert roles("skill_access", "skill_slug = 'org-skill'") == ("viewer", {team: "viewer"}, {})
+
+    _downgrade_to(engine, uri, "b4e7d1a9c3f2")
+    for table in ("project_access", "skill_access"):
+        assert not {"org_role", "team_roles", "user_roles"} & {c["name"] for c in inspect(engine).get_columns(table)}
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM skill_access")).scalar_one() == 2
+
+
+def test_builtin_projects_are_relabelled_my_workspace_and_back_on_downgrade(tmp_path, monkeypatch):
+    """ENG-5823 (e5823c4d9a1f): each person's built-in project (slug
+    ``_general-<id>``) reads as "My workspace" when it read "General", the
+    earlier "Personal", or had no label. One its person renamed keeps its
+    name, the slug never changes, and the org's General is left alone. The
+    downgrade gives "General" back."""
+    monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
+    get_app_settings.cache_clear()
+
+    db_path = tmp_path / "my-workspace.db"
+    uri = _sqlite_uri(db_path)
+    engine = create_engine(uri)
+    run_schema_migrations(engine, uri)
+    _downgrade_to(engine, uri, "a1c9e5766b24")
+
+    rows = {
+        "_general-aaa": None,
+        "_general-bbb": "General",
+        "_general-ccc": "Personal",
+        "_general-ddd": "Scratch",
+        "general": "General",
+        "xgeneral-eee": "General",
+    }
+    with engine.begin() as connection:
+        for index, (name, label) in enumerate(rows.items()):
+            connection.execute(
+                text(
+                    "INSERT INTO projects (id, name, display_name, path, is_active, org_id)"
+                    " VALUES (:id, :name, :label, '', 0, :org)"
+                ),
+                {"id": uuid.UUID(int=100 + index).hex, "name": name, "label": label, "org": _ORG},
+            )
+
+    def labels() -> dict:
+        with engine.connect() as connection:
+            return dict(
+                connection.execute(text("SELECT name, display_name FROM projects WHERE org_id = :org"), {"org": _ORG}).all()
+            )
+
+    _upgrade_to(engine, uri, "head")
+    assert labels() == {
+        "_general-aaa": "My workspace",
+        "_general-bbb": "My workspace",
+        "_general-ccc": "My workspace",
+        "_general-ddd": "Scratch",
+        "general": "General",
+        "xgeneral-eee": "General",
+    }
+
+    _downgrade_to(engine, uri, "a1c9e5766b24")
+    assert labels() == {
+        "_general-aaa": "General",
+        "_general-bbb": "General",
+        "_general-ccc": "General",
+        "_general-ddd": "Scratch",
+        "general": "General",
+        "xgeneral-eee": "General",
+    }

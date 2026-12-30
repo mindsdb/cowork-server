@@ -65,6 +65,7 @@ from cowork.streaming.buffer import FileStreamBuffer, read_records
 from cowork.streaming.recovery import seal_orphan_turns_in_history
 
 from _fakes import PausedModel, inline_run_db
+from tests.support.waits import HANG_SECONDS
 
 # Seconds; the one_connection_pool fixture's POOL_TIMEOUT.
 WAIT = 2
@@ -174,17 +175,9 @@ async def _take_the_only_connection(engine):
         pytest.fail("the turn held the pool's only connection while its model answered")
 
 
-def _logging_on(monkeypatch, logger: logging.Logger) -> None:
-    """Turn a module's logger back on for caplog. The migration tests' alembic
-    env calls fileConfig, which disables every logger that existed before it
-    for the rest of the session."""
-    monkeypatch.setattr(logger, "disabled", False)
-
-
 def _state_changes_logged(caplog) -> list[str]:
     """IllegalStateChangeError tracebacks logged so far: a session closed
-    while a worker thread still used it. Callers turn on the loggers that
-    would carry one (_logging_on)."""
+    while a worker thread still used it."""
     return [
         record.getMessage() for record in caplog.records
         if record.exc_info and type(record.exc_info[1]).__name__ == "IllegalStateChangeError"
@@ -240,13 +233,13 @@ async def test_an_answer_holds_no_connection_between_its_database_units(monkeypa
 
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "what was it again?"))
-        await asyncio.wait_for(gate_entered.wait(), timeout=10)
+        await asyncio.wait_for(gate_entered.wait(), timeout=HANG_SECONDS)
         held["gate"].append(pool.checkedout())
         gate_release.set()
-        await asyncio.wait_for(model.answering.wait(), timeout=10)
+        await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
         held["model"].append(pool.checkedout())
         model.release.set()
-        answered = await asyncio.wait_for(answer, timeout=10)
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
 
     assert answered.status_code == 200, answered.text
     assert _frames(answered.text)[-1][0] == "response.completed"
@@ -338,7 +331,7 @@ async def test_a_turn_checks_out_off_the_event_loop_one_connection_per_thread(mo
     try:
         with _logging_checkouts(engine) as log:
             async with _client() as client:
-                answered = await asyncio.wait_for(_ask(client, conversation_id, "q3"), timeout=10)
+                answered = await asyncio.wait_for(_ask(client, conversation_id, "q3"), timeout=HANG_SECONDS)
     finally:
         shutil.rmtree(artifact, ignore_errors=True)
 
@@ -354,6 +347,42 @@ async def test_a_turn_checks_out_off_the_event_loop_one_connection_per_thread(mo
         assert session.exec(session.select(TaskObject).where(
             TaskObject.conversation_id == conversation_id, TaskObject.ref == slug,
         )).first() is not None
+
+
+async def test_a_turn_hands_the_agents_list_to_the_link_title_sync(monkeypatch):
+    conversation_id = _conversation(turns=[("q1", "a1")])
+    with unit_session(scope=LOCAL_SCOPE) as session:
+        project_path = Path(ConversationService(session).get_conversation(conversation_id).project.path)
+    base = project_path / ".anton" / "artifacts"
+    slug = f"rename-test-{uuid4().hex[:8]}"
+    artifact = base / slug
+
+    async def rename_a_published_artifact(session):
+        artifact.mkdir(parents=True)
+        (artifact / "index.html").write_text("<html></html>")
+        (artifact / ".published.json").write_text("{}")
+        (artifact / "metadata.json").write_text(json.dumps({"slug": slug, "name": "Renamed", "type": "html-app"}))
+        session.artifacts_touched = {slug}
+
+    model = PausedModel(before_answer=rename_a_published_artifact)
+    model.release.set()
+    monkeypatch.setattr(harness_mod, "build_chat_session", model.build)
+    calls = []
+
+    async def record(artifacts_base, scope, *, project_id, tracked, **_kw):
+        calls.append({"base": artifacts_base, "project_id": project_id, "tracked": set(tracked or ())})
+
+    monkeypatch.setattr("cowork.services.artifact_rename.sync_turn_link_titles", record)
+    try:
+        async with _client() as client:
+            answered = await asyncio.wait_for(_ask(client, conversation_id, "q2"), timeout=HANG_SECONDS)
+    finally:
+        shutil.rmtree(artifact, ignore_errors=True)
+
+    assert answered.status_code == 200, answered.text
+    assert len(calls) == 1
+    assert calls[0]["base"] == base and calls[0]["tracked"] == {slug}
+    assert calls[0]["project_id"] is not None
 
 
 async def test_a_direct_answer_checks_out_off_the_event_loop_one_connection_per_thread(monkeypatch):
@@ -377,7 +406,7 @@ async def test_a_direct_answer_checks_out_off_the_event_loop_one_connection_per_
 
     with _logging_checkouts(engine) as log:
         async with _client() as client:
-            answered = await asyncio.wait_for(_ask(client, uuid4(), "hi"), timeout=10)
+            answered = await asyncio.wait_for(_ask(client, uuid4(), "hi"), timeout=HANG_SECONDS)
 
     assert answered.status_code == 200, answered.text
     assert _frames(answered.text)[-1][0] == "response.completed"
@@ -429,12 +458,12 @@ async def test_a_save_that_fails_at_turn_end_ends_the_stream_as_failed(request, 
     held = None
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
-        await asyncio.wait_for(model.answering.wait(), timeout=10)
+        await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
         if one_connection_pool is not None:
             held = await _take_the_only_connection(one_connection_pool)
         model.release.set()
         try:
-            answered = await asyncio.wait_for(answer, timeout=5 * WAIT)
+            answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
         finally:
             if held is not None:
                 held.close()
@@ -467,11 +496,11 @@ async def test_three_answers_through_a_one_connection_pool_all_complete(one_conn
     async with _client() as client:
         answers = [asyncio.create_task(_ask(client, cid, f"question {i}")) for i, cid in enumerate(conversations)]
         try:
-            await _until(lambda: model.turns == 3 or any(a.done() for a in answers), timeout=5 * WAIT)
+            await _until(lambda: model.turns == 3 or any(a.done() for a in answers), timeout=HANG_SECONDS)
         finally:
             all_waiting, held_while_waiting = model.turns, one_connection_pool.pool.checkedout()
             model.release.set()
-        answered = await asyncio.wait_for(asyncio.gather(*answers), timeout=5 * WAIT)
+        answered = await asyncio.wait_for(asyncio.gather(*answers), timeout=HANG_SECONDS)
 
     assert [a.status_code for a in answered] == [200, 200, 200], [a.text[:200] for a in answered]
     assert all_waiting == 3
@@ -492,8 +521,6 @@ async def test_a_stop_during_the_turn_end_save_leaves_the_stream_and_the_databas
     connection. The Stop waits for the save: the stream ends completed with
     the answer saved, or failed with nothing saved, and nothing closes a
     session a worker thread is using."""
-    _logging_on(monkeypatch, responses_mod.logger)
-    _logging_on(monkeypatch, units.logger)
     conversation_id = uuid4()
     model = PausedModel()
     monkeypatch.setattr(harness_mod, "build_chat_session", model.build)
@@ -501,7 +528,7 @@ async def test_a_stop_during_the_turn_end_save_leaves_the_stream_and_the_databas
 
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
-        await asyncio.wait_for(model.answering.wait(), timeout=10)
+        await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
         held = await _take_the_only_connection(one_connection_pool)
         try:
             model.release.set()
@@ -511,10 +538,10 @@ async def test_a_stop_during_the_turn_end_save_leaves_the_stream_and_the_databas
             stop_waited_for_the_save = not stop.done()
             if connection_frees:
                 held.close()
-            assert await asyncio.wait_for(stop, timeout=5 * WAIT) is True
+            assert await asyncio.wait_for(stop, timeout=HANG_SECONDS) is True
         finally:
             held.close()
-        answered = await asyncio.wait_for(answer, timeout=5 * WAIT)
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
 
     assert stop_waited_for_the_save
     assert _state_changes_logged(caplog) == []
@@ -538,8 +565,6 @@ async def test_a_cancel_during_the_turn_start_unit_waits_for_it_and_finalizes_th
     turn then ends as a cancel after its start does: the question is
     finalized rather than left pending for good, and the stream and the
     database agree."""
-    _logging_on(monkeypatch, responses_mod.logger)
-    _logging_on(monkeypatch, units.logger)
     conversation_id = uuid4()
     model = PausedModel()
     monkeypatch.setattr(harness_mod, "build_chat_session", model.build)
@@ -548,7 +573,7 @@ async def test_a_cancel_during_the_turn_start_unit_waits_for_it_and_finalizes_th
 
     def slow_start(session, **kwargs):
         entered.set()
-        proceed.wait(timeout=10)
+        proceed.wait(timeout=HANG_SECONDS)
         return start_turn(session, **kwargs)
 
     monkeypatch.setattr(responses_mod, "_start_turn", slow_start)
@@ -563,8 +588,8 @@ async def test_a_cancel_during_the_turn_start_unit_waits_for_it_and_finalizes_th
         await asyncio.sleep(0.3)
         cancel_waited_for_the_unit = not cancelling.done()
         proceed.set()
-        assert await asyncio.wait_for(cancelling, timeout=10) in {True, 1}
-        answered = await asyncio.wait_for(answer, timeout=10)
+        assert await asyncio.wait_for(cancelling, timeout=HANG_SECONDS) in {True, 1}
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
 
     assert cancel_waited_for_the_unit
     assert _state_changes_logged(caplog) == []
@@ -593,7 +618,6 @@ async def test_a_second_cancel_during_a_branchs_save_leaves_the_stream_and_the_d
     answer: a second Stop, say, or a shutdown after a Stop. It waits for the
     save, so the stream ends the way the turn did, with the frame that names
     the saved row, and no seal has to end it with a generic error."""
-    _logging_on(monkeypatch, responses_mod.logger)
     conversation_id = uuid4()
 
     async def model_fails(_session):
@@ -606,7 +630,7 @@ async def test_a_second_cancel_during_a_branchs_save_leaves_the_stream_and_the_d
 
     def slow_save(self, *args, **kwargs):
         entered.set()
-        proceed.wait(timeout=10)
+        proceed.wait(timeout=HANG_SECONDS)
         return save(self, *args, **kwargs)
 
     monkeypatch.setattr(ConversationService, "save_assistant_turn", slow_save)
@@ -615,14 +639,14 @@ async def test_a_second_cancel_during_a_branchs_save_leaves_the_stream_and_the_d
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
         stops = []
         if branch == "stop":
-            await asyncio.wait_for(model.answering.wait(), timeout=10)
+            await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
             stops.append(asyncio.create_task(registry.cancel(str(conversation_id))))
         await _until(entered.is_set)
         stops.append(asyncio.create_task(registry.cancel(str(conversation_id))))
         await asyncio.sleep(0.2)
         proceed.set()
-        await asyncio.wait_for(asyncio.gather(*stops), timeout=10)
-        answered = await asyncio.wait_for(answer, timeout=10)
+        await asyncio.wait_for(asyncio.gather(*stops), timeout=HANG_SECONDS)
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
 
     frames = _frames(answered.text)
     assert [(r.role, r.pending) for r in _rows(conversation_id)] == [("user", False), ("assistant", False)]
@@ -653,7 +677,7 @@ async def test_a_stop_during_a_direct_answers_save_waits_for_it(monkeypatch):
 
     def slow_save(self, *args, **kwargs):
         entered.set()
-        proceed.wait(timeout=10)
+        proceed.wait(timeout=HANG_SECONDS)
         return save(self, *args, **kwargs)
 
     monkeypatch.setattr(ConversationService, "save_assistant_turn", slow_save)
@@ -665,8 +689,8 @@ async def test_a_stop_during_a_direct_answers_save_waits_for_it(monkeypatch):
         await asyncio.sleep(0.2)
         stop_waited_for_the_save = not stop.done()
         proceed.set()
-        await asyncio.wait_for(stop, timeout=10)
-        answered = await asyncio.wait_for(answer, timeout=10)
+        await asyncio.wait_for(stop, timeout=HANG_SECONDS)
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
 
     assert stop_waited_for_the_save
     assert _frames(answered.text)[-1][0] == "response.completed"
@@ -695,7 +719,7 @@ async def test_a_deleted_turns_save_and_the_next_turns_question_never_interleave
             if "save_assistant_turn" in {frame.name for frame in traceback.extract_stack()}:
                 order.append("deleted turn's save numbered its row")
                 first_save_numbered.set()
-                finish_first_save.wait(timeout=10)
+                finish_first_save.wait(timeout=HANG_SECONDS)
         return seq
 
     loop_thread = threading.get_ident()
@@ -711,7 +735,7 @@ async def test_a_deleted_turns_save_and_the_next_turns_question_never_interleave
     async with _client() as client:
         # Its stream never ends: a deleted turn writes no terminal record.
         first = asyncio.create_task(_ask(client, conversation_id, "one"))
-        await asyncio.wait_for(model.answering.wait(), timeout=10)
+        await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
         deleted_turn = registry.get(str(conversation_id)).task
         model.release.set()
         await _until(first_save_numbered.is_set)
@@ -720,8 +744,8 @@ async def test_a_deleted_turns_save_and_the_next_turns_question_never_interleave
         await asyncio.sleep(0.5)
         order.append("deleted turn's save released")
         finish_first_save.set()
-        answered = await asyncio.wait_for(second, timeout=10)
-        await asyncio.wait_for(asyncio.gather(deleted_turn, return_exceptions=True), timeout=10)
+        answered = await asyncio.wait_for(second, timeout=HANG_SECONDS)
+        await asyncio.wait_for(asyncio.gather(deleted_turn, return_exceptions=True), timeout=HANG_SECONDS)
         first.cancel()
 
     assert answered.status_code == 200, answered.text
@@ -791,7 +815,7 @@ async def test_a_channel_turns_saves_wait_for_the_conversations_write_lock(monke
     await asyncio.sleep(0.2)
     saved_while_the_ui_turn_saved = list(saved)
     release.set()
-    outcome = await asyncio.wait_for(channel_turn, timeout=5)
+    outcome = await asyncio.wait_for(channel_turn, timeout=HANG_SECONDS)
     await ui_turn
 
     assert saved_while_the_ui_turn_saved == []
@@ -846,7 +870,7 @@ async def test_a_channel_turn_does_not_load_the_conversations_history(monkeypatc
     monkeypatch.setattr(channel_runtime, "ConversationService", _Service)
     monkeypatch.setattr(channel_runtime, "run_db", inline_run_db(None))
 
-    outcome = await asyncio.wait_for(runtime._run_anton(None, _Conversation(), event), timeout=5)
+    outcome = await asyncio.wait_for(runtime._run_anton(None, _Conversation(), event), timeout=HANG_SECONDS)
 
     assert outcome.reply == "ok"
 
@@ -895,7 +919,7 @@ async def test_a_remote_channel_turn_reads_its_seed_and_saves_its_memory_in_a_po
 
     with use_settings_scope(LOCAL_SCOPE):
         outcome = await asyncio.wait_for(
-            runtime._run_anton(LOCAL_SCOPE, SimpleNamespace(id=conversation_id), event), timeout=WAIT * 5,
+            runtime._run_anton(LOCAL_SCOPE, SimpleNamespace(id=conversation_id), event), timeout=HANG_SECONDS,
         )
 
     assert outcome.reply == "ok"
@@ -914,7 +938,7 @@ async def test_a_turn_deleted_while_its_save_waits_saves_nothing(one_connection_
 
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
-        await asyncio.wait_for(model.answering.wait(), timeout=10)
+        await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
         handle = registry.get(str(conversation_id))
         held = await _take_the_only_connection(one_connection_pool)
         try:
@@ -924,7 +948,7 @@ async def test_a_turn_deleted_while_its_save_waits_saves_nothing(one_connection_
             await asyncio.sleep(0.2)
         finally:
             held.close()
-        await asyncio.wait_for(asyncio.gather(handle.task, return_exceptions=True), timeout=5 * WAIT)
+        await asyncio.wait_for(asyncio.gather(handle.task, return_exceptions=True), timeout=HANG_SECONDS)
         answer.cancel()
 
     assert [(r.role, r.pending) for r in _rows(conversation_id)] == [("user", True)]
@@ -941,7 +965,7 @@ async def test_a_turn_deleted_before_its_start_writes_does_not_restore_the_quest
 
     def paused_start(session, **kwargs):
         entered.set()
-        assert proceed.wait(timeout=10)
+        assert proceed.wait(timeout=HANG_SECONDS)
         return start_turn(session, **kwargs)
 
     def delete_history():
@@ -959,7 +983,7 @@ async def test_a_turn_deleted_before_its_start_writes_does_not_restore_the_quest
             await asyncio.to_thread(delete_history)
         finally:
             proceed.set()
-        await asyncio.wait_for(asyncio.gather(handle.task, return_exceptions=True), timeout=10)
+        await asyncio.wait_for(asyncio.gather(handle.task, return_exceptions=True), timeout=HANG_SECONDS)
         answer.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await answer
@@ -979,10 +1003,10 @@ async def test_a_stop_whose_final_save_fails_reports_failure(monkeypatch):
 
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
-        await asyncio.wait_for(model.answering.wait(), timeout=10)
+        await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
         monkeypatch.setattr(ConversationService, "save_assistant_turn", failed_save)
         assert await registry.cancel(str(conversation_id)) is True
-        answered = await asyncio.wait_for(answer, timeout=10)
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
 
     assert _frames(answered.text)[-1][0] == "response.failed"
     assert _terminal(conversation_id) == "Error"
@@ -1007,7 +1031,7 @@ async def test_an_interrupted_turn_whose_save_fails_is_left_for_boot_recovery(mo
 
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
-        await asyncio.wait_for(model.answering.wait(), timeout=10)
+        await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
         monkeypatch.setattr(ConversationService, "save_assistant_turn", failed_save)
         handle = registry.get(str(conversation_id))
         if how == "shutdown":
@@ -1020,7 +1044,7 @@ async def test_an_interrupted_turn_whose_save_fails_is_left_for_boot_recovery(mo
             handle.lifecycle.timed_out = True
             handle.task.cancel()
             await asyncio.gather(handle.task, return_exceptions=True)
-        answered = await asyncio.wait_for(answer, timeout=10)
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
     monkeypatch.setattr(ConversationService, "save_assistant_turn", save)
 
     last_kind, last = _frames(answered.text)[-1]
@@ -1058,7 +1082,7 @@ async def test_an_error_whose_save_fails_keeps_its_own_code(monkeypatch):
     conversation_id = uuid4()
 
     async with _client() as client:
-        answered = await asyncio.wait_for(_ask(client, conversation_id, "hi"), timeout=10)
+        answered = await asyncio.wait_for(_ask(client, conversation_id, "hi"), timeout=HANG_SECONDS)
 
     last_kind, last = _frames(answered.text)[-1]
     assert last_kind == "response.failed"
@@ -1082,7 +1106,7 @@ async def test_a_stop_during_the_content_repair_still_ends_the_turn_as_that_erro
 
     def slow_repair(self, conversation_id):
         repairing.set()
-        proceed.wait(timeout=10)
+        proceed.wait(timeout=HANG_SECONDS)
         return repair(self, conversation_id)
 
     monkeypatch.setattr(ConversationService, "repair_image_content", slow_repair)
@@ -1094,8 +1118,8 @@ async def test_a_stop_during_the_content_repair_still_ends_the_turn_as_that_erro
         stop = asyncio.create_task(registry.cancel(str(conversation_id)))
         await asyncio.sleep(0.3)
         proceed.set()
-        assert await asyncio.wait_for(stop, timeout=10) is True
-        answered = await asyncio.wait_for(answer, timeout=10)
+        assert await asyncio.wait_for(stop, timeout=HANG_SECONDS) is True
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
 
     assert _frames(answered.text)[-1][1]["code"] == "content_recovery"
     assert _terminal(conversation_id) == "Error"
@@ -1121,7 +1145,7 @@ async def test_stop_waits_for_artifact_cleanup_without_blocking_the_loop(one_con
     try:
         async with _client() as client:
             answer = asyncio.create_task(_ask(client, conversation_id, "make an artifact"))
-            await asyncio.wait_for(model.answering.wait(), timeout=10)
+            await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
             held = await _take_the_only_connection(one_connection_pool)
             try:
                 model.release.set()
@@ -1131,8 +1155,8 @@ async def test_stop_waits_for_artifact_cleanup_without_blocking_the_loop(one_con
                 assert not stopping.done()
             finally:
                 held.close()
-            assert await asyncio.wait_for(stopping, timeout=10) is True
-            await asyncio.wait_for(answer, timeout=10)
+            assert await asyncio.wait_for(stopping, timeout=HANG_SECONDS) is True
+            await asyncio.wait_for(answer, timeout=HANG_SECONDS)
         from cowork.models.task_object import TaskObject
         with unit_session(scope=LOCAL_SCOPE) as session:
             assert session.exec(session.select(TaskObject).where(
@@ -1174,10 +1198,10 @@ async def test_a_question_sent_again_after_a_refused_turn_streams_its_own_answer
     conversation_id = uuid4()
 
     async with _client() as client:
-        first = await asyncio.wait_for(_ask(client, conversation_id, "hi"), timeout=10)
-        await asyncio.wait_for(registry.get(str(conversation_id)).task, timeout=10)
-        again = await asyncio.wait_for(_ask(client, conversation_id, "hi"), timeout=10)
-        await asyncio.wait_for(registry.get(str(conversation_id)).task, timeout=10)
+        first = await asyncio.wait_for(_ask(client, conversation_id, "hi"), timeout=HANG_SECONDS)
+        await asyncio.wait_for(registry.get(str(conversation_id)).task, timeout=HANG_SECONDS)
+        again = await asyncio.wait_for(_ask(client, conversation_id, "hi"), timeout=HANG_SECONDS)
+        await asyncio.wait_for(registry.get(str(conversation_id)).task, timeout=HANG_SECONDS)
 
     first_frames, again_frames = _frames(first.text), _frames(again.text)
     assert (first_frames[-1][0], first_frames[-1][1]["code"]) == ("response.failed", SERVER_BUSY_CODE)
@@ -1214,7 +1238,7 @@ async def test_two_first_sends_for_one_new_conversation_get_one_answer_and_one_r
         sends = [asyncio.create_task(_ask(client, conversation_id, "one")) for _ in range(2)]
         await asyncio.wait(sends, timeout=10, return_when=asyncio.FIRST_COMPLETED)
         model.release.set()
-        answered = await asyncio.wait_for(asyncio.gather(*sends), timeout=10)
+        answered = await asyncio.wait_for(asyncio.gather(*sends), timeout=HANG_SECONDS)
 
     assert sorted(a.status_code for a in answered) == [200, 409], [a.text[:200] for a in answered]
     assert [(r.role, r.pending) for r in _rows(conversation_id)] == [("user", False), ("assistant", False)]
@@ -1274,10 +1298,10 @@ async def test_a_scheduled_turn_completes_and_holds_no_connection_while_it_answe
     with _a_daily_schedule(due=datetime(2026, 6, 25, 9, 0, tzinfo=timezone.utc)) as schedule_id:
         with _logging_checkouts(_app_engine()) as log:
             run = asyncio.create_task(scheduler.execute_schedule(schedule_id, is_manual=True))
-            await asyncio.wait_for(model.answering.wait(), timeout=10)
+            await asyncio.wait_for(model.answering.wait(), timeout=HANG_SECONDS)
             held_while_answering = pool.checkedout()
             model.release.set()
-            await asyncio.wait_for(run, timeout=10)
+            await asyncio.wait_for(run, timeout=HANG_SECONDS)
         finished = _finished_run(schedule_id)
 
     assert held_while_answering == 0
@@ -1294,7 +1318,6 @@ async def test_a_scheduler_poll_that_finds_the_pool_held_never_stalls_the_loop(
     """The scheduler's poll is a unit too. While the pool's only connection
     is held elsewhere, each poll is refused after POOL_TIMEOUT and says so,
     and the event loop keeps running meanwhile."""
-    _logging_on(monkeypatch, scheduler.logger)
     monkeypatch.setattr(scheduler, "_POLL_INTERVAL_SECONDS", 0)
     ticks = 0
 
@@ -1344,7 +1367,7 @@ async def test_a_scheduled_runs_last_writes_land_after_the_pool_refuses_them(mon
     monkeypatch.setattr(scheduler, "run_db", full_pool_once)
 
     with _a_daily_schedule(due=datetime(2026, 6, 25, 9, 0, tzinfo=timezone.utc)) as schedule_id:
-        await asyncio.wait_for(scheduler.execute_schedule(schedule_id, is_manual=False), timeout=10)
+        await asyncio.wait_for(scheduler.execute_schedule(schedule_id, is_manual=False), timeout=HANG_SECONDS)
         finished = _finished_run(schedule_id)
 
     assert refusals == [refused]
@@ -1425,10 +1448,10 @@ async def test_a_remote_answer_holds_no_connection_while_the_pod_answers(monkeyp
         with _logging_checkouts(engine) as log:
             async with _client() as client:
                 answer = asyncio.create_task(_ask(client, conversation_id, "q3"))
-                await asyncio.wait_for(replying.wait(), timeout=10)
+                await asyncio.wait_for(replying.wait(), timeout=HANG_SECONDS)
                 held["replies"].append(pool.checkedout())
                 release.set()
-                answered = await asyncio.wait_for(answer, timeout=10)
+                answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
     finally:
         shutil.rmtree(artifact, ignore_errors=True)
         shutil.rmtree(workspace, ignore_errors=True)
@@ -1481,11 +1504,11 @@ async def test_a_remote_turn_that_finds_the_pool_full_ends_as_server_busy(one_co
 
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
-        await asyncio.wait_for(gate_entered.wait(), timeout=10)
+        await asyncio.wait_for(gate_entered.wait(), timeout=HANG_SECONDS)
         held = await _take_the_only_connection(one_connection_pool)
         gate_release.set()
         try:
-            answered = await asyncio.wait_for(answer, timeout=5 * WAIT)
+            answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
         finally:
             held.close()
 
@@ -1555,9 +1578,9 @@ async def test_a_stop_during_a_remote_frame_records_the_pods_artifact_before_the
     try:
         async with _client() as client:
             answer = asyncio.create_task(_ask(client, conversation_id, "make a report"))
-            await asyncio.wait_for(appending.wait(), timeout=10)
+            await asyncio.wait_for(appending.wait(), timeout=HANG_SECONDS)
             assert await registry.get(str(conversation_id)).cancel()
-            answered = await asyncio.wait_for(answer, timeout=10)
+            answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
     finally:
         shutil.rmtree(artifact, ignore_errors=True)
         shutil.rmtree(workspace, ignore_errors=True)
@@ -1586,7 +1609,7 @@ def _paused_unit(monkeypatch, name: str) -> tuple[threading.Event, threading.Eve
 
     def paused(session, **kwargs):
         entered.set()
-        proceed.wait(timeout=10)
+        proceed.wait(timeout=HANG_SECONDS)
         return unit(session, **kwargs)
 
     monkeypatch.setattr(responses_mod, name, paused)
@@ -1605,8 +1628,8 @@ async def _stop_while_paused(
         await asyncio.sleep(0.3)
         stop_waited_for_the_unit = not stop.done()
         proceed.set()
-        assert await asyncio.wait_for(stop, timeout=10) is True
-        return await asyncio.wait_for(answer, timeout=10), stop_waited_for_the_unit
+        assert await asyncio.wait_for(stop, timeout=HANG_SECONDS) is True
+        return await asyncio.wait_for(answer, timeout=HANG_SECONDS), stop_waited_for_the_unit
 
 
 async def test_a_stop_during_the_remote_question_save_waits_for_it_and_finalizes_the_question(monkeypatch):
@@ -1671,10 +1694,10 @@ async def test_a_remote_stop_whose_final_save_fails_reports_failure(monkeypatch,
     conversation_id = _conversation()
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
-        await asyncio.wait_for(replying.wait(), timeout=10)
+        await asyncio.wait_for(replying.wait(), timeout=HANG_SECONDS)
         monkeypatch.setattr(ConversationService, "save_assistant_turn", failed_save)
         assert await registry.cancel(str(conversation_id)) is True
-        answered = await asyncio.wait_for(answer, timeout=10)
+        answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
 
     kind, failed = _frames(answered.text)[-1]
     assert kind == "response.failed"
@@ -1709,7 +1732,7 @@ async def test_a_remote_error_whose_save_fails_keeps_its_own_code_and_reset_at(m
     conversation_id = _conversation()
     monkeypatch.setattr(ConversationService, "save_assistant_turn", failed_save)
     async with _client() as client:
-        answered = await asyncio.wait_for(_ask(client, conversation_id, "hi"), timeout=10)
+        answered = await asyncio.wait_for(_ask(client, conversation_id, "hi"), timeout=HANG_SECONDS)
 
     kind, failed = _frames(answered.text)[-1]
     assert kind == "response.failed"
@@ -1749,12 +1772,12 @@ async def test_a_remote_answer_whose_save_fails_ends_the_stream_as_failed(reques
     held = None
     async with _client() as client:
         answer = asyncio.create_task(_ask(client, conversation_id, "hi"))
-        await asyncio.wait_for(replying.wait(), timeout=10)
+        await asyncio.wait_for(replying.wait(), timeout=HANG_SECONDS)
         if one_connection_pool is not None:
             held = await _take_the_only_connection(one_connection_pool)
         release.set()
         try:
-            answered = await asyncio.wait_for(answer, timeout=5 * WAIT)
+            answered = await asyncio.wait_for(answer, timeout=HANG_SECONDS)
         finally:
             if held is not None:
                 held.close()
@@ -1842,10 +1865,10 @@ async def test_a_connector_probe_holds_no_connection_while_it_runs(monkeypatch):
                     "conversation_id": str(conversation_id), "values": {"password": "hunter2"},
                 },
             ))
-            await asyncio.wait_for(_PausedProbe.probing.wait(), timeout=10)
+            await asyncio.wait_for(_PausedProbe.probing.wait(), timeout=HANG_SECONDS)
             held_while_probing = pool.checkedout()
             _PausedProbe.release.set()
-            answered = await asyncio.wait_for(submitted, timeout=10)
+            answered = await asyncio.wait_for(submitted, timeout=HANG_SECONDS)
 
     assert answered.status_code == 200, answered.text
     completed = _frames(answered.text)[-1]
@@ -1866,7 +1889,6 @@ async def test_a_connector_probe_that_finds_the_pool_full_tells_the_form_cowork_
     is busy, with the wait, the probe never starts, and the refusal is
     logged as a warning, without a traceback."""
     probe_handler = _probe_runs_against_a_stand_in_form(monkeypatch)
-    _logging_on(monkeypatch, probe_handler.logger)
 
     class _NeverStarts:
         def __init__(self, **_kwargs) -> None:
@@ -1880,7 +1902,7 @@ async def test_a_connector_probe_that_finds_the_pool_full_tells_the_form_cowork_
             answered = await asyncio.wait_for(client.post(
                 "/api/v1/connectors/submissions/",
                 json={"connector_id": "postgres", "name": "warehouse", "values": {"password": "hunter2"}},
-            ), timeout=5 * WAIT)
+            ), timeout=HANG_SECONDS)
     finally:
         held.close()
 
@@ -1901,7 +1923,6 @@ async def test_a_connector_probe_whose_conversation_read_is_refused_tells_the_fo
     Cowork is busy at that first refusal: no other unit is asked, and the
     probe never runs without the conversation its turn is saved into."""
     probe_handler = _probe_runs_against_a_stand_in_form(monkeypatch)
-    _logging_on(monkeypatch, probe_handler.logger)
 
     class _NeverStarts:
         def __init__(self, **_kwargs) -> None:
@@ -1927,7 +1948,7 @@ async def test_a_connector_probe_whose_conversation_read_is_refused_tells_the_fo
                     "connector_id": "postgres", "name": "warehouse",
                     "conversation_id": str(conversation_id), "values": {"password": "hunter2"},
                 },
-            ), timeout=5 * WAIT)
+            ), timeout=HANG_SECONDS)
     finally:
         held.close()
 
@@ -1951,7 +1972,6 @@ async def test_a_connector_probe_whose_settings_read_is_refused_ends_at_that_ref
     connection that frees afterwards does not put the busy text into the
     conversation's history."""
     probe_handler = _probe_runs_against_a_stand_in_form(monkeypatch)
-    _logging_on(monkeypatch, probe_handler.logger)
 
     class _NeverStarts:
         def __init__(self, **_kwargs) -> None:
@@ -1986,7 +2006,7 @@ async def test_a_connector_probe_whose_settings_read_is_refused_ends_at_that_ref
                     "connector_id": "postgres", "name": "warehouse",
                     "conversation_id": str(conversation_id), "values": {"password": "hunter2"},
                 },
-            ), timeout=5 * WAIT)
+            ), timeout=HANG_SECONDS)
     finally:
         for connection in held:
             connection.close()
@@ -2012,7 +2032,6 @@ async def test_a_connector_probe_whose_save_fails_still_ends_completed(monkeypat
     status, because the form holds the outcome, and the failed save is
     logged with its traceback."""
     probe_handler = _probe_runs_against_a_stand_in_form(monkeypatch)
-    _logging_on(monkeypatch, probe_handler.logger)
     release = asyncio.Event()
     release.set()
     monkeypatch.setattr(_PausedProbe, "probing", asyncio.Event())
@@ -2032,7 +2051,7 @@ async def test_a_connector_probe_whose_save_fails_still_ends_completed(monkeypat
                 "connector_id": "postgres", "name": "warehouse",
                 "conversation_id": str(conversation_id), "values": {"password": "hunter2"},
             },
-        ), timeout=10)
+        ), timeout=HANG_SECONDS)
 
     assert answered.status_code == 200, answered.text
     kind, completed = _frames(answered.text)[-1]

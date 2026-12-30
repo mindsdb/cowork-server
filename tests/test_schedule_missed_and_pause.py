@@ -441,12 +441,43 @@ async def test_run_now_at_0955_preserves_the_1000_occurrence(made, turns, monkey
             assert datetime.fromisoformat(task["nextRunAt"]) == due + timedelta(days=1)
 
 
-async def test_renaming_a_done_one_off_keeps_it_done_even_with_a_future_time(made, turns):
+@pytest.mark.parametrize("change", ["pause", "retime"])
+async def test_poll_cannot_claim_a_slot_the_user_changed(made, turns, change):
+    schedule_id = made(cadence="once", next_run_at=SLOT)
+    (due,) = _poll(schedule_id)
+    if change == "pause":
+        _service(lambda s: s.pause_schedule(schedule_id))
+    else:
+        _service(lambda s: s.update_schedule(schedule_id, next_run_at=NOW + timedelta(days=1)))
+
+    await _run(due)
+
+    assert not turns.started
+    assert not _runs(schedule_id)
+
+
+@pytest.mark.parametrize("ending", ["completed", "cancelled", "error"])
+async def test_retiming_a_running_one_off_preserves_the_new_occurrence(made, turns, ending):
     schedule_id = made(cadence="once", next_run_at=SLOT)
     (due,) = _poll(schedule_id)
     tomorrow = NOW + timedelta(days=1)
+    turns.ending.reason = ending
     turns.during.append(lambda: _service(lambda s: s.update_schedule(schedule_id, next_run_at=tomorrow)))
+
     await _run(due)
+
+    (run,) = _runs(schedule_id)
+    assert ensure_utc(run.slot_at) == due.slot_at
+    schedule = _schedule(schedule_id)
+    assert schedule_state(schedule) == ScheduleState.active
+    assert ensure_utc(schedule.next_run_at) == tomorrow
+
+
+def test_renaming_a_done_one_off_keeps_it_done_even_with_a_future_time(made):
+    # Older servers could leave a completed one-off with a future timestamp.
+    tomorrow = NOW + timedelta(days=1)
+    schedule_id = made(cadence="once", next_run_at=tomorrow)
+    _set(schedule_id, enabled=False)
     assert schedule_state(_schedule(schedule_id)) == ScheduleState.done
 
     # Chat sends only the changed field. An editor may resend the stored time.
@@ -842,7 +873,9 @@ async def test_resuming_a_one_off_whose_time_passed_answers_409(made, turns):
 # --- State reporting --------------------------------------------------------
 
 
-@pytest.mark.parametrize("state", list(ScheduleState))
+# A disabled task needs a deployment that runs tasks as their owner; see
+# test_schedule_run_failures.py.
+@pytest.mark.parametrize("state", [state for state in ScheduleState if state != ScheduleState.disabled])
 async def test_api_and_chat_report_the_same_schedule_state(made, state):
     from cowork.harnesses.anton_harness.schedule_tools import _summary
     from cowork.schemas.schedules import ScheduleResponse

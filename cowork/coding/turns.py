@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -7,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
-from cowork.coding.contracts import CodingEvent, CodingSession, EventType, SessionStatus
+from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, SessionStatus
 from cowork.coding.engines.base import (
     EngineCredentials,
     EngineInputReference,
@@ -15,6 +17,18 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.runtime import RuntimeManager
 from cowork.coding.store import CodingStore
+
+log = logging.getLogger(__name__)
+
+
+def _release(access: ExitStack, session_id: str) -> None:
+    """Folder grants end with the turn. Removal refuses rather than overwrite a
+    concurrent ACL change; that is logged, never a reason to fail the turn."""
+    try:
+        access.close()
+    except Exception:  # noqa: BLE001 - Win32 and journal errors alike.
+        log.warning("Windows Local grant cleanup failed for %s", session_id, exc_info=True)
+
 
 _TERMINAL_STATUSES = {
     "completed": SessionStatus.completed,
@@ -64,6 +78,14 @@ class RunningTurn:
 def mark_running(session: CodingSession) -> None:
     session.status = SessionStatus.running
     session.last_error = None
+    # Consume the choice while reserving this turn. Later edits belong to the next one.
+    if session.next_permission_mode is None:
+        return
+    session.permission_mode = session.next_permission_mode
+    session.next_permission_mode = None
+    session.command_approval_grants = []
+    if session.permission_mode == PermissionMode.full_access:
+        session.network_access = True
 
 
 def record_engine_session(session: CodingSession, engine_session_id: str) -> None:
@@ -161,6 +183,7 @@ class TurnExecutor:
         get_session: Callable[[str], CodingSession],
         emit: Callable[..., CodingSession],
         run_next_queued: Callable[[str, EngineCredentials], CodingSession],
+        close_approvals: Callable[[str], None] = lambda _session_id: None,
     ) -> None:
         self._runtimes = runtimes
         self._store = store
@@ -169,6 +192,7 @@ class TurnExecutor:
         self._get_session = get_session
         self._emit = emit
         self._run_next_queued = run_next_queued
+        self._close_approvals = close_approvals
 
     def execute(
         self,
@@ -179,16 +203,25 @@ class TurnExecutor:
         attachments: tuple[EngineInputReference, ...] = (),
         review: bool = False,
         goal_resume: bool = False,
+        *,
+        restart_runtime: bool = False,
     ) -> None:
+        access = ExitStack()
         engine_session: EngineSession | None = None
         turn_id = ""
         finished_status: SessionStatus | None = None
         reservation_released = False
         model = ""
         try:
+            if restart_runtime:
+                # The sandbox can be fixed at process launch.
+                self._runtimes.close_session(session_id)
             session = self._get_session(session_id)
             model = session.model
-            engine_session = self._runtimes.open(session, credentials)
+            if session.windows_local_identity:
+                access.enter_context(self._runtimes.turn_access(session))
+            # A new turn re-reads ZDR, so a runtime opened before ZDR came on loses web search.
+            engine_session = self._runtimes.open(session, credentials, recheck_zdr=True)
             self._store.update_session(
                 session_id,
                 lambda current: record_engine_session(current, engine_session.session_id),
@@ -214,6 +247,7 @@ class TurnExecutor:
                     engine_session.steer(turn_id, pending_prompt, pending_attachments)
 
             status, terminal_event, error_text = self._collect_events(session_id, engine_session, turn_id)
+            _release(access, session_id)
             if self._interruption_requested(session_id):
                 status = SessionStatus.interrupted
                 terminal_event = None
@@ -250,6 +284,7 @@ class TurnExecutor:
                         # final teardown fallback.
                         pass
             finally:
+                _release(access, session_id)
                 with self._state_lock:
                     self._record_failure(session_id, classify_engine_failure(str(exc), credentials, model))
                     self._running.pop(session_id, None)
@@ -258,6 +293,11 @@ class TurnExecutor:
             if not reservation_released:
                 with self._state_lock:
                     self._running.pop(session_id, None)
+            # A command the turn left behind can still be waiting on a site's card.
+            try:
+                self._close_approvals(session_id)
+            except Exception:  # noqa: BLE001 - the turn has ended, and the queue must still move on.
+                log.exception("Could not close the approvals of coding task %s", session_id)
             if engine_session is not None:
                 self._runtimes.discard_if_closed(session_id, engine_session)
             if finished_status == SessionStatus.completed:

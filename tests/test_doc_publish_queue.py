@@ -373,7 +373,7 @@ def test_a_doc_still_publishing_is_not_claimed_again(server):
     assert asyncio.run(scenario()) == (1, 14.0)
 
 
-@pytest.mark.parametrize("reason", ["lock_busy", "store_busy"])
+@pytest.mark.parametrize("reason", ["lock_busy", "store_busy", "doc_busy"])
 def test_a_busy_lock_retries_without_spending_an_attempt(server, reason):
     async def scenario():
         r = _client(server)

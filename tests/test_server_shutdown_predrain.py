@@ -38,9 +38,6 @@ SERVER_LOGGER = "cowork.common.logger"
 @pytest.fixture(autouse=True)
 def _restore_sigterm_and_registry(monkeypatch):
     original = signal.getsignal(signal.SIGTERM)
-    # The migration tests' alembic env calls fileConfig, which disables every
-    # logger that existed before it for the rest of the session.
-    monkeypatch.setattr(logging.getLogger(SERVER_LOGGER), "disabled", False)
     yield
     signal.signal(signal.SIGTERM, original)
     registry.reset()

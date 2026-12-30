@@ -7,7 +7,7 @@ minutes must not outlive the process on disk, and a user-supplied API key is
 kept out of the settings table for the same reason the desktop keeps it out of
 ``.env``.
 
-``SettingService._raw_data`` overlays whatever is held here onto the stored
+``SettingService._with_runtime_key`` overlays whatever is held here onto the stored
 rows, so every reader of ``get_user_settings()`` picks it up with no further
 wiring: both harnesses, the publish and comments proxies, and the readiness
 gate behind ``/health``'s ``config_ready``.
@@ -27,14 +27,20 @@ org tenancy, and on a local deployment that trusts identity headers
 (cowork.db.scoped.tenant_scope_required), so one person's browser can never
 answer another person's turn.
 
-Held in a module global with no lock. Uvicorn runs sync endpoints on a thread
-pool, so the write and the reads land on different threads, but rebinding a
-single name is atomic under the GIL and there is no read-modify-write here to
-tear.
+The desktop app's computer bridge (LocalComputerBridge, ENG-5748) is handed
+over and held the same way: its loopback address, bearer key and protocol
+version reach anton only as the in-process turn's computer config
+(cowork.services.computer.desktop_computer_config).
+
+Held in module globals. Uvicorn runs sync endpoints on a thread pool, so the
+writes and reads land on different threads. Rebinding one name is atomic under
+the GIL, but the credential and its organization change together: a reader that
+needs both goes through ``get_hand_over`` or ``get_inference_credential``.
 """
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pydantic import BaseModel, ConfigDict, SecretStr
@@ -45,6 +51,8 @@ _minds_credential: str | None = None
 # The organization the desktop has mounted, and the turn key pinned to it.
 # Set only by a desktop that sends its organization; older ones leave both None.
 _organization_id: str | None = None
+# Held while the credential and organization change or are read together.
+_pair_lock = threading.Lock()
 _inference_key: InferenceKey | None = None
 
 
@@ -79,9 +87,24 @@ def set_minds_credential(value: str) -> None:
 def clear_minds_credential() -> None:
     """Drop the held credential. Sign-out and a failed hand-over both land here."""
     global _minds_credential, _organization_id, _inference_key
-    _minds_credential = None
-    _organization_id = None
-    _inference_key = None
+    with _pair_lock:
+        _minds_credential = None
+        _organization_id = None
+        _inference_key = None
+
+
+def hand_over(value: str, organization_id: str | None) -> None:
+    """Hold the credential and its organization in one step: a session token seen
+    without its organization would bill whatever organization Keycloak has active."""
+    with _pair_lock:
+        set_minds_credential(value)
+        set_organization(organization_id)
+
+
+def get_hand_over() -> tuple[str | None, str | None]:
+    """The held credential and its organization, read in one step."""
+    with _pair_lock:
+        return get_minds_credential(), get_organization()
 
 
 def set_organization(organization_id: str | None) -> None:
@@ -112,12 +135,14 @@ def get_inference_credential() -> str | None:
     """
     if _org_mode():
         return None
-    if _organization_id is None:
-        return get_minds_credential()
-    key = _inference_key
+    with _pair_lock:
+        organization_id = _organization_id
+        if organization_id is None:
+            return get_minds_credential()
+        key = _inference_key
     if (
         key
-        and key.organization_id == _organization_id
+        and key.organization_id == organization_id
         and key.expires_at > datetime.now(timezone.utc)
     ):
         return key.value
@@ -126,6 +151,9 @@ def get_inference_credential() -> str | None:
 
 def missing_minds_key_message() -> str:
     """Why a MindsHub call has no key: signed out, or a pinned desktop whose turn key couldn't be minted."""
+    if get_app_settings().deployment_kind == "self-hosted":
+        # Its MINDS_API_KEY is always set: MindsHub stays off until the operator sets MINDS_URL.
+        return "MindsHub is not connected. Set MINDS_URL on this server to use MindsHub."
     if get_organization() and get_minds_credential():
         return "The MindsHub credential for this organization is not available. Reconnect and try again."
     return "MindsHub is not connected. Sign in or configure a MindsHub API key first."
@@ -180,3 +208,48 @@ def get_browser_host() -> LocalBrowserHost | None:
     if _shared_process():
         return None
     return _browser_host
+
+
+class LocalComputerBridge(BaseModel):
+    """The desktop app's computer bridge for this launch (ENG-5748): where it
+    listens, the bearer key that opens it, its protocol version, its platform
+    (``darwin`` or ``win32``) and what the OS last said about its
+    permissions. Built only from the checked hand-over body
+    (cowork.api.v1.endpoints.runtime_credential.ComputerBridgeBody). Held like
+    the browser: in memory, refused where more than one person may share this
+    process, and the key never leaves as anything but a SecretStr."""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    #: ``http://127.0.0.1:<port>``, exactly.
+    url: str
+    key: SecretStr
+    version: int
+    platform: str = ""
+    permissions: dict[str, bool] = {}
+
+
+_computer_bridge: LocalComputerBridge | None = None
+
+
+def set_computer_bridge(bridge: LocalComputerBridge) -> None:
+    """Hold ``bridge`` as the desktop app's computer bridge for the life of this
+    process. Ignored where more than one person may share this process."""
+    global _computer_bridge
+    if _shared_process():
+        return
+    _computer_bridge = bridge
+
+
+def clear_computer_bridge() -> None:
+    """Drop the held bridge. The app sends DELETE when it stops its bridge."""
+    global _computer_bridge
+    _computer_bridge = None
+
+
+def get_computer_bridge() -> LocalComputerBridge | None:
+    """The held bridge, or ``None`` when the app has registered none or more
+    than one person may share this process."""
+    if _shared_process():
+        return None
+    return _computer_bridge

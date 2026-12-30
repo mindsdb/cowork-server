@@ -2,8 +2,8 @@
 
 A task's move, a comparison side's carry, a conversation's give-back and an
 artifact's give-back all move folders with ``artifact_move.move_pinned_folder``.
-Agent code writes the entries of ``.anton/artifacts`` (and, self-hosted, the
-whole project folder), so each test plants what an agent could: a link at a
+An agent can write to ``.anton/artifacts`` or, when running in process, the
+whole project folder. Each test plants what an agent could write, a link at a
 folder on the way, a link or a folder at the chosen name, or a folder swapped
 in while the move runs. The first half drives the move on real folders; the
 second drives the services and the routes that call it.
@@ -210,6 +210,23 @@ def test_a_gone_folder_raises_file_not_found(tmp_path):
         _move(tmp_path / "src", "chart", tmp_path / "dst")
 
 
+def test_a_rename_whose_result_cannot_be_verified_is_not_a_missing_artifact(tmp_path, monkeypatch):
+    source, dest = tmp_path / "src", tmp_path / "dst"
+    _folder(source, "chart")
+    real_rename = artifact_move.dir_rename
+
+    def move_then_displace(src, name, dst, candidate):
+        real_rename(src, name, dst, candidate)
+        (dest / candidate).rename(dest / "displaced")
+
+    monkeypatch.setattr(artifact_move, "dir_rename", move_then_displace)
+    with pytest.raises(artifact_move.FolderMoveUnverified) as error:
+        _move(source, "chart", dest)
+
+    assert error.value.destination_name == "chart"
+    assert (dest / "displaced" / "index.html").is_file()
+
+
 def _cross_volumes(monkeypatch):
     real_rename = artifact_move.dir_rename
 
@@ -237,9 +254,8 @@ def test_a_move_across_volumes_is_refused_where_only_a_rename_may_move_it(tmp_pa
 
 @pytest.mark.skipif(os.name == "nt", reason="creating a link needs a privilege the runner may not hold")
 def test_a_move_across_volumes_copies_through_the_pinned_folders(tmp_path, monkeypatch):
-    """On a desktop or self-hosted install a project can sit on another
-    volume: the folder is copied as ``shutil.move`` does, with links copied as
-    links and never followed, and the original removed."""
+    """A desktop project can sit on another volume. The copy preserves
+    links without following them and removes the verified original."""
     source, dest, elsewhere = tmp_path / "src", tmp_path / "dst", tmp_path / "outside"
     folder = _folder(source, "chart")
     elsewhere.mkdir()
@@ -254,6 +270,93 @@ def test_a_move_across_volumes_copies_through_the_pinned_folders(tmp_path, monke
     assert (dest / "chart" / "assets" / "link.txt").is_symlink()
     assert not (source / "chart").exists()
     assert (elsewhere / "private.txt").read_text() == "not this"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="FIFOs require POSIX")
+def test_a_fifo_refuses_the_whole_cross_volume_move(tmp_path, monkeypatch):
+    source, dest = tmp_path / "src", tmp_path / "dst"
+    folder = _folder(source, "chart")
+    os.mkfifo(folder / "assets" / "events")
+    _cross_volumes(monkeypatch)
+
+    with pytest.raises(FolderMoveRefused):
+        _move(source, "chart", dest, across_volumes=True)
+
+    assert (folder / "assets" / "events").is_fifo()
+    assert (folder / "assets" / "chart.js").read_text() == "draw()"
+    assert list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize("change", ["late file", "edited source", "edited copy", "replaced destination"])
+def test_a_changed_tree_aborts_the_cross_volume_move_before_any_source_removal(tmp_path, monkeypatch, change):
+    source, dest = tmp_path / "src", tmp_path / "dst"
+    folder = _folder(source, "chart")
+    target = dest / "chart"
+    _cross_volumes(monkeypatch)
+    real_copy = artifact_move._copy_file
+
+    def change_after_copy(src, dst, name, info, copied):
+        real_copy(src, dst, name, info, copied)
+        if name == "metadata.json":
+            if change == "late file":
+                (folder / "assets" / "late.txt").write_text("new")
+            elif change == "edited source":
+                (folder / "index.html").write_text("edited")
+            elif change == "edited copy":
+                (target / "index.html").write_text("new work")
+            else:
+                target.rename(dest / "moved")
+                target.mkdir()
+                (target / "index.html").write_text("new work")
+
+    monkeypatch.setattr(artifact_move, "_copy_file", change_after_copy)
+    with pytest.raises(FolderMoveRefused):
+        _move(source, "chart", dest, across_volumes=True)
+
+    assert (folder / "assets" / "chart.js").read_text() == "draw()"
+    assert (folder / "metadata.json").is_file()
+    assert (folder / "index.html").read_text() == ("edited" if change == "edited source" else "<html>chart</html>")
+    if change == "late file":
+        assert (folder / "assets" / "late.txt").read_text() == "new"
+    if change in {"edited copy", "replaced destination"}:
+        assert (target / "index.html").read_text() == "new work"
+    else:
+        assert list(dest.iterdir()) == []
+
+
+def test_a_cross_volume_write_error_rolls_back_the_partial_file(tmp_path, monkeypatch):
+    source, dest = tmp_path / "src", tmp_path / "dst"
+    folder = _folder(source, "chart")
+    _cross_volumes(monkeypatch)
+
+    def disk_full(reader, writer):
+        writer.write(reader.read(2))
+        writer.flush()
+        raise OSError(errno.ENOSPC, "Disk full")
+
+    monkeypatch.setattr(artifact_move.shutil, "copyfileobj", disk_full)
+    with pytest.raises(OSError) as error:
+        _move(source, "chart", dest, across_volumes=True)
+    assert error.value.errno == errno.ENOSPC
+    assert (folder / "assets" / "chart.js").read_text() == "draw()"
+    assert list(dest.iterdir()) == []
+
+
+def test_cross_volume_cleanup_leaves_new_work_that_arrives_after_verification(tmp_path, monkeypatch):
+    source, dest = tmp_path / "src", tmp_path / "dst"
+    folder = _folder(source, "chart")
+    _cross_volumes(monkeypatch)
+    real_unlink = artifact_move.dir_unlink
+
+    def add_work_during_removal(parent, name):
+        if name == "chart.js":
+            (folder / "assets" / "late.txt").write_text("keep me")
+        real_unlink(parent, name)
+
+    monkeypatch.setattr(artifact_move, "dir_unlink", add_work_during_removal)
+    assert _move(source, "chart", dest, across_volumes=True) == "chart"
+    assert (folder / "assets" / "late.txt").read_text() == "keep me"
+    assert (dest / "chart" / "assets" / "chart.js").read_text() == "draw()"
 
 
 def test_every_candidate_name_fits_and_keeps_its_number():
@@ -302,11 +405,15 @@ def test_a_whole_copy_whose_original_cant_all_be_removed_is_the_move(tmp_path, m
     _cross_volumes(monkeypatch)
     removals = []
 
-    def fail_to_remove(_folder, name):
-        removals.append(name)
-        raise OSError(errno.ENOTEMPTY, "Directory not empty")
+    real_rmdir = artifact_move.dir_rmdir
 
-    monkeypatch.setattr(artifact_move, "dir_rmtree", fail_to_remove)
+    def fail_to_remove(parent, name):
+        if name == "chart":
+            removals.append(name)
+            raise OSError(errno.ENOTEMPTY, "Directory not empty")
+        real_rmdir(parent, name)
+
+    monkeypatch.setattr(artifact_move, "dir_rmdir", fail_to_remove)
 
     landed = _move(source, "chart", dest, across_volumes=True)
 
@@ -351,6 +458,24 @@ def test_a_name_taken_at_every_rename_gives_up_after_a_bounded_number(tmp_path, 
 
     assert len(renames) == len(set(renames)) == artifact_move.RENAME_ATTEMPTS
     assert (source / "chart" / "index.html").is_file()
+
+
+def test_an_occupied_name_search_has_its_own_bound(tmp_path, monkeypatch):
+    source, dest = tmp_path / "src", tmp_path / "dst"
+    _folder(source, "chart")
+    dest.mkdir()
+    limit = artifact_move.RENAME_ATTEMPTS + 4
+    monkeypatch.setattr(artifact_move, "OCCUPIED_NAME_LIMIT", limit)
+    names = candidate_names("chart", prefix="1234abcd")
+    for _ in range(limit):
+        (dest / next(names)).mkdir()
+
+    with pytest.raises(FolderMoveRefused):
+        _move(source, "chart", dest)
+
+    assert (source / "chart" / "index.html").is_file()
+    (dest / f"1234abcd-chart-{limit - 1}").rmdir()
+    assert _move(source, "chart", dest) == f"1234abcd-chart-{limit - 1}"
 
 
 def test_a_destination_gone_during_the_move_is_refused_not_called_a_gone_artifact(tmp_path, monkeypatch):
@@ -614,7 +739,8 @@ def test_a_conversation_whose_workspace_cant_move_stays_with_it(db, tmp_path):  
     assert not any((tmp_path / "another-project").iterdir())
 
 
-def test_a_conversation_given_back_takes_its_workspace(db):  # noqa: F811
+@pytest.mark.parametrize("fail_first_verification", [False, True])
+def test_a_conversation_given_back_takes_its_workspace(db, monkeypatch, fail_first_verification):  # noqa: F811
     from cowork.services.project_give_back import give_back_conversation
 
     alice = _svc(db, ALICE)
@@ -623,6 +749,18 @@ def test_a_conversation_given_back_takes_its_workspace(db):  # noqa: F811
     conversation = _bobs_task(db, project, "chart")
     _bobs_workspace(project, conversation)
     personal = _personal(db, project, BOB)
+    workspace = Path(personal.path) / "conversations" / str(conversation.id)
+    real_lstat = artifact_move.dir_lstat
+    failed = False
+
+    def transient_error(parent, name):
+        nonlocal failed
+        if fail_first_verification and not failed and parent.path / name == workspace and workspace.is_dir():
+            failed = True
+            raise OSError(errno.EIO, "Input/output error")
+        return real_lstat(parent, name)
+
+    monkeypatch.setattr(artifact_move, "dir_lstat", transient_error)
 
     session = ScopedSession(Session(db), _scope(ALICE))
     give_back_conversation(
@@ -632,7 +770,10 @@ def test_a_conversation_given_back_takes_its_workspace(db):  # noqa: F811
         session.get(Project, personal.id),
     )
 
-    assert (Path(personal.path) / "conversations" / str(conversation.id) / "notes.md").is_file()
+    assert failed == fail_first_verification
+    assert (workspace / "notes.md").read_text() == "bob's notes"
+    with Session(db) as raw:
+        assert raw.get(Conversation, conversation.id).project_id == personal.id
     assert not (Path(project.path) / "conversations" / str(conversation.id)).exists()
     assert (Path(personal.path) / ".anton" / "artifacts" / "chart").is_dir()
 

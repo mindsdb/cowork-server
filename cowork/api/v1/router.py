@@ -15,11 +15,14 @@ from cowork.api.v1.endpoints import (
     artifact_workspace,
     browse,
     docs,
+    doc_themes,
     capabilities,
     channels,
     comments,
     comparisons,
+    decide,
     coding,
+    computer,
     coding_personal_skills,
     coding_runtime,
     conversations,
@@ -28,6 +31,7 @@ from cowork.api.v1.endpoints import (
     health,
     mindshub_account_deletion,
     mindshub_org_icons,
+    asset_images,
     mindshub_people,
     mindshub_teams,
     mindshub_usage,
@@ -51,6 +55,7 @@ from cowork.api.v1.endpoints import (
     settings,
     skill_sharing,
     skills,
+    styles,
     voice,
 )
 from cowork.api.v1.endpoints.connectors import (
@@ -75,6 +80,7 @@ from cowork.api.v1.endpoints.compat.stubs import (
     scratchpad_router,
 )
 
+from cowork.realtime.router import ticket_router as realtime_ticket_router
 from cowork.services.project_access import bind_project_viewer
 
 # Create the v1 API router. Every route binds who its caller is for project
@@ -85,6 +91,8 @@ api_router = APIRouter(prefix="/api/v1", dependencies=[Depends(bind_project_view
 api_router.include_router(health.router, prefix="/health", tags=["health"])
 api_router.include_router(browse.router, prefix="/browse", tags=["browser"])
 api_router.include_router(voice.router, prefix="/voice", tags=["voice"])
+api_router.include_router(decide.router, prefix="/decide", tags=["voice"])
+api_router.include_router(computer.router, prefix="/computer", tags=["computer"])
 api_router.include_router(
     capabilities.router, prefix="/capabilities", tags=["capabilities"]
 )
@@ -136,6 +144,7 @@ api_router.include_router(artifact_comment_images.router, prefix="/artifacts", t
 api_router.include_router(comments.router, prefix="/artifact-comments", tags=["artifact-comments"])
 api_router.include_router(live_apps.router, prefix="/live-apps", tags=["live-apps"])
 api_router.include_router(docs.router, prefix="/docs", tags=["docs"])
+api_router.include_router(doc_themes.router, prefix="/doc-themes", tags=["docs"])
 api_router.include_router(publish.router, prefix="/publish", tags=["publish"])
 api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(
@@ -155,6 +164,11 @@ api_router.include_router(
     mindshub_account_deletion.router, prefix="/hub/deletion-request", tags=["mindshub-account-deletion"]
 )
 api_router.include_router(org_branding.router, prefix="/org-branding", tags=["org-branding"])
+# anton's page styles, for org branding's Advanced section (ENG-5738).
+api_router.include_router(styles.router, prefix="/styles", tags=["styles"])
+# Online images an artifact uses, for the app's preview (ENG-5493).
+api_router.include_router(asset_images.router, prefix="/assets/image", tags=["assets"])
+api_router.include_router(realtime_ticket_router, prefix="/ws", tags=["realtime"])
 
 # ── Compat routes (SHIM:client-compat — delete this section) ────────
 api_router.include_router(integrations_router, prefix="/integrations", tags=["compat"])

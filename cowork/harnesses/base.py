@@ -6,6 +6,7 @@ from typing_extensions import TypedDict
 from cowork.models.conversation import Conversation
 
 if TYPE_CHECKING:
+    from cowork.services.mindshub_teams import ZdrState
     from cowork.streaming.liveness import ModelWaitTicker
 
 
@@ -26,6 +27,19 @@ def prompt_text(blocks: Iterable[Mapping[str, Any]]) -> str:
     return " ".join(block["text"] for block in blocks if block.get("type") == "text")
 
 
+def question_text(blocks: Iterable[Mapping[str, Any]]) -> str:
+    """`prompt_text` without the turn's web search results block, which the
+    server puts ahead of an agent turn's input (ENG-6076): what a turn's
+    question, revision labels and add-on task read. Every other block reads
+    as `prompt_text` reads it."""
+    from cowork.handlers.fast_search import RESULTS_TAG
+
+    prefix = f"<{RESULTS_TAG} "
+    return prompt_text(
+        b for b in blocks if not (b.get("type") == "text" and str(b.get("text", "")).startswith(prefix))
+    )
+
+
 @dataclass(frozen=True)
 class ChannelContext:
     """Origin of a turn that arrived via a chat channel (Telegram, Slack, ...).
@@ -44,8 +58,10 @@ class ChannelContext:
 class HarnessProvider(Protocol):
     id: str
     label: str
-    # Called as formatter(stream, model, event_sink, form_blocks=...); the
-    # in-process UI turn passes form_blocks=True (format_responses_stream).
+    # Called as formatter(stream, model, event_sink, form_blocks=..., routers=...); the
+    # in-process UI turn passes form_blocks=True (format_responses_stream). A turn
+    # whose client shows web sources also passes web_sources= (ENG-6076); others
+    # never do, so a formatter without that keyword keeps working.
     formatter: AsyncIterator[str]
     # Whether this harness is offered in org (multi-tenant) deployments.
     # Defaults True for implementers that don't set it (see _harness_options).
@@ -99,6 +115,13 @@ class HarnessProvider(Protocol):
         # harness with doc tools registers them then. Others accept and
         # ignore it.
         docs: bool = False,
+        # The org's ZDR state the handler read for this turn (with the caller's
+        # bearer); None when it read none. Harnesses without ZDR rules ignore it.
+        zdr: "ZdrState | None" = None,
+        # The org's brand for the agent's artifact builders (ENG-5738,
+        # cowork.services.org_branding.turn_brand); None without one.
+        # Harnesses without artifact builders ignore it.
+        brand: dict | None = None,
     ) -> AsyncIterator[str]:
         ...
 

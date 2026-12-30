@@ -9,8 +9,9 @@ from cowork.services.comments_layer import inject_layer
 from cowork.services.preview_shim import inject_shim
 
 
-def prepare_preview_html(html: str, *, comments: bool, pdf_assets: str | None = None) -> str:
-    """The shim first, then the comment layer when the renderer asked for it.
+def prepare_preview_html(html: str, *, comment_layer: int | None, pdf_assets: str | None = None) -> str:
+    """The shim first, then the comment layer of ``comment_layer``'s version
+    when the renderer asked for one (``None``: no layer).
 
     Order matters in both directions: the shim has to precede the page's own
     scripts, and the layer has to sit at the end of the body where its
@@ -18,4 +19,4 @@ def prepare_preview_html(html: str, *, comments: bool, pdf_assets: str | None = 
     inject_shim).
     """
     prepared = inject_shim(html, pdf_assets=pdf_assets)
-    return inject_layer(prepared) if comments else prepared
+    return inject_layer(prepared, comment_layer) if comment_layer else prepared

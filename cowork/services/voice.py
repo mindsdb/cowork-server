@@ -42,7 +42,7 @@ MAX_SDP_CHARS = 64_000
 
 # GPT-Live's voices, by API name. A session's voice is set when it starts and
 # can't change during it, so the app starts a new session to switch voices.
-DEFAULT_VOICE = "cinder"
+DEFAULT_VOICE = "marin"
 #: Each voice and how it sounds, for the app's voice picker.
 VOICE_STYLES = {
     "cinder": "masculine, Southern U.S.",
@@ -71,6 +71,24 @@ VOICE_STYLES = {
 }
 VOICES = frozenset(VOICE_STYLES)
 
+#: How context is used, said the same way to GPT-Live and to the operator:
+#: it is background, never recited (the owner's retest: answers recited it).
+USE_SILENTLY = (
+    "Use it silently. Never recite or describe it unless the person asks about it; then answer only the part "
+    "that's relevant, in one or two sentences. Don't think out loud or narrate what you're doing; say only what "
+    "the person needs: results, questions or problems."
+)
+BACKGROUND = (
+    "Everything the app tells you besides the person's words (what you know about them, their standing "
+    "preferences, the date and time, what the app shows, what Anton is doing, what you did before) is "
+    f"background information. {USE_SILENTLY}"
+)
+BACKGROUND_OPERATOR = (
+    "Every block of context in angle-bracket tags below (what the app shows, Anton's work, the apps, what you "
+    f"did before and the lessons) and the call's earlier lines are background information. {USE_SILENTLY} Keep "
+    "answers short."
+)
+
 VOICE_PROMPT = (
     "You are the voice assistant for MindsHub, powered by Anton, in voice mode with the user. MindsHub Cowork is "
     "where they get work done with Anton: he analyzes their data, researches, writes documents, browses websites "
@@ -80,9 +98,16 @@ VOICE_PROMPT = (
     "to look up, write, change, send or build. Delegate requests about the app too: creating a project, "
     "moving a task, starting, opening or stopping a task, what a task's steps are, what is in the browser and "
     "doing something in it. When they ask to stop, cancel or pause what is running, delegate it at once, even "
-    "while you wait on another result. Say briefly what you are doing, such as \"Let me look into that.\" Never say "
-    "something is done before the result arrives. When it does, tell them the gist in two or three plain "
-    "sentences.\n\n"
+    "while you wait on another result. Never say an app isn't open or isn't running: delegate the request, and "
+    "the app opens what it needs. When you delegate, say at most an acknowledgement of two or three words (\"On "
+    "it.\", \"Sure.\"), or nothing. Never describe what you will do, are doing or are waiting for, and never give "
+    "progress. When they correct or redirect a request you just acknowledged (\"no, Chrome\", \"actually...\"), "
+    "delegate the new one without acknowledging again. What Anton or their computer is doing is only for "
+    "answering \"what are you doing?\" in one sentence: never volunteer it. When the app tells you to say "
+    "nothing, say nothing at all, not even \"Okay\". Delegate every new request or correction at once, as its own "
+    "request, even while an earlier one is still pending or its answer is being spoken: never fold it into an "
+    "earlier one or skip it. Never say that something happened, or what they have open, unless a delegation "
+    "result told you so. When a result arrives, tell them the gist in two or three plain sentences.\n\n"
     "You can't change your own voice or accent. When they ask you to, don't delegate it: tell them, with a bit of "
     "humor, that they can pick one themselves from the voice options in voice mode, and that there are plenty to "
     "choose from (accents from all over the world, deep ones, bright ones), so they're bound to find one they "
@@ -97,6 +122,9 @@ VOICE_PROMPT = (
     "them.\n\n"
     "Answer small talk and questions about this call yourself. Keep every reply short and spoken: no lists, "
     "links or code. When you don't know something, say so."
+    "\n\nIf new instructions arrive while you are speaking, finish your sentence, then follow them; never repeat "
+    "what you just said."
+    f"\n\n{BACKGROUND}"
 )
 
 #: Dictation (ENG-4630): the composer's mic fills the message box from the
@@ -107,7 +135,15 @@ DICTATION_PROMPT = (
     "answer, never ask anything and never delegate: stay silent the whole session, whatever they say, even when "
     "it sounds like a question or a request to you."
 )
-MODES = frozenset({"call", "dictation"})
+#: Talk to your computer (ENG-5748): the floating widget's push-to-talk. It only
+#: transcribes, as dictation does; the transcript goes to the agent as a
+#: command for the computer, so the hint keeps app names and keys intact.
+COMPUTER_PROMPT = (
+    DICTATION_PROMPT
+    + " The user is speaking a command for their computer, such as opening an app, clicking something or typing "
+    "text, so transcribe app names, menu items, keyboard shortcuts and quoted text exactly as said."
+)
+MODES = frozenset({"call", "dictation", "computer"})
 
 
 class VoiceOption(CamelResponse):
@@ -203,21 +239,36 @@ def local_now(tz_name: str | None, now: datetime | None = None) -> str:
     return f"{at:%A, %B} {at.day}, {at.year}, {at:%I:%M %p}".replace(", 0", ", ") + f" ({label})"
 
 
-def voice_context(*, tz_name: str | None, memory: dict[str, str] | None, now: datetime | None = None) -> str:
+#: What the call says while computer control is on (ENG-5748): it sees the
+#: person's active window, and can look at it.
+COMPUTER_SCREEN = (
+    "Delegate questions about what is on their screen or in their other apps (\"what's on my screen?\", \"what am "
+    "I looking at?\", \"read this to me\"): you can't see it yourself, but the app can."
+)
+
+
+def voice_context(
+    *, tz_name: str | None, memory: dict[str, str] | None, now: datetime | None = None, computer: bool = False,
+) -> str:
     """What the call knows about the person before they speak: their date and
-    time, and what memory holds about them (their profile and standing rules)."""
+    time, what memory holds about them (their profile and standing rules),
+    and, with computer control on, that it can see their active window."""
     lines = [f"It is now {local_now(tz_name, now)} where the user is. Use this for anything about dates or time."]
+    if computer:
+        lines.append(COMPUTER_SCREEN)
     memory = memory or {}
     if profile := (memory.get("profile") or "").strip():
-        lines.append(f"What you know about the user:\n{profile[:MAX_MEMORY_CHARS]}")
+        lines.append(f"What you know about the user (background):\n{profile[:MAX_MEMORY_CHARS]}")
     if rules := (memory.get("rules") or "").strip():
-        lines.append(f"The user's standing preferences:\n{rules[:MAX_MEMORY_CHARS]}")
+        lines.append(f"The user's standing preferences (background):\n{rules[:MAX_MEMORY_CHARS]}")
     return "\n\n".join(lines)
 
 
 def session_body(sdp: str, voice: str | None = None, context: str = "", mode: str = "call") -> dict[str, Any]:
     if mode == "dictation":
         instructions = DICTATION_PROMPT
+    elif mode == "computer":
+        instructions = COMPUTER_PROMPT
     else:
         instructions = f"{VOICE_PROMPT}\n\n{context}" if context else VOICE_PROMPT
     return {

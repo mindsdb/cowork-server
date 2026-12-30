@@ -97,11 +97,11 @@ async def _run_turn(*, scope: TenantScope, conversation_id) -> None:
     assert failure is None
 
 
-def test_a_failed_hold_raises_once_the_turns_rows_are_written(tmp_path, monkeypatch):
+def test_a_failed_hold_raises_once_the_turns_rows_are_written(tmp_path, monkeypatch, duplicates):
     """Raised last: the index, owner and location writes all run first. The
     id of the folder the turn made, and the id of a copy its listing found,
-    each have a row naming another folder of the project, so both ids are
-    still marked conflicted."""
+    each have a row naming another folder of the project, so both folders
+    are still logged as duplicates, and both rows keep their folders."""
     org_id, owner = str(uuid4()), str(uuid4())
     project = make_project(tmp_path, org_id)
     conversation_id = make_conversation(project, owner)
@@ -130,9 +130,10 @@ def test_a_failed_hold_raises_once_the_turns_rows_are_written(tmp_path, monkeypa
     assert indexed == ["made"]
     assert owners["made"].owner_user_id == owner
     assert locations == {
-        made_id: LocationRow(Location(project.id, None, "made-original"), conflicted=True),
-        listed_id: LocationRow(Location(project.id, None, "listed-original"), conflicted=True),
+        made_id: LocationRow(Location(project.id, None, "made-original"), conflicted=False),
+        listed_id: LocationRow(Location(project.id, None, "listed-original"), conflicted=False),
     }
+    assert sorted(duplicates()) == [("listed-original", "listed-copy"), ("made-original", "made")]
     assert held_roots_of(org_id) == set()
 
 
@@ -373,6 +374,11 @@ def test_a_continued_sides_failed_hold_is_logged_and_the_continue_goes_on(
     carried folder's time is still written, as the project files PUT's is
     after a failed hold."""
     held_roots()
+    # The server's privacy filters name the database error (error_type) on its handlers; caplog's gets them too, so
+    # the record doesn't depend on which handlers an earlier test in this worker left on the root logger.
+    from cowork.common.logger import _add_privacy_filters
+
+    _add_privacy_filters(target=caplog.handler)
 
     with _held_root_inserts_fail(), caplog.at_level(logging.WARNING, logger=comparisons.logger.name):
         destination_id, conversation_id = _continue_a_side(client, org, artifact=True)

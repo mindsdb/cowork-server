@@ -152,7 +152,7 @@ SKILL_ARCHIVE_TOO_MANY_FILES = "This skill archive holds too many files."
 # Desktop seeding (unkeyed store, DB sentinel) lives in migrations.py and shares
 # this version; org seeding (per-org store, file marker) is a SkillService method.
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills_builtin"
-BUILTIN_SKILLS_VERSION = 4
+BUILTIN_SKILLS_VERSION = 10
 # Versioned identity manifest. Authorization must not depend on the packaged
 # directory being readable: an incomplete image must not make an existing
 # shared-volume copy mutable.
@@ -385,8 +385,9 @@ def _used_in(skill: Skill, *, project_name: str | None) -> bool:
         return not skill.projects
     if project_name in skill.projects:
         return True
-    # A person's own General answers to `general`, the default project's
-    # name (ENG-4943).
+    # A person's built-in "My workspace" answers to `general` (ENG-4943), as
+    # ProjectService.get_or_provision_by_name_or_none resolves it, whichever
+    # project they picked as their default (ENG-5823).
     from cowork.services.projects import GENERAL_PROJECT, is_own_general
 
     return is_own_general(project_name) and GENERAL_PROJECT in skill.projects
@@ -635,10 +636,11 @@ def build_turn_skills(
     them in the order it reads them. Who each skill is shared with is read
     from ``session``'s skill_access rows (SkillService).
 
-    This is every skill the pod's agent can recall in the turn: the pod's
+    With Cowork's own skills, which remote_turn_skills adds, this is every
+    skill the pod's agent can recall in the turn: the pod's
     anton recalls only what a block names (its cloud turn contract's
     ``skills``), so a skill the caller doesn't see is never there to recall.
-    Every cloud turn sends it, empty when the caller sees nothing
+    Every cloud turn sends it
     (cowork.handlers.responses.remote_turn_skills).
     """
     svc = _turn_skill_service(scope, viewer=viewer, session=session)

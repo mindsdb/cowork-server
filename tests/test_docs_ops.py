@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
@@ -306,6 +307,193 @@ def test_a_chart_whose_table_id_is_gone_relinks_to_the_table_with_its_columns():
     assert _blocks(new, "chart")[0]["source"]["table"] == _blocks(new, "table")[0]["id"]
 
 
+_PRICES = "| Vendor | Price | Seats |\n| --- | ---: | ---: |\n| **Acme** | $10 | 3 |\n| Beta | 20 | n/a |"
+
+
+def _price_chart(x="Vendor", y=("Price", "Seats")):
+    return "```chart\n" + json.dumps({"type": "bar", "title": "Cost", "unit": "$", "source": {
+        "table": "previous", "x": x, "y": y}}) + "\n```"
+
+
+def _linked_doc():
+    return build_new_doc("Plan", markdown=f"{_PRICES}\n\n{_price_chart()}")
+
+
+_LAST_DRAWN = {"x": ["Acme", "Beta"], "series": [{"name": "Price", "values": [10, 20]},
+                                                 {"name": "Seats", "values": [3, None]}]}
+
+
+def _own_data(chart):
+    return {k: chart[k] for k in ("x", "series", "source") if k in chart}
+
+
+@pytest.mark.parametrize("by", ["user", "agent"])
+def test_a_chart_keeps_its_last_numbers_when_its_table_is_deleted(by):
+    doc = _linked_doc()
+    new, result = apply_ops(doc, [{"op": "delete", "target": [_blocks(doc, "table")[0]["id"]]}], by=by)
+    chart = _blocks(new, "chart")[0]
+    assert _own_data(chart) == _LAST_DRAWN
+    assert (chart["title"], chart["unit"], chart["by"]) == ("Cost", "$", by)
+    assert chart["id"] in result["touched"][new["tabs"][0]["id"]]
+    # What was kept is a valid chart of its own, and can be pointed at a table again.
+    again, _ = apply_ops(new, [{"op": "insert", "position": "start", "markdown": _PRICES}], by=by)
+    source = {"table": _blocks(again, "table")[0]["id"], "x": "Vendor", "y": ["Price"]}
+    again, _ = apply_ops(again, [{"op": "update", "id": chart["id"], "set": {"source": source}}], by=by)
+    assert _own_data(_blocks(again, "chart")[0]) == {"source": source}
+
+
+@pytest.mark.parametrize("by", ["user", "agent"])
+@pytest.mark.parametrize("gone", [["Vendor"], ["Price", "Seats"]])
+def test_a_chart_keeps_its_last_numbers_when_the_columns_it_needs_are_deleted(gone, by):
+    doc = build_new_doc("Plan", markdown=(
+        "| Region | Vendor | Price | Seats |\n| --- | --- | ---: | ---: |\n| EU | **Acme** | $10 | 3 |\n| US | Beta | 20 | n/a |"
+        f"\n\n{_price_chart()}"))
+    table, chart = _blocks(doc, "table")[0]["id"], _blocks(doc, "chart")[0]["id"]
+    new, result = apply_ops(doc, [{"op": "delete_column", "table": table, "col": name} for name in gone], by=by)
+    assert _own_data(_blocks(new, "chart")[0]) == _LAST_DRAWN
+    assert result["unlinked"] == [chart]
+    # The numbers are still in the table, under other labels: a later edit of the chart leaves it unlinked.
+    later, result = apply_ops(new, [{"op": "update", "id": chart, "set": {"title": "Costs"}}])
+    assert _own_data(_blocks(later, "chart")[0]) == _LAST_DRAWN
+    assert result["unlinked"] == []
+
+
+@pytest.mark.parametrize("ops", [
+    [{"op": "update_column", "col": "Price", "name": "Cost"}, {"op": "delete"}],
+    [{"op": "edit_text", "find": "Price", "replace": "Cost"}, {"op": "delete"}],
+    [{"op": "update_column", "col": "Price", "name": "Cost"}, {"op": "delete_column", "col": "Vendor"}],
+], ids=["rename, delete", "rename by words, delete", "rename, delete the labels"])
+def test_a_chart_keeps_its_last_numbers_when_a_rename_comes_with_the_delete(ops):
+    doc = _linked_doc()
+    table = _blocks(doc, "table")[0]["id"]
+    new, _ = apply_ops(doc, [{**op, ("target" if op["op"] == "delete" else "table"): table} for op in ops])
+    assert _own_data(_blocks(new, "chart")[0]) == _LAST_DRAWN
+
+
+def test_a_chart_labelled_by_a_column_with_no_name_is_not_linked_to_a_table_without_one():
+    quarters = "| {} | Q1 | Q2 |\n| --- | ---: | ---: |\n| Sales | 1 | 2 |"
+    chart = _price_chart(x="", y=["Q1"])
+    doc = build_new_doc("Plan", markdown=f"{quarters.format('Team')}\n\nThen:\n\n{quarters.format('')}\n\n{chart}")
+    for by in ("user", "agent"):
+        new, _ = apply_ops(doc, [{"op": "delete", "target": _blocks(doc, "table")[1]["id"]}], by=by)
+        assert _own_data(_blocks(new, "chart")[0]) == {"x": ["Sales"], "series": [{"name": "Q1", "values": [1]}]}
+
+
+@pytest.mark.parametrize("by", ["user", "agent"])
+@pytest.mark.parametrize(("gone", "kept"), [(2, False), (1, True)], ids=["the one it drew", "the other"])
+def test_a_chart_never_moves_to_another_column_with_the_deleted_ones_name(gone, kept, by):
+    """The editor names every added column "Column"; a chart finds its columns by name."""
+    doc = build_new_doc("Plan", markdown=(
+        "| Vendor | Column | Column |\n| --- | ---: | ---: |\n| Acme | 1 | 100 |\n| Beta | 2 | 200 |\n\n" + _price_chart(y=["Column"])))
+    table = _blocks(doc, "table")[0]
+    source = _blocks(doc, "chart")[0]["source"]
+    new, _ = apply_ops(doc, [{"op": "delete_column", "table": table["id"], "col": table["columns"][gone]["id"]}], by=by)
+    assert _own_data(_blocks(new, "chart")[0]) == ({"source": source} if kept else {
+        "x": ["Acme", "Beta"], "series": [{"name": "Column", "values": [100, 200]}]})
+
+
+def test_a_chart_follows_its_table_written_again_with_new_column_ids():
+    doc = _linked_doc()
+    table, source = _blocks(doc, "table")[0], _blocks(doc, "chart")[0]["source"]
+    columns = [{"name": c["name"], "kind": c["kind"]} for c in table["columns"]]
+    new, _ = apply_ops(doc, [{"op": "update", "id": table["id"], "set": {"columns": columns}}])
+    assert {c["id"] for c in _blocks(new, "table")[0]["columns"]}.isdisjoint(c["id"] for c in table["columns"])
+    assert _own_data(_blocks(new, "chart")[0]) == {"source": source}
+
+
+def test_deleting_the_table_of_a_chart_that_drew_nothing_leaves_it_as_it_is():
+    doc = _linked_doc()
+    table, chart = _blocks(doc, "table")[0], _blocks(doc, "chart")[0]
+    chart["source"]["x"] = "Region"
+    new, result = apply_ops(doc, [{"op": "delete", "target": [table["id"]]}], by="user")
+    assert _own_data(_blocks(new, "chart")[0]) == {"source": chart["source"]}
+    assert result["unlinked"] == []
+
+
+@pytest.mark.parametrize("lookalike", [True, False])
+def test_a_chart_written_again_with_the_source_the_same_call_deletes_keeps_its_data(lookalike):
+    doc = build_new_doc("Plan", markdown=f"{_PRICES}\n\n{_price_chart(y=['Price'])}")
+    if lookalike:
+        doc, _ = apply_ops(doc, [{"op": "insert", "position": "end", "markdown":
+                                  "| Region | Sum |\n| --- | ---: |\n| EU | 10 |\n| US | 20 |"}])
+    chart, table = _blocks(doc, "chart")[0], _blocks(doc, "table")[0]["id"]
+    new, _ = apply_ops(doc, [{"op": "update", "id": chart["id"], "set": {"source": chart["source"], "title": "Costs"}},
+                             {"op": "delete", "target": [table]}])
+    assert _own_data(_blocks(new, "chart")[0]) == {"x": ["Acme", "Beta"], "series": [{"name": "Price", "values": [10, 20]}]}
+
+
+def test_a_chart_in_a_new_tab_draws_from_the_table_it_copied():
+    own = json.dumps({"type": "bar", "title": "Cost", "x": ["acme", "Beta"], "series": [{"name": "Price", "values": [10, 20]}]})
+    doc, _ = apply_ops(build_new_doc("Plan", markdown="Intro."), [
+        {"op": "add_tab", "title": "Costs", "markdown": f"| Region | Vendor | Price |\n| --- | --- | ---: |\n| EU | **Acme** | $10 |\n"
+                                                        f"| US | Beta | 20 |\n\n```chart\n{own}\n```"}])
+    table, chart = doc["tabs"][1]["blocks"]
+    assert _own_data(chart) == {"source": {"table": table["id"], "x": "Vendor", "y": ["Price"]}}
+
+
+def test_a_kept_series_without_a_name_gets_the_one_the_format_gives_it():
+    doc = build_new_doc("Plan", markdown=(
+        "| Vendor |  |\n| --- | ---: |\n| Acme | 10 |\n\n" + _price_chart(y=[""])))
+    new, _ = apply_ops(doc, [{"op": "delete", "target": [_blocks(doc, "table")[0]["id"]]}], by="user")
+    assert _blocks(new, "chart")[0]["series"] == [{"name": "Series", "values": [10]}]
+
+
+def test_a_chart_that_still_has_a_column_to_draw_follows_its_table():
+    doc = _linked_doc()
+    table = _blocks(doc, "table")[0]
+    source = _blocks(doc, "chart")[0]["source"]
+    for op in ({"op": "delete_column", "table": table["id"], "col": "Seats"},
+               {"op": "delete_rows", "table": table["id"], "rows": [r["id"] for r in table["rows"]]}):
+        new, _ = apply_ops(doc, [op], by="user")
+        assert _own_data(_blocks(new, "chart")[0]) == {"source": source}
+
+
+def test_deleting_a_table_never_shows_another_tables_numbers_in_its_chart():
+    doc = build_new_doc("Plan", markdown=f"{_PRICES.replace('$10', '99')}\n\nNow:\n\n{_PRICES}\n\n{_price_chart()}")
+    other, table = _blocks(doc, "table")
+    delete = [{"op": "delete", "target": [table["id"]]}]
+    mine, _ = apply_ops(doc, delete, by="user")
+    assert _own_data(_blocks(mine, "chart")[0]) == _LAST_DRAWN
+    # The agent may have written the table's new version first: the chart moves to it.
+    agents, _ = apply_ops(doc, delete)
+    assert _blocks(agents, "chart")[0]["source"]["table"] == other["id"]
+
+
+def test_a_chart_moves_to_a_copy_of_the_deleted_table():
+    doc = build_new_doc("Plan", markdown=f"{_PRICES}\n\nCopy:\n\n{_PRICES}\n\n{_price_chart()}")
+    copy, table = _blocks(doc, "table")
+    new, result = apply_ops(doc, [{"op": "delete", "target": [table["id"]]}], by="user")
+    chart = _blocks(new, "chart")[0]
+    assert chart["source"]["table"] == copy["id"]
+    assert chart["id"] in result["touched"][new["tabs"][0]["id"]]  # so that undo links it back
+
+
+def test_a_chart_moves_to_the_table_written_in_the_same_call():
+    doc = _linked_doc()
+    table = _blocks(doc, "table")[0]["id"]
+    ops = [{"op": "delete", "target": [table]},
+           {"op": "insert", "position": "start", "markdown": _PRICES.replace("$10", "12")}]
+    for by in ("user", "agent"):
+        new, _ = apply_ops(doc, ops, by=by)
+        assert _blocks(new, "chart")[0]["source"]["table"] == _blocks(new, "table")[0]["id"] != table
+
+
+def test_a_source_the_call_itself_writes_is_left_as_written():
+    doc = _linked_doc()
+    source = {"table": _blocks(doc, "table")[0]["id"], "x": "Vendor", "y": ["Cost"]}
+    new, _ = apply_ops(doc, [{"op": "update", "id": _blocks(doc, "chart")[0]["id"], "set": {"source": source}}])
+    assert _own_data(_blocks(new, "chart")[0]) == {"source": source}
+
+
+def test_an_edit_of_the_table_a_chart_fell_back_to_keeps_it_linked():
+    """A doc written before charts were relinked: its chart names a table that is gone."""
+    doc = _linked_doc()
+    _blocks(doc, "chart")[0]["source"]["table"] = "b_gone0000"
+    table = _blocks(doc, "table")[0]
+    new, _ = apply_ops(doc, [{"op": "update_cell", "table": table["id"], "row": 0, "col": "Price", "value": "15"}], by="user")
+    assert _blocks(new, "chart")[0]["source"]["table"] == table["id"]
+
+
 def test_renaming_a_column_keeps_it_plotted():
     doc = _doc()
     table = _blocks(doc, "table")[0]
@@ -591,7 +779,6 @@ _MONTHS_TABLE = "| Month | Revenue (USD) |\n| --- | --- |\n| Jan 2026 | 279,750 
 
 
 def _chart_md(values):
-    import json
     return "```chart\n" + json.dumps({"type": "line", "title": "Monthly revenue", "x": ["Jan", "Feb", "Mar"],
                                       "series": [{"name": "Revenue", "values": values}]}) + "\n```"
 

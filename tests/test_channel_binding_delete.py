@@ -121,9 +121,11 @@ def _create_route(engine: Engine, registry: PluginRegistry, user_id: str, group_
 
 
 def _delete_route(engine: Engine, registry: PluginRegistry, user_id: str, binding_id: UUID) -> bool:
-    """Remove a route as `user_id`; the session closes so no lock outlives the call."""
+    """Remove a route as `user_id`, with OWNER as the org admin; the session
+    closes so no lock outlives the call."""
     with Session(engine) as session:
-        return ChannelBindingService(ScopedSession(session, _user(user_id)), registry=registry).delete(binding_id)
+        service = ChannelBindingService(ScopedSession(session, _user(user_id)), registry=registry)
+        return service.delete(binding_id, org_admin=user_id == OWNER)
 
 
 def _listed_ids(engine: Engine, registry: PluginRegistry, user_id: str) -> list[UUID]:

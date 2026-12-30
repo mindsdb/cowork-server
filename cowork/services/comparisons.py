@@ -18,11 +18,14 @@ conversation into a real project, and from then on it is an ordinary task.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import logging
 import os
 import re
 import stat as stat_module
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,9 +41,11 @@ from cowork.common.paths import (
     dir_lstat,
     dir_mkdir,
     dir_open,
+    dir_rename,
+    dir_rmdir,
     dir_scandir,
     dir_unlink,
-    dir_rename,
+    is_child_name,
     open_pinned_child,
     opened_subdir_nofollow,
     pinned_dir,
@@ -408,6 +413,11 @@ class ComparisonService:
         destination = ProjectService(self.session).get_project(destination_project_id)
         if is_comparison_sandbox(destination.name):
             raise ValueError("Continue into a project, not into a comparison")
+        # Before anything is carried into it: a viewer of the project brings
+        # no task into it (ENG-5283, ProjectRoleRefused).
+        from cowork.services.project_access import VIEWER_RUN_REFUSAL, require_project_editor
+
+        require_project_editor(self.session, destination.id, refusal=VIEWER_RUN_REFUSAL)
         if _side_running(side, running_elsewhere):
             raise ComparisonConflictError("Wait for this side to finish its turn, or stop it, then continue")
 
@@ -481,11 +491,11 @@ class ComparisonService:
         """Move the side's artifacts and carry its other work; True when
         nothing is left in the sandbox that the task still needs.
 
-        Artifacts are judged by what is still in the sandbox, not by what the
-        move reports: it skips some on purpose (in org mode, one with no
-        recorded owner or never indexed), and a skipped artifact would
-        otherwise go with the sandbox."""
-        from cowork.services.task_objects import TaskObjectService
+        Keep a sandbox for an unindexed folder or a retained row. A refused
+        artifact can now be a link or a file, invisible to the folder scan,
+        and deleting the sandbox would drop the row needed on retry."""
+        from cowork.models.task_object import TaskObject
+        from cowork.services.task_objects import KIND_ARTIFACT, TaskObjectService
 
         TaskObjectService(self.session).relocate_to_project(conversation, sandbox, destination)
         work_carried = _carry_side_work(
@@ -497,92 +507,17 @@ class ComparisonService:
             copied=comparison.copied_files or {},
         )
         self._hold_carried_workspace(side, destination)
-        return work_carried and not _artifacts_left(Path(sandbox.path))
+        if not work_carried or _artifacts_left(Path(sandbox.path)):
+            return False
+        remaining = self.session.select(TaskObject).where(
+            TaskObject.project_id == sandbox.id,
+            TaskObject.kind == KIND_ARTIFACT,
+        )
+        return self.session.exec(remaining.limit(1)).first() is None
 
     def _hold_carried_workspace(self, side: ComparisonSide, destination: Project) -> None:
-        """Record the destination's legacy artifacts root of the side's
-        conversation, when the workspace the carry brought there holds folders
-        the artifacts list opens (held_artifact_roots.listable_folder_names):
-        that the root holds one (held_artifact_roots.hold_root), so the list
-        opens it, and the sort time of each of those folders
-        (artifact_sort_times.record_sort_times, with the times
-        id_holder_times reads of those holding an id), so the list counts
-        them among the newest.
-        The list trusts both rows once their backfills have finished, so
-        without them it never shows those folders. A workspace with no
-        artifacts folder gets no row. Org tenancy only, where the rows are
-        kept. Runs in the continue's file store unit (run_efs_unit), so it
-        reads the root here, after every carry, since one cut short may
-        already have brought the folders there; a retry's carry reads it
-        again.
-
-        Best-effort, as the task move's and the project files PUT's writes
-        are, and each step has its own try, so the continue goes on. A
-        failed read of the folders is logged with the event
-        `held_artifact_root_not_recorded`, and records nothing. A failed hold
-        is rolled back and logged with that event, and the times are still
-        written. A failed read or write of the times is rolled back and
-        logged with the event `artifact_sort_time_not_recorded`. A folder
-        whose `metadata.json` the read could not reach, such as on EIO, is
-        logged at WARNING and its time is not updated. A legacy root has no
-        self-heal, so its rows then wait for a project files PUT into one of
-        its folders (project_files._record_artifact_folder_write), which
-        records that folder."""
-        from cowork.services.artifact_locations import keeps_locations
-        from cowork.services.artifact_roots import ProjectRow, recorded_source
-        from cowork.services.artifact_sort_times import id_holder_times, record_sort_times
-        from cowork.services.held_artifact_roots import hold_root, listable_folder_names
-
-        if not keeps_locations(self.session.scope):
-            return
-        # Plain values: a failed commit expires every loaded row.
-        project_id, conversation_id = destination.id, side.conversation_id
-        context = log_context(project_id=project_id, conversation_id=conversation_id)
-        # An org project's folder is never one the user chose
-        # (ProjectService.directory_is_external).
-        source = recorded_source(
-            ProjectRow(id=project_id, name=destination.name, path=destination.path, external=False), conversation_id
-        )
-        try:
-            folders = listable_folder_names(source)
-        except Exception:
-            logger.warning(
-                "Could not read the artifact folders a continued side's workspace brought, so neither its root nor "
-                "their sort times were recorded",
-                exc_info=True,
-                extra={"event": "held_artifact_root_not_recorded", **context},
-            )
-            return
-        if not folders:
-            return
-        try:
-            hold_root(self.session, project_id=project_id, conversation_id=conversation_id)
-        except Exception:
-            self.session.rollback()
-            logger.warning(
-                "Could not record the artifacts root a continued side's workspace brought",
-                exc_info=True,
-                extra={"event": "held_artifact_root_not_recorded", **context},
-            )
-        try:
-            read = id_holder_times(base=source.base, slugs=folders)
-            record_sort_times(self.session, project_id=project_id, times=read.times, conversation_id=conversation_id)
-        except Exception:
-            self.session.rollback()
-            logger.warning(
-                "Could not record the sort times of the artifact folders a continued side's workspace brought",
-                exc_info=True,
-                extra={"event": "artifact_sort_time_not_recorded", **context},
-            )
-            return
-        if read.unreadable:
-            # The event and level a turn end's or the self-heal's read logs
-            # for folders whose time it could not read.
-            logger.warning(
-                "Could not read the metadata.json of artifact folders a continued side's workspace brought, so their "
-                "sort times were not updated",
-                extra={"event": "artifact_sort_times_unreadable", **context, "count": len(read.unreadable)},
-            )
+        # A partial carry can already have brought some folders. Check again on retry.
+        hold_carried_workspace(self.session, destination, side.conversation_id)
 
     def _remove_sandbox(self, sandbox: Project) -> None:
         _release_project_runtime(sandbox.path)
@@ -621,6 +556,72 @@ class ComparisonService:
                 # The comparison is gone either way; a leftover sandbox is
                 # hidden from every list and is only disk.
                 logger.exception("Could not remove comparison sandbox %s", project_id)
+
+
+def hold_carried_workspace(session: ScopedSession, destination: Project, conversation_id: UUID) -> None:
+    """Record the legacy artifacts brought by Continue or a conversation give-back.
+
+    After backfill the org list relies on both the held root and each folder's
+    sort time. Record them independently so one failed write does not prevent
+    the other. Run in the caller's file store unit after the move, with no
+    pending writes, since either step may roll back the session. A failed
+    record waits for a later project files PUT into the folder.
+    """
+    from cowork.services.artifact_locations import keeps_locations
+    from cowork.services.artifact_roots import ProjectRow, recorded_source
+    from cowork.services.artifact_sort_times import id_holder_times, record_sort_times
+    from cowork.services.held_artifact_roots import hold_root, listable_folder_names
+
+    if not keeps_locations(session.scope):
+        return
+    # Plain values: a failed commit expires every loaded row.
+    project_id = destination.id
+    context = log_context(project_id=project_id, conversation_id=conversation_id)
+    # An org project's folder is never one the user chose
+    # (ProjectService.directory_is_external).
+    source = recorded_source(
+        ProjectRow(id=project_id, name=destination.name, path=destination.path, external=False), conversation_id
+    )
+    try:
+        folders = listable_folder_names(source)
+    except Exception:
+        logger.warning(
+            "Could not read the artifact folders a carried workspace brought, so neither its root nor "
+            "their sort times were recorded",
+            exc_info=True,
+            extra={"event": "held_artifact_root_not_recorded", **context},
+        )
+        return
+    if not folders:
+        return
+    try:
+        hold_root(session, project_id=project_id, conversation_id=conversation_id)
+    except Exception:
+        session.rollback()
+        logger.warning(
+            "Could not record the artifacts root a carried workspace brought",
+            exc_info=True,
+            extra={"event": "held_artifact_root_not_recorded", **context},
+        )
+    try:
+        read = id_holder_times(base=source.base, slugs=folders)
+        record_sort_times(session, project_id=project_id, times=read.times, conversation_id=conversation_id)
+    except Exception:
+        session.rollback()
+        logger.warning(
+            "Could not record the sort times of the artifact folders a carried workspace brought",
+            exc_info=True,
+            extra={"event": "artifact_sort_time_not_recorded", **context},
+        )
+        return
+    if read.unreadable:
+        # The event and level a turn end's or the self-heal's read logs
+        # for folders whose time it could not read.
+        logger.warning(
+            "Could not read the metadata.json of artifact folders a carried workspace brought, so their "
+            "sort times were not updated",
+            extra={"event": "artifact_sort_times_unreadable", **context, "count": len(read.unreadable)},
+        )
 
 
 _FOLDER_UNSAFE = re.compile(r'[\x00-\x1f/\\:*?"<>|]+')
@@ -726,35 +727,38 @@ def _carry_hosted_workspace(conversation: str, *, sandbox: Path, destination: Pa
     opened without following a link, and every step after is relative to them,
     so nothing on either side can redirect the move."""
     try:
-        with opened_subdir_nofollow(sandbox, "conversations") as source:
+        with ExitStack() as stack:
             try:
+                source = stack.enter_context(opened_subdir_nofollow(sandbox, "conversations"))
                 st = dir_lstat(source, conversation)
             except FileNotFoundError:
+                # Only a side with no source workspace has nothing to carry.
                 return True
             if not stat_module.S_ISDIR(st.st_mode):
                 return False
-            with opened_subdir_nofollow(destination, "conversations", create=True) as target:
-                try:
-                    existing = dir_lstat(target, conversation)
-                except FileNotFoundError:
-                    dir_rename(source, conversation, target, conversation)
-                    return True
-                if not stat_module.S_ISDIR(existing.st_mode):
-                    return False
-                workspace = open_pinned_child(source, conversation)
-                try:
-                    merged = _copy_changes(
-                        workspace, target, conversation, copied={}, into=conversation, agent_state=True
-                    )
-                finally:
-                    workspace.close()
-                return merged.complete
-    except FileNotFoundError:
-        # No `conversations` in the sandbox: the side never ran a turn.
-        return True
+            target = stack.enter_context(opened_subdir_nofollow(destination, "conversations", create=True))
+            try:
+                dir_lstat(target, conversation)
+            except FileNotFoundError:
+                dir_rename(source, conversation, target, conversation)
+                return True
+            return _merge_hosted_workspace(source, target, conversation)
     except OSError:
         logger.exception("Could not carry a continued side's workspace into its project")
         return False
+
+
+def _merge_hosted_workspace(source: PinnedDir, target: PinnedDir, conversation: str) -> bool:
+    """Join two existing workspaces. Propagate storage errors to give-back.
+    A failed merge leaves the conversation at source, so an attempt's new
+    files must not win over edits to the source on a later retry.
+    """
+    if not all(stat_module.S_ISDIR(dir_lstat(root, conversation).st_mode) for root in (source, target)):
+        return False
+    with closing(open_pinned_child(source, conversation)) as workspace:
+        return _copy_changes(
+            workspace, target, conversation, copied={}, into=conversation, agent_state=True, merge=True
+        ).complete
 
 
 @dataclass
@@ -802,11 +806,12 @@ def _copy_changes(
     copied: dict[str, str],
     into: str | None,
     agent_state: bool,
+    merge: bool = False,
 ) -> CarryResult:
-    changed, examined_all = _changed_files(src_root, copied, agent_state=agent_state)
-    if not changed:
+    changed, examined_all = _changed_files(src_root, copied, agent_state=agent_state, strict=merge)
+    if not changed or (merge and not examined_all):
         return CarryResult(folder=into, files=0, complete=examined_all)
-    if into is not None and _is_plain_child_dir(dst_parent, into):
+    if into is not None and (merge or _is_plain_child_dir(dst_parent, into)):
         name = into
     else:
         name, n = folder_name, 2
@@ -818,35 +823,76 @@ def _copy_changes(
     # Opened without following a link, like every step below it: the folder
     # was checked through its parent's handle, and this open keeps that.
     dst_root = open_pinned_child(dst_parent, name)
+    added: dict[str, os.stat_result] = {}
+    complete = False
     try:
         for rel, digest in changed.items():
             parts = rel.split("/")
             src_dirs, dst_dirs = [], []
             try:
                 src, dst = src_root, dst_root
-                for part in parts[:-1]:
+                for depth, part in enumerate(parts[:-1], start=1):
                     src = open_pinned_child(src, part)
                     src_dirs.append(src)
                     try:
                         dir_mkdir(dst, part)
                     except FileExistsError:
                         pass
+                    else:
+                        if merge:
+                            added["/".join(parts[:depth])] = dir_lstat(dst, part)
                     dst = open_pinned_child(dst, part)
                     dst_dirs.append(dst)
-                if not _carry_file(src, dst, parts[-1], digest, budget):
+                if digest is None:
                     failed += 1
+                    continue
+                created = _carry_file(src, dst, parts[-1], budget, merge=merge)
+                if merge and created is not None:
+                    added[rel] = created
             except ProjectTooLargeToCopyError:
                 logger.warning("A continued side's work was larger than the copy budget; the rest stays in its sandbox")
                 failed += 1
                 break
             except OSError:
+                if merge:
+                    raise
                 failed += 1
             finally:
                 for d in reversed(src_dirs + dst_dirs):
                     d.close()
+        complete = examined_all and failed == 0
     finally:
+        if merge and not complete:
+            _undo_workspace_additions(dst_root, added, changed)
         dst_root.close()
-    return CarryResult(folder=name, files=budget.files, complete=examined_all and failed == 0)
+    return CarryResult(folder=name, files=budget.files, complete=complete)
+
+
+def _undo_workspace_additions(
+    root: PinnedDir, added: dict[str, os.stat_result], digests: dict[str, str | None]
+) -> None:
+    """Remove only this attempt's untouched files, then its empty folders."""
+    for rel, created in reversed(added.items()):
+        parts = rel.split("/")
+        try:
+            with ExitStack() as stack:
+                parent = root
+                for part in parts[:-1]:
+                    parent = stack.enter_context(closing(open_pinned_child(parent, part)))
+                name = parts[-1]
+                if not os.path.samestat(created, dir_lstat(parent, name)):
+                    continue
+                if stat_module.S_ISDIR(created.st_mode):
+                    dir_rmdir(parent, name)
+                elif (
+                    rel in digests
+                    and _file_digest(parent, name) == digests[rel]
+                    and os.path.samestat(created, dir_lstat(parent, name))
+                ):
+                    dir_unlink(parent, name)
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                logger.warning("Could not undo a workspace merge for %r", rel, exc_info=True)
 
 
 def _is_plain_child_dir(parent: PinnedDir, name: str) -> bool:
@@ -864,39 +910,44 @@ def _child_exists(parent: PinnedDir, name: str) -> bool:
     return True
 
 
-def _carry_file(src: PinnedDir, dst: PinnedDir, name: str, digest: str | None, budget: _CopyBudget) -> bool:
-    """Put one changed file in the folder. True when the folder holds it, or
-    already holds something of the user's under that name, which wins.
+def _carry_file(
+    src: PinnedDir, dst: PinnedDir, name: str, budget: _CopyBudget, *, merge: bool
+) -> os.stat_result | None:
+    """Put one changed file in the folder. Return the identity of a file
+    added by a workspace merge, or None when there is nothing to undo.
 
     Written under a temporary name, then published with a hard link, which
     fails rather than replace a file that appeared meanwhile (a rename would
     replace it). So a copy cut short never leaves a partial file, and nothing
     in the project is overwritten.
     """
-    if digest is None:
-        return False
     try:
-        dir_lstat(dst, name)
+        existing = dir_lstat(dst, name)
     except FileNotFoundError:
         pass
     else:
-        return True
+        if merge and not stat_module.S_ISREG(existing.st_mode):
+            raise NotADirectoryError(name)
+        return None
     temp = f".carry-{os.urandom(8).hex()}.partial"
     before = budget.files
     try:
         _copy_file(src, dst, name, budget, dst_name=temp)
         if budget.files == before:
-            return False
+            raise OSError("Workspace source is no longer a regular file")
+        created = dir_lstat(dst, temp) if merge else None
         try:
             dir_link(dst, temp, name)
         except FileExistsError:
-            return True
-        except OSError:
+            return None
+        except OSError as error:
+            if merge and error.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EINVAL, errno.EACCES):
+                raise
             # No hard links here, by whichever errno this filesystem uses for
             # it (Windows reports FAT and exFAT as EINVAL); the exclusive copy
             # never replaces a file either.
             return _publish_by_exclusive_copy(dst, temp, name)
-        return True
+        return created
     finally:
         try:
             dir_unlink(dst, temp)
@@ -904,14 +955,14 @@ def _carry_file(src: PinnedDir, dst: PinnedDir, name: str, digest: str | None, b
             pass
 
 
-def _publish_by_exclusive_copy(dst: PinnedDir, temp: str, name: str) -> bool:
+def _publish_by_exclusive_copy(dst: PinnedDir, temp: str, name: str) -> os.stat_result | None:
     """Without hard links: create `name` exclusively and copy the finished
     temporary file into it, so an existing name is still never replaced."""
     binary = getattr(os, "O_BINARY", 0)
     try:
         fd_out = dir_open(dst, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | binary, 0o644)
     except FileExistsError:
-        return True
+        return None
     try:
         fd_in = dir_open(dst, temp, os.O_RDONLY | O_NOFOLLOW | binary)
         try:
@@ -921,6 +972,7 @@ def _publish_by_exclusive_copy(dst: PinnedDir, temp: str, name: str) -> bool:
                     view = view[os.write(fd_out, view):]
         finally:
             os.close(fd_in)
+        created = os.fstat(fd_out)
     except BaseException:
         os.close(fd_out)
         # Created exclusively above, so the name is this copy's own.
@@ -930,11 +982,11 @@ def _publish_by_exclusive_copy(dst: PinnedDir, temp: str, name: str) -> bool:
             pass
         raise
     os.close(fd_out)
-    return True
+    return created
 
 
 def _changed_files(
-    root: PinnedDir, copied: dict[str, str], *, agent_state: bool = False
+    root: PinnedDir, copied: dict[str, str], *, agent_state: bool = False, strict: bool = False
 ) -> tuple[dict[str, str | None], bool]:
     """Sandbox files whose content is not in `copied`, by relative path, with
     their SHA-256 (None when unreadable); and whether every entry could be
@@ -960,9 +1012,14 @@ def _changed_files(
                 continue
             if rel == ".anton/" and name == _SCRATCHPAD_VENVS:
                 continue
+            if strict and not is_child_name(name):
+                examined_all = False
+                continue
             try:
                 st = dir_lstat(directory, name)
             except OSError:
+                if strict:
+                    raise
                 examined_all = False
                 continue
             path = f"{rel}{name}"
@@ -970,20 +1027,26 @@ def _changed_files(
                 try:
                     child = open_pinned_child(directory, name)
                 except OSError:
+                    if strict:
+                        raise
                     examined_all = False
                     continue
                 try:
                     walk(child, f"{path}/", depth + 1)
                 except OSError:
+                    if strict:
+                        raise
                     examined_all = False
                 finally:
                     child.close()
             elif stat_module.S_ISREG(st.st_mode):
-                digest = _file_digest(directory, name)
+                digest = _file_digest(directory, name, strict=strict)
                 # A file that can't be read can't be shown to be the original
                 # copy, so it counts as changed and its failed copy is noticed.
                 if digest is None or copied.get(path) != digest:
                     changed[path] = digest
+            elif strict:
+                examined_all = False
 
     walk(root, "", 0)
     return changed, examined_all
@@ -993,12 +1056,14 @@ def _changed_files(
 _SCRATCHPAD_VENVS = "scratchpad-venvs"
 
 
-def _file_digest(directory: PinnedDir, name: str) -> str | None:
+def _file_digest(directory: PinnedDir, name: str, *, strict: bool = False) -> str | None:
     binary = getattr(os, "O_BINARY", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
     try:
         fd = dir_open(directory, name, os.O_RDONLY | O_NOFOLLOW | nonblock | binary)
     except OSError:
+        if strict:
+            raise
         return None
     try:
         if not stat_module.S_ISREG(os.fstat(fd).st_mode):
@@ -1038,26 +1103,37 @@ def _blocked(engine: str | None) -> bool:
     return spec.category in BLOCKED_CONNECTOR_CATEGORIES or engine in BLOCKED_CONNECTOR_ENGINES
 
 
-async def blocked_connections(scope: TenantScope) -> list[dict]:
-    """The caller's connections a comparison side must not use, as the
-    `{engine, name}` pairs the turn path's `disabled` list already takes.
-
-    Listed from where each surface reads connections: the local vault on
-    desktop, auth's turn-key connection list for a hosted turn. Raises when the
-    list cannot be read, so a caller fails the turn rather than running a side
-    that might still reach a messaging app.
-    """
+async def listed_connections(scope: TenantScope, *, client=None) -> list[dict]:
+    """The caller's connections as `{engine, name}` pairs, listed from where
+    each surface reads them: the local vault on desktop, auth's turn-key
+    connection list for a hosted turn (on ``client`` when given). Raises when
+    the list cannot be read."""
     if scope.org_mode:
         from cowork.common.settings.app_settings import TurnQueueSettings
         from cowork.turnqueue.auth_keys import list_active_connections
 
         items = await list_active_connections(
-            org_id=scope.org_id, user_id=scope.user_id, settings=TurnQueueSettings()
+            org_id=scope.org_id, user_id=scope.user_id, settings=TurnQueueSettings(), client=client,
         )
     else:
         from cowork.services.connectors.connections import ConnectionsService
 
-        items = [{"engine": c.engine, "name": c.name} for c in ConnectionsService(scope).list()]
+        # The vault is read from files: off the event loop.
+        items = await asyncio.to_thread(
+            lambda: [{"engine": c.engine, "name": c.name} for c in ConnectionsService(scope).list()]
+        )
+    return [{"engine": item.get("engine"), "name": item.get("name")} for item in items]
+
+
+async def blocked_connections(scope: TenantScope) -> list[dict]:
+    """The caller's connections a comparison side must not use, as the
+    `{engine, name}` pairs the turn path's `disabled` list already takes.
+
+    Listed by `listed_connections`. Raises when the list cannot be read, so a
+    caller fails the turn rather than running a side that might still reach a
+    messaging app.
+    """
+    items = await listed_connections(scope)
     return [
         {"engine": item.get("engine"), "name": item.get("name")}
         for item in items
@@ -1174,7 +1250,7 @@ def _copy_children(
     with dir_scandir(src) as scan:
         names = sorted(entry.name for entry in scan)
     for name in names:
-        if top_level and org_mode and name == "conversations":
+        if top_level and org_mode and name.casefold() == "conversations":
             continue
         if top_level and parts != "all" and (name == ".anton") != (parts == "agent"):
             continue
@@ -1259,6 +1335,8 @@ def _copy_file(
     try:
         fd_in = dir_open(src, name, os.O_RDONLY | O_NOFOLLOW | nonblock | binary)
     except OSError:
+        if dst_name is not None:
+            raise
         return
     try:
         # Re-checked on the open descriptor: the entry could have been swapped

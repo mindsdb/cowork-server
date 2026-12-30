@@ -49,6 +49,8 @@ class ArtifactCard(BaseModel):
     # (metadata.json `display`, artifact_metadata.INLINE_DISPLAYS); set only
     # then, so other cards carry no key.
     display: str | None = None
+    # True for a slide deck (metadata.json `presentation`); set only then.
+    presentation: bool | None = None
     # On an inline or widget card, the primary's revision the card shows: the head
     # revision while it still matches the file. Set only then.
     revision_id: str | None = None
@@ -57,7 +59,9 @@ class ArtifactCard(BaseModel):
     origin_conversation_id: str
     published_url: str = ""
     modified: bool = False
-    # The access fields, in ArtifactAccessView's order and types.
+    # The access fields, in ArtifactAccessView's order and types, less
+    # ``roles``: a card is read from .published.json, which keeps none (only
+    # GET .../access reads them, from MindsHub's rule).
     access_emails: list[str] | None = Field(default_factory=list)
     org_allowed: bool | None = False
     owner_only: bool | None = False

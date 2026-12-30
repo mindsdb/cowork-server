@@ -35,6 +35,9 @@ deployment:
   # Cloud datasource turns and the methods offered, on for prod by the
   # release gate. Rollback removes both lines; see the chart README.
   datasourceTurnsEnabled: "true"
+  # The web search started beside Jev's decision sends every short message to
+  # the search provider; off here until its owner signs off (ENG-6076).
+  speculativeSearchEnabled: "false"
   datasourceCapabilities: '{"manifest_version": 1, "enabled": ["mysql:host-password", "postgres:host-port"]}'
   # Members' custom API connections on their turns. Rollback removes this line,
   # as does rolling the scratchpad image back past anton v2.26.11.23.1.

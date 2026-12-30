@@ -20,6 +20,10 @@ from fastapi.testclient import TestClient
 from cowork.api.v1.endpoints import coding_runtime
 
 
+# A collection during the request could close another test's file, which the blocking guard would blame on this route.
+pytestmark = pytest.mark.usefixtures("without_gc_pauses")
+
+
 @pytest.fixture(autouse=True)
 def _reset_app_settings():
     from cowork.common.settings.app_settings import get_app_settings

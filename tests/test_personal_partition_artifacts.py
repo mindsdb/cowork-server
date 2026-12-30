@@ -296,8 +296,7 @@ class _Upstream:
 
 
 def test_a_backend_preview_token_forwards_only_for_the_owner(two_people, monkeypatch, launches_backends):
-    """The proxy token is a hash of A's artifact root, as stable as the asset
-    one, and A's backend runs with A's connection secrets: holding the token
+    """A's backend runs with A's connection secrets: holding the token
     must not forward B's request to it."""
     from cowork.services import artifacts, preview_proxy
 

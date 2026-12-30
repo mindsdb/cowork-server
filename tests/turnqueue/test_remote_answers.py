@@ -49,14 +49,9 @@ def _submit(r, timeout=2.0, payload=None):
 
 @contextmanager
 def _records_from(name: str, level: int = logging.WARNING):
-    """Capture one logger's records, with that logger forced back on.
+    """Capture one logger's records through a handler on that logger itself.
 
-    Not caplog: the alembic env used by the migration tests calls fileConfig,
-    which defaults to disable_existing_loggers=True and leaves every logger
-    built before it with disabled=True for the rest of the session. A log
-    assertion running after one of those silently captures nothing, so this
-    clears the flag for the duration and puts it back. Same trap and fix as
-    tests/test_turn_errors.py's ``_records_from``.
+    Same helper as tests/test_turn_errors.py's ``_records_from``.
     """
     captured: list[logging.LogRecord] = []
 
@@ -66,16 +61,15 @@ def _records_from(name: str, level: int = logging.WARNING):
 
     target = logging.getLogger(name)
     handler = _Capture(level)
-    restore = (target.level, target.propagate, target.disabled)
+    restore = (target.level, target.propagate)
     target.setLevel(level)
     target.propagate = False
-    target.disabled = False
     target.addHandler(handler)
     try:
         yield captured
     finally:
         target.removeHandler(handler)
-        target.level, target.propagate, target.disabled = restore
+        target.level, target.propagate = restore
 
 
 async def test_accepted_when_the_pod_closes_the_question(r):

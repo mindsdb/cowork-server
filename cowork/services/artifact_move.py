@@ -3,15 +3,14 @@
 Every move the server makes of an artifact folder (a task's move into another
 project, a comparison side's carry, a give-back into its owner's
 ``personal-<project>``) and of a conversation's legacy workspace goes through
-``move_pinned_folder``. Both parent folders are opened without following a
-link before anything moves, and every step after acts on those descriptors:
-the free name is chosen by ``lstat`` there, the rename goes from one
-descriptor to the other, and the folder that lands is checked to be the
-folder that was opened. Anything else refuses the move.
+``move_pinned_folder``. On POSIX, both parents are opened without following
+a link and every step uses those descriptors. Windows desktop uses paths
+because it has no directory descriptors. The move checks for an unoccupied
+name with ``lstat`` and verifies the identity of the folder after rename.
 
-Agent code writes the entries of a project's ``.anton/artifacts`` (a Cowork
-web pod mounts that folder) and, on a self-hosted install that runs it in
-process, the whole project folder. A plain ``shutil.move`` into a link moves
+Agent code writes entries in a project's ``.anton/artifacts`` (a Cowork web
+pod mounts that folder). An agent running in process can write to the
+whole project folder. A plain ``shutil.move`` into a link moves
 the folder into the link's target, and ``Path.exists`` calls a dangling link
 free.
 """
@@ -31,16 +30,17 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from cowork.common.paths import (
     O_NOFOLLOW,
+    O_NONBLOCK,
     PinnedDir,
     dir_lstat,
     dir_mkdir,
     dir_open,
     dir_rename,
-    dir_rmtree,
+    dir_rmdir,
     dir_scandir,
+    dir_unlink,
     is_child_name,
     makedirs_below_nofollow,
-    open_pinned_child,
 )
 from cowork.services.artifact_identity import (
     _component,
@@ -59,12 +59,23 @@ NAME_MAX = 255
 # Renames that may each find their chosen name taken by an entry that appeared
 # after the ``lstat`` chose it, before the move gives up.
 RENAME_ATTEMPTS = 8
+# Bound the separate cost of probing already occupied names on a file store.
+OCCUPIED_NAME_LIMIT = 128
 
 
 class FolderMoveRefused(OSError):
     """Nothing moved: a link or a file stands where a folder should be, the
     folder or the destination changed during the move, no free name was left,
     or the move would cross volumes where only a rename may move it."""
+
+
+class FolderMoveUnverified(OSError):
+    """The rename completed, but the result could not be verified or restored."""
+
+    def __init__(self, name: str, candidate: str) -> None:
+        super().__init__(f"could not verify the move of {name!r} to {candidate!r}")
+        self.source_name = name
+        self.destination_name = candidate
 
 
 class _NameTaken(Exception):
@@ -214,7 +225,8 @@ def move_pinned_folder(
     folder to the other, and the folder that lands must be the one opened
     (device and inode); anything else is put back and refused. A name that an
     entry takes between the ``lstat`` and the rename moves on to the next name,
-    up to ``RENAME_ATTEMPTS`` times. A rename can't cross volumes: with
+    up to ``RENAME_ATTEMPTS`` times. Already occupied names have a separate
+    ``OCCUPIED_NAME_LIMIT``. A rename can't cross volumes: with
     ``across_volumes`` the folder is copied through the pinned folders and
     the original removed, as ``shutil.move`` does; without it, the move is
     refused.
@@ -232,8 +244,8 @@ def move_pinned_folder(
 
     Raises FileNotFoundError when ``name`` is gone or holds another artifact
     than ``expected_id``, FolderMoveRefused when nothing moved for the reasons
-    above, ValueError for a name that isn't one folder name, and OSError when
-    the file store fails.
+    above, FolderMoveUnverified when a rename could not be confirmed or
+    restored, ValueError for an invalid name, and OSError on storage errors.
     """
     name = _child(name)
     with ExitStack() as stack:
@@ -243,9 +255,13 @@ def move_pinned_folder(
         if expected_id is not None and not _holds_artifact(folder, expected_id):
             raise FileNotFoundError("Artifact identity changed before the move")
         attempts = 0
+        occupied = 0
         for candidate in names:
             candidate = _child(candidate)
             if not is_absent(dest, candidate):
+                occupied += 1
+                if occupied >= OCCUPIED_NAME_LIMIT:
+                    break
                 continue
             try:
                 _place(
@@ -292,31 +308,74 @@ def _place(
             raise FolderMoveRefused(f"{name!r} would cross volumes") from error
         _copy_across_volumes(source=source, name=name, dest=dest, candidate=candidate, folder=folder, opened=opened)
         return
+    # A failed lookup after a successful rename must not be mistaken for
+    # a missing source. Reopen through the pinned parent to check again.
     try:
         landed = dir_lstat(dest, candidate)
-    except FileNotFoundError:
-        landed = None
-    if landed is not None and stat.S_ISDIR(landed.st_mode) and (landed.st_dev, landed.st_ino) == opened:
+    except OSError:
+        try:
+            with _opened_child_directory(dest, candidate) as moved:
+                verified = _identity(moved) == opened
+        except OSError as error:
+            raise FolderMoveUnverified(name, candidate) from error
+    else:
+        verified = stat.S_ISDIR(landed.st_mode) and (landed.st_dev, landed.st_ino) == opened
+    if verified:
         return
     # Something else stood at ``name`` when the rename ran: put it back.
-    if landed is not None:
-        _put_back(source=source, name=name, dest=dest, candidate=candidate)
+    _put_back(source=source, name=name, dest=dest, candidate=candidate)
     raise FolderMoveRefused(f"{name!r} changed during the move")
 
 
 def _put_back(*, source: PinnedDir, name: str, dest: PinnedDir, candidate: str) -> None:
     for back in (name, f"{_fit(name, NAME_MAX - 9)}-{uuid.uuid4().hex[:8]}"):
-        if not is_absent(source, back):
-            continue
         try:
+            if not is_absent(source, back):
+                continue
             dir_rename(dest, candidate, source, back)
             return
         except OSError:
             continue
-    logger.error(
-        "A folder that replaced one being moved could not be put back",
-        extra={"event": "folder_move_put_back_failed", "folder": name, "moved_to": candidate},
-    )
+    raise FolderMoveUnverified(name, candidate)
+
+
+class _Entry(NamedTuple):
+    info: os.stat_result
+    children: dict[str, _Entry] | None = None
+
+
+def _check_entry(name: str, expected: os.stat_result, actual: os.stat_result) -> None:
+    # Directory contents are checked separately. Removing a child during
+    # cleanup changes the directory's timestamps.
+    if not os.path.samestat(expected, actual) or expected.st_mode != actual.st_mode:
+        raise FolderMoveRefused(f"{name!r} was replaced during the copy")
+    if not stat.S_ISDIR(expected.st_mode) and (
+        expected.st_size != actual.st_size
+        or expected.st_mtime_ns != actual.st_mtime_ns
+        or expected.st_ctime_ns != actual.st_ctime_ns
+    ):
+        raise FolderMoveRefused(f"{name!r} changed during the copy")
+
+
+def _check_tree(parent: PinnedDir, name: str, entry: _Entry, *, remove: bool = False) -> None:
+    """Verify a snapshot. Cleanup removes only recorded, unchanged entries,
+    and leaves new children in place even if they arrive after verification."""
+    _check_entry(name, entry.info, dir_lstat(parent, name))
+    if entry.children is None:
+        if remove:
+            dir_unlink(parent, name)
+        return
+    with _opened_child_directory(parent, name) as folder:
+        if _identity(folder) != (entry.info.st_dev, entry.info.st_ino):
+            raise FolderMoveRefused(f"{name!r} changed during the copy")
+        with dir_scandir(folder) as entries:
+            if {child.name for child in entries} != entry.children.keys():
+                raise FolderMoveRefused(f"the contents of {name!r} changed during the copy")
+        for child, snapshot in entry.children.items():
+            _check_tree(folder, child, snapshot, remove=remove)
+    _check_entry(name, entry.info, dir_lstat(parent, name))
+    if remove:
+        dir_rmdir(parent, name)
 
 
 def _copy_across_volumes(
@@ -328,29 +387,26 @@ def _copy_across_volumes(
     folder: PinnedDir,
     opened: tuple[int, int],
 ) -> None:
-    """Copy ``folder`` into ``dest`` as ``candidate`` through the pinned
-    folders, then remove the original, as ``shutil.move`` does across volumes.
-    A folder that changed at ``name`` meanwhile keeps its place, and the copy
-    goes. Once the copy is whole, it is the folder: an original that can't
-    all be removed stays behind, logged."""
+    """Verify both trees before removing the original. Once the copy is
+    complete, an original that can't all be removed stays behind, logged."""
+    original = _Entry(dir_lstat(source, name), {})
+    if (original.info.st_dev, original.info.st_ino) != opened:
+        raise FolderMoveRefused(f"{name!r} changed before the copy")
     try:
         dir_mkdir(dest, candidate)
     except OSError as error:
         if _name_taken(error):
             raise _NameTaken from error
         raise
+    copy = _Entry(dir_lstat(dest, candidate), {})
     try:
-        target = open_pinned_child(dest, candidate)
-        try:
-            _copy_children(folder, target)
-        finally:
-            target.close()
-        current = dir_lstat(source, name)
-        if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != opened:
-            raise FolderMoveRefused(f"{name!r} changed during the move")
+        with _opened_child_directory(dest, candidate) as target:
+            _copy_children(folder, target, original, copy)
+        _check_tree(source, name, original)
+        _check_tree(dest, candidate, copy)
     except BaseException:
         try:
-            dir_rmtree(dest, candidate)
+            _check_tree(dest, candidate, copy, remove=True)
         except OSError:
             logger.warning(
                 "A partial copy of a moved folder could not be removed",
@@ -359,7 +415,7 @@ def _copy_across_volumes(
             )
         raise
     try:
-        dir_rmtree(source, name)
+        _check_tree(source, name, original, remove=True)
     except OSError:
         logger.warning(
             "The original of a folder copied across volumes could not all be removed",
@@ -368,39 +424,60 @@ def _copy_across_volumes(
         )
 
 
-def _copy_children(src: PinnedDir, dst: PinnedDir) -> None:
-    """Copy every entry of ``src`` into ``dst``: folders and files through
-    descriptors opened without following a link, links as links. Anything
-    else (a socket, a FIFO) stays behind."""
+def _copy_children(src: PinnedDir, dst: PinnedDir, original: _Entry, copy: _Entry) -> None:
+    """Copy folders and files without dereferencing links. A FIFO, socket or other
+    unsupported entry refuses the whole move before the original is touched."""
+    assert original.children is not None and copy.children is not None
+    for folder, entry in ((src, original), (dst, copy)):
+        if _identity(folder) != (entry.info.st_dev, entry.info.st_ino):
+            raise FolderMoveRefused("a folder changed during the copy")
     with dir_scandir(src) as entries:
-        names = sorted(entry.name for entry in entries)
+        names = sorted(_child(entry.name) for entry in entries)
     for child in names:
         info = dir_lstat(src, child)
         if stat.S_ISDIR(info.st_mode):
             dir_mkdir(dst, child)
-            inner_src = open_pinned_child(src, child)
-            try:
-                inner_dst = open_pinned_child(dst, child)
-                try:
-                    _copy_children(inner_src, inner_dst)
-                finally:
-                    inner_dst.close()
-            finally:
-                inner_src.close()
-        elif stat.S_ISREG(info.st_mode):
-            _copy_file(src, dst, child, info)
+            original.children[child] = _Entry(info, {})
+            copy.children[child] = _Entry(dir_lstat(dst, child), {})
+            with _opened_child_directory(src, child) as inner_src, _opened_child_directory(dst, child) as inner_dst:
+                _copy_children(inner_src, inner_dst, original.children[child], copy.children[child])
+            continue
+        if stat.S_ISREG(info.st_mode):
+            _copy_file(src, dst, child, info, copy.children)
         elif stat.S_ISLNK(info.st_mode):
             if src.fd is not None and dst.fd is not None:
-                os.symlink(os.readlink(child, dir_fd=src.fd), child, dir_fd=dst.fd)
+                target = os.readlink(child, dir_fd=src.fd)
+                os.symlink(target, child, dir_fd=dst.fd)
             else:
-                os.symlink(os.readlink(src.path / child), dst.path / child)
+                target = os.readlink(src.path / child)
+                os.symlink(target, dst.path / child)
+            written = dir_lstat(dst, child)
+            linked = os.readlink(child, dir_fd=dst.fd) if dst.fd is not None else os.readlink(dst.path / child)
+            if linked != target:
+                raise FolderMoveRefused(f"link {child!r} changed during the copy")
+            copy.children[child] = _Entry(written)
+        else:
+            raise FolderMoveRefused(f"cannot copy special file {child!r} across volumes")
+        original.children[child] = _Entry(info)
 
 
-def _copy_file(src: PinnedDir, dst: PinnedDir, child: str, info: os.stat_result) -> None:
+def _copy_file(
+    src: PinnedDir, dst: PinnedDir, child: str, info: os.stat_result, copied: dict[str, _Entry]
+) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW
-    with os.fdopen(dir_open(src, child, os.O_RDONLY | O_NOFOLLOW), "rb") as reader:
+    with os.fdopen(dir_open(src, child, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK), "rb") as reader:
+        _check_entry(child, info, os.fstat(reader.fileno()))
         with os.fdopen(dir_open(dst, child, flags, stat.S_IMODE(info.st_mode)), "wb") as writer:
-            shutil.copyfileobj(reader, writer)
-            writer.flush()
-            if os.utime in os.supports_fd:
-                os.utime(writer.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
+            try:
+                shutil.copyfileobj(reader, writer)
+                writer.flush()
+                if os.utime in os.supports_fd:
+                    os.utime(writer.fileno(), ns=(info.st_atime_ns, info.st_mtime_ns))
+            finally:
+                # Record a partial file too, so rollback can safely remove it.
+                copied[child] = _Entry(os.fstat(writer.fileno()))
+    # Windows updates the modification time when the last writer closes.
+    closed = dir_lstat(dst, child)
+    if not os.path.samestat(copied[child].info, closed) or closed.st_size != info.st_size:
+        raise FolderMoveRefused(f"{child!r} changed during the copy")
+    copied[child] = _Entry(closed)

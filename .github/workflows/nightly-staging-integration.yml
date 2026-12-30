@@ -12,7 +12,9 @@ jobs:
   integration:
     permissions:
       contents: read
-    uses: ./.github/workflows/tests-integration.yml
+    # A scheduled run starts on the default branch, and a `./` workflow comes
+    # from that branch too. Naming staging runs its copy of the workflow.
+    uses: mindsdb/cowork-server/.github/workflows/tests-integration.yml@staging
     with:
       deploy-env: staging
       # A scheduled run starts on the default branch. Without this, the job

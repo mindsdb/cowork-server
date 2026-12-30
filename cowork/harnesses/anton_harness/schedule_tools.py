@@ -40,6 +40,7 @@ from cowork.schemas.schedules import (
     ScheduleUpdateRequest,
 )
 from cowork.schedule_timing import WEEKDAY_NAMES
+from cowork.services.project_access import ProjectRoleRefused
 from cowork.services.schedules import (
     _INFERRED_DAY, InvalidSchedule, ScheduleConflict, ScheduleService, edited_timing, settled_timing,
 )
@@ -665,9 +666,9 @@ async def _manage_task(
             "Tell the user what it is now, and ask again if they still want the change.",
             changed.current,
         )
-    except (ValueError, ScheduleConflict) as exc:
-        # The task was deleted, its project went away, or its state stopped
-        # allowing the change, while the card waited.
+    except (ValueError, ScheduleConflict, ProjectRoleRefused) as exc:
+        # The task was deleted, its project went away, its state stopped
+        # allowing the change, or the user views its project only (ENG-5283).
         return _result(f"Nothing was changed: {exc}")
     if action == "delete":
         if not outcome:

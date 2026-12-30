@@ -354,6 +354,9 @@ def test_every_artifact_mutation_checks_authority_before_resolving_files(
         "conversations/33333333-3333-4333-8333-333333333333",
         "conversations/33333333-3333-4333-8333-333333333333/.anton",
         "conversations/33333333-3333-4333-8333-333333333333/.anton/artifacts/report/index.html",
+        "conversations/33333333-3333-4333-8333-333333333333/.anton/artifact-staging/report-1a2b3c4d/metadata.json",
+        "conversations/33333333-3333-4333-8333-333333333333/.anton/artifact-staging/report-1a2b3c4d",
+        "conversations/33333333-3333-4333-8333-333333333333/.ANTON/ARTIFACT-STAGING/r/index.html",
     ],
 )
 @pytest.mark.parametrize("method", ["put", "delete"])
@@ -446,6 +449,7 @@ async def test_artifact_capabilities_reflect_current_role_and_execution(
         # permissions (ENG-4227; tests/test_artifact_quick_edit.py).
         "canQuickEdit": False,
         "quickEditDirect": False,
+        "canRename": can_edit,
     }
     assert original["canEdit"] is True
 
@@ -464,7 +468,7 @@ async def test_artifact_role_permissions_never_elevate_a_reviewer(monkeypatch):
         await artifact_workspace._current_capabilities(
             ORG, original
         )
-        == {**original, "canQuickEdit": False, "quickEditDirect": False}
+        == {**original, "canQuickEdit": False, "quickEditDirect": False, "canRename": False}
     )
     assert call == []
 
@@ -595,7 +599,7 @@ async def test_a_role_grant_does_not_override_narrow_artifact_operation_flags(
         await artifact_workspace._current_capabilities(
             ORG, narrow
         )
-        == {**narrow, "canQuickEdit": False, "quickEditDirect": False}
+        == {**narrow, "canQuickEdit": False, "quickEditDirect": False, "canRename": True}
     )
 
 
@@ -667,6 +671,9 @@ def test_generic_write_detaches_a_hardlink_to_a_protected_artifact(
 
     monkeypatch.setattr(project_files, "_opened_project_directory_inventory", inventory)
     monkeypatch.setattr(project_files, "_project_dir", lambda *args: base)
+    # No project row stands behind this folder: the caller is taken as one who
+    # may change its files (the owner or an editor, ENG-5283).
+    monkeypatch.setattr(project_files, "_require_project_editor", lambda *args: None)
     app = FastAPI()
     app.include_router(project_files.router)
     app.dependency_overrides[get_scoped_session] = lambda: SimpleNamespace(scope=ORG)

@@ -83,6 +83,11 @@ class Schedule(BaseSQLModel, table=True):
     )
     org_id: str | None = Field(default=None, index=True, max_length=36, description="Owning organization; NULL on local/desktop rows")
     created_by: str | None = Field(default=None, max_length=36, description="User who created the row; NULL on local/desktop rows")
+    deliver_to_teams: bool = Field(
+        default=False,
+        sa_column_kwargs={"server_default": sa.false()},
+        description="Post each completed run's result to the owner's personal chat with the Teams bot",
+    )
 
     # Deleting a schedule takes its runs with it. Delete-orphan makes the ORM
     # issue the child DELETEs before the parent regardless of backend (SQLite
@@ -152,6 +157,14 @@ class ScheduleRun(BaseSQLModel, table=True):
         sa_column_kwargs={"server_default": sa.false()},
         description="A run-now that tries the task out: it leaves the failure streak unchanged",
     )
+    teams_delivery: str | None = Field(
+        default=None,
+        max_length=16,
+        description=(
+            "Posting the result to the owner's Teams chat: sending | delivered | failed | unknown; "
+            "NULL when the schedule doesn't post to Teams. Tried once, never resent on its own"
+        ),
+    )
     slot_at: datetime | None = Field(
         default=None,
         sa_type=sa.DateTime(timezone=True),  # type: ignore
@@ -174,4 +187,15 @@ class ScheduleRun(BaseSQLModel, table=True):
     unavailable_model: str | None = Field(
         default=None,
         description="The task's pinned model, when it could not be served and the run used the account default",
+    )
+    datasource_grants: list[dict] | None = Field(
+        default=None,
+        # none_as_null: an unknown set is SQL NULL, which the next run's comparison skips.
+        sa_type=sa.JSON(none_as_null=True),  # type: ignore
+        description="The database connections the run's turn was granted, as {id, name, connector_id, shared}; NULL when it never learned",
+    )
+    datasource_lost: list[dict] | None = Field(
+        default=None,
+        sa_type=sa.JSON(none_as_null=True),  # type: ignore
+        description="Connections in the last run with a known set that this run no longer had, as {id, name}",
     )

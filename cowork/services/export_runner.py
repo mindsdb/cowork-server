@@ -227,9 +227,11 @@ def _kill(process: subprocess.Popen) -> None:
 
     On Linux and macOS the process can start no other: its process limit is 0.
     """
+    children: list[psutil.Process] = []
     if sys.platform == "win32":
         try:
-            for child in psutil.Process(process.pid).children(recursive=True):
+            children = psutil.Process(process.pid).children(recursive=True)
+            for child in children:
                 child.kill()
         except psutil.Error:
             pass
@@ -237,6 +239,9 @@ def _kill(process: subprocess.Popen) -> None:
         process.kill()
     except OSError:
         pass
+    # A kill on Windows returns before the process is gone, and the caller waits only for the
+    # launcher, so wait for the interpreter it started too.
+    psutil.wait_procs(children, timeout=_EXIT_GRACE_SECONDS)
 
 
 def _held_bytes(*, watched: psutil.Process) -> int:

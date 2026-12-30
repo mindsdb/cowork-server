@@ -33,7 +33,15 @@ def test_every_job_runs_on_a_github_hosted_runner() -> None:
             assert runs_on == "${{ matrix.os }}" or runs_on.endswith("-latest"), (
                 f"{path.name}:{job_id} runs on {runs_on}"
             )
-    assert not (ROOT / ".github/actionlint.yaml").exists()
+    # The linter config declares no self-hosted runner labels.
+    actionlint = yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text(encoding="utf-8"))
+    assert "self-hosted-runner" not in actionlint
+
+
+def test_a_stalled_suite_ends_within_half_an_hour() -> None:
+    """The PR, staging, and production callers all wait on this one job."""
+    suite = yaml.safe_load(INTEGRATION)["jobs"]["integration-tests"]
+    assert suite["timeout-minutes"] == 30
 
 
 def test_the_cross_replica_test_skips_where_no_pod_is_reachable(monkeypatch) -> None:
