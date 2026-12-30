@@ -1153,10 +1153,6 @@ async def test_normal_observational_hook_commits_without_ask_queries(sidecar, fa
 TEAMMATE = {"agent_id": "aworker-1", "agent_type": "worker"}
 
 
-#: A prompt whose relay started the moment its dialog opened: inside the grace however slowly the test runs.
-AT_OPENING = "at_opening"
-
-
 def _relayed_at_opening(body: dict, *, factory_home) -> dict:
     """``body`` relayed with its shim started when the one open ask's dialog opened.
 
@@ -1170,23 +1166,15 @@ def _relayed_at_opening(body: dict, *, factory_home) -> dict:
     return {**body, "started_at": started.isoformat()}
 
 
-def _relayed(body: dict, *, lead: float | None) -> dict:
-    """``body`` as desktop main's relay posts it, its shim started ``lead``
-    seconds before the sidecar receives it; with no ``lead``, no start."""
-    if lead is None:
-        return body
-    return {**body, "started_at": (datetime.now(UTC) - timedelta(seconds=lead)).isoformat()}
-
-
-@pytest.mark.parametrize(("dialog_agent", "prompt_agent", "on_screen", "relay_lead", "closes"), [
-    (False, False, DIALOG_PROMPT_GRACE_SECONDS, None, True),
-    (False, False, 0, AT_OPENING, False),
-    (True, False, DIALOG_PROMPT_GRACE_SECONDS, None, False),
-    (False, True, DIALOG_PROMPT_GRACE_SECONDS, None, False),
-    (False, False, DIALOG_PROMPT_GRACE_SECONDS + 1, DIALOG_PROMPT_GRACE_SECONDS + 2, False),
+@pytest.mark.parametrize(("dialog_agent", "prompt_agent", "on_screen", "at_opening", "closes"), [
+    (False, False, DIALOG_PROMPT_GRACE_SECONDS, False, True),
+    (False, False, 0, True, False),
+    (True, False, DIALOG_PROMPT_GRACE_SECONDS, False, False),
+    (False, True, DIALOG_PROMPT_GRACE_SECONDS, False, False),
+    (False, False, DIALOG_PROMPT_GRACE_SECONDS + 1, True, False),
 ], ids=["own", "own-within-grace", "teammate", "agents-prompt", "relayed-late"])
 async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_hook_closed(
-    sidecar, factory_home, dialog_agent, prompt_agent, on_screen, relay_lead, closes,
+    sidecar, factory_home, dialog_agent, prompt_agent, on_screen, at_opening, closes,
 ):
     """No prompt can be submitted while the writer's own dialog has focus,
     so its next prompt closes the dialog's ask as answered in the tab. A
@@ -1207,8 +1195,7 @@ async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_h
         _opened_earlier(factory_home=factory_home, seconds=on_screen)
         prompt = {**STOP, "hook_event_name": "UserPromptSubmit", "prompt": "Never mind.", "prompt_id": "next",
                   **(TEAMMATE if prompt_agent else {})}
-        relayed = _relayed_at_opening(prompt, factory_home=factory_home) if relay_lead == AT_OPENING else _relayed(
-            prompt, lead=relay_lead)
+        relayed = _relayed_at_opening(prompt, factory_home=factory_home) if at_opening else prompt
         assert (await server.hooks.post(HOOKS_PATH, json=relayed)).json() == {}
         await _open_asks(server, 0 if closes else 1)
     assert factory_home.rows(sql="SELECT state, answered_in FROM asks") == [
@@ -1216,15 +1203,15 @@ async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_h
     ]
 
 
-@pytest.mark.parametrize(("relay_lead", "closes"), [
-    (None, True), (DIALOG_PROMPT_GRACE_SECONDS + 2, False),
+@pytest.mark.parametrize(("at_opening", "closes"), [
+    (False, True), (True, False),
 ], ids=["on-time", "relayed-late"])
 async def test_the_idle_reminder_closes_a_pane_teammates_dialog_opened_the_grace_before_its_relay_started(
-    sidecar, factory_home, relay_lead, closes,
+    sidecar, factory_home, at_opening, closes,
 ):
     """Claude Code sends its idle reminder only while no dialog is on
     screen, so a reminder whose relay started the grace after a pane
-    teammate's dialog opened closes it. One whose relay started before the
+    teammate's dialog opened closes it. One whose relay started as the
     dialog opened says nothing about it, though its hook arrives well after
     the dialog's."""
     worker = {**STOP, "hook_event_name": "Notification", "notification_type": "worker_permission_prompt",
@@ -1236,7 +1223,8 @@ async def test_the_idle_reminder_closes_a_pane_teammates_dialog_opened_the_grace
         assert (await server.hooks.post(HOOKS_PATH, json=worker)).json() == {}
         await _open_asks(server, 1)
         _opened_earlier(factory_home=factory_home, seconds=DIALOG_PROMPT_GRACE_SECONDS + 1)
-        assert (await server.hooks.post(HOOKS_PATH, json=_relayed(idle, lead=relay_lead))).json() == {}
+        relayed = _relayed_at_opening(idle, factory_home=factory_home) if at_opening else idle
+        assert (await server.hooks.post(HOOKS_PATH, json=relayed)).json() == {}
         await _open_asks(server, 0 if closes else 1)
     assert factory_home.rows(sql="SELECT state, answered_in FROM asks") == [
         ("answered_in_tab", "tab") if closes else ("open", None),

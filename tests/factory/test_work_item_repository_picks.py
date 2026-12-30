@@ -107,17 +107,18 @@ async def test_the_coordinators_pick_becomes_the_work_items_repositories_and_the
     assert _ids(scope, item.id) == [repositories["cowork-server"]]
 
 
-async def test_a_pick_never_overrides_the_persons_own_list(coordinator, repositories):
+@pytest.mark.parametrize("own", [["cowork"], []], ids=["one-repository", "emptied"])
+async def test_a_pick_never_overrides_the_persons_own_list(coordinator, repositories, own):
     scope, token, client = coordinator
     item = _work_item(scope)
     patch_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id, patch=WorkItemPatch(
-        repositories=[RepositorySelection(resource_id=repositories["cowork"])],
+        repositories=[RepositorySelection(resource_id=repositories[name]) for name in own],
     ))
     stored = await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
                         repositories=["cowork-server"], repositories_from="context")
     assert stored == {"stored": True, "repositories": "user_changed"}
     # The suggestion keeps the pick, so the Start card can count it, and the person's list stays.
-    assert _ids(scope, item.id) == [repositories["cowork"]]
+    assert _ids(scope, item.id) == [repositories[name] for name in own]
     assert _stored_pick(scope, item.id) == ([repositories["cowork-server"]], "context")
 
 
@@ -295,12 +296,14 @@ def _branch_made(scope, item_id: str) -> None:
         session.add(row)
 
 
-async def test_a_pick_waits_once_the_branch_exists(coordinator, repositories):
+@pytest.mark.parametrize("picked", ["cowork", "cowork-server"], ids=["without-the-branch", "with-the-branch"])
+async def test_a_pick_waits_once_the_branch_exists(coordinator, repositories, picked):
+    """The person can still take off a repository that has no branch, and the coordinator's pick takes none off."""
     scope, token, client = coordinator
     item = _work_item(scope)
     _branch_made(scope, item.id)
     stored = await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
-                        repositories=["cowork"], repositories_from="ticket")
+                        repositories=[picked], repositories_from="ticket")
     assert stored == {"stored": True, "repositories": "fixed"}
     assert _ids(scope, item.id) == list(repositories.values())
 

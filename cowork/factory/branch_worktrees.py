@@ -713,7 +713,7 @@ def _checkout(*, manager: WorkspaceManager, db_uri: str, item: WorkItem, reposit
         try:
             made = create_part_ref(repository, source, branch, row.commit)
         except GitFailed as exc:
-            raise wt.WorktreeRefused("branch_taken", exc.git) from exc
+            raise wt.WorktreeRefused("branch_taken", str(exc)) from exc
         result.generation = made.generation
         result.new_branch_commit = made.commit
     added = manager.git.run(source, "worktree", "add", "--", str(folder), branch, check=False)

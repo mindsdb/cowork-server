@@ -303,6 +303,31 @@ def test_githubs_token_scheme_and_more_credential_labels_are_redacted(text: str,
     assert redact_text(text) == redacted
 
 
+_SIGN_ON = "https://github.com/orgs/example/sso?authorization_request="
+
+
+@pytest.mark.parametrize("text, redacted", [
+    (f"To access this repository, visit {_SIGN_ON}AB12-cd_34 and try again.",
+     f"To access this repository, visit {_SIGN_ON}AB12-cd_34 and try again."),
+    # A GitHub Enterprise host sends the same link, and the host isn't checked.
+    ("https://github.example.test/orgs/example/sso?authorization_request=AB12",
+     "https://github.example.test/orgs/example/sso?authorization_request=AB12"),
+    # Every credential beside it goes.
+    (f"{_SIGN_ON}AB12&token=p4ss", f"{_SIGN_ON}AB12&token=[redacted]"),
+    (f"{_SIGN_ON}AB12#access_token=p4ss", f"{_SIGN_ON}AB12#access_token=[redacted]"),
+    ("https://jdoe:p4ss@github.com/orgs/example/sso?authorization_request=AB12",
+     "https://jdoe:[redacted]@github.com/orgs/example/sso?authorization_request=AB12"),
+    # The label anywhere else, and a value that no link holds.
+    ("authorization_request=p4ss", "authorization_request=[redacted]"),
+    ("X-Authorization-Request: p4ss", "X-Authorization-Request: [redacted]"),
+    ("https://example.test/login?authorization_request=p4ss", "https://example.test/login?authorization_request=[redacted]"),
+    (f"{_SIGN_ON}Basic cDRzcw==", f"{_SIGN_ON}Basic [redacted]"),
+    (f"{_SIGN_ON}\np4ss", f"{_SIGN_ON}\n[redacted]"),
+])
+def test_only_the_request_of_a_sign_on_link_is_kept(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted
+
+
 @pytest.mark.parametrize("label", [
     "authorization", "api_key", "apikey", "access_token", "token", "password", "secret_key", "secret_access_key",
     "secret", "private_key", "cookie", "dockerconfigjson", "dockercfg", "client-key-data", "tls.key", "smtppass",
@@ -375,8 +400,9 @@ def _fill(unit: str, head: str = "") -> str:
     _fill("a", head="<password "),
     _fill("_auth", head='"'),
     _fill("a:", head="://"),
+    _fill("/sso?authorization_request=a"),
 ], ids=["joined-label-words", "curl-user-options", "login-password-options", "netrc-logins", "xml-attributes",
-        "json-auth-key", "url-colons"])
+        "json-auth-key", "url-colons", "sign-on-links"])
 def test_runs_that_could_backtrack_are_read_in_linear_time(text: str) -> None:
     """Each takes tens of milliseconds. With no bound on the words joined to a
     label, the run of joined words took about three minutes."""

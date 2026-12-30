@@ -536,6 +536,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/coding/project-resources/inspect", ("POST",)): (
         "learn whether any path on this computer is a folder or a Git repository"
     ),
+    ("/api/v1/coding/project-resources/branches", ("POST",)): (
+        "learn the branches of any repository on this computer, or of any remote the person's own Git sign-in or a "
+        "GitHub account they connected can read"
+    ),
     ("/api/v1/coding/project-resources/clone", ("POST",)): (
         "clone any repository into a new folder anywhere on this computer, with the person's own Git sign-in "
         "or a GitHub account they connected, including copying any local repository, or fast-forward a clean "

@@ -12,6 +12,7 @@ from sqlmodel import Session, col, delete, func, or_, select
 from cowork.coding.project_models import RepositoryResource
 from cowork.factory import measurement_rollup_tables as totals
 from cowork.factory.branch_ownership import record_lifetime
+from cowork.factory.branch_runs import last_branch_run
 from cowork.factory.ask_broker import reopen_launch_ask
 from cowork.factory.ask_records import NOT_IN_INBOX, Proposal
 from cowork.factory.event_stream import append_in_transaction, commit_work_item_change
@@ -53,8 +54,8 @@ from cowork.factory.work_item_contracts import (
     TitleFrom,
 )
 from cowork.factory.work_item_repositories import (
-    WorkItemProjectNotFound, branchable_repositories, project_repository_resources, resolve_work_item_repositories,
-    tier_key,
+    WorkItemProjectNotFound, WorkItemRepositoryError, branchable_repositories, only_repository,
+    project_repository_resources, repository_choices, resolve_work_item_repositories, tier_key,
 )
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 
@@ -68,7 +69,9 @@ class WorkKindFixed(ValueError):
 
 
 class RepositoriesFixed(ValueError):
-    """A repository already has the work item's branch, so the selection stays."""
+    """The selection stays: a repository already has the work item's branch and the change does more than remove ones
+    without it, a Start or an Allow once is making the branch, a launch is preparing the folders, or the work item is
+    Fix my PR's."""
 
 
 class PrFixNeedsStart(ValueError):
@@ -323,8 +326,13 @@ def start_todo_in_transaction(
     ``item``'s title is the Start text's, and its sources come before the new ones. Where ``item`` names no
     repositories, it also keeps its own that a work item can still take (``branchable_repositories``), on their base
     branches. With none of those left, as for a to-do captured before the Project had a repository, it takes the
-    Project's, as a new work item does. Raises ``WorkItemNotFound`` for an item another owner has or one in another
-    Project, and ``NotADraftTodo``."""
+    Project's, as a new work item does. Where an agent of its kind may make a branch (``handoffs.may_make_branch``),
+    it takes only a Project's single one (``only_repository``). Raises ``NoRepositorySelected`` with nothing written
+    when such a Project has several, or ``WorkItemRepositoryError`` with what the person must fix when no work item can
+    take any of them. Also raises ``WorkItemNotFound`` for an item another owner has or one in another Project, and
+    ``NotADraftTodo``."""
+    from cowork.factory.handoffs import may_make_branch
+
     if (item.work_kind == PR_FIX) != (branch is not None):
         raise PrFixNeedsStart
 
@@ -340,7 +348,13 @@ def start_todo_in_transaction(
                 RepositorySelection(resource_id=repo.resource_id, base_branch=repo.base_branch)
                 for repo in _read(session=db, row=row).repositories if repo.resource_id in takeable
             ] or None
-        repositories = resolve_work_item_repositories(session=db, project_id=project_id, selection=selection)
+        if selection is None and may_make_branch(item.work_kind):
+            choices = repository_choices(session=db, project_id=project_id)
+            if choices.problems and not choices.usable:
+                raise WorkItemRepositoryError(". ".join(choices.problems))
+            repositories = only_repository(session=db, project_id=project_id)
+        else:
+            repositories = resolve_work_item_repositories(session=db, project_id=project_id, selection=selection)
         sources = {(source["provider"], source["ref"].casefold()): source for source in row.sources}
         for source in item.sources:
             sources.setdefault((source.provider, source.ref.casefold()), source.model_dump(mode="json"))
@@ -657,22 +671,39 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
             # nothing.
             row.work_kind_fixed = True
         if "repositories" in patch.model_fields_set:
-            repositories = resolve_work_item_repositories(
+            current = _read(session=session, row=row).repositories
+            branched = any(repo.branch_created_at for repo in current)
+            held = _held_selection(current=current, selection=patch.repositories or []) if branched else None
+            repositories = held if held is not None else resolve_work_item_repositories(
                 session=session, project_id=row.project_id, selection=patch.repositories,
             )
-            if [_selected(repo) for repo in _read(session=session, row=row).repositories] != [_selected(repo) for repo in repositories]:
-                # Fix my PR works in its PR's repository alone.
-                if _branch_created(session=session, row=row) or row.work_kind == PR_FIX:
+            if [_selected(repo) for repo in current] != [_selected(repo) for repo in repositories]:
+                # Fix my PR works in its PR's repository alone. Once the branch exists somewhere, the person can only
+                # take off a repository that has none, such as one whose remote doesn't answer.
+                if row.work_kind == PR_FIX or (branched and not _only_removes_unbranched(current=current, selected=repositories)):
+                    raise RepositoriesFixed
+                run = last_branch_run(work_item_id=row.id)
+                if run is not None and run.running:
+                    # The run couldn't record its branches on another list, so its work would be undone.
                     raise RepositoriesFixed
                 openings = _unused_openings(session=session, row=row)
                 # A live hosted claim is already preparing these folders. A retried
                 # edit can proceed when its process starts or its claim is cancelled.
                 if any(gate.launch_session_id for gate in openings):
                     raise RepositoriesFixed
-                session.exec(
-                    delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id)
-                )
-                _add_repositories(session=session, row=row, repositories=repositories)
+                if branched:
+                    # The rest keep their rows, which record the branch, and their positions, which can leave a gap.
+                    selected = {repo.resource_id for repo in repositories}
+                    repositories = [repo for repo in current if repo.resource_id in selected]
+                    session.exec(delete(FactoryWorkItemRepositoryRow).where(
+                        FactoryWorkItemRepositoryRow.work_item_id == row.id,
+                        col(FactoryWorkItemRepositoryRow.resource_id).not_in(selected),
+                    ))
+                else:
+                    session.exec(
+                        delete(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == row.id)
+                    )
+                    _add_repositories(session=session, row=row, repositories=repositories)
                 _reopen_on_repositories(session=session, openings=openings, repositories=repositories)
         for field, value in patch.model_dump(exclude_unset=True, exclude={"repositories", "title"}).items():
             setattr(row, field, value)
@@ -789,17 +820,33 @@ def _selected(repository: WorkItemRepository) -> tuple[str, str, str]:
     return repository.resource_id, repository.repo, repository.base_branch
 
 
+def _held_selection(
+    *, current: list[WorkItemRepository], selection: list[RepositorySelection],
+) -> list[WorkItemRepository] | None:
+    """The work item's own records of ``selection``, or None when it names a repository or a base the work item doesn't
+    hold, or one twice. A list of held ones needs no look at the Project, which may have dropped one since: the
+    person can then still take it off, or another one beside it."""
+    held: dict[tuple[str, str | None], WorkItemRepository] = {(repo.resource_id, repo.base_branch): repo for repo in current}
+    names = [(entry.resource_id, entry.base_branch) for entry in selection]
+    if len(set(names)) != len(names) or not held.keys() >= set(names):
+        return None
+    return [held[name] for name in names]
+
+
+def _only_removes_unbranched(*, current: list[WorkItemRepository], selected: list[WorkItemRepository]) -> bool:
+    """Whether ``selected`` is ``current`` with nothing but repositories that have no recorded branch taken off: the
+    rest in the same order, on the same bases. A retired branch is still recorded."""
+    kept = {repo.resource_id for repo in selected}
+    return (
+        [_selected(repo) for repo in current if repo.resource_id in kept] == [_selected(repo) for repo in selected]
+        and all(repo.branch_created_at is None for repo in current if repo.resource_id not in kept)
+    )
+
+
 def proposal_matches_checkouts(proposal: Proposal, item: WorkItem) -> bool:
     return proposal.branch == item.branch and [_selected(repo) for repo in proposal.repositories] == [
         _selected(repo) for repo in item.repositories
     ]
-
-
-def _branch_created(*, session: Session, row: FactoryWorkItemRow) -> bool:
-    return session.exec(select(FactoryWorkItemRepositoryRow.position).where(
-        FactoryWorkItemRepositoryRow.work_item_id == row.id,
-        col(FactoryWorkItemRepositoryRow.branch_created_at).is_not(None),
-    )).first() is not None
 
 
 def retired_branch_tips(*, session: Session, work_item_id: str) -> dict[str, str | None]:
@@ -817,10 +864,10 @@ def record_branch(
 ) -> WorkItem:
     """Record the work item's branch and when it was made in each repository
     of ``created``, keyed by resource id, as one change. ``adopt`` first gives
-    a work item with no repository the Project's, in the same change. Saves
+    a work item with no repository the Project's only one, in the same change. Saves
     nothing when one of them is no longer a repository of the work item that
-    still waits for its branch, as when a change of repositories landed while
-    Git ran."""
+    still waits for its branch, as when a change of repositories landed just
+    before the Start's run began (``branch_runs.branch_run``)."""
     def apply(session: Session, row: FactoryWorkItemRow) -> None:
         if row.branch is not None and row.branch != branch:
             raise BranchConflict

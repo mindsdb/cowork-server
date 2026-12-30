@@ -111,6 +111,7 @@ from cowork.coding.project_models import (
     PublishRequest,
     PullRequestActionRequest,
     RepositoryClone,
+    RepositoryResource,
     ReviewFileActionRequest,
     SourceActionRequest,
     SourceContextRequest,
@@ -124,6 +125,7 @@ from cowork.coding.reasoning import advertised_levels, check_reasoning_effort
 from cowork.coding.redaction import redact_text
 from cowork.coding.repository_discovery import GitHubRepositoryPage
 from cowork.coding.repository_setup import RepositorySetupService
+from cowork.coding.repository_setup_models import ProjectBranchPage
 from cowork.coding.runtime_protocol import (
     ComputerUpdateRequest,
     RegistrationTokenResponse,
@@ -647,6 +649,28 @@ def inspect_code_project_folders(project_id: str):
 @router.post("/project-resources/inspect", dependencies=[Depends(require(WindowProof))])
 def inspect_local_project_resource(body: ProjectFolder):
     return _call(_service().projects.resolve_local_resource, body)
+
+
+@router.post(
+    "/project-resources/branches",
+    response_model=ProjectBranchPage,
+    dependencies=[Depends(require(WindowProof))],
+)
+def list_project_resource_branches(body: RepositoryResource, integrations: IntegrationsDep):
+    """The branches a repository's row can take as its base branch. The row
+    comes as project settings hold it, so one that isn't saved yet lists too.
+    A row that clones through a GitHub account lists through that account
+    when it has no checkout on this computer."""
+    def clone_credentials():
+        if not body.use_connector_for_clone:
+            return None
+        return integrations.git_clone_credentials(
+            repository_url=body.source_url, connection_name=body.connector_name,
+        )
+
+    service = _service()
+    setup = RepositorySetupService(service.workspaces, service.control.local_computer.id)
+    return ProjectBranchPage(items=_call(setup.base_branches, body, clone_credentials=clone_credentials))
 
 
 @router.post(
