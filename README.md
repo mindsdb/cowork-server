@@ -1318,7 +1318,7 @@ Each person, team and everyone an artifact, a project or a skill is shared with 
 
 | Kind | Roles a share gives | Someone added without one | Where it is kept |
 |------|---------------------|---------------------------|------------------|
-| Artifact | `viewer`, `commenter` | `commenter` | MindsHub's rule (`principal_roles`) |
+| Artifact | `viewer`, `commenter`; `editor` on a doc only, never to an address | `commenter` | MindsHub's rule (`principal_roles`) |
 | Project | `viewer`, `editor` | `editor` | `project_access` (`org_role`, `team_roles`, `user_roles`) |
 | Skill | `viewer`, `editor` | `viewer` | `skill_access` (the same three columns) |
 
