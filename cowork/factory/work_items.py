@@ -671,12 +671,13 @@ def _patch(*, patch: WorkItemPatch) -> Apply:
             # nothing.
             row.work_kind_fixed = True
         if "repositories" in patch.model_fields_set:
-            repositories = resolve_work_item_repositories(
+            current = _read(session=session, row=row).repositories
+            branched = any(repo.branch_created_at for repo in current)
+            held = _held_selection(current=current, selection=patch.repositories or []) if branched else None
+            repositories = held if held is not None else resolve_work_item_repositories(
                 session=session, project_id=row.project_id, selection=patch.repositories,
             )
-            current = _read(session=session, row=row).repositories
             if [_selected(repo) for repo in current] != [_selected(repo) for repo in repositories]:
-                branched = any(repo.branch_created_at for repo in current)
                 # Fix my PR works in its PR's repository alone. Once the branch exists somewhere, the person can only
                 # take off a repository that has none, such as one whose remote doesn't answer.
                 if row.work_kind == PR_FIX or (branched and not _only_removes_unbranched(current=current, selected=repositories)):
@@ -817,6 +818,19 @@ def _reopens_as_draft(row: FactoryWorkItemRow) -> bool:
 def _selected(repository: WorkItemRepository) -> tuple[str, str, str]:
     """What a selection sets: the repository and its base branch."""
     return repository.resource_id, repository.repo, repository.base_branch
+
+
+def _held_selection(
+    *, current: list[WorkItemRepository], selection: list[RepositorySelection],
+) -> list[WorkItemRepository] | None:
+    """The work item's own records of ``selection``, or None when it names a repository or a base the work item doesn't
+    hold, or one twice. A list of held ones needs no look at the Project, which may have dropped one since: the
+    person can then still take it off, or another one beside it."""
+    held: dict[tuple[str, str | None], WorkItemRepository] = {(repo.resource_id, repo.base_branch): repo for repo in current}
+    names = [(entry.resource_id, entry.base_branch) for entry in selection]
+    if len(set(names)) != len(names) or not held.keys() >= set(names):
+        return None
+    return [held[name] for name in names]
 
 
 def _only_removes_unbranched(*, current: list[WorkItemRepository], selected: list[WorkItemRepository]) -> bool:

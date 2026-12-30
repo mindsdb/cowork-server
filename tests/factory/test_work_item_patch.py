@@ -293,6 +293,31 @@ def test_a_repository_without_the_branch_comes_off_after_another_has_it(branched
     assert _repository_rows(factory_home, item_id) == [before["client"]]
 
 
+@pytest.mark.parametrize("gone", [("server", "docs"), ("client",)], ids=["two-without-the-branch", "the-branched-one"])
+def test_a_repository_comes_off_after_the_project_dropped_one_that_stays(
+    branched_item, factory_home, drop_work_item_project_resources, gone,
+):
+    """A removal names every repository that stays, on its base, and takes one off at a time."""
+    item_id, patch = branched_item
+    before = {row["resource_id"]: row for row in _repository_rows(factory_home, item_id)}
+    drop_work_item_project_resources(*gone)
+
+    for kept in (("client", "docs"), ("client",)):
+        removed = patch(*((name, "staging") for name in kept))
+        assert removed.status_code == 200, removed.text
+        assert _repository_rows(factory_home, item_id) == [before[name] for name in kept]
+
+
+@pytest.mark.parametrize("selection", [
+    (("client", "staging"), ("elsewhere", "staging")), (("client", "staging"), ("client", "staging")),
+], ids=["not-in-the-project", "twice"])
+def test_a_list_the_work_item_does_not_hold_is_checked_against_the_project(branched_item, factory_home, selection):
+    item_id, patch = branched_item
+    before = _repository_rows(factory_home, item_id)
+    assert patch(*selection).status_code == 422
+    assert _repository_rows(factory_home, item_id) == before
+
+
 @pytest.mark.parametrize("selection", [
     ("server", "client", "docs", "extra"),
     ("client", "extra"),
