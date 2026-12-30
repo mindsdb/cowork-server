@@ -43,7 +43,6 @@ from cowork.factory.handoffs import (
     linear_ticket_pending, read_gate_decisions, read_own_request, read_sent_back_draft, read_signed_draft,
     signed_draft_in_transaction, step_done,
 )
-from cowork.factory.launch_frame import builds_a_split_part
 from cowork.factory.library import (
     LibraryError,
     change_user_story,
@@ -1093,8 +1092,7 @@ def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryU
                 " your section of the Findings with library_write."
             )
         # A Build that owns its split plan stays its stage's agent while the parts' Builds run beside it.
-        if (builds_a_split_part(session=session, session_id=caller.session_id, item=item)
-                or current_flow_session(session=session, item=item, same_part_as=caller.session_id) != caller.session_id):
+        if current_flow_session(session=session, item=item, whole_stage=True) != caller.session_id:
             raise ToolRefusal(
                 "wrong_agent: Only the agent that runs the work item's current stage updates its User story, and no"
                 " agent of one part does. Record your work in your section of the Findings with library_write."

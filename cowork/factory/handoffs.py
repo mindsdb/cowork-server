@@ -248,8 +248,12 @@ def _step_hint(*, item: WorkItem, step: str) -> str | None:
     return f'Cowork has no picks step. Go on to your next step and report it with step_done(agent_step="{first}").'
 
 
-def current_flow_session(*, session: Session, item: WorkItem, same_part_as: str | None = None) -> str | None:
-    """Only the most recent successful start owns this role, including after a redo."""
+def current_flow_session(
+    *, session: Session, item: WorkItem, same_part_as: str | None = None, whole_stage: bool = False,
+) -> str | None:
+    """Only the most recent successful start owns this role, including after a redo. With ``same_part_as``, only the
+    starts with that session's part label count, and with ``whole_stage`` only those that build no part of an approved
+    split (``launch_frame.builds_a_split_part``), whatever their labels."""
     if item.state != "in_progress" or not item.flow_step:
         return None
     cancelled = select(FactoryLaunchCancellation.session_id)
@@ -265,7 +269,15 @@ def current_flow_session(*, session: Session, item: WorkItem, same_part_as: str 
 
         part = launch_part_label(session=session, session_id=same_part_as)
         launches = launches.where(col(AskRow.proposal)["part_label"].as_string() == part)
-    current = session.exec(launches.order_by(col(AskRow.go_used_at).desc(), col(AskRow.opened_seq).desc()).limit(1)).first()
+    newest_first = launches.order_by(col(AskRow.go_used_at).desc(), col(AskRow.opened_seq).desc())
+    if whole_stage:
+        from cowork.factory.launch_frame import builds_a_split_part
+
+        started = session.exec(newest_first).all()
+        current = next((each for each in started if each is not None
+                        and not builds_a_split_part(session=session, session_id=each, item=item)), None)
+    else:
+        current = session.exec(newest_first.limit(1)).first()
     if current is not None or part is not None:
         return current
     # Earlier stores recorded the first go on the work item itself.

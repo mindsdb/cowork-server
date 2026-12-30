@@ -134,6 +134,17 @@ async def test_only_the_stages_newest_agent_updates_the_story(signed_story, fact
     assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", "In review.")
 
 
+@pytest.mark.parametrize("newer", [None, "UI"])
+async def test_an_earlier_labeled_build_never_writes_over_a_newer_one(signed_story, factory_home, newer):
+    """A run again and a Send back open a Build with no label, and no approved split names either label."""
+    item, scope, _, client = await signed_story()
+    old = started(scope, "old", part_label="API")
+    new = started(scope, "new", part_label=newer)
+    assert await mcp.library_call(client, new, TOOL, state="The second attempt.") == saved_as(3)
+    assert await mcp.library_call(client, old, TOOL, state="The first attempt.") == NOT_THE_STAGES_AGENT
+    assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", "The second attempt.")
+
+
 async def split_plan(scope, client, token, *, labels):
     """The Build of ``token`` proposes parts named ``labels``, and the person approves the split."""
     parts = [{"label": label, "behavior": f"Part {label}", "repository_ids": [], "low_hours": 1, "high_hours": 2}
