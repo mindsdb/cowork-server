@@ -69,7 +69,7 @@ async def test_start_and_go_reject_the_same_graph_and_leave_the_approval_unused(
      ["draft", "ticket_draft", "sign_off", "create_ticket"]),
     ("draft: Draft it with me (stop), risks: Risks",
      {"code": "skill_stop_reserved", "name": "start-work", "parent": "draft"},
-     ["draft", "ticket_draft", "risks", "sign_off", "create_ticket"]),
+     ["draft", "risks", "ticket_draft", "sign_off", "create_ticket"]),
 ])
 async def test_a_stop_the_launch_would_drop_holds_the_go_until_a_person_confirms(
     store, monkeypatch, declaration, warning, steps,
