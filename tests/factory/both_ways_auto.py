@@ -1704,8 +1704,14 @@ def _wrong(cell: AutoCell, send: Send) -> Send:
     return Send(send.path, body, send.branch)
 
 
+def dated_lines(text: str) -> list[str]:
+    """Auto's dated lines under each stage's Decisions, the last stage's first and newest first within one."""
+    stages = [section.partition("\n### Decisions\n")[2] for section in text.split("\n## ")[1:]]
+    return [line.split(" · ", 1)[1] for part in reversed(stages) for line in part.splitlines() if line.startswith("**")]
+
+
 def auto_log(bench: Bench, item_id: str | None) -> list[str]:
-    """Auto's dated lines under Decisions in this work item's shared document, newest first."""
+    """Auto's dated lines in this work item's Findings (``dated_lines``)."""
     if item_id is None:
         return []
     with read_transaction(db_uri=bench.db_uri) as db:
@@ -1714,8 +1720,7 @@ def auto_log(bench: Bench, item_id: str | None) -> list[str]:
             return []
         head = db.get(PageVersionRow, (page.page_id, page.head_version))
         text = db.get(PageBlobRow, head.sha256).body.decode()
-        decisions = text.partition("\n## Decisions\n")[2].split("\n## ", 1)[0]
-        return [line.split(" · ", 1)[1] for line in decisions.splitlines() if line.startswith("**")]
+        return dated_lines(text)
 
 
 def _relaunch_own(bench: Bench, ask_id: str) -> None:

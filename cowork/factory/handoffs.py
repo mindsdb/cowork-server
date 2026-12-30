@@ -152,6 +152,13 @@ def flow_agents(work_kind: WorkKind | None) -> tuple[FlowAgent, ...]:
     return ("start_work", "debug" if work_kind == "debug" else "build", "review")
 
 
+def stage_names(item: WorkItem | FactoryWorkItemRow) -> dict[FlowAgent, str]:
+    """The name of each agent's stage on ``item``, as the stage row and the headings of its Findings show it: the
+    stages of the item's flow in order, then the agents outside its flow."""
+    flow = flow_agents(item.work_kind)
+    return {agent: FLOW_AGENT_LABELS[agent] for agent in (*flow, *(agent for agent in FLOW_AGENT_LABELS if agent not in flow))}
+
+
 def first_writer(work_kind: WorkKind | None) -> FlowAgent:
     """The writer a sign-off's send back runs again: the first writer in the kind's flow, Review on Fix my PR. A work
     item with no kind has no writer yet, so it is refused, as ``following_agent`` refuses it."""

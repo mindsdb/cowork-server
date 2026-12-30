@@ -7,7 +7,7 @@ import pytest
 from cowork.factory import events
 from cowork.factory.contract import FACTORY_TRAY_SEND_PATH
 from cowork.factory.event_stream import append_event
-from cowork.factory.library import append_to_work_item_note, save_signed_user_story
+from cowork.factory.library import change_user_story, save_signed_user_story
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item
@@ -65,10 +65,10 @@ def test_an_append_in_the_reading_turn_answers_the_send_on_the_user_story_and_a_
                 harness="claude_code",
             )
         else:
-            saved = append_to_work_item_note(
+            saved = change_user_story(
                 session=session, owner_user_id=OWNER, project_id=factory_work_item_project, work_item_id=item.id,
-                page_id=item.notes_page_id, markdown="The clock drifts on Mondays.", session_id=WRITER,
-                harness="claude_code",
+                page_id=item.notes_page_id, change=lambda head: f"{head}\n\nThe clock drifts on Mondays.",
+                session_id=WRITER, harness="claude_code",
             )
     assert saved.version == 2
 

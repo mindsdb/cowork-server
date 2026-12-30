@@ -62,14 +62,13 @@ BASE = MatrixRun.model_validate_json(
 )
 CLAUDE_CODE_CHATS = ("claude_code", "claude_code_coordinator", "claude_code_updater", "claude_code_ended")
 #: The tools a later ticket gave a Claude Code agent after the base commit, by chat. The bridge gives an Anton chat
-#: each of them that its twin lists, ``work_item_note_append`` included, as the twin test below checks, and the test
-#: below that lists each tool in a fresh interpreter holds their text to the registry.
+#: each of them that its twin lists, as the twin test below checks, and the test below that lists each tool in a fresh
+#: interpreter holds their text to the registry.
 ADDED_AFTER_BASE: dict[str, tuple[str, ...]] = {
-    # These work-item agents are Plan. They can propose a Linear ticket or an update and append to the note. Every
-    # agent reads the project's pages and the other agents' notes and findings once the project shares them, and
-    # asks to add one of the project's repositories to its work item.
-    **{chat: ("linear_issue_create", "linear_issue_update", "work_item_note_append", "project_context",
-              "session_findings", "repository_add")
+    # These work-item agents are Plan. They can propose a Linear ticket or an update. Every agent reads the project's
+    # pages and the other agents' notes and findings once the project shares them, and asks to add one of the project's
+    # repositories to its work item.
+    **{chat: ("linear_issue_create", "linear_issue_update", "project_context", "session_findings", "repository_add")
        for chat in ("claude_code", "claude_code_updater", "claude_code_ended")},
     # The coordinator proposes a change to a work item's card. The coordinator also stores its suggestion
     # for a work item or a to-do, and adds a to-do the user asks it for.
@@ -116,12 +115,19 @@ def _behavior(chat_run: ChatRun) -> ChatRun:
     return chat_run.model_copy(update={"definitions": [], "listing": None})
 
 
+#: What an agent's page holds once it saved the base's second report, which goes in its own stage's section.
+SAVED_REPORT = "# Findings · My work\n\n## Plan\n\n### Findings\n\nTwo.\n"
+
+
 def _shared_answer(previous: Answer) -> Answer:
     """The same work-item save or read after the initial shared document became version 1."""
     data = json.loads(previous.text)
     data["version"] += 1
     if "title" in data:
         data["title"] = "Findings · My work"
+    if "markdown" in data:
+        lines = [f"{number}: {line}" for number, line in enumerate(SAVED_REPORT.splitlines(), start=1)]
+        data["markdown"] = "\n".join(lines) if data["markdown"].startswith("1: ") else SAVED_REPORT
     text = json.dumps(data)
     result = json.loads(previous.result)
     result["content"][0]["text"] = text
@@ -191,7 +197,9 @@ def test_no_anton_chat_changes_a_page_or_a_denial_a_claude_code_agent_left(run):
     expected = without_anton(BASE)
     for chat in ("claude_code", "claude_code_updater"):
         key = f"<findings:{chat}>"
-        expected[key] = expected[key].model_copy(update={"writer": None, "title": "Findings · My work", "head_version": 3})
+        expected[key] = expected[key].model_copy(update={
+            "writer": None, "title": "Findings · My work", "head_version": 3, "markdown": SAVED_REPORT,
+        })
         trashed = f"<trashed:{chat}>"
         expected[trashed] = expected[trashed].model_copy(update={"kind": "plan"})
     # The base stored each work item's description as a page of kind note, which is its User story's kind now.
@@ -203,7 +211,7 @@ def test_no_anton_chat_changes_a_page_or_a_denial_a_claude_code_agent_left(run):
         key = f"<findings:{chat}>"
         title = f"Findings · {item_title}"
         expected[key] = PageState(page=key, kind="findings", title=title, writer=None, head_version=1, trashed=False,
-                                  markdown=f"# {title}\n\n## Decisions\n\n## Findings\n\n## Change log\n")
+                                  markdown=f"# {title}\n")
     assert without_anton(run) == expected
     assert [denial for denial in run.denials if not (denial.session or "").startswith("<session:anton")] == BASE.denials
     assert run.claude_code_page_after == _shared_answer(BASE.claude_code_page_after)
@@ -229,7 +237,7 @@ def test_an_anton_chat_lists_its_twins_tools_but_the_ones_other_harnesses_get(ru
     anton, claude_code = _chat(run, chat), _chat(run, twin)
 
     assert anton.tools == sorted(set(claude_code.tools) - OTHER_HARNESSES_ONLY)
-    assert {"library_read", "library_write", "memory_read", "resume_card_write", "work_item_note_append"} <= set(anton.tools)
+    assert {"library_read", "library_write", "memory_read", "resume_card_write"} <= set(anton.tools)
     assert "permission_request" not in anton.tools
     mcp = {definition["name"]: definition for definition in claude_code.definitions}
     for definition in anton.definitions:
@@ -283,7 +291,7 @@ def test_a_second_anton_agent_cannot_overwrite_the_first_ones_page(run):
     first, = [page for page in run.pages if page.page == "<findings:anton_agent>"]
 
     assert _chat(run, "anton_second").calls["write_peer_page"] == Answer(text="not_your_page", is_error=True)
-    assert (first.head_version, first.markdown, first.writer) == (3, "# Findings\n\nTwo.", None)
+    assert (first.head_version, first.markdown, first.writer) == (3, SAVED_REPORT, None)
 
 
 def test_an_anton_agent_whose_launch_ended_answers_as_its_twin(run):

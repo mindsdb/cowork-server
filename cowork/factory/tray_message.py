@@ -271,16 +271,20 @@ def _mentions_a_file(*, text: str) -> bool:
     return _MENTION_AT.search(tray_text(text=text)) is not None
 
 
+def inert_text(*, text: str, harness: str) -> str:
+    """``text`` as a message quotes it: with no hidden character, no "@" Claude Code reads as a file mention and no
+    "$" Codex reads as a skill. A Codex tab's word joiners come after ``tray_text``, which would remove them."""
+    quoted = inert_mentions(text=tray_text(text=text))
+    return _CODEX_DOLLAR.sub("$" + WORD_JOINER, quoted) if harness in ("codex_tab", "codex_engine") else quoted
+
+
 def page_passage(*, anchor: Anchor, harness: TrayRecipientHarness) -> str:
-    """The anchor's passage as the message quotes it, an image's alt text
-    included, with no "@" Claude Code reads as a file mention. A selection
-    over the quote's limit keeps its start and its end. A Codex tab's word
-    joiners come after ``tray_text``, which would remove them."""
-    passage = inert_mentions(text=tray_text(text=anchor.quote))
+    """The anchor's passage as the message quotes it (``inert_text``), an
+    image's alt text included. A selection over the quote's limit keeps its
+    start and its end."""
+    passage = inert_text(text=anchor.quote, harness=harness)
     if anchor.end_quote is not None:
-        passage = f"{passage}\n{_ELLIPSIS}\n{inert_mentions(text=tray_text(text=anchor.end_quote))}"
-    if harness in ("codex_tab", "codex_engine"):
-        passage = _CODEX_DOLLAR.sub("$" + WORD_JOINER, passage)
+        passage = f"{passage}\n{_ELLIPSIS}\n{inert_text(text=anchor.end_quote, harness=harness)}"
     return passage
 
 

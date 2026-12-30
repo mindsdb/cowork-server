@@ -19,7 +19,7 @@ from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
 from tests.factory.test_handoffs import asks, running
 from tests.factory.test_start_draft_sign_off import answer, version_text
-from tests.factory.test_work_item_note_append import note_text, versions
+from tests.factory.test_work_item_note_append import coordinator_of, note_text, versions
 
 caller = mcp.caller
 api = start_box.api
@@ -151,9 +151,8 @@ async def test_a_plan_sent_back_saves_nothing_and_signs_nothing(caller, api, fac
         await sign_off(web, client, token, scope, draft=PLAN, decision="send_back", note="Say why.")
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
     assert snapshot_version(scope, item) is None
-    assert "Signed off" not in note_text(factory_home, item.findings_page_id)
-    assert PLAN not in note_text(factory_home, item.findings_page_id)
-    assert findings.count("## Change log") == 1
+    # The Findings keep the page's title alone, with no line for the plan that nobody signed.
+    assert note_text(factory_home, item.findings_page_id) == findings == f"# Findings · {item.title}\n"
 
 
 async def test_a_save_from_before_the_signed_version_is_refused_and_restore_brings_the_old_text_back(
@@ -209,11 +208,12 @@ async def test_a_sign_off_names_the_edit_made_while_plan_ran_before_it_replaces_
     assert version_text(scope, item, 2) == "Only the nightly sync."
 
 
-async def test_a_sign_off_opened_after_the_edit_names_it_at_once_and_an_agents_append_is_no_edit(
+async def test_a_sign_off_opened_after_the_edit_names_it_at_once_and_the_coordinators_text_is_no_edit(
     caller, api, factory_home, factory_work_item_project,
 ):
     item, scope, _, token, client = running(caller, factory_work_item_project)
-    appended = await mcp.library_call(client, token, "work_item_note_append", work_item_id=item.id, markdown="A finding.")
+    appended = await mcp.library_call(client, coordinator_of(scope), "work_item_note_append", work_item_id=item.id,
+                                      markdown="A finding.")
     assert appended == {"version": 2}
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=PLAN)
     assert "replaces_edit" not in asks(scope)[0].handoff["then"]

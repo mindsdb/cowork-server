@@ -75,7 +75,6 @@ TOOL_FIELDS = {
     "session_findings": {"name"},
     "library_write": {"kind", "title", "markdown", "page_id", "base_version", "asked", "summary"},
     "resume_card_write": {"markdown"},
-    "work_item_note_append": {"work_item_id", "markdown"},
     "tray_read": {"send_id", "cursor"},
     "github_issue_get": {"repo", "number"},
     "github_pr_status": {"repo", "number"},
@@ -98,9 +97,13 @@ TOOL_FIELDS = {
 }
 #: The tool only the work item's Build, Debug and Review agents get, with its input fields.
 DRAFT_PR_TOOL_FIELDS = {"pr_create_draft": {"repo", "head", "base", "title", "body", "merge_after", "test_result"}}
+#: The tool only the work item's Build, Debug, Review and Answer agents get. It names no work item, since the caller's
+#: own is the only one it changes.
+STORY_FIELDS = {"user_story_update": {"state", "checks"}}
 #: What the default caller, a Build agent, sees.
 CREATE_FIELDS = {"linear_issue_create": {"parent", "part_label", "title", "description"}}
-BUILD_TOOL_FIELDS = TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | CREATE_FIELDS | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}}
+BUILD_TOOL_FIELDS = (TOOL_FIELDS | DRAFT_PR_TOOL_FIELDS | STORY_FIELDS | CREATE_FIELDS
+                     | {"estimate_set": {"low_hours", "high_hours", "basis", "text"}})
 MAIL_WRITES = {"mail_send", "mail_reply", "mail_done"}
 #: The coordinator works on no work item, so it reports no step, hands nothing off and adds no repository to one.
 NOT_THE_COORDINATORS = {"step_done", "linear_issue_update", "repository_add"}
@@ -108,7 +111,10 @@ NOT_THE_COORDINATORS = {"step_done", "linear_issue_update", "repository_add"}
 
 COORDINATOR_TOOL_FIELDS = {
     "work_item_list": {"state", "limit"},
-    "work_item_suggest": {"work_item_id", "work_kind", "model", "depth", "reason", "repositories", "repositories_from"},
+    # The tool that adds text to a User story, when the user asks for it.
+    "work_item_note_append": {"work_item_id", "markdown"},
+    "work_item_suggest": {"work_item_id", "work_kind", "model", "depth", "reason", "repositories", "repositories_from",
+                          "notes"},
     "work_item_create": {"title", "description", "source_url"},
     "work_item_propose": {"action", "work_item_id", "target_id", "value", "reason"},
     "session_propose": {
@@ -206,7 +212,7 @@ async def test_handshake_and_typed_tool(caller):
             # Outside writes carry their own window approval.
             assert tools[name]["annotations"] == {}
         elif name in {
-            "library_write", "resume_card_write", "work_item_note_append", "session_close", "ask_user", "step_done",
+            "library_write", "resume_card_write", "user_story_update", "session_close", "ask_user", "step_done",
             "memory_propose", "estimate_set", "repository_add",
         } or name in MAIL_WRITES:
             assert tools[name]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
@@ -584,7 +590,7 @@ async def test_current_coordinator_reads_the_work_items_auto_findings(caller, fa
                             item=WorkItemCreate(title="Check the fixture"))
     with write_transaction(db_uri=scope.db_uri) as session:
         page_id = library.append_auto_decision(
-            session=session, item=item, line="Auto started Review.", summary="Review started", at=datetime.now(UTC),
+            session=session, item=item, stage="build", line="Auto started Review.", summary="Review started", at=datetime.now(UTC),
         )
     library.publish_pending_page(db_uri=scope.db_uri, page_id=page_id)
     coordinator = agent_token(scope, "coord", flow_agent="coordinator", work_item_id=None)
@@ -678,7 +684,9 @@ async def test_library_owner_versions_and_audited_refusals(caller, factory_home,
         assert await library_call(client, outside, "library_read", address=page_id) == "not_found"
     assert await library_call(client, peer, "library_write", **report, page_id=page_id, base_version=3) == "not_your_page"
     for kind in RESERVED_KINDS:
-        assert await library_call(client, peer, "library_write", kind=kind, title="Reserved", markdown="text") == "not_your_page"
+        refused = await library_call(client, peer, "library_write", kind=kind, title="Reserved", markdown="text")
+        # Only the User story's refusal names what changes that page.
+        assert (refused["error"] if kind == "user_story" else refused) == "not_your_page"
     unknown = await library_call(client, peer, "library_write", **{**report, "kind": "unknown"})
     assert unknown["error"] == "invalid_argument" and set(unknown["kinds"]) == EXPECTED_PAGE_KINDS
     for extra in ({"writer_session_id": "peer"}, {"share": True}, {"base_version": "3"}):
@@ -1299,7 +1307,7 @@ async def test_an_update_named_on_a_page_of_a_reserved_kind_grants_nothing(calle
     updater = started_token(scope, "updater", started_by="library_update", update_page_id=page_id)
     versions_before = kept_versions(factory_home, page_id)
     refused = await library_call(client, updater, "library_write", **CLOCK_TEST, markdown="planted\n", page_id=page_id, base_version=1)
-    assert refused == "not_your_page"
+    assert (refused["error"] if kind == "user_story" else refused) == "not_your_page"
     assert denials(factory_home, "updater") == REFUSED_WRITE
     assert kept_versions(factory_home, page_id) == versions_before
     # Every agent in the project reads a source page, so only it is readable.
@@ -1470,7 +1478,9 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         elif agent == "start_work":
             assert tools.keys() == TOOL_FIELDS.keys() | CREATE_FIELDS.keys()
         elif agent == "review":
-            assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys()
+            assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys() | STORY_FIELDS.keys()
+        elif agent == "answer":
+            assert tools.keys() == TOOL_FIELDS.keys() | STORY_FIELDS.keys()
         else:
             assert tools.keys() == TOOL_FIELDS.keys()
         for name, arguments in calls.items():
@@ -1500,8 +1510,6 @@ async def test_the_coordinators_tool_schemas(caller):
     assert tools["session_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     assert tools["work_item_propose"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     assert set(tools["work_item_propose"]["inputSchema"]["required"]) == {"action", "work_item_id", "reason"}
-    # The coordinator appends to the note of a work item in its project, so its append names the work item.
-    assert set(tools["work_item_note_append"]["inputSchema"]["properties"]) == TOOL_FIELDS["work_item_note_append"]
     assert tools["work_item_note_append"]["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     propose = tools["session_propose"]["inputSchema"]
     assert set(propose["required"]) == {"flow_agent"}

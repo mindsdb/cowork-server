@@ -182,14 +182,14 @@ def _asker_is_current(*, session: Session, row: AskRow, item: WorkItem) -> bool:
     return handoffs.current_flow_session(session=session, item=item, same_part_as=row.session_id) == row.session_id
 
 
-def _asker_label(*, session: Session, row: AskRow, item: WorkItem) -> str:
-    """The name of the agent that asks ``row``, by its own newest launch. The work item's step names it only
-    for an agent with no launch on record, since the item may have moved on to another agent by now."""
+def _asker_stage(*, session: Session, row: AskRow, item: WorkItem) -> FlowAgent:
+    """The agent that asks ``row``, by its own newest launch. The work item's step names it only for an agent with
+    no launch on record, since the item may have moved on to another agent by now."""
     launch = _asker_launch(session=session, row=row)
     if launch is not None:
-        return FLOW_AGENT_LABELS[launch.flow_agent]
+        return launch.flow_agent
     assert item.flow_step is not None
-    return FLOW_AGENT_LABELS[item.flow_step]
+    return item.flow_step
 
 
 def _start_pick(
@@ -514,9 +514,9 @@ def _row_item(*, session: Session, row: AskRow) -> WorkItem:
     return get_work_item_in_transaction(session=session, owner_user_id=row.user_id, work_item_id=row.work_item_id)
 
 
-def _append_log_line(*, session: Session, item: WorkItem, line: str, summary: str) -> str:
-    """Record Auto's decision in the work item's shared findings document."""
-    return append_auto_decision(session=session, item=item, line=line, summary=summary, at=datetime.now(UTC))
+def _append_log_line(*, session: Session, item: WorkItem, stage: FlowAgent, line: str, summary: str) -> str:
+    """Record Auto's decision on an ask of ``stage`` in that stage's section of the work item's Findings."""
+    return append_auto_decision(session=session, item=item, stage=stage, line=line, summary=summary, at=datetime.now(UTC))
 
 
 def log_auto_answer_in_transaction(*, session: Session, row: AskRow, answer: AutoAnswer) -> str:
@@ -525,11 +525,12 @@ def log_auto_answer_in_transaction(*, session: Session, row: AskRow, answer: Aut
     (``cowork.factory.library.publish_auto_log``). Raises ``AskError`` 409 ``auto_declined`` when the log takes
     no line, which fails the caller's write."""
     item = _row_item(session=session, row=row)
-    asker = _asker_label(session=session, row=row, item=item)
+    stage = _asker_stage(session=session, row=row, item=item)
+    asker = handoffs.stage_names(item)[stage]
     build = _approved_build(session=session, row=row) if row.kind == "plan_review" else None
     try:
         return _append_log_line(
-            session=session, item=item,
+            session=session, item=item, stage=stage,
             line=_decision_line(row=row, asker=asker, answer=answer, build=build, markdown=True),
             summary=_decision_line(row=row, asker=asker, answer=answer, build=build, markdown=False),
         )
@@ -545,8 +546,9 @@ def log_auto_undelivered_in_transaction(*, session: Session, row: AskRow) -> str
     line: the line before it stands, and the ask's own record says how it closed."""
     try:
         item = _row_item(session=session, row=row)
-        line = f"{_asker_label(session=session, row=row, item=item)} did not receive that answer."
-        return _append_log_line(session=session, item=item, line=line, summary=line)
+        stage = _asker_stage(session=session, row=row, item=item)
+        line = f"{handoffs.stage_names(item)[stage]} did not receive that answer."
+        return _append_log_line(session=session, item=item, stage=stage, line=line, summary=line)
     except (LibraryError, WorkItemNotFound):
         return None
 
@@ -578,6 +580,8 @@ def log_auto_not_started_in_transaction(*, session: Session, row: AskRow, reason
     agent = FLOW_AGENT_LABELS[proposal.flow_agent]
     line = f"{agent} did not start, because {because}." if because is not None else f"{agent} did not start."
     try:
-        return _append_log_line(session=session, item=_row_item(session=session, row=row), line=line, summary=line)
+        item = _row_item(session=session, row=row)
+        stage = _asker_stage(session=session, row=row, item=item)
+        return _append_log_line(session=session, item=item, stage=stage, line=line, summary=line)
     except (LibraryError, WorkItemNotFound):
         return None

@@ -8,7 +8,7 @@ import json
 import re
 
 from cowork.factory.launch_frame import (
-    CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text,
+    CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text, served_tools,
 )
 from cowork.factory.shared_context import PLAN_SHARED_CONTEXT_INSTRUCTION, SHARED_CONTEXT_INSTRUCTION
 from cowork.factory.starter_skills import (
@@ -69,15 +69,14 @@ def with_head_note_append(text: str, *, agent: str) -> str:
     """``text``, a launch's text from a base, with the note's append as the head's frame writes it for ``agent``:
     its one sentence on a few lines of what changed, before the agent's sign-off or, for Answer, which has none,
     before its hand-off (``note_append_text``), and Claude Code's plan mode line, which names appends. A text that
-    holds no frame, such as a Codex tab's, stays as it is. Start work's draft enters the description only at the
-    person's Sign off, so the head's Start work frame gains no sentence on the append, and only its plan mode line
-    changes. A skill's status line stays a progress report, as the base's frame wrote it."""
+    holds no frame, such as a Codex tab's, stays as it is. The frame of an agent the sidecar serves no append gains no
+    sentence on it, and only its plan mode line changes. A skill's status line stays a progress report, as the base's frame wrote it."""
     if FRAME_LINE not in text:
         return text
     before, after = NOTE_APPEND_BETWEEN
     base = before + after
     assert text.count(base) == 1, f"the base's frame no longer holds the words this substitution replaces: {base}"
-    if agent != "start_work":
+    if "work_item_note_append" in served_tools(flow_agent=agent, harness="claude_code", work_item_id="item"):
         text = text.replace(base, f"{before} {note_append_text(signs_off=agent != 'answer')}{after}")
     plan_base, plan_head = PLAN_MODE_WORDS
     assert text.count(plan_base) <= 1, f"the base's frame holds the plan mode line more than once: {plan_base}"

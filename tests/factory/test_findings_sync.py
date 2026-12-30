@@ -359,9 +359,7 @@ def test_rejected_duplicate_create_does_not_prove_ancestry_on_readoption(world):
 def test_stage_save_keeps_plan_and_log_edits_from_linear_and_the_library(world, factory_work_item_project):
     world.allow()
     doc, = world.service.documents.values()
-    doc["content"] = doc["content"].replace(
-        "## Decisions", "## Signed plan\n\n> Confirmed in Linear.\n\n## Decisions",
-    )
+    doc["content"] += "\n## Signed plan\n\n> Confirmed in Linear.\n\n## Findings\n\n## Change log\n"
     world.reconcile()
     world.write(world.read().body_markdown + "\nAdded in the Library.\n")
     world.reconcile()
@@ -479,7 +477,7 @@ def test_stale_editor_cannot_erase_a_handoff(world, published):
     before = remote["content"]
     library.save_page_version(
         db_uri=world.db_uri, owner_user_id="owner", page_id=world.page, base_version=initial.version,
-        save_id=str(uuid4()), markdown=initial.body_markdown.replace("## Decisions", "## Decisions\n\nKeep the retry."),
+        save_id=str(uuid4()), markdown=initial.body_markdown + "\n## Build\n\nKeep the retry.\n",
         summary=None,
     )
     world.reconcile()
@@ -491,6 +489,7 @@ def test_stale_editor_cannot_erase_a_handoff(world, published):
     assert world.read().body_markdown == remote["content"]
     for line in ("Keep the retry.", "Approved for Build."):
         assert remote["content"].count(line) == 1
+    assert remote["content"].index("## Build") < remote["content"].index("## Change log")
 
 
 def test_another_decision_with_the_same_text_is_not_the_applied_decision():

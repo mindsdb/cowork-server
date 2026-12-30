@@ -44,6 +44,7 @@ from cowork.factory.codex_hook_inputs import CODEX_HOOK_INPUT, permission_match_
 from cowork.factory.codex_permission_asks import codex_permissions, permission_ask_id
 from cowork.factory.codex_rollout import reset_time
 from cowork.factory.contract import CODEX_PERMISSION_HOLD_SECONDS, WRAP_UP_TEXT, HostedTabExit, HostedTabSpawned
+from cowork.factory.coordinator_notes import with_coordinator_notes
 from cowork.factory.credentials import HOOK_TOKEN_HEADER, HOOKS_PATH, MCP_HOOKS_PATH, MCP_TOKEN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
@@ -544,13 +545,21 @@ def go_start_line(home, line):
                       opened_at=datetime.now(UTC), launch_session_id=SESSION, go_start_line=line))
 
 
+#: Plan's first start line on a work item the coordinator prepared. Its notes are an agent's words.
+WITH_NOTES = with_coordinator_notes(
+    start_line="Plan on work item 3f2a1c (feature).", notes="Keep the old API.", harness="codex_tab",
+)
+
+
 @pytest.mark.parametrize(("line", "spans"), [
     ("Plan on work item 3f2a1c (feature).", [{"start": 0, "end": 35, "origin": "start_line"}]),
     ("Plan on work item 3f2a1c (feature).\nKeep the old API.",
      [{"start": 0, "end": 35, "origin": "start_line"}, {"start": 36, "end": 53, "origin": "typed"}]),
+    (WITH_NOTES, [{"start": 0, "end": len(WITH_NOTES), "origin": "start_line"}]),
 ])
 async def test_the_go_start_line_opens_a_codex_tabs_first_turn(sidecar, factory_home, line, spans):
-    """As in a Claude Code tab, the go's line opens the first turn, its note typed, and a later turn is the person's."""
+    """As in a Claude Code tab, the go's line opens the first turn, its note typed, and a later turn is the person's. The
+    coordinator's notes in the line are never the person's."""
     launch(factory_home)
     go_start_line(factory_home, line)
     async with sidecar() as server:

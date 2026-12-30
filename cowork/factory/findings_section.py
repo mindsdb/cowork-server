@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
 
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS
+
 SECTION_HEADING = "## Needs your word"
 #: The line Cowork writes under an item when the user answers it in the Inbox.
 ANSWER_PREFIX = "  **Answer (user):**"
@@ -81,6 +83,36 @@ def unclosed_block_end(markdown: str) -> str | None:
     return _COMMENT_CLOSE if in_comment else None
 
 
+#: The blank lines a text starts with, each with its line end. The first line that holds text keeps its indent.
+_LEADING_BLANK_LINES = re.compile(r"\A(?:[ \t]*(?:\r\n|\r|\n))+")
+
+
+def _appended_text(*, markdown: str) -> str:
+    """``markdown`` as an append to a work item's note stores it: without the blank lines it starts with, and with
+    a code fence or an HTML comment it leaves open closed at its end, by a line of that fence's own marker or by
+    ``-->`` (``unclosed_block_end``). So a fence or a comment one append cut short never takes a later append, and
+    the note's other text is never touched."""
+    text = _LEADING_BLANK_LINES.sub("", markdown)
+    end = unclosed_block_end(text)
+    if end is None:
+        return text
+    return text + ("" if text.endswith(("\n", "\r")) else "\n") + end
+
+
+def _line_ends_before_an_append(*, head: str) -> str:
+    """The line ends that leave one blank line between ``head`` and an appended text: none after a head that ends
+    in a blank line, one after a head that ends in a line end, and two after any other head. A blank line is empty
+    or holds whitespace only."""
+    if not head.endswith(("\r", "\n")):
+        return "\n\n"
+    before = head[:-2] if head.endswith("\r\n") else head[:-1]
+    last_line = before[max(before.rfind("\n"), before.rfind("\r")) + 1:]
+    if not last_line.strip():
+        return ""
+    # A line feed after a lone carriage return would join it as a single CRLF.
+    return "\r" if head.endswith("\r") else "\n"
+
+
 def _visible_lines(*, lines: list[str], start: int = 0) -> Iterator[tuple[int, str]]:
     """Yield line indexes and text outside fenced examples and HTML comments."""
     fence: str | None = None
@@ -109,6 +141,11 @@ def _visible_lines(*, lines: list[str], start: int = 0) -> Iterator[tuple[int, s
 
 _SETEXT = re.compile(r" {0,3}-+[ \t]*")
 _STAGE = re.compile(r" {0,3}###(?:[ \t]|$)")
+#: The sections of a findings page, whose headings count also when they are underlined.
+_SETEXT_SECTIONS = frozenset({
+    "Signed plan", "Change log", "Findings", "Decisions", "Earlier findings", "Earlier description", "Needs your word",
+    *FLOW_AGENT_LABELS.values(),
+})
 _INLINE = MarkdownIt("commonmark").enable("strikethrough")
 
 
@@ -137,7 +174,7 @@ def section_headings(*, lines: list[str], stages: bool = False) -> Iterator[tupl
             previous = -2
         elif index == previous + 1 and _SETEXT.fullmatch(line) and not lines[previous].startswith(("    ", "\t")):
             label = _label(lines[previous].strip())
-            if label in ("Signed plan", "Change log", "Findings", "Decisions", "Earlier findings", "Needs your word"):
+            if label in _SETEXT_SECTIONS or label.startswith("Session "):
                 yield index, f"## {label}"
             previous = -2
         else:
@@ -164,7 +201,7 @@ def section_body(text: str) -> str:
     """The contents of a section without its ATX heading or two-line Setext heading."""
     lines = page_lines(text)
     start = 2 if len(lines) > 1 and not lines[0].lstrip().startswith("#") and _SETEXT.fullmatch(lines[1]) else 1
-    return "\n".join(lines[start:]).strip()
+    return _LEADING_BLANK_LINES.sub("", "\n".join(lines[start:])).rstrip()
 
 
 def read_needs_your_word(markdown: str, *, shared: bool = False) -> list[NeedsYourWordItem]:

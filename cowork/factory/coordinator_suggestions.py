@@ -84,7 +84,7 @@ class _AppliedPick(NamedTuple):
 def store_suggestion(
     *, db_uri: str, owner: str, project_id: str, session_id: str, work_item_id: str, work_kind: WorkKind | None,
     model: str | None, depth: Depth | None, reason: str, repositories: list[str] | None = None,
-    repositories_from: RepositoriesFrom | None = None,
+    repositories_from: RepositoriesFrom | None = None, notes: str | None = None,
 ) -> RepositoriesOutcome | None:
     """Store the coordinator ``session_id``'s suggestion for the owner's work item or to-do in ``project_id``, in
     place of any older one, and ask the window to read the snapshot again. Answers what became of ``repositories``, or
@@ -143,7 +143,7 @@ def store_suggestion(
         session.merge(FactoryCoordinatorSuggestionRow(
             work_item_id=item.id, work_kind=work_kind, model=model, depth=depth, reason=reason, session_id=session_id,
             stored_at=datetime.now(UTC), repositories=picked,
-            repositories_from=repositories_from if picked is not None else None,
+            repositories_from=repositories_from if picked is not None else None, notes=notes,
         ))
     if changed:
         # The pick changed the work item's repositories, which its event carries.
@@ -234,7 +234,7 @@ def suggestions_in_transaction(
             # A coordinator whose records were deleted keeps its suggestions, named by their session.
             coordinator_name=names[by_id[row.work_item_id].project_id].get(row.session_id, row.session_id),
             stored_at=row.stored_at, repositories=row.repositories,
-            repositories_from=row.repositories_from,
+            repositories_from=row.repositories_from, notes=row.notes,
         )
         for row in rows
     }
@@ -328,6 +328,13 @@ def suggested_recommendation(
     return StartRecommendation(
         harness=opening.harness, model=model, effort=_recordable_effort(effort), ultracode=ultracode,
     )
+
+
+def coordinator_notes(*, session: Session, work_item_id: str) -> str | None:
+    """The coordinator's newest notes on the work item, whatever "Suggest each agent's picks" says, since they are no
+    pick. Plan's start line quotes them."""
+    row = session.get(FactoryCoordinatorSuggestionRow, work_item_id)
+    return row.notes if row is not None else None
 
 
 def read_suggestion(*, db_uri: str, item: WorkItem) -> CoordinatorSuggestion | None:

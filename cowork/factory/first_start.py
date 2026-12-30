@@ -14,6 +14,7 @@ from cowork.factory.contract import (
     ClaudeStartEffort, CodexEffort, FirstAgent, LaunchMode, ModelId, StartHarness, lacks_auto_mode, start_launch_mode,
     supports_launch_mode,
 )
+from cowork.factory.coordinator_notes import with_coordinator_notes
 from cowork.factory.go_records import CODEX_HARNESSES, GoPick, codex_asks_first
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.library import note_image_files
@@ -219,14 +220,14 @@ def _first_start_line(
 
 def first_proposal(
     *, item: WorkItem, pick: FactoryStartPick, images: Sequence[Path], update_page_id: str | None = None,
-    own_picks: StartOwnPicks | None = None, own_effort: OwnEffort | None = None,
+    own_picks: StartOwnPicks | None = None, own_effort: OwnEffort | None = None, notes: str | None = None,
 ) -> Proposal:
     """The first agent's proposal on ``pick``'s harness. Its line is all the sidecar's words, so the line on each
     harness the card can pick is its head there. A work item with no kind of work starts Start work, which picks
     the kind at its sign-off. ``images`` are the images the work item's description links
     (``library.note_image_files``), which the line names on every harness. ``own_picks`` names which of ``pick``'s
     values the user made, which the waiting card keeps, and ``own_effort`` the effort the user picked, which a later
-    kind may take again."""
+    kind may take again. ``notes`` are the coordinator's, which Plan's line quotes after its head."""
     agent = first_agent(item.work_kind)
     lines = {
         harness: _first_start_line(
@@ -234,8 +235,11 @@ def first_proposal(
         )
         for harness in get_args(StartHarness)
     }
+    start_line = lines[pick.harness]
+    if notes and agent == "start_work":
+        start_line = with_coordinator_notes(start_line=start_line, notes=notes, harness=pick.harness)
     return Proposal(
-        work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent, start_line=lines[pick.harness],
+        work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent, start_line=start_line,
         start_line_heads=lines, launch_mode=pick.launch_mode, repositories=item.repositories, branch=item.branch,
         working_folder="", own_picks=own_picks, own_effort=own_effort, **pick.model_dump(exclude={"launch_mode"}),
     )

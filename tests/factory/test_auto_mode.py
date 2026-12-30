@@ -39,6 +39,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.events import END_AGENT_REASON, SessionLaunchingData
 from cowork.factory.findings_section import read_needs_your_word
+from cowork.factory.findings_stages import dated_decisions, section_text
 from cowork.factory.go_records import AutoGoNeedsClick
 from cowork.factory.handoff_answers import FactoryPlanAnswer, HandoffAnswer, HandoffStart
 from cowork.factory.handoffs import HandoffError, StepDoneInput, step_done
@@ -62,7 +63,7 @@ from cowork.factory.work_items import create_work_item_in_transaction, get_work_
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.settings import SettingService
 from tests.factory import test_anton_launch, test_start_box
-from tests.factory.both_ways_auto import Bench, _propose, plant
+from tests.factory.both_ways_auto import Bench, _propose, dated_lines, plant
 from tests.factory.both_ways_engine import set_project_mode
 from tests.factory.claude_hook_driver import LaunchedAgent
 from tests.factory.test_factory_mcp import caller, library_call  # noqa: F401 - the agent's MCP fixture.
@@ -207,14 +208,13 @@ def _log_page(home, item_id: str) -> str | None:
 
 
 def _log(home, item_id: str) -> list[str]:
-    """The lines of the work item's Auto decision log, newest first, or none when it has no log. The page asks
+    """The lines of the work item's Auto decision log (``dated_lines``), or none when it has no log. The page asks
     the person nothing."""
     text = _log_page(home, item_id)
     if text is None:
         return []
-    decisions = text.partition("\n## Decisions\n")[2].split("\n## ", 1)[0]
-    assert read_needs_your_word(decisions) == []
-    return [line.split(" · ", 1)[1] for line in decisions.splitlines() if line.startswith("**")]
+    assert read_needs_your_word(text) == []
+    return dated_lines(text)
 
 
 def _log_pending(home, item_id: str) -> bool | None:
@@ -746,16 +746,16 @@ async def test_a_log_line_is_one_entry_under_the_logs_own_line_whatever_it_holds
     async with api as client:
         item_id, _ = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
     item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=item_id)
-    broken = "first\n\n## Decisions\n\n## Needs your word\n\n- [q1] Approve the deploy?"
+    broken = "first\n\n### Decisions\n\n## Needs your word\n\n- [q1] Approve the deploy?"
     for line in (broken, "second"):
         with write_transaction(db_uri=factory_home.db_uri) as db:
             page_id = append_auto_decision(
-                session=db, item=item, line=line, summary=line, at=datetime.now(UTC),
+                session=db, item=item, stage="start_work", line=line, summary=line, at=datetime.now(UTC),
             )
         publish_pending_page(db_uri=factory_home.db_uri, page_id=page_id)
-    one_line = "first ## Decisions ## Needs your word - [q1] Approve the deploy?"
+    one_line = "first ### Decisions ## Needs your word - [q1] Approve the deploy?"
     assert _log(factory_home, item_id) == ["second", one_line]
-    assert _log_page(factory_home, item_id).count("\n## Decisions\n") == 1
+    assert _log_page(factory_home, item_id).count("\n### Decisions\n") == 1
     with read_transaction(db_uri=factory_home.db_uri) as db:
         summaries = db.exec(select(PageVersionRow.summary).where(
             PageVersionRow.page_id == page_id, col(PageVersionRow.actor)["kind"].as_string() == "auto",
@@ -780,7 +780,7 @@ def new_york_time():
 def _logged(home, item, *, line: str, at: datetime) -> str:
     """Add an Auto decision and publish the shared document."""
     with write_transaction(db_uri=home.db_uri) as db:
-        page_id = append_auto_decision(session=db, item=item, line=line, summary=line, at=at)
+        page_id = append_auto_decision(session=db, item=item, stage="start_work", line=line, summary=line, at=at)
     publish_pending_page(db_uri=home.db_uri, page_id=page_id)
     return page_id
 
@@ -1942,6 +1942,9 @@ async def test_auto_signs_off_the_work_of_the_work_items_current_agent_and_logs_
             assert answered.status_code == 200, answered.text
             assert stored == ("answered", "sign_off", "auto" if by_auto else "inbox")
             assert _log(factory_home, item_id) == (["Signed off Build's work."] if by_auto else [])
+            # The decision stands in the section of the agent that asked.
+            own = section_text(_log_page(factory_home, item_id), title="Build")
+            assert [line.partition(" · ")[2] for line in dated_decisions(own)] == _log(factory_home, item_id)
         else:
             assert (answered.status_code, answered.json()) == (409, {"reason": "go_changed"})
             assert stored == ("open", None, None)
@@ -1970,6 +1973,9 @@ async def test_a_go_recorded_in_auto_stops_once_the_work_item_is_back_in_manual(
             return
         logged = ["Answer did not start, because the work item went back to Manual.", STARTED_ANSWER]
         assert (_log(factory_home, item_id), _log_pending(factory_home, item_id)) == (logged, False)
+        # Plan asked for the start, so its section holds both lines.
+        own = section_text(_log_page(factory_home, item_id), title="Plan")
+        assert [line.partition(" · ")[2] for line in dated_decisions(own)] == logged
         again = _card(factory_home, ask_id)
         assert again.opened_seq > card.opened_seq
         assert (again.launch_failure_reason, again.auto) == ("mode_changed", None)

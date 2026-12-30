@@ -1,0 +1,198 @@
+"""The User story's State section and acceptance checkboxes, changed as text: only the named part changes, and a
+refused update changes nothing."""
+
+import pytest
+
+from cowork.factory.user_story_text import (
+    AcceptanceCheck, StoryUpdateRefused, with_text_before_state, with_update,
+)
+
+STORY = """# Retry the sync
+
+The sync stops at the first error.
+
+- [ ] Not a criterion
+
+## Acceptance criteria
+
+- [ ] It retries three times.
+- [x] It shows the error.
+
+## How to test
+
+- [ ] It retries three times.
+
+## State
+
+Nothing started.
+"""
+
+
+def check(criterion, met=True):
+    return AcceptanceCheck(criterion=criterion, met=met)
+
+
+def refusal(markdown, *, state=None, checks=()):
+    with pytest.raises(StoryUpdateRefused) as refused:
+        with_update(markdown=markdown, state=state, checks=checks)
+    return refused.value
+
+
+def test_state_replaces_its_own_body_and_nothing_else():
+    updated = with_update(markdown=STORY, state="\n\nCode is done. [The PR](https://example.com/1) waits.\n\n", checks=[])
+    assert updated == STORY.replace("Nothing started.", "Code is done. [The PR](https://example.com/1) waits.")
+    middle = STORY + "\n## Links\n\nA link.\n"
+    assert with_update(markdown=middle, state="Code is done.", checks=[]) == middle.replace("Nothing started.", "Code is done.")
+    assert with_update(markdown=STORY, state="Nothing started.", checks=[]) == STORY
+
+
+@pytest.mark.parametrize("bullet", ["-", "*", "+", "1.", "2)", "  -", "\t*"])
+def test_a_check_changes_one_character_whatever_marks_the_list(bullet):
+    page = f"## Acceptance criteria\n\n{bullet} [ ] It retries.\n{bullet} [X] It shows the error.\n"
+    assert with_update(markdown=page, state=None, checks=[check("It retries.")]) == page.replace("[ ]", "[x]")
+    assert with_update(markdown=page, state=None, checks=[check("It shows the error.", False)]) == page.replace("[X]", "[ ]")
+    # A checkbox that already says so keeps its own mark, so the page is unchanged.
+    assert with_update(markdown=page, state=None, checks=[check("It shows the error."), check("It retries.", False)]) == page
+
+
+def test_only_the_acceptance_criteria_are_checked():
+    updated = with_update(markdown=STORY, state=None, checks=[check("It retries three times.")])
+    assert updated == STORY.replace("- [ ] It retries", "- [x] It retries", 1)
+    refused = refusal(STORY, checks=[check("Not a criterion")])
+    assert str(refused) == "criterion_not_found"
+    assert '"It retries three times."; "It shows the error."' in refused.hint
+    fenced = "## Acceptance criteria\n\n```\n- [ ] An example\n```\n\n- [ ] The real one\n"
+    assert str(refusal(fenced, checks=[check("An example")])) == "criterion_not_found"
+
+
+def test_a_check_matches_the_whole_text_first_and_else_one_beginning():
+    page = "## Acceptance criteria\n\n- [ ] It retries\n- [ ] It retries   three times, then\n  shows the error\n- [ ] It logs\n"
+    assert with_update(markdown=page, state=None, checks=[check("It retries")]) == page.replace("[ ]", "[x]", 1)
+    for text in ("It retries three times, then shows the error", " It  retries three", "It retries three times, then"):
+        assert with_update(markdown=page, state=None, checks=[check(text)]) == page.replace(
+            "[ ] It retries   three", "[x] It retries   three")
+    refused = refusal(page, checks=[check("It")])
+    assert str(refused) == "criterion_ambiguous" and '"It retries three times, then shows the error"' in refused.hint
+    assert str(refusal(page, checks=[check("retries")])) == "criterion_not_found"
+    assert str(refusal(page, checks=[check("  ")])) == "criterion_not_found"
+
+
+def test_criteria_that_read_the_same_are_never_guessed():
+    page = "## Acceptance criteria\n\n- [ ] It works\n- [ ] It works\n"
+    refused = refusal(page, checks=[check("It works")])
+    assert str(refused) == "criterion_ambiguous" and refused.hint.startswith('2 acceptance checkboxes match "It works"')
+
+
+def test_one_refused_check_refuses_the_whole_update():
+    refused = refusal(STORY, state="Code is done.", checks=[check("It retries three times."), check("It sings.")])
+    assert str(refused) == "criterion_not_found" and refused.hint.endswith("Nothing changed.")
+    refused = refusal(STORY, checks=[check("It retries three times."), check("It retries", False)])
+    assert str(refused) == "invalid_argument" and "disagree" in refused.hint
+    assert str(refusal(STORY, state="## Done", checks=[check("It retries three times.")])) == "invalid_argument"
+
+
+@pytest.mark.parametrize("fold", [">>> The full plan", "+++ The full plan", "<details>", "  <DETAILS open>"])
+def test_state_ends_at_a_fold_so_what_the_fold_holds_stays(fold):
+    page = f"{STORY}\n{fold}\n\nSix steps.\n"
+    assert with_update(markdown=page, state="Done.", checks=[]) == page.replace("Nothing started.", "Done.")
+    # A fold in a fenced example is State's own text.
+    example = f"{STORY}\n```\n{fold}\n```\n\n## Links\n"
+    assert with_update(markdown=example, state="Done.", checks=[]) == f"{STORY}\n## Links\n".replace("Nothing started.", "Done.")
+
+
+@pytest.mark.parametrize("heading", ["# Notes", "## Notes", "Notes\n=====", "Notes\n---"])
+def test_state_ends_at_the_next_heading_however_it_is_written(heading):
+    page = f"{STORY}\n{heading}\n\nThe user's own notes.\n"
+    assert with_update(markdown=page, state="Done.", checks=[]) == page.replace("Nothing started.", "Done.")
+    assert with_update(markdown=page, state="### Now\n\nDone.\n\n---", checks=[]) == page.replace(
+        "Nothing started.", "### Now\n\nDone.\n\n---")
+
+
+@pytest.mark.parametrize("state", [
+    "# Done", "Done.\n\n## Next", "Done\n====", "Next\n---", "- One\n\n  ## Next", ">>> More\n\nText", "+++ More", "<details>\nText",
+    "---\n# Done\n---",
+])
+def test_state_takes_no_heading_and_no_fold(state):
+    refused = refusal(STORY, state=state)
+    assert str(refused) == "invalid_argument" and refused.hint.startswith("State holds a ")
+
+
+def test_state_may_quote_a_heading_in_a_fence():
+    text = "The page starts with:\n\n```\n## Setup\n```"
+    assert with_update(markdown=STORY, state=text, checks=[]) == STORY.replace("Nothing started.", text)
+
+
+@pytest.mark.parametrize(("state", "stored"), [
+    ("Output:\n\n```\nok", "Output:\n\n```\nok\n```"), ("~~~~\nok\n", "~~~~\nok\n~~~~"), ("<!-- later", "<!-- later\n-->"),
+])
+def test_a_fence_or_a_comment_state_leaves_open_is_closed(state, stored):
+    page = STORY + "\n## Links\n\nA link.\n"
+    updated = with_update(markdown=page, state=state, checks=[])
+    assert updated == page.replace("Nothing started.", stored)
+    assert with_update(markdown=updated, state="Done.", checks=[]) == page.replace("Nothing started.", "Done.")
+
+
+def test_state_drops_hidden_characters_and_refuses_text_that_holds_nothing_else():
+    assert "\nDone.\n" in with_update(markdown=STORY, state="Do\u202ene.\x07", checks=[])
+    assert "holds no text" in refusal(STORY, state=" \n\u200e\n").hint
+
+
+@pytest.mark.parametrize(("page", "joined"), [
+    ("# Plan\n\nText.", "# Plan\n\nText.\n\n"), ("# Plan\n\nText.\n", "# Plan\n\nText.\n\n"),
+    ("# Plan\r\n\r\nText.\r\n", "# Plan\r\n\r\nText.\r\n\r\n"), ("", ""),
+    ("# Plan\n\n```\ncode\n", "# Plan\n\n```\ncode\n```\n\n"), ("# Plan\n\n### State\n\nOld.\n", "# Plan\n\n### State\n\nOld.\n\n"),
+])
+def test_a_plan_with_no_state_section_gets_one_at_its_end(page, joined):
+    newline = "\r\n" if "\r\n" in page else "\n"
+    updated = with_update(markdown=page, state="Line one.\nLine two.", checks=[])
+    assert updated == f"{joined}## State\n\nLine one.\nLine two.\n".replace("\r\n", "\n").replace("\n", newline)
+    assert with_update(markdown=updated, state="Line one.\nLine two.", checks=[]) == updated
+
+
+@pytest.mark.parametrize(("page", "updated"), [
+    ("## State", "## State\n\nDone.\n"), ("## State\n", "## State\n\nDone.\n"), ("## State\nOld.", "## State\nDone."),
+    ("## State\n\n## Links\n", "## State\n\nDone.\n\n## Links\n"), ("## State\n## Links\n", "## State\n\nDone.\n\n## Links\n"),
+    ("## **State** ##\n\nOld.\n", "## **State** ##\n\nDone.\n"), ("State\n---\n\nOld.\n", "State\n---\n\nDone.\n"),
+    ("---\ntitle: State\n---\n\n## State\n\nOld.\n", "---\ntitle: State\n---\n\n## State\n\nDone.\n"),
+    ("```\n## State\n```\n\n## State\n\nOld.\n", "```\n## State\n```\n\n## State\n\nDone.\n"),
+])
+def test_an_empty_or_restyled_state_section_is_found(page, updated):
+    assert with_update(markdown=page, state="Done.", checks=[]) == updated
+
+
+def test_a_page_with_only_a_request_has_no_checkbox_to_tick():
+    refused = refusal("Fix the sync.\n\n- [ ] And the clock\n", checks=[check("And the clock")])
+    assert str(refused) == "no_acceptance_checkboxes"
+    assert "Send state alone" in refused.hint and "your section of the Findings" in refused.hint
+    assert str(refusal("## Acceptance criteria\n\nIt works.\n", checks=[check("It works.")])) == "no_acceptance_checkboxes"
+
+
+def test_text_the_user_changed_is_kept_and_named_in_the_refusal():
+    """The user reworded a criterion and wrote around the sections in Linear's spelling, with CRLF line ends."""
+    page = (STORY.replace("- [", "* [").replace("It retries three times.", "It retries five times.", 1)
+            .replace("## How to test", "My own note.\n\n## How to test").replace("\n", "\r\n"))
+    refused = refusal(page, checks=[check("It retries three times.")])
+    assert '"It retries five times."' in refused.hint
+    updated = with_update(markdown=page, state="One.\n\nTwo.", checks=[check("It retries five")])
+    assert updated == page.replace("* [ ] It retries five", "* [x] It retries five").replace(
+        "Nothing started.", "One.\r\n\r\nTwo.")
+
+
+def test_a_refusal_lists_a_bounded_part_of_the_criteria():
+    page = "## Acceptance criteria\n\n" + "".join(f"- [ ] Criterion {number} {'x' * 500}\n" for number in range(100))
+    hint = refusal(page, checks=[check("y" * 5_000)]).hint
+    assert "Criterion 39 " in hint and "Criterion 40 " not in hint and "; and 60 more" in hint and len(hint) < 10_000
+
+
+@pytest.mark.parametrize(("page", "added"), [
+    ("# Plan\n\n## State\n\nOld.\n", "# Plan\n\nA line.\n\n## State\n\nOld.\n"),
+    ("# Plan\n## State\n", "# Plan\n\nA line.\n\n## State\n"), ("## State\n", "A line.\n\n## State\n"),
+    ("The request", "The request\n\nA line."), ("", "A line."),
+])
+def test_added_text_goes_before_state_or_at_the_end(page, added):
+    assert with_text_before_state(markdown=page, text="\nA line.") == added
+
+
+def test_added_text_that_leaves_a_fence_open_takes_no_state():
+    page = with_text_before_state(markdown="# Plan\n\n## State\n\nOld.\n", text="```\ncode")
+    assert page == "# Plan\n\n```\ncode\n```\n\n## State\n\nOld.\n"

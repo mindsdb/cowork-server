@@ -26,7 +26,7 @@ from tests.factory import test_handoff_answers as handoff_answers
 from tests.factory import test_start_box as start_box
 from tests.factory.test_handoffs import asks, end_event, running
 from tests.factory.test_launch_go import DESKTOP, OWNER
-from tests.factory.test_work_item_note_append import TOOL, member, note_reports, note_text, versions
+from tests.factory.test_work_item_note_append import TOOL, coordinator_of, member, note_reports, note_text, versions
 from tests.factory.work_item_reads import mcp_call, read_whole
 
 caller = mcp.caller
@@ -77,7 +77,7 @@ def test_the_bound_is_its_own_and_larger_than_a_display_strings():
     assert MAX_SANITIZED_STRING_CHARS == 8_192
     # The agent reads the bound in the tool's own description.
     assert "Keep the draft within 65,536 characters" in STEP_DONE.description
-    assert "adds the draft to the work item's description" in STEP_DONE.description
+    assert "Cowork saves the draft as the work item's User story" in STEP_DONE.description
 
 
 @pytest.mark.parametrize("size", [9_000, 60_000, START_DRAFT_MAX_CHARS])
@@ -394,31 +394,30 @@ async def test_a_user_story_the_sign_off_cannot_read_or_find_refuses_it_and_keep
     assert note_text(factory_home, item.notes_page_id) == draft
 
 
-async def test_a_signed_draft_then_build_and_review_appends_each_land_in_turn(
+async def test_a_signed_draft_then_two_texts_the_coordinator_adds_each_land_in_turn(
     caller, api, factory_home, factory_work_item_project,
 ):
-    """The signed plan stands first, and what Build and then Review append follows it, each as its own version under
-    its agent's session, with its own report.written."""
+    """The signed plan stands first, and what the coordinator adds follows it, each as its own version under
+    the coordinator's session, with its own report.written."""
     item, scope, sid, token, client = running(caller, factory_work_item_project)
     draft = draft_of(9_000)
     await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
     gate, = asks(scope)
     async with api as web:
         assert (await answer(web, gate, "sign_off")).status_code == 200
-    built, reviewed = "Built the retry, and a test that fails without it.", "Reviewed the retry: one finding, fixed."
-    builder = member(scope, "builder", flow_agent="build")
-    reviewer = member(scope, "reviewer", flow_agent="review")
+    first, second = "The user asks for a retry on Linux too.", "The user asks for one log line per retry."
+    coordinator = coordinator_of(scope)
 
-    assert await mcp.library_call(client, builder, TOOL, work_item_id=item.id, markdown=built) == {"version": 3}
-    assert await mcp.library_call(client, reviewer, TOOL, work_item_id=item.id, markdown=reviewed) == {"version": 4}
+    assert await mcp.library_call(client, coordinator, TOOL, work_item_id=item.id, markdown=first) == {"version": 3}
+    assert await mcp.library_call(client, coordinator, TOOL, work_item_id=item.id, markdown=second) == {"version": 4}
 
-    assert note_text(factory_home, item.notes_page_id) == f"{draft}\n\n{built}\n\n{reviewed}"
+    assert note_text(factory_home, item.notes_page_id) == f"{draft}\n\n{first}\n\n{second}"
     assert versions(factory_home, item.notes_page_id)[1:] == [
-        (2, 1, "session", sid), (3, 2, "session", "builder"), (4, 3, "session", "reviewer"),
+        (2, 1, "session", sid), (3, 2, "session", "coord"), (4, 3, "session", "coord"),
     ]
     assert [(session, source, data["version"], data["actor_name"])
             for session, source, _, data in note_reports(factory_home, item.notes_page_id)] == [
-        (sid, "window", 2, sid), ("builder", "mcp", 3, "builder"), ("reviewer", "mcp", 4, "reviewer"),
+        (sid, "window", 2, sid), ("coord", "mcp", 3, "coord"), ("coord", "mcp", 4, "coord"),
     ]
 
 

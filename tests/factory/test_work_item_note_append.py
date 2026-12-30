@@ -1,6 +1,6 @@
-"""``work_item_note_append`` adds Markdown to the end of a work item's note, its description, as one version."""
+"""``work_item_note_append`` adds the coordinator's Markdown to a work item's User story as one version, above its State
+section and else at its end."""
 
-import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -12,11 +12,9 @@ from pydantic import ValidationError
 
 from cowork.factory import mcp_tools
 from cowork.factory import work_item_lifecycle as lifecycle
-from cowork.factory.anton_bridge import agent_scope, agent_tools
 from cowork.factory.contract import COWORK_WRITE_TOOLS, LIBRARY_MAX_BODY_BYTES, START_DRAFT_MAX_CHARS
-from cowork.factory.library import LibraryError, append_to_work_item_note
+from cowork.factory.library import LibraryError, change_user_story
 from cowork.factory.lifecycle_contracts import Confirmation
-from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, factory_api_markers
 from cowork.factory.todos import capture_todo, delete_todo
 from cowork.factory.tray_message import tray_text
@@ -26,11 +24,16 @@ from cowork.factory.work_items import (
 )
 from cowork.factory.write_path import write_transaction
 from tests.factory import test_factory_mcp as mcp
-from tests.factory.test_anton_events import launch_anton
 
 caller = mcp.caller
 
 TOOL = "work_item_note_append"
+#: What every other agent's call answers.
+NOT_THE_COORDINATOR = (
+    "wrong_agent: Only the coordinator adds text to a User story, when the user asks it to. Build, Debug, Review and"
+    " Answer update its State and its acceptance checkboxes with user_story_update. Record anything else in your"
+    " section of the Findings with library_write."
+)
 ORIGINAL = "Original request"
 
 
@@ -47,6 +50,11 @@ def member(scope, name, **fields):
     """The token of an agent that joined the scope's work item."""
     join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=scope.work_item_id, session_id=name)
     return mcp.agent_token(scope, name, **fields)
+
+
+def coordinator_of(scope, name="coord", **fields):
+    """The token of the coordinator of the scope's project."""
+    return mcp.agent_token(scope, name, flow_agent="coordinator", work_item_id=None, **fields)
 
 
 def versions(factory_home, page_id):
@@ -99,7 +107,7 @@ async def test_an_append_lands_after_the_head_as_the_calling_sessions_version(
     caller, factory_home, factory_work_item_project, head, added, expected,
 ):
     item, scope, client = note_item(caller, factory_work_item_project, text=head)
-    writer = member(scope, "writer", flow_agent="start_work")
+    writer = coordinator_of(scope, "writer")
     reader = member(scope, "reader", flow_agent="review")
 
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=added) == {"version": 2}
@@ -125,7 +133,7 @@ async def test_an_append_closes_a_fence_its_own_text_leaves_open(
     """A fence one append cut short would swallow every later append, the signed draft included, and no agent can
     remove it. The append closes it with its own marker, and the next append lands outside it."""
     item, scope, client = note_item(caller, factory_work_item_project)
-    writer = member(scope, "writer", flow_agent="build")
+    writer = coordinator_of(scope, "writer")
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=added) == {"version": 2}
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown="After the log") == {"version": 3}
     assert note_text(factory_home, item.notes_page_id) == f"{ORIGINAL}\n\n{stored}\n\nAfter the log"
@@ -149,7 +157,7 @@ async def test_an_append_closes_an_html_comment_its_own_text_leaves_open(
     """A comment opened at a line's start runs until a line holds its close, past blank lines, so one an append left
     open would hide every later append. The append closes it with a line of its own, and the next append shows."""
     item, scope, client = note_item(caller, factory_work_item_project)
-    writer = member(scope, "writer", flow_agent="build")
+    writer = coordinator_of(scope, "writer")
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=added) == {"version": 2}
     after = await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown="After the note")
     assert after == {"version": 3}
@@ -162,7 +170,7 @@ async def test_a_fence_the_head_leaves_open_stays_as_the_person_wrote_it(
     """Only the call's own text is closed: the head's bytes never change, even a fence the person left open."""
     head = "Original request\n\n```\nthe person's open fence\n"
     item, scope, client = note_item(caller, factory_work_item_project, text=head)
-    writer = member(scope, "writer", flow_agent="build")
+    writer = coordinator_of(scope, "writer")
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown="The agent's line") == {"version": 2}
     assert note_text(factory_home, item.notes_page_id) == f"{head}\nThe agent's line"
 
@@ -171,7 +179,7 @@ async def test_each_append_records_one_report_written_and_marks_nothing_new(
     caller, factory_home, factory_work_item_project,
 ):
     item, scope, client = note_item(caller, factory_work_item_project)
-    writer = member(scope, "writer", flow_agent="debug", harness="claude_code", launch_mode="own_login")
+    writer = coordinator_of(scope, "writer", harness="claude_code", launch_mode="own_login")
     for version, text in ((2, "First finding"), (3, "Second finding")):
         assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=text) == {"version": version}
     # Each report names the appending agent's launch, as a library_write save's report does.
@@ -202,10 +210,7 @@ async def test_the_projects_coordinator_appends_and_no_other_caller_does(
         ("coord", "mcp", item.id, "coord"),
     ]
 
-    join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=other.id, session_id="elsewhere")
     refused = {
-        "an agent on another work item": mcp.agent_token(scope, "elsewhere", work_item_id=other.id),
-        "a session that has not joined": mcp.agent_token(scope, "unjoined"),
         "another project's coordinator": mcp.agent_token(
             scope, "outside", project_id="other-project", flow_agent="coordinator", work_item_id=None,
         ),
@@ -248,8 +253,8 @@ async def test_the_append_function_takes_only_the_work_items_own_note(
     }[wrong]
 
     with pytest.raises(LibraryError) as refused, write_transaction(db_uri=scope.db_uri) as session:
-        append_to_work_item_note(session=session, **named, markdown="Not this page's", session_id="writer",
-                                 harness="claude_code")
+        change_user_story(session=session, **named, change=lambda head: f"{head}Not this page's", session_id="writer",
+                          harness="claude_code")
 
     assert refused.value.code == "not_found"
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
@@ -271,7 +276,7 @@ async def test_a_closed_work_items_note_still_takes_an_append(
     lifecycle.transition(db_uri=scope.db_uri, owner=scope.user_id, ids=[item.id], action=action, choice=Confirmation())
     assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).state == state
 
-    # What the coordinator learns after the close still reaches the description.
+    # What the user asks for after the close still reaches the User story.
     assert await mcp.library_call(client, coordinator, TOOL, work_item_id=item.id, markdown="Left open") == {"version": 2}
     assert note_text(factory_home, item.notes_page_id) == f"{ORIGINAL}\n\nLeft open"
 
@@ -294,13 +299,11 @@ async def test_a_to_do_takes_no_append_until_its_start_makes_it_a_work_item(
                              item=WorkItemCreate(title="Fix the login test", text=ORIGINAL))
     assert (draft.item_type, draft.state) == ("work_item", "draft")
     coordinator = mcp.agent_token(scope, "coord", flow_agent="coordinator")
-    on_todo = member(replace(scope, work_item_id=todo.id), "planted", flow_agent="start_work")
     captured = note_text(factory_home, todo.notes_page_id)
 
-    # The person alone keeps a to-do's note: the project's coordinator and a session bound to the to-do are refused.
-    for who, token in (("the coordinator", coordinator), ("a session on the to-do", on_todo)):
-        refused = await mcp.library_call(client, token, TOOL, work_item_id=todo.id, markdown="A suggestion")
-        assert refused == "not_your_work_item", who
+    # The person alone keeps a to-do's note: the project's coordinator is refused.
+    refused = await mcp.library_call(client, coordinator, TOOL, work_item_id=todo.id, markdown="A suggestion")
+    assert refused == "not_your_work_item"
     assert note_text(factory_home, todo.notes_page_id) == captured
     assert versions(factory_home, todo.notes_page_id) == [(1, None, "user", scope.user_id)]
     assert note_reports(factory_home, todo.notes_page_id) == []
@@ -316,9 +319,8 @@ async def test_a_to_do_takes_no_append_until_its_start_makes_it_a_work_item(
         )
     assert (started.item_type, started.notes_page_id) == ("work_item", todo.notes_page_id)
     assert await mcp.library_call(client, coordinator, TOOL, work_item_id=todo.id, markdown="From the coordinator") == {"version": 2}
-    assert await mcp.library_call(client, on_todo, TOOL, work_item_id=todo.id, markdown="From Start work") == {"version": 3}
     assert note_text(factory_home, todo.notes_page_id) == (
-        captured + ("" if captured.endswith("\n") else "\n") + "\nFrom the coordinator\n\nFrom Start work"
+        captured + ("" if captured.endswith("\n") else "\n") + "\nFrom the coordinator"
     )
 
 
@@ -350,7 +352,7 @@ async def test_an_append_needs_readable_markdown_and_takes_no_other_field(
     caller, factory_home, factory_work_item_project, arguments,
 ):
     item, scope, client = note_item(caller, factory_work_item_project)
-    writer = member(scope, "writer")
+    writer = coordinator_of(scope, "writer")
     assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, **arguments) == "invalid_argument"
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
 
@@ -366,7 +368,7 @@ async def test_a_note_past_the_size_limit_is_refused_and_nothing_changes(
     caller, factory_home, factory_work_item_project,
 ):
     item, scope, client = note_item(caller, factory_work_item_project)
-    writer = member(scope, "writer")
+    writer = coordinator_of(scope, "writer")
     file = mcp._page_file(factory_home, item.notes_page_id)
     file.write_text("The person's own edit", encoding="utf-8")
     existing_blobs = factory_home.rows(sql="SELECT sha256 FROM page_blobs ORDER BY sha256")
@@ -390,7 +392,7 @@ async def test_text_that_can_never_fit_is_refused_before_the_write_starts(
     never fit. The input refuses it with no write lock taken. Text of exactly the bound reaches the write, and fits a
     note that holds nothing else."""
     item, scope, client = note_item(caller, factory_work_item_project, text="")
-    writer = member(scope, "writer")
+    writer = coordinator_of(scope, "writer")
     writes = []
     write_transaction = mcp_tools.write_transaction
 
@@ -414,15 +416,16 @@ async def test_text_that_can_never_fit_is_refused_before_the_write_starts(
     assert len(mcp._page_file(factory_home, item.notes_page_id).read_bytes()) == LIBRARY_MAX_BODY_BYTES
 
 
-async def test_library_write_still_refuses_a_work_items_note(caller, factory_home, factory_work_item_project):
+async def test_library_write_refuses_a_user_story_and_names_what_changes_one(caller, factory_home, factory_work_item_project):
     item, scope, client = note_item(caller, factory_work_item_project)
     writer = member(scope, "writer")
     coordinator = mcp.agent_token(scope, "coord", flow_agent="coordinator", work_item_id=None)
-    for token in (writer, coordinator):
+    for token, names in ((writer, ("user_story_update", "your section of the Findings")), (coordinator, (TOOL,))):
         over = await mcp.library_call(client, token, "library_write", kind="user_story", title=item.title, markdown="Replaced",
                                       page_id=item.notes_page_id, base_version=1)
         new = await mcp.library_call(client, token, "library_write", kind="user_story", title="A second note", markdown="New")
-        assert (over, new) == ("not_your_page", "not_your_page")
+        assert over == new and over["error"] == "not_your_page"
+        assert all(name in over["action"] for name in names)
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
     assert note_text(factory_home, item.notes_page_id) == ORIGINAL
     assert factory_home.rows(sql="SELECT kind, count(*) FROM library_pages GROUP BY kind ORDER BY kind") == [
@@ -434,8 +437,7 @@ def test_two_sessions_appending_at_once_both_land_every_line(caller, factory_hom
     item, scope, _ = note_item(caller, factory_work_item_project)
     tool = mcp_tools.TOOLS[TOOL]
     names = ("first", "second")
-    for name in names:
-        join_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id, session_id=name)
+    scope = replace(scope, flow_agent="coordinator", work_item_id=None)
     scopes = {name: replace(scope, launch_seq=mcp.launch(scope, name, name).row.seq) for name in names}
     barrier = Barrier(2)
 
@@ -471,7 +473,7 @@ async def test_an_outside_edit_to_the_notes_file_survives_the_next_append(
     caller, factory_home, factory_work_item_project,
 ):
     item, scope, client = note_item(caller, factory_work_item_project)
-    writer = member(scope, "writer")
+    writer = coordinator_of(scope, "writer")
     file = mcp._page_file(factory_home, item.notes_page_id)
     file.write_text("Original request, with the person's correction\n", encoding="utf-8")
 
@@ -486,9 +488,7 @@ async def test_an_outside_edit_to_the_notes_file_survives_the_next_append(
     assert read["user_story"] == {"version": 3, "markdown": expected}
 
 
-async def test_every_work_items_agent_and_the_coordinator_list_the_tool_with_its_hints(
-    caller, factory_work_item_project,
-):
+async def test_only_the_coordinator_lists_the_tool(caller, factory_work_item_project):
     item, scope, client = note_item(caller, factory_work_item_project)
 
     async def listed(token):
@@ -498,12 +498,12 @@ async def test_every_work_items_agent_and_the_coordinator_list_the_tool_with_its
         coordinator = agent == "coordinator"
         tools = await listed(mcp.agent_token(scope, f"{agent}-session", flow_agent=agent,
                                              work_item_id=None if coordinator else item.id))
+        assert (TOOL in tools) == coordinator, agent
+        if not coordinator:
+            continue
         assert tools[TOOL]["annotations"] == {"destructiveHint": False, "openWorldHint": False}, agent
         assert set(tools[TOOL]["inputSchema"]["properties"]) == {"work_item_id", "markdown"}
         assert set(tools[TOOL]["inputSchema"]["required"]) == {"work_item_id", "markdown"}
-    # An agent on no work item has no note to append to.
-    for agent in ("build", "review"):
-        assert TOOL not in await listed(mcp.agent_token(scope, f"{agent}-alone", flow_agent=agent, work_item_id=None))
     # The tool writes only Cowork's own page, so no go waits on it.
     assert TOOL not in COWORK_WRITE_TOOLS
 
@@ -522,35 +522,24 @@ def test_the_contract_marker_names_the_tool_and_the_drafts_bound():
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab", "codex_engine", "anton"])
 def test_the_tool_is_offered_on_every_harness(harness):
     tool = mcp_tools.TOOLS[TOOL]
-    assert tool.offered_to(flow_agent="build", harness=harness, work_item_id="item")
     assert tool.offered_to(flow_agent="coordinator", harness=harness, work_item_id=None)
+    assert not tool.offered_to(flow_agent="build", harness=harness, work_item_id="item")
 
 
-def test_an_anton_agent_appends_through_the_bridge(factory_home, factory_work_item_project):
-    """Anton has no MCP client: its chat reaches the same tool, with its input model, handler and refusals."""
-    run_factory_migrations(db_uri=factory_home.db_uri)
-    session_id = launch_anton(store=factory_home, project=factory_work_item_project)
-    scope = agent_scope(db_uri=factory_home.db_uri, session_id=session_id)
-    item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=scope.user_id, work_item_id=scope.work_item_id)
-    other = create_work_item(db_uri=factory_home.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
-                             item=WorkItemCreate(title="Check a second change", text="Another request"))
-    append, = [tool for tool in agent_tools(scope=scope, session_id=session_id) if tool.name == TOOL]
+@pytest.mark.parametrize("agent", [agent for agent in get_args(FlowAgent) if agent != "coordinator"])
+async def test_any_other_agents_call_is_refused_with_what_to_use_instead(
+    caller, factory_home, factory_work_item_project, agent,
+):
+    item, scope, client = note_item(caller, factory_work_item_project)
+    token = member(scope, "writer", flow_agent=agent)
+    refused = await mcp.library_call(client, token, TOOL, work_item_id=item.id, markdown="A finding")
+    assert refused == NOT_THE_COORDINATOR
+    assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
 
-    def call(**arguments):
-        outcome = asyncio.run(append.handler(None, arguments))
-        return outcome.ok, outcome.content
 
-    before = note_text(factory_home, item.notes_page_id)
-    assert call(work_item_id=item.id, markdown="From Anton") == (True, json.dumps({"version": 2}))
-    assert call(work_item_id=other.id, markdown="Not mine") == (False, "not_your_work_item")
-    assert call(work_item_id=item.id, markdown=" ") == (
-        False, "invalid_argument: The Markdown is blank or holds a NUL character",
-    )
-
-    assert note_text(factory_home, item.notes_page_id) == f"{before}\n\nFrom Anton"
-    assert versions(factory_home, item.notes_page_id)[1:] == [(2, 1, "session", session_id)]
-    assert [(session, source, data["report_kind"]) for session, source, _, data in note_reports(factory_home, item.notes_page_id)] == [
-        (session_id, "mcp", "user_story"),
-    ]
-    assert factory_home.rows(sql="SELECT harness FROM factory_events WHERE kind = 'report.written'") == [("anton",)]
-    assert versions(factory_home, other.notes_page_id) == [(1, None, "user", scope.user_id)]
+async def test_an_append_goes_above_the_state_section(caller, factory_home, factory_work_item_project):
+    story = "# Fix the login test\n\n## Acceptance criteria\n\n- [ ] It passes.\n\n## State\n\nWaiting.\n"
+    item, scope, client = note_item(caller, factory_work_item_project, text=story)
+    token = coordinator_of(scope)
+    assert await mcp.library_call(client, token, TOOL, work_item_id=item.id, markdown="Run it on Linux too.") == {"version": 2}
+    assert note_text(factory_home, item.notes_page_id) == story.replace("## State", "Run it on Linux too.\n\n## State")

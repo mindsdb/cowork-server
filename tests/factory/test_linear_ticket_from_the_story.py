@@ -17,7 +17,7 @@ from tests.factory.test_linear_writes import (  # noqa: F401 - provider is a fix
 )
 from tests.factory.test_start_draft_sign_off import answer
 from tests.factory.test_user_story_pages import window_save
-from tests.factory.test_work_item_note_append import TOOL, note_text, versions
+from tests.factory.test_work_item_note_append import TOOL, coordinator_of, note_text, versions
 
 caller = mcp.caller
 api = start_box.api
@@ -221,11 +221,12 @@ async def test_a_page_that_cannot_take_the_cards_edit_keeps_the_card_open(
     assert note_text(factory_home, item.notes_page_id) == EDITED
 
 
-async def test_an_agents_append_after_the_sign_off_is_in_the_ticket_the_person_reads(
+async def test_text_the_coordinator_adds_after_the_sign_off_is_in_the_ticket_the_person_reads(
     signed_plan, provider,  # noqa: F811
 ):
     item, scope, sid, token, client = await signed_plan()
-    assert await mcp.library_call(client, token, TOOL, work_item_id=item.id, markdown="Asked in chat: log it.") == {
+    coordinator = coordinator_of(scope)
+    assert await mcp.library_call(client, coordinator, TOOL, work_item_id=item.id, markdown="Asked in chat: log it.") == {
         "version": 3}
     task = call(scope, sid, TITLE)
     row = await wait_for_ask(scope, task)

@@ -12,7 +12,7 @@ from tests.factory.test_handoffs import asks, running
 from tests.factory.test_start_draft_sign_off import answer, version_text
 from tests.factory.test_work_item_note_append import (
     TOOL,
-    member,
+    coordinator_of,
     note_reports,
     note_text,
     versions,
@@ -39,16 +39,16 @@ async def test_a_revised_plan_is_the_next_version_and_the_earlier_text_stays_in_
 ):
     item, scope, sid, token, client = running(caller, factory_work_item_project)
     request = note_text(factory_home, item.notes_page_id)
-    builder = member(scope, "builder", flow_agent="build")
+    coordinator = coordinator_of(scope)
     async with api as web:
         await sign_off(web, scope, client, token, FIRST)
         assert note_text(factory_home, item.notes_page_id) == FIRST
-        assert await mcp.library_call(client, builder, TOOL, work_item_id=item.id, markdown="Built it.") == {"version": 3}
+        assert await mcp.library_call(client, coordinator, TOOL, work_item_id=item.id, markdown="Built it.") == {"version": 3}
         await sign_off(web, scope, client, token, REVISED)
 
     assert note_text(factory_home, item.notes_page_id) == REVISED
     assert versions(factory_home, item.notes_page_id) == [
-        (1, None, "user", scope.user_id), (2, 1, "session", sid), (3, 2, "session", "builder"), (4, 3, "session", sid),
+        (1, None, "user", scope.user_id), (2, 1, "session", sid), (3, 2, "session", "coord"), (4, 3, "session", sid),
     ]
     assert [version_text(scope, item, version) for version in (1, 2, 3)] == [request, FIRST, f"{FIRST}\n\nBuilt it."]
     assert [data["version"] for _, _, _, data in note_reports(factory_home, item.notes_page_id)] == [2, 3, 4]

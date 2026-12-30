@@ -41,7 +41,7 @@ from cowork.factory.contract import (
     supports_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project, coordinator_start_line, project_coordinator_launch
-from cowork.factory.coordinator_suggestions import suggested_recommendation
+from cowork.factory.coordinator_suggestions import coordinator_notes, suggested_recommendation
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import (
     FactoryFirstStart, FactoryLaunchOpening, FactoryStartPick, displayed_pick, first_agent, first_proposal,
@@ -601,11 +601,12 @@ def _record_click(
             row.proposal = proposal.model_dump(mode="json")
         item = remaining
     if not coordinator and not by_coordinator and item is not None:
-        # The user never edits this line, and the description can change while the card waits. So the go's line names
-        # the images the description links now, and the first agent's skills for the harness the click picked.
+        # The user never edits this line, and the User story and the coordinator's suggestion can change while the card
+        # waits. So the go's line names the images the User story links now, the first agent's skills for the harness
+        # the click picked, and the coordinator's newest notes for Plan.
         start_line = first_proposal(
             item=item, pick=pick, images=note_image_files(session=session, page_id=item.notes_page_id),
-            update_page_id=row.update_page_id,
+            update_page_id=row.update_page_id, notes=coordinator_notes(session=session, work_item_id=item.id),
         ).start_line
         _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item)
     try:

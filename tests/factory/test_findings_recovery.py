@@ -25,16 +25,16 @@ def test_a_repeated_passage_follows_its_stage_and_rendered_words(world, factory_
                            flow_agent=stage, harness="anton", kind="findings", title=head.title,
                            page_id=world.page, base_version=head.version, markdown=markdown)
 
-    build = "## Findings\n\n### Build\n\nPassed.\n\nRetry only once.\n"
+    build = "## Build\n\nPassed.\n\nRetry only once.\n"
     save("build", build)
-    save("review", build + "\n### Review\n\nPassed.\n\nRetry **only** once.\n")
+    save("review", build + "\n## Review\n\nPassed.\n\nRetry **only** once.\n")
 
     def anchor(head, line, quote):
         return Anchor(page_id=world.page, version=head.version, block_line=line, quote=quote, prefix="", suffix="")
 
     head = world.read()
     lines = head.body_markdown.splitlines()
-    review = lines.index("### Review")
+    review = lines.index("## Review")
     first = anchor(head, lines.index("Passed.") + 1, "Passed.")
     second = anchor(head, lines.index("Passed.", review) + 1, "Passed.")
     formatted = anchor(head, lines.index("Retry **only** once.") + 1, "Retry only once.")
