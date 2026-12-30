@@ -157,7 +157,9 @@ async def test_recommended_models_reads_both_catalogs_from_the_launch_origin(des
     assert result["recommendedModels"]["minds-cloud"] == ["model-a"]
     assert sorted(str(request.url) for request in requests) == [
         f"{desktop}/v1/models/",
+        f"{desktop}/v1/models/?kind=audio",
         f"{desktop}/v1/models/?kind=image",
         f"{desktop}/v1/models/?kind=router",
+        f"{desktop}/v1/models/?kind=video",
     ]
     assert all(request.headers["authorization"] == f"Bearer {ACCOUNT}" for request in requests)
