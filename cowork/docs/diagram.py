@@ -16,8 +16,8 @@ from cowork.services.preview_shim import js_string
 
 # The version cowork's package.json resolves to. The hash is of that exact file,
 # so the two lines change together.
-MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js"
-MERMAID_INTEGRITY = "sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2"
+MERMAID_URL = "https://cdn.jsdelivr.net/npm/mermaid@12.4.1/dist/mermaid.min.js"
+MERMAID_INTEGRITY = "sha384-z0cuOi4jvuyyFKlaE/uufTDT1IuX+FasUgwIYWcQpTQbzihEruzZs4waB7YMxREO"
 
 # Mermaid's settings; `secure` is Mermaid's own list, then a number Mermaid loops
 # up to while it draws, then what an `init` in the source could restyle. The list
@@ -30,7 +30,14 @@ CONFIG: dict[str, Any] = {
     "theme": "base",
     "fontFamily": '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
     "htmlLabels": False,
-    "flowchart": {"htmlLabels": False},
+    # Mermaid 12 changed its defaults. The look, layouts and widths here are the
+    # earlier ones, so a diagram keeps the shape its author saw.
+    "look": "classic",
+    "flowchart": {"htmlLabels": False, "layout": "dagre", "minNodeWidth": 0, "wrappingWidth": 200},
+    "state": {"layout": "dagre", "minNodeWidth": 0, "wrappingWidth": 200},
+    "class": {"layout": "dagre"},
+    "er": {"layout": "dagre"},
+    "requirement": {"layout": "dagre"},
     "gantt": {"useWidth": 648, "axisFormat": "%m-%d"},
     "maxTextSize": 20000,
     "suppressErrorRendering": True,
@@ -58,6 +65,9 @@ THEME_TOKENS: dict[str, Any] = {
     "textColor": "--ink-2",
     "mainBkg": "--surface",
     "nodeBorder": "--accent",
+    # Mermaid turns this off once `nodeBorder` is set, and a mind map's plain nodes
+    # then get a line under them.
+    "useGradient": "true",
     "clusterBkg": "--surface-2",
     "clusterBorder": "--line",
     "edgeLabelBackground": "--surface-2",
@@ -114,8 +124,8 @@ THEME_TOKENS: dict[str, Any] = {
 COLOR_NAMES: dict[str, list[str]] = {
     name: [f"--{name}-bg", f"--{name}"] for name in ("green", "red", "yellow", "blue", "purple", "gray")}
 # Mermaid's ids of the diagrams whose `classDef` takes a fill.
-CLASSDEF_TYPES = ["flowchart", "flowchart-v2", "flowchart-elk", "swimlane", "state", "stateDiagram", "class",
-                  "classDiagram", "er", "requirement", "block", "treemap"]
+CLASSDEF_TYPES = ["flowchart-v2", "flowchart-elk", "swimlane", "stateDiagram", "classDiagram", "er", "requirement",
+                  "block", "treemap"]
 
 DIAGRAM_CSS = """
 .tab>figure.diagram{margin:12px 0}
