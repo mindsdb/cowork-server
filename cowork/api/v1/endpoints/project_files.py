@@ -18,6 +18,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -96,7 +97,11 @@ from cowork.schemas.sharepoint import (
     SharePointImportResponse,
     SharePointSkippedItem,
 )
-from cowork.services.artifact_ownership import project_root_source
+from cowork.services.artifact_ownership import (
+    project_root_source,
+    provenance_origin,
+    resolve_artifact_owners,
+)
 from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifact_owner
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
@@ -105,11 +110,13 @@ from cowork.services.artifact_roots import (
     ArtifactLocation,
     ProjectRow,
     artifact_location,
+    recorded_location,
     is_artifact_housekeeping,
     recorded_source,
     workspace_conversation_id,
 )
-from cowork.services.artifacts import _is_the_projects_secrets
+from cowork.services.artifact_visibility import ArtifactFacts, Settled, ask_off_loop, settle
+from cowork.services.artifacts import ProjectArtifacts, _is_the_projects_secrets
 from cowork.services.connectors.sharepoint import (
     DownloadBudget,
     SharePointClient,
@@ -820,60 +827,116 @@ def _require_artifact_not_hidden_for_mutation(
     location = artifact_location(path.parts)
     if location is None or location.root[0] == CONVERSATIONS_DIRNAME:
         return
-    base = Path(_project_for_name(project_name, scoped).path)
-    if _owner_only_hidden_folders(base, {location}, scoped):
+    project = _project_for_name(project_name, scoped)
+    if _hidden_folders(project, {location}, scoped):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_UNKNOWN)
 
 
-def _owner_only_hidden_folders(
-    base: Path, locations: set[ArtifactLocation], scoped: ScopedSession
+class _SharingUnknown(Exception):
+    """A unit needs MindsHub's answer about ``names`` before it can go on."""
+
+    def __init__(self, names: set[str]) -> None:
+        super().__init__("artifact sharing not read yet")
+        self.names = names
+
+
+# MindsHub's answers for the running request: artifact name -> shared with the caller.
+_SHARING_ANSWERS: ContextVar[dict[str, bool] | None] = ContextVar("cowork_sharing_answers", default=None)
+
+
+async def _run_sharing_unit(fn: Callable[[ScopedSession], Any], *, scope: TenantScope) -> Any:
+    """``run_efs_unit`` for a unit that checks artifact sharing. MindsHub is
+    asked between runs, so no connection or slot waits on it; ``fn`` runs again
+    with the answer, so it must check before it writes."""
+    answers: dict[str, bool] = {}
+    token = _SHARING_ANSWERS.set(answers)
+    try:
+        while True:
+            try:
+                return await run_efs_unit(fn, scope=scope)
+            except _SharingUnknown as exc:
+                names = exc.names
+            seen = await ask_off_loop(Settled(ask={name: name for name in names}), scope=scope)
+            answers.update({name: name in seen.shared for name in names})
+    finally:
+        _SHARING_ANSWERS.reset(token)
+
+
+def _hidden_folders(
+    project: Project, locations: set[ArtifactLocation], scoped: ScopedSession
 ) -> set[ArtifactLocation]:
-    """Which of ``locations`` hold an artifact its owner kept from this caller
-    ("Only me" or behind a password), as the artifact list hides it. A folder
-    whose id could not be read counts as hidden. Org mode only."""
+    """Which of ``locations`` hold an artifact whose own sharing doesn't
+    include the caller, as the artifact list hides it
+    (cowork.services.artifact_visibility). A folder whose id could not be read
+    counts as hidden, and one that holds no id is hidden only when someone
+    else is its recorded owner. Org mode only."""
     if not scoped.scope.org_mode or not locations:
         return set()
     from cowork.services.artifact_identity import artifact_ids_below
-    from cowork.services.artifact_owner_choice import owner_only_hidden
 
+    base = Path(project.path)
     names_by_root: dict[tuple[str, ...], set[str]] = {}
     for root_parts, name in locations:
         names_by_root.setdefault(root_parts, set()).add(name)
     hidden: set[ArtifactLocation] = set()
-    by_id: dict[str, set[ArtifactLocation]] = {}
+    facts: dict[ArtifactLocation, ArtifactFacts] = {}
     for root_parts, names in names_by_root.items():
-        listed = artifact_ids_below(base=base.joinpath(*root_parts), slugs=names)
+        root = ProjectArtifacts(
+            base=base.joinpath(*root_parts),
+            project_id=str(project.id),
+            project_name=project.name,
+            trusted_anchor=base,
+            root_parts=root_parts,
+        )
+        listed = artifact_ids_below(base=root.base, slugs=names)
         hidden.update(ArtifactLocation(root_parts, name) for name in listed.unreadable)
+        unidentified = {
+            name for name in names - listed.ids.keys() - listed.unreadable if (root.base / name).is_dir()
+        }
+        owners = resolve_artifact_owners(scoped, root, listed.ids.keys() | unidentified)
+        # Metadata that no longer parses shares nothing of a recorded owner's.
+        hidden.update(
+            ArtifactLocation(root_parts, name) for name in unidentified
+            if not owners[name].unknown and str(owners[name].owner_user_id) != str(scoped.scope.user_id)
+        )
         for name, artifact_id in listed.ids.items():
-            by_id.setdefault(artifact_id, set()).add(ArtifactLocation(root_parts, name))
-    for artifact_id in owner_only_hidden(scoped, by_id):
-        hidden.update(by_id[artifact_id])
-    return hidden
+            owner = owners[name]
+            facts[ArtifactLocation(root_parts, name)] = ArtifactFacts(
+                artifact_id=artifact_id,
+                owner=owner,
+                origin=provenance_origin(root.base / name) if owner.unknown else None,
+                location=recorded_location(root, root.base / name),
+            )
+    settled = settle(scoped, facts)
+    answers = _SHARING_ANSWERS.get() or {}
+    if unknown := set(settled.ask.values()) - answers.keys():
+        raise _SharingUnknown(unknown)
+    return hidden | settled.hidden | {key for key, name in settled.ask.items() if not answers[name]}
 
 
-def _owner_only_hidden_in_root(
-    base: Path,
+def _hidden_in_root(
+    project: Project,
     location: ArtifactLocation,
     scoped: ScopedSession,
     hidden_by_root: dict[tuple[str, ...], set[str]],
 ) -> bool:
-    """Whether ``location`` is hidden (_owner_only_hidden_folders), looked up
+    """Whether ``location`` is hidden (_hidden_folders), looked up
     once per artifacts root for every entry in it and kept in
     ``hidden_by_root``, so a listing asks once per root, not once per file."""
     root_parts, name = location
     hidden = hidden_by_root.get(root_parts)
     if hidden is None:
         try:
-            names = {entry.name for entry in os.scandir(base.joinpath(*root_parts))}
+            names = {entry.name for entry in os.scandir(Path(project.path).joinpath(*root_parts))}
         except OSError:
             # Check this row alone and cache nothing: a partial set would let
             # the root's other hidden folders through.
-            return bool(_owner_only_hidden_folders(base, {location}, scoped))
+            return bool(_hidden_folders(project, {location}, scoped))
         names.add(name)
         hidden = {
             hidden_name
-            for _root, hidden_name in _owner_only_hidden_folders(
-                base, {ArtifactLocation(root_parts, n) for n in names}, scoped
+            for _root, hidden_name in _hidden_folders(
+                project, {ArtifactLocation(root_parts, n) for n in names}, scoped
             )
         }
         hidden_by_root[root_parts] = hidden
@@ -888,7 +951,9 @@ def _artifact_location_of(target: Path, base: Path) -> ArtifactLocation | None:
     return artifact_location(parts)
 
 
-def _require_readable_artifact_file(target: Path, base: Path, scoped: ScopedSession) -> None:
+def _require_readable_artifact_file(
+    target: Path, base: Path, scoped: ScopedSession, *, project_name: str
+) -> None:
     """In org mode, 404, as for a missing file, when ``target`` is an
     artifact's housekeeping file, for its owner too, or belongs to an artifact
     another member hides from the caller."""
@@ -897,14 +962,14 @@ def _require_readable_artifact_file(target: Path, base: Path, scoped: ScopedSess
     location = _artifact_location_of(target, base)
     if location is None:
         return
-    if is_artifact_housekeeping(target.relative_to(base.resolve()).parts) or _owner_only_hidden_folders(
-        base, {location}, scoped
+    if is_artifact_housekeeping(target.relative_to(base.resolve()).parts) or _hidden_folders(
+        _project_for_name(project_name, scoped), {location}, scoped
     ):
         raise HTTPException(status_code=404, detail="File not found")
 
 
 def _artifacts_visible_to_mount(
-    target: Path, base: Path, scoped: ScopedSession
+    target: Path, base: Path, scoped: ScopedSession, *, project_name: str
 ) -> frozenset[ArtifactLocation]:
     """The artifact folders a preview mount of ``target`` contains whole, in
     the project's artifacts root or the mounted file's own workspace root,
@@ -927,7 +992,9 @@ def _artifacts_visible_to_mount(
             # Left out, so the mount refuses that root's folders.
             continue
         locations = {ArtifactLocation(root, name) for name in names}
-        visible |= locations - _owner_only_hidden_folders(project_base, locations, scoped)
+        visible |= locations - _hidden_folders(
+            _project_for_name(project_name, scoped), locations, scoped
+        )
     return frozenset(visible)
 
 
@@ -1907,7 +1974,7 @@ async def list_project_files(
     scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
-    return await run_efs_unit(partial(_list_project_files, project_name=project_name, principal=principal), scope=scope)
+    return await _run_sharing_unit(partial(_list_project_files, project_name=project_name, principal=principal), scope=scope)
 
 
 def _list_project_files(
@@ -1944,8 +2011,8 @@ def _list_project_files(
         if scoped.scope.org_mode and is_artifact_housekeeping(parts):
             continue
         location = artifact_location(parts)
-        if location is not None and _owner_only_hidden_in_root(
-            base, location, scoped, hidden_by_root
+        if location is not None and _hidden_in_root(
+            project, location, scoped, hidden_by_root
         ):
             continue
         # Counted after the filters, not before: budgeting candidates let a
@@ -2011,7 +2078,7 @@ async def read_project_file(
     scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
-    result = await run_efs_unit(
+    result = await _run_sharing_unit(
         partial(_read_project_file, project_name=project_name, path=path, principal=principal), scope=scope
     )
     from cowork.services.content_safety import check_content
@@ -2029,7 +2096,7 @@ def _read_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
-    _require_readable_artifact_file(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped, project_name=project_name)
     _check_anton_before_reading(base, target)
     try:
         resolved_parts = target.relative_to(base.resolve()).parts
@@ -2345,7 +2412,7 @@ async def write_project_file(
     from cowork.services.content_safety import check_content
     _check_written_type(path, req.content or "")
     await check_content(req.content, purpose='input', scope=scope)
-    return await run_efs_unit(
+    return await _run_sharing_unit(
         partial(_write_project_file, project_name=project_name, path=path, req=req, principal=principal), scope=scope
     )
 
@@ -2823,7 +2890,7 @@ async def delete_project_file(
     scope: ScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
-    return await run_efs_unit(
+    return await _run_sharing_unit(
         partial(_delete_project_file, project_name=project_name, path=path, principal=principal), scope=scope
     )
 
@@ -3007,7 +3074,7 @@ async def preview_mount_file(
     scope: ScopeDep,
 ):
     listening = current_preview_listener() is not None
-    result = await run_efs_unit(partial(_preview_mount_file, req=req, need_file_only=listening), scope=scope)
+    result = await _run_sharing_unit(partial(_preview_mount_file, req=req, need_file_only=listening), scope=scope)
     file_only = result.pop("fileOnly", None)
     # Without a computed fileOnly (the listener appeared after the unit ran) no
     # link is issued, so a folder listing is never granted by default.
@@ -3047,7 +3114,7 @@ def _preview_mount_file(
     base = _project_dir(req.name, scoped)
     target = _safe_relpath(req.path, base)
     _require_workspace_access(target, base, scoped)
-    _require_readable_artifact_file(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped, project_name=req.name)
     _check_anton_before_reading(base, target)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
@@ -3056,7 +3123,10 @@ def _preview_mount_file(
             status_code=415, detail="Preview mount is only available for HTML files"
         )
     token = _register_preview_mount(
-        target, base, scoped.scope, visible_artifacts=_artifacts_visible_to_mount(target, base, scoped)
+        target,
+        base,
+        scoped.scope,
+        visible_artifacts=_artifacts_visible_to_mount(target, base, scoped, project_name=req.name),
     )
     result = {
         "token": token,
@@ -3141,7 +3211,7 @@ async def download_project_file(
     path: str,
     scope: ScopeDep,
 ):
-    return await run_efs_unit(partial(_download_project_file, project_name=project_name, path=path), scope=scope)
+    return await _run_sharing_unit(partial(_download_project_file, project_name=project_name, path=path), scope=scope)
 
 
 def _download_project_file(
@@ -3153,7 +3223,7 @@ def _download_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
-    _require_readable_artifact_file(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped, project_name=project_name)
     _check_anton_before_reading(base, target)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")

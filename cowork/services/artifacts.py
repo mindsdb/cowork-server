@@ -2305,9 +2305,9 @@ def list_candidates(sources: list[ProjectArtifacts], *, indexes: Iterable[int]) 
     return candidates
 
 
-def cards_for_candidates(candidates: Iterable[ListCandidate]) -> ListedCards:
+def cards_for_candidates(candidates: Iterable[ListCandidate], *, limit: int = LIST_CARDS) -> ListedCards:
     """The cards of `candidates`, newest first, then by root and name, capped
-    at LIST_CARDS: each folder opened without following a link, and one
+    at `limit`: each folder opened without following a link, and one
     that fails to open or builds no card skipped. Each candidate whose
     folder opened and built no card comes back in ListedCards.no_card,
     which says when that happens."""
@@ -2336,7 +2336,7 @@ def cards_for_candidates(candidates: Iterable[ListCandidate]) -> ListedCards:
             return opened_roots[source_idx]
 
         for candidate in ordered:
-            if len(cards) >= LIST_CARDS:
+            if len(cards) >= limit:
                 break
             _mtime, source_idx, child_name, source = candidate
             root = _root_for(source_idx, source)
