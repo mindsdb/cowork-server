@@ -273,6 +273,8 @@ def check_draft_hook(*, session_id: str, scope: SessionScope, fields: dict[str, 
     def deny(message: str) -> DraftPrHookCheck:
         return DraftPrHookCheck(refused=HookAnswer.of(PermissionDecision(behavior="deny", message=message)))
 
+    if scope.flow_agent == "sub_session":
+        return deny("wrong_agent")
     if scope.work_item_id is None or scope.flow_agent not in DRAFT_PR_AGENTS:
         return DraftPrHookCheck()
     try:

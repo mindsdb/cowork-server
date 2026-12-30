@@ -180,6 +180,9 @@ def _waits_for_nothing(*, session: Session, session_id: str | None, work_item_id
         return False
     if item.state in CLOSED_WORK_ITEM_STATES:
         return True
+    if agent.projection["flow_agent"] == "sub_session":
+        # It runs beside the work item's flow, so its question waits on the person whichever agent runs the flow.
+        return False
     current = current_flow_session(session=session, item=item, same_part_as=session_id)
     return current is not None and current != session_id
 

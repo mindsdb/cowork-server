@@ -169,13 +169,14 @@ def binds_project_mode(*, pick: GoPick) -> bool:
             and pick.engine_permission_mode is not None)
 
 
-def engine_task_mode(*, pick: GoPick, project_mode: PermissionMode | None) -> PermissionMode:
+def engine_task_mode(*, pick: GoPick, project_mode: PermissionMode | None, may_write: bool = True) -> PermissionMode:
     """The permission mode a Codex engine agent's task is made with, by ``engine_mode`` from its Code Project's mode
     at the launch, so a writer's Chat shows the mode its build takes: a pick from the Start box names no Project mode.
     A writer plans in it, held to reading by its task mode, and its plan's go sets the mode it builds in
     (``engine_build_mode``). With no ``project_mode``, the Project is gone, and making the task fails."""
     return engine_mode(
         flow_agent=pick.flow_agent, project_mode=project_mode or PermissionMode.supervised, ask_first=pick.ask_first,
+        may_write=may_write,
     )
 
 

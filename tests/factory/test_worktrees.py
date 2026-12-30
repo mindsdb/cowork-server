@@ -50,7 +50,7 @@ from cowork.factory.permission_contracts import AgentFolder
 from cowork.factory.repository_import import add_repositories, preview_repositories
 from cowork.factory.repository_import_contract import RepositoryImportSelection
 from cowork.factory.session_end import end_session
-from cowork.factory.work_item_contracts import RepositorySelection, WorkItemCreate
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, RepositorySelection, WorkItemCreate
 from cowork.factory.work_item_branch import branch_repositories
 from cowork.factory.work_items import WorkItemNotFound, create_work_item, get_work_item, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction
@@ -281,7 +281,7 @@ def api(factory_home, factory_work_item_project, add_work_item_project_resources
         client.close()
 
 
-@pytest.mark.parametrize("flow_agent", sorted(worktrees_module.NO_CODE_AGENTS - {"coordinator"}))
+@pytest.mark.parametrize("flow_agent", sorted(NO_CODE_AGENTS - {"coordinator"}))
 def test_an_agent_that_writes_no_code_gets_a_detached_worktree_at_the_base_branch_and_the_checkout_is_untouched(
     api, flow_agent,
 ):

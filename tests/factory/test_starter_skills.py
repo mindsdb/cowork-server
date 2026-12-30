@@ -29,7 +29,7 @@ STEPS = {
     "answer-question": ("Answer",),
     "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
 }
-AGENTS = (*STEPS, "coordinator")
+AGENTS = (*STEPS, "coordinator", "look-into")
 SHARED = {"findings-format", "cowork-review", "anton-git-pr", "work-item-format"}
 PICKS = {"recommended_harness", "recommended_model", "recommended_effort", "recommended_mode"}
 STEP_IDS = {
@@ -48,7 +48,7 @@ COORDINATOR_TOOLS = {
 #: after their provisional findings, and the agent skills that run no checks.
 CHECK_RUNNERS = ("start-work", "kickoff-ticket", "find-and-fix")
 REVIEWERS = ("review-own-pr", "pr-review")
-NO_CHECKS = ("answer-question", "coordinator")
+NO_CHECKS = ("answer-question", "coordinator", "look-into")
 READ_FACTS_FIRST = "before you run a repository's checks, read its facts with memory_read (scope repository)."
 READ_FACTS_AFTER_FINDINGS = ("after you list your provisional findings, and only then, read the repository's facts "
                              "with memory_read (scope repository)")
@@ -79,7 +79,7 @@ def in_order(text, *actions):
 
 def test_starter_catalog_is_complete_and_versioned():
     expected = set(KINDS) | set(AGENTS) | SHARED
-    assert len(expected) == 23
+    assert len(expected) == 24
     assert FACTORY_SKILL_SLUGS == expected
     assert expected <= BUILTIN_SKILL_SLUGS
     for slug in sorted(expected):

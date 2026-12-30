@@ -309,13 +309,14 @@
     "version": 25
   },
   "findings-format": {
-    "current": "a6054467d0cb16bb5692e680d48014c836e22069fe13f4caa382809a76c32ebe",
+    "current": "3c1d99f254cbae199ba4bcd9925f899b73d6ba7f4dcbb60dcac0edb982d546f7",
     "introduced": 25,
     "shipped": [
       "01b6b4ab0ec4535b3e7dbfcfb09a786d1607a76adf2d24cc1c626251ab35d910",
       "01e7a3227d23995408e74766bd37174e2b9c77e110f940ecaff7ebd4d8d25568",
       "278ca9e6aa8ade6a444cd7c4e4db90fc060c631588bec96c11ea96e201ca6a74",
       "3b11d4c025128f570b4676c3fa62c5bb23a007c71998720c277bf3e81a85551a",
+      "3c1d99f254cbae199ba4bcd9925f899b73d6ba7f4dcbb60dcac0edb982d546f7",
       "3d019394d47b5ac53bc82995d5be0d335345d9c8c07b536f1c4c9f7a74cfbbb9",
       "4381a2786baad0e358d76a64d44f51cca0cedc200bf9f5d545e234af8f540787",
       "5f4fcb87e6c3aff163426b62404823359f9b4a477c7ce461712bd874cd04546b",
@@ -330,6 +331,7 @@
       "c67273b26700fc53735ba39d0eed5dc35fa697b19895f9a959d6f32fc90dd0ce"
     ],
     "shipped_skills": [
+      "04fcc3ee24d8bdf7be8bce3bacc8d1ca73d2f551068fcd721372f4a3764da3b5",
       "17ec20531835879e64759d7e6364d2c99b8f7bf71b8c861f8ce31a0c8313828e",
       "985fff018038023b15848c0b54ff6d05578ad051199b9559203909117087156f",
       "a140dbb7acb3cca89f56c49026116f18fbe5ebdc122e8ff093b0b7c7c4f8e244",
@@ -469,6 +471,17 @@
       "f86d3ba05221146c73c690a1bc50e678f83c3ac522090d4233b7157ba16299bf",
       "fce40f8a4643a440b6245aaa95dbdfb44b9bad39c4dfb2c3df5ec0335a13bf75",
       "ff17624680b490c190c6387a8a93960c913d24bb4ee1dda581356c634107d394"
+    ],
+    "version": 25
+  },
+  "look-into": {
+    "current": "5092c68d9dc12f7e95aec44a3f94f5d71ce288a1dbeb20e41e229f07ee80b0a0",
+    "introduced": 25,
+    "shipped": [
+      "5092c68d9dc12f7e95aec44a3f94f5d71ce288a1dbeb20e41e229f07ee80b0a0"
+    ],
+    "shipped_skills": [
+      "1029ee1ca6f2af70277cb1f465d808d0d49d36764a6b381c6e63d06262ec255f"
     ],
     "version": 25
   },

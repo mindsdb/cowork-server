@@ -15,7 +15,7 @@ from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
 from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission
-from cowork.factory.work_item_contracts import FlowAgent, WorkItemMode, WorkItemRepository, WorkKind
+from cowork.factory.work_item_contracts import FlowAgent, SubSessionStart, WorkItemMode, WorkItemRepository, WorkKind
 from cowork.harnesses.memory.registry import StandardSlot
 
 Harness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
@@ -255,6 +255,14 @@ class Proposal(BaseModel):
     #: where the kind's row can't take them, so a later kind may take them again. The sidecar's own: the window reads
     #: ``own_picks``.
     own_effort: OwnEffort | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: What a sub-session's start fixed; None on every other agent's proposal.
+    sub_session: SubSessionStart | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _only_a_sub_session_has_a_parent(self) -> Self:
+        if (self.sub_session is not None) != (self.flow_agent == "sub_session"):
+            raise ValueError("a sub-session's proposal, and no other, names its parent")
+        return self
 
     @model_validator(mode="after")
     def _effort_fits_the_harness(self) -> Self:
