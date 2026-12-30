@@ -3,14 +3,25 @@
 Nothing here writes. ``library`` saves the page's versions, and the sign-off, the ticket card, ``work_item_get`` and
 the snapshot all find the signed version with ``signed_story_versions``."""
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from datetime import datetime
+from typing import NamedTuple
 
 from sqlalchemy import ColumnElement, and_, func, or_
 from sqlmodel import Session, col, select
 
-from cowork.factory.models import AskRow, FactoryWorkItemRow, PageVersionRow
+from cowork.factory.models import AskRow, FactoryWorkItemRow, PageBlobRow, PageVersionRow
 from cowork.factory.work_item_contracts import WorkItem
+
+
+class StoryVersion(NamedTuple):
+    """One version of a User story, and whose text it brought."""
+
+    markdown: str
+    #: Whether the user saved it, or an edit of the page's file made it, and no agent or Cowork.
+    by_user: bool
+    #: Whether it holds the plan the user signed off last.
+    signed: bool
 
 
 def plan_signed_off() -> ColumnElement[bool]:
@@ -88,3 +99,21 @@ def newest_edit_since(*, session: Session, page_id: str, at: datetime, signed: i
         PageVersionRow.page_id == page_id, PageVersionRow.created_at > at, PageVersionRow.version > (signed or 0),
         col(PageVersionRow.actor)["kind"].as_string().in_(("user", "external")),
     )).one()
+
+
+def versions_by_writer(*, session: Session, work_item_id: str, page_id: str) -> Iterator[StoryVersion]:
+    """The versions of the work item's User story that show who wrote which line, from the first. Of the user's
+    versions one after another only the last does, so a long run of their saves costs one read."""
+    signed = signed_story_version(session=session, work_item_id=work_item_id)
+    by_user = {version: actor["kind"] in ("user", "external") for version, actor in session.exec(
+        select(PageVersionRow.version, PageVersionRow.actor).where(PageVersionRow.page_id == page_id)
+    )}
+    counted = [version for version, users in by_user.items() if not users or not by_user.get(version + 1, False)]
+    for version, body in session.exec(
+        select(PageVersionRow.version, PageBlobRow.body).join(PageBlobRow, col(PageBlobRow.sha256) == PageVersionRow.sha256)
+        .where(PageVersionRow.page_id == page_id, col(PageVersionRow.version).in_(counted))
+        .order_by(col(PageVersionRow.version))
+    ):
+        yield StoryVersion(
+            markdown=body.decode("utf-8", errors="replace"), by_user=by_user[version], signed=version == signed,
+        )

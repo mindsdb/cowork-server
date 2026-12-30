@@ -1,11 +1,12 @@
 """What agents change in a work item's User story, as text alone: the body of ``## State``, each checkbox under
-``## Acceptance criteria``, and the text the coordinator adds before ``## State``.
+``## Acceptance criteria``, and the text the coordinator adds before ``## State``. The text the user typed under
+``## State`` stays there.
 
 Each function takes the page's Markdown and returns it with only that part changed, byte for byte. Who may call, the
 page and its versions belong to ``mcp_tools`` and ``library``."""
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from typing import NamedTuple
 
 from markdown_it import MarkdownIt
@@ -18,6 +19,7 @@ from cowork.factory.findings_section import (
 from cowork.factory.library_folder import front_matter_end
 from cowork.factory.source_text import strip_hidden_characters
 from cowork.factory.tray_message import tray_text
+from cowork.factory.user_story import StoryVersion
 
 STATE_HEADING = "## State"
 _STATE = "state"
@@ -28,6 +30,15 @@ _FOLD = re.compile(r" {0,3}(?:>>>|\+\+\+|<details\b)", re.IGNORECASE)
 _ANY_HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 _LIST_ITEM = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 _CHECKBOX = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[([ xX])\](?:[ \t]+(.*))?")
+
+#: A line that says nothing of its own: a code fence's or a comment's first or last line, a line of dashes, a table's
+#: line of dashes, or a bullet with no text.
+_NO_TEXT = re.compile(r"(?:[-*+_=~>|:\s]|\d{1,9}[.)]\s)*(?:(?:`{3,}|~{3,}).*|<!--)?")
+#: An HTML block that runs past blank lines, by how it starts, with the text that ends it.
+_HTML_ENDS = ((re.compile(r"<(pre|script|style|textarea)\b", re.IGNORECASE), r"</\1>"), (re.compile(r"<!--"), _COMMENT_CLOSE),
+              (re.compile(r"<\?"), "?>"), (re.compile(r"<!\[CDATA\["), "]]>"), (re.compile(r"<!"), ">"))
+#: The blocks that a line of text belongs to as a whole, each by its token's type and level.
+_WHOLE_BLOCKS = {("fence", 0), ("code_block", 0), ("html_block", 0), ("blockquote_open", 0), ("list_item_open", 1)}
 
 #: Reads the page's blocks alone, so each heading's words stay as written.
 _BLOCKS = MarkdownIt("commonmark").disable("inline")
@@ -143,15 +154,18 @@ def _open_block(text: str) -> Token | None:
     return None if last.type == "heading_close" else last
 
 
-def _with_blocks_closed(text: str, *, newline: str = "\n") -> str:
+def _with_blocks_closed(text: str, *, newline: str = "\n", every: bool = False) -> str:
     """``text`` with the code fence or the comment it leaves open closed by a line of its own: the fence's marker or
-    ``-->``. Text that leaves any other block open, such as ``<pre>``, is refused."""
+    ``-->``. Text that leaves any other block open, such as ``<pre>``, is refused, or closed too with ``every``."""
     block = _open_block(text)
     if block is None:
         return text
-    if block.type != "fence" and not _is_comment(block):
+    if block.type == "fence":
+        end = block.markup
+    elif every or _is_comment(block):
+        end = next(opened.expand(end) for opens, end in _HTML_ENDS if (opened := opens.match(block.content.lstrip())))
+    else:
         raise _hides_what_follows()
-    end = block.markup if block.type == "fence" else _COMMENT_CLOSE
     return text + ("" if text.endswith(("\n", "\r")) else newline) + end
 
 
@@ -194,13 +208,99 @@ def _state_text(*, state: str) -> str:
     return text
 
 
-def _with_state(*, markdown: str, state: str) -> str:
+def _state_section(*, lines: list[str], tokens: list[Token]) -> tuple[_Heading, int] | None:
+    return _section(lines=lines, tokens=tokens, label=_STATE, ends_at_fold=True)
+
+
+def _state_lines(markdown: str) -> set[str]:
+    """Each line of text the page's State section holds, without the white space around it."""
+    lines = page_lines(markdown)
+    found = _state_section(lines=lines, tokens=_page_blocks(lines))
+    if found is None:
+        return set()
+    heading, end = found
+    return {text for line in lines[heading.after:end] if not _NO_TEXT.fullmatch(text := line.strip())}
+
+
+def users_state_lines(versions: Iterable[StoryVersion]) -> frozenset[str]:
+    """The lines under ``## State`` that the user typed, as the newest of ``versions`` holds them. ``versions`` run from
+    the page's first.
+
+    A line belongs to whoever wrote it first: in a version of the user's, each line no agent wrote before is theirs, and in
+    any other, each line that isn't already the user's is the agents'. The signed plan's State is the agents' whole, as
+    Plan wrote it. So the user's change of an agent's line is theirs, and an agent's line they restore is not."""
+    users: set[str] = set()
+    agents: set[str] = set()
+    for version in versions:
+        lines = _state_lines(version.markdown)
+        if version.signed:
+            users = set()
+        elif version.by_user:
+            users = lines - agents
+        else:
+            users &= lines
+        agents |= lines - users
+    return frozenset(users)
+
+
+def _parts(*, tokens: list[Token], start: int, end: int) -> Iterator[slice]:
+    """The lines from ``start`` up to ``end`` in the parts that stay whole: each code block, HTML block, list item and
+    quote, and else each line."""
+    ends = {token.map[0]: token.map[1] for token in tokens
+            if token.map is not None and (token.type, token.level) in _WHOLE_BLOCKS}
+    while start < end:
+        after = min(max(ends.get(start, 0), start + 1), end)
+        yield slice(start, after)
+        start = after
+
+
+def _at_the_margin(block: list[str]) -> list[str]:
+    """``block`` without the up to three spaces before its first line, which Markdown ignores and which would put it
+    inside a list item above it."""
+    indent = len(block[0]) - len(block[0].lstrip(" "))
+    return block if indent > 3 else [re.sub(rf"^ {{0,{indent}}}", "", line) for line in block]
+
+
+def kept_user_text(*, markdown: str, state: str | None, user_lines: Collection[str]) -> str | None:
+    """The user's text under ``## State`` that an update to ``state`` keeps below it (``with_update``), or None when it
+    keeps none. ``user_lines`` holds each line they typed there (``users_state_lines``).
+
+    A line in a code block, an HTML block, a list item or a quote brings that whole block, and a line that ``state``
+    holds too stays there alone."""
+    lines = page_lines(markdown)
+    tokens = _page_blocks(lines)
+    found = _state_section(lines=lines, tokens=tokens)
+    if found is None:
+        return None
+    heading, end = found
+    wanted = set(user_lines)
+    if state is not None:
+        wanted -= {line.strip() for line in _state_text(state=state).split("\n")}
+    kept: list[str] = []
+    last = 0
+    for part in _parts(tokens=tokens, start=heading.after, end=end):
+        block = lines[part]
+        while block and not block[-1].strip():
+            block.pop()
+        if not any(line.strip() in wanted for line in block):
+            continue
+        if kept:
+            between = lines[last:part.start]
+            # A table's line of dashes stays between the lines it parts.
+            kept += between if all(line.strip() and _NO_TEXT.fullmatch(line.strip()) for line in between) else [""]
+        kept += _at_the_margin(block)
+        last = part.start + len(block)
+    return _with_blocks_closed("\n".join(kept), every=True) if kept else None
+
+
+def _with_state(*, markdown: str, state: str, user_lines: Collection[str]) -> str:
     newline = _newline(markdown)
-    text = _state_text(state=state).replace("\n", newline)
+    kept = kept_user_text(markdown=markdown, state=state, user_lines=user_lines)
+    text = "\n\n".join([_state_text(state=state), *([kept] if kept else [])]).replace("\n", newline)
     parts = _LINE_BREAK.split(markdown)
     lines = parts[::2]
     tokens = _page_blocks(lines)
-    found = _section(lines=lines, tokens=tokens, label=_STATE, ends_at_fold=True)
+    found = _state_section(lines=lines, tokens=tokens)
     if found is None:
         start = 2 * front_matter_end(lines=lines)
         body = "".join(parts[:start]) + _with_blocks_closed("".join(parts[start:]), newline=newline)
@@ -300,12 +400,15 @@ def _with_checks(*, markdown: str, checks: Sequence[AcceptanceCheck]) -> str:
     return "".join(parts)
 
 
-def with_update(*, markdown: str, state: str | None, checks: Sequence[AcceptanceCheck]) -> str:
+def with_update(
+    *, markdown: str, state: str | None, checks: Sequence[AcceptanceCheck], user_lines: Collection[str] = (),
+) -> str:
     """``markdown`` with ``state`` as the body of ``## State`` and each of ``checks`` set, or ``StoryUpdateRefused``
-    with nothing changed. A page with no State section gets one at its end."""
+    with nothing changed. A page with no State section gets one at its end. The text the user typed under ``## State``,
+    whose lines are ``user_lines``, stays one blank line below ``state`` (``kept_user_text``)."""
     if checks:
         markdown = _with_checks(markdown=markdown, checks=checks)
-    return markdown if state is None else _with_state(markdown=markdown, state=state)
+    return markdown if state is None else _with_state(markdown=markdown, state=state, user_lines=user_lines)
 
 
 def with_text_before_state(*, markdown: str, text: str) -> str:

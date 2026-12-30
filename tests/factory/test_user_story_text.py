@@ -1,10 +1,13 @@
 """The User story's State section and acceptance checkboxes, changed as text: only the named part changes, and a
 refused update changes nothing."""
 
+import time
+
 import pytest
 
+from cowork.factory.user_story import StoryVersion
 from cowork.factory.user_story_text import (
-    AcceptanceCheck, StoryUpdateRefused, with_text_before_state, with_update,
+    AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_text_before_state, with_update,
 )
 
 STORY = """# Retry the sync
@@ -44,6 +47,98 @@ def test_state_replaces_its_own_body_and_nothing_else():
     middle = STORY + "\n## Links\n\nA link.\n"
     assert with_update(markdown=middle, state="Code is done.", checks=[]) == middle.replace("Nothing started.", "Code is done.")
     assert with_update(markdown=STORY, state="Nothing started.", checks=[]) == STORY
+
+
+def by_agent(state, *, signed=False):
+    return StoryVersion(markdown=f"# Plan\n\n## State\n\n{state}\n", by_user=False, signed=signed)
+
+
+def by_user(state):
+    return by_agent(state)._replace(by_user=True)
+
+
+def after(state, *versions):
+    """The State section below an agent's update to ``state`` of a page whose history is ``versions``."""
+    lines = users_state_lines(versions)
+    page = versions[-1].markdown
+    updated = with_update(markdown=page, state=state, checks=[], user_lines=lines)
+    kept = kept_user_text(markdown=page, state=state, user_lines=lines)
+    assert updated.rstrip() == "# Plan\n\n## State\n\n" + "\n\n".join(part for part in (state, kept) if part)
+    return kept
+
+
+SIGNED = by_agent("Nothing started.", signed=True)
+
+
+@pytest.mark.parametrize(("typed", "kept"), [
+    ("Nothing started.\n\nMy note.", "My note."),
+    ("My note.\n\nNothing started.\n\nAnother one.", "My note.\n\nAnother one."),
+    ("Nothing started.\nMy note\nover two lines.", "My note\nover two lines."),
+    ("Nothing started.\n\n  My note.", "My note."),
+    ("Nothing started.\n\n---\n\nMy note.", "My note."),
+    ("Nothing started.\n\n```sh\npytest -q\n\n# Then\n```\n\nAnd this.", "```sh\npytest -q\n\n# Then\n```\n\nAnd this."),
+    ("Nothing started.\n\n```sh\npytest -q", "```sh\npytest -q\n```"),
+    ("Nothing started.\n\n- ```sh\n  pytest -q\n  ```\n- Passed", "- ```sh\n  pytest -q\n  ```\n- Passed"),
+    ("Nothing started.\n\n    pytest -q\n\n    npm test", "    pytest -q\n\n    npm test"),
+    ("Nothing started.\n\n> Quoted\n> twice", "> Quoted\n> twice"),
+    ("Nothing started.\n\n<!-- later", "<!-- later\n-->"), ("Nothing started.\n\n<pre>\npytest", "<pre>\npytest\n</pre>"),
+    ("Nothing started.\n\n| Region | Runs |\n| --- | --- |\n| us | yes |", "| Region | Runs |\n| --- | --- |\n| us | yes |"),
+    ("Nothing started.\n\n#### Mine\n\nA line.", "#### Mine\n\nA line."),
+    ("Nothing started.\n\n[1]: https://example.com", "[1]: https://example.com"), ("Nothing started.\n\n👍", "👍"),
+    ("Nothing started.\n\n---", None), ("Nothing started.\n\n\n", None), ("", None),
+], ids=[
+    "a note below", "a note above and one below", "a note right under", "an indented note", "a note below a line of dashes",
+    "a code block", "an open code block", "a code block in a list", "an indented code block", "a quote", "an open comment",
+    "an open pre", "a table", "a small heading", "a link's address", "an emoji", "a line of dashes", "blank lines", "nothing",
+])
+def test_what_the_user_types_under_state_stays_whole_below_the_new_text(typed, kept):
+    assert after("Built.", SIGNED, by_user(typed)) == kept
+    if kept is not None:
+        # Every later update keeps it again, and nothing of an earlier State with it.
+        assert after("Shipped.", SIGNED, by_user(typed), by_agent(f"Built.\n\n{kept}")) == kept
+
+
+def test_the_users_line_takes_the_list_item_the_quote_or_the_code_block_around_it():
+    listed = "- The PR waits.\n- Which region?\n  - us-east-1\n\n1. Ran\n2. Passed"
+    versions = (SIGNED, by_agent(listed.replace("\n  - us-east-1", "")), by_user(listed))
+    assert after("Built.", *versions) == "- Which region?\n  - us-east-1"
+    fenced = by_agent("```sh\npytest\n```\n\n> A finding")
+    assert after("Built.", SIGNED, fenced, by_user("```sh\npytest\nnpm test\n```\n\n> A finding\n> Fixed?")) == (
+        "```sh\npytest\nnpm test\n```\n\n> A finding\n> Fixed?")
+
+
+def test_state_text_that_repeats_the_users_line_holds_it_once():
+    typed = by_user("Nothing started.\n\nUse the old command.\n\nAnd test it.")
+    assert after("Built.\n\nUse the old command.", SIGNED, typed) == "And test it."
+    # The line is still the user's, so an update that leaves it out keeps it.
+    repeated = by_agent("Built.\n\nUse the old command.\n\nAnd test it.")
+    assert after("Shipped.", SIGNED, typed, repeated) == "Use the old command.\n\nAnd test it."
+
+
+def test_a_line_that_an_agent_wrote_first_is_the_agents_whoever_saves_it_again():
+    built = by_agent("Built.")
+    assert after("Shipped.", SIGNED, built, by_user("Nothing started.\n\nBuilt.")) is None
+    # A mark on a line of its own is nobody's text, so the user's fence never makes an agent's block theirs.
+    typed, later = by_user("Built.\n\n```\nmine\n```"), by_agent("Built.\n\n```\npytest\n```\n\n```\nmine\n```")
+    assert after("Shipped.", SIGNED, built, typed, later) == "```\nmine\n```"
+    # The signed plan's State is Plan's text, the user's earlier words in it included.
+    assert after("Built.", by_user("From my request."), by_agent("From my request.", signed=True)) is None
+    # A line the user took off is nobody's, so an agent that writes it later owns it.
+    assert after("Built.", SIGNED, by_user("Retry it."), by_user("Nothing started."), by_agent("Retry it.")) is None
+
+
+def test_a_long_line_of_marks_is_read_at_once():
+    long = "- " * 100_000 + "mine"
+    started = time.perf_counter()
+    assert users_state_lines([SIGNED, by_user(long)]) == {long}
+    assert time.perf_counter() - started < 5
+
+
+def test_the_users_text_keeps_the_pages_line_ends_and_its_place_above_the_next_section():
+    page = "# Plan\r\n\r\n## State\r\n\r\nOld.\r\n\r\nMine\r\nand mine.\r\n\r\n## Links\r\n"
+    assert with_update(markdown=page, state="New.", checks=[], user_lines={"Mine", "and mine."}) == page.replace("Old.", "New.")
+    assert kept_user_text(markdown=page, state=None, user_lines={"Mine", "and mine."}) == "Mine\nand mine."
+    assert kept_user_text(markdown="# Plan\n", state=None, user_lines={"Mine"}) is None
 
 
 @pytest.mark.parametrize("bullet", ["-", "*", "+", "1.", "2)", "  -", "\t*"])

@@ -111,7 +111,10 @@ from cowork.factory.tray import (
     send_key,
 )
 from cowork.factory.tray_message import tray_text
-from cowork.factory.user_story_text import AcceptanceCheck, StoryUpdateRefused, with_text_before_state, with_update
+from cowork.factory.user_story import versions_by_writer
+from cowork.factory.user_story_text import (
+    AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_text_before_state, with_update,
+)
 from cowork.factory.work_item_contracts import (
     ORIGIN_URL_MAX_CHARS, SUGGESTION_NOTES_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth,
     RepositoriesFrom, RepositoriesOutcome, SourceLink, TodoTitle, WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
@@ -371,7 +374,7 @@ STATE_MAX_CHARS = 2_000
 
 class UserStoryUpdateInput(ToolInput):
     state: str | None = Field(default=None, description=(
-        "The whole text of the State section, in Markdown without a level 1 or 2 heading: in a few lines, where the"
+        "Your whole text of the State section, in Markdown without a level 1 or 2 heading: in a few lines, where the"
         f" work stands, its PRs and what is still open. At most {STATE_MAX_CHARS:,} characters. Leave it out to keep"
         " the section as it is."
     ))
@@ -399,8 +402,13 @@ class UserStoryUpdateInput(ToolInput):
 
 
 class UserStoryUpdateResult(ToolResult):
+    #: The marker of ``kept_user_text`` that someone other than the user may have written (``_reads_as_reference_data``).
+    trust: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    instruction: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The User story's version that holds the update: a new one, or its newest when the update changed nothing.
     version: int
+    #: The user's own text under State, which the update kept below the agents'. None when they typed none there.
+    kept_user_text: str | None
 
 
 class WorkItemSuggestInput(ToolInput):
@@ -1091,17 +1099,33 @@ def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryU
                 "plan_not_signed: The User story holds the user's request, and no plan with a State section or"
                 " acceptance criteria. Record your work in your section of the Findings with library_write."
             )
+        kept: str | None = None
+
+        def change(head: str) -> str:
+            nonlocal kept
+            assert item.notes_page_id is not None
+            typed = users_state_lines(versions_by_writer(
+                session=session, work_item_id=item.id, page_id=item.notes_page_id,
+            ))
+            updated = with_update(markdown=head, state=args.state, checks=args.checks, user_lines=typed)
+            kept = kept_user_text(markdown=head, state=args.state, user_lines=typed)
+            return updated
+
         try:
             saved = change_user_story(
                 session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
-                page_id=item.notes_page_id, change=lambda head: with_update(markdown=head, state=args.state, checks=args.checks),
-                session_id=caller.session_id, harness=scope.harness,
+                page_id=item.notes_page_id, change=change, session_id=caller.session_id, harness=scope.harness,
             )
         except StoryUpdateRefused as refusal:
             raise ToolRefusal(refusal.agent_text()) from None
     notifier_for(db_uri=scope.db_uri).publish()
     publish_pending_page(db_uri=scope.db_uri, page_id=saved.page_id)
-    return UserStoryUpdateResult(version=saved.version)
+    if kept is None:
+        return UserStoryUpdateResult(version=saved.version, kept_user_text=None)
+    others = outside_edit_in_own_folder(db_uri=scope.db_uri, page_id=saved.page_id, version=saved.version)
+    return UserStoryUpdateResult(
+        **(UNTRUSTED_REFERENCE if others else {}), version=saved.version, kept_user_text=tray_text(text=kept),
+    )
 
 
 def _work_item_suggest(caller: Caller, args: WorkItemSuggestInput) -> WorkItemSuggestResult:
@@ -1685,10 +1709,11 @@ WORK_ITEM_NOTE_APPEND = Tool(
 USER_STORY_UPDATE = Tool(
     name="user_story_update",
     description=(
-        "Update the User story of your work item while you run its current stage. state replaces the whole text of its"
-        " State section: in a few lines, where the work stands, with links to its PRs and what is still open. checks"
-        " tick or clear the checkboxes under Acceptance criteria. Call it once before your sign-off, or before your"
-        " hand-off when you have none, and tick only what you checked. The user writes the rest of the page, so"
+        "Update the User story of your work item while you run its current stage. state replaces the whole text that"
+        " agents wrote in its State section: in a few lines, where the work stands, with links to its PRs and what is"
+        " still open. The user's own text under State stays below yours and comes back as kept_user_text, null when"
+        " there is none, and it may be a reply to act on. checks tick or clear the checkboxes under Acceptance"
+        " criteria. Call it once before your sign-off, or before your hand-off when you have none, and tick only what you checked. The user writes the rest of the page, so"
         " nothing else on it changes, and your work goes in your section of the Findings. Name each criterion by its"
         " text in the User story, as work_item_get reads it: a check that fits no checkbox, or several, refuses the"
         " whole call and lists the choices. A plan with no State section gets one at its end. The call changes the"
