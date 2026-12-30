@@ -714,8 +714,9 @@ def test_the_owner_still_reads_and_deletes_a_file_in_another_spelling_of_their_w
     client, org, spelling  # noqa: F811
 ):
     """Only the PUT is refused there, since only a write can make such a
-    folder: the owner still lists, reads and deletes what one already holds,
-    and a co-member still gets the 404 a workspace of another member gets."""
+    folder: the owner still reads and deletes what one already holds, and a
+    co-member still gets the 404 a workspace of another member gets. Neither
+    sees it in the project listing, which leaves every workspace out."""
     path = _project(client, org)
     conversation_id = _conversation(org, path, ALICE)
     rel = f"conversations/{spelling(str(conversation_id))}/notes.txt"
@@ -728,7 +729,7 @@ def test_the_owner_still_reads_and_deletes_a_file_in_another_spelling_of_their_w
         assert response.status_code == 200, response.text
         return [file["path"] for file in response.json()["files"]]
 
-    assert rel in listed(ALICE)
+    assert rel not in listed(ALICE)
     assert rel not in listed(BOB)
     read = client.get(f"{files_url}/{rel}", headers=_headers(org, ALICE))
     assert (read.status_code, read.json()["content"]) == (200, "kept")
