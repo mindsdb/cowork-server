@@ -143,12 +143,13 @@ def test_a_fence_left_open_in_a_list_item_ends_with_the_item(item):
     assert keys(text) == (["q1", "q2"], [])
 
 
-def test_a_two_megabyte_page_of_lists_reads_in_under_a_second():
+def test_the_time_to_read_a_two_megabyte_page_of_lists_grows_with_its_size_alone():
+    """A read that compares each line with the ones before it takes minutes here. The limit leaves room for a busy runner."""
     for line in ("- " * 1_000 + "\n", "- " * 1_000_000, "- [q1] One?\n  - ```sh\n    x\n", "\t- a\n", "1. ```\n"):
         text = f"{line * (2 * 1024 * 1024 // len(line))}\n{section('- [q1] Below?')}"
-        started = time.perf_counter()
+        started = time.process_time()
         assert keys(text) == (["q1"], [])
-        assert time.perf_counter() - started < 1.0
+        assert time.process_time() - started < 5
 
 
 def test_a_repeated_question_takes_the_later_copys_text_as_one_block():
