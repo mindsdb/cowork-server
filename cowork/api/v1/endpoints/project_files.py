@@ -200,7 +200,7 @@ class _PreviewMount:
     workspaces_private: bool
     expires_at: float
     # In org mode one project's artifacts tree holds every member's artifacts,
-    # some kept "Only me", so a mount reaches only the artifact folder its file
+    # some hidden from others, so a mount reaches only the artifact folder its file
     # was minted in and those the minter could see at the mint. A folder made
     # after the mint stays out of reach until the page is mounted again.
     artifact_folder: ArtifactLocation | None = None
@@ -733,6 +733,24 @@ def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
     return candidate
 
 
+def _in_conversation_workspace(rel_posix: str) -> bool:
+    """Whether a project path sits in a `conversations/<id>/` workspace: a
+    conversation's uploads, its scratch output and the staged folders it kept.
+    Those are the conversation's files, not the project's, so the project files
+    listing leaves them out. A `conversations/` folder whose child is not a
+    conversation id is the user's own and stays listed."""
+    seg = _workspace_segment(rel_posix)
+    # Something below the id: a file named like an id directly in
+    # `conversations/` is not a workspace.
+    if seg is None or len(rel_posix.split("/", 2)) < 3:
+        return False
+    try:
+        UUID(seg)
+    except ValueError:
+        return False
+    return True
+
+
 def _conversation_workspace_ok(
     rel_posix: str, scoped: ScopedSession, cache: dict | None = None
 ) -> bool:
@@ -784,7 +802,7 @@ def _require_artifact_not_hidden_for_mutation(
     project_name: str, path: _ValidatedProjectPath, scoped: ScopedSession
 ) -> None:
     """403 "Artifact owner is unknown", as for a missing artifact folder, when
-    a PUT or DELETE targets an artifact another member kept "Only me", so the
+    a PUT or DELETE targets an artifact hidden from the caller, so the
     generic routes don't confirm that it exists. Runs before
     _require_artifact_owner_for_mutation, which then decides everything else.
     Conversation roots are their creator's alone already
@@ -802,8 +820,8 @@ def _require_artifact_not_hidden_for_mutation(
 def _owner_only_hidden_folders(
     base: Path, locations: set[ArtifactLocation], scoped: ScopedSession
 ) -> set[ArtifactLocation]:
-    """Which of ``locations`` hold an artifact its owner kept to themselves
-    ("Only me") from this caller, as the artifact list hides it. A folder
+    """Which of ``locations`` hold an artifact its owner kept from this caller
+    ("Only me" or behind a password), as the artifact list hides it. A folder
     whose id could not be read counts as hidden. Org mode only."""
     if not scoped.scope.org_mode or not locations:
         return set()
@@ -865,7 +883,7 @@ def _artifact_location_of(target: Path, base: Path) -> ArtifactLocation | None:
 def _require_readable_artifact_file(target: Path, base: Path, scoped: ScopedSession) -> None:
     """In org mode, 404, as for a missing file, when ``target`` is an
     artifact's housekeeping file, for its owner too, or belongs to an artifact
-    another member kept to themselves."""
+    another member hides from the caller."""
     if not scoped.scope.org_mode:
         return
     location = _artifact_location_of(target, base)
@@ -882,7 +900,7 @@ def _artifacts_visible_to_mount(
 ) -> frozenset[ArtifactLocation]:
     """The artifact folders a preview mount of ``target`` contains whole, in
     the project's artifacts root or the mounted file's own workspace root,
-    less those kept "Only me" from the caller. Org mode only. A mount inside
+    less those hidden from the caller. Org mode only. A mount inside
     one artifact folder contains no root, so it costs no scan."""
     if not scoped.scope.org_mode:
         return frozenset()
@@ -1766,9 +1784,22 @@ def _list_project_files(
     budget = folder_listing.WalkBudget()
     truncated = False
     hidden_by_root: dict[tuple[str, ...], set[str]] = {}
-    for p in folder_listing.iter_folder_files(base, budget):
+    # Conversation workspaces are pruned from the walk, not filtered after it:
+    # a cloud conversation's workspace is its pod's whole working directory,
+    # which can spend the entry budget and mark the listing truncated.
+    def skip_dir(directory: Path) -> bool:
+        try:
+            rel = directory.relative_to(base).as_posix()
+        except ValueError:
+            return False
+        return _in_conversation_workspace(rel + "/")
+
+    for p in folder_listing.iter_folder_files(base, budget, skip_dir=skip_dir):
         meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
+            continue
+        # A file that resolves into a workspace through a link is left out too.
+        if _in_conversation_workspace(meta["path"]):
             continue
         parts = tuple(meta["path"].split("/"))
         if scoped.scope.org_mode and is_artifact_housekeeping(parts):
@@ -1780,7 +1811,7 @@ def _list_project_files(
             continue
         # Counted after the filters, not before: budgeting candidates let a
         # subtree the caller cannot see (another member's conversation
-        # workspace, an artifact kept "Only me") spend the whole listing on
+        # workspace, a hidden artifact) spend the whole listing on
         # rows that are then dropped.
         if len(files) >= folder_listing.MAX_LISTED_FILES:
             truncated = True

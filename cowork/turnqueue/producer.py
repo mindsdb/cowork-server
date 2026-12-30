@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 from redis.exceptions import RedisError
 
-from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, surface
+from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, supported_kwargs, surface
 from cowork.handlers.turn_errors import (
     BALANCE_USE_CODES,
     BUDGET_EXCEEDED_CODE,
@@ -1397,15 +1397,16 @@ def step_stream_events(data: dict) -> list:
     if step == "compacted":
         return [StreamContextCompacted(message=data.get("message") or "")]
     if step == "browser":
-        # The agent opened the person's browser session. Its id only: any
-        # other field the line carries, a viewer link included, is dropped,
-        # so nothing that opens the browser is ever stored with the turn.
+        # The agent opened the person's browser session. Its id and the show
+        # flag only: any other field the line carries, a viewer link included,
+        # is dropped, so nothing that opens the browser is ever stored with the turn.
         from cowork.services.browser_contract import SESSION_ID
 
         session_id = data.get("session_id")
         if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
             return []
-        return [StreamBrowserSession(session_id=session_id)]
+        show = supported_kwargs(StreamBrowserSession, show=True) if data.get("show") is True else {}
+        return [StreamBrowserSession(session_id=session_id, **show)]
     if step == "round_end":
         # Only stop_reason and tool_calls truthiness drive the formatter's
         # round-break decision; a placeholder call carries the truthiness.
@@ -1449,6 +1450,13 @@ def step_stream_events(data: dict) -> list:
             values=tuple(v for v in data.get("values") or [] if isinstance(v, str)),
             text=str(data.get("text") or ""),
         ))]
+    if step == "web_sources":
+        # What one of the agent's searches found (ENG-6076); a line with no
+        # usable source is dropped.
+        from cowork.harnesses.anton_harness.web_sources import step_from_wire
+
+        found = step_from_wire(data)
+        return [found] if found is not None else []
     if step == "served_models":
         from cowork.harnesses.anton_harness.served_models import ServedModels, calls_from_wire
 
@@ -1508,6 +1516,48 @@ def _offered_effort(model: str, effort: str | None, *, org_id: str | None,
         return effort
     logger.warning("dropping the selected reasoning effort: model %s does not offer it", model)
     return None
+
+
+#: Reasoning efforts from least to most, for picking a model's lowest.
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+#: The least effort a fast call takes when its model offers it. "none" turns
+#: reasoning off altogether on the families that offer it (GPT-5.x), and
+#: "minimal" there loses instruction-following a grounded answer relies on
+#: (citing only the numbered sources, delegating when they don't answer);
+#: "low" keeps that and still starts in about a second.
+_FAST_EFFORT_FLOOR = "low"
+
+
+def lowest_offered_effort(model: str, user_settings, *, org_id: str | None, user_id: str | None,
+                          current: str | None) -> str | None:
+    """The least reasoning effort ``model`` advertises on MindsHub, but not
+    below ``_FAST_EFFORT_FLOOR`` when it offers that or more, for a call
+    that must start fast (the grounded direct answer): None for a router
+    (``auto``) or a model that takes no effort, and ``current`` when the
+    listing doesn't know the model, as ``_offered_effort`` keeps a pick it
+    can't check. The listing is the org member's with ``org_id`` and
+    ``user_id``, else the desktop's (``router_model_ids`` reads the same)."""
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str
+    from cowork.services.providers import cached_minds_models
+
+    if model in router_model_ids(user_settings, org_id=org_id, user_id=user_id):
+        return None
+    if org_id and user_id:
+        listing = cached_org_model_catalog(org_id=org_id, user_id=user_id)
+    else:
+        key = inference_api_key_str(user_settings, Provider.MINDS_CLOUD)
+        listing = cached_minds_models(user_settings.minds_url, api_key=key) if key else None
+    offered = advertised_levels(model, listing)
+    if offered is None:
+        return current
+    if not offered:
+        return None
+    known = [level for level in offered if level in _EFFORT_ORDER]
+    if not known:
+        return offered[0]
+    floor = _EFFORT_ORDER.index(_FAST_EFFORT_FLOOR)
+    above = [level for level in known if _EFFORT_ORDER.index(level) >= floor]
+    return min(above or known, key=_EFFORT_ORDER.index)
 
 
 #: A scope that takes longer than this is logged: every web turn waits on it.

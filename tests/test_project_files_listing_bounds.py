@@ -165,6 +165,24 @@ def test_an_unreadable_directory_is_skipped_not_fatal(tmp_path):
     assert "ok.txt" in found
 
 
+def test_a_skipped_directory_is_neither_descended_nor_budgeted(tmp_path, monkeypatch):
+    monkeypatch.setattr(listing, "MAX_EXAMINED_ENTRIES", 10)
+    (tmp_path / "a.txt").write_text("x")
+    big = tmp_path / "big"
+    big.mkdir()
+    for i in range(40):
+        (big / f"f{i:03d}.txt").write_text("x")
+
+    budget = WalkBudget()
+    found = [
+        p.relative_to(tmp_path).as_posix()
+        for p in iter_folder_files(tmp_path, budget, skip_dir=lambda d: d.name == "big")
+    ]
+
+    assert found == ["a.txt"]
+    assert budget.exhausted is False
+
+
 # -- the endpoint ------------------------------------------------------------
 
 
@@ -295,3 +313,79 @@ def test_an_entry_whose_parent_closes_after_resolve_still_lists(tmp_path, monkey
 
     assert row is not None
     assert (row["path"], row["is_dir"]) == ("sub/x", False)
+
+
+# -- conversation workspaces ---------------------------------------------------
+
+#: Made-up conversation ids.
+CONV_A = "0f0e0d0c-0b0a-4909-8807-060504030201"
+CONV_B = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+CONV_FILE = "12345678-1234-4234-8234-123456789abc"
+
+
+def test_conversation_workspaces_are_not_project_files(engine, projects_root):
+    """`conversations/<id>/` holds a conversation's uploads, its scratch output
+    and the staged folders it kept. They are that conversation's files, so the
+    project's "Project files" list leaves them out, while a user's own folder
+    that happens to be called `conversations` stays listed."""
+    svc = ProjectService(ScopedSession(Session(engine), LOCAL_SCOPE))
+    project = svc.create_project("notes")
+    base = Path(project.path)
+    (base / "report.md").write_text("x")
+    for conv in (CONV_A, CONV_B):
+        (base / "conversations" / conv / "attachments" / "f").mkdir(parents=True)
+        (base / "conversations" / conv / "attachments" / "f" / "upload.pdf").write_text("x")
+        (base / "conversations" / conv / "out.csv").write_text("x")
+    (base / "Conversations" / CONV_A).mkdir(parents=True, exist_ok=True)
+    (base / "Conversations" / CONV_A / "cased.txt").write_text("x")
+    (base / "conversations" / "meeting-notes").mkdir()
+    (base / "conversations" / "meeting-notes" / "monday.md").write_text("x")
+    (base / "conversations" / "summary.md").write_text("x")
+    # A file named like an id directly in `conversations/` is no workspace.
+    (base / "conversations" / CONV_FILE).write_text("x")
+
+    paths = {f["path"] for f in _list_files(engine, project.name)["files"]}
+
+    assert not [p for p in paths if p.casefold().startswith(f"conversations/{CONV_A}/")]
+    assert not [p for p in paths if p.startswith(f"conversations/{CONV_B}/")]
+    assert {
+        "report.md",
+        "conversations/meeting-notes/monday.md",
+        "conversations/summary.md",
+        f"conversations/{CONV_FILE}",
+    } <= paths
+
+
+def test_a_large_workspace_does_not_truncate_the_listing(engine, projects_root, monkeypatch):
+    """A cloud conversation's workspace is its pod's working directory, so it
+    can hold far more entries than the project. It must not spend the walk
+    and leave the list saying it could not show every file."""
+    monkeypatch.setattr(listing, "MAX_EXAMINED_ENTRIES", 20)
+    svc = ProjectService(ScopedSession(Session(engine), LOCAL_SCOPE))
+    project = svc.create_project("notes")
+    base = Path(project.path)
+    workspace = base / "conversations" / CONV_A
+    workspace.mkdir(parents=True)
+    for i in range(60):
+        (workspace / f"scratch{i:03d}.txt").write_text("x")
+    (base / "docs").mkdir()
+    (base / "docs" / "plan.md").write_text("x")
+
+    response = _list_files(engine, project.name)
+
+    assert "truncated" not in response
+    assert "docs/plan.md" in {f["path"] for f in response["files"]}
+
+
+def test_a_link_into_a_workspace_is_not_listed(engine, projects_root):
+    svc = ProjectService(ScopedSession(Session(engine), LOCAL_SCOPE))
+    project = svc.create_project("notes")
+    base = Path(project.path)
+    workspace = base / "conversations" / CONV_A
+    workspace.mkdir(parents=True)
+    (workspace / "draft.txt").write_text("x")
+    (base / "link.txt").symlink_to(workspace / "draft.txt")
+
+    paths = {f["path"] for f in _list_files(engine, project.name)["files"]}
+
+    assert not [p for p in paths if p.startswith("conversations/")]

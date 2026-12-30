@@ -714,6 +714,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/settings/validate", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-providers", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-decision-model", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/settings/test-web-search", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/validate-provider", ("POST",)): CHANGES_NOTHING,
     # Skills: sharing needs a signed-in person. The rest ask for the proof.
     ("/api/v1/skills/{skill_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,

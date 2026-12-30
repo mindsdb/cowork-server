@@ -223,6 +223,79 @@ def project_holds_files(project_path: str | Path) -> bool:
     return False
 
 
+def project_file_names(project_path: str | Path, *, limit: int = 30) -> list[str]:
+    """Up to ``limit`` names of what the user or the agent put in a project
+    folder, as paths relative to it: its files first, then those one folder
+    down, skipping hidden entries (``.anton``), the server's own folders and
+    OS files. A missing folder holds none. In the order the folder lists them,
+    and it stops at ``limit``: every routed turn in the project reads it
+    (`response_routing.context_note`), so a large folder costs no more."""
+    from cowork.services.artifact_roots import SERVER_PROJECT_FOLDERS
+
+    def kept(entry: os.DirEntry) -> bool:
+        name = entry.name.casefold()
+        return not (name.startswith(".") or name in SERVER_PROJECT_FOLDERS or name in _OS_FILES)
+
+    names: list[str] = []
+    folders: list[str] = []
+    try:
+        with os.scandir(project_path) as entries:
+            for entry in entries:
+                if len(names) >= limit:
+                    break
+                if not kept(entry):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if len(folders) < limit:
+                        folders.append(entry.name)
+                else:
+                    names.append(entry.name)
+    except FileNotFoundError:
+        return []
+    for folder in folders:
+        if len(names) >= limit:
+            break
+        try:
+            with os.scandir(os.path.join(project_path, folder)) as inner:
+                for child in inner:
+                    if len(names) >= limit:
+                        break
+                    if kept(child):
+                        names.append(f"{folder}/{child.name}" + ("/" if child.is_dir(follow_symlinks=False) else ""))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return names
+
+
+#: How much of the project's instructions file is read for its first line.
+_INSTRUCTIONS_HEAD_BYTES = 4096
+
+
+def project_instructions_line(project_path: str | Path) -> str:
+    """The first non-empty line of the project's instructions
+    (``.anton/anton.md``), or "" when it has none. Read without following a
+    link, and only its head."""
+    path = Path(project_path) / ".anton" / "anton.md"
+    try:
+        # Non-blocking, so a FIFO planted under the name can't stall the read.
+        fd = open_fd(path, os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        head = os.read(fd, _INSTRUCTIONS_HEAD_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    for line in head.splitlines():
+        line = line.strip().lstrip("#").strip()
+        if line:
+            return line
+    return ""
+
+
 def attachment_purpose(session_id: str) -> str:
     """Canonical purpose tag for conversation attachments. The composer
     uploads against a client-allocated conversation id, and the rail's

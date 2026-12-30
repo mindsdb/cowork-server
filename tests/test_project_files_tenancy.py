@@ -230,7 +230,9 @@ def test_the_owner_keeps_their_workspace_under_any_spelling(client, spelled):
         _file_url(f"{rel}/cased.txt"), json={"content": "A's edit"}, headers=A
     ).status_code == 200
     assert (spelled["workspace"] / "cased.txt").read_text() == "A's edit"
-    assert _listed_cased_files(client, A)
+    # A workspace is its conversation's files, so the project listing leaves it
+    # out under every spelling, for its owner too.
+    assert not _listed_cased_files(client, A)
 
 
 # ── the preview token ─────────────────────────────────────────────────────

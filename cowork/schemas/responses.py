@@ -334,6 +334,18 @@ class ResponsesRequest(BaseModel):
     def _known_origin_only(cls, value: Any) -> str | None:
         return value if value == "voice" else None
 
+    # What this client can show beyond the stream every client reads, so the
+    # server sends it only to clients that do. "web_sources": the client shows
+    # the turn's search results (`response.web_sources`) and the answer's [n]
+    # citations; without it the server strips those markers and sends no such
+    # event (cowork.handlers.fast_search). Unknown entries are ignored, so a
+    # newer client never fails on an older server or the other way round.
+    client_features: list[str] = Field(
+        default_factory=list,
+        max_length=32,
+        description='Features this client shows, such as "web_sources". Unknown ones are ignored.',
+    )
+
     # The composer's Output choice: "doc" asks for the answer as a doc.
     output: Literal["doc"] | None = Field(
         default=None,

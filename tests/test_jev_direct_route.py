@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cowork.common.settings.user_settings import Provider
+from cowork.common.settings.user_settings import Provider, WebSearchProvider
 from cowork.handlers import direct_answer, jev_route
 from cowork.handlers.response_routing import (
     DELEGATED_AGENTIC,
@@ -47,7 +47,6 @@ def _route_kwargs(history, **overrides):
         "history": history,
         "has_non_text_input": False,
         "has_attachments": False,
-        "has_disabled_connections": False,
         **overrides,
     }
 
@@ -223,6 +222,9 @@ def _settings(*, planning=Provider.MINDS_CLOUD, enabled=True, model="opus-5-5", 
         decision_model_url=own.get("url", ""),
         decision_model_api_key=SecretStr(own["key"]) if own.get("key") else None,
         decision_model=own.get("model", "jev"),
+        # Where searches run when unset: MindsHub on MindsHub, else none.
+        resolved_web_search_provider=WebSearchProvider.MINDSHUB if planning is Provider.MINDS_CLOUD else WebSearchProvider.NONE,
+        web_search_api_key=None, web_search_base_url="",
     )
 
 
@@ -416,7 +418,6 @@ async def test_a_background_turn_is_routed_on_the_key_the_gate_minted(monkeypatc
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert (decision.reason, decision.fallback) == (reason, False)
@@ -456,7 +457,6 @@ async def test_route_request_under_zdr_runs_the_agent_without_a_gate(monkeypatch
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "zdr_on")
@@ -479,7 +479,6 @@ async def test_route_request_with_jev_off_runs_the_agent_without_a_gate(monkeypa
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "jev_disabled")
@@ -506,7 +505,6 @@ async def test_route_request_hands_the_jev_gate_to_decide_route(monkeypatch):
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert seen["jev"] is ask
@@ -542,7 +540,6 @@ async def test_a_doc_open_turn_skips_the_llm_gate_when_it_may_not_fall_back(monk
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
         doc_open=True,
     )
 
@@ -971,7 +968,7 @@ async def _produce(
 
     lifecycle = lifecycle or TurnLifecycle()
 
-    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None):
+    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None, sources=None):
         if started is not None:
             # An answer that has not started yet: wait to be stopped.
             started.set()
@@ -1515,7 +1512,12 @@ async def test_produce_answer_leaves_a_stop_after_delegation_to_the_agent(monkey
     ([{"role": "user", "content": "Create two records and confirm on a card first"}], False,
      "write_or_approval_request"),
     ([{"role": "user", "content": "yes"}], False, "write_or_approval_request"),
-    (_GREETING, True, "follow_up_to_router_answer"),
+    # A direct answer that offered an action, and a short reply to one that asked.
+    ([{"role": "user", "content": "how should I show revenue?"},
+      {"role": "assistant", "content": "A bar chart. Want me to build one from your data?"},
+      {"role": "user", "content": "go for it, thanks"}], True, "follow_up_to_router_answer"),
+    ([{"role": "user", "content": "hola"}, {"role": "assistant", "content": "¿Procedo? Responde sí o no"},
+      {"role": "user", "content": "sí"}], True, "follow_up_to_router_answer"),
 ])
 async def test_write_approval_and_direct_follow_ups_reach_the_agent_before_jev(history, after_router_answer, reason):
     """ENG-3896's checks hold with Jev too: only the agent shows the real
@@ -1528,6 +1530,49 @@ async def test_write_approval_and_direct_follow_ups_reach_the_agent_before_jev(h
 
     assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, reason)
     assert seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", [
+    [{"role": "user", "content": "when was the airplane invented"},
+     {"role": "assistant", "content": "The Wright brothers flew first on December 17, 1903."},
+     {"role": "user", "content": "and who flew first in Europe?"}],
+    # A greeting's "How can I help?" asks nothing a real question answers.
+    [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello! How can I help you today?"},
+     {"role": "user", "content": "What is the capital of Spain?"}],
+])
+async def test_jev_routes_a_follow_up_to_a_direct_answer_again(history):
+    """ENG-6076: a conversation that started direct can stay direct."""
+    seen = []
+    decision = await decide_route(**_route_kwargs(
+        history, after_router_answer=True, jev=_jev(jev_route.JevRoute(direct=True, p_direct=0.9), seen),
+    ))
+
+    assert (decision.route, decision.reason) == (DIRECT_CONTEXT, "jev_direct")
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_without_jev_every_follow_up_to_a_direct_answer_still_goes_to_the_agent():
+    """The LLM gate decides and answers in one call, so its rule stays."""
+    decision = await decide_route(**_route_kwargs(
+        [{"role": "user", "content": "when was the airplane invented"},
+         {"role": "assistant", "content": "On December 17, 1903."},
+         {"role": "user", "content": "and who flew first in Europe?"}],
+        after_router_answer=True,
+    ))
+
+    assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "follow_up_to_router_answer")
+
+
+def test_jev_reads_the_context_note_beside_the_conversation():
+    state = jev_route.route_state([{"role": "user", "content": "hi"}], "Files in the current project: a.csv")
+
+    assert state == {
+        "latest_user_message": "hi", "earlier_conversation": [], "context": "Files in the current project: a.csv",
+    }
+    assert "context" not in jev_route.route_state([{"role": "user", "content": "hi"}])
+    assert "'context'" in jev_route.ROUTE_QUESTION["instructions"]
 
 
 @pytest.mark.asyncio
@@ -1970,3 +2015,21 @@ async def test_a_pinned_desktops_jev_gate_bills_its_turn_key(monkeypatch):
     seen = await _asked(monkeypatch, ResponsesHandler())
 
     assert seen["target"].api_key == "mdb_turn_a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "reply", "reason"), [
+    ("Paris. Let me know if you'd like me to build a chart of it.", "sure, go ahead please", "follow_up_to_router_answer"),
+    ("Claro. Si quieres, preparo un resumen.", "sí, hazlo", "follow_up_to_router_answer"),
+    ("Gern. Soll ich eine Tabelle erstellen.", "ja bitte", "follow_up_to_router_answer"),
+    # A real question after the offer is Jev's to route.
+    ("Paris. Let me know if you'd like more.", "and what is the capital of Spain then, by the way?", "jev_direct"),
+])
+async def test_a_short_reply_to_an_offer_without_a_question_mark_goes_to_the_agent(answer, reply, reason):
+    decision = await decide_route(**_route_kwargs(
+        [{"role": "user", "content": "capital of France"}, {"role": "assistant", "content": answer},
+         {"role": "user", "content": reply}],
+        after_router_answer=True, jev=_jev(jev_route.JevRoute(direct=True, p_direct=0.9)),
+    ))
+
+    assert decision.reason == reason
