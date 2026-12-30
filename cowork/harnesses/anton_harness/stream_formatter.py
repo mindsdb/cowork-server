@@ -67,7 +67,7 @@ logger = logging.getLogger(__name__)
 
 class BrowserSessionOpened(BaseModel):
     """The ``response.browser_session_opened`` event's body: the session id
-    only, never a viewer link (a stored event opens nothing)."""
+    and the show flag, never a viewer link (a stored event opens nothing)."""
 
     model_config = ConfigDict(extra="forbid")
 
