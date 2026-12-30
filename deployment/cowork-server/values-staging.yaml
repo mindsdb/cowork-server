@@ -99,6 +99,11 @@ deployment:
     - name: COWORK_REMOTE_DOCS
       value: "true"
 
+    # Several people edit one doc at once. Needs COWORK_REMOTE_DOCS and auth and
+    # mindshub_inference that know the editor role; see README.md.
+    - name: COWORK_DOC_COEDIT
+      value: "true"
+
     # Multi-file HTML artifacts (ENG-5509): the agent may build a page as a
     # folder (its page plus assets/, data/, styles/ files). Staging first.
     - name: COWORK_MULTI_FILE_ARTIFACTS
