@@ -113,7 +113,7 @@ from cowork.factory.tray import (
 from cowork.factory.tray_message import tray_text
 from cowork.factory.user_story import versions_by_writer
 from cowork.factory.user_story_text import (
-    AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_text_before_state, with_update,
+    AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_added_text, with_update,
 )
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, ORIGIN_URL_MAX_CHARS, SUGGESTION_NOTES_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth,
@@ -1067,7 +1067,7 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
         try:
             appended = change_user_story(
                 session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
-                page_id=item.notes_page_id, change=lambda head: with_text_before_state(markdown=head, text=args.markdown),
+                page_id=item.notes_page_id, change=lambda head: with_added_text(markdown=head, text=args.markdown),
                 session_id=caller.session_id, harness=scope.harness,
             )
         except StoryUpdateRefused as refusal:
@@ -1691,7 +1691,9 @@ WORK_ITEM_NOTE_APPEND = Tool(
     description=(
         "Add Markdown to the User story of a work item in the project you coordinate, only when the user asks you to"
         " add it. What you know about the work goes in the notes of work_item_suggest, never here. The text goes before"
-        " the State section, or at the end when there is none."
+        " the State section, or at the end when there is none. Text that is only checkbox items, with or without its own"
+        " Acceptance criteria heading, goes at the end of that section when the User story has one, where Build can"
+        " check it."
         f" {_DESCRIPTION_GUIDANCE} Each call saves one new version that keeps"
         " everything the User story held, so it takes no base_version, and appends made at the same time all land."
         " Returns the User story's new version; read it back with work_item_get. If a call returns neither a version"

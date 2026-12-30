@@ -514,7 +514,9 @@ def test_the_contract_marker_names_the_tool_and_the_drafts_bound():
     assert marker in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / f"{marker}.md").read_text(encoding="utf-8") == (
         "The MCP server serves work_item_note_append to the project's coordinator, which adds Markdown the user asked for to "
-        "a work item's User story, above its State section, as one version and answers its version. Each append emits report.written with report_kind user_story. Plan's sign-off takes a "
+        "a work item's User story, above its State section, or at the end of its Acceptance criteria when the Markdown is "
+        "only checkbox items, as one version and answers its version. Each append emits report.written with report_kind "
+        "user_story. Plan's sign-off takes a "
         f"draft of up to {START_DRAFT_MAX_CHARS:,} characters, which becomes the User story's next version when "
         "the user signs off.\n"
     )

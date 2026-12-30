@@ -257,6 +257,19 @@ async def test_a_code_block_in_a_list_never_costs_the_sections_below_state(signe
     assert versions(factory_home, item.notes_page_id)[-1][0] == 5
 
 
+@pytest.mark.parametrize("heading", ["", "## Acceptance criteria\n\n"])
+async def test_a_criterion_the_coordinator_adds_can_be_checked(signed_story, factory_home, heading):
+    item, scope, _, client = await signed_story()
+    builder, coordinator = started(scope, "builder"), coordinator_of(scope)
+    assert await mcp.library_call(client, coordinator, "work_item_note_append", work_item_id=item.id,
+                                  markdown=f"{heading}- [ ] It works offline.") == {"version": 3}
+    assert await mcp.library_call(client, builder, TOOL, state="Built.", checks=[
+        {"criterion": "It works offline.", "met": True},
+    ]) == saved_as(4)
+    assert note_text(factory_home, item.notes_page_id) == PLAN.replace(
+        "It shows the error.\n", "It shows the error.\n- [x] It works offline.\n").replace("Nothing started.", "Built.")
+
+
 async def test_the_users_own_edits_stay_in_the_window_and_in_the_file(signed_story, factory_home):
     item, scope, _, client = await signed_story()
     builder = started(scope, "builder")

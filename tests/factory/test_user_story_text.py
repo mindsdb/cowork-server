@@ -7,7 +7,7 @@ import pytest
 
 from cowork.factory.user_story import StoryVersion
 from cowork.factory.user_story_text import (
-    AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_text_before_state, with_update,
+    AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_added_text, with_update,
 )
 
 STORY = """# Retry the sync
@@ -305,7 +305,7 @@ def test_a_block_that_ends_with_its_list_item_saves_as_sent_and_hides_nothing_be
     assert updated == FULL_STORY.replace("Nothing started.", text)
     assert with_update(markdown=updated, state="Done.", checks=[]) == FULL_STORY.replace("Nothing started.", "Done.")
 
-    added = with_text_before_state(markdown=FULL_STORY, text=text)
+    added = with_added_text(markdown=FULL_STORY, text=text)
     assert added == FULL_STORY.replace("## State", f"{text}\n\n## State")
     assert with_update(markdown=added, state="Done.", checks=[]) == added.replace("Nothing started.", "Done.")
 
@@ -315,7 +315,7 @@ def test_a_block_that_no_line_of_coworks_closes_is_refused(text):
     refused = refusal(FULL_STORY, state=text)
     assert refused.agent_text().startswith(LEFT_OPEN) and "put the text in the Findings" in refused.hint
     with pytest.raises(StoryUpdateRefused) as refused:
-        with_text_before_state(markdown=FULL_STORY, text=text)
+        with_added_text(markdown=FULL_STORY, text=text)
     assert refused.value.agent_text().startswith(LEFT_OPEN)
 
 
@@ -331,7 +331,7 @@ def test_a_text_that_would_change_a_heading_outside_it_is_refused_and_names_it()
     # At the top of a page, a line of dashes opens front matter, which runs to the page's next such line.
     page = "## State\n\nOld.\n\n---\n\n## Links\n"
     with pytest.raises(StoryUpdateRefused) as refused:
-        with_text_before_state(markdown=page, text="---\nThe user adds this.")
+        with_added_text(markdown=page, text="---\nThe user adds this.")
     assert refused.value.agent_text().startswith('invalid_argument: The text would change the heading "## State"')
     # A block the page itself leaves open would hold the State section Cowork adds below it.
     assert refusal("# Plan\n\n<pre>\nSix steps.\n", state="Done.").agent_text().startswith(LEFT_OPEN)
@@ -343,7 +343,7 @@ def test_a_section_is_found_at_each_level_and_ends_at_the_next_heading_of_its_ow
     page += f"#### Then\n\nMore of it.\n\n{level} Links\n\nA link.\n"
     updated = with_update(markdown=page, state="Done.", checks=[check("It retries."), check("It logs.")])
     assert updated == page.replace("[ ]", "[x]").replace("Old.\n\n#### Then\n\nMore of it.", "Done.")
-    assert with_text_before_state(markdown=page, text="A line.") == page.replace(f"{level} State", f"A line.\n\n{level} State")
+    assert with_added_text(markdown=page, text="A line.") == page.replace(f"{level} State", f"A line.\n\n{level} State")
 
 
 def test_smaller_headings_are_part_of_their_section():
@@ -438,7 +438,7 @@ def test_a_heading_typed_with_a_colon_is_the_section_it_names(heading):
     page = STORY.replace("## State", heading).replace("## Acceptance criteria", "## Acceptance criteria:")
     updated = with_update(markdown=page, state="Done.", checks=[check("It retries three times.")])
     assert updated == page.replace("Nothing started.", "Done.").replace("- [ ] It retries", "- [x] It retries", 1)
-    assert with_text_before_state(markdown=page, text="A line.") == page.replace(heading, f"A line.\n\n{heading}")
+    assert with_added_text(markdown=page, text="A line.") == page.replace(heading, f"A line.\n\n{heading}")
     # Only one colon is dropped, so another name stays another name.
     assert with_update(markdown="## State::\n\nOld.\n", state="Done.", checks=[]).endswith("\n\n## State\n\nDone.\n")
 
@@ -473,10 +473,62 @@ def test_a_refusal_lists_a_bounded_part_of_the_criteria():
     ("The request", "The request\n\nA line."), ("", "A line."), ("The request\n", "The request\n\nA line."),
 ])
 def test_added_text_goes_before_state_or_at_the_end(page, added):
-    assert with_text_before_state(markdown=page, text="\nA line.") == added
+    assert with_added_text(markdown=page, text="\nA line.") == added
 
 
 @pytest.mark.parametrize(("text", "closed"), [("```\ncode", "```\ncode\n```"), ("<!-- later", "<!-- later\n-->")])
 def test_added_text_that_leaves_a_fence_or_a_comment_open_takes_no_state(text, closed):
-    page = with_text_before_state(markdown="# Plan\n\n## State\n\nOld.\n", text=text)
+    page = with_added_text(markdown="# Plan\n\n## State\n\nOld.\n", text=text)
     assert page == f"# Plan\n\n{closed}\n\n## State\n\nOld.\n"
+
+
+CRITERIA = "# Plan\n\n## Acceptance criteria\n\n- [ ] It retries.\n- [x] It logs.\n\n## State\n\nOld.\n"
+
+
+@pytest.mark.parametrize("text", [
+    "- [ ] It works offline.", "\n## Acceptance criteria\n\n- [ ] It works offline.\n", "### acceptance criteria:\n- [ ] It works offline.",
+    "  - [ ] It works offline.", "Acceptance criteria\n---\n\n- [ ] It works offline.",
+])
+def test_an_added_criterion_goes_at_the_end_of_the_criteria_where_it_can_be_checked(text):
+    added = with_added_text(markdown=CRITERIA, text=text)
+    assert added == CRITERIA.replace("It logs.\n", "It logs.\n- [ ] It works offline.\n")
+    assert with_update(markdown=added, state=None, checks=[check("It works offline.")]) == added.replace(
+        "[ ] It works", "[x] It works")
+
+
+@pytest.mark.parametrize(("section", "joined"), [
+    ("## Acceptance criteria\n", "## Acceptance criteria\n\n{}\n"),
+    ("## Acceptance criteria\n\nNone yet.\n", "## Acceptance criteria\n\nNone yet.\n\n{}\n"),
+    ("## Acceptance criteria\n\n- [ ] One\n  over two lines", "## Acceptance criteria\n\n- [ ] One\n  over two lines\n{}\n"),
+    ("## Acceptance criteria\n\n- [ ] One\n\n## Links\n", "## Acceptance criteria\n\n- [ ] One\n{}\n\n## Links\n"),
+    ("## Acceptance criteria\n- [ ] One\n## Links\n", "## Acceptance criteria\n- [ ] One\n{}\n\n## Links\n"),
+    ("## Acceptance criteria\n\n- [ ] One\n\n>>> The plan\n\nSix steps.\n", "## Acceptance criteria\n\n- [ ] One\n{}\n\n>>> The plan\n\nSix steps.\n"),
+    ("## Acceptance criteria\n\n### Must\n\n- [ ] One\n\n### Later\n\nTwo.\n", "## Acceptance criteria\n\n### Must\n\n- [ ] One\n\n### Later\n\nTwo.\n\n{}\n"),
+    ("## Acceptance criteria\r\n\r\n- [ ] One\r\n\r\n## Links\r\n", "## Acceptance criteria\r\n\r\n- [ ] One\r\n{}\r\n\r\n## Links\r\n"),
+], ids=["an empty section", "a sentence", "an item over two lines", "a section below", "no blank line below", "a fold below", "smaller headings", "CRLF"])
+def test_added_criteria_join_the_list_or_start_one(section, joined):
+    items = "- [ ] It works offline.\n  - With no network.\n- [x] It is fast."
+    newline = "\r\n" if "\r\n" in section else "\n"
+    assert with_added_text(markdown=section, text=items) == joined.format(items.replace("\n", newline))
+
+
+@pytest.mark.parametrize("text", [
+    "A line.\n\n- [ ] It works offline.", "- [ ] It works offline.\n\nA line.", "- [ ] It works offline.\n- A bullet.",
+    "## Offline\n\n- [ ] It works offline.", "## Acceptance criteria\n\nIt works offline.", "## Acceptance criteria",
+    "```\n- [ ] It works offline.\n```",
+])
+def test_text_with_more_than_checkboxes_goes_before_state(text):
+    assert with_added_text(markdown=CRITERIA, text=text) == CRITERIA.replace("## State", f"{text}\n\n## State")
+
+
+def test_added_criteria_go_before_state_on_a_page_that_has_none():
+    page = "# Plan\n\n## State\n\nOld.\n"
+    for text in ("- [ ] It works offline.", "## Acceptance criteria\n\n- [ ] It works offline."):
+        assert with_added_text(markdown=page, text=text) == page.replace("## State", f"{text}\n\n## State")
+
+
+def test_the_checkboxes_of_every_acceptance_criteria_section_are_read():
+    page = CRITERIA + "\n### Acceptance criteria\n\n- [ ] It works offline.\n\n## Acceptance criteria\n\n### Acceptance criteria\n\n- [ ] It is fast.\n"
+    updated = with_update(markdown=page, state=None, checks=[check("It works offline."), check("It is fast."), check("It retries.")])
+    assert updated == page.replace("[ ]", "[x]")
+    assert refusal(page, checks=[check("It sings.")]).hint.count('"It is fast."') == 1

@@ -1,6 +1,6 @@
 """What agents change in a work item's User story, as text alone: the body of ``## State``, each checkbox under
-``## Acceptance criteria``, and the text the coordinator adds before ``## State``. The text the user typed under
-``## State`` stays there. A heading of level 1 to 3 starts either section.
+``## Acceptance criteria``, and the text the coordinator adds, checkboxes at the end of ``## Acceptance criteria`` and
+any other text before ``## State``. The text the user typed under ``## State`` stays there. A heading of level 1 to 3 starts either section.
 
 Each function takes the page's Markdown and returns it with only that part changed, byte for byte. Who may call, the
 page and its versions belong to ``mcp_tools`` and ``library``."""
@@ -46,6 +46,7 @@ _NO_TEXT = re.compile(r"(?:[-*+_=~>|:\s]|\d{1,9}[.)]\s)*(?:(?:`{3,}|~{3,}).*|<!-
 #: An HTML block that runs past blank lines, by how it starts, with the text that ends it.
 _HTML_ENDS = ((re.compile(r"<(pre|script|style|textarea)\b", re.IGNORECASE), r"</\1>"), (re.compile(r"<!--"), _COMMENT_CLOSE),
               (re.compile(r"<\?"), "?>"), (re.compile(r"<!\[CDATA\["), "]]>"), (re.compile(r"<!"), ">"))
+_LISTS = ("bullet_list_open", "ordered_list_open")
 #: The blocks that a line of text belongs to as a whole, each by its token's type and level.
 _WHOLE_BLOCKS = {("fence", 0), ("code_block", 0), ("html_block", 0), ("blockquote_open", 0), ("list_item_open", 1)}
 
@@ -385,18 +386,17 @@ def _plain(text: str) -> str:
 
 
 def _criteria(*, lines: list[str]) -> list[_Criterion]:
-    """Each checkbox of the ``## Acceptance criteria`` section, with its text over all its lines."""
+    """Each checkbox of every ``## Acceptance criteria`` section, with its text over all its lines."""
     tokens = _page_blocks(lines)
-    heading = next(iter(_named_headings(tokens=tokens, label=_CRITERIA)), None)
-    if heading is None:
-        return []
-    end = _end(lines=lines, tokens=tokens, start=heading.after, level=heading.level)
+    inside: set[int] = set()
+    for heading in _named_headings(tokens=tokens, label=_CRITERIA):
+        inside.update(range(heading.after, _end(lines=lines, tokens=tokens, start=heading.after, level=heading.level)))
     criteria: list[_Criterion] = []
     previous = -2
     open_item = False
-    for index, line in _shown_lines(lines=lines, tokens=tokens, start=heading.after):
-        if index >= end:
-            break
+    for index, line in _shown_lines(lines=lines, tokens=tokens):
+        if index not in inside:
+            continue
         checkbox = _CHECKBOX.fullmatch(line)
         if checkbox is not None:
             criteria.append(_Criterion(line=index, column=checkbox.start(1), text=_plain(checkbox.group(2) or "")))
@@ -494,10 +494,51 @@ def with_update(
     return markdown if state is None else _with_state(markdown=markdown, state=state, user_lines=user_lines)
 
 
-def with_text_before_state(*, markdown: str, text: str) -> str:
+def _checkbox_items(text: str) -> list[str] | None:
+    """The lines of ``text`` without an Acceptance criteria heading of its own, when checkbox items are all it holds,
+    or None."""
+    text = _without_heading(text, label=_CRITERIA)
+    lines = page_lines(text)
+    blocks = [token for token in _BLOCKS.parse(text) if token.map is not None]
+    items = [lines[token.map[0]] for token in blocks if (token.type, token.level) == ("list_item_open", 1)]
+    if not items or not all(_CHECKBOX.fullmatch(item) for item in items):
+        return None
+    return _at_the_margin(lines) if all(token.type in _LISTS for token in blocks if token.level == 0) else None
+
+
+def _with_criteria(*, markdown: str, items: list[str]) -> str | None:
+    """``markdown`` with ``items`` at the end of ``## Acceptance criteria``, in the list that ends the section or in one
+    of their own, or None when the page has no such section."""
+    parts = _LINE_BREAK.split(markdown)
+    lines = parts[::2]
+    tokens = _page_blocks(lines)
+    heading = next(iter(_named_headings(tokens=tokens, label=_CRITERIA)), None)
+    if heading is None:
+        return None
+    newline = _newline(markdown)
+    end = _end(lines=lines, tokens=tokens, start=heading.after, level=heading.level, at_fold=True)
+    while end > heading.after and not lines[end - 1].strip():
+        end -= 1
+    before, after = "".join(parts[:2 * end]), "".join(parts[2 * end:])
+    gap = _line_ends_before_an_append(head=before)
+    if any(token.type in _LISTS and token.level == 0 and heading.after <= token.map[0] < end <= token.map[1]
+           for token in tokens if token.map is not None):
+        gap = "" if before.endswith(("\r", "\n")) else "\n"
+    below = newline * 2 if after and lines[end].strip() else newline
+    added = before + gap.replace("\n", newline) + newline.join(items) + below + after
+    _require_sections_kept(lines=lines, changed=added, start=end, end=end)
+    return added
+
+
+def with_added_text(*, markdown: str, text: str) -> str:
     """``markdown`` with ``text`` added before ``## State``, or at its end when it has no such section, one blank line
-    from the text around it. ``text`` goes in without the blank lines it starts with, and with its open code fence or
-    comment closed (``_with_blocks_closed``). ``StoryUpdateRefused`` when it would hide a section of the page."""
+    from the text around it. Checkbox items alone go at the end of ``## Acceptance criteria`` instead, when the page has
+    that section (``_with_criteria``). ``text`` goes in without the blank lines it starts with, and with its open code
+    fence or comment closed (``_with_blocks_closed``). ``StoryUpdateRefused`` when it would change a section of the
+    page."""
+    items = _checkbox_items(text)
+    if items is not None and (added := _with_criteria(markdown=markdown, items=items)) is not None:
+        return added
     added = _with_blocks_closed(_LEADING_BLANK_LINES.sub("", text))
     parts = _LINE_BREAK.split(markdown)
     lines = parts[::2]
