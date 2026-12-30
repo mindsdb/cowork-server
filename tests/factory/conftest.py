@@ -341,6 +341,18 @@ def add_work_item_project_resources(factory_home, factory_work_item_project):
 
 
 @pytest.fixture
+def drop_work_item_project_resources(factory_home, factory_work_item_project):
+    def drop(*resource_ids: str) -> None:
+        with Session(db_session.get_engine(factory_home.db_uri)) as session:
+            scoped = ScopedSession(session, LOCAL_SCOPE)
+            project = ProjectService(scoped).get_project(UUID(factory_work_item_project))
+            for resource_id in resource_ids:
+                ProjectRepositoryService(scoped).remove_resource(project, resource_id=resource_id)
+
+    return drop
+
+
+@pytest.fixture
 def work_item_ids_against_creation_order(monkeypatch) -> None:
     """Give each work item the test creates an ID that sorts before the IDs of the items made before it, where
     creation draws a random one. A read that orders by ID alone then reads the items in the opposite order to a read
