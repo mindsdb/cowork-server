@@ -24,24 +24,20 @@ MERMAID_INTEGRITY = "sha384-z0cuOi4jvuyyFKlaE/uufTDT1IuX+FasUgwIYWcQpTQbzihEruzZ
 # holds at every depth, so inside `themeVariables` too. `gantt` is sized for
 # the doc's column: at Mermaid's own settings its text is too small there, and its
 # dates run into each other.
-#
-# From `layout` to `themeCSS`: Mermaid 12 changed its defaults, and these keep a
-# diagram's shape as its author saw it. Mind maps and swimlanes name their own
-# layout, as they would take the general one. `themeCSS` hides a line that
-# Mermaid's classic look draws under a mind map's plain nodes.
 CONFIG: dict[str, Any] = {
     "startOnLoad": False,
     "securityLevel": "strict",
     "theme": "base",
     "fontFamily": '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
     "htmlLabels": False,
-    "layout": "dagre",
+    # Mermaid 12 changed its defaults. The look, layouts and widths here are the
+    # earlier ones, so a diagram keeps the shape its author saw.
     "look": "classic",
-    "flowchart": {"htmlLabels": False, "minNodeWidth": 0, "wrappingWidth": 200},
-    "state": {"minNodeWidth": 0, "wrappingWidth": 200},
-    "mindmap": {"layout": "cose-bilkent"},
-    "swimlane": {"layout": "swimlane"},
-    "themeCSS": ".mindmap-node line{stroke-width:0}",
+    "flowchart": {"htmlLabels": False, "layout": "dagre", "minNodeWidth": 0, "wrappingWidth": 200},
+    "state": {"layout": "dagre", "minNodeWidth": 0, "wrappingWidth": 200},
+    "class": {"layout": "dagre"},
+    "er": {"layout": "dagre"},
+    "requirement": {"layout": "dagre"},
     "gantt": {"useWidth": 648, "axisFormat": "%m-%d"},
     "maxTextSize": 20000,
     "suppressErrorRendering": True,
@@ -69,6 +65,9 @@ THEME_TOKENS: dict[str, Any] = {
     "textColor": "--ink-2",
     "mainBkg": "--surface",
     "nodeBorder": "--accent",
+    # Mermaid turns this off once `nodeBorder` is set, and a mind map's plain nodes
+    # then get a line under them.
+    "useGradient": "true",
     "clusterBkg": "--surface-2",
     "clusterBorder": "--line",
     "edgeLabelBackground": "--surface-2",
