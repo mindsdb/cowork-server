@@ -38,12 +38,15 @@ from cowork.handlers.fast_search import PROVENANCE_NOTE, UNTRUSTED_NOTE, WebSear
 from cowork.handlers.response_routing import (
     ANSWER_HISTORY_MESSAGES,
     ANSWER_MESSAGE_CHARS,
+    CUT_OFF_REASONS,
     _DELEGATE_TOOL,
     _END,
+    UNATTENDED_NOTE,
     RouterBinding,
     _close,
     _text_history,
     answer_rejection,
+    finished_answer,
     products_named,
 )
 from cowork.host_skills import product_facts
@@ -125,6 +128,7 @@ delegate tool when it needs current facts they don't give."""
 
 def system_prompt(
     *, model: str, web_search: bool = True, ui_locale: str | None = None, sources: str | None = None,
+    unattended: bool = False,
 ) -> str:
     """The direct answer's system prompt: role, runtime identity, product
     facts, and on a grounded answer the numbered `sources`."""
@@ -148,6 +152,8 @@ def system_prompt(
         "PRODUCT FACTS (answer questions about the product from these, never from "
         "general knowledge or a web search):\n" + facts,
     ]
+    if unattended:
+        sections.append(UNATTENDED_NOTE)
     if sources:
         sections.append(_SOURCES_SECTION.format(sources=sources, provenance=PROVENANCE_NOTE, untrusted=UNTRUSTED_NOTE))
     # The app's language (ENG-4149), last so the sections above stay one prefix.
@@ -163,7 +169,7 @@ class DirectAnswer:
     stream to finish. `complete` when the opening is the whole answer."""
 
     first_text: str
-    _events: AsyncIterator
+    _events: AsyncIterator | None
     complete: bool = False
     # Set when `rest` stopped at a tool call ("tool_call") or a cut-off reply.
     ended_early: str | None = None
@@ -192,7 +198,7 @@ class DirectAnswer:
                     self.served_model = _served_model(response)
                     if getattr(response, "tool_calls", None):
                         self.ended_early = "tool_call"
-                    elif response.stop_reason in {"max_tokens", "length"}:
+                    elif response.stop_reason in CUT_OFF_REASONS:
                         self.ended_early = "cut_off"
                     return
                 if isinstance(event, StreamToolUseStart):
@@ -220,6 +226,10 @@ class CompletedAnswer:
 
     text: str
     served_model: str | None = None
+
+    def as_opening(self) -> DirectAnswer:
+        """The answer as one opening with nothing left to stream."""
+        return DirectAnswer(first_text=self.text, _events=None, complete=True, served_model=self.served_model)
 
 
 # A model's own vendor and family, which it may name when asked what is serving
@@ -290,6 +300,7 @@ def _search_dropped(event) -> bool:
 async def start_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
     ui_locale: str | None = None, sources: WebSearch | None = None, search_dropped: bool = False,
+    unattended: bool = False,
 ) -> DirectAnswer | None:
     """Start the direct answer: a `DirectAnswer` once it begins with text, or
     None to delegate. Never raises, except the caller's cancel, which closes
@@ -333,6 +344,7 @@ async def start_answer(
             system=system_prompt(
                 model=binding.model, web_search="web_search" in web_tools, ui_locale=ui_locale,
                 sources=prompt_sources(sources) if sources is not None else None,
+                unattended=unattended,
             ),
             messages=messages,
             tools=[_DELEGATE_TOOL],
@@ -370,7 +382,7 @@ async def start_answer(
                 await _close(events)
                 return await start_answer(
                     binding, history=history, needs_search=needs_search,
-                    ui_locale=ui_locale, sources=sources, search_dropped=True,
+                    ui_locale=ui_locale, sources=sources, search_dropped=True, unattended=unattended,
                 )
             if isinstance(event, StreamToolUseStart):
                 return await _delegated(events, "tool_call")
@@ -381,7 +393,7 @@ async def start_answer(
                 response = event.response
                 if getattr(response, "tool_calls", None):
                     return await _delegated(events, "tool_call")
-                if response.stop_reason in {"max_tokens", "length"}:
+                if response.stop_reason in CUT_OFF_REASONS:
                     return await _delegated(events, "cut_off")
                 served_model = _served_model(response)
                 complete = True
@@ -441,14 +453,18 @@ def _delegating(why: str) -> None:
 
 async def complete_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
-    sources: WebSearch | None = None,
+    ui_locale: str | None = None, sources: WebSearch | None = None, unattended: bool = False,
 ) -> CompletedAnswer | None:
-    """The whole direct answer, for a turn that does not stream, or None to
-    delegate. Nothing is shown or saved before it returns, so everything the
-    streamed answer can only log after its opening delegates here instead: a
-    failure part way, a late tool call or cut-off, and a rejected answer,
-    checked whole."""
-    answer = await start_answer(binding, history=history, needs_search=needs_search, sources=sources)
+    """The whole direct answer, for a turn that does not stream or a scheduled
+    run (`unattended`, which also delegates an answer not marked complete, see
+    `finished_answer`), or None to delegate. Nothing is shown or saved before
+    it returns, so everything the streamed answer can only log after its
+    opening delegates here instead: a failure part way, a late tool call or
+    cut-off, and a rejected answer, checked whole."""
+    answer = await start_answer(
+        binding, history=history, needs_search=needs_search, ui_locale=ui_locale, sources=sources,
+        unattended=unattended,
+    )
     if answer is None:
         return None
     parts = [answer.first_text]
@@ -465,6 +481,11 @@ async def complete_answer(
     text = "".join(parts).strip()
     if not text:
         return None
+    if unattended:
+        finished = finished_answer(text)
+        if finished is None:
+            return _delegating("left_task_open")
+        text = finished
     rejection = answer_rejection(text, allowed_products=allowed_products(model=binding.model, history=history))
     if rejection is not None:
         return _delegating(rejection.reason)

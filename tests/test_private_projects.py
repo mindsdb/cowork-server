@@ -1414,9 +1414,9 @@ def test_the_project_owner_deletes_someone_elses_artifact(client, org, monkeypat
     _share_row(org, pid, ALICE, everyone=True)
     _project_root_artifact(created, org, BOB, "bobs-chart")
 
-    # Bob's own delete still works the usual way; Alice's goes through remove.
+    # Never shared, so a plain delete doesn't find it; Alice's goes through remove.
     plain = client.delete(f"/api/v1/artifacts/bobs-chart?project_id={pid}", headers=_h(org, ALICE))
-    assert plain.status_code == 403, plain.text
+    assert plain.status_code == 404, plain.text
     res = client.post(f"/api/v1/projects/{pid}/artifacts/bobs-chart/remove", json={"action": "delete"}, headers=_h(org, ALICE))
     assert res.status_code == 200, res.text
     assert res.json() == {"action": "delete", "moved_to_project_id": None}
