@@ -329,6 +329,35 @@ def _apply_user_credentials(anton_settings, user) -> None:
     if router_model is not None and hasattr(anton_settings, "router_model"):
         anton_settings.router_model = router_model
 
+    _apply_web_search_provider(anton_settings, user)
+
+
+def _apply_web_search_provider(anton_settings, user) -> None:
+    """The organization's own web search (``web_search_provider``, ENG-6076)
+    onto anton's fallback ``web_search`` tool settings, which anton uses only
+    when the turn's model has no native web search. Applied only when a
+    provider and its key are both set: otherwise anton's settings are left
+    exactly as they were. ``exa_base_url`` only on an anton that has it."""
+    from pydantic import SecretStr
+
+    from cowork.common.settings.user_settings import WebSearchProvider
+
+    provider = getattr(user, "web_search_provider", None)
+    key = getattr(user, "web_search_api_key", None)
+    key = key.get_secret_value() if isinstance(key, SecretStr) else (key or "")
+    if provider not in (WebSearchProvider.EXA, WebSearchProvider.BRAVE) or not key:
+        return
+    if not hasattr(anton_settings, "external_search_provider"):
+        return
+    anton_settings.external_search_provider = provider.value
+    if provider is WebSearchProvider.EXA:
+        anton_settings.exa_api_key = key
+        base_url = (getattr(user, "web_search_base_url", "") or "").strip()
+        if base_url and hasattr(anton_settings, "exa_base_url"):
+            anton_settings.exa_base_url = base_url
+    else:
+        anton_settings.brave_api_key = key
+
 
 def anton_settings_for_user(user):
     """``AntonSettings`` for *user* (their ``UserSettings``) the way a turn of

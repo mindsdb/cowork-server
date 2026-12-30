@@ -1,0 +1,399 @@
+"""Cowork without MindsHub (ENG-6076): a person's own model keys (Anthropic,
+OpenAI, an OpenAI-compatible endpoint such as a local Ollama) and an optional
+web search provider of their own.
+
+With neither MindsHub nor a provider of their own, a turn runs exactly as it
+did before the fast search existed: the LLM gate's call is the same, no
+MindsHub endpoint (search, decisions) or site icon is asked anything, and no
+new event or saved row appears. With a provider of their own, anton's fallback
+``web_search`` tool runs on it; the settings say so without ever returning the key.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from cowork.common.settings.user_settings import Provider, WebSearchProvider
+from cowork.handlers import fast_search, jev_route
+from cowork.handlers import response_routing as routing
+from cowork.handlers.responses import ResponsesHandler
+from cowork.handlers.response_routing import (
+    DIRECT_CONTEXT,
+    RouterBinding,
+    _DELEGATE_TOOL,
+    _DIRECT_MAX_TOKENS,
+    _SYSTEM_PROMPT,
+    _text_history,
+    with_deployment_identity,
+)
+
+
+def _settings(provider: Provider, **extra):
+    """Stored settings of a person on their own keys, with no MindsHub key."""
+    values = dict(
+        resolved_planning_provider=provider, resolved_router_provider=provider, resolved_coding_provider=provider,
+        planning_provider=provider, decision_model_api_key=None, decision_model_url="", decision_model="",
+        jev_decisions_enabled=True, minds_url="", minds_api_key=None, resolved_gate_model="gate-model",
+        web_search_provider=WebSearchProvider.NONE, web_search_api_key=None, web_search_base_url="",
+        first_take_enabled=False,
+    )
+    values.update(extra)
+    return SimpleNamespace(**values)
+
+
+@pytest.fixture
+def no_mindshub_calls(monkeypatch):
+    """Fails the test on any MindsHub search, decision, site icon or HTTP request."""
+    def refuse(what):
+        async def call(*_args, **_kwargs):
+            raise AssertionError(f"a turn without MindsHub asked {what}")
+        return call
+
+    from cowork.services import favicons
+
+    monkeypatch.setattr(fast_search, "search", refuse("/v1/search"))
+    monkeypatch.setattr(jev_route, "_post_decision", refuse("/v1/decisions"))
+    monkeypatch.setattr(favicons, "icons_into", refuse("for site icons"))
+    monkeypatch.setattr(favicons, "warm", lambda *a, **k: (_ for _ in ()).throw(AssertionError("icons")))
+    monkeypatch.setattr(httpx.AsyncClient, "send", refuse("an HTTP host"))
+
+
+class _GateProvider:
+    """The LLM gate's model on the person's own keys: answers directly."""
+
+    def __init__(self):
+        self.calls = []
+
+    def stream(self, **kwargs):
+        from anton.core.llm.provider import StreamComplete, StreamTextDelta
+
+        self.calls.append(kwargs)
+
+        async def events():
+            yield StreamTextDelta(text="The Wright brothers, in 1903.")
+            yield StreamComplete(response=SimpleNamespace(
+                content="", tool_calls=[], stop_reason="end_turn", model=None,
+            ))
+
+        return events()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [Provider.ANTHROPIC, Provider.OPENAI, Provider.OPENAI_COMPATIBLE])
+async def test_a_turn_on_own_keys_routes_as_before_and_asks_mindshub_nothing(
+    monkeypatch, no_mindshub_calls, provider,
+):
+    import cowork.handlers.responses as responses
+
+    settings = _settings(provider, openai_base_url="http://localhost:11434/v1")
+    monkeypatch.setattr(responses, "get_user_settings", lambda *_a, **_k: settings)
+    monkeypatch.setattr(jev_route, "get_user_settings", lambda *_a, **_k: settings, raising=False)
+    gate = _GateProvider()
+    binding = RouterBinding(provider=gate, model="gate-model", label=provider.value)
+    monkeypatch.setattr(responses, "_settings_binding", lambda: binding)
+    note_reads = []
+
+    async def note(**_kwargs):
+        note_reads.append(True)
+
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    history_text = "when was the airplane invented"
+
+    started = asyncio.get_running_loop().time()
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": history_text}],
+        has_attachments=False, project_path="/projects/p", attached_files=("deck.pdf",),
+    )
+
+    # The LLM gate decided and answered, as it always has on own keys.
+    assert (decision.route, decision.reason) == (DIRECT_CONTEXT, "router_direct_response")
+    assert turn_llm is None
+    # Its one call is exactly today's: same prompt, messages, tool and limit.
+    (call,) = gate.calls
+    assert call == {
+        "model": "gate-model",
+        "system": routing.with_reply_language(with_deployment_identity(_SYSTEM_PROMPT), None),
+        "messages": _text_history([{"role": "user", "content": history_text}]),
+        "tools": [_DELEGATE_TOOL],
+        "max_tokens": _DIRECT_MAX_TOKENS,
+    }
+    # Nothing of the fast search ran: no search, no context note, no files rule.
+    assert handler.pending_search is None and handler._search_target is None
+    assert note_reads == [] and handler._jev_note_task is None and handler._files_fallback is False
+    assert asyncio.get_running_loop().time() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_a_direct_answer_on_own_keys_streams_and_saves_what_it_did_before(monkeypatch, no_mindshub_calls):
+    """The LLM gate's answer: the same frames and saved rows as before, no
+    sources event, no search step, no saved search."""
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import run_db
+    from cowork.models.message_event import MessageEvent
+    from cowork.services.conversations import ConversationService
+    from cowork.services.projects import GENERAL_PROJECT_ID
+    from cowork.streaming.registry import RunIdentity, TurnLifecycle
+
+    def seed(session):
+        return ConversationService(session).create_conversation("t", project_id=GENERAL_PROJECT_ID).id
+
+    conversation_id = await run_db(seed, scope=LOCAL_SCOPE)
+    frames: list[str] = []
+
+    class Buffer:
+        is_closed = False
+
+        async def append(self, _kind, data):
+            frames.append(data["sse"])
+
+        async def close(self, _status):
+            self.is_closed = True
+
+    route = routing.RouteDecision(
+        route=DIRECT_CONTEXT, reason="router_direct_response", provider="anthropic", model="gate-model",
+        text="The Wright brothers, in 1903.",
+    )
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    await handler._produce_direct(
+        lifecycle=TurnLifecycle(identity=RunIdentity(correlation_id="direct-x")), conv_id=conversation_id,
+        original_content="when was the airplane invented", question="when was the airplane invented",
+        route=route, buffer=Buffer(), request_id="direct-x",
+    )
+
+    assert [f.split("\n", 1)[0].removeprefix("event: ") for f in frames] == [
+        "response.created", "response.output_text.delta", "response.memory_read", "response.figure_sources",
+        "response.completed",
+    ]
+
+    def read(session):
+        rows = ConversationService(session).get_ordered_messages(conversation_id, include_pending=True)
+        answer = rows[-1]
+        events = session.exec(session.select(MessageEvent).where(MessageEvent.message_id == answer.id)).all()
+        return [(m.role, m.content) for m in rows], [e.event_data["type"] for e in events]
+
+    rows, events = await run_db(read, scope=LOCAL_SCOPE)
+    assert rows == [("user", "when was the airplane invented"), ("assistant", "The Wright brothers, in 1903.")]
+    assert events == [
+        "response.output_text.delta", "response.memory_read", "response.figure_sources", "response.completed",
+    ]
+
+
+def test_an_agent_turn_on_own_keys_with_no_search_provider_gets_no_sources(monkeypatch):
+    """Even for an app that shows sources: the agent's own native search on
+    own keys adds no new event while no search of Cowork's is offered."""
+    import cowork.handlers.responses as responses
+
+    monkeypatch.setattr(responses, "get_user_settings", lambda *_a, **_k: _settings(Provider.ANTHROPIC))
+    handler = ResponsesHandler()
+    handler._shows_sources = True
+
+    assert handler._formatter_sources(None) == {}
+
+
+def test_an_agent_turn_with_its_own_search_provider_gets_sources(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    monkeypatch.setattr(responses, "get_user_settings", lambda *_a, **_k: _settings(
+        Provider.OPENAI_COMPATIBLE, web_search_provider=WebSearchProvider.EXA, web_search_api_key=SecretStr("k"),
+    ))
+    handler = ResponsesHandler()
+    handler._shows_sources = True
+
+    assert "web_sources" in handler._formatter_sources(None)
+
+
+# ── the provider reaches anton's fallback web_search tool ─────────────────
+
+
+def _anton_search_fields(settings) -> dict:
+    return {f: getattr(settings, f, None) for f in ("external_search_provider", "exa_api_key", "brave_api_key")}
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        _settings(Provider.ANTHROPIC),
+        # A provider without its key is no provider.
+        _settings(Provider.ANTHROPIC, web_search_provider=WebSearchProvider.EXA),
+    ],
+)
+def test_with_no_search_provider_antons_settings_are_left_as_they_were(user):
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness.harness import _apply_web_search_provider
+
+    anton = AntonSettings()
+    before = _anton_search_fields(anton)
+
+    _apply_web_search_provider(anton, user)
+
+    assert _anton_search_fields(anton) == before
+
+
+def test_exa_on_its_own_key_and_endpoint_reaches_anton():
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness.harness import _apply_web_search_provider
+
+    anton = AntonSettings()
+    _apply_web_search_provider(anton, _settings(
+        Provider.OPENAI_COMPATIBLE, web_search_provider=WebSearchProvider.EXA,
+        web_search_api_key=SecretStr("exa-key"), web_search_base_url="https://search.example/exa",
+    ))
+
+    assert (anton.external_search_provider, anton.exa_api_key) == ("exa", "exa-key")
+    # Only on an anton with the field (anton's exa_base_url, a newer release).
+    assert getattr(anton, "exa_base_url", "https://search.example/exa") == "https://search.example/exa"
+
+
+def test_brave_on_its_own_key_reaches_anton():
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness.harness import _apply_web_search_provider
+
+    anton = AntonSettings()
+    _apply_web_search_provider(anton, _settings(
+        Provider.OPENAI_COMPATIBLE, web_search_provider=WebSearchProvider.BRAVE, web_search_api_key=SecretStr("b"),
+    ))
+
+    assert (anton.external_search_provider, anton.brave_api_key) == ("brave", "b")
+
+
+# ── the settings: shape, the key never returned, the URL checked ──────────
+
+
+@pytest.mark.asyncio
+async def test_the_settings_list_the_provider_and_never_return_the_key():
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.db.units import run_db
+    from cowork.services.settings import SettingService
+
+    def save_and_list(session):
+        from cowork.db.scoped import unsafe_unscoped_session
+
+        service = SettingService(unsafe_unscoped_session(session), session.scope)
+        service.upsert_setting("web_search_provider", "exa")
+        service.upsert_setting("web_search_base_url", "https://api.exa.ai")
+        service.upsert_setting("web_search_api_key", "exa-secret-key")
+        return {s.key: s for s in service.list_settings() if s.key.startswith("web_search_")}
+
+    listed = await run_db(save_and_list, scope=LOCAL_SCOPE)
+
+    assert listed["web_search_provider"].value == "exa"
+    assert listed["web_search_provider"].options == ["none", "exa", "brave"]
+    assert listed["web_search_base_url"].value == "https://api.exa.ai"
+    key = listed["web_search_api_key"]
+    assert (key.is_sensitive, key.is_set, key.value) == (True, True, None)
+    assert "exa-secret-key" not in json.dumps([s.model_dump(mode="json") for s in listed.values()])
+
+
+@pytest.mark.parametrize("url", ["api.exa.ai", "ftp://x.example", "https://user:pw@x.example"])
+def test_a_search_endpoint_that_isnt_a_web_address_is_refused(url):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+
+    with pytest.raises(HTTPException) as refused:
+        _reject_web_search_url_without_host(updates={"web_search_base_url": url})
+    assert refused.value.status_code == 400
+    _reject_web_search_url_without_host(updates={"web_search_base_url": ""})
+    _reject_web_search_url_without_host(updates={"web_search_base_url": "https://api.exa.ai"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "status", "body", "ok", "error"),
+    [
+        ("exa", 200, {"results": [{"url": "https://a.example"}]}, True, None),
+        ("brave", 200, {"web": {"results": []}}, True, None),
+        ("exa", 401, {"error": "bad key exa-secret-key"}, False, "The search provider refused the API key."),
+        ("brave", 429, {}, False, "The search provider is rate limiting this key; try again in a moment."),
+        ("exa", 200, {"nope": 1}, False, "The search provider's answer wasn't search results."),
+    ],
+)
+async def test_checking_the_search_provider_says_ok_or_why_and_never_echoes_the_key(
+    monkeypatch, provider, status, body, ok, error,
+):
+    from cowork.services import web_search_check
+
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(status, json=body)
+
+    monkeypatch.setattr(web_search_check, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    answer = await web_search_check.check_web_search(
+        provider=provider, base_url="https://search.example" if provider == "exa" else "", api_key="exa-secret-key",
+    )
+
+    assert (answer["ok"], answer["error"]) == (ok, error)
+    assert "exa-secret-key" not in json.dumps(answer)
+    (request,) = seen
+    if provider == "exa":
+        assert str(request.url) == "https://search.example/search"
+        assert request.headers["x-api-key"] == "exa-secret-key"
+    else:
+        assert request.url.host == "api.search.brave.com"
+        assert request.headers["x-subscription-token"] == "exa-secret-key"
+
+
+@pytest.mark.asyncio
+async def test_a_search_provider_that_cant_be_reached_is_named_without_its_error_text(monkeypatch):
+    from cowork.services import web_search_check
+
+    def broken(request):
+        raise httpx.ConnectError("connect to exa-secret-key@host failed", request=request)
+
+    monkeypatch.setattr(web_search_check, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(broken)))
+
+    answer = await web_search_check.check_web_search(provider="exa", base_url="", api_key="exa-secret-key")
+
+    assert answer["ok"] is False and "exa-secret-key" not in json.dumps(answer)
+
+
+@pytest.mark.asyncio
+async def test_the_stored_key_only_goes_to_the_stored_endpoint(monkeypatch):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import settings as endpoint
+    from cowork.services import web_search_check
+
+    stored = _settings(
+        Provider.ANTHROPIC, web_search_provider=WebSearchProvider.EXA, web_search_api_key=SecretStr("stored-key"),
+        web_search_base_url="https://search.example",
+    )
+
+    async def run_db(fn, scope):
+        return stored
+
+    sent = []
+
+    async def check(**kwargs):
+        sent.append(kwargs)
+        return {"ok": True, "error": None, "ms": 1}
+
+    monkeypatch.setattr(endpoint, "run_db", run_db)
+    monkeypatch.setattr(endpoint, "_require_org_admin_for", lambda *a: None)
+    monkeypatch.setattr(web_search_check, "check_web_search", check)
+
+    # The stored key, to the stored endpoint.
+    assert (await endpoint.check_web_search_provider(
+        endpoint._TestWebSearchBody(api_key="***"), scope=None, principal=None,
+    ))["ok"] is True
+    assert sent == [{"provider": "exa", "base_url": "https://search.example", "api_key": "stored-key"}]
+    # Another endpoint needs its own key.
+    with pytest.raises(HTTPException) as refused:
+        await endpoint.check_web_search_provider(
+            endpoint._TestWebSearchBody(base_url="https://elsewhere.example", api_key="***"), scope=None, principal=None,
+        )
+    assert refused.value.status_code == 400 and len(sent) == 1

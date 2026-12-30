@@ -10,6 +10,7 @@
 - POST /test-providers — ping provider APIs to check connectivity
 - POST /validate-provider — validate credentials for a specific provider
 - POST /test-decision-model — send one decision to the organization's decision model
+- POST /test-web-search — run one search on the organization's web search provider
 """
 from __future__ import annotations
 
@@ -297,6 +298,20 @@ async def _reject_router_for_code(scope: TenantScope, updates: dict[str, Any]) -
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
+def _reject_web_search_url_without_host(*, updates: dict[str, Any]) -> None:
+    """400 on saving a ``web_search_base_url`` that isn't an http(s) URL with
+    a host and no user name, as for the decision model's endpoint. Blank
+    clears it."""
+    raw = (updates or {}).get("web_search_base_url")
+    if not isinstance(raw, str) or not raw.strip():
+        return
+    if not is_web_address(url=raw.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The web search endpoint must be a full web address, starting with https://, with no user name in it.",
+        )
+
+
 def _reject_decision_model_url_without_host(*, updates: dict[str, Any]) -> None:
     """400 on saving a ``decision_model_url`` that isn't an http(s) URL with a
     host and no user, such as ``decisions.example.com/v1`` typed without its
@@ -428,6 +443,7 @@ async def bulk_upsert_settings(
     _reject_approvals_off_stamp(keys=live_keys)
     _reject_malformed_role_defaults(body.values or {})
     _reject_decision_model_url_without_host(updates=body.values or {})
+    _reject_web_search_url_without_host(updates=body.values or {})
     await _reject_unservable_models(scope, body.values or {}, request)
     await _reject_router_for_code(scope, body.values or {})
     await _reject_browser_that_cant_run(scope, body.values or {}, request)
@@ -460,6 +476,7 @@ async def upsert_setting(
     _reject_approvals_off_stamp(keys=[key])
     _reject_malformed_role_defaults({key: body.value})
     _reject_decision_model_url_without_host(updates={key: body.value})
+    _reject_web_search_url_without_host(updates={key: body.value})
     await _reject_unservable_models(scope, {key: body.value}, request)
     await _reject_router_for_code(scope, {key: body.value})
     await _reject_browser_that_cant_run(scope, {key: body.value}, request)
@@ -862,6 +879,43 @@ async def check_decision_model(body: _TestDecisionModelBody, scope: ScopeDep, pr
         jev_route.JevTarget(url=url, api_key=key), model=model, timeout_seconds=_DECISION_TEST_TIMEOUT_S,
     )
     return {"ok": not result.error, "error": result.error or None, "ms": result.ms}
+
+
+class _TestWebSearchBody(CamelRequest):
+    provider: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+
+
+# AuthenticatedInOrgMode, admin-only in org mode, and the stored key only to
+# the stored endpoint, as /test-decision-model: the route makes the server send
+# a request to a URL the body may name. On the hosted server it goes out
+# through the vetted egress (https, public addresses only).
+@router.post("/test-web-search", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def check_web_search_provider(body: _TestWebSearchBody, scope: ScopeDep, principal: PrincipalDep):
+    """Run one tiny search on the organization's web search provider, the one
+    in the body over the stored one, so Settings can tell whether it works.
+    200 either way: ``{"ok", "error", "ms"}``, ``error`` a short message that
+    never carries the key."""
+    _require_org_admin_for(["web_search_provider"], scope, principal)
+    from cowork.services.web_search_check import WEB_SEARCH_PROVIDERS, check_web_search
+
+    stored = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+    provider = (body.provider or "").strip() or stored.web_search_provider.value
+    if provider not in WEB_SEARCH_PROVIDERS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose Exa or Brave to test.")
+    stored_url = (stored.web_search_base_url or "").strip()
+    url = stored_url if body.base_url is None else body.base_url.strip()
+    if url and not is_web_address(url=url):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That isn't a web address.")
+    key = (body.api_key or "").strip()
+    if not key or key == "***":
+        if url != stored_url or provider != stored.web_search_provider.value:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter the API key for this search provider.")
+        key = stored.web_search_api_key.get_secret_value() if stored.web_search_api_key else ""
+    if not key:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter the API key for this search provider.")
+    return await check_web_search(provider=provider, base_url=url, api_key=key)
 
 
 class _ValidateProviderBody(CamelRequest):

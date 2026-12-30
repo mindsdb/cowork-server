@@ -183,6 +183,7 @@ def test_the_producers_pass_the_turns_sources_only_to_a_client_that_shows_them()
     from cowork.handlers import responses
 
     handler = responses.ResponsesHandler()
+    handler._search_offered = lambda: True
     assert handler._formatter_sources(None) == {}
     handler._shows_sources = True
     (turn,) = handler._formatter_sources(None).values()

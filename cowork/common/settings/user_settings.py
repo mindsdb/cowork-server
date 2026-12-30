@@ -32,6 +32,16 @@ from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.secret_files import SecretFileSettingsSource
 
 
+class WebSearchProvider(str, Enum):
+    """The web search the agent uses when its model has none of its own
+    (anton's fallback ``web_search`` tool): off, Exa (or an Exa-compatible
+    endpoint) or Brave, on the organization's own key (ENG-6076)."""
+
+    NONE = "none"
+    EXA = "exa"
+    BRAVE = "brave"
+
+
 class Provider(str, Enum):
     ANTHROPIC = "anthropic"
     OPENAI = "openai"
@@ -1067,6 +1077,32 @@ class UserSettings(Settings):
         default="jev",
         title="Decision Model",
         description="The model name your decision endpoint expects.",
+    )
+    # The organization's own web search, for turns whose model has no native
+    # web search (an OpenAI-compatible endpoint, a local model): anton's
+    # fallback `web_search` tool runs on it (`harness._apply_user_credentials`).
+    # Native search comes first, anton decides that; MindsHub turns keep
+    # MindsHub's search. "none" leaves every turn as it was.
+    web_search_provider: Annotated[WebSearchProvider, ORG, PINNED] = Field(
+        default=WebSearchProvider.NONE,
+        title="Web Search Provider",
+        description=(
+            "The web search the agent uses when its model has none of its own: none, Exa "
+            "(or an Exa-compatible endpoint) or Brave, with your own key."
+        ),
+    )
+    web_search_base_url: Annotated[str, ORG, PINNED] = Field(
+        default="",
+        title="Web Search Endpoint",
+        description=(
+            "Optional. The base URL of an Exa-compatible search endpoint, for example "
+            "https://api.exa.ai. Blank uses the provider's own."
+        ),
+    )
+    web_search_api_key: SecretStr | None = Field(
+        default=None,
+        title="Web Search API Key",
+        description="API key for your web search provider.",
     )
     first_take_enabled: bool = Field(
         default=True,

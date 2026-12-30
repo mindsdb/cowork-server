@@ -2547,12 +2547,33 @@ class ResponsesHandler:
             await _seal_unterminated_buffer(buffer, lifecycle, conv_id)
             raise
 
+    def _search_offered(self) -> bool:
+        """Whether this turn's search is one Cowork offers: MindsHub's (the
+        turn answers on MindsHub, every remote turn does) or the organization's
+        own provider (``web_search_provider`` with its key). A turn on someone's
+        own model keys with neither shows no sources: it runs exactly as before
+        these existed. False when the settings can't be read."""
+        from cowork.common.settings.user_settings import WebSearchProvider
+
+        if TurnQueueSettings().is_remote:
+            return True
+        try:
+            settings = get_user_settings(self.scope)
+        except Exception:
+            return False
+        if settings.resolved_planning_provider is Provider.MINDS_CLOUD:
+            return True
+        provider = getattr(settings, "web_search_provider", WebSearchProvider.NONE)
+        return provider is not WebSearchProvider.NONE and getattr(settings, "web_search_api_key", None) is not None
+
     def _formatter_sources(self, web: fast_search.WebHandoff | None) -> dict:
         """The formatter's ``web_sources`` keyword for an agent turn whose
-        client shows sources: the agent's own search results, numbered after
-        the server's search's (`web_sources.TurnSources`). Nothing for other
-        clients, so a formatter without the keyword keeps working."""
-        if not self._shows_sources:
+        client shows sources and whose search Cowork offers (`_search_offered`):
+        the agent's own search results, numbered after the server's search's
+        (`web_sources.TurnSources`). Nothing otherwise, so a formatter without
+        the keyword keeps working and a turn with no offered search sends no
+        new event."""
+        if not self._shows_sources or not self._search_offered():
             return {}
         from cowork.harnesses.anton_harness.web_sources import TurnSources
 
