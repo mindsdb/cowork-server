@@ -6,12 +6,13 @@ files and ``git status`` stay as they were. It starts at the base branch's
 commit on the repository's remote, after a fetch of that one branch, or at the
 local base branch when the repository has no remote. The repositories are
 checked at once, and then their bases are fetched at once, one thread per
-checkout (``checkout_threads``) and at most eight at a time. Every base is
-fetched before the first branch is made, so a base that can't be fetched
-leaves no branch anywhere, and the refusal names each repository that failed.
-The only ref this module deletes is one the same call made, when the record of
-it fails, and only while it still points where the call left it. Nothing here
-renames or force-creates a ref.
+checkout (``checkout_threads``) and at most eight at a time. A remote that
+refuses is asked once more, alone, once the others have answered. Every base is
+fetched before the first branch is made, so a base that can't be fetched leaves
+no branch anywhere, and the refusal names each repository that failed. The only
+ref this module deletes is one the same call made, when a later step of its
+creation or the record of it fails, and only while it still points where the
+call left it. Nothing here renames or force-creates a ref.
 
 Before that, and again right before it, the name is checked free in each
 repository: on the remote with ``git ls-remote``, among the local branches
@@ -49,11 +50,13 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -68,7 +71,7 @@ from cowork.factory.ask_records import Proposal, ask_from_row
 from cowork.factory.branch_ownership import branch_generation
 from cowork.factory.branch_names import is_usable_branch_name, proposed_name
 from cowork.factory.branch_runs import ReportPhase, branch_run, no_run
-from cowork.factory.checkout_threads import ask_remote, by_checkout, checkout_key
+from cowork.factory.checkout_threads import RemoteTurns, ask_remote, by_checkout, checkout_key
 from cowork.factory.git_worktree_list import checked_out_branches
 from cowork.factory.handoff_answers import HandoffStart, branch_start
 from cowork.factory.library import publish_auto_log
@@ -103,6 +106,10 @@ FETCH_TIMEOUT_SECONDS = 120
 #: How many checkouts the check, and then the fetch, asks at once, since one host that all the remotes share can
 #: refuse more connections than that.
 CHECKOUTS_AT_ONCE = 8
+#: The calls to remotes that run now. Every check and Start of this process shares the limit, so two of them at once
+#: open no more connections to one host than one does. A call waits here before Git starts, so the wait takes nothing
+#: from Git's timeout, and it holds its place for that one Git command only.
+_remote_calls = threading.BoundedSemaphore(CHECKOUTS_AT_ONCE)
 #: The variables that point Git at another repository, index or object store
 #: than the checkout it runs in: what ``git rev-parse --local-env-vars``
 #: prints, plus ``GIT_NAMESPACE``. ``GIT_CONFIG_PARAMETERS`` and
@@ -118,8 +125,20 @@ GIT_TIMED_OUT = "Git did not finish in time"
 #: The user info an http or https URL holds before its host, which can be a bare access token. ``sanitize`` removes a
 #: password and keeps the user name.
 _URL_USER = re.compile(r"""(https?://)[^\s/\\?#'"`<>@]+@""", re.IGNORECASE)
-#: The password ``sshpass`` takes on its command line, which a shell repeats when it can't run ``GIT_SSH_COMMAND``.
-_SSHPASS_PASSWORD = re.compile(r"""(\bsshpass\s+-p\s*)(?:'[^']*'|"[^"]*"|\S+)""")
+#: One word of a shell command, with its quoted parts and escaped characters. A quote that never closes takes the rest
+#: of its line. The word never gives a part back (``++``, ``(?>``), so a long line can't make a search try every split.
+_SHELL_WORD = r"""(?>(?:'[^']*'|"(?:[^"\\]|\\.)*+"|\\.|[^\s'"\\;&|])++(?:['"].*)?|['"].*)"""
+#: The password ``sshpass`` takes on its command line, after any of its other options, or in ``SSHPASS`` for its
+#: ``-e``. A shell repeats either when it can't run ``GIT_SSH_COMMAND``. ``-p`` of the command that ``sshpass`` runs
+#: is a port, so only ``sshpass``'s own options, of which it has fewer than nine, may stand before the password.
+_SSHPASS_PASSWORD = re.compile(
+    rf"""(\bSSHPASS=|\bsshpass(?:\.exe)?(?:\s+-(?:v++(?=\s)|e\w*+|v*+[fdP]\s*{_SHELL_WORD})){{0,9}}+\s+-v*+p\s*){_SHELL_WORD}"""
+)
+#: A host with its end, as it stands after the ``@`` of a URL's login: a name with a dot whose last part starts with a
+#: letter, ``localhost`` or an IP address. The last part of a version such as ``v2.1`` starts with a digit.
+_HOST_AFTER_LOGIN = re.compile(
+    r"@(?=(?:(?:[\w-]+\.)+[a-z][\w-]*|localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[\da-f:.]+\])(?:[:/?#]|\Z))", re.IGNORECASE,
+)
 #: The settings that hold a URL Git may go to, in a value or, for ``insteadOf``, in the name.
 _URL_SETTINGS = r"^(remote\..*\.url|url\..*\.insteadof)$"
 #: Cowork's words, in a 503, when Git made the branch, the record of it
@@ -262,32 +281,61 @@ class GitAnswer(NamedTuple):
     error: str
 
 
+def _url_login(url: str) -> str:
+    """The ``user:password`` or the user that ``url`` holds before its host, or "". A password with a raw slash, ``?``
+    or ``#`` in it ends the host early for a URL parser, which then reads the user as the host and the password's
+    start as the port. A start that is no number can't be a port. One that is a number can, so it counts as a password
+    only where a host follows a later ``@``."""
+    rest = url.partition("://")[2]
+    try:
+        authority = urlsplit(url).netloc
+    except ValueError:
+        # A bracket in a password, where the parser wants an IPv6 address.
+        authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if "@" in authority:
+        return authority.rpartition("@")[0]
+    _, colon, port = authority.partition(":")
+    if not colon or authority.startswith("["):
+        return ""
+    if port.isdecimal():
+        ends = [match.start() for match in _HOST_AFTER_LOGIN.finditer(rest)]
+        return rest[:ends[-1]] if ends else ""
+    return rest.rpartition("@")[0]
+
+
 def _url_passwords(url: str) -> set[str]:
-    """What ``url`` says of its password: ``user:password`` and the password, each as written and decoded. A password
-    with a raw slash in it reaches past the first one, where the host's name ends in any other URL."""
-    _, _, rest = url.partition("://")
-    host = rest.partition("/")[0]
-    _, colon, port = host.partition(":")
-    login = (host if "@" in host or not colon or port.isdecimal() else rest).rpartition("@")[0]
+    """What ``url`` says of its password: ``user:password`` and the password, each as written and decoded."""
+    login = _url_login(url)
     password = login.partition(":")[2]
     return {form for text in (login, password) if password for form in (text, unquote(text))}
+
+
+def _alone(text: str) -> str:
+    """The pattern of ``text`` where no letter, digit or underscore runs on from it: a password as short as ``x``
+    stands in many words, and in links that a person must open."""
+    before = r"(?<!\w)" if re.match(r"\w", text) else ""
+    after = r"(?!\w)" if re.search(r"\w\Z", text) else ""
+    return f"{before}{re.escape(text)}{after}"
 
 
 def _shown(words: str, *, urls: Iterable[str] = ()) -> str:
     """Git's words with any credential of the remote's URL removed, and capped only then: a cut inside a URL would
     leave the start of its credential with nothing to tell it by. ``urls`` are the checkout's own, since ssh repeats
     ``user:password`` with no URL around it, and Git repeats a URL it can't read as it stands."""
-    for password in sorted({text for url in urls for text in _url_passwords(url)}, key=len, reverse=True):
-        words = words.replace(password, REDACTED)
+    # The longest first, since a password can stand in another. One pass, so that no password is looked for in a marker.
+    if passwords := sorted({text for url in urls for text in _url_passwords(url)}, key=len, reverse=True):
+        words = re.sub("|".join(_alone(password) for password in passwords), REDACTED, words)
     words = _SSHPASS_PASSWORD.sub(rf"\g<1>{REDACTED}", words)
     return _URL_USER.sub(rf"\g<1>{REDACTED}@", str(sanitize(words)))[:GIT_FAILURE_MAX_CHARS]
 
 
 class _Git:
-    """Git in one checkout, with the caller's environment, no prompt and a timeout."""
+    """Git in one checkout, with the caller's environment, no prompt and a timeout. ``turns`` are the ones its step's
+    checkouts take at their remotes, and with None it takes them alone."""
 
-    def __init__(self, *, checkout: _Checkout, environment: dict[str, str]) -> None:
+    def __init__(self, *, checkout: _Checkout, environment: dict[str, str], turns: RemoteTurns | None = None) -> None:
         self.checkout = checkout
+        self.turns = turns
         # Set after the caller's values, so a login shell's own setting can't turn prompts back on.
         self.environment = {**without_cowork_variables(environment), "GIT_TERMINAL_PROMPT": "0"}
         self._runner = GitRunner()
@@ -297,10 +345,14 @@ class _Git:
         # An empty input closes Git's stdin, so nothing waits on it. Without the
         # repository variables, the checkout Git runs in is the repository it works on.
         try:
-            result = self._runner.run(
-                self.checkout.source, *args, check=False, input_text="", environment=self.environment,
-                timeout=timeout, unset=REPOSITORY_VARIABLES,
-            )
+            with _remote_calls if asks_remote else nullcontext():
+                result = self._runner.run(
+                    self.checkout.source, *args, check=False, input_text="", environment=self.environment,
+                    timeout=timeout, unset=REPOSITORY_VARIABLES,
+                    # A run that hands out its process also ends the helpers Git started, such as git-remote-https,
+                    # when it times out. On Windows it would otherwise wait for them.
+                    started=(lambda _process: None) if asks_remote else None,
+                )
         except WorkspaceError as error:
             if not git_timed_out(error=error):
                 raise
@@ -407,7 +459,7 @@ def _ls_remote(git: _Git, *args: str) -> GitAnswer:
             raise WorkspaceError(answer.error)
         return answer
 
-    return ask_remote(ask)
+    return ask_remote(ask, git.turns)
 
 
 def _fetch(git: _Git, *, remote: str, refspec: str) -> None:
@@ -418,7 +470,7 @@ def _fetch(git: _Git, *, remote: str, refspec: str) -> None:
         if answer.status != 0:
             raise WorkspaceError(answer.error)
 
-    ask_remote(ask)
+    ask_remote(ask, git.turns)
 
 
 def _taken_on_remote(git: _Git, *, remote: str, name: str, retired_tip: str | None = None) -> str | None:
@@ -467,21 +519,31 @@ def _fetch_base(git: _Git) -> str:
 
 
 def _make_one(git: _Git, *, name: str, start: str) -> _Made:
-    """Make the branch at ``start`` with no checkout and no upstream, and identify this creation and checkout."""
+    """Make the branch at ``start`` with no checkout and no upstream, and identify this creation and checkout. A
+    branch this call made and can't identify is deleted again, while it still points where the call made it."""
     repository = git.checkout.repository
     try:
         oid, = git.lines("rev-parse", "--verify", "--end-of-options", f"{start}^{{commit}}")
+        # Read before the branch is made, so a checkout whose Git folder can't be read keeps none.
+        common = Path(git.lines("rev-parse", "--path-format=absolute", "--git-common-dir")[0])
+        receipt = checkout_identity(common)
         # A unique creation entry survives normal commits, while a replacement branch has its own log.
         message = f"Factory created {uuid4().hex}"
         answer = git.run("update-ref", "--no-deref", "--create-reflog", "-m", message,
                          f"refs/heads/{name}", oid, "0" * len(oid))
         if answer.status != 0:
             raise WorkspaceError(answer.error)
-        common, = git.lines("rev-parse", "--path-format=absolute", "--git-common-dir")
-        generation = branch_generation(Path(common), name, creation_message=message)
-        return _Made(git, oid, generation, checkout_identity(Path(common)))
+        try:
+            generation = branch_generation(common, name, creation_message=message)
+        except OSError:
+            git.run("update-ref", "--no-deref", "-d", f"refs/heads/{name}", oid)
+            raise
+        return _Made(git, oid, generation, receipt)
     except WorkspaceError as error:
         raise GitFailed([_failure(repository, str(error))]) from error
+    except OSError as error:
+        words = f"Cowork could not read this checkout's Git folder: {error.strerror or error}"
+        raise GitFailed([_failure(repository, words)]) from error
 
 
 def _remote_head(git: _Git, *, remote: str, name: str) -> str:
@@ -637,9 +699,10 @@ def _unchecked(repository: WorkItemRepository) -> RepositoryCheck:
 
 def _check_checkout(
     *, checkout: _Checkout, item: WorkItem, name: str, environment: dict[str, str], retired: _RetiredBranch | None,
+    turns: RemoteTurns,
 ) -> _Checked:
     """The free-name check's answer for one repository's checkout. It runs Git only, so a pool's thread can run it."""
-    git = _Git(checkout=checkout, environment=environment)
+    git = _Git(checkout=checkout, environment=environment, turns=turns)
     if item.work_kind == PR_FIX:
         # Fix my PR's branch is the PR's head, so a retired branch restarts there, not at its old tip.
         return _Checked(_check_adopt(git, name=name), checkout)
@@ -686,11 +749,13 @@ def _check_all(
         elif answers[repository.resource_id].checkout is None:
             report(repository.resource_id, "failed")
 
+    turns = RemoteTurns()
+
     def check(checkout: _Checkout) -> _Checked:
         resource_id = checkout.repository.resource_id
         report(resource_id, "checking")
         checked = _check_checkout(checkout=checkout, item=item, name=name, environment=environment,
-                                  retired=retired.get(resource_id))
+                                  retired=retired.get(resource_id), turns=turns)
         report(resource_id, "failed" if checked.check.state in BLOCKING | {"unreachable"} else "waiting")
         return checked
 
@@ -851,12 +916,13 @@ def create_repository_branches(*, db_uri: str, item: WorkItem, branch: str, repo
         if entry.check.state in (("free", "behind") if pr_fix else ("free",)) and entry.checkout is not None
     ]
     resume_tips = {e.check.resource_id: (e.resume_tip, e.remote_tip) for e in checked}
+    turns = RemoteTurns()
 
     def fetch(checkout: _Checkout) -> str | GitFailure:
         """The ref or commit the branch starts at, or why Git couldn't bring it here."""
         resource_id = checkout.repository.resource_id
         report(resource_id, "fetching")
-        git = _Git(checkout=checkout, environment=environment)
+        git = _Git(checkout=checkout, environment=environment, turns=turns)
         try:
             # Fix my PR's branch starts at the PR's head, which its own fetch brings, not at the base.
             start = _pr_head(git, name=branch) if pr_fix else _restart_point(git, branch, *resume_tips[resource_id])
@@ -906,10 +972,17 @@ def create_repository_branches(*, db_uri: str, item: WorkItem, branch: str, repo
             kept = _remove_made(made, name=branch)
             if not created or (not kept and isinstance(error, (AskError, AskChanged))):
                 raise
-            first = kept[0].git.checkout.repository if kept else next(
+            first = (kept or made)[0].git.checkout.repository if made else next(
                 repository for repository in repositories if repository.resource_id in created
             )
-            raise GitFailed([_failure(first, NOT_RECORDED_KEPT if kept else NOT_RECORDED)]) from error
+            # The run names the repositories that the refusal names. Each other one waits for the next Start.
+            for resource_id in created:
+                report(resource_id, "failed" if resource_id == first.resource_id else "waiting")
+            failures = [_failure(first, NOT_RECORDED_KEPT if kept else NOT_RECORDED)]
+            if failure is not None:
+                failures += failure.failures
+            order = [repository.resource_id for repository in repositories]
+            raise GitFailed(sorted(failures, key=lambda entry: order.index(entry.resource_id))) from error
         for resource_id in created:
             report(resource_id, "done")
     if failure is not None:

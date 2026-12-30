@@ -2,12 +2,14 @@
 branch, so a hand-off's Start, a to-do's Start, Auto and Plan's sign-off never take the whole list. A Project with
 one repository keeps using it, and a to-do whose agents make no branch takes them all."""
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from sqlmodel import Session, delete
 
 from cowork.coding.project_models import RepositoryResource
 from cowork.coding.workspace import GitRunner
+from cowork.db import session as db_session
 from cowork.factory import auto_mode
 from cowork.factory.ask_records import AutoAnswer, proposal_of
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH
@@ -17,6 +19,8 @@ from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import RepositorySelection, WorkItemPatch
 from cowork.factory.work_items import get_work_item, get_work_item_in_transaction, patch_work_item
 from cowork.factory.write_path import read_transaction
+from cowork.models.project import Project
+from cowork.models.project_repository import ProjectRepository
 from tests.factory import test_factory_mcp as mcp, test_start_box
 from tests.factory.test_auto_mode import (
     OWN_CODEX_ENGINE, _auto_next_ask, _card, _edit, _item, _log, _offer, _opened_on, _row,
@@ -408,6 +412,29 @@ async def test_plans_pick_of_the_kind_decides_whether_its_sign_off_names_a_repos
     # The refused call keeps nothing, so Plan can still pick another kind.
     assert get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id).work_kind is None
     assert set(await _sign_off(client, token, work_kind="general")) == {"gate_ask_id"}
+
+
+async def test_plans_sign_off_goes_through_once_its_project_is_gone(
+    caller, factory_home, factory_work_item_project, named,  # noqa: F811
+):
+    _, scope, _, token, client = running(caller, factory_work_item_project)
+    named("parser", "client")
+    with Session(db_session.get_engine(factory_home.db_uri)) as session:
+        session.exec(delete(ProjectRepository))
+        session.exec(delete(Project).where(Project.id == UUID(factory_work_item_project)))
+        session.commit()
+
+    # A name can't be checked any more, so the hint says to sign off without one.
+    refused = await _sign_off(client, token, repositories=["client"])
+    assert refused == (
+        "invalid_argument: The work item's project is gone, so it has no repository to name. Sign off without"
+        " repositories."
+    )
+    assert asks(scope) == []
+
+    receipt = await _sign_off(client, token)
+    sign_off, = asks(scope)
+    assert receipt == {"gate_ask_id": sign_off.ask_id}
 
 
 async def test_a_writers_sign_off_needs_no_repository(caller, factory_work_item_project, named):  # noqa: F811
