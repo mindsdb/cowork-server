@@ -207,9 +207,10 @@ from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.site_lessons import (
     store_turn_site_lessons,
+    TurnSteps,
     turn_site_lessons_block,
+    turn_steps,
     turn_user_texts,
-    typed_values,
 )
 from cowork.services.memory_compaction import start_compaction
 from cowork.services.org_branding import fetch_turn_brand
@@ -4970,7 +4971,7 @@ class ResponsesHandler:
             if completed_cleanly and site_lessons is not None and site_lessons["write"] and sent_lessons is not None:
                 await save_turn_site_lessons(
                     conv_id=conv_id, entries=sent_lessons,
-                    user_texts=turn_user_texts(seed.history, pod_input), typed=typed_values(pod_rows),
+                    user_texts=turn_user_texts(seed.history, pod_input), steps=turn_steps(pod_rows),
                     scope=scope, request_id=corr,
                 )
             # The reply stream ended without a raise. Every other exit records
@@ -6101,15 +6102,15 @@ async def remote_site_lessons_block(
     request_id: str | None,
 ) -> dict | None:
     """The ``site_lessons`` field of a remote turn whose person has "Learn
-    from sites" on, its folder made first in a unit on the file store's
-    threads (turn_site_lessons_block). None for a turn with no principal, and
-    on any failure: the turn then runs without lessons rather than with a
-    mount whose folder may be missing."""
+    from sites" on, its folder made first on the file store's threads, with
+    no database connection (turn_site_lessons_block). None for a turn with
+    no principal, and on any failure: the turn then runs without lessons
+    rather than with a mount whose folder may be missing."""
     if principal is None:
         return None
     comparison = workspace is not None and is_comparison_sandbox(workspace.project_name)
     try:
-        return await run_efs_unit(partial(turn_site_lessons_block, comparison=comparison), scope=scope)
+        return await run_efs(partial(turn_site_lessons_block, scope, comparison=comparison), scope=scope)
     except Exception:
         logger.warning(
             "[responses] could not prepare the site lessons folder; the turn runs without lessons",
@@ -6123,7 +6124,7 @@ async def save_turn_site_lessons(
     conv_id: UUID,
     entries: object,
     user_texts: list[str],
-    typed: list[str],
+    steps: TurnSteps,
     scope: TenantScope,
     request_id: str | None,
 ) -> None:
@@ -6131,7 +6132,7 @@ async def save_turn_site_lessons(
     lessons, in a unit on the file store's threads. Never fails the turn."""
     try:
         stored = await run_efs_unit(
-            partial(store_turn_site_lessons, conv_id=conv_id, entries=entries, user_texts=user_texts, typed=typed),
+            partial(store_turn_site_lessons, conv_id=conv_id, entries=entries, user_texts=user_texts, steps=steps),
             scope=scope,
         )
     except (PoolTimeoutError, FilesystemBusy):

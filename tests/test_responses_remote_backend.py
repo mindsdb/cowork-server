@@ -5496,6 +5496,10 @@ _BROWSER_ROWS = [{"role": "assistant", "content": [{
 }]}]
 
 
+async def _inline_efs(fn, *, scope, **kwargs):
+    return fn()
+
+
 async def _site_lessons_turn(
     monkeypatch, *, block, terminal=("turn_completed", {}), schedule_id=None, learn_from_sites=True,
 ):
@@ -5506,7 +5510,8 @@ async def _site_lessons_turn(
     handler.schedule_id = schedule_id
     handler.interactive = schedule_id is None
     stored = []
-    monkeypatch.setattr(responses_mod, "turn_site_lessons_block", lambda session, comparison: block)
+    monkeypatch.setattr(responses_mod, "turn_site_lessons_block", lambda scope, comparison: block)
+    monkeypatch.setattr(responses_mod, "run_efs", _inline_efs)
     monkeypatch.setattr(responses_mod, "store_turn_site_lessons", lambda session, **kw: stored.append(kw) or 1)
 
     async def fake_replies(**kwargs):
@@ -5531,7 +5536,7 @@ async def test_a_completed_turns_lessons_are_stored_with_its_typed_values(monkey
     assert requested == {"write": True}
     [call] = stored
     assert call["entries"] == _LESSON_ENTRIES
-    assert call["typed"] == ["pestana palace"]
+    assert [v for v in call["steps"].typed if v] == ["pestana palace"]
     assert call["user_texts"] == ["find a hotel in Lisbon"]
 
 
@@ -5568,12 +5573,13 @@ async def test_the_block_is_none_without_a_principal_or_when_the_folder_fails(mo
 
     seen = []
 
-    async def unit(fn, *, scope):
+    async def efs(fn, *, scope):
         seen.append(fn.keywords["comparison"])
-        return fn(None)
+        return fn()
 
-    monkeypatch.setattr(responses_mod, "run_efs_unit", unit)
-    monkeypatch.setattr(responses_mod, "turn_site_lessons_block", lambda session, comparison: {"write": not comparison})
+    monkeypatch.setattr(responses_mod, "run_efs", efs)
+    monkeypatch.setattr(responses_mod, "run_efs_unit", None)  # no database unit for the folder
+    monkeypatch.setattr(responses_mod, "turn_site_lessons_block", lambda scope, comparison: {"write": not comparison})
     side = RemoteWorkspace(project_id="p", workspace_rel_path="projects/x", project_name="_comparison-abc")
     kwargs = dict(scope=_FakeScope(), conv_id=uuid4(), request_id="r")
 
@@ -5581,7 +5587,7 @@ async def test_the_block_is_none_without_a_principal_or_when_the_folder_fails(mo
     assert await responses_mod.remote_site_lessons_block(principal=object(), workspace=side, **kwargs) == {"write": False}
     assert seen == [True]
 
-    def broken(session, comparison):
+    def broken(scope, comparison):
         raise OSError("read-only file system")
 
     monkeypatch.setattr(responses_mod, "turn_site_lessons_block", broken)

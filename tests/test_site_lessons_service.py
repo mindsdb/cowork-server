@@ -36,8 +36,9 @@ def _stored(folder: Path) -> SiteLessons:
     return parse(SITE, (folder / f"{SITE}.md").read_text(encoding="utf-8"))
 
 
-def _apply(folder: Path, text: str, *, base: str | None = None, user_texts=(), typed=()) -> int:
-    return apply_turn_site_lessons(folder, [{"site": SITE, "text": text, "base": base}], list(user_texts), typed)
+def _apply(folder: Path, text: str, *, base: str | None = None, user_texts=(), typed=(), visited=(), opened=()) -> int:
+    steps = service.TurnSteps(typed=list(typed), visited=list(visited), opened=list(opened))
+    return apply_turn_site_lessons(folder, [{"site": SITE, "text": text, "base": base}], list(user_texts), steps)
 
 
 def test_a_clean_file_is_stored(tmp_path):
@@ -172,14 +173,14 @@ def lessons_folder(monkeypatch, tmp_path):
 
 
 def test_the_field_needs_a_user(lessons_folder):
-    assert service.turn_site_lessons_block(_Session(user_id=None), comparison=False) is None
+    assert service.turn_site_lessons_block(_Session(user_id=None).scope, comparison=False) is None
     assert not lessons_folder.exists()
 
 
 def test_the_field_makes_the_folder_and_a_comparison_side_may_not_write(lessons_folder):
-    assert service.turn_site_lessons_block(_Session(), comparison=False) == {"write": True}
+    assert service.turn_site_lessons_block(_Session().scope, comparison=False) == {"write": True}
     assert lessons_folder.is_dir()
-    assert service.turn_site_lessons_block(_Session(), comparison=True) == {"write": False}
+    assert service.turn_site_lessons_block(_Session().scope, comparison=True) == {"write": False}
 
 
 def _with_project(monkeypatch, name):
@@ -197,7 +198,9 @@ def _with_project(monkeypatch, name):
 
 def _store(text=None):
     entries = [{"site": SITE, "text": text or _file(pitfalls=["Close the cookie banner first"]), "base": None}]
-    return service.store_turn_site_lessons(_Session(), conv_id=uuid4(), entries=entries, user_texts=[], typed=[])
+    return service.store_turn_site_lessons(
+        _Session(), conv_id=uuid4(), entries=entries, user_texts=[], steps=service.TurnSteps(),
+    )
 
 
 def test_lessons_are_stored_for_the_turns_person(lessons_folder, monkeypatch):
@@ -212,22 +215,42 @@ def test_nothing_is_stored_for_a_comparison_side(lessons_folder, monkeypatch):
     assert not lessons_folder.exists()
 
 
-def test_typed_values_come_from_the_browser_calls_in_the_history_rows():
+def test_turn_steps_come_from_the_browser_calls_and_their_pages():
     rows = [
         {"role": "assistant", "content": [
             {"type": "text", "text": "Typing"},
-            {"type": "tool_use", "name": "browser", "input": {"action": "act", "step": {"action": "type", "text": "Ann Lee"}}},
-            {"type": "tool_use", "name": "browser", "input": {"action": "act", "step": {"action": "select", "value": ["2", "3"]}}},
-            {"type": "tool_use", "name": "browser", "input": {"action": "run", "inputs": {"city": "Porto", "n": 4}}},
-            {"type": "tool_use", "name": "browser", "input": {"action": "type", "element": 3, "text": "Bob Ray"}},
-            {"type": "tool_use", "name": "browser", "input": {"action": "type", "step": {"element": 3, "text": "Cy Doe"}}},
-            {"type": "tool_use", "name": "scratchpad", "input": {"step": {"action": "type", "text": "not a browser"}}},
+            {"type": "tool_use", "id": "a", "name": "browser", "input": {"action": "act", "step": {"action": "type", "text": "Ann Lee"}}},
+            {"type": "tool_use", "id": "b", "name": "browser", "input": {"action": "act", "step": {"action": "select", "value": ["2", "3"]}}},
+            {"type": "tool_use", "id": "c", "name": "browser", "input": {"action": "run", "url": "https://fly.example/?from=BER", "inputs": {"city": "Porto", "n": 4}}},
+            {"type": "tool_use", "id": "d", "name": "browser", "input": {"action": "type", "element": 3, "text": "Bob Ray"}},
+            {"type": "tool_use", "id": "e", "name": "browser", "input": {"action": "type", "step": {"element": 3, "text": "Cy Doe"}}},
+            {"type": "tool_use", "id": "f", "name": "scratchpad", "input": {"step": {"action": "type", "text": "not a browser"}}},
         ]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "c", "content": "URL: https://fly.example/BER-PAR/2027-03-12\nTitle: Fares"},
+            {"type": "tool_result", "tool_use_id": "f", "content": "URL: https://other.example/X1"},
+            {"type": "tool_result", "tool_use_id": "d", "content": [{"type": "text", "text": "URL: https://fly.example/seat\nok"}]},
+        ]},
         "not a row",
     ]
-    assert [v for v in service.typed_values(rows) if v] == ["Ann Lee", "2, 3", "Porto", "4", "Bob Ray", "Cy Doe"]
-    assert service.typed_values(None) == []
+    steps = service.turn_steps(rows)
+    assert [v for v in steps.typed if v] == ["Ann Lee", "2, 3", "Porto", "4", "Bob Ray", "Cy Doe"]
+    assert steps.opened == ["https://fly.example/?from=BER"]
+    assert steps.visited == ["https://fly.example/BER-PAR/2027-03-12", "https://fly.example/seat"]
+    assert service.turn_steps(None) == service.TurnSteps()
+
+
+def test_a_new_line_with_a_code_from_a_page_address_is_dropped(tmp_path):
+    text = _file(pitfalls=["The BER-PAR fare row needs a second click", "Close the cookie banner first"])
+    _apply(tmp_path, text, user_texts=["flights Berlin to Paris"], visited=["https://fly.example/BER-PAR/2027-03-12"])
+    assert [p.text for p in _stored(tmp_path).pitfalls] == ["Close the cookie banner first"]
+
+
+def test_a_new_template_with_a_value_the_agent_opened_is_dropped(tmp_path):
+    opened = _lesson("https://shop.example/search?q={query}&brand=acmeco", goal="brand search")
+    ok = _lesson("https://shop.example/search?q={query}", goal="product search")
+    _apply(tmp_path, _file(templates=[opened, ok]), opened=["https://shop.example/search?q=lamp&brand=acmeco"])
+    assert [t.text for t in _stored(tmp_path).templates] == ["https://shop.example/search?q={query}"]
 
 
 def test_the_user_texts_are_the_history_and_the_input():
