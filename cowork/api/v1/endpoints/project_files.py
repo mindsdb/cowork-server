@@ -733,6 +733,24 @@ def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
     return candidate
 
 
+def _in_conversation_workspace(rel_posix: str) -> bool:
+    """Whether a project path sits in a `conversations/<id>/` workspace: a
+    conversation's uploads, its scratch output and the staged folders it kept.
+    Those are the conversation's files, not the project's, so the project files
+    listing leaves them out. A `conversations/` folder whose child is not a
+    conversation id is the user's own and stays listed."""
+    seg = _workspace_segment(rel_posix)
+    # Something below the id: a file named like an id directly in
+    # `conversations/` is not a workspace.
+    if seg is None or len(rel_posix.split("/", 2)) < 3:
+        return False
+    try:
+        UUID(seg)
+    except ValueError:
+        return False
+    return True
+
+
 def _conversation_workspace_ok(
     rel_posix: str, scoped: ScopedSession, cache: dict | None = None
 ) -> bool:
@@ -1766,9 +1784,22 @@ def _list_project_files(
     budget = folder_listing.WalkBudget()
     truncated = False
     hidden_by_root: dict[tuple[str, ...], set[str]] = {}
-    for p in folder_listing.iter_folder_files(base, budget):
+    # Conversation workspaces are pruned from the walk, not filtered after it:
+    # a cloud conversation's workspace is its pod's whole working directory,
+    # which can spend the entry budget and mark the listing truncated.
+    def skip_dir(directory: Path) -> bool:
+        try:
+            rel = directory.relative_to(base).as_posix()
+        except ValueError:
+            return False
+        return _in_conversation_workspace(rel + "/")
+
+    for p in folder_listing.iter_folder_files(base, budget, skip_dir=skip_dir):
         meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
+            continue
+        # A file that resolves into a workspace through a link is left out too.
+        if _in_conversation_workspace(meta["path"]):
             continue
         parts = tuple(meta["path"].split("/"))
         if scoped.scope.org_mode and is_artifact_housekeeping(parts):
