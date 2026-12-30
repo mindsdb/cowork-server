@@ -142,11 +142,12 @@ IMAGE_MODEL_DEFAULT = "gpt-image-2.6-flare"
 # there is no compiled default: every video model bills per generated second,
 # so the role starts on the catalog's `default_for: ["video"]` or on nothing.
 VIDEO_ROLE = "video"
-# The video profile's choices: Muse Video 2's, which the inference video API
-# passes through. The duration in whole seconds.
+# What a clip may be made with, chosen per video (the request's own fields,
+# never settings): Muse Video 2's choices, which the inference video API passes
+# through. The duration in whole seconds. A request that names no ratio gets
+# inference's default, the first.
 VIDEO_DURATION_MIN_S = 4
 VIDEO_DURATION_MAX_S = 30
-VIDEO_DURATION_DEFAULT_S = 10
 VIDEO_RATIOS: tuple[str, ...] = ("16:9", "9:16", "4:3", "3:4", "1:1", "21:9")
 VIDEO_RESOLUTIONS: tuple[str, ...] = ("720p",)
 VIDEO_MODERATIONS: tuple[str, ...] = ("auto", "low")

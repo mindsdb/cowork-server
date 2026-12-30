@@ -282,7 +282,8 @@ async def video_availability(request: Request, scope: TenantScope = Depends(get_
 
 @router.post("/", dependencies=[Depends(require(WindowProof))])
 async def create_video(body: _CreateBody, request: Request, scope: TenantScope = Depends(get_tenant_scope)):
-    """Start a clip with the person's video model and profile."""
+    """Start a clip with the person's video model. Duration, ratio, resolution
+    and moderation are the request's own: what it leaves out, inference defaults."""
     await require_product_permission(scope, "product.execute")
     settings = await _usable(request, scope)
     model = body.model or settings.video_model_for_agent
@@ -292,10 +293,11 @@ async def create_video(body: _CreateBody, request: Request, scope: TenantScope =
         blocked = settings._minds_restricted_ids() | settings._minds_zdr_blocked_ids()
         if settings._minds_video_enabled_map().get(body.model) is not True or body.model in blocked:
             raise HTTPException(status_code=422, detail="That video model isn't available to you.")
-    profile = settings.video_profile()
-    profile.update({k: v for k, v in {
+    profile = {k: v for k, v in {
         "duration": body.duration, "ratio": body.ratio, "resolution": body.resolution, "moderation": body.moderation,
-    }.items() if v is not None})
+    }.items() if v is not None}
+    # References are conformed to the output's shape: the request's, else inference's default.
+    output_ratio = body.ratio or VIDEO_RATIOS[0]
     previous_video: str | None = None
     if isinstance(body.previousVideo, str):
         try:
@@ -303,9 +305,9 @@ async def create_video(body: _CreateBody, request: Request, scope: TenantScope =
         except vg.VideoRequestRefused as exc:
             raise HTTPException(status_code=422, detail="previousVideo isn't a video id.") from exc
     try:
-        references = [await _reference(scope, ref, ratio=profile["ratio"]) for ref in body.references]
+        references = [await _reference(scope, ref, ratio=output_ratio) for ref in body.references]
         previous = (
-            await _video_source(scope, body.previousVideo, ratio=profile["ratio"])
+            await _video_source(scope, body.previousVideo, ratio=output_ratio)
             if isinstance(body.previousVideo, _Source) else None
         )
         vg.check_references(references, previous=previous)
@@ -671,11 +673,11 @@ async def save_video_artifact(
             "message": "Keeping a clip needs projectId: the UUID of the project the artifact goes into.",
         })
     await require_product_permission(scope, "artifact.manage")
-    settings = await _usable(request, scope)
+    await _usable(request, scope)
     source = await _writable_source(scope, body.projectId)
     clip = await _download(request, video_id)
     sidecar = vg.video_sidecar(
-        name=body.title, duration=body.duration, ratio=body.ratio or settings.video_ratio,
+        name=body.title, duration=body.duration, ratio=body.ratio,
         prompt=body.prompt, video_file=CLIP_FILE,
     )
     slug, artifact_id, _folder = await run_efs(

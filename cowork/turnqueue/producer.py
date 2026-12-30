@@ -1875,11 +1875,11 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     image_model = getattr(user_settings, "image_model_for_agent", None)
     if image_model and "image_model" not in llm_block:
         llm_block = {**llm_block, "image_model": image_model}
-    # The video model and its profile (ENG-6075), unless zero data retention
+    # The video model (ENG-6075), unless zero data retention
     # is known on: video models are not covered by it (_video_zdr_on).
     video_model = getattr(user_settings, "video_model_for_agent", None)
     if video_model and "video_model" not in llm_block and not _video_zdr_on(org_id):
-        llm_block = {**llm_block, "video_model": video_model, "video_profile": user_settings.video_profile()}
+        llm_block = {**llm_block, "video_model": video_model}
     # The audio models and the remembered voice (ENG-6108), the same way.
     audio_models = getattr(user_settings, "audio_models_for_agent", None)
     if audio_models and "audio_models" not in llm_block and not _video_zdr_on(org_id):

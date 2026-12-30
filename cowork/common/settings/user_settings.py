@@ -24,12 +24,6 @@ from cowork.common.settings.app_settings import (
     PLANNING_MODEL_DEFAULTS,
     ROLE_MODEL_DEFAULTS,
     ROUTER_MODEL_DEFAULTS,
-    VIDEO_DURATION_DEFAULT_S,
-    VIDEO_DURATION_MAX_S,
-    VIDEO_DURATION_MIN_S,
-    VIDEO_MODERATIONS,
-    VIDEO_RATIOS,
-    VIDEO_RESOLUTIONS,
     VIDEO_ROLE,
     AUDIO_ROLES,
     MUSIC_ROLE,
@@ -802,29 +796,6 @@ class UserSettings(Settings):
             "model MindsHub recommends, if any."
         ),
     )
-    # The video profile: what a clip is made with when the request names nothing else.
-    video_duration: Annotated[int, PINNED] = Field(
-        default=VIDEO_DURATION_DEFAULT_S,
-        ge=VIDEO_DURATION_MIN_S,
-        le=VIDEO_DURATION_MAX_S,
-        title="Video Duration",
-        description=f"Seconds per generated clip, {VIDEO_DURATION_MIN_S} to {VIDEO_DURATION_MAX_S}.",
-    )
-    video_ratio: Annotated[str, PINNED] = Field(
-        default=VIDEO_RATIOS[0],
-        title="Video Aspect Ratio",
-        description=f"The shape of a generated clip: {', '.join(VIDEO_RATIOS)}.",
-    )
-    video_resolution: Annotated[str, PINNED] = Field(
-        default=VIDEO_RESOLUTIONS[0],
-        title="Video Resolution",
-        description=f"The resolution of a generated clip: {', '.join(VIDEO_RESOLUTIONS)}.",
-    )
-    video_moderation: Annotated[str, PINNED] = Field(
-        default=VIDEO_MODERATIONS[0],
-        title="Video Moderation",
-        description=f"How strictly the video model moderates: {', '.join(VIDEO_MODERATIONS)}.",
-    )
     # The organization's switch for video generation: off, neither the agent
     # nor anyone in the app generates video, whatever model is set.
     video_generation_enabled: Annotated[bool, ORG] = Field(
@@ -1538,18 +1509,6 @@ class UserSettings(Settings):
     # The role models apply_model_defaults filled in, which the operator never chose.
     _prefilled_role_models: frozenset[str] = PrivateAttr(default=frozenset())
 
-    @field_validator("video_ratio", "video_resolution", "video_moderation")
-    @classmethod
-    def _video_choice(cls, value: str, info: ValidationInfo) -> str:
-        choices = {
-            "video_ratio": VIDEO_RATIOS,
-            "video_resolution": VIDEO_RESOLUTIONS,
-            "video_moderation": VIDEO_MODERATIONS,
-        }[info.field_name]
-        if value not in choices:
-            raise ValueError(f"must be one of {', '.join(choices)}")
-        return value
-
     @field_validator("voiceover_voice_id")
     @classmethod
     def _voice_id(cls, value: str) -> str:
@@ -2049,28 +2008,13 @@ class UserSettings(Settings):
         return model
 
     def video_agent_env(self) -> dict[str, str]:
-        """The variables Anton's video helper reads: the model and the profile,
-        or nothing when there is no video model (``video_model_for_agent``)."""
+        """The variables Anton's video helper reads: the model, or nothing when
+        there is no video model (``video_model_for_agent``). A clip's duration,
+        shape, resolution and moderation are chosen per video, never set here."""
         model = self.video_model_for_agent
         if model is None:
             return {}
-        return {
-            "ANTON_VIDEO_MODEL": model,
-            "ANTON_SCRATCHPAD_VIDEO_MODEL": model,
-            "ANTON_VIDEO_DURATION": str(self.video_duration),
-            "ANTON_VIDEO_RATIO": self.video_ratio,
-            "ANTON_VIDEO_RESOLUTION": self.video_resolution,
-            "ANTON_VIDEO_MODERATION": self.video_moderation,
-        }
-
-    def video_profile(self) -> dict[str, Any]:
-        """The video profile's defaults, as a clip request names them."""
-        return {
-            "duration": self.video_duration,
-            "ratio": self.video_ratio,
-            "resolution": self.video_resolution,
-            "moderation": self.video_moderation,
-        }
+        return {"ANTON_VIDEO_MODEL": model, "ANTON_SCRATCHPAD_VIDEO_MODEL": model}
 
     def _audio_model_default(self, role: str) -> str | None:
         """What an unset audio role resolves to: the catalog's declared default

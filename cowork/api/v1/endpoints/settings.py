@@ -1503,7 +1503,7 @@ async def recommended_models(
         "videoModels": video_models,
         **({"videoModelDefault": default} if video_models and (default := gate_settings._video_model_default()) else {}),
         # Whether video can be generated now and, when not, why (ENG-6075):
-        # {"available", "reason", "model", "profile", "choices"}.
+        # {"available", "reason", "message"?, "model", "choices"}.
         "video": video,
         "audioModels": audio_models,
         "musicModels": music_models,

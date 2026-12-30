@@ -17,7 +17,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
@@ -56,25 +56,20 @@ def _with_video(**kw) -> UserSettings:
     )
 
 
-# ── The setting and its profile ──────────────────────────────────────
+# ── The setting ──────────────────────────────────────────────────────
 
 
-def test_the_profile_defaults():
-    assert _minds().video_profile() == {"duration": 10, "ratio": "16:9", "resolution": "720p", "moderation": "auto"}
+@pytest.mark.parametrize("name", ["video_duration", "video_ratio", "video_resolution", "video_moderation"])
+def test_a_clip_s_shape_is_chosen_per_video_never_a_setting(name):
+    assert name not in UserSettings.model_fields
 
 
-@pytest.mark.parametrize("field,value", [
-    ("video_duration", 3), ("video_duration", 31), ("video_ratio", "2:1"),
-    ("video_resolution", "4k"), ("video_moderation", "off"),
-])
-def test_a_profile_value_outside_its_choices_is_refused(field, value):
-    with pytest.raises(ValidationError):
-        _minds(**{field: value})
+def test_a_stored_profile_value_from_an_earlier_version_is_ignored(monkeypatch):
+    """Rows an earlier version saved (video_ratio and the rest) load as nothing, not an error."""
+    from cowork.services.settings import SettingService
 
-
-@pytest.mark.parametrize("ratio", ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"])
-def test_every_ratio_is_accepted(ratio):
-    assert _minds(video_ratio=ratio, video_moderation="low").video_ratio == ratio
+    rows = [SimpleNamespace(key="video_ratio", value="9:16"), SimpleNamespace(key="video_duration", value="6")]
+    assert SettingService._raw_data(rows) == {}
 
 
 def test_no_video_model_until_the_catalog_lists_one():
@@ -116,12 +111,8 @@ def test_the_org_switch_is_org_scoped_and_the_video_model_is_pinnable():
     assert us.setting_is_operator_pinned("video_model")
 
 
-def test_the_agent_env_names_the_model_and_profile():
-    env = _with_video(video_ratio="9:16", video_duration=6).video_agent_env()
-    assert env == {
-        "ANTON_VIDEO_MODEL": REEL, "ANTON_SCRATCHPAD_VIDEO_MODEL": REEL, "ANTON_VIDEO_DURATION": "6",
-        "ANTON_VIDEO_RATIO": "9:16", "ANTON_VIDEO_RESOLUTION": "720p", "ANTON_VIDEO_MODERATION": "auto",
-    }
+def test_the_agent_env_names_the_model_only():
+    assert _with_video().video_agent_env() == {"ANTON_VIDEO_MODEL": REEL, "ANTON_SCRATCHPAD_VIDEO_MODEL": REEL}
     assert _minds().video_agent_env() == {}
 
 
@@ -263,7 +254,7 @@ def test_settings_lists_the_video_models_and_says_video_is_available(session, mo
     assert REEL not in payload["recommendedModels"]["minds-cloud"]
     video = payload["video"]
     assert video["available"] is True and video["reason"] is None and video["model"] == REEL
-    assert video["profile"]["ratio"] == "16:9"
+    assert "profile" not in video
     assert video["choices"]["duration"] == {"min": 4, "max": 30}
     assert video["choices"]["ratios"] == ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"]
 
@@ -340,10 +331,6 @@ def _anton():
         model_config = {"env_prefix": "ANTON_", "extra": "ignore"}
         planning_model: str = "default-planning"
         video_model: str | None = None
-        video_duration: int | None = None
-        video_ratio: str | None = None
-        video_resolution: str | None = None
-        video_moderation: str | None = None
 
     return AntonWithVideo()
 
@@ -352,10 +339,9 @@ def test_anton_gets_the_video_model_and_profile():
     from cowork.harnesses.anton_harness.harness import _overlay_user_settings
 
     a = _anton()
-    applied = _overlay_user_settings(a, _with_video(video_ratio="1:1", video_moderation="low"))
+    applied = _overlay_user_settings(a, _with_video())
 
-    assert {"video_model", "video_duration", "video_ratio", "video_resolution", "video_moderation"} <= set(applied)
-    assert (a.video_model, a.video_ratio, a.video_moderation, a.video_duration) == (REEL, "1:1", "low", 10)
+    assert "video_model" in applied and a.video_model == REEL
 
 
 @pytest.mark.parametrize("zdr", [ZdrState.ON, ZdrState.UNKNOWN])
@@ -435,7 +421,7 @@ def test_no_video_model_leaves_the_pad_call_as_it_was(sandbox_off, monkeypatch, 
 def test_the_pool_hands_its_pads_the_video_model(sandbox_off, monkeypatch, tmp_path):
     from cowork.services import scratchpad_runtime
 
-    settings = _with_video(video_ratio="21:9")
+    settings = _with_video()
     monkeypatch.setattr("cowork.common.settings.user_settings.get_user_settings", lambda: settings)
     monkeypatch.setattr(_RuntimeWithOverlay, "calls", [])
     monkeypatch.setattr("anton.core.backends.local.LocalScratchpadRuntime", _RuntimeWithOverlay)
@@ -445,7 +431,7 @@ def test_the_pool_hands_its_pads_the_video_model(sandbox_off, monkeypatch, tmp_p
 
     (call,) = _RuntimeWithOverlay.calls
     assert call["workspace_env_overlay"]["ANTON_VIDEO_MODEL"] == REEL
-    assert call["workspace_env_overlay"]["ANTON_VIDEO_RATIO"] == "21:9"
+    assert "ANTON_VIDEO_RATIO" not in call["workspace_env_overlay"]
 
 
 @pytest.mark.parametrize("state,held_back", [(ZdrState.OFF, False), (ZdrState.ON, True), (ZdrState.UNKNOWN, False)])
@@ -496,11 +482,10 @@ def test_the_input_total_counts_the_previous_video_as_inference_does():
 
 def test_the_create_body_names_each_role():
     refs = [vg.Reference("image", "data:image/png;base64,AA"), vg.Reference("video", "data:video/mp4;base64,BB", 5)]
-    body = vg.create_body(model=REEL, prompt="a cat", profile=_minds().video_profile(), references=refs,
+    body = vg.create_body(model=REEL, prompt="a cat", profile={"duration": 6, "ratio": "9:16"}, references=refs,
                           previous_video="vid_1")
     assert body == {
-        "model": REEL, "prompt": "a cat", "duration": 10, "ratio": "16:9", "resolution": "720p",
-        "moderation": "auto", "reference_images": ["data:image/png;base64,AA"],
+        "model": REEL, "prompt": "a cat", "duration": 6, "ratio": "9:16", "reference_images": ["data:image/png;base64,AA"],
         "reference_videos": ["data:video/mp4;base64,BB"], "previous_video": "vid_1",
     }
 
@@ -692,7 +677,7 @@ def test_availability_route(client, video_settings):
     assert client.get("/api/v1/videos/availability").json()["reason"] == "zdr_restricted"
 
 
-def test_create_sends_the_profile_with_the_persons_credential(client, video_settings, inference):
+def test_create_sends_the_request_s_own_choices_with_the_persons_credential(client, video_settings, inference):
     response = client.post("/api/v1/videos/", json={"prompt": "a lighthouse at dusk", "ratio": "9:16"})
 
     assert response.status_code == 200
@@ -700,10 +685,8 @@ def test_create_sends_the_profile_with_the_persons_credential(client, video_sett
     assert response.json() == {"id": "vid_123", "status": "queued", "model": REEL}
     (sent,) = inference.requests
     assert sent.headers["authorization"] == "Bearer mdb_person"
-    assert json.loads(sent.content) == {
-        "model": REEL, "prompt": "a lighthouse at dusk", "duration": 10, "ratio": "9:16",
-        "resolution": "720p", "moderation": "auto",
-    }
+    # What the request leaves out, inference defaults: nothing comes from settings.
+    assert json.loads(sent.content) == {"model": REEL, "prompt": "a lighthouse at dusk", "ratio": "9:16"}
 
 
 @pytest.mark.parametrize("zdr,reason", [(ZdrState.ON, "zdr_restricted"), (ZdrState.UNKNOWN, "zdr_unknown")])

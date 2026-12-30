@@ -113,7 +113,8 @@ class VideoRequestRefused(ValueError):
 
 
 def choices() -> dict[str, Any]:
-    """The video profile's choices, for Settings and the generate-clip dialog."""
+    """What a clip may be made with, for the generate-clip dialog: chosen per
+    video, never a setting."""
     return {
         "duration": {"min": VIDEO_DURATION_MIN_S, "max": VIDEO_DURATION_MAX_S},
         "ratios": list(VIDEO_RATIOS),
@@ -173,7 +174,7 @@ async def video_availability(
     settings, *, scope, org_bearer: str = "", listed: bool = True, zdr_state=None,
 ) -> dict[str, Any]:
     """What Settings shows about video: whether it can be generated, why not,
-    the model, the profile and its choices. ``listed`` False (MindsHub lists
+    the model, and the choices a clip may be made with. ``listed`` False (MindsHub lists
     no video model) answers ``no_video_model`` without asking anything."""
     reason = settings_reason(settings) or (None if listed else "no_video_model")
     if reason is None:
@@ -183,7 +184,6 @@ async def video_availability(
         "reason": reason,
         **({"message": REASON_MESSAGES[reason]} if reason else {}),
         "model": settings.video_model_for_agent if reason is None else None,
-        "profile": settings.video_profile(),
         "choices": choices(),
     }
 

@@ -33,10 +33,9 @@ MAX_PADS = int(os.environ.get("ANTON_SERVER_MAX_PADS", "5"))
 # passes when anton sets it). Laid in through the workspace overlay, which the
 # sandbox judges by its own rule, both reach the pad.
 IMAGE_MODEL_ENV_NAMES = ("ANTON_IMAGE_MODEL", "ANTON_SCRATCHPAD_IMAGE_MODEL")
-# The video model and profile (ENG-6075) reach the pad the same way:
-# UserSettings.video_agent_env names the variables (ANTON_VIDEO_MODEL,
-# ANTON_SCRATCHPAD_VIDEO_MODEL, ANTON_VIDEO_DURATION, _RATIO, _RESOLUTION and
-# _MODERATION). The audio models and the remembered voice (ENG-6108) too:
+# The video model (ENG-6075) reaches the pad the same way:
+# UserSettings.video_agent_env names the variables (ANTON_VIDEO_MODEL and
+# ANTON_SCRATCHPAD_VIDEO_MODEL). The audio models and the remembered voice (ENG-6108) too:
 # UserSettings.audio_agent_env (ANTON_AUDIO_MUSIC_MODEL, _SFX_MODEL,
 # _VOICEOVER_MODEL, ANTON_VOICEOVER_VOICE and ANTON_VOICEOVER_VOICE_NAME).
 
