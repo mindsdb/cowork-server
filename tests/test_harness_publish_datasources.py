@@ -4,11 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from uuid import uuid4
 
 import pytest
 from anton.core.interaction.elicit import AskAnswer
 
 from cowork.harnesses.anton_harness import tools as htools
+from cowork.services.artifact_roots import ProjectRow
 from cowork.services.datasource_approval import DatasourceKey
 from cowork.services.publish import AccessChoiceRequired, DatasourceApprovalRequired
 
@@ -68,17 +70,21 @@ def _call(session, path, **extra):
 @pytest.mark.asyncio
 async def test_publish_on_the_card_publishes_once_with_the_listed_connections(tmp_path):
     calls = []
+    chosen_folders = (ProjectRow(id=uuid4(), name="Reports", path="/elsewhere/reports", external=True),)
 
     def fake(raw, access=None, approved_datasources=None, adopted=()):
-        calls.append(approved_datasources)
+        calls.append((approved_datasources, adopted))
         if approved_datasources is None:
             raise DatasourceApprovalRequired(PENDING)
         return {"url": "https://view.example/r/1", "result": {"report_id": "rid-1"}}
 
     card = _Card(PUBLISH)
-    with mock.patch.object(htools, "_publish_artifact", fake):
+    with (
+        mock.patch.object(htools, "_publish_artifact", fake),
+        mock.patch.object(htools, "_turn_adopted_rows", mock.AsyncMock(return_value=chosen_folders)),
+    ):
         out = await _call(_Session(card, tmp_path), _file(tmp_path))
-    assert calls == [None, frozenset({DatasourceKey("postgres", "scm")})]
+    assert calls == [(None, chosen_folders), (frozenset({DatasourceKey("postgres", "scm")}), chosen_folders)]
     assert card.shown[0].prompt == (
         'Publishing "app" will upload the credentials of these connections to MindsHub: Sales DB (postgres).'
     )

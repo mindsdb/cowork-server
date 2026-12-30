@@ -88,6 +88,9 @@ class DesktopShareBackend:
         from .tools import _cowork_publish_or_preview, _published_state, _turn_adopted_rows
 
         path = self._path(artifact)
+        # Read before the publish: a failed read after it would answer that
+        # nothing was shared, with the page already live.
+        adopted = await _turn_adopted_rows()
         outcome = await _cowork_publish_or_preview(self.session, {
             "file_path": str(path),
             "title": current.title,
@@ -100,7 +103,7 @@ class DesktopShareBackend:
         # A string is one of the publish tool's refusals; a failed outcome says why.
         if isinstance(outcome, str) or getattr(outcome, "ok", True) is False:
             return outcome
-        state = await asyncio.to_thread(_published_state, str(path), await _turn_adopted_rows())
+        state = await asyncio.to_thread(_published_state, str(path), adopted)
         url = str(state.get("url") or "")
         return agent_share.shared_answer(current, plan, url, can_notify=False)
 

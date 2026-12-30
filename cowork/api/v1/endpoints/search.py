@@ -9,13 +9,13 @@ from pydantic import BaseModel
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
 from cowork.db.scoped import ScopedSession, TenantScope, get_tenant_scope
 from cowork.db.units import run_db, run_efs
+from cowork.services.artifact_metadata import is_widget
 from cowork.services.artifact_roots import (
     ProjectRow,
     adopted_artifacts_sources,
     desktop_adopted_rows,
     folders_can_be_adopted,
 )
-from cowork.services.artifact_metadata import is_widget
 from cowork.services.artifact_roots import artifacts_sources_for_scan as _sources_for_scan
 from cowork.services.artifacts import list_artifacts as _list_artifacts
 from cowork.services.conversations import ConversationService

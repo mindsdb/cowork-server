@@ -40,6 +40,9 @@ from cowork.services import artifacts as artifacts_service
 from cowork.services import published_page_ownership
 from cowork.services import publish as publish_service
 from cowork.services import scratchpad_runtime
+from cowork.schemas.artifact_access import ArtifactAccessRequest
+from cowork.services.agent_share import CurrentAccess, SharePlan
+from cowork.services.artifact_identity import ensure_full_id
 from cowork.services.comments_scope import published_comments_route
 import cowork.services.artifact_roots as artifact_roots
 
@@ -472,20 +475,26 @@ def _restricted_publication(artifact: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("viewed", [False, True], ids=["unviewed", "viewed"])
 @pytest.mark.parametrize("rows_readable", [True, False], ids=["rows", "rows-unreadable"])
 def test_a_refresh_keeps_revisions_whose_comments_live_in_the_cloud_in_a_chosen_folder(
-    projects_root, tmp_path, rows_readable
+    projects_root, tmp_path, rows_readable, viewed
 ):
     """A scheduled refresh may replace an artifact's head revision only while
     its comments live in the local journal. With the chosen folder's row the
-    publication is found; with the rows unreadable the revision is kept too."""
+    publication is found; with the rows unreadable the revision is kept too.
+    `viewed`: a viewer captured the refresh's write before the turn ended,
+    which goes through a replacement of its own."""
     client = _client()
-    _project, _folder, artifact = _adopted(client, tmp_path, f"routes-refresh-{rows_readable}")
+    _project, _folder, artifact = _adopted(client, tmp_path, f"routes-refresh-{rows_readable}-{viewed}")
     _restricted_publication(artifact)
     rows = asyncio.run(artifact_roots.adopted_rows_for(LOCAL_SCOPE)) if rows_readable else None
 
     def refresh(html: str) -> dict:
         (artifact / "index.html").write_text(html)
+        if viewed:
+            artifact_id, metadata = ensure_full_id(artifact)
+            artifact_revisions.current_source(artifact, metadata, artifact_id)
         return artifact_revisions.capture_agent_revision(
             artifact, schedule_id="schedule-1", scope=LOCAL_SCOPE, adopted=rows
         )
@@ -633,6 +642,20 @@ def test_comments_resolve_an_artifact_in_a_chosen_folder(projects_root, tmp_path
     assert [thread["payload"]["text"] for thread in journal] == ["Check the totals"]
 
 
+def test_the_comments_stream_opens_for_an_artifact_in_a_chosen_folder(projects_root, tmp_path):
+    """The handler is called directly: the stream never ends, so a test client
+    would wait on it. Unresolved, it answered 404."""
+    client = _client()
+    comment_artifact_id = "cccccccc-cccc-4ccc-8ccc-cccccccccc05"
+    _adopted(client, tmp_path, "routes-comments-stream", slug="notes", artifact_id=comment_artifact_id)
+    rows = asyncio.run(artifact_roots.adopted_rows_for(LOCAL_SCOPE))
+
+    res = asyncio.run(comments_ep.comments_stream("artifact", comment_artifact_id, None, LOCAL_SCOPE, rows))
+
+    assert res.status_code == 200
+    assert res.media_type == "text/event-stream"
+
+
 def test_comments_on_a_restricted_publication_in_a_chosen_folder_go_to_the_cloud(
     projects_root, tmp_path, monkeypatch
 ):
@@ -776,6 +799,41 @@ def test_the_agent_share_tool_keeps_the_people_of_a_chosen_folders_page(projects
     assert current.mode == "restricted"
     assert current.emails == ["pat@client.example"]
     assert current.url == "https://4nton.ai/a/uuid-share"
+
+
+def test_a_share_from_a_chosen_folder_answers_its_link_without_reading_after_the_publish(
+    projects_root, tmp_path, monkeypatch
+):
+    """Once the page is live, a database read that failed would answer that
+    nothing was shared."""
+    client = _client()
+    _project, folder, artifact = _adopted(client, tmp_path, "routes-agent-share-save")
+    primary = artifact / "index.html"
+    rows = asyncio.run(artifact_roots.adopted_rows_for(LOCAL_SCOPE))
+    published = False
+
+    async def rows_before_the_publish():
+        assert not published, "the rows were read after the publish"
+        return rows
+
+    async def publish(session, tc_input):
+        nonlocal published
+        published = True
+        _published_record(artifact, "uuid-saved", mode="restricted")
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(agent_tools, "_turn_adopted_rows", rows_before_the_publish)
+    monkeypatch.setattr(agent_tools, "_cowork_publish_or_preview", publish)
+    plan = SharePlan(
+        access=ArtifactAccessRequest(mode="restricted", allowed_emails=["pat@client.example"]),
+        members={}, outside=["pat@client.example"], org_added=False, notify=False,
+    )
+
+    answer = asyncio.run(
+        DesktopShareBackend(_ToolSession(folder)).save(str(primary), CurrentAccess(title="Dash", mode=None), plan)
+    )
+
+    assert "https://4nton.ai/a/uuid-saved" in answer
 
 
 def test_an_unbound_turn_reads_no_operator_rows_where_identity_headers_are_trusted(
