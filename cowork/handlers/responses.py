@@ -270,6 +270,40 @@ def _own_search_target(settings) -> fast_search.SearchTarget | None:
 # Strong references: asyncio keeps only a weak one to a task nothing else holds.
 _resend_tasks: set[asyncio.Task] = set()
 
+#: The frames that end a turn's stream: nothing may follow them.
+_TERMINAL_FRAMES = ("event: response.completed\n", "event: response.failed\n", "event: response.cancelled\n")
+
+
+class _FrameGate:
+    """A streamed turn's buffer, as its producer and the late frames beside it
+    (the sources' icons, `_resend_with_icons`) write to it: it notes when the
+    turn's terminal frame goes out, and a late frame never follows it. Its
+    appends take one lock, so a late frame's check and write can't straddle
+    the terminal frame. Everything else is the buffer's own."""
+
+    def __init__(self, buffer) -> None:
+        self._buffer = buffer
+        self._lock = asyncio.Lock()
+        self.ended = False
+
+    def __getattr__(self, name):
+        return getattr(self._buffer, name)
+
+    async def append(self, kind, record):
+        async with self._lock:
+            sse = record.get("sse") if isinstance(record, dict) else None
+            if isinstance(sse, str) and sse.startswith(_TERMINAL_FRAMES):
+                self.ended = True
+            return await self._buffer.append(kind, record)
+
+    async def append_late(self, kind, record) -> bool:
+        """Append ``record`` unless the turn's stream has ended; whether it did."""
+        async with self._lock:
+            if self.ended or self._buffer.is_closed:
+                return False
+            await self._buffer.append(kind, record)
+            return True
+
 
 async def _resend_with_icons(pending: fast_search.PendingSearch, web: fast_search.WebHandoff, buffer) -> None:
     """Once the results' icon fetch has finished, within its budget, send each
@@ -279,10 +313,13 @@ async def _resend_with_icons(pending: fast_search.PendingSearch, web: fast_searc
     never raises."""
     try:
         icons = await pending.icons_done(timeout=fast_search.ICONS_SECONDS + 0.2)
+        if getattr(buffer, "ended", False) or buffer.is_closed:
+            return
         for event in web.add_icons(icons):
-            if buffer.is_closed:
+            frame = {"sse": sse_frame(fast_search.SOURCES_EVENT, event)}
+            # Never after the turn's terminal frame (`_FrameGate`).
+            if not (await buffer.append_late("sse", frame) if isinstance(buffer, _FrameGate) else False):
                 return
-            await buffer.append("sse", {"sse": sse_frame(fast_search.SOURCES_EVENT, event)})
     except Exception:
         logger.info("[responses] could not send the sources' icons", exc_info=True)
 
@@ -1599,6 +1636,8 @@ class ResponsesHandler:
                     )
 
                 async def produce(buffer: StreamBuffer):
+                    # Late frames (the sources' icons) never follow the turn's end.
+                    buffer = _FrameGate(buffer) if pending_search is not None else buffer
                     # The search first: its sources are the first thing the
                     # turn shows, and the answer or the agent starts with them.
                     web = await self._wait_for_search(
@@ -3320,7 +3359,10 @@ class ResponsesHandler:
             # before the early search, on the model's own web search.
             grounded = web.search if web is not None and web.screening is not None else None
             answer = await begin(grounded)
-            if answer is not None and grounded is not None:
+            if answer is None:
+                # Delegated before anything was shown: nothing grounded reached the person.
+                grounded = None
+            elif grounded is not None:
                 screened = await web.screened(wait=_GROUNDED_SCREEN_WAIT_SECONDS)
                 if screened is None or len(screened.results) < len(grounded.results):
                     await answer.close()

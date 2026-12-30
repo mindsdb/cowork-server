@@ -1728,7 +1728,7 @@ async def test_icons_that_arrive_later_go_out_again_and_the_last_event_is_saved(
 
     pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0, icons=True)
     await pending.result()
-    buffer = _Buffer()
+    buffer = responses._FrameGate(_Buffer())
 
     web = await ResponsesHandler()._settle_search(pending, citations=True, route="direct", buffer=buffer)
     # The first event never waits for icons.
@@ -1759,9 +1759,51 @@ async def test_no_new_icon_sends_nothing_again(monkeypatch):
 
     pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0, icons=True)
     await pending.result()
-    buffer = _Buffer()
+    buffer = responses._FrameGate(_Buffer())
 
     await ResponsesHandler()._settle_search(pending, citations=True, route="direct", buffer=buffer)
     await asyncio.gather(*responses._resend_tasks)
 
     assert _names(buffer) == ["response.web_sources"]
+
+
+
+@pytest.mark.asyncio
+async def test_late_icons_never_follow_the_turns_completed_frame(monkeypatch):
+    from cowork.handlers import responses
+    from cowork.services import favicons
+    from cowork.streaming.sse import sse_frame
+
+    arrived = asyncio.Event()
+
+    async def slow_icons(icons, hosts, *, budget_seconds):
+        await arrived.wait()
+        icons["nasa.gov"] = "data:image/png;base64,AA=="
+
+    monkeypatch.setattr(favicons, "icons_into", slow_icons)
+
+    async def run():
+        return _found()
+
+    pending = fast_search.PendingSearch(run, query="q", mode="fast", speculative=True, budget_seconds=1.0, icons=True)
+    await pending.result()
+    buffer = responses._FrameGate(_Buffer())
+
+    await ResponsesHandler()._settle_search(pending, citations=True, route="direct", buffer=buffer)
+    # A fast answer ends the turn before the icons are in.
+    await buffer.append("sse", {"sse": sse_frame("response.completed", {"type": "response.completed"})})
+    arrived.set()
+    await asyncio.gather(*responses._resend_tasks)
+
+    assert _names(buffer) == ["response.web_sources", "response.completed"]
+
+
+@pytest.mark.asyncio
+async def test_a_first_grounded_call_that_delegates_is_logged_as_not_grounded(monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    await _fallback_answer(monkeypatch, citations=True, chunks=["x"], delegate=True)
+
+    (record,) = [r for r in caplog.records if getattr(r, "event", None) == "direct_answer_delegated"]
+    assert record.grounded is False
