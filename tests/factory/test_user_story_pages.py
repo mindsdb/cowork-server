@@ -1,16 +1,20 @@
 """The User story is the page of a work item's description: its kind over the old ``note`` pages, the version the
 person signed off, and what a save over that version answers."""
 
+import json
 from datetime import date
 from uuid import uuid4
 
 import pytest
 from alembic import command
+from pydantic import BaseModel, ConfigDict, create_model
 
 from cowork.factory import library, lineage
+from cowork.factory.ask_records import Handoff, SignOffThen
 from cowork.factory.connection_rules import migration_engine
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
 from cowork.factory.library_contracts import initial_path, page_folder
+from cowork.factory.linear_contracts import LinearBinding, LinearCreateInput, LinearTicketCard
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.todos import capture_todo
 from cowork.factory.work_item_contracts import TodoCapture, WorkItemCreate
@@ -18,6 +22,7 @@ from cowork.factory.work_items import create_work_item, get_work_item
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
 from tests.factory.test_handoffs import asks, running
+from tests.factory.test_linear_writes import call, link_nothing, provider, wait_for_ask, world  # noqa: F401 - provider is a fixture
 from tests.factory.test_start_draft_sign_off import answer, version_text
 from tests.factory.test_work_item_note_append import coordinator_of, note_text, versions
 
@@ -91,6 +96,50 @@ def test_a_store_with_note_pages_migrates_and_its_pages_are_read_edited_and_publ
         mcp._page_file(factory_home, item.notes_page_id).write_text("Edited in the file", encoding="utf-8")
         assert library.get_page(**scope, page_id=item.notes_page_id).version == 3
     assert get_work_item(**scope, work_item_id=todo.id).item_type == "todo"
+
+
+def older(model: type[BaseModel], *gone: str, **changed) -> type[BaseModel]:
+    """``model`` as the build before had it: without the fields in ``gone``, which it then forbids."""
+    kept = {name: (field.annotation, field) for name, field in model.model_fields.items() if name not in gone}
+    return create_model(f"Older{model.__name__}", __config__=ConfigDict(extra="forbid"), **{**kept, **changed})
+
+
+async def test_a_downgrade_leaves_no_field_on_an_ask_that_the_build_before_refuses(
+    caller, api, factory_home, factory_work_item_project, provider, monkeypatch,  # noqa: F811
+):
+    """One ask the build before can't read fails its whole snapshot, so the downgrade takes the User story's versions
+    off a Plan sign-off that replaces an edit and off a ticket's card, and leaves the rest of both as it was."""
+    link_nothing(monkeypatch)
+    edited, scope, _, token, client = running(caller, factory_work_item_project)
+    window_save(scope, edited, base=1, markdown="Only the nightly sync.")
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=PLAN)
+    item, scope, sid, token, client = world(caller, factory_work_item_project)
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=PLAN)
+    async with api as web:
+        gate, = (ask for ask in asks(scope) if ask.work_item_id == item.id)
+        assert (await answer(web, gate, "sign_off")).status_code == 200
+    create = call(scope, sid, LinearCreateInput(title="Retry the sync"))
+    await wait_for_ask(scope, create)
+    create.cancel()
+
+    def stored(field: str) -> list[dict]:
+        return [json.loads(value) for value, in factory_home.rows(
+            sql=f"SELECT {field} FROM asks WHERE json_type({field}) = 'object' ORDER BY opened_seq")]
+
+    handoffs, writes, bindings = stored("handoff"), stored("linear_write"), stored("linear_binding")
+    assert [handoff["then"].pop("replaces_edit", None) for handoff in handoffs] == [2, None]
+    assert ([write.pop("story_version") for write in writes], [binding.pop("story_version") for binding in bindings]) == (
+        [2], [2])
+
+    downgrade_to(db_uri=scope.db_uri, revision=BEFORE)
+
+    assert (stored("handoff"), stored("linear_write"), stored("linear_binding")) == (handoffs, writes, bindings)
+    then = older(SignOffThen, "replaces_edit")
+    for model, rows in ((older(Handoff, then=(then | None, None)), handoffs),
+                        (older(LinearTicketCard, "story_version"), writes),
+                        (older(LinearBinding, "story_version"), bindings)):
+        for row in rows:
+            model.model_validate(row)
 
 
 def test_the_kinds_folder_is_the_same_wherever_a_path_is_made():
