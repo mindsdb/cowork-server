@@ -38,6 +38,7 @@ from enum import StrEnum
 from typing import NamedTuple
 from uuid import UUID
 
+import sqlalchemy as sa
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -158,7 +159,8 @@ def narrow_before_save(*, key: str, chosen: OwnerChoice, scope: TenantScope) -> 
     this replaced when the upload service refuses the save before writing.
     So the record is never wider than the owner's last confirmed choice:
     narrowed while the upload is out, ``chosen`` once it is live, and what
-    it held before after such a refusal. Nothing while no choice is recorded.
+    it held before after such a refusal. A password artifact narrowed to
+    restricted stays hidden from colleagues until then. Nothing while no choice is recorded.
 
     The row is read and written under one lock, and stamped even when its
     mode stays, so a save that started earlier and narrowed it can tell that
@@ -178,7 +180,11 @@ def narrow_before_save(*, key: str, chosen: OwnerChoice, scope: TenantScope) -> 
                 return None
             stored = OwnerChoice(access_mode=AccessMode(row.access_mode), published=bool(row.published))
             narrowed = stored.narrowest(chosen)
-            stamp = _stage_choice(session, key=key, choice=narrowed)
+            # A password already hid it from colleagues: keep it hidden until
+            # the save is confirmed, whoever the new choice names.
+            was_password = stored.access_mode is AccessMode.PASSWORD
+            hide = True if was_password and narrowed.access_mode is AccessMode.RESTRICTED else None
+            stamp = _stage_choice(session, key=key, choice=narrowed, owner_only=hide)
             session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not record the sharing the artifact's owner chose") from exc
@@ -211,7 +217,11 @@ def restore_after_refused_save(*, narrowing: Narrowing, scope: TenantScope) -> N
             ).first()
             if row is None:
                 return
-            _stage_choice(session, key=narrowing.key, choice=narrowing.replaced)
+            # Only a restricted choice can be "Only me": undo the narrowing's mark.
+            keeps_mark = narrowing.replaced.access_mode is AccessMode.RESTRICTED
+            _stage_choice(
+                session, key=narrowing.key, choice=narrowing.replaced, owner_only=None if keeps_mark else False
+            )
             session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not restore the sharing the artifact's owner chose") from exc
@@ -309,9 +319,9 @@ def _stage_choice(
 
 def owner_only_hidden(session: ScopedSession, local_ids: Iterable[str]) -> set[str]:
     """Which of ``local_ids`` (artifact ids, as metadata.json and the cards
-    carry them) their owner kept to themselves, for anyone in the session's
-    scope but that owner (ENG-4943): other members of the artifact's project
-    don't list or preview it. Read through the artifact's identity alias,
+    carry them) only their owner sees in the app, for anyone else in the
+    session's scope: those kept "Only me" (ENG-4943) or shared behind a
+    password, which opens the link alone (ENG-4337). Read through the artifact's identity alias,
     which the server writes, and the owner's own record of their choice. MindsHub
     mode only; empty elsewhere."""
     from cowork.models.artifact_identity import ArtifactIdentity
@@ -342,7 +352,10 @@ def owner_only_hidden(session: ScopedSession, local_ids: Iterable[str]) -> set[s
     for row in session.exec(
         session.select(ArtifactOwnerChoice).where(
             ArtifactOwnerChoice.artifact_key.in_(list(local_by_key)),  # type: ignore[attr-defined]
-            ArtifactOwnerChoice.owner_only.is_(True),  # type: ignore[attr-defined]
+            sa.or_(
+                ArtifactOwnerChoice.owner_only.is_(True),  # type: ignore[attr-defined]
+                ArtifactOwnerChoice.access_mode == AccessMode.PASSWORD.value,
+            ),
         )
     ).all():
         if str(row.owner_user_id) != me:
