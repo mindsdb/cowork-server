@@ -45,6 +45,7 @@ from cowork.handlers.response_routing import (
     _text_history,
     decide_route,
     explicit_file_context,
+    fit_jev_history,
     jev_history,
     prior_turn_ran_tools,
 )
@@ -150,7 +151,7 @@ async def _run_case(case: dict, *, args, key: str, base_url: str, client: httpx.
         started = time.monotonic()
         decision = await decide_route(
             history=history, has_non_text_input=False, has_attachments=False,
-            has_disabled_connections=False, binding=binding,
+            after_router_answer=case.get("after_router_answer", False), binding=binding,
         )
         result["llm_gate"] = {
             "route": "direct" if decision.route == DIRECT_CONTEXT else "agent",
@@ -167,32 +168,39 @@ async def _run_case(case: dict, *, args, key: str, base_url: str, client: httpx.
     if "jev_proposed" in args.only:
         result["jev_proposed"] = await _jev_proposed(
             history, target=jev_route.JevTarget.mindshub(base_url, key), model=args.jev_model,
+            context=case.get("context", ""), after_router_answer=case.get("after_router_answer", False),
         )
     return result
 
 
-async def _jev_proposed(history: list[dict], *, target: jev_route.JevTarget, model: str) -> dict:
+async def _jev_proposed(
+    history: list[dict], *, target: jev_route.JevTarget, model: str, context: str = "",
+    after_router_answer: bool = False,
+) -> dict:
     """The shipped gate on one case. Jev is asked with min_p_direct 0 so the
     report can sweep thresholds; on a case a code check settles, it is asked
-    on the same view anyway, for the per-case table."""
+    on the same view anyway, for the per-case table. `context` is the case's
+    context note, given to Jev as the handler gives it (`_jev_gate`)."""
     timeout = TurnQueueSettings().jev_route_timeout_seconds
     asked: dict = {}
 
+    async def decide(messages: list[dict]) -> jev_route.JevRoute:
+        return await jev_route.decide(
+            target=target, messages=fit_jev_history(messages, reserve=len(context)) if context else messages,
+            model=model, timeout_seconds=timeout, min_p_direct=0.0, context=context,
+        )
+
     async def ask(messages: list[dict]) -> jev_route.JevRoute:
         asked["view"] = messages
-        asked["route"] = await jev_route.decide(
-            target=target, messages=messages, model=model, timeout_seconds=timeout, min_p_direct=0.0,
-        )
+        asked["route"] = await decide(messages)
         return asked["route"]
 
     decision = await decide_route(
-        history=history, has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
-        jev=ask, binding_factory=lambda: None,
+        history=history, has_non_text_input=False, has_attachments=False,
+        after_router_answer=after_router_answer, jev=ask, binding_factory=lambda: None,
     )
     check = None if "route" in asked else decision.reason
-    route = asked.get("route") or await jev_route.decide(
-        target=target, messages=jev_history(history), model=model, timeout_seconds=timeout, min_p_direct=0.0,
-    )
+    route = asked.get("route") or await decide(jev_history(history))
     entry: dict = {"check": check, "ms": route.ms, "needs_search": route.needs_search}
     if route.error:
         entry["error"] = route.error

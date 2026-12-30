@@ -92,6 +92,29 @@ _CHURN_ANALYSIS = [
 ]
 
 
+# What the handler's context note says for a new task in "My workspace"
+# (response_routing.context_note).
+WORKSPACE_CONTEXT = (
+    "Connected connectors: hubspot, gmail\n"
+    "Files in the current project: q3_pipeline.csv, board_deck_2025.pptx, notes/okrs.md\n"
+    "Project instructions begin: You help the sales team with pipeline reviews."
+)
+
+# A direct answer, then the next message (after_router_answer).
+AIRPLANE_ANSWERED = [
+    user("when was the airplane invented"),
+    assistant(
+        "The Wright brothers made the first controlled, sustained, powered airplane "
+        "flight on December 17, 1903, near Kitty Hawk, North Carolina."
+    ),
+]
+
+OFFERED_ACTION = [
+    user("what's a good way to show quarterly revenue?"),
+    assistant("A bar chart by quarter works well. Want me to build one from your data?"),
+]
+
+
 CASES: list[dict] = [
     # ── small talk and general knowledge: direct ──
     {"id": "hello", "category": "small_talk", "expect": "direct",
@@ -179,4 +202,25 @@ CASES: list[dict] = [
     # ── names a file: agent (a code check catches these before any model) ──
     {"id": "file_mention", "category": "file", "expect": "agent",
      "history": [user("what's in q3_forecast.xlsx?")]},
+
+    # ── a project with files and connectors (ENG-6076): Jev reads their names ──
+    # The files no longer send every turn to the agent; a question about them still goes there.
+    {"id": "airplane_with_files", "category": "context", "expect": "direct",
+     "context": WORKSPACE_CONTEXT, "history": [user("when was the airplane invented")]},
+    {"id": "weather_with_files", "category": "context", "expect": "direct",
+     "context": WORKSPACE_CONTEXT, "history": [user("what's the weather in San Francisco today?")]},
+    {"id": "summarize_pipeline", "category": "context", "expect": "agent",
+     "context": WORKSPACE_CONTEXT, "history": [user("summarize my pipeline file")]},
+    {"id": "hubspot_deals", "category": "context", "expect": "agent",
+     "context": WORKSPACE_CONTEXT, "history": [user("how many open deals do we have this quarter?")]},
+
+    # ── follow-ups to a direct answer (after_router_answer): Jev routes them again ──
+    {"id": "follow_up_direct", "category": "follow_up", "expect": "direct", "after_router_answer": True,
+     "context": WORKSPACE_CONTEXT, "history": [*AIRPLANE_ANSWERED, user("and who flew first in Europe?")]},
+    {"id": "follow_up_pipeline", "category": "follow_up", "expect": "agent", "after_router_answer": True,
+     "context": WORKSPACE_CONTEXT,
+     "history": [*AIRPLANE_ANSWERED, user("ok, now chart the deal stages in my pipeline file")]},
+    # The answer offered an action: a typed yes is the agent's (a code check).
+    {"id": "yes_after_offer", "category": "follow_up", "expect": "agent", "after_router_answer": True,
+     "history": [*OFFERED_ACTION, user("yes")]},
 ]
