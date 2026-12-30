@@ -31,6 +31,15 @@ _ANY_HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 _LIST_ITEM = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 _CHECKBOX = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[([ xX])\](?:[ \t]+(.*))?")
 
+#: What an agent may write otherwise than the page does when it names a criterion (``_loose``): the bullet and the
+#: checkbox it copies, the shape of its quotes and dashes, and the marks around a word.
+_COPIED_CHECKBOX = re.compile(r"(?:(?:[-*+]|\d{1,9}[.)])\s+)?(?:\[[ xX]\](?:\s+|$))?")
+_STRAIGHT = str.maketrans(dict.fromkeys("‘’‚‛′", "'") | dict.fromkeys("“”„‟″", '"') | dict.fromkeys("‐‑‒–—―−", "-"))
+_STYLE_MARKS = re.compile(r"[*_~`]")
+_DASHES = re.compile(r"-+")
+#: Three dots or more, or an ellipsis, at the end of a criterion that an agent cut short.
+_CUT_SHORT = re.compile(r"\s*(?:\.{3,}|…)+$")
+
 #: A line that says nothing of its own: a code fence's or a comment's first or last line, a line of dashes, a table's
 #: line of dashes, or a bullet with no text.
 _NO_TEXT = re.compile(r"(?:[-*+_=~>|:\s]|\d{1,9}[.)]\s)*(?:(?:`{3,}|~{3,}).*|<!--)?")
@@ -54,7 +63,8 @@ class AcceptanceCheck(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     criterion: str = Field(min_length=1, description=(
-        "The criterion's text as the User story has it, or its start when no other criterion starts that way."
+        "The criterion's text as the User story has it, or its start when no other criterion starts that way. Cowork"
+        " drops a bullet or a checkbox you copy with it."
     ))
     met: bool = Field(description="true ticks the criterion's checkbox, and false clears it.")
 
@@ -93,14 +103,28 @@ def _page_blocks(lines: list[str]) -> list[Token]:
     return _BLOCKS.parse("\n".join([""] * start + lines[start:]))
 
 
+def _heading_label(inline: Token) -> str:
+    return " ".join(_label(inline.content).split()).casefold().removesuffix(":").rstrip()
+
+
 def _headings(*, tokens: list[Token], nested: bool = False) -> Iterator[_Heading]:
     """Each level 1 to 3 heading, marked with ``#`` or with an underline. One inside a list or a quote starts no
     section, so only ``nested`` includes it."""
     for token, inline in zip(tokens, tokens[1:]):
         if token.type == "heading_open" and token.tag in ("h1", "h2", "h3") and (nested or token.level == 0):
             assert token.map is not None
-            yield _Heading(line=token.map[0], after=token.map[1], level=int(token.tag[1]),
-                           label=" ".join(_label(inline.content).split()).casefold().removesuffix(":").rstrip())
+            yield _Heading(line=token.map[0], after=token.map[1], level=int(token.tag[1]), label=_heading_label(inline))
+
+
+def _without_heading(text: str, *, label: str) -> str:
+    """``text`` without its first line when that is a heading of any level that reads ``label``, and without the blank
+    lines around the rest."""
+    text = _LEADING_BLANK_LINES.sub("", text)
+    first = _BLOCKS.parse(text)[:2]
+    if first and first[0].type == "heading_open" and _heading_label(first[1]) == label:
+        assert first[0].map is not None
+        text = _LEADING_BLANK_LINES.sub("", "".join(_LINE_BREAK.split(text)[2 * first[0].map[1]:]))
+    return text.rstrip()
 
 
 def _is_comment(token: Token) -> bool:
@@ -200,17 +224,23 @@ def _require_sections_kept(*, lines: list[str], changed: str, start: int, end: i
 
 
 def _state_text(*, state: str, level: int = 2) -> str:
-    """``state`` as the section holds it: no hidden characters, no blank lines around it, and a code fence or a
-    comment it leaves open closed (``_with_blocks_closed``). A heading of ``level`` or a higher one, or a fold, would
-    end the section, so it is refused."""
-    text = _with_blocks_closed(_LEADING_BLANK_LINES.sub("", strip_hidden_characters(text=state).rstrip()))
+    """``state`` as the section holds it: no State heading of its own, no hidden characters, no blank lines around it,
+    and a code fence or a comment it leaves open closed (``_with_blocks_closed``). A heading of ``level`` or a higher
+    one, or a fold, would end the section, so it is refused."""
+    text = _with_blocks_closed(_without_heading(strip_hidden_characters(text=state), label=_STATE))
     if not text:
         raise StoryUpdateRefused("invalid_argument", hint=(
             "State holds no text. Leave it out to keep the section as it is."
         ))
     lines = text.split("\n")
     tokens = _BLOCKS.parse(text)
-    if any(heading.level <= level for heading in _headings(tokens=tokens, nested=True)):
+    heading = next((heading for heading in _headings(tokens=tokens, nested=True) if heading.level <= level), None)
+    if heading is not None and heading.after - heading.line > 1:
+        raise StoryUpdateRefused("invalid_argument", hint=(
+            f'State holds a line of text right above "{lines[heading.after - 1].strip()}", which Markdown reads as a'
+            f" level {heading.level} heading. Leave a blank line between them."
+        ))
+    if heading is not None:
         raise StoryUpdateRefused("invalid_argument", hint=(
             f"State holds a level 1 {'or' if level == 2 else 'to'} {level} heading. Send the section's text without one."
         ))
@@ -386,12 +416,32 @@ def _listed(criteria: Sequence[_Criterion]) -> str:
     return f"{shown}; and {more} more" if more > 0 else shown
 
 
+def _loose(text: str) -> str:
+    """``text`` without the differences that make it no other criterion: a copied bullet and checkbox, the shape of its
+    quotes and dashes, emphasis and code marks, letter case and a full stop at its end."""
+    text = _STYLE_MARKS.sub("", _COPIED_CHECKBOX.sub("", text, count=1).translate(_STRAIGHT))
+    return " ".join(_DASHES.sub("-", text).split()).casefold().removesuffix(".").rstrip()
+
+
+def _matching(*, criteria: Sequence[_Criterion], text: str) -> list[_Criterion]:
+    """The criteria ``text`` may name: by its whole text, or by a beginning no other criterion has, as the page writes
+    them, and else the same way without the differences ``_loose`` drops. Text that ends in dots is a beginning."""
+    same = [criterion for criterion in criteria if criterion.text == text]
+    begins = [criterion for criterion in criteria if text and criterion.text.startswith(text)]
+    if same or len(begins) == 1:
+        return same or begins
+    start = _CUT_SHORT.sub("", text)
+    loose = _loose(start)
+    same = [criterion for criterion in criteria if loose and _loose(criterion.text) == loose]
+    if same and start == text:
+        return same
+    return [criterion for criterion in criteria if loose and _loose(criterion.text).startswith(loose)]
+
+
 def _named(*, criteria: Sequence[_Criterion], check: AcceptanceCheck) -> _Criterion:
-    """The one criterion ``check`` names: by its whole text, or else by a beginning no other criterion has."""
+    """The one criterion ``check`` names (``_matching``)."""
     text = _plain(check.criterion)
-    matches = [criterion for criterion in criteria if criterion.text == text] or [
-        criterion for criterion in criteria if text and criterion.text.startswith(text)
-    ]
+    matches = _matching(criteria=criteria, text=text)
     if not matches:
         raise StoryUpdateRefused("criterion_not_found", hint=(
             f'No acceptance checkbox reads "{text[:_CHOICE_MAX_CHARS]}". The User story has: {_listed(criteria)}.'
@@ -435,7 +485,12 @@ def with_update(
     with nothing changed. A page with no State section gets one at its end. The text the user typed under ``## State``,
     whose lines are ``user_lines``, stays one blank line below ``state`` (``kept_user_text``)."""
     if checks:
-        markdown = _with_checks(markdown=markdown, checks=checks)
+        try:
+            markdown = _with_checks(markdown=markdown, checks=checks)
+        except StoryUpdateRefused as refused:
+            if state is None:
+                raise
+            raise StoryUpdateRefused(str(refused), hint=f"{refused.hint} State wasn't saved either.") from None
     return markdown if state is None else _with_state(markdown=markdown, state=state, user_lines=user_lines)
 
 

@@ -17,7 +17,7 @@ from cowork.factory.ask_records import Harness
 from cowork.factory.go_records import GoPick
 from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, FlowAgent
 from cowork.factory.work_items import join_work_item
 from cowork.factory.write_path import write_transaction
 from tests.factory import test_factory_mcp as mcp
@@ -168,6 +168,18 @@ async def test_a_build_whose_label_no_approved_split_names_owns_its_stage(signed
     builder = started(scope, "builder", part_label="API")
     assert await mcp.library_call(client, builder, TOOL, state="Built.") == saved_as(3)
     assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", "Built.")
+
+
+@pytest.mark.parametrize("state", sorted(CLOSED_WORK_ITEM_STATES))
+async def test_a_closed_work_item_is_named_as_the_reason(signed_story, factory_home, state):
+    item, scope, _, client = await signed_story()
+    builder = started(scope, "builder")
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(FactoryWorkItemRow, item.id).state = state
+    assert await mcp.library_call(client, builder, TOOL, state="Built.") == (
+        f"work_item_closed: The work item is {state}, so its User story takes no update. Record your work in your"
+        " section of the Findings with library_write.")
+    assert note_text(factory_home, item.notes_page_id) == PLAN
 
 
 async def test_plan_and_the_coordinator_are_refused(signed_story, factory_home):

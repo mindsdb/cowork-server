@@ -30,9 +30,10 @@ caller = mcp.caller
 TOOL = "work_item_note_append"
 #: What every other agent's call answers.
 NOT_THE_COORDINATOR = (
-    "wrong_agent: Only the coordinator adds text to a User story, when the user asks it to. Build, Debug, Review and"
-    " Answer update its State and its acceptance checkboxes with user_story_update. Record anything else in your"
-    " section of the Findings with library_write."
+    "wrong_agent: Only the coordinator adds text to a User story, when the user asks it to. For a line the user asked"
+    " you for, tell them to type it on the page or to ask the coordinator. Build, Debug, Review and Answer update its"
+    " State and its acceptance checkboxes with user_story_update. Record anything else in your section of the Findings"
+    " with library_write."
 )
 ORIGINAL = "Original request"
 

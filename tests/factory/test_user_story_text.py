@@ -178,9 +178,44 @@ def test_criteria_that_read_the_same_are_never_guessed():
     assert str(refused) == "criterion_ambiguous" and refused.hint.startswith('2 acceptance checkboxes match "It works"')
 
 
+@pytest.mark.parametrize(("written", "sent"), [
+    ("It retries three times.", "- [ ] It retries three times."), ("It retries three times.", "* [x] It retries three times"),
+    ("It retries three times.", "2. It retries three times."), ("It retries three times.", "It retries three times"),
+    ("It retries three times", "It retries three times."), ("It retries three times.", "it retries THREE times."),
+    ("It's “done” – at last.", "It's \"done\" - at last."), ("It's \"done\" -- at last.", "It’s “done” — at last."),
+    ("Run `sync --all` **twice**.", "Run sync --all twice."), ("Run sync --all twice.", "Run `sync --all` *twice*."),
+    ("It retries three times.", "It retries three..."), ("It retries three times.", "It retries **three**…"),
+    ("It retries three times.", "It retries three times..."), ("- [ ] It retries.", "It retries."), ("Straße", "STRASSE"),
+], ids=[
+    "a copied checkbox", "a copied ticked one", "a copied number", "no full stop", "a full stop", "case",
+    "straight marks", "curly marks", "marks left out", "marks added", "three dots", "an ellipsis", "dots after it all",
+    "a box twice on the page", "a folded letter",
+])
+def test_a_criterion_is_found_when_only_its_marks_differ(written, sent):
+    page = f"## Acceptance criteria\n\n- [ ] {written}\n- [ ] Another one\n"
+    assert with_update(markdown=page, state=None, checks=[check(sent)]) == page.replace("- [ ] ", "- [x] ", 1)
+
+
+def test_a_criterion_whose_marks_differ_is_never_guessed():
+    page = "## Acceptance criteria\n\n- [ ] It works.\n- [ ] It works offline\n- [ ] `It` logs\n- [ ] *It* logs\n"
+    # The whole text wins over a beginning, with its marks and without them.
+    for sent in ("It works", "it works", "- [ ] It works"):
+        assert with_update(markdown=page, state=None, checks=[check(sent)]) == page.replace("[ ]", "[x]", 1)
+    for sent in ("It works...", "It logs", "it"):
+        assert str(refusal(page, checks=[check(sent)])) == "criterion_ambiguous"
+    for sent in ("...", "- [ ]", "**", "It fails", "works"):
+        assert str(refusal(page, checks=[check(sent)])) == "criterion_not_found"
+
+
+def test_a_refused_check_says_that_state_was_not_saved_either():
+    for page, checks in ((STORY, [check("It sings.")]), (STORY, [check("It")]), ("# Plan\n", [check("It sings.")])):
+        assert refusal(page, checks=checks).hint.endswith("Nothing changed.")
+        assert refusal(page, state="Done.", checks=checks).hint.endswith("Nothing changed. State wasn't saved either.")
+
+
 def test_one_refused_check_refuses_the_whole_update():
     refused = refusal(STORY, state="Code is done.", checks=[check("It retries three times."), check("It sings.")])
-    assert str(refused) == "criterion_not_found" and refused.hint.endswith("Nothing changed.")
+    assert str(refused) == "criterion_not_found"
     refused = refusal(STORY, checks=[check("It retries three times."), check("It retries", False)])
     assert str(refused) == "invalid_argument" and "disagree" in refused.hint
     assert str(refusal(STORY, state="## Done", checks=[check("It retries three times.")])) == "invalid_argument"
@@ -210,6 +245,29 @@ def test_state_ends_at_the_next_heading_however_it_is_written(heading):
 def test_state_takes_no_heading_and_no_fold(state):
     refused = refusal(STORY, state=state)
     assert str(refused) == "invalid_argument" and refused.hint.startswith("State holds a ")
+
+
+@pytest.mark.parametrize("heading", ["# State", "## State", "### **State:**", "#### state ##", "State\n---", "\n\n## State"])
+def test_states_own_heading_is_dropped(heading):
+    assert with_update(markdown=STORY, state=f"{heading}\n\nDone.", checks=[]) == STORY.replace("Nothing started.", "Done.")
+    assert kept_user_text(markdown=f"{STORY}\nMine.\n", state=f"{heading}\nMine.", user_lines={"Mine."}) is None
+    assert "holds no text" in refusal(STORY, state=heading).hint
+
+
+def test_only_a_first_heading_that_reads_state_is_dropped():
+    for state in ("Done.\n\n## State", "## State of the work\n\nDone.", "## State\n\n## State\n\nDone."):
+        assert refusal(STORY, state=state).hint.startswith("State holds a level 1 or 2 heading")
+    assert "\nState\n\nDone.\n" in with_update(markdown=STORY, state="State\n\nDone.", checks=[])
+
+
+@pytest.mark.parametrize("line", ["---", "===", "-"])
+def test_text_right_above_a_line_of_dashes_is_refused_with_the_rule_named(line):
+    refused = refusal(STORY, state=f"The tests pass.\n{line}\nReview is next.")
+    assert refused.agent_text() == (
+        f'invalid_argument: State holds a line of text right above "{line}", which Markdown reads as a level'
+        f' {1 if line == "===" else 2} heading. Leave a blank line between them.')
+    fixed = f"The tests pass.\n\n---\nReview is next."
+    assert with_update(markdown=STORY, state=fixed, checks=[]) == STORY.replace("Nothing started.", fixed)
 
 
 def test_state_may_quote_a_heading_in_a_fence():

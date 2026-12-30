@@ -116,7 +116,7 @@ from cowork.factory.user_story_text import (
     AcceptanceCheck, StoryUpdateRefused, kept_user_text, users_state_lines, with_text_before_state, with_update,
 )
 from cowork.factory.work_item_contracts import (
-    ORIGIN_URL_MAX_CHARS, SUGGESTION_NOTES_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth,
+    CLOSED_WORK_ITEM_STATES, ORIGIN_URL_MAX_CHARS, SUGGESTION_NOTES_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth,
     RepositoriesFrom, RepositoriesOutcome, SourceLink, TodoTitle, WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
@@ -1087,6 +1087,11 @@ def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryU
             )
         except WorkItemNotFound:
             raise ToolRefusal("not_your_work_item") from None
+        if item.state in CLOSED_WORK_ITEM_STATES:
+            raise ToolRefusal(
+                f"work_item_closed: The work item is {item.state}, so its User story takes no update. Record your work in"
+                " your section of the Findings with library_write."
+            )
         # A Build that owns its split plan stays its stage's agent while the parts' Builds run beside it.
         if (builds_a_split_part(session=session, session_id=caller.session_id, item=item)
                 or current_flow_session(session=session, item=item, same_part_as=caller.session_id) != caller.session_id):
@@ -1700,9 +1705,10 @@ WORK_ITEM_NOTE_APPEND = Tool(
     explains_invalid_arguments=True,
     # An agent whose frame came from an earlier build still calls it, and reads where its text goes instead.
     scope_refusal=(
-        "wrong_agent: Only the coordinator adds text to a User story, when the user asks it to. Build, Debug, Review"
-        " and Answer update its State and its acceptance checkboxes with user_story_update. Record anything else in"
-        " your section of the Findings with library_write."
+        "wrong_agent: Only the coordinator adds text to a User story, when the user asks it to. For a line the user"
+        " asked you for, tell them to type it on the page or to ask the coordinator. Build, Debug, Review and Answer"
+        " update its State and its acceptance checkboxes with user_story_update. Record anything else in your section of"
+        " the Findings with library_write."
     ),
 )
 
