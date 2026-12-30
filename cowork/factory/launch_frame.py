@@ -24,7 +24,7 @@ from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_records import Harness, Proposal, proposal_of
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
-from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
+from cowork.factory.handoffs import PLAN_STEPS, build_step_label, following_agent, sign_off_successor, step_allowed
 from cowork.factory.models import AskRow
 from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL
 from cowork.factory.source_text import strip_hidden_characters
@@ -216,7 +216,7 @@ _CLAUDE_CODE_SPLIT_REPORT = (" The one exception is a split's `step_done`, which
 
 
 def _skill_stops(steps: Sequence[StageStep] | None) -> list[str]:
-    """The ids of the stops the skill declares, in the stage's order. Only a declared step has a label."""
+    """The ids of the stops the skill declares, in the stage's order. Only a declared stop has a label."""
     return [step.id for step in steps or () if step.label is not None and step.kind == "stop"]
 
 
@@ -370,8 +370,8 @@ def agent_frame(
     ``messages_sessions`` says that a paragraph after the frame names Claude Code sessions the agent may message
     (``message_sessions.message_sessions_instruction``), so the frame doesn't rule out SendMessage. ``stage_steps``
     are the steps the launch recorded for a skill that declares its own, whose stops the frame names beside
-    Factory's. A part of a split Build records none (``names_split_part``), so a Build that recorded them owns its
-    stage and reads the whole frame, whatever label its proposal carries."""
+    Factory's, and whose name for Push fixes it uses. A part of a split Build records none (``names_split_part``), so
+    a Build that recorded them owns its stage and reads the whole frame, whatever label its proposal carries."""
     if item is None or flow_agent == "coordinator":
         return ""
     served = served_tools(flow_agent=flow_agent, harness=harness, work_item_id=item.id)
@@ -433,7 +433,8 @@ def agent_frame(
             lines.append("You have no stops.")
         if flow_agent == "review":
             if DRAFT_PR_TOOL in served:
-                lines.append(f"At Push fixes, after the fix plan approval and before the sign-off, {DRAFT_PR_CALL}")
+                push_step = build_step_label(flow_agent=flow_agent, steps=stage_steps)
+                lines.append(f"At {push_step}, after the fix plan approval and before the sign-off, {DRAFT_PR_CALL}")
             lines.append(REVIEW_THREADS_TEXT)
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     if flow_agent == "start_work":
@@ -524,14 +525,20 @@ def names_split_part(*, session: Session, item: WorkItem, proposal: Proposal | N
     it."""
     if proposal is None or proposal.part_label is None or proposal.flow_agent != "build":
         return False
+    return approved_split_names(session=session, owner=item.owner_user_id, project_id=item.project_id,
+                                work_item_id=item.id, part_label=proposal.part_label)
+
+
+def approved_split_names(*, session: Session, owner: str, project_id: str, work_item_id: str, part_label: str) -> bool:
+    """Whether the work item's newest split plan is approved and names this part."""
     plans = session.exec(select(AskRow).where(
-        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        AskRow.user_id == owner, AskRow.project_id == project_id, AskRow.work_item_id == work_item_id,
         AskRow.source == "sidecar", AskRow.kind == "plan_review", col(AskRow.handoff)["kind"].as_string() == "plan",
         col(AskRow.handoff)["flow_agent"].as_string() == "build",
     ).order_by(col(AskRow.opened_seq).desc())).all()
     split = next((plan for plan in plans if plan.parts), None)
     return (split is not None and split.state == "answered" and split.decision == "approve_review_edits"
-            and any(part["label"] == proposal.part_label for part in split.parts))
+            and any(part["label"] == part_label for part in split.parts))
 
 
 def frame_step_ids() -> dict[FlowAgent, frozenset[str]]:

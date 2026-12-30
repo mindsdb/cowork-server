@@ -15,6 +15,7 @@ from cowork.factory.cloud import FactoryCaller
 from cowork.factory.contract import LaunchMode
 from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.findings_document import findings_page_id, latest_contributors
+from cowork.factory.launch_frame import approved_split_names
 from cowork.factory.library import page_writer_name, project_labels
 from cowork.factory.library_contracts import IMAGE_KIND, PageKind
 from cowork.factory.library_listing import listed
@@ -27,7 +28,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.session_state import SessionState, StateGroup, state_group
 from cowork.factory.snapshot import handoffs_under_way
-from cowork.factory.stage_steps import StageStep, default_steps
+from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, FACTORY_STOPS, StageStep, default_steps
 from cowork.factory.start_routes import start_owner
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, SHORT_WORK_ITEM_ID_CHARS, FlowAgent, ItemType, WorkItemState, WorkKind,
@@ -55,8 +56,8 @@ class WorkItemHit(_Hit):
     work_kind: WorkKind | None
     flow_step: FlowAgent | None
     agent_step: str | None
-    #: The label that the agent's skill declares for ``agent_step``; None at one of Factory's own steps, whose names
-    #: the window holds.
+    #: The label that the agent's skill or its kind's declares for ``agent_step``, or renames Factory's step to; None
+    #: at a step under Factory's name, which the window holds.
     agent_step_label: str | None = None
     needs_you: bool
     running: bool
@@ -136,32 +137,42 @@ def _id_match(*, item_id: ColumnElement, needle: str) -> ColumnElement[bool]:
     return item_id == needle
 
 
-def _declared_step_labels(*, session: Session, owner: str, hits: list[WorkItemHit]) -> dict[str, str]:
+def _declared_step_labels(*, session: Session, owner: str, hits: list[WorkItemHit]) -> dict[str, str | None]:
     """The label of each hit's ``agent_step`` by the hit's id, from the steps that the launch of its current agent
-    pinned. One read covers every hit, and none runs while each hit is at one of Factory's own steps."""
+    pinned. One read covers every hit, and none runs while each hit is at a step whose name nobody can change. A launch
+    whose go names a part takes one more, for the split plan."""
     declared = {
-        hit.id: hit for hit in hits if hit.flow_step is not None and hit.agent_step is not None
-        and all(step.id != hit.agent_step for step in default_steps(hit.flow_step, hit.work_kind))
+        hit.id: hit for hit in hits if hit.flow_step in CUSTOMIZABLE_STAGES and hit.agent_step is not None
+        and hit.agent_step not in FACTORY_STOPS
     }
     if not declared:
         return {}
     projection = _sessions.c.projection
     item_id = projection["work_item_id"].as_string()
+    ask = AskRow.__table__.c
+    part_label = select(ask.proposal["part_label"].as_string()).where(
+        ask.launch_session_id == _sessions.c.session_id, ask.proposal["part_label"].as_string().is_not(None),
+    ).limit(1).scalar_subquery()
     agents = session.execute(select(
         item_id.label("item_id"), _sessions.c.project_id, projection["flow_agent"].as_string().label("flow_agent"),
-        projection["stage_steps"].label("stage_steps"),
+        projection["stage_steps"].label("stage_steps"), part_label.label("part_label"),
     ).where(
         _sessions.c.user_id == owner, item_id.in_(list(declared)),
     ).order_by(json_seq(projection["launch_seq"]).nulls_first())).all()
-    labels: dict[str, str] = {}
+    labels: dict[str, str | None] = {}
     for agent in agents:
         hit = declared[agent.item_id]
         if (agent.project_id, agent.flow_agent) != (hit.project_id, hit.flow_step):
             continue
-        # A start clears the work item's step, so the newest launch that declares it is the one that reported it.
-        for step in map(StageStep.model_validate, agent.stage_steps or ()):
-            if step.id == hit.agent_step and step.label is not None:
-                labels[hit.id] = step.label
+        if agent.stage_steps is None and agent.part_label is not None and approved_split_names(
+            session=session, owner=owner, project_id=hit.project_id, work_item_id=hit.id, part_label=agent.part_label,
+        ):
+            # A part of a split Build pins no steps, and the Build that owns the split reports them.
+            continue
+        steps = ([StageStep.model_validate(step) for step in agent.stage_steps] if agent.stage_steps
+                 else default_steps(hit.flow_step, hit.work_kind))
+        # A start clears the work item's step, so the newest launch that holds it is the one that reported it.
+        labels.update({hit.id: step.label for step in steps if step.id == hit.agent_step})
     return labels
 
 

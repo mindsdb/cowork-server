@@ -24,7 +24,7 @@ from cowork.models.skill_user_setting import SkillUserSetting
 from cowork.services.skill_adaptation import THIN_HEADER
 from cowork.services.skills import SkillService
 from tests.factory.test_launch_go import (  # noqa: F401 - the fixture
-    BEARER, DESKTOP, OWNER, WINDOW, _client, store,
+    BEARER, DESKTOP, OWNER, WINDOW, _client, launches_of, store,
 )
 from tests.factory.test_skill_layer_routes import projects, write_skill  # noqa: F401 - the fixtures
 from tests.factory.test_snapshot_part_label import _launch_build, feature  # noqa: F401 - the fixture
@@ -274,6 +274,163 @@ async def test_a_version_with_text_keeps_it_when_a_step_goes(store):  # noqa: F8
         undone = await save(client, "debug", "start_work", {"steps": None})
         assert kind_of(undone, "debug")["version"] == {"form": "thin", "has_text": True, "applies": "yes"}
         assert "Read the logs first." in own_document("debug").read_text()
+
+
+def own_text(name: str, *, form: str | None = None, metadata: str = "", text: str = "Mine.") -> None:
+    """The person's own version of a built-in: their full copy, or with ``form`` thin, changes to the text below it."""
+    adapted = f'  cowork.adapted_from: "built-in@old"\n  {ADAPTED_FORM}: "{form}"\n' if form else ""
+    write_skill(SkillService(LOCAL_SCOPE).root / name, text=(
+        f'---\nname: {name}\ndescription: {name}.\nmetadata:\n  cowork.builtin: "{name}"\n{adapted}{metadata}---\n{text}\n'))
+
+
+def edited(stage: dict) -> list[str]:
+    return [step["id"] if step["label"] is None else f"{step['id']}={step['label']}" for step in stage["steps"]]
+
+
+async def test_your_own_text_renames_and_removes_factorys_work_steps(store):  # noqa: F811
+    own_text("start-work", form="copy")
+    own_text("kickoff-ticket")
+    own_text("review-own-pr")
+    async with _client() as client:
+        before = await read(client)
+        for kind, agent, rename, remove in (
+            ("feature", "start_work", ["draft", "ticket_draft"], ["draft", "ticket_draft"]),
+            ("feature", "build", ["code"], []), ("feature", "review", ["push_fixes"], []),
+            ("debug", "review", ["verify", "push_fixes"], ["verify"]), ("debug", "debug", [], []),
+        ):
+            stage = stage_of(before, kind, agent)
+            assert (stage["rename_steps"], stage["remove_steps"]) == (rename, remove), (kind, agent)
+        renamed = await save(client, "feature", "start_work", {"steps": [
+            {"id": "draft", "label": "Look around"}, DESIGN, *factory("sign_off", "create_ticket")]})
+        plan = stage_of(renamed, "feature", "start_work")
+        assert edited(plan) == ["draft=Look around", "design_spec=Design spec", "sign_off", "create_ticket"]
+        # A removed step can still come back, so the list keeps naming it.
+        assert plan["remove_steps"] == ["draft", "ticket_draft"]
+        assert plan["steps_are_mine"] and plan["slots"] == [0, 1, 2]
+        assert (await started_steps(client, kind="feature", agent="start_work"))["warnings"] == []
+        # Another kind's Plan runs the same skill with Factory's steps.
+        assert edited(stage_of(renamed, "small_fix", "start_work")) == PLAN
+        # General has no Create the ticket, and leaving it out removes nothing.
+        general = await save(client, "general", "start_work", {"steps": factory("ticket_draft", "sign_off")})
+        assert edited(stage_of(general, "general", "start_work")) == ["ticket_draft", "sign_off"]
+        # An id alone brings Factory's name back, and Factory's own list clears the kind's key.
+        back = await save(client, "feature", "start_work", {"steps": factory(*PLAN)})
+        assert edited(stage_of(back, "feature", "start_work")) == PLAN
+        assert kind_of(back, "feature")["version"] is None
+
+
+async def test_a_skill_you_picked_takes_edits_and_sending_its_own_steps_clears_them(store):  # noqa: F811
+    own_skill("my-build", metadata='  cowork.steps: "tests: Write tests, code"\n')
+    async with _client() as client:
+        assert stage_of(await read(client), "feature", "build")["rename_steps"] == []
+        chosen = stage_of(await save(client, "feature", "build", {"skill": "my-build"}), "feature", "build")
+        assert (edited(chosen), chosen["rename_steps"]) == (["plan", "tests=Write tests", "code", "sign_off"], ["code"])
+        tests = {"id": "tests", "label": "Write tests"}
+        renamed = await save(client, "feature", "build", {"steps": [
+            *factory("plan"), tests, {"id": "code", "label": "Implement"}, *factory("sign_off")]})
+        assert edited(stage_of(renamed, "feature", "build")) == ["plan", "tests=Write tests", "code=Implement", "sign_off"]
+        reset = await save(client, "feature", "build", {"steps": [*factory("plan"), tests, *factory("code", "sign_off")]})
+        build = stage_of(reset, "feature", "build")
+        assert (edited(build), build["steps_from_kind"]) == (["plan", "tests=Write tests", "code", "sign_off"], False)
+
+
+async def test_an_edit_stops_applying_when_the_stage_runs_factorys_text_again(store):  # noqa: F811
+    own_skill("my-build")
+    async with _client() as client:
+        await save(client, "feature", "build", {"skill": "my-build"})
+        await save(client, "feature", "build", {"steps": [
+            *factory("plan"), {"label": "Risks", "waits": True}, {"id": "code", "label": "Implement"}, *factory("sign_off")]})
+        build = stage_of(await save(client, "feature", "build", {"skill": None}), "feature", "build")
+        # The stop stays before Code, and Factory's step has its own name again.
+        assert (edited(build), build["rename_steps"]) == (["plan", "risks=Risks", "code", "sign_off"], [])
+        preview = await started_steps(client, kind="feature", agent="build")
+        assert [(warning["code"], warning["parent"]) for warning in preview["warnings"]] == [("skill_step_reserved", "code")]
+        assert preview["warning_revision"] is None
+
+
+async def test_your_edits_and_the_teams_steps_for_the_kind(store, projects, tmp_path, monkeypatch):  # noqa: F811
+    """Below the person's version sits the team's key, which applies to the skill the person still picks."""
+    kinds_source(store, tmp_path, monkeypatch, name="feature", text=(
+        '---\nname: feature\ndescription: Ours.\nmetadata:\n  cowork.builtin: "feature"\n'
+        '  cowork.steps.build: "code: Implement"\n---\nThe team\'s feature.\n')).switch(projects.auth, on=True)
+    own_skill("my-build")
+    async with _client() as client:
+        at = {"project_id": projects.auth}
+        assert edited(stage_of(await read(client, **at), "feature", "build")) == ["plan", "code", "sign_off"]
+        teams = stage_of(await save(client, "feature", "build", {"skill": "my-build"}, **at), "feature", "build")
+        assert (edited(teams), teams["steps_are_mine"]) == (["plan", "code=Implement", "sign_off"], False)
+        mine = await save(client, "feature", "build", {"steps": factory("plan", "code", "sign_off")}, **at)
+        assert stage_of(mine, "feature", "build")["steps_are_mine"] is True
+        assert edited(stage_of(mine, "feature", "build")) == ["plan", "code", "sign_off"]
+        same = await save(client, "feature", "build", {"steps": [
+            *factory("plan"), {"id": "code", "label": "Implement"}, *factory("sign_off")]}, **at)
+        assert stage_of(same, "feature", "build")["steps_are_mine"] is False
+
+
+BUILD = ["plan", "code", "sign_off"]
+
+
+@pytest.mark.parametrize(("kind", "agent", "steps", "detail"), [
+    ("feature", "start_work", [*factory("draft", "ticket_draft"), {"id": "sign_off", "label": "Approve"},
+                               *factory("create_ticket")], "stage_steps_reserved"),
+    ("feature", "start_work", factory("draft", "ticket_draft", "create_ticket"), "stage_steps_order"),
+    ("feature", "build", factory("plan", "sign_off"), "stage_steps_reserved"),
+    ("feature", "review", factory("fix_plan", "sign_off"), "stage_steps_reserved"),
+    ("feature", "build", [*factory("plan"), {"id": "code", "label": "Implement", "waits": True}, *factory("sign_off")],
+     "stage_steps_reserved"),
+    ("feature", "build", [*factory("plan"), {"id": "code", "label": "(removed)"}, *factory("sign_off")], "stage_steps_marker"),
+    ("feature", "build", [*factory(*BUILD[:2]), {"label": "(Removed)"}, *factory("sign_off")], "stage_steps_marker"),
+    ("feature", "review", [{"id": "verify", "label": "Try it"}, *factory("fix_plan", "push_fixes", "sign_off")],
+     "stage_steps_reserved"),
+    ("feature", "start_work", [{"id": "ticket_draft", "label": "Write"}, *factory("draft", "sign_off", "create_ticket")],
+     "stage_steps_order"),
+])
+async def test_your_own_text_changes_no_stop_no_build_step_and_no_order(store, kind, agent, steps, detail):  # noqa: F811
+    for name in ("start-work", "kickoff-ticket", "review-own-pr"):
+        own_text(name)
+    async with _client() as client:
+        refused = await put(client, kind, agent, {"steps": steps})
+        assert (refused.status_code, refused.json()["detail"]) == (422, detail)
+        assert kind_of(await read(client), kind)["version"] is None
+
+
+@pytest.mark.parametrize("runs", ["built_in", "thin", "settings_only", "shared"])
+async def test_text_you_did_not_write_keeps_factorys_steps(store, monkeypatch, tmp_path, runs):  # noqa: F811
+    if runs == "thin":
+        own_text("start-work", form="thin", text=f"{THIN_HEADER}\n- Read the logs first.")
+    elif runs == "settings_only":
+        own_text("start-work", form="thin", metadata='  cowork.steps: "risks: Risks"\n', text=THIN_HEADER)
+    elif runs == "shared":
+        folder = own_skill("start-work", root=tmp_path, metadata='  cowork.builtin: "start-work"\n').parent
+        monkeypatch.setattr(SkillService, "shared_with_owner", lambda self: {"start-work": folder})
+    async with _client() as client:
+        plan = stage_of(await read(client), "feature", "start_work")
+        assert plan["skill"]["layer"] == ("built_in" if runs == "built_in" else "yours")
+        assert (plan["rename_steps"], plan["remove_steps"]) == ([], [])
+        steps = [step if step["label"] else {"id": step["id"]} for step in (
+            {"id": step["id"], "label": step["label"]} for step in plan["steps"])]
+        for change in (steps[1:], [{"id": "draft", "label": "Look around"}, *steps[1:]]):
+            refused = await put(client, "feature", "start_work", {"steps": change})
+            assert (refused.status_code, refused.json()["detail"]) == (422, "stage_steps_reserved")
+
+
+async def test_a_launch_pins_the_name_you_gave_a_step(feature):  # noqa: F811
+    def pinned(session_id: str) -> list[tuple[str, str | None]]:
+        (launch,) = [row for row in launches_of(feature) if row.session_id == session_id]
+        return [(step["id"], step["label"]) for step in launch.data["stage_steps"]]
+
+    own_text("kickoff-ticket")
+    async with _client() as client:
+        await save(client, "feature", "build", {"steps": [
+            *factory("plan"), {"id": "code", "label": "Implement"}, *factory("sign_off")]})
+    first = await _launch_build(feature, ask_id="renamed", part_label=None)
+    implement = [("plan", None), ("code", "Implement"), ("sign_off", None)]
+    assert pinned(first) == implement
+    async with _client() as client:
+        await save(client, "feature", "build", {"steps": [
+            *factory("plan"), {"id": "code", "label": "Write it"}, *factory("sign_off")]})
+    second = await _launch_build(feature, ask_id="renamed-again", part_label=None)
+    assert (pinned(first), pinned(second)) == (implement, [("plan", None), ("code", "Write it"), ("sign_off", None)])
 
 
 async def test_reset_deletes_the_version_and_a_reset_of_nothing_is_fine(store):  # noqa: F811

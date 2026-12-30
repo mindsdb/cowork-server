@@ -2152,8 +2152,9 @@ def test_the_kind_stages_answer_the_window_mirrors():
         "StageSkill", "KindStage", "KindVersion", "KindStages", "FactoryKindStages", "StageStepWrite", "KindStageWrite",
     )} == {
         "StageSkill": ["name", "state", "layer", "source_name", "replaced"],
-        "KindStage": ["flow_agent", "skill", "factory_skill", "steps", "slots", "steps_from_kind", "steps_are_mine",
-                      "steps_below", "shared_kinds", "steps_invalid", "steps_lock", "skill_lock", "send_back_to"],
+        "KindStage": ["flow_agent", "skill", "factory_skill", "steps", "slots", "rename_steps", "remove_steps",
+                      "steps_from_kind", "steps_are_mine", "steps_below", "shared_kinds", "steps_invalid", "steps_lock",
+                      "skill_lock", "send_back_to"],
         "KindVersion": ["form", "has_text", "applies"],
         "KindStages": ["work_kind", "skill", "version", "lock", "stages"],
         "FactoryKindStages": ["project_id", "kinds"],

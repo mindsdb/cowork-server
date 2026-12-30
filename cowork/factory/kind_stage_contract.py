@@ -42,10 +42,14 @@ class KindStage(_Answer):
     skill: StageSkill
     #: The skill Factory built for the stage.
     factory_skill: str
-    #: Every step in order. A null label is one of Factory's own steps.
+    #: Every step in order. A null label is one of Factory's own steps under Factory's name.
     steps: list[StageStep]
     #: The places a new step can go, each as the index in ``steps`` it would take.
     slots: list[int]
+    #: The ids of Factory's steps the person can rename here, in stage order.
+    rename_steps: list[str]
+    #: The ids of Factory's steps the person can remove here, one they already removed included.
+    remove_steps: list[str]
     #: Whether the kind's skill declares the steps, in place of the stage's skill.
     steps_from_kind: bool
     #: Whether the person's own version of the kind's skill declares them, so sending null steps brings back
@@ -91,8 +95,9 @@ class FactoryKindStages(_Answer):
 
 
 class StageStepWrite(BaseModel):
-    """One step of a save, in the stage's order. Factory's own step is its id alone. A step of the person's has a
-    label, and an id only when it has been saved before."""
+    """One step of a save, in the stage's order. Factory's own step is its id alone, under Factory's name. With a label
+    it is renamed (``KindStage.rename_steps``), and left out of the list it is removed (``KindStage.remove_steps``). A
+    step of the person's has a label, and an id only when it has been saved before."""
 
     model_config = ConfigDict(extra="forbid")
 

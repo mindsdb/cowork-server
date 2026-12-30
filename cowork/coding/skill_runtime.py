@@ -23,6 +23,7 @@ from cowork.coding.contracts import CodingSession, ResolvedSkill
 from cowork.coding.guidance_items import discover_guidance_items, factory_document, is_factory_guidance, read_guidance_text
 from cowork.coding.project_models import CodeProject
 from cowork.coding.skill_layers import (
+    ADAPTED_FORM,
     AGENTS_KEY,
     BUNDLE_FILE,
     BUNDLED_FOLDER_MAX_BYTES,
@@ -68,6 +69,7 @@ from cowork.factory.stage_steps import (
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind, flow_agents
 from cowork.models.skill import is_factory_skill
+from cowork.schemas.skills import AdaptedForm
 from cowork.services.skill_adaptation import adapted_team_copy, team_copy_store
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, BUILTIN_SKILL_SLUGS, CodeSkillService
 
@@ -213,6 +215,21 @@ class StageSkills:
     steps_locked: bool
     #: The kind's skill declares the steps. A kind of one stage can share its skill's name with that stage.
     steps_from_kind: bool = False
+    #: The person wrote the text ``agent`` gives: their own skill or their full copy of a built-in, never a thin version,
+    #: which adds to the text below it, nor a skill someone shared with them.
+    own_text: bool = False
+
+    @property
+    def edits_steps(self) -> bool:
+        """Whether the declaration can rename and remove Factory's work steps."""
+        return self.steps_from_kind and self.own_text
+
+
+def _own_text(*, reader: SkillReader, name: str) -> bool:
+    return any(
+        winner.layer == "yours" and not winner.shared_with_user and winner.metadata.get(ADAPTED_FORM) != AdaptedForm.THIN
+        for winner in reader.lookup(name)[:1]
+    )
 
 
 def _managed_steps(*, name: str, layers: SkillLayers) -> bool:
@@ -236,11 +253,12 @@ def stage_skills(*, reader: SkillReader, work_kind: WorkKind | None, flow_agent:
     agent = default if skill_locked else agent_pairs(metadata.get(AGENTS_KEY, "")).get(
         flow_agent.replace("_", "-"), default)
     steps_locked = skill_locked or (held and agent != default and _managed_steps(name=agent, layers=reader.layers))
+    own_text = _own_text(reader=reader, name=agent)
     if key is not None and key in metadata and not steps_locked:
         return StageSkills(agent=agent, steps_skill=kind, declaration=metadata[key], skill_locked=skill_locked,
-                           steps_locked=False, steps_from_kind=True)
+                           steps_locked=False, steps_from_kind=True, own_text=own_text)
     return StageSkills(agent=agent, steps_skill=agent, declaration=reader.metadata(agent).get(STEPS_KEY, ""),
-                       skill_locked=skill_locked, steps_locked=steps_locked)
+                       skill_locked=skill_locked, steps_locked=steps_locked, own_text=own_text)
 
 
 def _unused_steps(*, reader: SkillReader, roots: Sequence[str], work_kind: WorkKind | None, flow_agent: FlowAgent,
@@ -367,7 +385,7 @@ def resolve_factory_graph(
             warnings.append(FactorySkillWarning(code="skill_catalog_budget", name=agent))
     try:
         stage_steps, reserved = resolve_steps(
-            declaration=stage.declaration, flow_agent=flow_agent, work_kind=work_kind,
+            declaration=stage.declaration, flow_agent=flow_agent, work_kind=work_kind, edits=stage.edits_steps,
         )
     except StepsError as error:
         stage_steps = None

@@ -15,8 +15,8 @@ from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.session import get_engine
 from cowork.db.units import unit_session
-from cowork.factory.ask_broker import get_ask_broker
-from cowork.factory.ask_records import Ask, AskKind, Grant, Proposal, ask_row
+from cowork.factory.ask_broker import get_ask_broker, settle_in_transaction
+from cowork.factory.ask_records import Ask, AskKind, Grant, Handoff, Proposal, ProposedPart, ask_row
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH, FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import append_event
@@ -600,6 +600,60 @@ def test_a_work_item_hit_names_a_step_its_current_agents_skill_declares(
         "declared": "Design check", "launched again": "New", "built in": None, "not reported": None,
         "not started": None,
     }
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_work_item_hit_names_factorys_step_as_its_current_agent_was_launched_with_it(
+    factory_home, factory_work_item_project, library_api,
+):
+    def split(item):
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = ask_row(ask=Ask(
+                ask_id=str(uuid4()), kind="plan_review", summary="Two changes", answerable_in=["inbox"], work_item_id=item.id,
+                handoff=Handoff(kind="plan", flow_agent="build", report_written=False),
+                parts=[ProposedPart(label="api", behavior="Serve the list", low_hours=1, high_hours=2, repository_ids=[])],
+            ), user_id="owner", project_id=item.project_id, source="sidecar")
+            db.add(row)
+            db.flush()
+            settle_in_transaction(session=db, row=row, decision="approve_review_edits", source="window", answered_in="inbox")
+
+    def launched(item, *, label, part):
+        session_id = str(uuid4())
+        if part:
+            with write_transaction(db_uri=factory_home.db_uri) as db:
+                row = ask_row(ask=Ask(
+                    ask_id=str(uuid4()), kind="next_agent", summary="Build the api part", answerable_in=["inbox"],
+                    work_item_id=item.id, proposal=Proposal(
+                        flow_agent="build", work_item_id=item.id, start_line="Build", harness="claude_code",
+                        launch_mode="own_login", working_folder="/tmp/work", part_label="api"),
+                ), user_id="owner", project_id=item.project_id, source="sidecar")
+                row.launch_session_id = session_id
+                db.add(row)
+        steps = None if label is None else [
+            step.model_copy(update={"label": label}) if step.id == "code" else step for step in default_steps("build", None)]
+        append_event(db_uri=factory_home.db_uri, event=SessionLaunching(
+            user_id="owner", project_id=item.project_id, work_item_id=item.id, session_id=session_id, harness="claude_code",
+            source="launcher", data=SessionLaunchingData(name="Build", flow_agent="build", mode="manual", stage_steps=steps),
+        ))
+
+    for title, launches, approved, expected in (
+        ("Renamed once", [("Implement", False)], False, "Implement"),
+        ("Renamed again", [("Implement", False), ("Write it", False)], False, "Write it"),
+        # A later attempt with Factory's steps reports Factory's step, and a part of the split reports none.
+        ("Renamed no more", [("Implement", False), (None, False)], False, None),
+        ("Renamed split", [("Implement", False), (None, True)], True, "Implement"),
+        # A part that no approved split names is the whole Build.
+        ("Renamed unsplit", [("Implement", False), (None, True)], False, None),
+    ):
+        item = _create(factory_home, factory_work_item_project, title)
+        if approved:
+            split(item)
+        for label, part in launches:
+            launched(item, label=label, part=part)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            _change_item(db=db, item=item, state="in_progress", flow_step="build", agent_step="code")
+        (hit,) = [hit for hit in _search(client=library_api, q=title) if hit["type"] == "work_item"]
+        assert (hit["agent_step"], hit["agent_step_label"]) == ("code", expected), title
 
 
 @pytest.mark.usefixtures("handoff_held")

@@ -6,6 +6,7 @@ version of that skill, which holds only the keys they changed (``skill_layers.ch
 import threading
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import NamedTuple, get_args
 from uuid import UUID
 
@@ -23,7 +24,7 @@ from cowork.factory.kind_stage_contract import (
 from cowork.factory.launches import dependency_layers, new_project_skill_layers
 from cowork.factory.stage_steps import (
     CUSTOMIZABLE_STAGES, KIND_STEP_KEYS, STEPS_KEY, StageStep, StepsError, built_in_step, declaration_for, default_steps,
-    stage_steps, step_id_for, step_slots,
+    removable_steps, renamable_steps, stage_steps, step_id_for, step_slots,
 )
 from cowork.factory.starter_skills import AGENT_SKILLS, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind, flow_agents
@@ -133,7 +134,8 @@ class _Steps(NamedTuple):
 
 def _steps(*, stage: StageSkills, flow_agent: FlowAgent, work_kind: WorkKind) -> _Steps:
     try:
-        return _Steps(stage_steps(declaration=stage.declaration, flow_agent=flow_agent, work_kind=work_kind), False)
+        return _Steps(stage_steps(declaration=stage.declaration, flow_agent=flow_agent, work_kind=work_kind,
+                                  edits=stage.edits_steps), False)
     except StepsError:
         return _Steps(default_steps(flow_agent, work_kind), True)
 
@@ -151,9 +153,13 @@ def _stage(*, reader: SkillReader, below: SkillReader, own: _Own, work_kind: Wor
     steps, invalid = _steps(stage=stage, flow_agent=flow_agent, work_kind=work_kind)
     key = KIND_STEP_KEYS.get(flow_agent)
     lock = "factory" if flow_agent not in CUSTOMIZABLE_STAGES else "managed" if stage.steps_locked else None
+    edits = lock is None and stage.own_text
     return KindStage(
         flow_agent=flow_agent, skill=_skill(reader=reader, name=stage.agent), factory_skill=AGENT_SKILLS[flow_agent],
-        steps=steps, slots=[] if lock else step_slots(steps=steps, flow_agent=flow_agent, work_kind=work_kind),
+        steps=steps,
+        slots=[] if lock else step_slots(steps=steps, flow_agent=flow_agent, work_kind=work_kind, edits=edits),
+        rename_steps=renamable_steps(flow_agent, work_kind) if edits else [],
+        remove_steps=removable_steps(flow_agent, work_kind) if edits else [],
         steps_from_kind=stage.steps_from_kind, steps_are_mine=stage.steps_from_kind and key in own.metadata,
         steps_below="team" if lower.steps_from_kind else "stage_skill", shared_kinds=0, steps_invalid=invalid,
         steps_lock=lock, skill_lock="managed" if stage.skill_locked else None,
@@ -192,7 +198,7 @@ def read_kind_stages(*, session: Session, project_id: UUID | None) -> FactoryKin
 
 
 def _written_steps(*, steps: Sequence[StageStepWrite]) -> list[StageStep]:
-    """The steps a save sends, with an id for each new one."""
+    """The steps a save sends, with an id for each new one. ``declaration_for`` checks a rename of Factory's step."""
     taken = {step.id for step in steps if step.id is not None}
     written: list[StageStep] = []
     for step in steps:
@@ -207,8 +213,6 @@ def _written_steps(*, steps: Sequence[StageStepWrite]) -> list[StageStep]:
         if step_id is None:
             step_id = step_id_for(label=label, taken=taken)
             taken.add(step_id)
-        elif built_in_step(step_id) is not None:
-            raise StepsError("reserved", f"Use another id for {step_id}, which is one of Factory's own steps.")
         written.append(StageStep(id=step_id, label=label, kind="stop" if step.waits else "work"))
     return written
 
@@ -232,14 +236,15 @@ def _change(*, reader: SkillReader, own: _Own, work_kind: WorkKind, flow_agent: 
     if write.steps is None:
         return FactorySkillFields.model_validate({field: None})
     # The stage's skill can be the person's own choice, so its steps are what applies without the kind's.
-    agent = stage_skills(reader=reader, work_kind=work_kind, flow_agent=flow_agent).agent
-    fallback = lower if lower.steps_from_kind else _declared_by(reader=reader, agent=agent)
+    stage = stage_skills(reader=reader, work_kind=work_kind, flow_agent=flow_agent)
+    fallback = (replace(lower, agent=stage.agent, own_text=stage.own_text) if lower.steps_from_kind
+                else _declared_by(reader=reader, agent=stage.agent))
     wanted = _written_steps(steps=write.steps)
     current = _steps(stage=fallback, flow_agent=flow_agent, work_kind=work_kind)
     if wanted == current.steps and not current.invalid:
         return FactorySkillFields.model_validate({field: None})
     return FactorySkillFields.model_validate(
-        {field: declaration_for(steps=wanted, flow_agent=flow_agent, work_kind=work_kind)},
+        {field: declaration_for(steps=wanted, flow_agent=flow_agent, work_kind=work_kind, edits=stage.own_text)},
     )
 
 

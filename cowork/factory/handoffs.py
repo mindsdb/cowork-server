@@ -1,6 +1,8 @@
 """Work-item progress and the asks that hand control from one Factory agent to the next."""
 
+import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -47,7 +49,7 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, StageStep, default_steps
+from cowork.factory.stage_steps import BUILD_STEPS, CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, StageStep, default_steps
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
@@ -181,7 +183,7 @@ FLOW_ENDING_AGENTS: frozenset[FlowAgent] = frozenset({"review", "pr_review", "an
 
 @dataclass(frozen=True)
 class WriterPlan:
-    """A writer's plan step, and the label of the step its build turn goes on to, as its skill names them."""
+    """A writer's plan step, and Factory's label of the step its build turn goes on to (``build_step_label``)."""
 
     plan_step: str
     build_step_label: str
@@ -197,30 +199,28 @@ WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
 PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
 
 
+def build_step_label(*, flow_agent: FlowAgent, steps: Sequence[StageStep] | None) -> str:
+    """The name of the step the writer's build turn goes on to: Factory's, or the one that ``steps``, the agent's own,
+    gives it. A given name is quoted, so the line it stands in can't read it as Cowork's own words."""
+    renamed = next((step.label for step in steps or () if step.id == BUILD_STEPS[flow_agent]), None)
+    return json.dumps(renamed, ensure_ascii=False) if renamed else WRITER_PLANS[flow_agent].build_step_label
+
+
 def step_allowed(*, work_kind: WorkKind | None, flow_agent: FlowAgent, step: str) -> bool:
     """Whether this step is one of the agent's built-in steps on this kind of work."""
     return any(built_in.id == step for built_in in default_steps(flow_agent, work_kind))
 
 
-#: Each work-item agent's first step, as its skill numbers it. Review's is ``verify`` where it takes that step
-#: (``step_allowed``).
-FIRST_STEPS: dict[FlowAgent, str] = {
-    "start_work": "draft", "build": "plan", "review": "fix_plan", "debug": "reproduce", "pr_review": "read_ask",
-    "answer": "answer",
-}
 #: A step no agent takes. An agent that reports it reads which step to report instead (``_step_hint``).
 PICKS_STEP = "picks"
 
 
-def _step_hint(*, item: WorkItem, step: str) -> str | None:
-    """Which step an agent that reports the Picks step reports instead: its first step. None for any other step
-    the agent can't take."""
-    if step != PICKS_STEP or item.flow_step not in flow_agents(item.work_kind):
+def _step_hint(*, steps: Sequence[StageStep], step: str) -> str | None:
+    """Which step an agent that reports the Picks step reports instead: the first of ``steps``, its session's own. None
+    for any other step the agent can't take."""
+    if step != PICKS_STEP:
         return None
-    first = FIRST_STEPS[item.flow_step]
-    if item.flow_step == "review" and step_allowed(work_kind=item.work_kind, flow_agent="review", step="verify"):
-        first = "verify"
-    return f'Cowork has no picks step. Go on to your next step and report it with step_done(agent_step="{first}").'
+    return f'Cowork has no picks step. Go on to your next step and report it with step_done(agent_step="{steps[0].id}").'
 
 
 def current_flow_session(*, session: Session, item: WorkItem, same_part_as: str | None = None) -> str | None:
@@ -1412,7 +1412,7 @@ def _submit(
     steps = skill_stops.stage_steps(db=session, item=item, session_id=session_id)
     reported = next((step for step in steps if step.id == args.agent_step), None)
     if args.agent_step is not None and reported is None:
-        hint = _step_hint(item=item, step=args.agent_step)
+        hint = _step_hint(steps=steps, step=args.agent_step)
         if item.flow_step in CUSTOMIZABLE_STAGES:
             available = "Available steps: " + ", ".join(step.id for step in steps) + "."
             hint = f"{hint} {available}" if hint else available
