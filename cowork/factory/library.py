@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import stat
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -77,7 +77,7 @@ from cowork.factory.findings_asks import same_question, sync_page_asks_in_transa
 from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
 from cowork.factory.findings_section import (
     _LEADING_BLANK_LINES, SECTION_HEADING, _appended_text, _line_ends_before_an_append, _visible_lines, merged_questions,
-    page_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
+    page_lines, question_keys, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
 )
 from cowork.factory.findings_stages import (
     EARLIER_DESCRIPTION, SESSION_HEADING, dated_decisions, demoted, holds_only_dated_decisions, section_text,
@@ -2382,7 +2382,14 @@ def _added_below(*, kept: str, sent: str) -> str | None:
 def _require_questions_read(*, page: str, head: str, sent: Sequence[str]) -> None:
     """Refuse a save that turns the Findings page ``head`` into ``page`` unless Cowork reads there every question and
     every answer that it read in ``head`` and that it reads in ``sent``, the save's ``## Needs your word`` sections. A
-    question that ``head`` holds and Cowork didn't read there, such as one in a second section, may stay unread."""
+    question that ``head`` holds and Cowork didn't read there, such as one in a second section, may stay unread. It
+    reads one question for each key, so no save adds a second one under a key either."""
+    def unreadable(key: str, text: str) -> LibraryError:
+        return LibraryError("invalid_argument", action=(
+            f'With this save, Cowork couldn\'t read "- [{key}] {text}" or its answer under {SECTION_HEADING}.'
+            " Give each question a key of its own, and close every code block above it."
+        ))
+
     def read(markdown: str) -> dict[tuple[str, str], bool]:
         return {(item.key, item.text): item.answered for item in read_needs_your_word(markdown, shared=True)}
 
@@ -2396,11 +2403,12 @@ def _require_questions_read(*, page: str, head: str, sent: Sequence[str]) -> Non
         for question, answered in asked.items():
             still_read = question in kept and (kept[question] or not answered)
             if not still_read and question not in unread:
-                key, text = question
-                raise LibraryError("invalid_argument", action=(
-                    f'With this save, Cowork couldn\'t read "- [{key}] {text}" or its answer under {SECTION_HEADING}.'
-                    " Give each question a key of its own, and close every code block above it."
-                ))
+                raise unreadable(*question)
+    questions_left = question_keys(page)
+    uses, uses_before = (Counter(key for key, _ in questions) for questions in (questions_left, question_keys(head)))
+    for key, text in reversed(questions_left):
+        if uses[key] > max(1, uses_before[key]):
+            raise unreadable(key, text)
 
 
 def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Sequence[str], same_writer: bool) -> str:

@@ -257,6 +257,14 @@ def read_needs_your_word(markdown: str, *, shared: bool = False) -> list[NeedsYo
     return items
 
 
+def question_keys(markdown: str) -> list[tuple[str, str]]:
+    """The key and the text of every question in the page's ``## Needs your word`` sections, in page order. One whose
+    key an earlier one has, which ``read_needs_your_word`` leaves out, is among them."""
+    items = (_SHARED_ITEM.fullmatch(line) for name, text in sections(markdown=markdown) if name == SECTION_HEADING
+             for _, line in _visible_lines(lines=page_lines(text)))
+    return [(item[1], item[2].strip(" \t")) for item in items if item is not None and item[2].strip(" \t")]
+
+
 def _holds(text: str, part: str) -> bool:
     """Whether the lines of ``part``, less the blank ones it starts with, stand in ``text`` one after another."""
     block = _LEADING_BLANK_LINES.sub("", part)

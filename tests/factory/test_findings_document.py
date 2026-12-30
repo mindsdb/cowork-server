@@ -662,6 +662,35 @@ def test_a_new_question_under_a_key_the_page_has_is_refused_with_the_key(shared_
     assert read() == before
 
 
+@pytest.mark.parametrize("asked", ["Which database?", "Which database?\n  **Answer (user):** Postgres"], ids=["open", "answered"])
+@pytest.mark.parametrize("bullet", ["-", "*"])
+def test_a_new_question_under_a_used_key_in_the_same_section_is_refused_too(shared_build, asked, bullet):
+    _, read, edit, save = shared_build
+    edit(f"# T\n\n## Needs your word\n\n- [q1] {asked}\n- [q2] Which port?\n\n## Change log\n")
+    before = read()
+    port = "- [q2] Which port?\n"
+    with pytest.raises(library.LibraryError, match="invalid_argument") as refused:
+        save(before.body_markdown.replace(port, f"{port}{bullet} [q1] Which host?\n"), before.version)
+    assert refused.value.details == {"action": (
+        'With this save, Cowork couldn\'t read "- [q1] Which host?" or its answer under ## Needs your word. Give each'
+        " question a key of its own, and close every code block above it.")}
+    assert read() == before
+    save(before.body_markdown.replace(port, f"{port}- [q3] Which host?\n"), before.version)
+    assert [item.key for item in read_needs_your_word(read().body_markdown)] == ["q1", "q2", "q3"]
+
+
+def test_a_section_that_repeats_a_key_already_takes_saves_and_no_third_question_under_it(shared_build):
+    _, read, edit, save = shared_build
+    edit("# T\n\n## Needs your word\n\n- [q1] Which database?\n- [q1] Which host?\n\n## Change log\n")
+    save(f"{read().body_markdown}\n## Build\n\nPassed.\n", read().version)
+    before = read()
+    assert "- [q1] Which database?\n- [q1] Which host?" in before.body_markdown and "Passed." in before.body_markdown
+    with pytest.raises(library.LibraryError, match="invalid_argument") as refused:
+        save(before.body_markdown.replace("Which host?\n", "Which host?\n- [q1] Which port?\n"), before.version)
+    assert '"- [q1] Which port?"' in refused.value.details["action"]
+    assert read() == before
+
+
 @pytest.mark.parametrize("sent", [[], [ANSWERED]], ids=["the page's", "the save's"])
 def test_a_page_that_would_hide_an_answer_is_refused(sent):
     asked = "## Needs your word\n\n{}\n"
