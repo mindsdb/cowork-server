@@ -263,8 +263,8 @@ class TurnReply(BaseModel):
     # rather than being ignored. Kinds this build does nothing with are dropped
     # further down.
     kind: Literal["progress", "cell", "error", "turn_delta", "turn_step",
-                  "turn_memory", "turn_skill", "turn_connector", "turn_history", "turn_compaction",
-                  "turn_completed", "turn_failed"]
+                  "turn_memory", "turn_skill", "turn_connector", "turn_site_lessons", "turn_history",
+                  "turn_compaction", "turn_completed", "turn_failed"]
     data: dict[str, Any] = Field(default_factory=dict)
     # The reply's number within its turn, counting up by one. The controller
     # resends a reply whose XADD reply it lost, and the relay drops a reply

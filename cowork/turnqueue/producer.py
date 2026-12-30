@@ -1277,7 +1277,8 @@ _JOB_READBACK_COUNT = 5
 # Replies a turn streams to the client before it ends; each needs the
 # workspace authorized first. `TurnReply.kind` lists the kinds it accepts.
 _STREAMED_REPLY_KINDS = (
-    "turn_delta", "turn_step", "turn_memory", "turn_skill", "turn_connector", "turn_history", "turn_compaction",
+    "turn_delta", "turn_step", "turn_memory", "turn_skill", "turn_connector", "turn_site_lessons", "turn_history",
+    "turn_compaction",
 )
 
 
@@ -1698,6 +1699,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 brand: dict | None = None,
                                 reasoning_effort: str | None = None,
                                 memory_off: bool = False,
+                                site_lessons: dict | None = None,
                                 zdr: ZdrState | None = None,
                                 note_zdr: Callable[[ZdrState], None] | None = None):
     """Mint, enqueue, then yield this turn's replies as (kind, data) tuples.
@@ -1756,6 +1758,12 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     anton reads straight off disk unaffected by whether `memory` above
     carries project slots: the controller change has to ship first, or a
     memory-off turn still gets the old global mount.
+    `site_lessons` is ``{"write": bool}`` for a turn whose person has "Learn
+    from sites" on, after the caller made their lessons folder
+    (cowork.services.site_lessons.turn_site_lessons_block). The controller
+    then mounts the folder read only, with or without a browser this turn,
+    so the mount stays the same between turns. The pod reads the lessons only
+    in a turn with a browser. None sends no field.
     `zdr` is the caller's ZDR state when the handler already has it; None reads it here.
     `note_zdr` is handed the state the turn ran with, for its push."""
     settings = TurnQueueSettings()
@@ -2043,6 +2051,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               "preview_policy": preview_policy(),
               **({"memory": memory_block} if memory_block else {}),
               **({"memory_off": True} if memory_off else {}),
+              **({"site_lessons": site_lessons} if site_lessons is not None and user_id else {}),
               # Only the skills the caller sees, and the pod's whole
               # recallable set, so always present, even empty.
               # Less any skill only dropped host tools wait for: it would unlock nothing.

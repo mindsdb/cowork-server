@@ -205,6 +205,12 @@ from cowork.services import mindshub_zdr
 from cowork.services import model_list_refresh
 from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
+from cowork.services.site_lessons import (
+    store_turn_site_lessons,
+    turn_site_lessons_block,
+    turn_steps,
+    turn_user_texts,
+)
 from cowork.services.memory_compaction import start_compaction
 from cowork.services.org_branding import fetch_turn_brand
 from cowork.services.projects import ProjectNotFoundError, ProjectService, is_comparison_sandbox
@@ -1427,6 +1433,7 @@ class ResponsesHandler:
         memory_off = memory_reads_off(
             memory_enabled=turn_settings.memory_enabled, memory_mode=turn_settings.memory_mode,
         )
+        learn_from_sites = turn_settings.learn_from_sites
         # Only a client that shows the sources gets their icons.
         self._shows_sources = fast_search.CLIENT_FEATURE in request.client_features
         with use_turn_settings(self.scope, turn_settings):
@@ -1634,6 +1641,7 @@ class ResponsesHandler:
                         turn_llm=turn_llm,
                         first_take=first_take,
                         memory_off=memory_off,
+                        learn_from_sites=learn_from_sites,
                         docs=_client_shows_docs(request),
                         remote_docs=remote_docs,
                         web=web,
@@ -3581,6 +3589,7 @@ class ResponsesHandler:
         turn_llm: dict | None = None,
         first_take: FirstTake | None = None,
         memory_off: bool = False,
+        learn_from_sites: bool = False,
         docs: bool = False,
         remote_docs: bool = False,
         web: fast_search.WebHandoff | None = None,
@@ -3600,6 +3609,8 @@ class ResponsesHandler:
         `memory_off` is handle()'s own read of this turn's settings
         (memory_reads_off), not re-read inside the remote producer: a direct
         call to it, in tests among others, carries no ambient settings.
+        `learn_from_sites` is read there too, and reaches only a remote turn:
+        the in-process harness reads the setting itself.
 
         `docs` reaches only the in-process turn. A remote turn's pod gets the
         doc tools when `remote_docs` says so (ResponsesHandler._remote_docs).
@@ -3627,6 +3638,7 @@ class ResponsesHandler:
                 disabled=disabled,
                 first_take=first_take,
                 memory_off=memory_off,
+                learn_from_sites=learn_from_sites,
                 # What the person typed, without the doc blocks ahead of it:
                 # the turn's question and its revision labels read this.
                 question_text=_typed_text(harness_input),
@@ -4067,6 +4079,7 @@ class ResponsesHandler:
         reasoning_effort: str | None = None,
         first_take: FirstTake | None = None,
         memory_off: bool = False,
+        learn_from_sites: bool = False,
         remote_docs: bool = False,
         question_text: str | None = None,
         web: fast_search.WebHandoff | None = None,
@@ -4753,6 +4766,15 @@ class ResponsesHandler:
             # while one waits, and a "Still working" line over the question card
             # would say the turn is busy when it is waiting on the user.
             open_questions: set[str] = set()
+            # "Learn from sites" for the pod, and what it sends back: stored
+            # only once the turn completes, with the typed values its history rows carry.
+            site_lessons = await remote_site_lessons_block(
+                scope=scope, principal=self.principal, workspace=seed.workspace, conv_id=conv_id, request_id=corr,
+            ) if learn_from_sites else None
+            pod_rows: object = None
+            sent_lessons: object = None
+            # The messages added mid-task, as this server recorded them: the user's words too.
+            added_texts: list[str] = []
 
             async for kind, data in stream_remote_replies(
                 conversation_id=str(conv_id),
@@ -4772,6 +4794,7 @@ class ResponsesHandler:
                 # caller's whole recallable set (remote_turn_skills).
                 memory=seed.memory,
                 memory_off=memory_off,
+                site_lessons=site_lessons,
                 skills=with_docs_skill(skills) if doc_tools is not None else skills,
                 workspace=seed.workspace,
                 started_at=seed.started_at,
@@ -4866,6 +4889,8 @@ class ResponsesHandler:
                         # A message added mid-task (ENG-4194): relayed only for
                         # an addon /addon accepted for this turn.
                         for event in await relay_addon_step(correlation_id=corr, data=data):
+                            if isinstance(getattr(event, "text", None), str):
+                                added_texts.append(event.text)
                             yield event
                     if step == ARTIFACT_CHECK_STEP:
                         # The pod's anton asks the open preview (ENG-4227):
@@ -4895,6 +4920,7 @@ class ResponsesHandler:
                     # Sanitized at the boundary (remote_turn_history): the pod
                     # is semi-trusted and these rows reach both the DB and
                     # every later turn's LLM context.
+                    pod_rows = data.get("rows")
                     history = remote_turn_history(pod_rows=data.get("rows"), compacted=compacted)
                     # Slice-assign, not extend: the pod emits one frame per
                     # turn, so a repeated frame must replace the rows rather
@@ -4923,6 +4949,8 @@ class ResponsesHandler:
                             yield SkillCreated(payload)
                         for reason in reasons:
                             yield StreamTaskProgress(phase="skill_draft_dropped", message=reason)
+                elif kind == "turn_site_lessons":
+                    sent_lessons = data.get("entries")
                 elif kind == "turn_connector":
                     # Shown as cards, never stored: the member saves one
                     # through POST /connectors/custom, which checks it again.
@@ -4962,6 +4990,11 @@ class ResponsesHandler:
                     failure.update(data)
                     raise _RemoteTurnFailed()
 
+            if completed_cleanly and site_lessons is not None and site_lessons["write"] and sent_lessons is not None:
+                await save_turn_site_lessons(
+                    conv_id=conv_id, entries=sent_lessons, history=seed.history, input_text=pod_input,
+                    added_texts=added_texts, pod_rows=pod_rows, scope=scope, request_id=corr,
+                )
             # The reply stream ended without a raise. Every other exit records
             # the artifacts in end_turn, with no publish and no cards, matching
             # the in-process path, where Stop/error produce no cards. Outside
@@ -6079,6 +6112,71 @@ async def stage_remote_workspace(*, conv_id: UUID, scope: TenantScope) -> None:
         logger.exception(
             "[responses] failed to stage workspace files", extra=log_context(conversation_id=conv_id),
         )
+
+
+async def remote_site_lessons_block(
+    *,
+    scope: TenantScope,
+    principal: Principal | None,
+    workspace: RemoteWorkspace | None,
+    conv_id: UUID,
+    request_id: str | None,
+) -> dict | None:
+    """The ``site_lessons`` field of a remote turn whose person has "Learn
+    from sites" on, its folder made first on the file store's threads, with
+    no database connection (turn_site_lessons_block). None for a turn with
+    no principal, and on any failure: the turn then runs without lessons
+    rather than with a mount whose folder may be missing."""
+    if principal is None:
+        return None
+    comparison = workspace is not None and is_comparison_sandbox(workspace.project_name)
+    try:
+        return await run_efs(partial(turn_site_lessons_block, scope, comparison=comparison), scope=scope)
+    except Exception:
+        logger.warning(
+            "[responses] could not prepare the site lessons folder; the turn runs without lessons",
+            exc_info=True, extra=log_context(request_id=request_id, conversation_id=conv_id),
+        )
+        return None
+
+
+async def save_turn_site_lessons(
+    *,
+    conv_id: UUID,
+    entries: object,
+    history: list,
+    input_text: str,
+    added_texts: list[str],
+    pod_rows: object,
+    scope: TenantScope,
+    request_id: str | None,
+) -> None:
+    """Check and store what a completed remote turn's pod sent back as site
+    lessons, in a unit on the file store's threads. Never fails the turn:
+    the pod's rows and anton's names it reads them with fail here too."""
+    try:
+        user_texts = turn_user_texts(history, input_text, added_texts)
+        steps = turn_steps(pod_rows)
+        stored = await run_efs_unit(
+            partial(store_turn_site_lessons, conv_id=conv_id, entries=entries, user_texts=user_texts, steps=steps),
+            scope=scope,
+        )
+    except (PoolTimeoutError, FilesystemBusy):
+        logger.warning(
+            "[responses] no database connection or file store slot freed in time to store site lessons",
+            extra=log_context(request_id=request_id, conversation_id=conv_id),
+        )
+        return
+    except Exception:
+        logger.exception(
+            "[responses] failed to store site lessons",
+            extra=log_context(request_id=request_id, conversation_id=conv_id),
+        )
+        return
+    logger.info(
+        "[responses] stored site lessons for %d site(s)", stored,
+        extra=log_context(request_id=request_id, conversation_id=conv_id),
+    )
 
 
 async def save_turn_memory(

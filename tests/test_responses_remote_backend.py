@@ -264,6 +264,18 @@ def test_memory_off_reaches_the_remote_producer_through_select_producer(monkeypa
     assert called["memory_off"] is True
 
 
+@pytest.mark.parametrize("learn", [True, False])
+def test_learn_from_sites_reaches_the_remote_producer_through_select_producer(monkeypatch, learn):
+    monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+    handler = _handler()
+    called = {}
+    handler._produce_remote = lambda **kwargs: called.update(kwargs)
+
+    handler._select_producer(**_kwargs(learn_from_sites=learn))
+
+    assert called["learn_from_sites"] is learn
+
+
 async def _no_earlier_answers(*, conversation_id, scope):
     """The earlier answers' read, finding none, so a turn's figures keep the
     origins this turn gives them."""
@@ -5473,3 +5485,127 @@ async def test_a_cancel_during_the_adoption_before_the_turn_still_records_what_i
     assert "enqueue" not in calls["order"] and "turn_end" not in calls["order"]
     assert calls["diff"][0]["tracked_new"] == {"left-1a2b3c4d"}
     assert buffer.frames[-1] == "CLOSE:cancelled"
+
+
+# ── site lessons a cloud turn reads and sends back ───────────────────────────
+
+_LESSON_ENTRIES = [{"site": "shop.example", "text": "# Site lessons: shop.example\n", "base": None}]
+_BROWSER_ROWS = [{"role": "assistant", "content": [{
+    "type": "tool_use", "id": "t1", "name": "browser",
+    "input": {"action": "act", "step": {"action": "type", "element": 3, "text": "pestana palace"}},
+}]}]
+
+
+async def _inline_efs(fn, *, scope, **kwargs):
+    return fn()
+
+
+async def _site_lessons_turn(
+    monkeypatch, *, block, terminal=("turn_completed", {}), schedule_id=None, learn_from_sites=True, saved=None,
+):
+    """Run a remote turn whose pod sends lessons back; return what was asked and stored."""
+    saved = {} if saved is None else saved
+    handler = _remote_handler(monkeypatch, saved)
+    handler._remote_memory = lambda session, conv_id: None
+    handler.schedule_id = schedule_id
+    handler.interactive = schedule_id is None
+    stored = []
+    monkeypatch.setattr(responses_mod, "turn_site_lessons_block", lambda scope, comparison: block)
+    monkeypatch.setattr(responses_mod, "run_efs", _inline_efs)
+    monkeypatch.setattr(responses_mod, "store_turn_site_lessons", lambda session, **kw: stored.append(kw) or 1)
+
+    async def fake_replies(**kwargs):
+        saved["site_lessons_requested"] = kwargs.get("site_lessons")
+        yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+        yield "turn_delta", {"text": "Done."}
+        yield "turn_step", {"step": "addon", "addon_id": "a1", "state": "added"}
+        yield "turn_site_lessons", {"entries": _LESSON_ENTRIES}
+        yield "turn_history", {"rows": _BROWSER_ROWS}
+        yield terminal
+
+    async def relayed(*, correlation_id, data):
+        return [SimpleNamespace(text="only near the sea")]
+
+    monkeypatch.setattr(responses_mod, "relay_addon_step", relayed)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+    await handler._produce_remote(
+        conv_id=uuid4(), input_text="find a hotel in Lisbon", original_content="find a hotel in Lisbon",
+        model="anton", harness_id="anton", buffer=_FakeBuffer(), learn_from_sites=learn_from_sites,
+    )
+    return saved["site_lessons_requested"], stored
+
+
+@pytest.mark.asyncio
+async def test_a_completed_turns_lessons_are_stored_with_its_typed_values(monkeypatch):
+    requested, stored = await _site_lessons_turn(monkeypatch, block={"write": True})
+    assert requested == {"write": True}
+    [call] = stored
+    assert call["entries"] == _LESSON_ENTRIES
+    assert [v for v in call["steps"].typed if v] == ["pestana palace"]
+    assert call["user_texts"] == ["find a hotel in Lisbon", "only near the sea"]
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_runs_lessons_are_stored(monkeypatch):
+    requested, stored = await _site_lessons_turn(monkeypatch, block={"write": True}, schedule_id="sched-1")
+    assert requested == {"write": True} and len(stored) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block", [None, {"write": False}])
+async def test_lessons_are_not_stored_with_the_setting_off_or_on_a_comparison_side(monkeypatch, block):
+    requested, stored = await _site_lessons_turn(monkeypatch, block=block)
+    assert requested == block and stored == []
+
+
+@pytest.mark.asyncio
+async def test_the_setting_off_sends_no_field_and_makes_no_folder(monkeypatch):
+    requested, stored = await _site_lessons_turn(monkeypatch, block={"write": True}, learn_from_sites=False)
+    assert requested is None and stored == []
+
+
+@pytest.mark.asyncio
+async def test_a_lessons_check_that_raises_never_fails_the_turn(monkeypatch):
+    def broken(rows):
+        raise ImportError("cannot import name '_NOTE_PREFIXES'")
+
+    monkeypatch.setattr(responses_mod, "turn_steps", broken)
+    saved = {}
+    _, stored = await _site_lessons_turn(monkeypatch, block={"write": True}, saved=saved)
+    assert stored == []
+    assert saved.get("assistant") == "Done."
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_stores_no_lessons(monkeypatch):
+    _, stored = await _site_lessons_turn(
+        monkeypatch, block={"write": True}, terminal=("turn_failed", {"code": "anton_error", "message": "x"}),
+    )
+    assert stored == []
+
+
+@pytest.mark.asyncio
+async def test_the_block_is_none_without_a_principal_or_when_the_folder_fails(monkeypatch):
+    from cowork.turnqueue.producer import RemoteWorkspace
+
+    seen = []
+
+    async def efs(fn, *, scope):
+        seen.append(fn.keywords["comparison"])
+        return fn()
+
+    monkeypatch.setattr(responses_mod, "run_efs", efs)
+    monkeypatch.setattr(responses_mod, "run_efs_unit", None)  # no database unit for the folder
+    monkeypatch.setattr(responses_mod, "turn_site_lessons_block", lambda scope, comparison: {"write": not comparison})
+    side = RemoteWorkspace(project_id="p", workspace_rel_path="projects/x", project_name="_comparison-abc")
+    kwargs = dict(scope=_FakeScope(), conv_id=uuid4(), request_id="r")
+
+    assert await responses_mod.remote_site_lessons_block(principal=None, workspace=None, **kwargs) is None
+    assert await responses_mod.remote_site_lessons_block(principal=object(), workspace=side, **kwargs) == {"write": False}
+    assert seen == [True]
+
+    def broken(scope, comparison):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(responses_mod, "turn_site_lessons_block", broken)
+    assert await responses_mod.remote_site_lessons_block(principal=object(), workspace=None, **kwargs) is None
