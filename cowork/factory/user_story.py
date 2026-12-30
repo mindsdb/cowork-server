@@ -10,6 +10,7 @@ from sqlalchemy import ColumnElement, and_, func, or_
 from sqlmodel import Session, col, select
 
 from cowork.factory.models import AskRow, FactoryWorkItemRow, PageVersionRow
+from cowork.factory.work_item_contracts import WorkItem
 
 
 def plan_signed_off() -> ColumnElement[bool]:
@@ -18,6 +19,19 @@ def plan_signed_off() -> ColumnElement[bool]:
         AskRow.kind == "sign_off", col(AskRow.handoff)["flow_agent"].as_string() == "start_work",
         AskRow.state == "answered", col(AskRow.decision).in_(("sign_off", "stop_here")), AskRow.summary != "",
     )
+
+
+def newest_plan_sign_off(*, session: Session, item: WorkItem | FactoryWorkItemRow) -> AskRow | None:
+    """The sign-off of the Plan's draft that the user signed off last (``plan_signed_off``), or None before any."""
+    return session.exec(select(AskRow).where(
+        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
+        plan_signed_off(),
+    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+
+
+def signed_version_line(version: int) -> str:
+    """The line that stands in place of the signed plan wherever a text names it: the version that holds it."""
+    return f"The signed plan is version {version} of the User story."
 
 
 def signed_story_versions(*, session: Session, work_item_ids: Collection[str]) -> dict[str, int]:

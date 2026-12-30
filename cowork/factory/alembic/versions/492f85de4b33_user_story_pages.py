@@ -17,5 +17,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # The sidecar before this revision adds a signed plan to the page's other text again, so the next upgrade's start
+    # looks at each work item once more (``cowork.factory.user_story_conversion``).
+    op.execute("DELETE FROM factory_findings_handoffs WHERE handoff_id = 'user-story:converted'")
     op.drop_column("factory_coordinator_suggestions", "notes")
     op.execute("UPDATE library_pages SET kind = 'note' WHERE kind = 'user_story'")

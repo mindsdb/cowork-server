@@ -2224,6 +2224,11 @@ def save_signed_user_story(
     )
 
 
+#: The receipt of a work item whose pages have their present form (``cowork.factory.user_story_conversion``): the
+#: User story holds the signed plan alone, and the Findings hold no copy of it.
+USER_STORY_CONVERTED = "user-story:converted"
+
+
 def _findings_heading(title: str) -> str:
     return f"# {inline_text(one_line_summary(text=title) or 'Findings')}"
 
@@ -2234,12 +2239,14 @@ def _findings_template(title: str) -> str:
 
 
 def ensure_findings_page(
-    *, session: Session, item: WorkItem | FactoryWorkItemRow, at: datetime,
+    *, session: Session, item: WorkItem | FactoryWorkItemRow, at: datetime, converted: bool = True,
 ) -> LibraryPageRow:
     """Create the work item's stable Library copy inside the caller's write.
 
     Older reports stay at their original paths and page IDs with their versions,
     questions and threads. The shared document links to each listed earlier report.
+    A page made here gets the receipt ``USER_STORY_CONVERTED``, so no start moves text of its work item, unless
+    ``converted`` is False: a work item from an earlier build may still hold its plan as that build stored it.
     """
     if isinstance(item, FactoryWorkItemRow):
         page_id = findings_page_id(item.id, line_key=item.line_key, notes_page_id=item.notes_page_id)
@@ -2278,6 +2285,8 @@ def ensure_findings_page(
         actor=PageActor(kind="user", id=item.owner_user_id), base_version=None, at=at,
         summary="Created the work item's findings document",
     )
+    if converted:
+        session.add(FactoryFindingsHandoff(page_id=page.page_id, handoff_id=USER_STORY_CONVERTED))
     return page
 
 

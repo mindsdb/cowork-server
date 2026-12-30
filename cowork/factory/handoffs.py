@@ -50,7 +50,9 @@ from cowork.factory.session_state import SessionProjection
 from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, StageStep, default_steps
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
-from cowork.factory.user_story import newest_edit_since, newest_user_version, plan_signed_off, signed_story_version
+from cowork.factory.user_story import (
+    newest_edit_since, newest_plan_sign_off, newest_user_version, signed_story_version, signed_version_line,
+)
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent,
     RepositorySelection, WorkItem, WorkItemPatch, WorkKind, short_work_item_id,
@@ -854,7 +856,7 @@ def signed_plan_pointer(*, session: Session, item: WorkItem) -> str:
     version = signed_story_version(session=session, work_item_id=item.id)
     if version is None:
         return "The signed plan is in the User story."
-    return f"The signed plan is version {version} of the User story."
+    return signed_version_line(version)
 
 
 def _open(
@@ -1824,10 +1826,7 @@ def signed_draft_in_transaction(*, session: Session, item: WorkItem) -> SignedDr
     (``plan_signed_off``), in the caller's transaction, or None before any. Each such sign-off holds a draft, since
     both answers refuse one with none (``draft_required``), and the answer saved that draft as the User story
     (``handoff_answers``)."""
-    signed = session.exec(select(AskRow).where(
-        AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id,
-        AskRow.work_item_id == item.id, plan_signed_off(),
-    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+    signed = newest_plan_sign_off(session=session, item=item)
     return None if signed is None else SignedDraft(draft=signed.summary)
 
 

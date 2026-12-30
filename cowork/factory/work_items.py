@@ -387,7 +387,7 @@ def adopt_existing_findings(*, db_uri: str) -> None:
             with writer.begin():
                 row = writer.get(FactoryWorkItemRow, item_id)
                 if row is not None and row.item_type == "work_item":
-                    ensure_findings_page(session=writer, item=row, at=datetime.now(UTC))
+                    ensure_findings_page(session=writer, item=row, at=datetime.now(UTC), converted=False)
 
 
 def first_launch_id_in_transaction(*, session: Session, owner_user_id: str, work_item_id: str) -> str | None:

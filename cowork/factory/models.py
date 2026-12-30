@@ -1723,7 +1723,8 @@ class PageBlobRow(FactoryModel, table=True):
 
 
 class FactoryFindingsHandoff(FactoryModel, table=True):
-    """An accepted plan or hand-off already written to a findings document."""
+    """An accepted plan or hand-off already written to a findings document, or that its work item's pages have their
+    present form (``library.USER_STORY_CONVERTED``)."""
 
     __tablename__ = "factory_findings_handoffs"
 
@@ -1761,9 +1762,11 @@ class PageVersionRow(FactoryModel, table=True):
     #: it (``_save_as_user`` and ``confirm_shown_text_in_transaction`` in
     #: ``cowork/factory/library.py``). On a work item's User story it is also
     #: the id of the ask whose answer saved the text: the Plan sign-off of the
-    #: plan the version holds (``save_signed_user_story``), which finds the
-    #: signed version (``cowork.factory.user_story``), or the Linear ticket's
-    #: card whose description the person edited. None for every version Cowork
+    #: plan the version holds (``save_signed_user_story``, or
+    #: ``cowork.factory.user_story_conversion`` for a plan an earlier build
+    #: signed), which finds the signed version
+    #: (``cowork.factory.user_story``), or the Linear ticket's card whose
+    #: description the person edited. None for every version Cowork
     #: or an outside writer wrote on its own, an Inbox answer included, so a version
     #: with one holds the person's own word on its text
     #: (``outside_edit_in_own_folder``).
