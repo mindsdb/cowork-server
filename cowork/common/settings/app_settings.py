@@ -2041,6 +2041,12 @@ class AppSettings(Settings):
         description="Path to the Fernet master key file used to encrypt sensitive settings",
     )  # MASTER_KEY_PATH
 
+    site_lessons_dir: str = Field(
+        default_factory=lambda: str(cowork_home() / "site_lessons"),
+        validation_alias=AliasChoices("COWORK_SITE_LESSONS_DIR"),
+        description="Desktop (local mode) folder for the browser agent's per-site lessons; org mode keeps them under storage.shared_root",
+    )  # COWORK_SITE_LESSONS_DIR
+
     public_base_url: str = Field(
         default="",
         validation_alias=AliasChoices("COWORK_PUBLIC_BASE_URL", "COWORK_SERVER_ORIGIN"),
