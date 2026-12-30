@@ -31,3 +31,18 @@ class RepositoryStatus(BaseModel):
     changes: list[str] = Field(default_factory=list)
     change_count: int = 0
     detail: str = ""
+
+
+class ProjectBranch(BaseModel):
+    """One branch a project's repository can start from, by the bare name its base branch saves."""
+
+    name: str
+    #: The branch exists in the checkout itself.
+    local: bool = False
+    #: The checkout's remote that has the branch. None for a branch only the
+    #: checkout has, and for a repository with no checkout on this computer.
+    remote: str | None = None
+
+
+class ProjectBranchPage(BaseModel):
+    items: list[ProjectBranch] = Field(default_factory=list)

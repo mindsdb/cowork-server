@@ -8,8 +8,10 @@
   writer or not, starts only while Anton's write approval holds every write for the person
   (``AntonWriteApproval.holds_every_write``): every Anton agent can run a cell that writes. A Codex · MindsHub
   writer starts whatever its Code Project's mode, since it builds in Ask for approval, or read only on a Read
-  only Project. An ask opened again after a start that failed or that the person ended waits. An ask the person's
-  own change of the work item's repositories or kind of work opened again is still Auto's;
+  only Project. An agent that makes the branch waits while the work item has no repository and its Project has
+  several, since the person picks where the branch goes. An ask opened again after a start that failed or that the
+  person ended waits. An ask the person's own change of the work item's repositories or kind of work opened again is
+  still Auto's;
 - Build's, Debug's and Review's own Claude Code plan (``plan_picks.plan_writer_launch``), a split Build plan and
   a Codex · MindsHub writer's plan that builds in Ask for approval, which the person's pick in the agent's Chat
   decides, or with no pick any Project that isn't Read only: the approval, as written, on the effort and Ultracode
@@ -46,7 +48,9 @@ from sqlmodel import Session, col, select
 from cowork.coding.contracts import PermissionMode
 from cowork.factory import handoffs, skill_stops
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, WindowAnswer, hook_plan
-from cowork.factory.ask_records import AskQuestion, AutoAnswer, AutoStartHold, Handoff, HookMatch, proposal_of
+from cowork.factory.ask_records import (
+    AskQuestion, AutoAnswer, AutoStartHold, Handoff, HookMatch, Proposal, proposal_of,
+)
 from cowork.factory.contract import LaunchFailedReason, StartHarness
 from cowork.factory.events import Effort, HarnessPick, SessionLaunchingData
 from cowork.factory.engine_plan_go import plan_builds_in
@@ -61,7 +65,8 @@ from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.plan_picks import plan_go_held, plan_picks, plan_writer_launch
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.suggested_picks import AntonPayerRead, read_anton_on_mindshub, runs_on_mindshub
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem, makes_branch
+from cowork.factory.work_item_repositories import WorkItemProjectNotFound, repositories_to_pick_from
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.harnesses.anton_harness.settings import anton_write_approval
 
@@ -193,6 +198,18 @@ def _asker_label(*, session: Session, row: AskRow, item: WorkItem) -> str:
     return FLOW_AGENT_LABELS[item.flow_step]
 
 
+def _waits_for_a_repository(*, session: Session, item: WorkItem, proposal: Proposal) -> bool:
+    """Whether the proposed agent makes the work item's branch and the person has yet to pick a repository for it,
+    which its Start refuses (``work_item_branch.NoRepository``)."""
+    if proposal.repositories or not makes_branch(flow_agent=proposal.flow_agent, work_kind=item.work_kind):
+        return False
+    try:
+        return bool(repositories_to_pick_from(session=session, project_id=item.project_id))
+    except WorkItemProjectNotFound:
+        # No agent starts in a Project that is gone.
+        return True
+
+
 def _start_pick(
     *, session: Session, row: AskRow, item: WorkItem, handoff: Handoff | None, claude_skips_asks: SkipsAsksRead,
     write_approval: WriteApprovalRead, anton_payer: AntonPayerRead, asker_on_mindshub: bool,
@@ -209,6 +226,8 @@ def _start_pick(
     assert row.session_id is not None
     if (item.flow_step == "start_work" and proposal.flow_agent != "start_work"
             and handoffs.approved_start_draft(session=session, item=item, subject_session_id=row.session_id) is None):
+        return None
+    if _waits_for_a_repository(session=session, item=item, proposal=proposal):
         return None
     # The card can show a carried launch and an agent can suggest a third pick. Neither can waive the click
     # required by the kind row that was effective when the hand-off opened.

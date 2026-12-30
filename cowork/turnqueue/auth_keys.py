@@ -189,7 +189,9 @@ async def mint_turn_key_details(*, user_id: str, org_id: str, correlation_id: st
     return minted
 
 
-async def list_active_connections(*, org_id: str, user_id: str, settings) -> list[dict]:
+async def list_active_connections(
+    *, org_id: str, user_id: str, settings, client: httpx.AsyncClient | None = None,
+) -> list[dict]:
     """Org's active OAuth-builtin connections, for the turn-key `oauth` block
     (Turn-Key Token Handoff). Internal/service-authenticated, same mechanism
     as mint_turn_key — not the caller's own Bearer credential: by the time
@@ -201,6 +203,11 @@ async def list_active_connections(*, org_id: str, user_id: str, settings) -> lis
     url = f"{settings.auth_internal_base_url.rstrip('/')}/internal/oauth/connections/"
     headers = {"X-Internal-Auth": settings.auth_internal_secret}
     params = {"organization_id": org_id, "user_id": user_id}
+    if client is not None:
+        # A caller's long-lived client (the route gate's), for a read made per turn.
+        resp = await client.get(url, params=params, headers=headers, timeout=5.0)
+        resp.raise_for_status()
+        return resp.json().get("items", [])
     async with httpx.AsyncClient(timeout=5.0) as client:
         resp = await client.get(url, params=params, headers=headers)
         resp.raise_for_status()

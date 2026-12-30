@@ -31,7 +31,7 @@ from cowork.schemas.projects import (
 )
 from cowork.schemas.shared_resources import ProjectCapabilities
 from cowork.api.v1.endpoints.guards import require_local
-from cowork.api.v1.endpoints.skills import SkillViewerDep
+from cowork.api.v1.endpoints.skills import SkillViewerDep, get_skill_viewer
 from cowork.services import project_access as project_sharing
 from cowork.services.project_access import ProjectAudience, is_org_general, visibility_applies
 from cowork.services.projects import (
@@ -62,6 +62,7 @@ from cowork.services.shared_resources import (
 from cowork.services.sharing_contract import (
     ORG_PRINCIPAL,
     SharedKind,
+    ShareRole,
     audience_principals,
     checked_roles,
     team_principal,
@@ -442,11 +443,18 @@ async def require_local_for_chosen_folder(
     dependencies=[Depends(require(WindowProof)), Depends(require_local_for_chosen_folder)],
 )
 async def create_project(
+    request: Request,
     body: ProjectCreateRequest,
     scope: TenantScopeDep,
     principal: Principal | None = Depends(get_principal),
 ):
-    return await run_efs_unit(partial(_create_project, body=body, principal=principal), scope=scope)
+    shared = False
+    if body.share_with_organization:
+        # Asked here rather than as a dependency, so no other create waits for MindsHub. One it can't answer for
+        # starts private.
+        viewer = await get_skill_viewer(request, scope, principal)
+        shared = viewer is not None and viewer.can_share_artifacts_org
+    return await run_efs_unit(partial(_create_project, body=body, principal=principal, shared=shared), scope=scope)
 
 
 def _create_project(
@@ -454,6 +462,7 @@ def _create_project(
     *,
     body: ProjectCreateRequest,
     principal: Principal | None,
+    shared: bool = False,
 ):
     access = SharedResourceAccess(session, principal)
     access.require_actor()
@@ -526,7 +535,24 @@ def _create_project(
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    if shared:
+        _share_new_project(session, project, access)
     return _project_response(project, access)
+
+
+def _share_new_project(session: ScopedSession, project: Project, access: SharedResourceAccess) -> None:
+    """Share a project its creator just made with everyone at the organization, as an editor. One that fails here
+    stays private, which its response says, and its creator shares it from the Share dialog."""
+    try:
+        project_sharing.stage_audience(
+            session, project, owner_user_id=project.created_by, org_allowed=True, team_ids=(), user_ids=(),
+            roles={ORG_PRINCIPAL: ShareRole.EDITOR.value},
+        )
+        access.stage_event(PROJECT, project_resource_key(project.id), action=SHARE_ACTION)
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.exception("A new project stays private: sharing it with the organization failed")
 
 
 @router.patch("/{project_id}", response_model=ProjectResponse, dependencies=[Depends(require(WindowProof))])

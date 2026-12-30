@@ -72,7 +72,8 @@ from cowork.factory.work_item_contracts import (
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
 )
 from cowork.factory.work_item_repositories import (
-    CLONE_REPOSITORY, check_coordinator_repositories, resolve_work_item_repositories, uncloned_repositories,
+    CLONE_REPOSITORY, NoRepositorySelected, check_coordinator_repositories, resolve_work_item_repositories,
+    uncloned_repositories,
 )
 from cowork.factory.work_items import (
     NoRepositoryLeft,
@@ -676,8 +677,10 @@ def _start_todo(
     changed it, or record their word on the text the box showed when it holds an outside edit
     (``save_note_text_in_transaction``).
 
-    Raises ``AskError``: 404 ``work_item_not_found``, 409 ``not_a_draft_todo``, and 409 with a code from
-    ``work_item_contracts.TODO_NOTE_REFUSALS`` when the note can't be saved. Each rolls the whole Start back."""
+    Raises ``AskError``: 404 ``work_item_not_found``, 409 ``not_a_draft_todo``, 422 ``no_repository_selected`` when
+    the person must select a repository first, and 409 with a code from ``work_item_contracts.TODO_NOTE_REFUSALS`` when
+    the note can't be saved. Raises ``WorkItemRepositoryError`` when they must fix one first. Each rolls the whole Start
+    back."""
     assert request.work_item_id is not None
     try:
         item = start_todo_in_transaction(
@@ -688,6 +691,11 @@ def _start_todo(
         raise AskError(status_code=404, body={"detail": "work_item_not_found"}) from None
     except NotADraftTodo:
         raise AskError(status_code=409, body={"reason": "not_a_draft_todo"}) from None
+    except NoRepositorySelected:
+        raise AskError(status_code=422, body={
+            "detail": "This to-do has no repository, and its project has several. Select one, then start it.",
+            "reason": "no_repository_selected",
+        }) from None
     assert item.notes_page_id is not None
     try:
         save_note_text_in_transaction(
