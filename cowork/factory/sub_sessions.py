@@ -301,11 +301,11 @@ def first_prompt(
         lines.append(f"You don't have {parent.title}'s conversation. Read its findings first, with {findings}.")
     lines.append(_folder_words(parent=parent, commits=commits, folders=folders, names=names, parent_paths=parent_paths))
     lines.append("You may change files in your folder. Commit what you change there, and don't push."
-                 if link.may_write else "Read and report only: don't change any file.")
+                 if link.may_write else "Only read: don't change any file.")
     if setup:
         lines.append("The repository's setup commands have not run in your folder. If you need to build or test, run "
                      f"them first: {'; '.join(setup)}.")
-    lines.append(f"When the user asks for your report, send it to `{row.name}` with `mail_send`.")
+    lines.append(f"Answer the user here. Send `{row.name}` a report with `mail_send` only when the user asks for one.")
     note = typed_note(note=request.note)
     if request.passage is None and note is None:
         lines.append("The user selected nothing and left no note. Ask what to look into.")

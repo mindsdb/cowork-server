@@ -237,7 +237,7 @@ async def test_a_sub_session_of_an_agent_that_writes_no_code_only_reads(build):
     with read_transaction(db_uri=build.db_uri) as db:
         go = db.get(AskRow, receipt["proposal_ask_id"]).go_pick
     assert (go["permission_mode"], go["ask_first"]) == ("default", True)
-    assert "Read and report only: don't change any file." in _proposal(build, receipt).start_line
+    assert "Only read: don't change any file." in _proposal(build, receipt).start_line
     # Nor does its own approved plan let it write: it holds no branch.
     _approve_plan(db_uri=build.db_uri, session_id=build.start_work, mode="acceptEdits")
     assert (await _opening(build, build.start_work)).json()["may_write"] is False
@@ -379,7 +379,7 @@ async def test_with_no_repository_it_only_reads_and_never_writes_where_its_paren
         receipt = (await _start(world, parent)).json()
         session_id, answer, (entry,) = await _launch(world, receipt)
         prompt = _proposal(world, receipt).start_line
-        assert "Read and report only: don't change any file." in prompt
+        assert "Only read: don't change any file." in prompt
         assert (entry["path"] == parent_path) is (folder == "project_folders")
         if folder == "project_folders":
             assert "You work in the same folder as Plan, so change nothing in it." in prompt

@@ -27,7 +27,7 @@ When you may change files, commit each finished change in your folder. Leave the
 
 ## Your report
 
-Report when the user asks for it. Send one message to your parent with `mail_send`, under the name your first message gives:
+Answer the user in this conversation. Report only when the user asks for it, since a report interrupts your parent. Then send one message to your parent with `mail_send`, under the name your first message gives:
 
 - what you found, with the evidence;
 - each commit you made, by its full ID, with the folder it is in and what it changes, so your parent can apply it with `git cherry-pick`;
