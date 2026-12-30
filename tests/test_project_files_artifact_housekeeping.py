@@ -178,21 +178,22 @@ def test_a_conversations_own_artifacts_follow_the_same_rule(client, org):  # noq
 
 def test_the_desktop_still_reads_them():
     """One person owns every file there, and the working folder is theirs."""
-    session = ScopedSession(Session(_engine()), TenantScope())
-    project = projects._create_project(
-        session, body=ProjectCreateRequest(name="desktop-housekeeping"), principal=None
-    )
-    rel = f"{DECK}/.published.json"
-    _write(Path(project["path"]), rel)
-    _write(Path(project["path"]), "page.html")
-    mount = project_files._preview_mount_file(
-        session, req=project_files._PreviewMountRequest(name=project["name"], path="page.html")
-    )
+    with Session(_engine()) as db:
+        session = ScopedSession(db, TenantScope())
+        project = projects._create_project(
+            session, body=ProjectCreateRequest(name="desktop-housekeeping"), principal=None
+        )
+        rel = f"{DECK}/.published.json"
+        _write(Path(project["path"]), rel)
+        _write(Path(project["path"]), "page.html")
+        mount = project_files._preview_mount_file(
+            session, req=project_files._PreviewMountRequest(name=project["name"], path="page.html")
+        )
 
-    read = project_files._read_project_file(session, project_name=project["name"], path=rel, principal=None)
-    raw = project_files._download_project_file(session, project_name=project["name"], path=rel)
-    asset = project_files._preview_asset(token=mount["token"], rel_path=rel, scope=session.scope)
-    listing = project_files._list_project_files(session, project_name=project["name"], principal=None)
+        read = project_files._read_project_file(session, project_name=project["name"], path=rel, principal=None)
+        raw = project_files._download_project_file(session, project_name=project["name"], path=rel)
+        asset = project_files._preview_asset(token=mount["token"], rel_path=rel, scope=session.scope)
+        listing = project_files._list_project_files(session, project_name=project["name"], principal=None)
 
     assert read["content"] == SECRET
     assert anyio.run(served_body, raw) == anyio.run(served_body, asset) == SECRET.encode()

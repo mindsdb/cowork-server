@@ -333,17 +333,18 @@ def test_a_desktop_comparison_keeps_one_manifest_and_the_history_list_does_not_l
         session.close()
 
 
-def test_copy_skips_member_workspaces_only_on_a_hosted_deployment(tmp_path):
+@pytest.mark.parametrize("folder", ["conversations", "Conversations"])
+def test_copy_skips_member_workspaces_only_on_a_hosted_deployment(tmp_path, folder):
     from cowork.services.comparisons import copy_project_files
 
     src = tmp_path / "src"
-    (src / "conversations" / "someone-else").mkdir(parents=True)
-    (src / "conversations" / "someone-else" / "private.txt").write_text("private")
+    (src / folder / "someone-else").mkdir(parents=True)
+    (src / folder / "someone-else" / "private.txt").write_text("private")
     for org_mode, expected in ((True, False), (False, True)):
         dest = tmp_path / f"dest-{org_mode}"
         dest.mkdir()
         copy_project_files(src, dest, org_mode=org_mode)
-        assert (dest / "conversations" / "someone-else" / "private.txt").exists() is expected
+        assert (dest / folder / "someone-else" / "private.txt").exists() is expected
 
 
 def test_copy_does_not_descend_through_a_linked_directory(tmp_path):

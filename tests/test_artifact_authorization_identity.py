@@ -108,6 +108,8 @@ class AuthIssuer:
         for field in ("allowed_team_ids", "allowed_user_ids"):
             if field in body:
                 rule[field] = list(body[field])
+        if "principal_roles" in body:
+            rule["principal_roles"] = dict(body["principal_roles"])
         return httpx.Response(200, json={
             "ok": True, **{k: rule[k] for k in ("org_allowed", "allowed_team_ids", "allowed_user_ids")},
         })
@@ -118,6 +120,18 @@ class AuthIssuer:
             return httpx.Response(404, json={"code": "no_rule", "detail": "x"})
         return httpx.Response(200, json={"artifact_id": body["artifact_id"], **rule})
 
+    def _check(self, body):
+        """A person's role, by their own name on the rule alone."""
+        role = self.rules.get(body["artifact_id"], {}).get("principal_roles", {}).get(f"user:{body['viewer_sub']}")
+        return httpx.Response(200, json={"allowed": role is not None, "role": role})
+
+    def _check_batch(self, body):
+        """The artifacts whose rule names the person."""
+        return httpx.Response(200, json={"allowed": [
+            key for key in body["artifact_ids"]
+            if body["viewer_sub"] in self.rules.get(key, {}).get("allowed_user_ids", [])
+        ]})
+
     def handle(self, request):
         body = json.loads(request.content)
         path = request.url.path
@@ -125,6 +139,10 @@ class AuthIssuer:
         assert request.headers["X-Internal-Auth"] == "test-secret"
         if self.failure:
             return httpx.Response(503)
+        if path.endswith("/check/"):
+            return self._check(body)
+        if path.endswith("/check-batch/"):
+            return self._check_batch(body)
         owner = (body["owner_keycloak_id"], body["organization_id"])
         if path.endswith("/allocate/"):
             assert set(body) == {

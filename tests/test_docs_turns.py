@@ -104,7 +104,7 @@ async def _ask(monkeypatch, stub: _SeesDocs, *, stream: bool, **body) -> httpx.R
     async def decide(**_kwargs):
         return RouteDecision(route=DELEGATED_AGENTIC, reason="test")
 
-    async def collected(self, stream, conversation_id, model, original_content):
+    async def collected(self, stream, conversation_id, model, original_content, web=None):
         return {"ok": True}
 
     monkeypatch.setattr(responses_mod, "decide_route", decide)

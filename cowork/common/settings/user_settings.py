@@ -32,6 +32,30 @@ from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.secret_files import SecretFileSettingsSource
 
 
+class WebSearchProvider(str, Enum):
+    """Where the turn's web search runs (ENG-6076): MindsHub's (the early
+    search beside the route decision), none (no early search: turns run as
+    before it existed, the model keeps its own web search), or the
+    organization's own Exa (or Exa-compatible endpoint) or Brave key, which
+    the server's early search uses, and anton's fallback ``web_search`` tool
+    on in-process turns."""
+
+    MINDSHUB = "mindshub"
+    NONE = "none"
+    EXA = "exa"
+    BRAVE = "brave"
+
+
+def search_base_url_supported() -> bool:
+    """Whether the installed anton takes a search endpoint of the
+    organization's own (``exa_base_url``); until it does, saving one is refused."""
+    try:
+        from anton.config.settings import AntonSettings
+    except ImportError:
+        return False
+    return "exa_base_url" in AntonSettings.model_fields
+
+
 class Provider(str, Enum):
     ANTHROPIC = "anthropic"
     OPENAI = "openai"
@@ -892,6 +916,14 @@ class UserSettings(Settings):
         title="Show The Browser Only When Needed",
         description="Show the agent's browser only when it needs the person.",
     )
+    # Untagged like browser_enabled. On, a desktop turn with the app's own
+    # browser shows the agent its lessons for each site and learns new ones
+    # after the turn, into the person's own folder. Apart from memory settings.
+    learn_from_sites: bool = Field(
+        default=True,
+        title="Learn From Sites",
+        description="Let the agent keep short lessons about the sites it uses, to waste fewer steps next time.",
+    )
     # Talk to your Mac or PC (ENG-5748, ENG-5822). Untagged like browser_enabled: whether the
     # agent may drive this computer is the person's own choice. Off by default; once
     # on, it only does something on the desktop, for a turn the floating widget
@@ -1068,6 +1100,41 @@ class UserSettings(Settings):
         title="Decision Model",
         description="The model name your decision endpoint expects.",
     )
+    # Where the turn's web search runs (`WebSearchProvider`); unset reads as
+    # `resolved_web_search_provider`. The server's early search uses it, and
+    # on an in-process turn anton's fallback `web_search` tool runs on an own
+    # provider (`harness._apply_user_credentials`). "none" leaves every turn as
+    # it was before the early search existed.
+    web_search_provider: Annotated[WebSearchProvider | None, ORG, PINNED] = Field(
+        default=None,
+        title="Web Search Provider",
+        description=(
+            "Where web searches run: MindsHub, none (the model's own web search only), or "
+            "Exa (or an Exa-compatible endpoint) or Brave, with your own key. Unset: MindsHub "
+            "when your models run on MindsHub, else none."
+        ),
+    )
+    web_search_base_url: Annotated[str, ORG, PINNED] = Field(
+        default="",
+        title="Web Search Endpoint",
+        description=(
+            "Optional. The base URL of an Exa-compatible search endpoint, for example "
+            "https://api.exa.ai. Blank uses the provider's own."
+        ),
+    )
+    web_search_api_key: SecretStr | None = Field(
+        default=None,
+        title="Web Search API Key",
+        description="API key for your web search provider.",
+    )
+
+    @property
+    def resolved_web_search_provider(self) -> WebSearchProvider:
+        """The stored choice, else MindsHub when the planning model runs on
+        MindsHub, else none."""
+        if self.web_search_provider is not None:
+            return self.web_search_provider
+        return WebSearchProvider.MINDSHUB if self.resolved_planning_provider is Provider.MINDS_CLOUD else WebSearchProvider.NONE
     first_take_enabled: bool = Field(
         default=True,
         title="Instant first take",

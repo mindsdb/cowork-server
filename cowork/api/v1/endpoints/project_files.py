@@ -168,6 +168,15 @@ def _workspaces_private(scope: TenantScope) -> bool:
     )
 
 
+def _workspace_segment(rel_posix: str) -> str | None:
+    """The `<id>` of a `conversations/<id>` path, or None for a shared project file.
+    Case-folded: a case-insensitive disk opens the same folder for any spelling."""
+    parts = rel_posix.split("/", 2)
+    if len(parts) < 2 or parts[0].casefold() != CONVERSATIONS_DIRNAME:
+        return None
+    return parts[1]
+
+
 @dataclass(frozen=True)
 class _PreviewMount:
     """A directory one preview token may read, and who may read it.
@@ -250,10 +259,8 @@ class _PreviewMount:
             rel = target.relative_to(self.project_base).as_posix()
         except ValueError:
             return False
-        parts = rel.split("/", 2)
-        if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
-            return True  # shared project file
-        return parts[1] == self.workspace
+        segment = _workspace_segment(rel)
+        return segment is None or segment == self.workspace
 
 
 _PROJECT_PREVIEW_MOUNTS: dict[str, _PreviewMount] = {}
@@ -267,10 +274,7 @@ def _mount_workspace(target: Path, base: Path) -> str | None:
         rel = target.relative_to(base.resolve()).as_posix()
     except (ValueError, OSError):
         return None
-    parts = rel.split("/", 2)
-    if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
-        return None
-    return parts[1]
+    return _workspace_segment(rel)
 
 
 def _register_preview_mount(
@@ -736,6 +740,24 @@ def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
     return candidate
 
 
+def _in_conversation_workspace(rel_posix: str) -> bool:
+    """Whether a project path sits in a `conversations/<id>/` workspace: a
+    conversation's uploads, its scratch output and the staged folders it kept.
+    Those are the conversation's files, not the project's, so the project files
+    listing leaves them out. A `conversations/` folder whose child is not a
+    conversation id is the user's own and stays listed."""
+    seg = _workspace_segment(rel_posix)
+    # Something below the id: a file named like an id directly in
+    # `conversations/` is not a workspace.
+    if seg is None or len(rel_posix.split("/", 2)) < 3:
+        return False
+    try:
+        UUID(seg)
+    except ValueError:
+        return False
+    return True
+
+
 def _conversation_workspace_ok(
     rel_posix: str, scoped: ScopedSession, cache: dict | None = None
 ) -> bool:
@@ -749,10 +771,9 @@ def _conversation_workspace_ok(
     scope = scoped.scope
     if not _workspaces_private(scope):
         return True
-    parts = rel_posix.split("/", 2)
-    if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
+    seg = _workspace_segment(rel_posix)
+    if seg is None:
         return True  # shared project file
-    seg = parts[1]
     if cache is not None and seg in cache:
         return cache[seg]
     try:
@@ -1830,9 +1851,22 @@ def _list_project_files(
     budget = folder_listing.WalkBudget()
     truncated = False
     hidden_by_root: dict[tuple[str, ...], set[str]] = {}
-    for p in folder_listing.iter_folder_files(base, budget):
+    # Conversation workspaces are pruned from the walk, not filtered after it:
+    # a cloud conversation's workspace is its pod's whole working directory,
+    # which can spend the entry budget and mark the listing truncated.
+    def skip_dir(directory: Path) -> bool:
+        try:
+            rel = directory.relative_to(base).as_posix()
+        except ValueError:
+            return False
+        return _in_conversation_workspace(rel + "/")
+
+    for p in folder_listing.iter_folder_files(base, budget, skip_dir=skip_dir):
         meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
+            continue
+        # A file that resolves into a workspace through a link is left out too.
+        if _in_conversation_workspace(meta["path"]):
             continue
         parts = tuple(meta["path"].split("/"))
         if scoped.scope.org_mode and is_artifact_housekeeping(parts):

@@ -459,6 +459,16 @@ def test_the_browser_shows_only_when_needed_by_default_and_the_person_can_say_ot
     assert get_user_settings(LOCAL_SCOPE).browser_only_when_needed is False
 
 
+def test_learning_from_sites_is_on_by_default_and_the_persons_own(client):
+    from cowork.common.settings.user_settings import UserSettings, get_user_settings, setting_is_org_scoped
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    assert UserSettings().learn_from_sites is True
+    assert setting_is_org_scoped("learn_from_sites") is False
+    assert client.put("/api/v1/settings/learn_from_sites", json={"value": "false"}).status_code == 200
+    assert get_user_settings(LOCAL_SCOPE).learn_from_sites is False
+
+
 def test_no_setting_offers_an_exit_city_or_a_proxy():
     """Sites see MindsDB's own addresses: no setting picks where the browser
     leaves from or names a proxy that carries it."""
@@ -611,6 +621,48 @@ def test_the_harness_gives_a_desktop_turn_the_apps_browser(app_browser):
     assert config.token.get_secret_value() == APP_BROWSER.token.get_secret_value()
     off = SimpleNamespace(browser_enabled=False)
     assert asyncio.run(_browser_config(off, channel_context=None, conversation_id="conv-1", project_id=None)) is None
+
+
+class _FakeLessonsConfig:
+    """anton's SiteLessonsConfig, which the pinned anton may not have yet."""
+
+    def __init__(self, *, dir, write):
+        self.dir, self.write = dir, write
+
+
+def test_a_desktop_turn_with_the_browser_gets_the_persons_site_lessons(monkeypatch):
+    from cowork.harnesses.anton_harness.harness import _site_lessons_config
+
+    monkeypatch.setattr(svc, "site_lessons_config_class", lambda: _FakeLessonsConfig)
+    on = SimpleNamespace(learn_from_sites=True)
+    config = _site_lessons_config(on, object(), write=True)
+    assert config.dir.name == "site_lessons" and config.write is True
+    # A model-comparison side reads lessons but never writes them.
+    assert _site_lessons_config(on, object(), write=False).write is False
+
+
+def test_site_lessons_follow_the_organizations_folder(monkeypatch, tmp_path):
+    from cowork.common.settings.app_settings import get_app_settings
+    from cowork.harnesses.anton_harness.harness import _site_lessons_config
+
+    monkeypatch.setattr(svc, "site_lessons_config_class", lambda: _FakeLessonsConfig)
+    monkeypatch.setenv("COWORK_SITE_LESSONS_DIR", str(tmp_path / "orgs" / "org-b" / "site_lessons"))
+    get_app_settings.cache_clear()
+    try:
+        config = _site_lessons_config(SimpleNamespace(learn_from_sites=True), object(), write=True)
+    finally:
+        get_app_settings.cache_clear()
+    assert config.dir == tmp_path / "orgs" / "org-b" / "site_lessons"
+
+
+def test_no_site_lessons_when_learning_is_off_there_is_no_browser_or_anton_lacks_them(monkeypatch):
+    from cowork.harnesses.anton_harness.harness import _site_lessons_config
+
+    monkeypatch.setattr(svc, "site_lessons_config_class", lambda: _FakeLessonsConfig)
+    assert _site_lessons_config(SimpleNamespace(learn_from_sites=False), object(), write=True) is None
+    assert _site_lessons_config(SimpleNamespace(learn_from_sites=True), None, write=True) is None
+    monkeypatch.setattr(svc, "site_lessons_config_class", lambda: None)
+    assert _site_lessons_config(SimpleNamespace(learn_from_sites=True), object(), write=True) is None
 
 
 def test_without_a_decisions_model_no_turn_gets_the_browser(app_browser, web, decisions):
@@ -1421,6 +1473,61 @@ def test_formatter_persists_only_the_session_id():
     assert set(data) == {"type", "sequence_number", "session_id", "at_ms"}
     assert data["session_id"] == "t-abc"
     assert "et=" not in opened[0] and "view_url" not in opened[0]
+
+
+@pytest.fixture
+def browser_session_with_show(monkeypatch):
+    """anton's session event as it is with the show flag, whichever anton is
+    installed: these tests then pass before and after the anton bump."""
+    from dataclasses import dataclass
+
+    import anton.core.llm.provider as provider
+
+    @dataclass
+    class BrowserSessionWithShow:
+        session_id: str
+        show: bool = False
+
+    monkeypatch.setattr(provider, "StreamBrowserSession", BrowserSessionWithShow)
+    return BrowserSessionWithShow
+
+
+def test_the_formatter_emits_show_only_for_a_show_event(browser_session_with_show):
+    chunks = _events([browser_session_with_show(session_id="t-abc", show=True)])
+    opened = [c for c in chunks if c.startswith("event: response.browser_session_opened")]
+    data = json.loads(opened[0].split("data: ", 1)[1])
+    assert set(data) == {"type", "sequence_number", "session_id", "show", "at_ms"}
+    assert data["show"] is True
+
+
+def test_a_pod_browser_step_keeps_show_only_when_it_is_true(browser_session_with_show):
+    from cowork.turnqueue.producer import step_stream_events
+
+    sid = "t-0123456789abcdef01234567"
+    assert step_stream_events({"step": "browser", "session_id": sid, "show": True}) == [
+        browser_session_with_show(session_id=sid, show=True)
+    ]
+    for value in (False, None, "true", 1):
+        assert step_stream_events({"step": "browser", "session_id": sid, "show": value}) == [
+            browser_session_with_show(session_id=sid)
+        ], value
+
+
+def test_a_pod_browser_step_with_show_works_with_an_anton_without_it(monkeypatch):
+    """The server can run an anton released before the show flag."""
+    from dataclasses import dataclass
+
+    import anton.core.llm.provider as provider
+
+    from cowork.turnqueue.producer import step_stream_events
+
+    @dataclass
+    class OlderBrowserSession:
+        session_id: str
+
+    monkeypatch.setattr(provider, "StreamBrowserSession", OlderBrowserSession)
+    sid = "t-0123456789abcdef01234567"
+    assert step_stream_events({"step": "browser", "session_id": sid, "show": True}) == [OlderBrowserSession(session_id=sid)]
 
 
 def test_a_pod_browser_step_carries_only_the_session_id():
