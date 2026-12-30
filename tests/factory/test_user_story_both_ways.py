@@ -119,8 +119,8 @@ CHANGED: dict[str, Changed] = {
     )},
     **{case: Changed("done", "refused", "the base took any line, so it added a criterion that nobody signed off")
        for case in ("criterion_unknown", "criterion_ambiguous", "criterion_cut_to_fit_two")},
-    "criterion_the_user_made_stricter": Changed(
-        "done", "refused", "the base appended a ticked copy of the criterion as it read before the user's edit"),
+    **{case: Changed("done", "refused", "the base appended a ticked copy of the criterion as it read before the user's edit")
+       for case in ("criterion_the_user_made_stricter", "criterion_the_user_added_a_sentence_to")},
     "credential_in_state": Changed("done", "refused", "the base's append never checked for a credential"),
     "state_too_long": Changed("done", "refused", "the base's append took any length"),
     "window_save_older_than_the_signed_plan": Changed(
@@ -165,6 +165,7 @@ SAYS: dict[str, str] = {
     "question_under_a_used_key": "Give each question a key of its own",
     "question_under_a_used_key_in_a_second_section": "Give each question a key of its own",
     "criterion_the_user_made_stricter": "It shows the error in the run's log and in the window.",
+    "criterion_the_user_added_a_sentence_to": "It shows the error in the run's log. It names the file too.",
     "stage_agent_adds_what_the_user_asked": "tell them to type it on the page or to ask the coordinator.",
     "stage_agent_adds_notes": "Record anything else in your section of the Findings",
     "state_after_the_next_stage_started": "Record your work in your section of the Findings",

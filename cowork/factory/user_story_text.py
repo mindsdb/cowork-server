@@ -291,14 +291,31 @@ def state_lines(markdown: str) -> list[str]:
     return lines[rows[0]:rows[-1] + 1] if rows else []
 
 
+def _word_lines(texts: Sequence[str]) -> list[int]:
+    """The index of each of ``texts`` that holds a letter or a digit, and not marks alone."""
+    return [at for at, text in enumerate(texts) if any(map(str.isalnum, text))]
+
+
 def _agents_rows(*, lines: list[str], rows: Sequence[int], agent: Sequence[str]) -> set[int]:
-    """Those of ``rows`` that hold the lines an agent wrote, ``agent``, in the order it wrote them. Marks alone, such as
-    a table's line of dashes between two lines the user changed, are the agent's only beside a line of its words."""
+    """Those of ``rows`` that hold the lines an agent wrote, ``agent``, in the order it wrote them. The lines of words
+    are matched first. Marks alone, such as a code fence or a table's line of dashes, are the agent's only beside a line
+    of its words, or when they are all it wrote."""
     wrote = [line.strip() for line in agent if line.strip()]
     texts = [lines[row].strip() for row in rows]
-    same = SequenceMatcher(None, wrote, texts, autojunk=False).get_matching_blocks()
-    return {rows[at] for _, start, size in same for at in range(start, start + size)
-            if size == len(wrote) or any(map(str.isalnum, "".join(texts[start:start + size])))}
+    words, shown = _word_lines(wrote), _word_lines(texts)
+    if not words:
+        start = next((at for at in range(len(texts)) if texts[at:at + len(wrote)] == wrote), None)
+        return set() if start is None else set(rows[start:start + len(wrote)])
+    blocks = SequenceMatcher(
+        None, [wrote[at] for at in words], [texts[at] for at in shown], autojunk=False,
+    ).get_matching_blocks()
+    same = {words[ours + step]: shown[theirs + step] for ours, theirs, size in blocks for step in range(size)}
+    for step in (1, -1):
+        for ours, theirs in list(same.items()):
+            while (0 <= (ours := ours + step) < len(wrote) and 0 <= (theirs := theirs + step) < len(texts)
+                   and wrote[ours] == texts[theirs] and ours not in same and theirs not in shown):
+                same[ours] = theirs
+    return {rows[at] for at in same.values()}
 
 
 def _parts(*, tokens: list[Token], start: int, end: int) -> Iterator[slice]:
@@ -363,7 +380,10 @@ def _with_state(*, markdown: str, state: str | None, agent: Sequence[str]) -> St
             return StoryUpdate(markdown)
         text = _state_text(state=state)
         start = 2 * front_matter_end(lines=lines)
-        body = "".join(parts[:start]) + _with_blocks_closed("".join(parts[start:]), newline=newline)
+        shown = _with_blocks_closed("".join(parts[start:]), newline=newline, every=True)
+        if _open_block(shown) is not None:
+            raise _hides_what_follows()
+        body = "".join(parts[:start]) + shown
         gap = _line_ends_before_an_append(head=body).replace("\n", newline) if body else ""
         return StoryUpdate(f"{body}{gap}{STATE_HEADING}{newline * 2}{text.replace('\n', newline)}{newline}",
                            agent_state_lines=len(text.split("\n")))
@@ -377,7 +397,9 @@ def _with_state(*, markdown: str, state: str | None, agent: Sequence[str]) -> St
     wrote = text.split("\n")
     # The captured line breaks occupy the odd indexes, so a line starts at twice its index.
     before, after = "".join(parts[:2 * heading.after]), "".join(parts[2 * end:])
-    if rows and list(agent) == wrote and "\n".join(lines[rows[0]:rows[0] + len(wrote) + 1]).rstrip() == text:
+    held = [line.rstrip() for line in lines[rows[0]:end]] if rows else []
+    same = [line.rstrip() for line in wrote]
+    if held[:len(same)] == same == [line.rstrip() for line in agent] and not any(held[len(same):len(same) + 1]):
         # The page holds the text already, with the user's below it.
         return StoryUpdate(markdown, agent_state_lines=len(wrote), kept_user_text=kept)
     if rows:
@@ -390,7 +412,9 @@ def _with_state(*, markdown: str, state: str | None, agent: Sequence[str]) -> St
     whole = f"{text}\n\n{kept}" if kept else text
     updated = before + above + whole.replace("\n", newline) + below + after
     _require_sections_kept(lines=lines, changed=updated, start=heading.after, end=end)
-    return StoryUpdate(updated, agent_state_lines=len(wrote), kept_user_text=kept)
+    # With the user's open code block closed, a State heading typed in it is the page's own, with their text below it.
+    counted = len(wrote) if state_lines(updated)[:len(wrote)] == wrote else None
+    return StoryUpdate(updated, agent_state_lines=counted, kept_user_text=kept)
 
 
 def _plain(text: str) -> str:
@@ -423,8 +447,13 @@ def _criteria(*, lines: list[str]) -> list[_Criterion]:
     return criteria
 
 
+def _cut(text: str) -> str:
+    """``text`` as a refusal lists it, with dots where it is cut, so that an agent can send it back as a beginning."""
+    return text if len(text) <= _CHOICE_MAX_CHARS else f"{text[:_CHOICE_MAX_CHARS]}..."
+
+
 def _listed(criteria: Sequence[_Criterion]) -> str:
-    shown = "; ".join(f'"{criterion.text[:_CHOICE_MAX_CHARS]}"' for criterion in criteria[:_CHOICES_MAX])
+    shown = "; ".join(f'"{_cut(criterion.text)}"' for criterion in criteria[:_CHOICES_MAX])
     more = len(criteria) - _CHOICES_MAX
     return f"{shown}; and {more} more" if more > 0 else shown
 
@@ -438,21 +467,22 @@ def _loose(text: str) -> str:
 
 def _matching(*, criteria: Sequence[_Criterion], text: str) -> list[_Criterion]:
     """The criteria ``text`` may name: by its whole text, or by a beginning no other criterion has, as the page writes
-    them, and else the same way without the differences ``_loose`` drops. There, text that ends in dots is a beginning,
-    and any other that ends in a full stop or starts with a copied checkbox is a whole text, so a criterion that the
+    them, and else the same way without the differences ``_loose`` drops. There, text that ends in dots is a beginning.
+    Any other text that ends in a full stop or starts with a copied checkbox is a whole text, so a criterion that the
     user made longer since is no match."""
     same = [criterion for criterion in criteria if criterion.text == text]
-    begins = [criterion for criterion in criteria if text and criterion.text.startswith(text)]
-    if same or len(begins) == 1:
-        return same or begins
     start = _CUT_SHORT.sub("", text)
     loose = _loose(start)
-    if not loose:
-        return []
+    if same or not loose:
+        return same
+    copied = _COPIED_CHECKBOX.match(text)
+    whole = start == text and bool(copied and copied[1] or _STYLE_MARKS.sub("", text).endswith("."))
+    begins = [criterion for criterion in criteria if criterion.text.startswith(text)]
+    if len(begins) == 1 and not whole:
+        return begins
     if start == text:
         same = [criterion for criterion in criteria if _loose(criterion.text) == loose]
-        copied = _COPIED_CHECKBOX.match(text)
-        if same or copied and copied[1] or _STYLE_MARKS.sub("", text).endswith("."):
+        if same or whole:
             return same
     return [criterion for criterion in criteria if _loose(criterion.text).startswith(loose)]
 

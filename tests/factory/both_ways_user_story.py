@@ -1732,6 +1732,16 @@ async def criterion_cut_to_fit_two(desk: Desk) -> list[Want]:
 
 
 STRICTER = f"{SHOWS.removesuffix('.')} and in the window."
+WITH_MORE = f"{SHOWS} It names the file too."
+
+
+async def _criterion_made_stricter(desk: Desk, now: str) -> list[Want]:
+    desk.last_agent = build = await desk.building()
+    story = (await desk.story())["body_markdown"]
+    assert (await desk.save(story.replace(SHOWS, now))).saved
+    desk.follow("the user's criterion", now)
+    await desk.update(build, checks={SHOWS: True})
+    return [Want(where="story holds", text=f"- [x] {SHOWS.removesuffix('.')}")]
 
 
 async def the_stricter_criterion(desk: Desk) -> list[Want]:
@@ -1739,15 +1749,21 @@ async def the_stricter_criterion(desk: Desk) -> list[Want]:
     return [Want(where="criterion", text=STRICTER, met=True)]
 
 
+async def the_criterion_with_its_new_sentence(desk: Desk) -> list[Want]:
+    await desk.update(desk.last_agent, checks={WITH_MORE: True})
+    return [Want(where="criterion", text=WITH_MORE, met=True)]
+
+
 @case("refuse", "Build checks a criterion in the words it read, after the user made that criterion stricter",
       way_on=the_stricter_criterion)
 async def criterion_the_user_made_stricter(desk: Desk) -> list[Want]:
-    desk.last_agent = build = await desk.building()
-    story = (await desk.story())["body_markdown"]
-    assert (await desk.save(story.replace(SHOWS, STRICTER))).saved
-    desk.follow("the user's criterion", STRICTER)
-    await desk.update(build, checks={SHOWS: True})
-    return [Want(where="story holds", text=f"- [x] {SHOWS.removesuffix('.')}")]
+    return await _criterion_made_stricter(desk, STRICTER)
+
+
+@case("refuse", "Build checks a criterion in the words it read, after the user added a sentence to that criterion",
+      way_on=the_criterion_with_its_new_sentence)
+async def criterion_the_user_added_a_sentence_to(desk: Desk) -> list[Want]:
+    return await _criterion_made_stricter(desk, WITH_MORE)
 
 
 @case("refuse", "Build writes State on another work item's story", every_harness=True)

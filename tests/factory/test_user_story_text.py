@@ -128,10 +128,14 @@ def test_the_users_line_takes_the_list_item_the_quote_or_the_code_block_around_i
     ("One.\n\nTwo.\n\nThree.", "Mine 1.\n\nOne.\n\nMine 2.\nTwo.\nMine 3.\n\nThree.", "Mine 1.\n\nMine 2.\n\nMine 3."),
     ("| PR | Status |\n| --- | --- |\n| 12 | open |", "| PR | Merged |\n| --- | --- |\n| 12 | yes |",
      "| PR | Merged |\n| --- | --- |\n| 12 | yes |"),
+    ("It fails:\n\n```\nTimeoutError\n```\n\nNext I add the retry.",
+     "It fails:\n\nNext I add the retry.\n\nUse this:\n\n```\nmake sync\n```", "Use this:\n\n```\nmake sync\n```"),
+    ("One.\n\n---\n\nTwo.", "One.\n\n---\n\nMine.\n\n---\n\nTwo.", "Mine.\n\n---"),
     ("\n".join(["- the same"] * 300), "\n".join(["Mine.", "", *["- the same"] * 300]), "Mine."),
     ("👍", "👍\n\nMine.", "Mine."), ("", "Mine.\n\n- [ ] And this", "Mine.\n\n- [ ] And this"),
 ], ids=["a pick below", "a pick above", "another order", "a block below that ends the same", "a block above that ends the same",
-        "lines among the agent's", "a table whose words changed", "a long list of one line", "marks alone", "no line of an agent's"])
+        "lines among the agent's", "a table whose words changed",
+        "a code block in place of the agent's", "a second rule", "a long list of one line", "marks alone", "no line of an agent's"])
 def test_only_the_lines_the_agent_wrote_go_each_once_and_in_order(agent, typed, kept):
     assert after("Built.", typed=typed, agent=agent) == kept
 
@@ -163,8 +167,21 @@ def test_a_page_that_holds_the_text_already_stays_as_it_is():
     """The user's text below it stays as typed, an indented code block or an open one included."""
     page = "## State\n\nBuilt.\n\n\n    make sync\n\n```\nhalf\n"
     assert with_update(markdown=page, state="Built.", checks=[], agent=["Built."]).markdown == page
+    # Spaces at the end of a line are no other text, on either side.
+    spaced = section("Built. \nIt works.  \n\nMine.")
+    for agent in (["Built. ", "It works.  "], ["Built.", "It works."]):
+        assert with_update(markdown=spaced, state="Built.\nIt works.", checks=[], agent=agent).markdown == spaced
     # The user typed the same words, so the agent's own go above them.
     assert with_update(markdown=section("Built."), state="Built.", checks=[], agent=[]).markdown == section("Built.\n\nBuilt.")
+
+
+def test_a_state_heading_in_the_users_open_code_block_never_counts_their_text_as_the_agents():
+    """The update closes the block, so that heading then starts the page's State section."""
+    typed = "The template I use:\n\n```\n## State\n\nKeep the old command."
+    update = with_update(
+        markdown=f"# Plan\n\n### State\n\nOld.\n\n{typed}\n", state="Built.", checks=[], agent=["Old."])
+    assert state_lines(update.markdown) == ["Keep the old command."] and update.agent_state_lines is None
+    assert "Built.\n\nThe template I use:" in update.markdown
 
 
 def test_the_lines_of_state_run_from_its_first_line_of_text_to_its_last():
@@ -273,6 +290,23 @@ def test_a_whole_sentence_never_names_the_criterion_the_user_made_stricter(sent)
     # Cut short, or with neither mark, it is a beginning.
     for start in ("It shows the error...", "- [ ] It shows the error…", "it shows the error", "- It shows the error"):
         assert after_update(page, checks=[check(start)]) == page.replace("[ ] It shows", "[x] It shows")
+
+
+@pytest.mark.parametrize("now", ["It shows the error. It names the file too.", "It shows the error.log and the file."])
+def test_a_whole_sentence_never_names_the_criterion_the_user_added_to(now):
+    page = f"## Acceptance criteria\n\n- [ ] It retries.\n- [ ] {now}\n"
+    refused = refusal(page, checks=[check("It shows the error.")])
+    assert str(refused) == "criterion_not_found" and f'"{now}"' in refused.hint
+    for start in ("It shows the error", "It shows the error....", now):
+        assert after_update(page, checks=[check(start)]) == page.replace("[ ] It shows", "[x] It shows")
+
+
+def test_a_long_criterion_is_listed_as_a_beginning_that_ticks_it():
+    first = f"{'It retries. ' * 16}It stops"
+    page = f"## Acceptance criteria\n\n- [ ] {first}. It says why.\n- [ ] It logs.\n"
+    listed = refusal(page, checks=[check("It sings.")]).hint.split('has: "')[1].split('"')[0]
+    assert len(listed) == 203 and listed.endswith("...")
+    assert after_update(page, checks=[check(listed)]) == page.replace("[ ]", "[x]", 1)
 
 
 def test_a_refused_check_says_that_state_was_not_saved_either():
@@ -400,8 +434,9 @@ def test_a_text_that_would_change_a_heading_outside_it_is_refused_and_names_it()
     with pytest.raises(StoryUpdateRefused) as refused:
         with_added_text(markdown=page, text="---\nThe user adds this.")
     assert refused.value.agent_text().startswith('invalid_argument: The text would change the heading "## State"')
-    # A block the page itself leaves open would hold the State section Cowork adds below it.
-    assert refusal("# Plan\n\n<pre>\nSix steps.\n", state="Done.").agent_text().startswith(LEFT_OPEN)
+    # A block the page itself leaves open would hold the State section Cowork adds below it, so it is closed.
+    assert after_update("# Plan\n\n<pre>\nSix steps.\n", state="Done.") == (
+        "# Plan\n\n<pre>\nSix steps.\n</pre>\n\n## State\n\nDone.\n")
 
 
 @pytest.mark.parametrize("level", ["#", "##", "###"])
