@@ -90,6 +90,30 @@ def test_list_versions_shapes_history_newest_first(tmp_path: Path):
     assert out["versions"][0]["publishedAt"] == "2026-01-02"
 
 
+@pytest.mark.parametrize(("operation", "route", "detail", "error"), [
+    ("list_versions", "versions", "Not Found", publish_mod.PublisherUnavailable),
+    ("activate_version", "activate", "Route not found", publish_mod.PublisherUnavailable),
+    ("list_versions", "versions", "Report not found", FileNotFoundError),
+    ("activate_version", "activate", "Version not found", ValueError),
+])
+def test_private_version_routes_distinguish_unavailable_from_missing_resource(
+    tmp_path, private_inference_launch, offline_publisher_transport, operation, route, detail, error,
+):
+    root = _make_fullstack(tmp_path)
+    entry = {"report_id": "r1", "published": True}
+    _write_map(root, entry)
+    response = HTTPError(f"{private_inference_launch}/{route}/r1", 404, "Not Found", {}, io.BytesIO(detail.encode()))
+    with _base_patches(tmp_path) as stack:
+        stack.enter_context(patch(f"anton.publisher.{operation}", side_effect=response))
+        expected = "Publishing is unavailable" if error is publish_mod.PublisherUnavailable else detail
+        with pytest.raises(error, match=expected):
+            if operation == "list_versions":
+                publish_mod.list_versions(str(root), scope=LOCAL_SCOPE)
+            else:
+                publish_mod.activate_version(str(root), "m_old", scope=LOCAL_SCOPE)
+    assert _read_map(root) == entry
+
+
 def test_list_versions_forwards_report_id_and_key(tmp_path: Path):
     root = _make_fullstack(tmp_path)
     _write_map(root, {"report_id": "r-xyz", "url": "https://x/a/r-xyz", "published": True})

@@ -45,12 +45,23 @@ class ArtifactCard(BaseModel):
     folder: str
     path: str
     primary: str | None
+    # "inline" or "widget" for an artifact the chat reply shows live
+    # (metadata.json `display`, artifact_metadata.INLINE_DISPLAYS); set only
+    # then, so other cards carry no key.
+    display: str | None = None
+    # True for a slide deck (metadata.json `presentation`); set only then.
+    presentation: bool | None = None
+    # On an inline or widget card, the primary's revision the card shows: the head
+    # revision while it still matches the file. Set only then.
+    revision_id: str | None = None
     project_id: str | None
     project_name: str
     origin_conversation_id: str
     published_url: str = ""
     modified: bool = False
-    # The access fields, in ArtifactAccessView's order and types.
+    # The access fields, in ArtifactAccessView's order and types, less
+    # ``roles``: a card is read from .published.json, which keeps none (only
+    # GET .../access reads them, from MindsHub's rule).
     access_emails: list[str] | None = Field(default_factory=list)
     org_allowed: bool | None = False
     owner_only: bool | None = False
@@ -65,6 +76,9 @@ class ArtifactCard(BaseModel):
     draft_url: str = ""
     capabilities: dict | None = None
     received_from: dict | None = None
+    # A doc (cowork.docs) only: "doc", and the rendered page it is shared as.
+    format: str | None = None
+    html_path: str | None = None
 
     @model_serializer(mode="wrap")
     def _set_fields_only(

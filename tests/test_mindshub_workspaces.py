@@ -218,6 +218,81 @@ def test_archived_workspace_is_dropped_unless_it_is_the_active_one(session, call
     assert WS_ARCHIVED in [w.id for w in view.workspaces]
 
 
+def _view_only_client_a() -> dict:
+    rows = _rows()
+    rows["results"][1] = {**rows["results"][1], "role": "viewer", "can_use": False}
+    return rows
+
+
+def test_a_view_only_workspace_is_not_offered(session, calls):
+    calls.answers[WORKSPACES] = _view_only_client_a()
+
+    view = _view(session, _scope())
+
+    assert [w.id for w in view.workspaces] == [WS_DEFAULT]
+
+
+def test_a_stored_pick_on_a_view_only_workspace_falls_back_to_default(session, calls):
+    # MindsHub refuses every turn's key there, so the menu must not show it as current.
+    SettingService(session, _scope()).upsert_setting(ep.SETTING_KEY, WS_CLIENT_A)
+    calls.answers[WORKSPACES] = _view_only_client_a()
+
+    view = _view(session, _scope())
+
+    assert view.active_workspace_id == WS_DEFAULT
+    assert WS_CLIENT_A not in [w.id for w in view.workspaces]
+
+
+@pytest.mark.parametrize("can_use", ["absent", None, True])
+def test_a_row_not_marked_view_only_counts_as_usable(session, calls, can_use):
+    # An older MindsHub sends no can_use; a member row carries true; null reads as usable too.
+    rows = _rows()
+    if can_use != "absent":
+        rows["results"] = [{**row, "can_use": can_use} for row in rows["results"]]
+    SettingService(session, _scope()).upsert_setting(ep.SETTING_KEY, WS_CLIENT_A)
+    calls.answers[WORKSPACES] = rows
+
+    view = _view(session, _scope())
+
+    assert [w.id for w in view.workspaces] == [WS_DEFAULT, WS_CLIENT_A]
+    assert view.active_workspace_id == WS_CLIENT_A
+
+
+def test_with_no_default_the_first_usable_row_is_active():
+    view_only = svc.MindsHubWorkspace(id="w-view", can_use=False)
+    usable = svc.MindsHubWorkspace(id="w-use", can_use=True)
+
+    assert svc.resolve_active([view_only, usable], "").id == "w-use"
+
+
+def test_a_view_only_pick_is_cleared_and_a_desktop_mints_again(session, calls, monkeypatch):
+    # Otherwise the held key stays bound to the view-only workspace until it ages out.
+    SettingService(session, _scope()).upsert_setting(ep.SETTING_KEY, WS_CLIENT_A)
+    calls.answers[f"/organizations/{ORG_A}/workspaces/"] = _view_only_client_a()
+    monkeypatch.setattr(ep.runtime_credential, "get_minds_credential", lambda: "jwt")
+    monkeypatch.setattr(ep.runtime_credential, "get_organization", lambda: ORG_A)
+    minted = []
+    monkeypatch.setattr(ep, "refresh_inference_key", lambda *args: minted.append(args))
+
+    view = _view(session, _scope())
+
+    assert view.active_workspace_id == WS_DEFAULT
+    assert SettingService(session, _scope()).load().hub_workspace_id == ""
+    assert minted == [("jwt", ORG_A)]
+
+
+@pytest.mark.parametrize("stored, expected", [(WS_CLIENT_A, ""), (WS_DEFAULT, WS_DEFAULT)])
+def test_a_pick_is_cleared_only_while_it_still_names_the_workspace(session, stored, expected):
+    # A newer pick, made since the refusal was read, must survive.
+    settings = SettingService(session, _scope())
+    settings.upsert_setting(ep.SETTING_KEY, stored)
+
+    cleared = svc.clear_pick_if_still(settings, WS_CLIENT_A)
+
+    assert cleared is (expected == "")
+    assert settings.load().hub_workspace_id == expected
+
+
 def test_a_row_with_no_id_is_dropped_without_losing_the_listing(session, calls):
     calls.answers[WORKSPACES] = {"results": [{"display_name": "nameless"}, *_rows()["results"]]}
 
@@ -330,6 +405,17 @@ def test_a_member_cannot_switch_into_a_workspace_from_anothers_cached_listing(se
 
     assert caught.value.status_code == 403
     assert SettingService(session, _scope(user_id=USER_A2)).load().hub_workspace_id == ""
+
+
+def test_switching_into_a_view_only_workspace_is_refused(session, calls):
+    calls.answers[WORKSPACES] = _view_only_client_a()
+
+    with pytest.raises(HTTPException) as caught:
+        _activate(session, _scope(), WS_CLIENT_A)
+
+    assert caught.value.status_code == 403
+    assert caught.value.detail == "read-only access to that workspace"
+    assert SettingService(session, _scope()).load().hub_workspace_id == ""
 
 
 def test_switching_into_an_archived_workspace_is_refused(session, calls):
@@ -526,6 +612,8 @@ def test_the_read_goes_to_the_operator_auth_host_with_the_callers_own_bearer(
     """
     monkeypatch.setenv("ENV", "staging")
     monkeypatch.setenv("POD_NAMESPACE", "")
+    monkeypatch.delenv("AUTH_SERVICE_BASE_URL", raising=False)
+    monkeypatch.delenv("COWORK_TURN_AUTH_INTERNAL_BASE_URL", raising=False)
     # A tenant-settable value an org admin controls. Nothing here may read it.
     SettingService(session, LOCAL_SCOPE).upsert_setting(
         "minds_url", "https://attacker.test/v1"
@@ -564,6 +652,67 @@ def test_the_read_goes_to_the_operator_auth_host_with_the_callers_own_bearer(
     assert url == "https://auth.staging.mindshub.ai/v1/organizations/current/workspaces/"
     assert headers["Authorization"] == "Bearer jwt-abc"
     assert "attacker.test" not in url
+
+
+@pytest.mark.parametrize(
+    "service_base,internal_base,expected",
+    [
+        # A desktop install sets neither: the public host.
+        (None, None, "https://auth.staging.mindshub.ai/v1"),
+        # The hosted chart sets the turn-auth base, and the reads follow it.
+        (None, "http://auth:80", "http://auth:80/v1"),
+        (None, "http://auth:80/", "http://auth:80/v1"),
+        # The relay's own name wins over the turn-auth fallback, as it does there.
+        ("http://auth-relay:80", "http://auth:80", "http://auth-relay:80/v1"),
+    ],
+)
+def test_a_hosted_deployment_reads_mindshub_inside_the_cluster(
+    monkeypatch, service_base, internal_base, expected
+):
+    """Through the public host, every hosted user's read leaves from the
+    cluster's one egress address, and Cloudflare's per-IP rate limit refuses
+    them all together once they pass its ceiling. The deployment's internal auth
+    base keeps them inside the cluster. Asserted on the URL the transport built,
+    with the caller's own bearer."""
+    monkeypatch.setenv("ENV", "staging")
+    monkeypatch.setenv("POD_NAMESPACE", "")
+    for name, value in (
+        ("AUTH_SERVICE_BASE_URL", service_base),
+        ("COWORK_TURN_AUTH_INTERNAL_BASE_URL", internal_base),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    seen: list[tuple[str, dict]] = []
+
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"ok": True}
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def get(self, url, headers=None):
+            seen.append((url, headers or {}))
+            return FakeResponse()
+
+    monkeypatch.setattr(mindshub_client.httpx, "AsyncClient", FakeClient)
+
+    reply = asyncio.run(mindshub_client.get_mindshub_reply(mindshub_client.ENTITLEMENTS_PATH, "jwt-abc"))
+
+    assert reply.answer is mindshub_client.MindsHubAnswer.OK
+    assert seen == [(f"{expected}/entitlements/me/", {"Authorization": "Bearer jwt-abc"})]
 
 
 def test_the_route_answers_the_same_view_its_builder_does(session, calls):
@@ -739,6 +888,27 @@ def test_an_http_refusal_is_not_mistaken_for_an_empty_organization(monkeypatch):
 def test_auth_host_derivation(monkeypatch, env, namespace, expected):
     monkeypatch.setenv("ENV", env)
     monkeypatch.setenv("POD_NAMESPACE", namespace)
+
+    assert default_minds_auth_host() == expected
+
+
+@pytest.mark.parametrize(
+    "origin,expected",
+    [
+        # A desktop signed in to a PR environment: ENV=dev alone would name shared dev's auth.
+        ("https://auth-pr-670.dev.mindshub.ai", "https://auth-pr-670.dev.mindshub.ai"),
+        ("https://auth.staging.mindshub.ai/", "https://auth.staging.mindshub.ai"),
+        # Never a token sent off MindsHub, or in the clear.
+        ("https://auth.example.com", "https://auth.dev.mindshub.ai"),
+        ("https://mindshub.ai.example.com", "https://auth.dev.mindshub.ai"),
+        ("http://auth.dev.mindshub.ai", "https://auth.dev.mindshub.ai"),
+        ("https://auth.dev.mindshub.ai/v1", "https://auth.dev.mindshub.ai"),
+    ],
+)
+def test_the_desktop_names_its_auth_origin(monkeypatch, origin, expected):
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.delenv("POD_NAMESPACE", raising=False)
+    monkeypatch.setenv("COWORK_MINDS_AUTH_ORIGIN", origin)
 
     assert default_minds_auth_host() == expected
 
@@ -933,4 +1103,37 @@ def test_the_mindshub_routes_are_listed_under_mindshubs_name():
         "/api/v1/hub/teams/": ["mindshub-teams"],
         "/api/v1/hub/people/": ["mindshub-people"],
         "/api/v1/hub/org-icons": ["mindshub-org-icons"],
+        "/api/v1/hub/deletion-request/": ["mindshub-account-deletion"],
     }
+
+
+def test_a_pinned_desktop_lists_its_own_org_not_the_active_one(session, calls, monkeypatch):
+    monkeypatch.setattr(ep.runtime_credential, "get_organization", lambda: ORG_B)
+    calls.answers[f"/organizations/{ORG_B}/workspaces/"] = _rows()
+
+    view = _view(session, _scope(ORG_A))
+
+    assert calls.asked == [f"/organizations/{ORG_B}/workspaces/"]
+    assert view.reachable is True
+
+
+def test_a_pinned_desktop_mints_for_the_new_workspace_at_once(session, calls, monkeypatch):
+    calls.answers[f"/organizations/{ORG_A}/workspaces/"] = _rows()
+    monkeypatch.setattr(ep.runtime_credential, "get_minds_credential", lambda: "jwt")
+    monkeypatch.setattr(ep.runtime_credential, "get_organization", lambda: ORG_A)
+    minted = []
+    monkeypatch.setattr(ep, "refresh_inference_key", lambda *args: minted.append(args))
+
+    _activate(session, _scope(), WS_CLIENT_A)
+
+    assert minted == [("jwt", ORG_A)]
+
+
+def test_a_switch_without_a_pinned_org_mints_nothing(session, calls, monkeypatch):
+    calls.answers[WORKSPACES] = _rows()
+    minted = []
+    monkeypatch.setattr(ep, "refresh_inference_key", lambda *args: minted.append(args))
+
+    _activate(session, _scope(), WS_CLIENT_A)
+
+    assert minted == []

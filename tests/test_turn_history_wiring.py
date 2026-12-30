@@ -86,7 +86,9 @@ def test_remote_path_gates_rows_on_a_clean_finish():
     """
     src = _norm(r.ResponsesHandler._run_remote_turn)
     assert "async def persist(*, clean: bool)" in src
-    assert "tool_rows=tuple(turn_rows) if clean else ()" in src
+    # The turn's own rows only on a clean finish; the server's saved web
+    # search (whole pairs, fast_search.tool_rows) ahead of them on any ending.
+    assert "*(tuple(turn_rows) if clean else ())" in src
     assert src.count("persist(clean=True)") == 1
     assert src.count("persist(clean=False)") == 1
     assert src.count("persist(") == 3  # the definition and the two calls

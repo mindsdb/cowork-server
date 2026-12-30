@@ -4,8 +4,8 @@ A cloud submission carries a database password. It must reach auth's
 encrypted store and nothing else: no staging store, no probe, no local vault,
 on the success path and on every refusal. Each org case runs with those paths
 booby-trapped, so a fallback that quietly saves the credential fails the test
-rather than passing it. A connector with no cloud datasource form takes the
-ordinary submission flow in org mode too, and never reaches the relay.
+rather than passing it. Any other built-in is refused in org mode before it
+is staged, since only this server's vault would keep it.
 
 The desktop cases at the bottom pin the other half: local mode still stages
 and probes exactly as before.
@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cowork.server import create_app
+from tests._connector_test_request import with_test_request
 
 PATH = "/api/v1/connectors/submissions/"
 BEARER = "Bearer sentinel-caller-credential"
@@ -39,12 +40,12 @@ MEMBER_HEADERS = {
 AUTH_HEADERS = {**MEMBER_HEADERS, "Authorization": BEARER}
 
 #: A model-written form that passes check_handcrafted_form.
-HANDCRAFTED_FORM = {
+HANDCRAFTED_FORM = with_test_request({
     "form_id": "fm_bbbbbbbbbb",
     "engine": "handcrafted",
     "title": "Connect handcrafted",
     "fields": [{"name": "token", "label": "Token", "type": "password", "secret": True, "required": True}],
-}
+})
 
 #: Shaped like auth's DatasourceConnectionResponseSerializer.
 CONNECTION = {
@@ -185,16 +186,17 @@ def test_the_route_stays_declared_for_org_members():
 
     The org branch is the refusal now, per method rather than per route, so a
     change that declares this router desktop-only again would turn a relayed
-    submission into a 403 without failing anything else.
+    submission into a 403 without failing anything else. WindowProof is a
+    no-op in org mode, where no server holds a launch hand-off.
     """
-    from cowork.api.v1.permissions import AuthenticatedInOrgMode
+    from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof
     from cowork.api.v1.route_walker import declared_permissions
     from cowork.server import create_app
 
     app = create_app()
     route = next(r for r in app.routes if getattr(r, "path", None) == PATH)
 
-    assert declared_permissions(route) == [AuthenticatedInOrgMode]
+    assert declared_permissions(route) == [AuthenticatedInOrgMode, WindowProof]
 
 
 def test_an_enabled_cloud_submission_is_relayed_and_never_staged(org_client, relay, caplog):
@@ -477,79 +479,138 @@ def org_client_with_local_flow(monkeypatch, adapter_verified_datasources) -> Tes
     return _org_client(monkeypatch, ENABLED)
 
 
-def test_an_org_handcrafted_form_takes_the_submission_flow_not_the_relay(org_client_with_local_flow, relay, monkeypatch):
+@pytest.fixture()
+def staged_in_org(monkeypatch):
+    """What reaches the submission store, and a probe that must never run."""
     from cowork.api.v1.endpoints.connectors import submissions as submissions_endpoint
     from cowork.services.connectors.submissions import store
 
+    staged: list[dict] = []
+    monkeypatch.setattr(store, "stage", lambda **kwargs: staged.append(kwargs) or "sub_x")
+
+    class NoProbe:
+        def __init__(self, *, scope, **_):
+            raise AssertionError("an org-mode custom form must not reach the probe")
+
+    monkeypatch.setattr(submissions_endpoint, "ProbeHandler", NoProbe)
+    return staged
+
+
+GRANT_FORM = {
+    "form_id": "fm_cccccccccc", "engine": "handcrafted", "title": "Connect handcrafted",
+    "methods": [{
+        "id": "oauth", "label": "Sign in", "submit_action": "oauth_launch",
+        "oauth": {"auth_url": "https://example.com/auth", "token_url": "https://example.com/token"},
+    }],
+}
+
+
+@pytest.mark.parametrize(("form", "values", "method"), [
+    (HANDCRAFTED_FORM, {"token": PASSWORD}, None),
+    (GRANT_FORM, {"access_token": PASSWORD}, "oauth"),
+], ids=["handcrafted", "handcrafted oauth grant"])
+def test_an_org_custom_form_is_refused_before_it_is_staged(org_client_with_local_flow, relay, staged_in_org, form, values, method):
+    """Nothing tests a custom connector in an organization yet, so it is
+    refused before its values are checked or kept; a grant is not saved first."""
     recorded, _ = relay
-    staged: dict = {}
-    real_stage = store.stage
-
-    def record_stage(**kwargs):
-        staged.update(kwargs)
-        return real_stage(**kwargs)
-
-    class FakeProbeHandler:
-        def __init__(self, *, scope):
-            pass
-
-        async def run(self, *args):
-            yield "event: response.completed\ndata: {}\n\n"
-
-    monkeypatch.setattr(store, "stage", record_stage)
-    monkeypatch.setattr(submissions_endpoint, "ProbeHandler", FakeProbeHandler)
 
     res = org_client_with_local_flow.post(
         PATH,
-        json={
-            "form_id": HANDCRAFTED_FORM["form_id"],
-            "name": "handcrafted",
-            "form_spec": HANDCRAFTED_FORM,
-            "values": {"token": PASSWORD},
-            "skipped": [],
-        },
+        json={"form_id": form["form_id"], "name": "handcrafted", "form_spec": form, "values": values,
+              "skipped": [], "method": method},
         headers=AUTH_HEADERS,
     )
 
-    assert res.status_code == 200
-    assert staged["form_spec"]["form_id"] == HANDCRAFTED_FORM["form_id"]
-    assert recorded == []
+    assert res.status_code == 403
+    assert "Custom connectors cannot be connected in an organization yet" in res.json()["detail"]
+    assert PASSWORD not in res.text
+    assert staged_in_org == [] and recorded == []
 
 
-def test_an_org_built_in_outside_the_database_category_takes_the_submission_flow(
-    org_client_with_local_flow, relay, monkeypatch
+def test_an_org_stored_custom_connector_is_refused_before_it_is_staged(org_client_with_local_flow, relay, staged_in_org, monkeypatch):
+    from cowork.api.v1.endpoints.connectors import submissions as submissions_endpoint
+    from cowork.schemas.connectors import ConnectorSpecResponse
+
+    stored = ConnectorSpecResponse(
+        id="handcrafted", label="Handcrafted", description="", category="other",
+        form={k: v for k, v in HANDCRAFTED_FORM.items() if k != "engine"} | {"form_id": "handcrafted-connector"},
+    )
+
+    class Catalog:
+        def __init__(self, session):
+            pass
+
+        def get_connector(self, connector_id):
+            return stored if connector_id == "handcrafted" else None
+
+    monkeypatch.setattr(submissions_endpoint, "ConnectorCatalog", Catalog)
+    recorded, _ = relay
+
+    res = org_client_with_local_flow.post(
+        PATH,
+        json={"form_id": "handcrafted-connector", "connector_id": "handcrafted", "name": "handcrafted",
+              "form_spec": {"_connector_id": "handcrafted", "form_id": "handcrafted-connector"},
+              "values": {"token": PASSWORD}, "skipped": []},
+        headers=AUTH_HEADERS,
+    )
+
+    assert res.status_code == 403
+    assert staged_in_org == [] and recorded == []
+
+
+@pytest.mark.parametrize(("connector_id", "method", "values"), [
+    ("linear", "personal-api-key", {"api_key": PASSWORD, "workspace_url": "acme"}),
+    ("hubspot", "private-app", {"access_token": PASSWORD}),
+    ("datadog", "api-key", {"api_key": PASSWORD, "application_key": "app-key", "region": "us1"}),
+], ids=["linear personal-api-key", "hubspot private-app", "datadog api-key"])
+def test_an_org_token_form_for_a_built_in_is_refused_before_it_is_staged(
+    org_client, relay, caplog, connector_id, method, values
 ):
-    from cowork.api.v1.endpoints.connectors import submissions as submissions_endpoint
-    from cowork.services.connectors.submissions import store
-
+    """A token for a built-in that auth does not store would only be kept on
+    this server, which no org turn reads. It is refused before it is staged,
+    probed or saved."""
     recorded, _ = relay
-    staged: dict = {}
-    real_stage = store.stage
 
-    def record_stage(**kwargs):
-        staged.update(kwargs)
-        return real_stage(**kwargs)
+    with caplog.at_level(logging.DEBUG):
+        res = org_client.post(
+            PATH,
+            json=submission(connector_id=connector_id, method=method, values=values),
+            headers=AUTH_HEADERS,
+        )
 
-    class FakeProbeHandler:
-        def __init__(self, *, scope):
-            pass
+    assert res.status_code == 403
+    assert res.json()["detail"] == "This sign-in method is not available in the hosted app yet."
+    assert PASSWORD not in res.text and PASSWORD not in caplog.text
+    assert recorded == []
 
-        async def run(self, *args):
-            yield "event: response.completed\ndata: {}\n\n"
 
-    monkeypatch.setattr(store, "stage", record_stage)
-    monkeypatch.setattr(submissions_endpoint, "ProbeHandler", FakeProbeHandler)
-    values = {"api_key": PASSWORD, "application_key": "app-key", "region": "us1"}
+REPLACES_PATH = "/api/v1/connectors/submissions/replaces"
 
-    res = org_client_with_local_flow.post(
-        PATH,
-        json=submission(connector_id="datadog", method="api-key", values=values),
-        headers=AUTH_HEADERS,
-    )
+
+@pytest.fixture()
+def forbid_replaces_lookup(monkeypatch):
+    """Booby-trap the local vault reads behind ``/replaces``."""
+    from cowork.api.v1.endpoints.connectors import submissions as submissions_endpoint
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("an org-mode replaces lookup read the local vault")
+
+    monkeypatch.setattr(submissions_endpoint, "vault_for_scope", forbidden)
+    monkeypatch.setattr(submissions_endpoint, "connection_a_new_save_replaces", forbidden)
+
+
+@pytest.mark.parametrize("body", [
+    submission(connector_id="linear", method="personal-api-key", name="",
+               values={"api_key": PASSWORD, "workspace_url": "acme"}),
+    {"form_id": HANDCRAFTED_FORM["form_id"], "name": "", "form_spec": HANDCRAFTED_FORM,
+     "values": {"token": PASSWORD}, "skipped": []},
+], ids=["built-in token form", "handcrafted form"])
+def test_an_org_replaces_lookup_never_reads_the_local_vault(org_client, forbid_replaces_lookup, body):
+    """Nothing in org mode is saved locally, so no submission replaces a local record."""
+    res = org_client.post(REPLACES_PATH, json=body, headers=AUTH_HEADERS)
 
     assert res.status_code == 200
-    assert staged["connector_id"] == "datadog"
-    assert recorded == []
+    assert res.json() == {"replaces": None}
 
 
 def test_an_org_connector_unknown_to_the_registry_is_not_relayed(org_client_with_local_flow, relay):
@@ -693,7 +754,7 @@ def test_a_desktop_submission_still_stages_and_probes(local_client, monkeypatch)
         return staged["submission_id"]
 
     class FakeProbeHandler:
-        def __init__(self, *, scope):
+        def __init__(self, *, scope, **_):
             probed["scope"] = scope
 
         async def run(self, submission_id, connector_id, method, name, conversation_id):
@@ -729,7 +790,7 @@ def test_a_desktop_managed_service_submission_still_stages_and_probes(local_clie
         return staged["submission_id"]
 
     class FakeProbeHandler:
-        def __init__(self, *, scope):
+        def __init__(self, *, scope, **_):
             pass
 
         async def run(self, submission_id, connector_id, method, name, conversation_id):
@@ -764,7 +825,7 @@ def test_a_desktop_handcrafted_submission_still_stages_its_own_form(local_client
         return real_stage(**kwargs)
 
     class FakeProbeHandler:
-        def __init__(self, *, scope):
+        def __init__(self, *, scope, **_):
             pass
 
         async def run(self, *args):

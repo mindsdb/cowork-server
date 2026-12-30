@@ -6,9 +6,8 @@ run with the same tenancy mode the map is scoped to (org):
     COWORK_TENANCY_MODE=org python -m scripts.dump_routes > /tmp/cowork_routes.csv
 
 `cowork.server.create_app()` runs at import time and branches its route set on
-`COWORK_TENANCY_MODE` (default: `local`). Local mode mounts channel-plugin
-webhook routers (`_install_channels` in `cowork/server.py`) that an org
-deployment never exposes, so running this without `COWORK_TENANCY_MODE=org`
+`COWORK_TENANCY_MODE` (default: `local`). Local mode can mount
+routes an org deployment never exposes, so running this without `COWORK_TENANCY_MODE=org`
 set dumps a superset of the surface the map's cowork section is scoped to.
 
 Columns (`path, methods, permission, checks`). The first three match auth's,
@@ -34,15 +33,11 @@ from __future__ import annotations
 import csv
 import sys
 
-from fastapi.routing import APIRoute, APIWebSocketRoute
-
-from cowork.api.v1.route_walker import declared_permissions, route_key
+from cowork.api.v1.route_walker import CheckedRoute, checked_routes, declared_permissions, route_key
 from cowork.server import app
 
-Route = APIRoute | APIWebSocketRoute
 
-
-def dependency_names(route: Route) -> list[str]:
+def dependency_names(route: CheckedRoute) -> list[str]:
     """Every dependency on the route EXCEPT its permission declaration, which
     gets its own column."""
     return [
@@ -54,11 +49,8 @@ def dependency_names(route: Route) -> list[str]:
 
 def main() -> None:
     rows = []
-    for route in app.routes:
-        # APIWebSocketRoute too: it carries a declaration the same way an
-        # APIRoute does, so leaving it out would under-report the surface.
-        if not isinstance(route, (APIRoute, APIWebSocketRoute)):
-            continue
+    # Websocket routes too: they carry a declaration the same way HTTP routes do.
+    for route in checked_routes(app):
         path, methods = route_key(route)
         rows.append(
             {

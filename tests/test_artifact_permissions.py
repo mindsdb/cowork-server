@@ -56,20 +56,24 @@ def test_project_root_artifact_is_owned_by_its_creator(world):
         assert caps["role"] == "owner"
         assert caps["canEdit"] is True
         assert "ownerUnknown" not in caps
+        assert caps["ownerUserId"] == creator
         assert require_artifact_owner(session, source, "mine")["canEdit"] is True
 
 
 def test_each_member_owns_only_their_own_artifact(world):
     org_id, creator, member, _project, source = world
     with scoped(org_id, creator) as session:
-        assert artifact_capabilities(session, source, "theirs")["role"] == "reviewer"
+        theirs = artifact_capabilities(session, source, "theirs")
+        assert theirs["role"] == "commenter"
+        # A reviewer is told whose artifact it is, so the app can name them.
+        assert theirs["ownerUserId"] == member
         with pytest.raises(HTTPException) as refused:
             require_artifact_owner(session, source, "theirs")
         assert refused.value.status_code == 403
         assert refused.value.detail == "Only the artifact owner can change this draft"
     with scoped(org_id, member) as session:
         assert artifact_capabilities(session, source, "theirs")["role"] == "owner"
-        assert artifact_capabilities(session, source, "mine")["role"] == "reviewer"
+        assert artifact_capabilities(session, source, "mine")["role"] == "commenter"
 
 
 def test_unknown_owner_is_a_named_state(world):
@@ -77,7 +81,7 @@ def test_unknown_owner_is_a_named_state(world):
     with scoped(org_id, creator) as session:
         caps = artifact_capabilities(session, source, "orphan")
         assert caps == {
-            "role": "reviewer",
+            "role": "commenter",
             "canPreview": True,
             "canComment": True,
             "canEdit": False,
@@ -95,14 +99,18 @@ def test_legacy_artifact_stays_owned_by_its_creator(tmp_path):
     project = make_project(tmp_path, org_id)
     source = legacy_root(project, str(make_conversation(project, creator)))
     with scoped(org_id, creator) as session:
-        assert artifact_capabilities(session, source, "old")["role"] == "owner"
+        caps = artifact_capabilities(session, source, "old")
+        assert caps["role"] == "owner"
+        assert caps["ownerUserId"] == creator
 
 
 def test_desktop_is_a_single_owner_boundary(tmp_path):
     project = make_project(tmp_path, None)
     with Session(get_engine(get_app_settings().database.uri)) as raw:
         session = ScopedSession(raw, LOCAL_SCOPE)
-        assert artifact_capabilities(session, project_root(project), "a")["canEdit"] is True
+        caps = artifact_capabilities(session, project_root(project), "a")
+        assert caps["canEdit"] is True
+        assert "ownerUserId" not in caps
 
 
 def _principal(org_id, user_id, *, admin):
@@ -114,7 +122,7 @@ def test_org_admin_is_a_reviewer_on_another_members_artifact(world):
     org_id, _creator, _member, _project, source = world
     admin = str(uuid4())
     with scoped(org_id, admin) as session:
-        assert artifact_capabilities(session, source, "mine")["role"] == "reviewer"
+        assert artifact_capabilities(session, source, "mine")["role"] == "commenter"
 
 
 def test_only_a_matching_admin_may_delete_an_ownerless_artifact(world):
@@ -140,7 +148,9 @@ def test_cards_carry_per_artifact_capabilities(world):
     with scoped(org_id, creator) as session:
         cards = {card.slug: card.to_json() for card in artifacts_ep._artifact_cards(session, [source])}
     assert cards["mine"]["capabilities"]["role"] == "owner"
-    assert cards["theirs"]["capabilities"]["role"] == "reviewer"
+    assert cards["theirs"]["capabilities"]["role"] == "commenter"
+    assert cards["theirs"]["capabilities"]["ownerUserId"] == _member
+    assert "ownerUserId" not in cards["orphan"]["capabilities"]
     assert cards["orphan"]["capabilities"]["ownerUnknown"] is True
 
 

@@ -1,7 +1,8 @@
 """Artifact-comments endpoints: local journal or a proxy to the cloud service.
 
-Mounted at /api/v1/artifact-comments. The renderer calls these without auth; the
-proxy attaches the user's MindsHub credential upstream (see comments_proxy).
+Mounted at /api/v1/artifact-comments. The renderer sends no MindsHub credential (the
+proxy attaches it upstream, see comments_proxy). On the desktop, writes ask for the
+window proof and reads don't.
 
 Publishing is what switches the source. The renderer always addresses an
 artifact by its canonical `artifact/<uuid>` key, which - since the stable-key
@@ -19,7 +20,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from starlette.concurrency import run_in_threadpool
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.services.artifact_identity import resolve_artifact_folder
 from cowork.services.artifact_roots import artifacts_sources_for_scan
@@ -132,11 +133,7 @@ async def comments_stream(user_dir: str, report_id: str, request: Request, scope
     return await forward_comments_stream(request, route[0], route[1])
 
 
-@router.api_route(
-    "/{user_dir}/{report_id}/{subpath:path}",
-    methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-)
-async def comments_rest(user_dir: str, report_id: str, subpath: str, request: Request, scope: ScopeDep):
+async def _comments_rest(user_dir: str, report_id: str, subpath: str, request: Request, scope: TenantScope):
     # threads (list/create/edit/delete), replies (add/edit/delete), status.
     local_report_id = _local_report_id_for_request(user_dir, report_id)
     route = await run_in_threadpool(resolve_comments_route, user_dir, report_id, tenant_scope=scope)
@@ -146,3 +143,20 @@ async def comments_rest(user_dir: str, report_id: str, subpath: str, request: Re
             request, local_report_id, subpath, scope=scope
         )
     return await forward_comments_rest(request, route[0], route[1], subpath)
+
+
+@router.get("/{user_dir}/{report_id}/{subpath:path}")
+async def comments_read(user_dir: str, report_id: str, subpath: str, request: Request, scope: ScopeDep):
+    return await _comments_rest(user_dir, report_id, subpath, request, scope)
+
+
+# A write to a published artifact's comments reaches the cloud comments
+# service with the person's MindsHub credential, and a local one changes the
+# person's journal; a caller holding the bearer token alone must make neither.
+@router.api_route(
+    "/{user_dir}/{report_id}/{subpath:path}",
+    methods=["POST", "PATCH", "DELETE"],
+    dependencies=[Depends(require(WindowProof))],
+)
+async def comments_write(user_dir: str, report_id: str, subpath: str, request: Request, scope: ScopeDep):
+    return await _comments_rest(user_dir, report_id, subpath, request, scope)

@@ -14,23 +14,40 @@ from uuid import UUID
 
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from cowork.desktop_sandbox import build_seatbelt_sandbox
 from cowork.code_sandbox import build_cell_sandbox, code_sandbox_on, probe_workspaces_dir
 from cowork.common.logger import log_context
-from cowork.common.settings.user_settings import UserSettings
+from cowork.common.settings.user_settings import Provider, UserSettings
 from cowork.handlers.turn_errors import server_busy_message
 from cowork.schemas.connectors import ConnectorSpecResponse
 from cowork.schemas.responses import Role
 from cowork.services.connectors.catalog import ConnectorCatalog
-from cowork.services.connectors.custom_connectors import (
-    USAGE_NOTES_MAX,
-    CustomConnectorService,
-    UnstorableFormError,
+from cowork.services.connectors.connector_test_flow import (
+    WAITING_FOR_APPROVAL,
+    WAITING_FOR_CONFIRMATION,
+    advance,
+    save_definition,
 )
+from cowork.services.connectors.connector_test_run import ConnectorTestError, placeholder_names, request_endpoints
+from cowork.services.connectors.custom_connectors import (
+    NEEDS_REBUILD_FOR_MEMBER,
+    USAGE_NOTES_MAX,
+    test_request_for,
+)
+from cowork.services.connectors.identity import spec_secret_fields
+from cowork.services.connectors.pending_tests import PendingTest
 from cowork.services.connectors.persist import persist_connection, vault_for_scope
 from cowork.services.connectors.probe import CredentialProbe, ProbeOutcome
+from cowork.services.connectors.sealed_vault import RecordTooLargeError, ReservedFieldError
 from cowork.services.connectors.specs._registry import registry
 from cowork.services.connectors.submissions import store
-from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, unsafe_unscoped_session
+from cowork.db.scoped import (
+    LOCAL_SCOPE,
+    ScopedSession,
+    TenantScope,
+    tenant_scope_required,
+    unsafe_unscoped_session,
+)
 from cowork.db.units import busy_retry_seconds, conversation_writes, run_db
 from cowork.services.conversations import ConversationService
 from cowork.services.settings import SettingService
@@ -110,6 +127,18 @@ def _is_oauth_grant(form_spec: dict, method: str | None, credentials: dict) -> b
     return False
 
 
+_NO_TEST_REQUEST = "This form has no test request, so its connection cannot be tested."
+
+
+def _method_fields(form_spec: dict, method: str | None) -> list:
+    """The fields a submission of ``method`` fills: the form's own, or that method's."""
+    methods = [m for m in form_spec.get("methods") or [] if isinstance(m, dict)]
+    if not methods:
+        return list(form_spec.get("fields") or [])
+    chosen = next((m for m in methods if m.get("id") == method), None)
+    return list((chosen or {}).get("fields") or [])
+
+
 def _form_usage_notes(form_spec: dict) -> str | None:
     """A handcrafted form's own ``connector.usage_notes``, for its probe.
 
@@ -153,8 +182,25 @@ class ProbeHandler:
     checked out on the event loop.
     """
 
-    def __init__(self, *, scope: TenantScope) -> None:
+    def __init__(self, *, scope: TenantScope, mindshub_bearer: str = "") -> None:
         self.scope = scope
+        # The caller's bearer on the web, for reading the org's ZDR.
+        self.mindshub_bearer = mindshub_bearer
+
+    async def _zdr_known_on(self, settings: UserSettings) -> bool:
+        """Whether ZDR is known on, read only when planning or coding is on MindsHub.
+        A failed read is False: it only decides web search, which MindsHub drops under ZDR anyway."""
+        coding = getattr(settings, "resolved_coding_provider", None)
+        if Provider.MINDS_CLOUD not in (settings.resolved_planning_provider, coding):
+            return False
+        from cowork.services.mindshub_zdr import ZdrState, zdr_state_for
+
+        try:
+            state = await zdr_state_for(scope=self.scope, settings=settings, org_bearer=self.mindshub_bearer)
+        except Exception:
+            logger.warning("Could not read ZDR for the probe", exc_info=True)
+            return False
+        return state is ZdrState.ON
 
     async def run(
         self,
@@ -356,6 +402,12 @@ class ProbeHandler:
                     )
                     saved_record = vault.read_record(connector_id, slug) or {}
                     saved_user_label = str(saved_record.get("fields", {}).get("_user_label", "")).strip() or None
+                except (RecordTooLargeError, ReservedFieldError) as exc:
+                    # The sealed vault refuses these values (SealedDataVault.save). Its reason is a
+                    # sentence that names the connection and never a value, so it is said as it is.
+                    yield _delta(str(exc))
+                    yield await _completed(db_conversation_id, {"status": "failed"})
+                    return
                 except Exception as exc:
                     yield _delta(f"Could not save: `{exc}`.")
                     yield await _completed(db_conversation_id, {"status": "failed"})
@@ -400,8 +452,83 @@ class ProbeHandler:
                 for saved_name in saved_only_fields:
                     unpatchable_names.update({saved_name.lower(), f"ds_{saved_name.lower()}"})
 
+            # A custom connector is tested by its own test request, which the
+            # member confirms, never by the model probe. Self-hosted and org
+            # mode keep the model probe until their own milestone.
+            if registry.get_connector(connector_id) is None and not tenant_scope_required():
+                # The staged copy goes now; the values wait only in the pending test.
+                store.consume(submission_id)
+                test_request = test_request_for(form_spec, method)
+                # Every value the test sends from the saved record, declared in
+                # this step's form or not: a blank field of the same name still
+                # sends the saved value.
+                from_saved = set(probe_credentials) - set(credentials)
+                refusal = (
+                    (NEEDS_REBUILD_FOR_MEMBER if spec is not None else _NO_TEST_REQUEST)
+                    if test_request is None
+                    else await self._follow_up_refusal(connector_id, test_request, form_spec, method, from_saved)
+                )
+                if refusal is not None:
+                    yield _delta(refusal)
+                    yield _patch_delta({"form_id": form_id, "_is_probing": False, "form_error": refusal})
+                    yield await _completed(db_conversation_id, {"status": "failed"})
+                    return
+                entry = PendingTest(
+                    kind="confirm", scope=self.scope, connector_id=connector_id, method=method, name=name,
+                    conversation_id=conversation_id, form_id=form_id, form_spec=form_spec,
+                    test_request=test_request, test_values=probe_credentials, credentials=credentials,
+                    secret_names=sorted(set(spec_secret_fields(connector_id, method, form_spec)) | from_saved),
+                    label=connection_label, user_label=connection_user_label, extends_name=extends_name,
+                    grant_slug=grant_slug, handcrafted=spec is None,
+                )
+                yield _delta(f"Testing the connection to **{connector_id}**…\n\n")
+                yield _patch_delta({
+                    "form_id": form_id, "_is_probing": True, "status_text": "Testing the connection…", "form_error": None,
+                })
+                try:
+                    result = await advance(entry)
+                except ConnectorTestError as exc:
+                    reason = exc.reason
+                    if grant_slug:
+                        yield _delta(_GRANT_UNLISTED.format(reason=reason))
+                        yield _patch_delta(_grant_saved_patch(form_id, grant_slug))
+                        yield await _completed(db_conversation_id, {"status": "success", "user_label": grant_user_label})
+                        return
+                    yield _delta(f"\n\n{reason} Update the form and try again.\n")
+                    yield _patch_delta({
+                        "form_id": form_id, "subtitle": "Update the form and try again.", "status_text": None,
+                        "_is_probing": False, "form_error": reason, "_is_success": False,
+                    })
+                    yield await _completed(db_conversation_id, {"status": "retry"})
+                    return
+                # The id and the preview go only to this stream, never into the
+                # saved turn, so no later turn of the agent can answer for the member.
+                if "private_host_request" in result:
+                    yield _sse("connector.private_host_request", {
+                        "type": "connector.private_host_request", "form_id": form_id, **result["private_host_request"],
+                    })
+                    yield _delta(WAITING_FOR_APPROVAL)
+                    yield _patch_delta({
+                        "form_id": form_id, "_awaiting_private_approval": True, "_is_probing": False,
+                        "status_text": WAITING_FOR_APPROVAL,
+                    })
+                    yield await _completed(db_conversation_id, {"status": "awaiting_private_approval"})
+                    return
+                yield _sse("connector.test_preview", {
+                    "type": "connector.test_preview", "form_id": form_id,
+                    "confirm_id": result["confirm_id"], "preview": result["preview"],
+                })
+                yield _delta(WAITING_FOR_CONFIRMATION)
+                yield _patch_delta({
+                    "form_id": form_id, "_awaiting_confirmation": True, "_is_probing": False,
+                    "status_text": WAITING_FOR_CONFIRMATION,
+                })
+                yield await _completed(db_conversation_id, {"status": "awaiting_confirmation"})
+                return
+
             # Probe path: build workspace + LLM client
             cell_sandbox = None
+            seatbelt_sandbox = None
             try:
                 if workspace_path is None:
                     # Under the code sandbox, in the asker's own sandbox store:
@@ -416,11 +543,15 @@ class ProbeHandler:
                 workspace = Workspace(workspace_path)
                 # None with the sandbox off.
                 cell_sandbox = build_cell_sandbox(scope=self.scope, project_dir=workspace_path)
+                seatbelt_sandbox = (
+                    None if cell_sandbox is not None else build_seatbelt_sandbox(project_dir=workspace_path)
+                )
             except Exception:
                 workspace = None
                 logger.exception("Could not build workspace for probe")
 
             llm_client = None
+            scratchpad_web_search_off = False
             init_error = "Could not initialize the probe (workspace or LLM client unavailable)."
             settings_busy = False
             try:
@@ -429,7 +560,12 @@ class ProbeHandler:
                 # Capture the client and its web policy together, before the
                 # yields below let a settings update run ahead of the probe.
                 settings = await run_db(_read_probe_settings, scope=self.scope)
-                web_tools = web_tool_kwargs_for(settings.resolved_planning_provider)
+                zdr_on = await self._zdr_known_on(settings)
+                web_tools = web_tool_kwargs_for(settings.resolved_planning_provider, zdr_on=zdr_on)
+                # The scratchpad's web_search() runs on the coding model.
+                scratchpad_web_search_off = (
+                    zdr_on and getattr(settings, "resolved_coding_provider", None) is Provider.MINDS_CLOUD
+                )
                 llm_client = self._build_llm_client(settings=settings)
             except PoolTimeoutError:
                 # The form says so, with the wait, so the user submits it
@@ -486,8 +622,10 @@ class ProbeHandler:
                 usage_notes=usage_notes,
                 notes_define_pass=notes_define_pass,
                 web_tool_kwargs=web_tools,
+                scratchpad_web_search_off=scratchpad_web_search_off,
                 saved_fields=sorted(saved_only_fields),
                 cell_sandbox=cell_sandbox,
+                seatbelt_sandbox=seatbelt_sandbox,
             )
             try:
                 async for kind, payload in probe.run():
@@ -590,6 +728,12 @@ class ProbeHandler:
                     saved_slug = slug
                     saved_record = vault.read_record(connector_id, slug) or {}
                     saved_user_label = str(saved_record.get("fields", {}).get("_user_label", "")).strip() or None
+                except (RecordTooLargeError, ReservedFieldError) as exc:
+                    # The sealed vault refuses these values (SealedDataVault.save): a refusal of the
+                    # person's input, not a server error, so nothing is logged. Its reason names the
+                    # connection and never a value.
+                    final_outcome.status = "failure"
+                    final_outcome.error = str(exc)
                 except Exception as exc:
                     logger.exception("Vault save failed despite probe success")
                     final_outcome.status = "failure"
@@ -665,31 +809,41 @@ class ProbeHandler:
                 shutil.rmtree(_temp_workspace_dir, ignore_errors=True)
 
     async def _save_definition(self, connector_id: str, form_spec: dict) -> str | None:
-        """Store a tested handcrafted form as the scope's custom connector.
-
-        Local installs only for now: who may publish a connector to a whole
-        organization is not decided yet.
-
-        Args:
-            connector_id: The engine id the connection was saved under.
-            form_spec: The handcrafted form that passed its test.
+        """Store a handcrafted form whose model probe passed as the scope's
+        custom connector (``connector_test_flow.save_definition``).
 
         Returns:
             None when saved or skipped, else a line telling the user the
             connection is saved but the connector could not be.
         """
-        if self.scope.org_mode:
+        return await save_definition(self.scope, connector_id, form_spec)
+
+    async def _follow_up_refusal(
+        self, connector_id: str, test_request: dict, form_spec: dict, method: str | None, saved_fields: set[str],
+    ) -> str | None:
+        """Why a follow-up step's test request may not run, or None when it may.
+
+        It may name only its own fields, the saved connection's and the token
+        names, and it may send a saved field only to the scheme, host and port the
+        stored connector's own test requests use, so a new step cannot carry a saved
+        credential somewhere else.
+        """
+        used = {n for step in (test_request.get("token"), test_request.get("data")) if step for n in placeholder_names(step)}
+        own = {f.get("name") for f in _method_fields(form_spec, method) if isinstance(f, dict)}
+        unknown = used - own - saved_fields - {"token", "access_token", "refresh_token"}
+        if unknown:
+            return f"The test request names {', '.join(sorted(unknown))}, which this connection does not have."
+        if not used & saved_fields:
             return None
-        try:
-            await run_db(
-                lambda session: CustomConnectorService(session).upsert_from_form(connector_id, form_spec),
-                scope=self.scope,
-            )
-        except UnstorableFormError as e:
-            return f"\nThe connection is saved, but it was not added to your connectors list: {e}\n"
-        except Exception:
-            logger.exception("Could not save the custom connector definition for %s", connector_id)
-            return "\nThe connection is saved, but it could not be added to your connectors list.\n"
+        stored = await run_db(lambda session: ConnectorCatalog(session).get_connector(connector_id), scope=self.scope)
+        allowed: set[tuple[str, str, int]] = set()
+        if stored is not None and stored.custom:
+            form = stored.form.model_dump()
+            for holder in [form, *(form.get("methods") or [])]:
+                if isinstance(holder.get("test_request"), dict):
+                    allowed |= request_endpoints(holder["test_request"])
+        if not request_endpoints(test_request) <= allowed:
+            return "A follow-up step may send saved fields only to the hosts, ports and schemes this connector was tested with."
         return None
 
     async def _usage_notes(self, connector_id: str) -> tuple[str | None, bool]:

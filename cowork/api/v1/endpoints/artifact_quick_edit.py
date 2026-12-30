@@ -3,23 +3,41 @@
 The artifact viewer's chat bar sends a change here. Jev routes it (anton's
 ``route_request``): a change that needs only the artifact's own files runs
 anton's artifact editor right here, with no chat turn, checks the open
-preview, and saves ONE new draft revision; anything else is handed back to
-the app (``done`` with status ``agent``), which sends the message to the
-artifact's chat as a normal turn.
+preview, and saves ONE new draft revision; a greeting or a question the
+artifact itself answers, when the installed anton can reply, is answered
+right here by a quick LLM (``done`` with status ``reply``), with no change,
+no revision and no chat turn; anything else is handed back to the app
+(``done`` with status ``agent``), which sends the message to the artifact's
+chat as a normal turn.
 
 The response is ``text/event-stream``:
 
-* ``route``         ``{"route": "edit"|"agent", "confidence": float, "ms": int, "reason": str}``;
+* ``route``         ``{"route": "edit"|"agent"|"reply", "confidence": float, "ms": int, "reason": str}``;
+  ``reply`` only when the app asks for it (``allowReply``) and the installed
+  anton's router takes ``allow_reply`` and it has ``answer_request``;
   with no decisions model for the caller's provider, at once
   ``{"route": "agent", "confidence": 1, "ms": 0, "reason": "no_decisions_model"}``
-  and neither Jev nor the editor runs
+  and neither Jev nor the editor runs; likewise ``"reason": "document_not_editable"``
+  for a document the editor can't change (a PDF, or an OOXML package on an
+  anton without ``OOXML_EDITS``)
 * ``progress``      ``{"stage": str}``
 * ``check_request`` ``{"check_id": "acheck:<hex>", "artifact_slug": str, "timeout_s": int}``,
   answered with the existing ``POST /api/v1/artifacts/checks/{check_id}``
   (same broker as a turn's checks, authorized against this request's owner)
 * ``done``          ``{"status", "summary", "revisionId", "previousRevisionId", "changed", "check",
-  "editId", "undoable", "ms"}``
+  "editId", "undoable", "ms"}``; status ``reply`` carries the answer as its
+  ``summary``, and a reply that comes back empty or fails ends ``agent``
 * ``error``         ``{"message": str}``
+
+``images`` (at most 4 PNG, JPEG, GIF or WebP images of up to 5 MB, base64)
+go to the editor's model beside the request and are never stored; the router
+reads the text alone. Anything else there is a 422 before the stream starts.
+
+Documents (ENG-4687): a Word, Excel or PowerPoint primary is edited like a
+page when the installed anton has ``OOXML_EDITS``, and its edit lands as ONE
+revision the same way. There is no page to check in the viewer, so no
+``check_request`` is sent: anton's own checks for the kind (that the package
+still opens) are the check.
 
 ``POST .../quick-edits/{edit_id}/undo`` puts back every file an applied
 edit changed and removes those it created, all or nothing
@@ -42,6 +60,7 @@ away cancels the edit, and anton's editor restores every file it touched.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
@@ -51,27 +70,35 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
+from anton.core.artifacts.internal_files import PRESENTATION_PROGRAM_FILENAME
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from cowork.api.v1.endpoints import artifact_workspace
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep, ScopeDep, _not_found_detail, _owner_workspace
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, require
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import TenantScope
 from cowork.db.units import run_db, run_efs, run_to_completion
 from cowork.harnesses.anton_harness.preview_checker import ask_preview
+from cowork.page_checker import page_checker_kwargs
+from cowork.preview_policy import preview_policy_kwargs
+from cowork.principal import caller_bearer
 from cowork.services import artifact_quick_edits
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services import quick_edit as quick_edit_service
+from cowork.services import artifact_bundle
 from cowork.services.artifact_revisions import (
     RepairAlreadyPending,
     RevisionConflict,
     RevisionValidationError,
     begin_quick_edit,
+    is_document,
     list_revisions,
     record_quick_edit,
 )
+from cowork.services.comment_images import MAX_REQUEST_IMAGES, ImageRefused, decode_request_image
 from cowork.services.product_permissions import require_product_permission
 from cowork.services.quick_edit import AntonQuickEdit, QuickEditBackend
 from cowork.streaming.preview_checks import PreviewCheckBroker, preview_checks
@@ -103,9 +130,17 @@ _MAX_STAGE = 40
 #: What the app is told when the edit could not run; the reason is logged.
 _ERROR_MESSAGE = "Couldn't run the quick edit. Try again, or ask the agent."
 _TIMEOUT_SUMMARY = "The edit took too long, so nothing was changed."
+#: A quick reply past this goes to the agent instead: anton's own limit when
+#: its answer_request takes ``timeout_s``, and ours a little later.
+REPLY_TIMEOUT_S = 30.0
+_REPLY_GRACE_S = 5.0
 
 #: The route event's reason when no decisions model serves the caller.
-NO_DECISIONS_REASON = "no_decisions_model"
+NO_DECISIONS_REASON = quick_edit_service.NO_DECISIONS_REASON
+#: The route event's reason when the decisions model is Jev on MindsHub and the org has ZDR on.
+ZDR_ON_REASON = quick_edit_service.ZDR_ON_REASON
+#: The route event's reason for a document the editor can't change itself.
+DOCUMENT_NOT_EDITABLE_REASON = "document_not_editable"
 
 QUICK_EDIT_STATUSES = frozenset({"applied", "escalate", "failed", "noop"})
 
@@ -115,13 +150,26 @@ class _HistoryEntry(BaseModel):
     text: str = Field(max_length=4000)
 
 
+class _QuickEditImage(BaseModel):
+    """An image pasted into the bar, sent to the editor's model with the
+    request and never stored. Checked by its bytes (services/comment_images)."""
+
+    name: str | None = Field(default=None, max_length=200)
+    # Base64 of at most MAX_IMAGE_BYTES (5 MB), with room for its padding.
+    data: str = Field(min_length=1, max_length=7_000_000)
+
+
 class _QuickEditBody(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
+    images: list[_QuickEditImage] = Field(default_factory=list, max_length=MAX_REQUEST_IMAGES)
     # Earlier messages of the bar's thread, so "make it bigger" has a referent.
     history: list[_HistoryEntry] = Field(default_factory=list, max_length=20)
     expectedRevisionId: str | None = Field(default=None, min_length=1, max_length=80)
     conversationId: UUID | None = None
     forceRoute: Literal["edit", "agent"] | None = None
+    # The app shows an answer in the bar (``done`` status ``reply``). An app
+    # that does not send it never gets one: it would read it as a failure.
+    allowReply: bool = False
     # The bar's model picker. A model the composer offers this person (GET
     # /api/v1/settings/recommended-models), else 422; null is their default.
     model: str | None = Field(default=None, min_length=1, max_length=200)
@@ -296,12 +344,7 @@ def _capture_for_undo(anton: AntonQuickEdit, folder: Path, kind: str, source_pat
         except Exception:
             logger.warning("Could not list the artifact's files for the quick edit's undo", exc_info=True)
             return None
-    try:
-        from anton.core.artifacts.internal_files import PRESENTATION_PROGRAM_FILENAME
-
-        paths.append(PRESENTATION_PROGRAM_FILENAME)
-    except ImportError:
-        pass
+    paths.append(PRESENTATION_PROGRAM_FILENAME)
     return artifact_quick_edits.capture(folder, paths)
 
 
@@ -358,6 +401,28 @@ def _check_json(check: Any) -> dict | None:
     }
 
 
+def _follows_edits(scope: TenantScope | None) -> bool:
+    """Whether a published page follows a quick edit by itself: in MindsHub
+    mode, where every change is published for the person. Desktop instead
+    opens the review of the change, with Publish this change and Keep as
+    draft (ENG-4409), and publishes nothing on its own."""
+    return bool(getattr(scope, "org_mode", False))
+
+
+def _has_published_page(folder: Path, *, org_mode: bool) -> bool:
+    """Whether the artifact has a published page to follow its edits. Only
+    decides whether the bar says "Publishing": the same check
+    _sync_live_artifact makes first (publish.published_artifact_access),
+    which raises for a draft."""
+    from cowork.services.publish import published_artifact_access
+
+    try:
+        published_artifact_access(folder, artifacts_base=folder.parent, org_mode=org_mode)
+    except Exception:
+        return False
+    return True
+
+
 def _done(
     *,
     status_: str,
@@ -367,6 +432,7 @@ def _done(
     changed: list[str] | None = None,
     check: dict | None = None,
     edit_id: str | None = None,
+    published: bool | None = None,
     started: float,
 ) -> str:
     return sse_frame("done", {
@@ -380,6 +446,10 @@ def _done(
         # edit applied and its undo was kept.
         "editId": edit_id,
         "undoable": edit_id is not None,
+        # A published artifact's page follows the edit, as after a save
+        # (_sync_live_artifact): True once it went out, False when it
+        # failed, None for a draft that isn't published.
+        "published": published,
         "ms": _ms(started),
     })
 
@@ -403,7 +473,13 @@ class QuickEditRun:
     base_revision_id: str
     started: float
     lock_key: str
+    # The artifact's project, for republishing a published artifact's page
+    # once the edit lands.
+    project_id: str | None = None
     broker: PreviewCheckBroker = preview_checks
+    # The bar's images as ``(base64, media type)``, checked; sent to the
+    # editor's model with the request (quick_edit.with_request_images).
+    images: list[tuple[str, str]] = field(default_factory=list)
     # The bar's model pick and effort (``_model_choice``); None: the person's own.
     model: str | None = None
     reasoning_effort: str | None = None
@@ -411,10 +487,22 @@ class QuickEditRun:
     resolve_backend: Callable[[TenantScope], Any] | None = None
     # None reads EDIT_TIMEOUT_S at call time.
     edit_timeout_s: float | None = None
+    # The caller's own credential on the web, for the ZDR read.
+    org_bearer: str = ""
     _released: bool = field(default=False, init=False)
+    # The context the router got, for a quick reply to read too.
+    _route_context: dict = field(default_factory=dict, init=False)
+
+    @property
+    def document(self) -> bool:
+        """Whether the tracked source is a document (ENG-4687)."""
+        return is_document(self.source_path)
 
     @property
     def kind(self) -> str:
+        if self.document and not self.metadata.type:
+            # Not "html-app": anton picks a document's checks by its kind.
+            return "document"
         return _artifact_kind(self.metadata)
 
     def release(self) -> None:
@@ -449,6 +537,9 @@ class QuickEditRun:
                 )
             except Exception:
                 logger.warning("Could not read the conversation for the quick edit router", exc_info=True)
+        self._route_context = {key: extra[key] for key in quick_edit_service.REPLY_CONTEXT if key in extra}
+        if self.anton.can_reply and body.allowReply:
+            extra["allow_reply"] = True
         refusals: list[dict] = []
         http = _jev_client(refusals)
         try:
@@ -465,7 +556,9 @@ class QuickEditRun:
             if http is not None:
                 await http.aclose()
         route = getattr(decision, "route", "agent")
-        if route not in ("edit", "agent"):
+        if route not in ("edit", "agent", "reply") or (
+            route == "reply" and not (self.anton.can_reply and body.allowReply)
+        ):
             route = "agent"
         try:
             confidence = float(getattr(decision, "confidence", 0.0) or 0.0)
@@ -485,9 +578,45 @@ class QuickEditRun:
             )
         return route, confidence, reason
 
+    async def _reply(self, backend: QuickEditBackend) -> str:
+        """anton's quick answer to a message routed ``reply``, from the
+        context the router got; "" (the agent takes it) when it has none,
+        fails or takes too long. Touches no file.
+
+        No ``role``: the editor here runs on anton's default role, and so
+        does its reply."""
+        try:
+            params = set(inspect.signature(self.anton.answer_request).parameters)
+        except (TypeError, ValueError):
+            params = set()
+        try:
+            answer = await asyncio.wait_for(
+                self.anton.answer_request(
+                    self.body.message,
+                    llm=quick_edit_service.with_request_images(
+                        backend.llm, request=self.body.message, images=self.images,
+                    ),
+                    **self._route_context,
+                    **({"timeout_s": REPLY_TIMEOUT_S} if "timeout_s" in params else {}),
+                ),
+                timeout=REPLY_TIMEOUT_S + _REPLY_GRACE_S,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Quick reply on %s failed; the message goes to the agent", self.artifact_id, exc_info=True)
+            return ""
+        return answer.strip() if isinstance(answer, str) else ""
+
     def _checker(self, emit: Callable[[str], None]):
         """The editor's checker chain, ending in the viewer's preview, asked
-        through the preview check broker on THIS response's stream."""
+        through the preview check broker on THIS response's stream.
+
+        None for a document: there is no page in the viewer to check, and
+        anton's editor given no checker picks its own checks for the kind,
+        which for a document is that the package still opens."""
+        if self.document:
+            return None
         owner = TurnOwner(org_id=self.scope.org_id, user_id=self.scope.user_id)
 
         async def publish(check_id: str, slug: str, timeout: int) -> bool:
@@ -507,7 +636,11 @@ class QuickEditRun:
         checkers = self.anton.checkers
         slug = self.folder.name
         if checkers is not None and hasattr(checkers, "select_checker"):
-            return checkers.select_checker(self.kind, slug=slug, preview_checker=preview_checker)
+            return checkers.select_checker(
+                self.kind, slug=slug, preview_checker=preview_checker,
+                **preview_policy_kwargs(checkers.select_checker),
+                **page_checker_kwargs(checkers.select_checker),
+            )
         if checkers is not None and hasattr(checkers, "PreviewChecker"):
             return checkers.PreviewChecker(preview_checker, slug=slug)
         return None
@@ -548,13 +681,24 @@ class QuickEditRun:
                 emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": "forced"}))
                 emit(_done(status_="agent", started=self.started))
                 return
-            user, decisions = await quick_edit_service.decisions_for_scope(self.anton, self.scope)
-            if not decisions.available:
+            if not quick_edit_service.edits_in_place(self.source_path):
+                # A PDF, or an OOXML package this anton can't patch: the
+                # change is the agent's, even when the app forces the edit.
+                emit(sse_frame("route", {
+                    "route": "agent", "confidence": 1.0, "ms": 0, "reason": DOCUMENT_NOT_EDITABLE_REASON,
+                }))
+                emit(_done(status_="agent", started=self.started))
+                return
+            user, decisions, blocked = await quick_edit_service.decisions_to_ask(
+                self.anton, self.scope, org_bearer=self.org_bearer,
+            )
+            if blocked is not None:
                 # No decisions model serves this person's provider (their own
-                # OpenAI or Anthropic keys, say): neither Jev nor the editor
-                # runs, not even when the app forces the edit, and the app
-                # sends the message to the chat.
-                emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": NO_DECISIONS_REASON}))
+                # OpenAI or Anthropic keys, say), or it is Jev and MindsHub
+                # refuses it under ZDR: neither Jev nor the editor runs, not
+                # even when the app forces the edit, and the app sends the
+                # message to the chat.
+                emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": blocked}))
                 emit(_done(status_="agent", started=self.started))
                 return
             backend = await (self.resolve_backend or quick_edit_service.resolve_backend)(
@@ -563,6 +707,12 @@ class QuickEditRun:
             route_started = time.monotonic()
             route, confidence, reason = await self._route(backend, decisions)
             emit(sse_frame("route", {"route": route, "confidence": confidence, "ms": _ms(route_started), "reason": reason}))
+            if route == "reply":
+                # A reply changes nothing: the artifact is free for an edit now.
+                self.release()
+                answer = await self._reply(backend)
+                emit(_done(status_="reply" if answer else "agent", summary=answer, started=self.started))
+                return
             if route == "agent":
                 emit(_done(status_="agent", started=self.started))
                 return
@@ -581,10 +731,14 @@ class QuickEditRun:
                         self.folder,
                         self.body.message,
                         kind=self.kind,
-                        llm=backend.llm,
+                        llm=quick_edit_service.with_request_images(
+                            backend.llm, request=self.body.message, images=self.images,
+                        ),
                         checker=self._checker(emit),
                         history=[entry.model_dump() for entry in self.body.history],
                         on_progress=on_progress,
+                        **artifact_bundle.multi_file_kwargs(self.anton.run_quick_edit),
+                        **preview_policy_kwargs(self.anton.run_quick_edit),
                     ),
                     timeout=timeout_s,
                 )
@@ -599,9 +753,22 @@ class QuickEditRun:
                 status_ = "failed"
             changed = [str(path) for path in (getattr(result, "changed", None) or [])]
             summary = str(getattr(result, "summary", "") or "")
-            revision = edit_id = None
+            revision = edit_id = published = None
             if status_ == "applied":
                 revision, edit_id = await self._save(result, before)
+                if (
+                    revision is not None
+                    and _follows_edits(self.scope)
+                    and await run_efs(
+                        partial(_has_published_page, self.folder, org_mode=True), scope=self.scope,
+                    )
+                ):
+                    # A published page follows the edit, as after a save: the
+                    # same change from the source editor goes live at once.
+                    emit(sse_frame("progress", {"stage": "publishing"}))
+                    published = await asyncio.shield(
+                        artifact_workspace._sync_live_artifact(self.scope, self.folder, project_id=self.project_id)
+                    )
                 if self.body.conversationId is not None:
                     await quick_edit_service.record_quick_edit_in_conversation(
                         self.scope,
@@ -626,6 +793,7 @@ class QuickEditRun:
                 changed=changed,
                 check=_check_json(getattr(result, "check", None)),
                 edit_id=edit_id,
+                published=published,
                 started=self.started,
             ))
         except asyncio.CancelledError:
@@ -634,7 +802,9 @@ class QuickEditRun:
             logger.exception("Quick edit on %s failed", self.artifact_id)
             emit(sse_frame("error", {"message": _ERROR_MESSAGE}))
         finally:
-            self.broker.close_conversation(_broker_key(self.artifact_id))
+            if not self._released:
+                # Released early (a reply), the key may be a newer edit's now.
+                self.broker.close_conversation(_broker_key(self.artifact_id))
             if backend is not None:
                 await asyncio.shield(backend.close())
 
@@ -679,7 +849,7 @@ async def _drive(run: QuickEditRun, queue: asyncio.Queue) -> None:
         queue.put_nowait(None)
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits")
+@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits", dependencies=[Depends(require(WindowProof))])
 async def quick_edit_artifact(
     project_ref: str,
     artifact_id: ArtifactIdDep,
@@ -699,7 +869,11 @@ async def quick_edit_artifact(
             detail="Quick edits are not available on this server.",
         )
     started = time.monotonic()
-    _source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
+    try:
+        images = [decode_request_image(image.data) for image in body.images]
+    except ImageRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
     model, reasoning_effort = await _model_choice(request, scope, body)
 
     lock_key = _lock_key(scope, artifact_id)
@@ -740,6 +914,7 @@ async def quick_edit_artifact(
 
     run = QuickEditRun(
         anton=anton,
+        images=images,
         model=model,
         reasoning_effort=reasoning_effort,
         scope=scope,
@@ -751,6 +926,8 @@ async def quick_edit_artifact(
         base_revision_id=begun["revision"]["id"],
         started=started,
         lock_key=lock_key,
+        org_bearer=caller_bearer(request),
+        project_id=getattr(source, "project_id", None),
     )
     try:
         return StreamingResponse(
@@ -768,7 +945,10 @@ class _UndoBody(BaseModel):
     expectedRevisionId: str | None = Field(default=None, min_length=1, max_length=80)
 
 
-@router.post("/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo")
+@router.post(
+    "/workspace/{project_ref}/{artifact_id}/quick-edits/{edit_id}/undo",
+    dependencies=[Depends(require(WindowProof))],
+)
 async def undo_quick_edit(
     project_ref: str,
     artifact_id: ArtifactIdDep,
@@ -786,7 +966,7 @@ async def undo_quick_edit(
     ten are).
     """
     await require_product_permission(scope, "artifact.manage")
-    _source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
+    source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
     lock_key = _lock_key(scope, artifact_id)
     if not quick_edit_service.quick_edit_locks.acquire(lock_key):
         raise HTTPException(
@@ -812,6 +992,11 @@ async def undo_quick_edit(
                 await quick_edit_service.record_undo_in_conversation(
                     scope, conversation_id=conversation_uuid, edit_id=edit_id,
                 )
+        # The published page goes back too, as after a revision restore.
+        undone["published"] = (
+            await artifact_workspace._sync_live_artifact(scope, folder, project_id=getattr(source, "project_id", None))
+            if undone.get("revision") and _follows_edits(scope) else None
+        )
         return undone
     except artifact_quick_edits.QuickEditFilesChanged as exc:
         raise HTTPException(

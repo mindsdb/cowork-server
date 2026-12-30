@@ -1,8 +1,9 @@
-"""Contract tests for the `deploy-dev` rollout in build-deploy.yml.
+"""Contract tests for the `deploy-to-dev` rollout in build-deploy.yml.
 
 The shared `dev` namespace serves cowork.dev.mindshub.ai. Only a PR labeled
-`deploy-to-dev` rolls into it: `deploy` takes staging and production builds,
-and `deploy-pr-env` gives each PR a namespace of its own.
+`deploy-to-dev` rolls into it, through `deploy-argocd`, which also takes
+staging and production builds; `deploy-pr-env` gives each PR a namespace of
+its own.
 """
 
 from pathlib import Path
@@ -15,7 +16,7 @@ BUILD_DEPLOY = ROOT / ".github/workflows/build-deploy.yml"
 PR_CALLER = ROOT / ".github/workflows/dev-build-deploy.yml"
 DEV_VALUES = ROOT / "deployment/cowork-server/values-dev.yaml"
 
-HELM_ACTION = "DevOps-Nirvana/aws-helm-multi-deploy-nodocker@v8"
+WRITE_ENV_STATE = "mindsdb/github-actions/write-env-state@"
 
 
 def _load(path: Path) -> dict:
@@ -26,52 +27,64 @@ def _jobs() -> dict:
     return _load(BUILD_DEPLOY)["jobs"]
 
 
-def _helm_step(job: dict) -> dict:
-    return next(step for step in job["steps"] if step.get("uses") == HELM_ACTION)
+def _write_step(job: dict) -> dict:
+    return next(step for step in job["steps"] if str(step.get("uses", "")).startswith(WRITE_ENV_STATE))
 
 
 def test_only_a_pr_build_with_the_deploy_to_dev_label_rolls_into_dev():
-    condition = _jobs()["deploy-dev"]["if"]
+    condition = _jobs()["deploy-argocd"]["if"]
 
     assert "inputs.pr-environment" in condition
     assert "contains(github.event.pull_request.labels.*.name, 'deploy-to-dev')" in condition
+    assert "inputs.build-environment == 'staging'" in condition
 
 
 def test_a_fork_pr_never_rolls_into_dev():
-    condition = _jobs()["deploy-dev"]["if"]
-    caller = _load(PR_CALLER)["jobs"]
-    gate_script = caller["gate"]["steps"][0]["run"]
+    condition = _jobs()["deploy-argocd"]["if"]
+    caller = _load(PR_CALLER)["jobs"]["build-deploy"]
 
     assert "github.event.pull_request.head.repo.full_name == github.repository" in condition
-    assert caller["build-deploy"]["needs"] == ["gate"]
-    assert caller["build-deploy"]["if"] == "needs.gate.outputs.run == 'true'"
-    assert 'if [ "$HEAD_REPO" != "$THIS_REPO" ]; then\n  echo "run=false"' in gate_script
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in caller["if"]
+    assert "github.head_ref != 'staging' && github.head_ref != 'main'" in caller["if"]
+    # Builds enter their revision groups at run start, in push order.
+    assert "needs" not in caller
+    # A lock on the caller would hold the whole called workflow, so a new revision's
+    # image would wait for the previous rollout. The writers hold the locks.
+    assert "concurrency" not in caller
 
 
-def test_the_rollout_targets_the_dev_namespace_with_the_dev_values():
-    job = _jobs()["deploy-dev"]
-    helm = _helm_step(job)["with"]
+def test_the_rollout_records_the_dev_environment_for_argo_cd():
+    job = _jobs()["deploy-argocd"]
+    write = _write_step(job)["with"]
 
-    assert job["environment"]["name"] == "dev"
-    assert helm["environment-slug"] == "dev"
-    assert helm["k8s-namespace"] == "dev"
+    assert job["env"]["DEPLOY_ENV"] == (
+        "${{ inputs.pr-environment && 'dev' || inputs.build-environment == 'production' && 'prod' || 'staging' }}"
+    )
+    assert write["env"] == "${{ env.DEPLOY_ENV }}"
+    assert write["service"] == "cowork-server"
     assert DEV_VALUES.is_file()
 
 
 def test_the_rollout_deploys_the_image_this_run_built_after_its_scan():
-    jobs = _jobs()
-    dev = jobs["deploy-dev"]
+    job = _jobs()["deploy-argocd"]
+    write = _write_step(job)["with"]
 
-    assert set(dev["needs"]) == {"build", "scan"}
-    assert _helm_step(dev)["with"]["image-tag"] == _helm_step(jobs["deploy"])["with"]["image-tag"]
-    assert any(step.get("uses", "").startswith("mindsdb/github-actions/setup-env@") for step in dev["steps"])
+    assert set(job["needs"]) == {"build", "scan"}
+    # The PR head, not the merge commit GitHub drops once the PR closes, and
+    # the head tag build-image pushes for it.
+    assert job["env"]["DEPLOY_SHA"] == "${{ github.event.pull_request.head.sha || github.sha }}"
+    assert write["sha"] == "${{ env.DEPLOY_SHA }}"
+    assert write["tag"] == "${{ env.IMAGE_TAG }}"
+    assert "head-" in job["env"]["IMAGE_TAG"]
 
 
 def test_rollouts_into_dev_queue_instead_of_cancelling_each_other():
-    concurrency = _jobs()["deploy-dev"]["concurrency"]
+    concurrency = _jobs()["deploy-argocd"]["concurrency"]
 
     assert "github.event" not in concurrency["group"]
     assert concurrency["cancel-in-progress"] is False
+    # One PR's pending dev deploy must not replace another's.
+    assert concurrency["queue"] == "max"
 
 
 def test_adding_the_label_starts_a_run():
@@ -80,9 +93,12 @@ def test_adding_the_label_starts_a_run():
     assert "labeled" in triggers
 
 
-def test_the_staging_and_production_rollout_still_skips_development_builds():
-    condition = _jobs()["deploy"]["if"]
+def test_production_rolls_out_through_argo_cd_and_no_job_runs_helm():
+    jobs = _jobs()
+    condition = jobs["deploy-argocd"]["if"]
 
-    assert "inputs.build-environment == 'staging'" in condition
+    assert "deploy" not in jobs
+    assert "deploy-dev" not in jobs
     assert "inputs.build-environment == 'production'" in condition
-    assert "development" not in condition
+    assert "aws-helm-multi-deploy" not in BUILD_DEPLOY.read_text(encoding="utf-8")
+    assert jobs["integration-tests"]["needs"] == ["deploy-argocd"]

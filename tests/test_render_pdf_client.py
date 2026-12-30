@@ -51,6 +51,65 @@ HostileShape = Literal[
 StreamFilter = Literal["/FlateDecode", "/ASCII85Decode"]
 
 
+@dataclass
+class _PageCount:
+    """What the stop hook of one page count did."""
+
+    pdf: bytes
+    seconds_allowed: float = math.inf
+    """From the hook's start to its stop time."""
+    hook_ran: bool = False
+    steps_past_the_stop: int = 0
+    """The pypdf functions and builtins that started past the stop time."""
+
+
+@pytest.fixture
+def page_counts(monkeypatch) -> list[_PageCount]:
+    """Each page count of the test, watched through its stop hook.
+
+    A busy CI runner can stall the process for seconds, and a garbage
+    collection of the test session's heap can land in the count, so neither
+    wall time nor CPU time shows whether the count stopped.
+    """
+    counts: list[_PageCount] = []
+    count_pages, stop_after = render_pdf_client._count_pages, render_pdf_client._stop_after
+
+    def watched_count_pages(*, pdf: bytes, max_pages: int, deadline: float) -> int:
+        counts.append(_PageCount(pdf=pdf))
+        return count_pages(pdf=pdf, max_pages=max_pages, deadline=deadline)
+
+    def watched_stop_after(*, stop_at: float) -> Callable[[FrameType, str, object], None]:
+        count, hook = counts[-1], stop_after(stop_at=stop_at)
+        count.seconds_allowed = stop_at - time.monotonic()
+
+        def profile(frame: FrameType, event: str, arg: object) -> None:
+            count.hook_ran = True
+            in_pypdf = frame.f_globals.get("__name__", "").partition(".")[0] == "pypdf"
+            past_the_stop = in_pypdf and event in ("call", "c_call") and time.monotonic() > stop_at
+            hook(frame, event, arg)
+            count.steps_past_the_stop += past_the_stop
+
+        return profile
+
+    monkeypatch.setattr(render_pdf_client, "_count_pages", watched_count_pages)
+    monkeypatch.setattr(render_pdf_client, "_stop_after", watched_stop_after)
+    return counts
+
+
+def _assert_the_count_stopped(counts: list[_PageCount], *, pdf: bytes, within: float) -> None:
+    """The count of ``pdf`` had at most ``within`` seconds, and pypdf did
+    nothing more once they had passed.
+
+    A stall can use up the budget before the count starts. Then there is no
+    count of ``pdf`` to stop.
+    """
+    for count in counts:
+        if count.pdf == pdf:
+            assert count.seconds_allowed <= within
+            assert count.hook_ran
+            assert count.steps_past_the_stop == 0
+
+
 class UpstreamStatusCase(BaseModel, frozen=True, extra="forbid"):
     upstream: int
     answer: int
@@ -249,13 +308,14 @@ def _zeros(*, count: int) -> str:
     return "0 " * count
 
 
-def _one_long_node() -> bytes:
-    """A page-tree node in an object stream with three million entries.
+def _long_count() -> bytes:
+    """Sixty objects in one object stream, each a 100,000-entry array.
 
-    pypdf parses them in one call: seconds of work on a fast machine, and
-    about 6 MB inflated, under the inflate cap.
+    That is the most entries pypdf's ``array_maximum_element_count`` lets an
+    array hold, and pypdf parses every object in the stream in one call: over
+    ten seconds of counting on a fast machine when nothing stops it.
     """
-    return _packed_pdf(kids=1, body=f"<< /Type /Pages /Kids [{_zeros(count=3_000_000)}] >>")
+    return _packed_pdf(kids=60, body=f"<< /Type /Page /Junk [{_zeros(count=100_000)}] >>")
 
 
 CATALOG = "<< /Type /Catalog /Pages 2 0 R >>"
@@ -628,35 +688,22 @@ async def test_an_answer_whose_parsing_runs_past_the_budget_answers_504():
     await _render_once_the_worker_is_free()
 
 
-async def test_a_page_count_past_the_budget_answers_504():
-    pdf = _one_long_node()
-
-    started = time.monotonic()
-    assert await _status(client=_client(handler=_answering(pdf=pdf), timeout_seconds=0.3)) == 504
-    assert time.monotonic() - started < 3
-    await _render_once_the_worker_is_free()
-
-
-async def test_a_page_count_left_running_past_the_budget_stops_with_it():
-    # Sixty objects in one object stream, each a 100,000-entry parse. pypdf
-    # parses every object in the stream in one call: seconds of work.
-    pdf = _packed_pdf(kids=60, body=f"<< /Type /Page /Junk [{_zeros(count=100_000)}] >>")
-
+async def test_a_page_count_past_the_budget_answers_504(page_counts):
+    pdf = _long_count()
     assert await _status(client=_client(handler=_answering(pdf=pdf), timeout_seconds=0.3)) == 504
     # The next export waits for that count's thread, which stopped inside
     # pypdf at the deadline instead of finishing the stream.
-    started = time.monotonic()
     await _render_once_the_worker_is_free()
-    assert time.monotonic() - started < 3
+    _assert_the_count_stopped(page_counts, pdf=pdf, within=0.3)
 
 
-async def test_a_page_count_over_its_own_time_answers_502(monkeypatch):
+async def test_a_page_count_over_its_own_time_answers_502(monkeypatch, page_counts):
     monkeypatch.setattr(render_pdf_client, "PAGE_COUNT_SECONDS", 0.3)
-    pdf = _one_long_node()
+    pdf = _long_count()
 
-    started = time.monotonic()
     assert await _status(client=_client(handler=_answering(pdf=pdf))) == 502
-    assert time.monotonic() - started < 3
+    assert [count.pdf for count in page_counts] == [pdf]
+    _assert_the_count_stopped(page_counts, pdf=pdf, within=0.3)
 
 
 def _stop_as_the_hook_comes_off(*, stop_at: float) -> Callable[[FrameType, str, object], None]:
@@ -754,17 +801,17 @@ def test_the_page_count_hook_never_stops_pypdf_once_its_code_ran(event):
     assert render_pdf_client._stop_after(stop_at=-math.inf)(pypdf_frame, event, None) is None
 
 
-def test_a_page_count_stops_inside_one_long_pypdf_loop():
+def test_a_page_count_stops_inside_one_long_pypdf_loop(page_counts):
     # pypdf reads a literal string byte by byte in one function that starts no
     # other pypdf function: seconds of work for a 16 MB string.
     catalog = "<< /Type /Catalog /Pages 2 0 R /X (" + "x" * 16_000_000 + ") >>"
     pdf = _pdf(catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", PAGE)
 
-    started = time.monotonic()
     with pytest.raises(RenderPdfFailed) as failure:
-        render_pdf_client._count_pages(pdf=pdf, max_pages=500, deadline=started + 0.3)
+        render_pdf_client._count_pages(pdf=pdf, max_pages=500, deadline=time.monotonic() + 0.3)
     assert failure.value.status == 504
-    assert time.monotonic() - started < 3
+    assert [count.pdf for count in page_counts] == [pdf]
+    _assert_the_count_stopped(page_counts, pdf=pdf, within=0.3)
 
 
 async def test_a_page_count_left_running_holds_off_the_next_export(monkeypatch):

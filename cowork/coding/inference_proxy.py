@@ -9,10 +9,22 @@ from fastapi import HTTPException, Request
 from starlette.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
-from cowork.coding.engines.base import EngineCredentials
+from cowork.coding.context import (
+    BALANCE_USE_CODES,
+    BALANCE_USE_OFF,
+    BUDGET_MODEL_PATTERN,
+    BUDGET_PERIOD_ADJECTIVES,
+    BUDGET_SCOPE_PATTERN,
+)
+from cowork.coding.engines.base import TASK_MODEL_HEADER, EngineCredentials
 from cowork.coding.inference_trace import trace_headers
 
 INFERENCE_PATHS = {"models", "responses", "responses/compact"}
+# Codex reviews approvals with this model unless its catalog names another, and
+# MindsHub doesn't serve it. A session that started without the catalog would
+# have every review fail, so the proxy sends those to the task's own model,
+# which Codex names in TASK_MODEL_HEADER.
+CODEX_REVIEWER_MODEL = "codex-auto-review"
 MAX_INFERENCE_BODY_BYTES = 16 * 1024 * 1024
 MAX_REJECTION_BODY_BYTES = 64 * 1024
 
@@ -27,12 +39,28 @@ TERMINAL_UPSTREAM_CODES = {
     404: "model_unavailable",
 }
 
-# MindsHub answers 429 for three different denials. An exhausted allowance or a
-# tripped free-serving fuse holds until a reset hours away, so retrying cannot
-# succeed and they fail terminally like the codes above. A velocity limit clears
-# within seconds, so the proxy waits out Retry-After itself: Codex's one
-# immediate retry would land inside the same window and fail the turn.
-TERMINAL_RATE_LIMIT_CODES = frozenset({"included_allowance_exhausted", "free_air_daily_spend_fuse_exceeded"})
+# MindsHub answers 429 for four different denials. An exhausted allowance, a
+# spent subscription window (ENG-4186) or a tripped free-serving fuse holds
+# until a reset hours away, so retrying cannot succeed and they fail terminally
+# like the codes above. A velocity limit clears within seconds, so the proxy
+# waits out Retry-After itself: Codex's one immediate retry would land inside
+# the same window and fail the turn.
+TERMINAL_RATE_LIMIT_CODES = frozenset(
+    {"included_allowance_exhausted", "window_allowance_exhausted", "free_air_daily_spend_fuse_exceeded"}
+)
+
+# Terminal statuses whose upstream code names a decision of its own rather than
+# the status's generic one, so the rewrite keeps it. A spent budget is a 402,
+# but credits do not lift it. A model outside the plan's tier (ENG-4186) is a
+# 403, but the credential is fine: read as the status's generic code it would
+# tell the user to sign in again.
+KEPT_UPSTREAM_CODES = {402: frozenset({"budget_exceeded"}), 403: frozenset({"model_not_in_tier"})}
+# A 403 whose deny detail says zero data retention rules the model out: the
+# credential is fine, so it must not read as a sign-in failure.
+ZDR_RESTRICTED_DETAIL = "zdr_restricted"
+# Same for a key whose owner may now only view its MindsHub workspace.
+WORKSPACE_READ_ONLY_DETAIL = "workspace_read_only"
+KEPT_DENY_DETAILS = frozenset({ZDR_RESTRICTED_DETAIL, WORKSPACE_READ_ONLY_DETAIL})
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_DEFAULT_WAIT_SECONDS = 2.0
 # Codex holds the request open while the proxy waits, so the total wait stays
@@ -73,15 +101,20 @@ def inference_url(minds_url: str, path: str, query: str = "") -> str:
     return f"{url}?{query}" if query else url
 
 
-def inference_body(body: bytes) -> bytes:
-    """Remove Codex transport metadata rejected by MindsHub Inference."""
+def inference_body(body: bytes, task_model: str | None = None) -> bytes:
+    """Drop Codex metadata MindsHub Inference rejects, and review on the task's model."""
     try:
         payload = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return body
-    if not isinstance(payload, dict) or "client_metadata" not in payload:
+    if not isinstance(payload, dict):
         return body
-    payload.pop("client_metadata")
+    reviewing = bool(task_model) and payload.get("model") == CODEX_REVIEWER_MODEL
+    if "client_metadata" not in payload and not reviewing:
+        return body
+    payload.pop("client_metadata", None)
+    if reviewing:
+        payload["model"] = task_model
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
 
@@ -113,20 +146,113 @@ def upstream_error_code(body: bytes) -> str:
     return code if isinstance(code, str) else ""
 
 
-def terminal_rejection(status_code: int, body: bytes, code: str | None = None) -> tuple[str, bytes] | None:
+def upstream_deny_detail(body: bytes, header: str | None = None) -> str:
+    """The gateway's ``deny_detail`` for a refusal, from the header or ``error.deny_detail``."""
+    if isinstance(header, str) and header:
+        return header.strip().lower()
+    try:
+        payload = json.loads(body[:MAX_REJECTION_BODY_BYTES])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return ""
+    error = payload.get("error") if isinstance(payload, dict) else None
+    detail = error.get("deny_detail") if isinstance(error, dict) else None
+    return detail.strip().lower() if isinstance(detail, str) else ""
+
+
+def upstream_budget_scope(body: bytes, header: str | None = None) -> str:
+    """Whose budget a ``budget_exceeded`` rejection names, from ``error.budget_scope`` or the header."""
+    try:
+        payload = json.loads(body[:MAX_REJECTION_BODY_BYTES])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    scope = error.get("budget_scope") if isinstance(error, dict) else None
+    # The first well-formed value wins, so a bad body value can't hide a good header.
+    for candidate in (scope, header):
+        if isinstance(candidate, str) and BUDGET_SCOPE_PATTERN.fullmatch(candidate):
+            return candidate
+    return ""
+
+
+def upstream_budget_period(body: bytes, header: str | None = None) -> str:
+    """The spent budget's period a ``budget_exceeded`` rejection names, from the body or the header."""
+    try:
+        payload = json.loads(body[:MAX_REJECTION_BODY_BYTES])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    period = error.get("budget_period") if isinstance(error, dict) else None
+    for candidate in (period, header):
+        if isinstance(candidate, str) and candidate in BUDGET_PERIOD_ADJECTIVES:
+            return candidate
+    return ""
+
+
+def upstream_budget_model(body: bytes, header: str | None = None) -> str:
+    """A per-model ``budget_exceeded`` rejection's model alias, from the body or the header."""
+    try:
+        payload = json.loads(body[:MAX_REJECTION_BODY_BYTES])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    model = error.get("budget_model") if isinstance(error, dict) else None
+    for candidate in (model, header):
+        if isinstance(candidate, str) and BUDGET_MODEL_PATTERN.fullmatch(candidate):
+            return candidate
+    return ""
+
+
+def upstream_plan_fields(body: bytes, reset_at_header: str | None = None) -> dict[str, str]:
+    """A plan stop's ``window``, ``reset_at`` and ``balance_use`` ("off" only), from the top level or ``error``."""
+    try:
+        payload = json.loads(body[:MAX_REJECTION_BODY_BYTES])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = None
+    payload = payload if isinstance(payload, dict) else {}
+    error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+
+    def field(name: str) -> object:
+        return payload.get(name) if name in payload else error.get(name)
+
+    fields: dict[str, str] = {}
+    if field("balance_use") == BALANCE_USE_OFF:
+        fields["balance_use"] = BALANCE_USE_OFF
+    if (window := field("window")) in ("5h", "7d"):
+        fields["window"] = window
+    reset_at = field("reset_at") or reset_at_header
+    if isinstance(reset_at, str) and 0 < len(reset_at) <= 64:
+        fields["reset_at"] = reset_at
+    return fields
+
+
+def terminal_rejection(
+    status_code: int,
+    body: bytes,
+    code: str | None = None,
+    budget_scope: str = "",
+    budget_period: str = "",
+    budget_model: str = "",
+    plan_fields: dict[str, str] | None = None,
+) -> tuple[str, bytes] | None:
     """Return the (code, body) of a non-retryable 400 for a deterministic upstream rejection."""
     code = code or TERMINAL_UPSTREAM_CODES.get(status_code)
     if code is None:
         return None
-    payload = {
-        "error": {
-            "message": upstream_error_message(body) or f"MindsHub inference rejected the request ({status_code})",
-            "type": "invalid_request_error",
-            "code": code,
-            "upstream_status": status_code,
-        }
+    error = {
+        "message": upstream_error_message(body) or f"MindsHub inference rejected the request ({status_code})",
+        "type": "invalid_request_error",
+        "code": code,
+        "upstream_status": status_code,
     }
-    return code, json.dumps(payload, ensure_ascii=False).encode()
+    if budget_scope:
+        error["budget_scope"] = budget_scope
+    if budget_period:
+        error["budget_period"] = budget_period
+    if budget_model:
+        error["budget_model"] = budget_model
+    if plan_fields:
+        error.update(plan_fields)
+    return code, json.dumps({"error": error}, ensure_ascii=False).encode()
 
 
 def retry_after_seconds(value: str | None) -> float:
@@ -173,7 +299,7 @@ async def proxy_inference(request: Request, path: str, credentials: EngineCreden
     if not credentials.minds_api_key:
         raise HTTPException(status_code=409, detail="MindsHub is not connected")
 
-    body = inference_body(await read_inference_body(request))
+    body = inference_body(await read_inference_body(request), request.headers.get(TASK_MODEL_HEADER))
     headers = {**inference_headers(request, credentials.minds_api_key), **trace_headers(request)}
     url = inference_url(credentials.minds_url, path, request.url.query)
     upstream = await _send_through_rate_limits(_inference_client(), request.method, url, headers, body)
@@ -185,12 +311,21 @@ async def proxy_inference(request: Request, path: str, credentials: EngineCreden
             raw = await _read_bounded(upstream, MAX_REJECTION_BODY_BYTES)
         finally:
             await upstream.aclose()
-        # A spent budget is a 402 too, but credits do not lift it, so it keeps its own code.
-        budget = upstream.status_code == 402 and "budget_exceeded" in (
-            upstream_error_code(raw),
-            upstream.headers.get("x-mindshub-reason", ""),
+        kept = KEPT_UPSTREAM_CODES.get(upstream.status_code, frozenset())
+        code = next(
+            (c for c in (upstream_error_code(raw), upstream.headers.get("x-mindshub-reason", "")) if c in kept),
+            None,
         )
-        return _terminal_response(upstream, raw, "budget_exceeded" if budget else None)
+        if upstream.status_code == 403 and code is None:
+            detail = upstream_deny_detail(raw, upstream.headers.get("x-mindshub-deny-detail"))
+            if detail in KEPT_DENY_DETAILS:
+                code = detail
+            if detail == WORKSPACE_READ_ONLY_DETAIL:
+                # The coding task's key is view-only now; on a desktop, replace it.
+                from cowork.services.inference_key import remint_after_view_only
+
+                remint_after_view_only()
+        return _terminal_response(upstream, raw, code)
     return _UpstreamStreamingResponse(upstream)
 
 
@@ -259,7 +394,16 @@ def _response_headers(upstream: httpx.Response) -> dict[str, str]:
 
 
 def _terminal_response(upstream: httpx.Response, raw: bytes, code: str | None = None) -> Response:
-    rejection = terminal_rejection(upstream.status_code, raw, code)
+    scope = period = budget_model = ""
+    if code == "budget_exceeded":
+        scope = upstream_budget_scope(raw, upstream.headers.get("x-mindshub-budget-scope"))
+        period = upstream_budget_period(raw, upstream.headers.get("x-mindshub-budget-period"))
+        budget_model = upstream_budget_model(raw, upstream.headers.get("x-mindshub-budget-model"))
+    plan_fields = upstream_plan_fields(raw, upstream.headers.get("x-mindshub-reset-at")) if code in BALANCE_USE_CODES else {}
+    if code == "model_not_in_tier":
+        # No wait lifts it, so only the balance flag rides it.
+        plan_fields = {k: v for k, v in plan_fields.items() if k == "balance_use"}
+    rejection = terminal_rejection(upstream.status_code, raw, code, scope, period, budget_model, plan_fields)
     assert rejection is not None
     code, body = rejection
     headers = _response_headers(upstream)

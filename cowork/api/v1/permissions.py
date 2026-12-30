@@ -13,9 +13,20 @@ than "open" and "closed":
 ``DesktopOnly``              refused in org mode (``require_local_tenancy``)
 ``LoopbackDesktopOnly``      the caller's network position (``require_local``),
                              and refused in org mode
+``SingleUserOnly``           refused wherever a scope can be one of many people
+                             (``require_single_user``)
+``TeamsProxySignature``      the recording proxy's HMAC over method, target,
+                             timestamp and body (services/connectors/teams/bot.py)
 ``Authenticated``            a verified ``Principal``
 ``AuthenticatedInOrgMode``   a verified ``Principal``, in org mode only
 ``TurnKey``                  a live web turn's key this server recorded
+``WindowProof``              the launch hand-off's window proof in
+                             ``X-Cowork-Window-Proof``, beside a route's own
+                             class; a no-op without a hand-off. Pinned route
+                             by route in tests/test_window_proof_pin.py.
+``WebSocketTicket``          a single-use ticket from POST /api/v1/ws/tickets, on
+                             the realtime WebSocket only; accepts, then refuses
+                             with close code 4403
 ===========================  =====================================================
 
 An earlier draft had one open marker covering all five non-identity cases, and
@@ -53,14 +64,21 @@ FastAPI's own per-request dependency cache collapse repeats.
 from __future__ import annotations
 
 import inspect
+import logging
 from functools import cache
 from typing import Protocol
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Query, Request, WebSocket, WebSocketException, status
 
-from cowork.api.v1.endpoints.guards import require_local, require_local_tenancy
+from cowork import app_secret
+from cowork.api.v1.endpoints.guards import require_local, require_local_tenancy, require_single_user
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.principal import Principal, get_principal
+from cowork.realtime.availability import websocket_available
+from cowork.realtime.origins import origin_allowed
+from cowork.realtime.tickets import TicketClaims, TicketStoreUnavailable, get_ticket_store
+
+_log = logging.getLogger(__name__)
 
 
 class Permission(Protocol):
@@ -137,6 +155,18 @@ class DesktopOnly:
     """
 
     async def check(self, request: Request, _desktop: None = Depends(require_local_tenancy)) -> None:
+        return None
+
+
+class SingleUserOnly:
+    """Refused in org mode and on a deployment that trusts identity headers.
+
+    ``require_single_user`` 403s the route wherever ``tenant_scope_required()``
+    holds, so it runs only on one person's own install, where the caller is
+    that person.
+    """
+
+    async def check(self, request: Request, _single: None = Depends(require_single_user)) -> None:
         return None
 
 
@@ -287,6 +317,124 @@ class TurnKey:
         if principal is not None and (principal.org_id, principal.user_id) != (holder.org_id, holder.user_id):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
         return holder
+
+
+class WindowProof:
+    """The credential is the launch hand-off's window proof, which the caller
+    sends in ``X-Cowork-Window-Proof`` (``app_secret.WINDOW_PROOF_HEADER``).
+
+    The desktop app hands the server it starts a new window proof on stdin at
+    every launch (``app_secret.read_handoff_from_stdin``). Two callers send
+    it: Cowork's main window, on its main-frame ``fetch`` requests, and the
+    desktop app's main process. The bearer token says a caller may use this
+    server; the proof says the caller is the app itself. A route that
+    approves an agent's action, reveals or writes a credential, or changes a
+    gate on what the agent may do declares this, so a caller that holds the
+    bearer token and nothing else, such as agent code on the same machine,
+    can't call it. So does every Code mode route that takes a method other
+    than GET, except the routes whose callers hold a credential of their own
+    and never the proof (the inference proxies and the remote runtime's
+    routes), which CODE_MODE_WRITES_WITHOUT_THE_PROOF in
+    tests/test_window_proof_pin.py names. Every other route that takes a
+    method other than GET and doesn't declare this says why there, in
+    WRITES_WITHOUT_THE_PROOF, or is open by design.
+
+    A route that creates, changes, deletes or stops the person's own work
+    declares it too. These routes were exempt while agent code on this
+    computer was the only bearer-only caller considered; a page in a desktop
+    preview frame is the caller they now keep out.
+
+    The check runs only while the server holds a launch hand-off
+    (``app_secret.held_handoff()``), which only ``cowork-server`` started with
+    ``COWORK_APP_SECRET_STDIN=2`` reads (``cowork.cli.main``). A server started
+    from a terminal, one an older desktop app started with ``1``, and one
+    ``uvicorn`` starts, as the MindsHub and self-hosted images do, hold none,
+    and ``create_app`` refuses to start org tenancy with one. There the check
+    is a no-op, and it has to be: the hosted web build sends no proof at all.
+
+    A missing, empty or wrong value answers 403 with ``window_proof_required``
+    as the body's ``detail`` and in the ``X-Cowork-Reason`` header, so a
+    client can tell this refusal from the route's own 403s.
+    ``app_secret.window_proof_matches`` compares the value in constant time.
+
+    Declare it at the route, with ``Depends(require(WindowProof))`` in the
+    route's ``dependencies``, after the class the route or its router
+    declares. That class keeps saying who the route admits where no hand-off
+    is held. A check the route adds beside it, such as the app secret, comes
+    after it, so a caller holding the bearer token alone is told the proof is
+    what it lacks. A route that is open by design where no hand-off is held, such
+    as ``POST /settings/logout``, declares WindowProof alone, because
+    ``route_walker.contradictory_routes`` refuses ``OpenByDesign`` beside
+    another class, and tests/test_open_by_design_pin.py pins it with the open
+    routes. WindowProof refuses, so a route that inherits it from a router
+    inherits a closed door, but that door is closed to every caller except
+    the app: a route added later for anyone else would stop working. Declare
+    it on a router only when every route on that router needs the proof.
+    Every route that declares it is pinned with its reason in
+    tests/test_window_proof_pin.py.
+    """
+
+    async def check(self, request: Request) -> None:
+        if app_secret.held_handoff() is None:
+            return None
+        if not app_secret.window_proof_matches(given=request.headers.get(app_secret.WINDOW_PROOF_HEADER)):
+            reason = "window_proof_required"
+            # Names the refusal in the request log (cowork.common.request_logging).
+            request.state._request_log_reason = reason
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=reason, headers={"X-Cowork-Reason": reason}
+            )
+        return None
+
+
+class WebSocketTicket:
+    """A single-use ticket from ``POST /api/v1/ws/tickets``, on the realtime
+    WebSocket.
+
+    Unlike every other class here, ``check`` accepts the connection before it
+    checks anything. A refusal before ``accept()`` reaches the browser as an
+    anonymous network failure (close 1006), so the client could not tell
+    "stop" from "try again"; after ``accept()`` close code 4403 says stop. A
+    refusal is still an exception, so a route cannot let a refused connection
+    through by forgetting to look at a result. The route that declares this
+    class must not call ``accept()`` itself.
+
+    The ticket is the only identity here. The cloud ingress lets this path
+    through without auth-url, so identity headers on the handshake can come
+    from anyone and are never read.
+    """
+
+    async def check(self, websocket: WebSocket, ticket: str | None = Query(None)) -> TicketClaims:
+        await websocket.accept()
+        if not websocket_available():
+            raise _refuse("websocket_off")
+        if not origin_allowed(websocket.headers.get("origin"), websocket.headers.get("host")):
+            # Both are public; they show which hop changed Host or Origin.
+            raise _refuse(
+                "origin_not_allowed",
+                origin=(websocket.headers.get("origin") or "")[:200],
+                host=(websocket.headers.get("host") or "")[:200],
+            )
+        if not ticket:
+            raise _refuse("ticket_missing")
+        try:
+            claims = await get_ticket_store().take(ticket)
+        except TicketStoreUnavailable:
+            _log.warning(
+                "realtime ticket store unavailable",
+                extra={"event": "ws_refused", "reason": "ticket_store_unavailable"},
+            )
+            raise WebSocketException(code=status.WS_1011_INTERNAL_ERROR, reason="ticket_store_unavailable") from None
+        if claims is None:
+            raise _refuse("ticket_unknown")
+        return claims
+
+
+def _refuse(reason: str, **fields: str) -> WebSocketException:
+    # request_logging does not see websocket scopes, and the route body does not run.
+    # WARNING: every deployment runs LOG_LEVEL=WARNING.
+    _log.warning("realtime connection refused", extra={"event": "ws_refused", "reason": reason, **fields})
+    return WebSocketException(code=4403, reason=reason)
 
 
 @cache

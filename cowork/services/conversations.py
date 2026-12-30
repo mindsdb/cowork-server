@@ -27,6 +27,7 @@ from cowork.common.paths import (
 from cowork.db.scoped import ScopedSelect, ScopedSession, TenantScope
 from cowork.db.units import run_db
 from cowork.models.conversation import Conversation
+from cowork.models.conversation_folder import ConversationFolder
 from cowork.models.message import Message
 from cowork.models.message_event import MessageEvent
 from cowork.models.project import Project
@@ -343,8 +344,12 @@ class ConversationService:
         created_at: datetime | None = None,
         *,
         pending: bool = False,
+        origin: str | None = None,
     ) -> Message:
         """Persist a user message with the next monotonic `seq` (see _next_seq).
+
+        `origin` is where it came from when not typed ("voice"), returned
+        with it wherever messages are listed (_hydrate_message_items).
 
         `pending=True` marks the message in-flight (ENG-1231): the streaming path
         persists it at turn start so a mid-turn refresh shows the question, but it
@@ -358,6 +363,7 @@ class ConversationService:
             seq=self._next_seq(conversation_id),
             created_at=created_at,
             pending=pending,
+            origin=origin,
         )
         self.session.add(message)
         self.session.commit()
@@ -601,13 +607,24 @@ class ConversationService:
     ) -> Conversation:
         """`conversation_id` lets the caller adopt a client-allocated id —
         the composer allocates one up front so attachments can be uploaded
-        against it before the first stream creates the conversation."""
+        against it before the first stream creates the conversation.
+
+        A task is started in a project only by its owner or an editor: a
+        viewer of it is refused with ProjectRoleRefused (ENG-5283)."""
         # Anchor the parent: the target project must be visible in scope —
         # otherwise org A could link a conversation to org B's project and
         # leak its name/path through serialization.
         target_project_id = project_id or self._default_project_id()
-        if self.session.get(Project, target_project_id) is None:
+        # A project the caller can't see (ENG-4943) is not found either.
+        from cowork.services.project_access import (
+            VIEWER_RUN_REFUSAL,
+            require_project_editor,
+            visible_project_or_none,
+        )
+
+        if visible_project_or_none(self.session, target_project_id) is None:
             raise ValueError("Project not found")
+        require_project_editor(self.session, target_project_id, refusal=VIEWER_RUN_REFUSAL)
         conversation = Conversation(
             topic=topic,
             project_id=target_project_id,
@@ -643,9 +660,18 @@ class ConversationService:
         if topic is not None:
             conversation.topic = topic
         if project_id is not None:
-            # Anchor the move target: the project must be visible in scope.
-            if self.session.get(Project, project_id) is None:
+            # Anchor the move target: the project must be visible in scope,
+            # and to the caller (ENG-4943), who must be its owner or an
+            # editor to bring a task into it (ENG-5283).
+            from cowork.services.project_access import (
+                VIEWER_RUN_REFUSAL,
+                require_project_editor,
+                visible_project_or_none,
+            )
+
+            if visible_project_or_none(self.session, project_id) is None:
                 raise ValueError("Project not found")
+            require_project_editor(self.session, project_id, refusal=VIEWER_RUN_REFUSAL)
             conversation.project_id = project_id
         self.session.add(conversation)
         self.session.commit()
@@ -775,6 +801,12 @@ class ConversationService:
         # outlive the conversation as orphans pointing at artifacts no
         # task owns anymore.
         TaskObjectService(self.session).delete_for_conversation(conversation)
+        for folder in self.session.exec(
+            self.session.select(ConversationFolder).where(
+                ConversationFolder.conversation_id == conversation_id
+            )
+        ).all():
+            self.session.delete(folder)
         # Drop the conversation's uploaded attachments (rows + bytes) — they're
         # keyed by conversation id and would otherwise orphan in the file store
         # forever, invisible in any UI (ENG-701). Stage the row deletes into
@@ -794,11 +826,10 @@ class ConversationService:
             attachment_dirs = file_service.delete_by_purpose(purpose)
         # Two more tables point at this conversation, and unlike the rows above
         # they are not the conversation's own data: a schedule and its runs record
-        # the conversation a run produced. No foreign key in this schema declares
-        # an `ondelete`, so Postgres refuses the delete below while either still
-        # points here, and SQLite (desktop, and the whole test suite) runs with
-        # foreign keys off and orphans them instead. The owning service releases
-        # its link and keeps its rows, staged into this transaction.
+        # the conversation a run produced. Neither foreign key declares an
+        # `ondelete`, so the database refuses the delete below while either
+        # still points here. The owning service releases its link and keeps
+        # its rows, staged into this transaction.
         ScheduleService(self.session).release_conversation(conversation_id)
         # anton snapshots the scratchpad namespace to
         # `<project>/.anton/scratchpad-sessions/<conversation_id>/` so variables survive
@@ -1082,7 +1113,10 @@ class ConversationService:
                 self.session.select(MessageEvent)
                 .where(MessageEvent.message_id == reply.id)
             ).all()
-            if any(e.event_data.get("type") in {"response.completed", "response.failed"} for e in events):
+            if any(
+                e.event_data.get("type") in {"response.completed", "response.failed", "response.cancelled"}
+                for e in events
+            ):
                 return False
             self.session.add(MessageEvent(
                 message_id=reply.id,
@@ -1187,7 +1221,7 @@ class ConversationService:
         if not messages:
             return ReplayHistory(messages=[], events=[])
         rows = self.session.exec(self._replay_events(conversation_id, event_roles=event_roles)).all()
-        # A channel answer can commit between these reads. Keep its events
+        # Another answer can commit between these reads. Keep its events
         # out until its message is part of the history we replay with them.
         message_ids = {message.id for message in messages}
         events = [
@@ -1330,6 +1364,8 @@ class ConversationService:
             }
             if message.harness:
                 item["harness"] = message.harness
+            if message.origin:
+                item["origin"] = message.origin
             result.append(item)
         return result
 

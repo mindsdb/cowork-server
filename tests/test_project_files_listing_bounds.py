@@ -12,18 +12,19 @@ actually see, or a subtree they may not spends the whole listing.
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
-import cowork.api.v1.endpoints.project_files as pf
-from cowork.api.v1.endpoints.project_files import (
-    _MAX_EXAMINED_ENTRIES,
-    _MAX_LISTED_FILES,
-    _iter_project_files,
-    _WalkBudget,
+import cowork.services.folder_listing as listing
+from cowork.services.folder_listing import (
+    MAX_EXAMINED_ENTRIES,
+    MAX_LISTED_FILES,
+    WalkBudget,
+    iter_folder_files,
 )
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.models.project import Project
@@ -37,7 +38,7 @@ from cowork.services.projects import (
 def _names(base: Path) -> list[str]:
     return sorted(
         p.relative_to(base).as_posix()
-        for p in _iter_project_files(base, _WalkBudget())
+        for p in iter_folder_files(base, WalkBudget())
     )
 
 
@@ -100,7 +101,7 @@ def test_a_skills_symlink_does_not_consume_the_budget(tmp_path):
     was discarded after the cap had been paid."""
     linked = tmp_path / "canonical-skill"
     linked.mkdir()
-    for i in range(_MAX_LISTED_FILES + 10):
+    for i in range(MAX_LISTED_FILES + 10):
         (linked / f"s{i:05d}.md").write_text("x")
     base = tmp_path / "base"
     (base / "skills").mkdir(parents=True)
@@ -130,12 +131,12 @@ def test_the_examined_ceiling_stops_the_walk_and_says_so(tmp_path, monkeypatch):
     """A stopped walk must not report a complete listing. Only the file cap
     used to set the flag, so hitting this ceiling looked like "that is all
     the files there are"."""
-    monkeypatch.setattr(pf, "_MAX_EXAMINED_ENTRIES", 10)
+    monkeypatch.setattr(listing, "MAX_EXAMINED_ENTRIES", 10)
     for i in range(40):
         (tmp_path / f"f{i:03d}.txt").write_text("x")
 
-    budget = _WalkBudget()
-    found = list(_iter_project_files(tmp_path, budget))
+    budget = WalkBudget()
+    found = list(iter_folder_files(tmp_path, budget))
 
     assert budget.exhausted is True
     assert len(found) <= 10
@@ -144,8 +145,8 @@ def test_the_examined_ceiling_stops_the_walk_and_says_so(tmp_path, monkeypatch):
 def test_a_completed_walk_does_not_report_exhaustion(tmp_path):
     (tmp_path / "a.txt").write_text("x")
 
-    budget = _WalkBudget()
-    list(_iter_project_files(tmp_path, budget))
+    budget = WalkBudget()
+    list(iter_folder_files(tmp_path, budget))
 
     assert budget.exhausted is False
 
@@ -162,6 +163,24 @@ def test_an_unreadable_directory_is_skipped_not_fatal(tmp_path):
         blocked.chmod(0o755)
 
     assert "ok.txt" in found
+
+
+def test_a_skipped_directory_is_neither_descended_nor_budgeted(tmp_path, monkeypatch):
+    monkeypatch.setattr(listing, "MAX_EXAMINED_ENTRIES", 10)
+    (tmp_path / "a.txt").write_text("x")
+    big = tmp_path / "big"
+    big.mkdir()
+    for i in range(40):
+        (big / f"f{i:03d}.txt").write_text("x")
+
+    budget = WalkBudget()
+    found = [
+        p.relative_to(tmp_path).as_posix()
+        for p in iter_folder_files(tmp_path, budget, skip_dir=lambda d: d.name == "big")
+    ]
+
+    assert found == ["a.txt"]
+    assert budget.exhausted is False
 
 
 # -- the endpoint ------------------------------------------------------------
@@ -222,7 +241,7 @@ def test_an_untruncated_response_carries_no_truncated_key(engine, projects_root)
 def test_a_truncated_response_says_so(engine, projects_root):
     svc = ProjectService(ScopedSession(Session(engine), LOCAL_SCOPE))
     project = svc.create_project("notes")
-    for i in range(_MAX_LISTED_FILES + 5):
+    for i in range(MAX_LISTED_FILES + 5):
         (Path(project.path) / f"f{i:05d}.txt").write_text("x")
 
     response = _list_files(engine, project.name)
@@ -230,4 +249,143 @@ def test_a_truncated_response_says_so(engine, projects_root):
     assert response["truncated"] is True
     # The synthetic instructions row is inserted after the walk, so it is not
     # one of the capped entries.
-    assert len(response["files"]) == _MAX_LISTED_FILES + 1
+    assert len(response["files"]) == MAX_LISTED_FILES + 1
+
+
+def test_a_looped_entry_in_a_project_is_skipped(engine, projects_root):
+    svc = ProjectService(ScopedSession(Session(engine), LOCAL_SCOPE))
+    project = svc.create_project("notes")
+    (Path(project.path) / "a.md").write_text("x")
+    (Path(project.path) / "loop").symlink_to("loop")
+
+    paths = {f["path"] for f in _list_files(engine, project.name)["files"]}
+
+    assert "a.md" in paths
+    assert "loop" not in paths
+
+
+def test_an_entry_turned_into_a_loop_after_its_stat_is_skipped(tmp_path, monkeypatch):
+    """The agent can rewrite a folder while it is listed."""
+    racy = tmp_path / "racy.md"
+    racy.write_text("y")
+    real_stat = Path.stat
+    swapped = []
+
+    def stat_then_swap(self, *args, **kwargs):
+        result = real_stat(self, *args, **kwargs)
+        if self == racy and not swapped:
+            swapped.append(True)
+            racy.unlink()
+            racy.symlink_to("racy.md")
+        return result
+
+    monkeypatch.setattr(Path, "stat", stat_then_swap)
+
+    row = listing.file_meta(racy, tmp_path)
+
+    assert swapped
+    # 3.12's resolve raises on the loop, so the entry is skipped; 3.13 resolves it in place.
+    if sys.version_info < (3, 13):
+        assert row is None
+    else:
+        assert row is not None and row["path"] == "racy.md"
+
+
+def test_an_entry_whose_parent_closes_after_resolve_still_lists(tmp_path, monkeypatch):
+    """The directory flag comes from the stat already taken, not a second call."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    entry = sub / "x"
+    entry.write_text("y")
+    real_resolve = Path.resolve
+
+    def resolve_then_close(self, *args, **kwargs):
+        result = real_resolve(self, *args, **kwargs)
+        if self == entry:
+            sub.chmod(0o444)
+        return result
+
+    monkeypatch.setattr(Path, "resolve", resolve_then_close)
+    try:
+        row = listing.file_meta(entry, tmp_path)
+    finally:
+        sub.chmod(0o755)
+
+    assert row is not None
+    assert (row["path"], row["is_dir"]) == ("sub/x", False)
+
+
+# -- conversation workspaces ---------------------------------------------------
+
+#: Made-up conversation ids.
+CONV_A = "0f0e0d0c-0b0a-4909-8807-060504030201"
+CONV_B = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+CONV_FILE = "12345678-1234-4234-8234-123456789abc"
+
+
+def test_conversation_workspaces_are_not_project_files(engine, projects_root):
+    """`conversations/<id>/` holds a conversation's uploads, its scratch output
+    and the staged folders it kept. They are that conversation's files, so the
+    project's "Project files" list leaves them out, while a user's own folder
+    that happens to be called `conversations` stays listed."""
+    svc = ProjectService(ScopedSession(Session(engine), LOCAL_SCOPE))
+    project = svc.create_project("notes")
+    base = Path(project.path)
+    (base / "report.md").write_text("x")
+    for conv in (CONV_A, CONV_B):
+        (base / "conversations" / conv / "attachments" / "f").mkdir(parents=True)
+        (base / "conversations" / conv / "attachments" / "f" / "upload.pdf").write_text("x")
+        (base / "conversations" / conv / "out.csv").write_text("x")
+    (base / "Conversations" / CONV_A).mkdir(parents=True, exist_ok=True)
+    (base / "Conversations" / CONV_A / "cased.txt").write_text("x")
+    (base / "conversations" / "meeting-notes").mkdir()
+    (base / "conversations" / "meeting-notes" / "monday.md").write_text("x")
+    (base / "conversations" / "summary.md").write_text("x")
+    # A file named like an id directly in `conversations/` is no workspace.
+    (base / "conversations" / CONV_FILE).write_text("x")
+
+    paths = {f["path"] for f in _list_files(engine, project.name)["files"]}
+
+    assert not [p for p in paths if p.casefold().startswith(f"conversations/{CONV_A}/")]
+    assert not [p for p in paths if p.startswith(f"conversations/{CONV_B}/")]
+    assert {
+        "report.md",
+        "conversations/meeting-notes/monday.md",
+        "conversations/summary.md",
+        f"conversations/{CONV_FILE}",
+    } <= paths
+
+
+def test_a_large_workspace_does_not_truncate_the_listing(engine, projects_root, monkeypatch):
+    """A cloud conversation's workspace is its pod's working directory, so it
+    can hold far more entries than the project. It must not spend the walk
+    and leave the list saying it could not show every file."""
+    monkeypatch.setattr(listing, "MAX_EXAMINED_ENTRIES", 20)
+    svc = ProjectService(ScopedSession(Session(engine), LOCAL_SCOPE))
+    project = svc.create_project("notes")
+    base = Path(project.path)
+    workspace = base / "conversations" / CONV_A
+    workspace.mkdir(parents=True)
+    for i in range(60):
+        (workspace / f"scratch{i:03d}.txt").write_text("x")
+    (base / "docs").mkdir()
+    (base / "docs" / "plan.md").write_text("x")
+
+    response = _list_files(engine, project.name)
+
+    assert "truncated" not in response
+    assert "docs/plan.md" in {f["path"] for f in response["files"]}
+
+
+def test_a_link_into_a_workspace_is_not_listed(engine, projects_root):
+    svc = ProjectService(ScopedSession(Session(engine), LOCAL_SCOPE))
+    project = svc.create_project("notes")
+    base = Path(project.path)
+    workspace = base / "conversations" / CONV_A
+    workspace.mkdir(parents=True)
+    (workspace / "draft.txt").write_text("x")
+    (base / "link.txt").symlink_to(workspace / "draft.txt")
+
+    paths = {f["path"] for f in _list_files(engine, project.name)["files"]}
+
+    assert not [p for p in paths if p.startswith("conversations/")]

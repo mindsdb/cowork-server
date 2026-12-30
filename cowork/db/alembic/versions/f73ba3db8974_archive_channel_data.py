@@ -13,7 +13,7 @@ writes them, and a later release decides how to keep their rows before it
 drops them.
 
 Revision ID: f73ba3db8974
-Revises: f6a2c4e8b1d3
+Revises: e5823c4d9a1f
 Create Date: 2026-11-18 00:00:00.000000
 
 """
@@ -25,7 +25,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = "f73ba3db8974"
-down_revision: Union[str, Sequence[str], None] = "f6a2c4e8b1d3"
+down_revision: Union[str, Sequence[str], None] = "e5823c4d9a1f"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

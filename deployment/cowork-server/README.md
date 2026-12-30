@@ -153,22 +153,39 @@ custom API block is deployed, and the producer key bundle
 line from the environment's values file and the environment from
 `CUSTOM_API_ENVIRONMENTS` in the same change.
 
+`deployment.customMcpTurnsEnabled`, rendered as `COWORK_TURN_CUSTOM_MCP_ENABLED`,
+gives a member's org-mode turns the switched-on tools of the custom MCP servers
+they added and opens the web routes under `/api/v1/connectors/custom-mcp`. It
+is `"false"` in `values.yaml` and `"true"` in `values-staging.yaml`;
+`CUSTOM_MCP_ENVIRONMENTS` in `tests/test_chart_values.py` pins which
+environments have it on. Turn it on per environment only after
+auth's custom MCP switch and the inference gateway's are on there, a
+scratchpad image whose anton reads the version 1 `custom_mcp` block is
+deployed, the turn controller passes that block on (one older than the
+change that forwards it drops it without a log line, so turns would run
+without the tools while each still spends a grant and quota), the producer key bundle (`datasource-service-keys`) exists, and
+every model cloud turns offer was checked against a large custom tool set. With it on, the producer mints the
+turn key prefix even when datasource and custom API turns are off. Rollback
+removes the line from the environment's values file and the environment from
+`CUSTOM_MCP_ENVIRONMENTS` in the same change; a member can still remove a stored server through
+`DELETE /api/v1/connectors/custom-mcp/connections/{name}`.
+
 ## Required cluster permissions
 
 In `dev`, `staging` and `prod` this chart renders a NetworkPolicy (`networkPolicy.enabled`
-is true in those values files), so whoever runs the upgrade needs
-`create networkpolicies` in the target namespace. Without it the release fails and
-`--atomic` rolls the whole deploy back. CI runs as
-`system:serviceaccount:infrastructure:<env>-gha-runner`, which holds the verb only
-in the namespaces its deploy role lists. A PR environment renders the base values,
-where the policy is off; its deploy turns the policy on with a parameter of its
-own, and Argo CD creates it there. See the `networkPolicy` block in `values.yaml`
+is true in those values files). Argo CD deploys every environment and creates it. A PR
+environment renders the base values, where the policy is off; its deploy turns the policy
+on with a parameter of its own. See the `networkPolicy` block in `values.yaml`
 for the two selector checks to run alongside it, since getting either one wrong
 drops every real request without failing the release.
 
 ## Who can reach the pod
 
+The realtime WebSocket path is the one exception to the identity-header trust described here: see [Realtime WebSocket](#realtime-websocket).
+
 In MindsHub mode the pod trusts the identity headers of whoever reaches it, so who can open a connection to it is the boundary. `templates/network-policy.yaml` draws it in `dev`, `staging`, `prod` and every PR environment.
+
+The `/api` Ingress `auth-url` points at auth's `/v1/person/authenticate/`, not `/v1/authenticate/`. The person endpoint accepts only a person's Keycloak JWT or their own user key; the generic one also accepts a turn key, an instance key and a service-account key. Scratchpad cell code in a cloud turn can read its turn key, so the generic gate let it call this API as the turn's member. `values-dev.yaml` and `values-staging.yaml` set the person endpoint; `values-prod.yaml` follows after staging proves it, and the base `values.yaml` keeps the per-environment placeholder. A route that is legitimately called with a turn key — the decisions proxy, `POST /api/v1/browse/decisions`, once `COWORK_BROWSER_DECISIONS_URL` is set — must get its own Ingress without this `auth-url`; that address is unset today, so no such route exists yet. PR environments set `auth-url` outside this chart and must be switched there too.
 
 The policy admits connections on ports 9010 and 9011 from pods in the `infrastructure` namespace labeled `nginx-ingress-controller: "true"`. Two controllers carry that label: the public one, which routes to cowork-server, and the internal (VPN) one, which routes nothing here today. Two more paths reach the pod whatever the policy says. The pod's own node can connect, which is how the kubelet's probes get through. Anything inside the pod's network namespace can connect over loopback, and `kubectl port-forward` lands there too.
 
@@ -189,6 +206,43 @@ These seven routes hand out or write secrets, and only the desktop app calls the
 Other desktop-only routes that hand out or write secrets declare it too, such as `GET` and `POST /api/v1/settings/raw` and the `/api/v1/runtime-credential` routes. A caller that is not on loopback gets 403 `local requests only`. A caller that is, from inside the pod or through a port-forward, gets 403 `not available in org deployments`.
 
 To prove the policy after a rollout, run the forged-header curl from a pod in another namespace and expect a timeout. A port-forward can't observe the policy, for the reason in the `networkPolicy` block of `values.yaml`.
+
+## Realtime WebSocket
+
+`deployment.websocketEnabled` switches the realtime WebSocket on. When it is `"true"`, the chart sets `COWORK_WS_ENABLED` in the pod and renders `templates/ingress-websocket.yaml`, a third Ingress that routes only `/api/v1/ws` to the pod. The base `values.yaml` turns it on. `values-prod.yaml` keeps it `"false"` until the path is verified on staging.
+
+That Ingress has no `auth-url`, because a browser cannot send `Authorization` on a WebSocket handshake. The single-use ticket in the query string is the credential, and the pod checks it before anything else. The identity headers on this path are never read, and the client controls them.
+
+Invariant: no HTTP route may exist at `/api/v1/ws`. Every method on that path reaches the pod unauthenticated, so `tests/test_realtime_route.py::test_no_http_route_answers_on_the_socket_path` must stay green.
+
+Rollback: set `websocketEnabled: "false"` in the environment's values file and roll out. The Ingress disappears and the pod stops accepting sockets.
+
+## Request size limits
+
+In MindsHub mode, the cap applies to the entire request body, including all files, form fields, and multipart framing. If `Content-Length` exceeds the cap, the server returns HTTP 413 before reading the body. For a request without a length, the server counts bytes as they arrive. Its 413 response includes a JSON `detail` that names the limit. An upstream proxy can return its own response first.
+
+| Requests | Cap | Name in `cowork/api/body_limits.py` |
+| -- | -- | -- |
+| `POST /api/v1/files/`, `POST /api/v1/projects/{project}/files/upload`, `POST /api/v1/attachments/{project}/{session}/upload` | 500 MiB | `UPLOAD_MAX_BYTES` |
+| `POST /api/v1/skills/upload` | 208 MiB: the skill zip's 200 MB expansion bound plus room for its headers | `SKILL_UPLOAD_MAX_BYTES` |
+| `POST /api/v1/artifacts/workspace/{project}/{artifact}/comment-images` | 5 MiB plus 64 KiB of form framing | `COMMENT_IMAGE_UPLOAD_MAX_BYTES` |
+| Every other request | 32 MiB | `DEFAULT_BODY_MAX_BYTES` |
+
+The ingress annotation `nginx.ingress.kubernetes.io/proxy-body-size: 500m` in `values.yaml` is the largest cap, `UPLOAD_MAX_BYTES`, and the two change together. `tests/test_chart_values.py` pins the annotation in every environment to that cap. A smaller ingress limit would refuse an upload the server takes, with nginx's own page in place of the server's sentence.
+
+File and attachment uploads copy to storage in 1 MiB chunks. In hosted multipart uploads, files larger than 4 KiB spool to disk. The parser accepts up to 1,000 files and limits their form fields and part headers to 1 MiB combined. FastAPI can still read an accepted JSON body into memory up to its request cap. The desktop server omits the hosted request caps.
+
+In every mode, importing a skill returns HTTP 413 if the ZIP central directory exceeds 4 MiB or its `SKILL.md` exceeds 2 MiB. The server checks those limits before opening the directory with the ZIP parser or parsing the Markdown. Stored, Deflate, BZIP2, and LZMA members are supported. An LZMA member returns 413 when both its declared dictionary and its expanded size exceed 16 MiB. Repack that archive with a smaller dictionary or Deflate.
+
+## Memory
+
+
+Each pod runs one uvicorn process with a 1Gi memory limit and request (`resources` in `values.yaml`). The image sets `MALLOC_ARENA_MAX=2` (`Dockerfile`, final stage). Without it, glibc gives each new thread its own malloc arena, up to 8 per CPU the process sees, and a pod sees its node's CPUs rather than its CPU limit. FastAPI's worker threads and `asyncio.to_thread` keep making threads, and each arena keeps the memory its threads freed. On 5 Dec 2026, a prod pod with 15 live threads held 619MB of its 1Gi in 27 thread-arena heaps. Its memory rose at each busy hour, held flat overnight, and reached 96% of the limit two days after its deploy. With two arenas, every thread reuses the same freed memory. On the image's base, a script that ran 12 rounds of 12 short-lived allocating threads ended at 683MB with no bound and at 474MB with `MALLOC_ARENA_MAX=2`, holding the same live objects.
+
+A values file never sets `MALLOC_ARENA_MAX`, since a container env entry replaces the image's. `tests/test_chart_values.py` pins the image's bound and checks that no values file sets it.
+
+To see where a pod's memory sits, read `/proc/1/smaps` in its container. Each heap of a thread arena is an `rw-p` region followed by a `---p` region that together span 64MB, and an arena grows more heaps as it fills. The `[heap]` region is the main arena. `memory.events` in `/sys/fs/cgroup/` counts how often the pod reached its limit (`max`) and how often the kernel killed it (`oom_kill`).
+
 
 ## Probes
 
@@ -216,7 +270,7 @@ times below count from the pod's deletion.
 | 0 to 15 s | The preStop hook sleeps. ingress-nginx drops the pod's endpoint and sends new requests, reconnects included, to the other pods. Answers already streaming from this pod keep streaming, and one that finishes now ends normally. |
 | About 15 s | The kubelet sends SIGTERM. Before uvicorn sees it, the server refuses new turns (503, code `server_busy`, `Retry-After: 1`) and stops its scheduler. A scheduled run whose turn it refuses is recorded as not started, and its slot stays due for the next poll on a pod still serving. Then it ends each answer still running: it writes the sandbox controller's cancel flag so the sandbox turn stops, saves the answer as it stands, and sends "The response was interrupted before it finished. Please try again." on the answer's open stream, which then ends cleanly. This takes at most 5 s (`TURN_SHUTDOWN_GRACE_SECONDS`). If an answer's save is still running a second after that, the message goes to its stream without waiting for the save, which goes on in the background. The pod logs `Cancelled in-flight turns for shutdown` at WARNING, with `event` `shutdown_turns_cancelled` and the number of answers it ended in `count`. |
 | Up to about 22 s | uvicorn closes its listener and waits at most 2 s (`--timeout-graceful-shutdown` in the Dockerfile's `CMD`) for responses still open, such as a `/tail` of an answer another pod runs, then cuts them. |
-| Up to about 36 s | The lifespan teardown's bounded waits, about 14 s: the draft listener's own drain when `COWORK_DRAFT_PORT` is set (2 s), another pass over turns and scheduled runs (5 s), the artifact backfills' stop (2 s, `LOCATION_BACKFILL_SHUTDOWN_SECONDS`) and scratchpad closes (5 s). The three artifact backfills (location, then held-root, then sort-time) run in one task, and the walk running ends at its next project, root or id once the teardown sets their stop. When the task is still running after 2 s, as during a file store stall, the pod logs `artifact backfills (location, held-root, sort-time) still running at shutdown; going on` at WARNING, with `event` `shutdown_location_backfill_unfinished`, and the teardown goes on without it. |
+| Up to about 36 s | The lifespan teardown's bounded waits, about 14 s: the draft listener's own drain when `COWORK_DRAFT_PORT` is set (2 s), another pass over turns and scheduled runs (5 s), the artifact backfills' stop (2 s, `LOCATION_BACKFILL_SHUTDOWN_SECONDS`) and scratchpad closes (5 s), with the docs' own stop inside that wait: edits still queued are written (2 s), then, at the same time, the doc relay sends what they announced (1 s) and the doc publish worker lets go of its uploads (3 s). The three artifact backfills (location, then held-root, then sort-time) run in one task, and the walk running ends at its next project, root or id once the teardown sets their stop. When the task is still running after 2 s, as during a file store stall, the pod logs `artifact backfills (location, held-root, sort-time) still running at shutdown; going on` at WARNING, with `event` `shutdown_location_backfill_unfinished`, and the teardown goes on without it. |
 | Up to about 44 s | Last, only while an answer's artifact diff or record is still running, as it is during a file store stall: the teardown waits up to 8 s more for those (`TURN_END_RECORD_DRAIN_SECONDS` in `cowork/db/units.py`). A stall that clears within that wait keeps the answer's artifact rows. For each one still running after it, the pod logs `A turn's artifact record was still running at shutdown; its rows are lost` at ERROR, with `event` `shutdown_turn_record_lost`, `conversation_id`, `project_id`, `touched` and `count`. `touched` holds the new artifacts' slugs its diff found, or, when the diff had not returned, the artifacts the pod named as its tools' (`artifacts_touched`; empty for a pod that sends no usable list), the first of them in sorted order, none longer than 255 characters, at most 50 (`TURN_END_RECORD_NAMES_LOGGED`) and only as many as fit in 12 KiB as the line encodes them (`TURN_END_RECORD_TOUCHED_BYTES`), so the line stays under the 16 KiB a container runtime splits a line at; `count` says how many the record held. |
 | 62 s | `terminationGracePeriodSeconds`. Outside a file store stall, the bounded waits above end by about 36 s, which leaves about 26 s before the kubelet's SIGKILL for the closes at the end of the teardown, which have no bound. During a stall they end by about 44 s, which leaves about 18 s. When the teardown ends, the event loop's close cancels every task still running. It cuts an artifact diff that has not returned and a record still waiting for its database slot, so that answer's artifact rows are lost. A web answer still streaming at SIGTERM is saved anyway, marked `turn_lost`, before the loop closes; its stream already ended with the turn-lost message. An answer that had finished streaming and was recording its artifacts at SIGTERM starts its save only once that record ends, and if that is in the last wait, the save starts as the loop closes and may not finish. A file store call already running on the stuck mount keeps its worker thread, which is not a daemon thread, so the process stays alive until the SIGKILL ends it. |
 
@@ -317,6 +371,41 @@ and `kubectl set env` lasts only until the next deploy.
 no-principal path and leaves the boundary refusing anyway, so it is never the
 right lever here.
 
+`deployment.speculativeSearchEnabled`, rendered as
+`COWORK_TURN_SPECULATIVE_SEARCH_ENABLED`, starts a turn's web search at the same
+time as Jev's route decision (ENG-6076), so every short message reaches the
+search provider before Jev says whether it needs the web. It is `"true"` in the
+base, so dev and PR environments measure it, and `"false"` in
+`values-staging.yaml` and `values-prod.yaml` until its owner signs off on that
+privacy and billing trade. The code default is off. The search made after Jev
+says the web is needed (`COWORK_TURN_FAST_SEARCH_ENABLED`) is on everywhere.
+
+`COWORK_ARTIFACT_WEBSITES` offers "Public website" in the Share panel of org
+mode. `values-dev.yaml` and `values-staging.yaml` set it to `"on"`;
+`values-prod.yaml` leaves the code default `off` until mindshub_services serves
+websites in prod. PR environments take base values, so they stay off. Turn it
+on only where mindshub_services runs with `ArtifactWebsites=on`: elsewhere the
+owner's save gets 409 `website_not_enabled` from the upload service. The server
+refuses to start with `on` on an anton without the website mode. Setting it back
+to `off` keeps existing websites re-publishing and only stops new ones.
+
+`COWORK_REMOTE_DOCS` turns docs on in org mode: `/health` reports
+`docs_enabled`, the web app offers docs, and web turns get the doc tools, which
+this server runs for the turn's pod. `values-staging.yaml` sets it to `"true"`;
+dev, prod and PR environments keep the code default `false`, so they offer no
+docs. Turn it on only where the `minds-anton-scratchpad` image runs an anton
+that relays host tools (every release since 2.26.11.29.1) and the
+scratchpad-controller relays them too: otherwise the agent is told to call doc
+tools its pod does not have. It also needs `COWORK_ASK_USER_ENABLED` on (the
+default), because doc tools answer the pod over the stdin only an interactive
+turn keeps open.
+
+`COWORK_DOC_COEDIT` lets several people edit one doc at once: the server keeps
+an hour of applied edits per doc in Redis and carries a late edit over them.
+Every environment keeps the code default `false`. Turn it on only once every
+replica runs a server with this setting: one without it writes no log, so the
+editors read the doc again after each of its edits. No text is lost either way.
+
 Deploy this server only with the capability-aware Cowork client image. An older
 client does not send the expected-organization header and receives 426. The
 current client also sends no header until its access token carries a readable
@@ -373,7 +462,7 @@ Later commits touched `cowork/principal.py`, so expect conflicts there. The
 revert and its conflict resolution go through review like any other change. A
 revert merged to `staging` deploys through `publish-staging.yml`, which has no
 approval gate. Production takes the revert only from `main`: `publish.yml` then
-waits at the `prod` GitHub Environment for a Devops approval before
+waits at the `prod` GitHub Environment for an Infrastructure approval before
 `build-deploy / deploy` runs. A push to `main` also syncs into `staging`. Unlike
 an image rollback, the revert backs out nothing else, and later deploys keep it.
 

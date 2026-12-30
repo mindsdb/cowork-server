@@ -18,6 +18,12 @@ _SENSITIVE_JSON_TEXT = re.compile(
     rf'("[^"\\]*{_SENSITIVE_KEY_WORDS}[^"\\]*"\s*:\s*")(?:[^"\\]|\\.)*(")',
     re.IGNORECASE,
 )
+#: The password in a URL's user info, as in ``postgres://app:p4ss@db/x``: the
+#: text after the user's colon, up to the last ``@`` before the host. The
+#: host's end (a slash, a backslash, ``?`` or ``#``), whitespace, a quote, a
+#: backtick or an angle bracket ends the URL. Backslashes count as slashes
+#: after the scheme, as a browser reads them.
+_URL_PASSWORD = re.compile(r"""(:[/\\]{2,}[^\s/\\?#:"'`<>]*:)[^\s/\\?#"'`<>]+(?=@)""")
 
 
 def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
@@ -25,6 +31,7 @@ def redact_text(value: str, secrets: tuple[str, ...] = ()) -> str:
     for secret in secrets:
         safe = safe.replace(secret, REDACTED)
     safe = _SENSITIVE_JSON_TEXT.sub(lambda match: match.group(1) + REDACTED + match.group(2), safe)
+    safe = _URL_PASSWORD.sub(rf"\g<1>{REDACTED}", safe)
     return _SENSITIVE_TEXT.sub(lambda match: match.group(1) + REDACTED, safe)
 
 

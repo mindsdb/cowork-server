@@ -284,17 +284,13 @@ def own_model_reaches_browser() -> bool:
     (``decisions_proxy.proxy_url``) and an anton whose browser config takes
     one (``_decisions_proxy_block``). On the desktop the in-process anton
     takes the model itself, as ``DecisionsTarget`` (``_decisions_block``).
-    Without either, the browser asks Jev on MindsHub or the LLM, so status
+    Where the model can't reach it, the browser asks Jev on MindsHub or the LLM, so status
     and Settings don't name the organization's model
     (``jev_route.decisions_model``)."""
     if on_web():
         from cowork.services.decisions_proxy import proxy_url
 
         return bool(proxy_url()) and "decisions_proxy" in BrowserConfig.model_fields
-    try:
-        from anton.core.browser.config import DecisionsTarget  # noqa: F401
-    except ImportError:
-        return False
     return True
 
 
@@ -672,12 +668,13 @@ async def desktop_organization_off() -> bool:
     before each turn and on each status read. A desktop with no MindsHub
     credential (the person's own model key) has no organization and asks
     nothing. ``not_permitted`` doesn't apply here: ``browser.use`` governs
-    the web only. When MindsHub can't answer, the last answer stands."""
+    the web only. When MindsHub can't answer, the last answer stands.
+    A self-hosted server never asks MindsHub."""
     global _desktop_organization_off
     from cowork.services.mindshub_teams import fetch_mindshub_permissions
 
     credential = get_minds_credential()
-    if not credential:
+    if not credential or get_app_settings().deployment_kind == "self-hosted":
         _desktop_organization_off = False
         return False
     try:
@@ -708,20 +705,22 @@ def llm_on_mindshub(user_settings: UserSettings) -> bool:
     return user_settings.resolved_planning_provider is Provider.MINDS_CLOUD
 
 
-def browser_runs(user_settings: UserSettings) -> bool:
+def browser_runs(user_settings: UserSettings, *, zdr_on: bool = False) -> bool:
     """Whether the person's switch is on and the browser can run with it: a
     decisions model picks its steps (``jev_route.decisions_available``), and
     on the web the LLM is MindsHub. Otherwise a turn gets no browser,
-    whatever the switch says."""
+    whatever the switch says. *zdr_on*: the org has ZDR on, so Jev on MindsHub
+    can't pick its steps."""
     from cowork.handlers.jev_route import decisions_available
 
-    if not user_settings.browser_enabled or not decisions_available(user_settings):
+    if not user_settings.browser_enabled or not decisions_available(user_settings, zdr_on=zdr_on):
         return False
     return llm_on_mindshub(user_settings) if on_web() else True
 
 
 async def browse_status(
     user_settings: UserSettings, *, bearer: str, org_id: str, user_id: str, can_set_decisions_model: bool = False,
+    zdr_on: bool = False,
 ) -> BrowseStatus:
     """``GET /browse/status`` for the caller.
 
@@ -737,7 +736,8 @@ async def browse_status(
     from cowork.handlers.jev_route import decisions_model
 
     status = partial(
-        BrowseStatus, enabled=browser_runs(user_settings), decisions_model=decisions_model(user_settings),
+        BrowseStatus, enabled=browser_runs(user_settings, zdr_on=zdr_on),
+        decisions_model=decisions_model(user_settings, zdr_on=zdr_on),
         can_set_decisions_model=can_set_decisions_model, own_decisions_unused=own_decisions_unused(user_settings),
     )
     if not on_web():
@@ -761,6 +761,7 @@ async def browse_status(
 
 def turn_block(
     user_settings: UserSettings, *, user_id: str | None, conversation_id: str, project_id: Any,
+    zdr_on: bool = False,
 ) -> BrowserConfig | None:
     """A web turn's browser: the router, the task's own session, and the
     project's saved-tabs key. No credential: anton reaches the router with the
@@ -780,7 +781,7 @@ def turn_block(
     MindsHub.
     """
     router = router_url()
-    if not router or not user_id or not browser_runs(user_settings):
+    if not router or not user_id or not browser_runs(user_settings, zdr_on=zdr_on):
         return None
     return BrowserConfig(
         base_url=router,
@@ -797,16 +798,15 @@ def _decisions_proxy_block(user_settings: UserSettings) -> dict:
     if decisions_model(user_settings) != "own" or not own_model_reaches_browser():
         return {}
     from anton.core.browser.config import DecisionsProxy
-    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.handlers.jev_route import decision_model_for
 
-    model = (getattr(user_settings, "decision_model", "") or "").strip() or TurnQueueSettings().jev_route_model
+    model = decision_model_for(user_settings)
     return {"decisions_proxy": DecisionsProxy(url=proxy_url(), model=model)}
 
 
 def _decisions_block(decisions: Any) -> dict:
     """The organization's own decision model as anton's browser takes it,
-    or nothing for none, or for an anton that predates it (its browser then
-    asks Jev on MindsHub, or the model, as before).
+    or nothing for none.
 
     Also nothing for a target anton refuses, such as a stored URL with no
     scheme from before Settings checked it: the browser still runs, and its
@@ -814,10 +814,8 @@ def _decisions_block(decisions: Any) -> dict:
     without the URL or the key."""
     if decisions is None:
         return {}
-    try:
-        from anton.core.browser.config import DecisionsTarget
-    except ImportError:
-        return {}
+    from anton.core.browser.config import DecisionsTarget
+
     target, model = decisions
     try:
         return {"decisions": DecisionsTarget(url=target.url, api_key=target.api_key, model=model)}
@@ -827,6 +825,23 @@ def _decisions_block(decisions: Any) -> dict:
             extra={"event": "desktop_browser_decisions_refused"},
         )
         return {}
+
+
+_lessons_missing_logged = False
+
+
+def site_lessons_config_class() -> Any | None:
+    """anton's ``SiteLessonsConfig``, or None on an anton that predates it.
+    Logged once, at debug: turns then run without site lessons."""
+    global _lessons_missing_logged
+    try:
+        from anton.core.browser.config import SiteLessonsConfig
+    except ImportError:
+        if not _lessons_missing_logged:
+            _lessons_missing_logged = True
+            logger.debug("installed anton has no site lessons; turns run without them")
+        return None
+    return SiteLessonsConfig
 
 
 def desktop_browser_config(

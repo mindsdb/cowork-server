@@ -6,15 +6,18 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from tests.support.coding.service_fakes import (
     CREDS,
     FakeEngine,
+    assert_usage_refreshes_after_cleanup,
     repository,
     service_with,
     wait_for_status,
 )
+from tests.support.waits import HANG_SECONDS
 
 from cowork.coding import project_workspaces
 from cowork.coding.contracts import (
@@ -28,6 +31,7 @@ from cowork.coding.control_models import RunStatus
 from cowork.coding.project_models import (
     ProjectCommand,
     ProjectCreateRequest,
+    ProjectEnvironment,
     ProjectFolder,
 )
 from cowork.coding.repository_setup_models import TaskRepositorySetup
@@ -65,7 +69,7 @@ def test_a_new_task_is_returned_before_its_workspace_is_prepared(
 
     created = create(service, repo)
 
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
     assert created.status == SessionStatus.running
     assert created.run_status == RunStatus.preparing.value
     assert created.workspace_path == ""
@@ -107,7 +111,7 @@ def test_stopping_a_task_while_it_prepares_never_starts_the_agent(
     service = service_with(tmp_path, engine)
     started, release = hold_preparation(monkeypatch, service)
     created = create(service, repo)
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
     thread = service._running[created.id].thread
 
     service.cancel(created.id)
@@ -140,7 +144,7 @@ def test_a_task_whose_workspace_cannot_be_prepared_stays_visible_as_failed(
     started, release = hold_preparation(monkeypatch, service)
 
     created = create(service, repo)
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
     thread = service._running[created.id].thread
     release.set()
     thread.join(timeout=5)
@@ -162,24 +166,41 @@ def test_a_task_whose_workspace_cannot_be_prepared_stays_visible_as_failed(
     assert engine.prompts == []
 
 
-def test_a_task_left_preparing_by_a_stopped_app_fails_on_restart(
+def test_a_task_left_preparing_by_a_stopped_app_is_interrupted_on_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = repository(tmp_path)
     first = service_with(tmp_path, FakeEngine())
     started, release = hold_preparation(monkeypatch, first)
     created = create(first, repo)
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
 
     # A second service over the same root stands in for the next app launch;
     # the first process's preparation thread never finishes.
-    restarted = service_with(tmp_path, FakeEngine())
+    first.queue_turn(created.id, "/compact")
+    engine = FakeEngine()
+    restarted = service_with(tmp_path, engine)
     recovered = restarted.get_session(created.id)
 
-    assert recovered.status == SessionStatus.failed
-    assert recovered.run_status == RunStatus.failed.value
+    assert recovered.status == SessionStatus.interrupted
+    assert recovered.run_status == RunStatus.interrupted.value
     assert "stopped before the task workspace was ready" in (recovered.last_error or "")
-    # The orphaned preparation then finds its Run already failed.
+    assert [event.title for event in restarted.events(created.id).items].count("Task did not start") == 1
+    assert restarted.recovery_plan(created.id).options == []
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.submit_turn(created.id, "Try again", CREDS)
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.submit_turn(created.id, "/status", CREDS)
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.run_next_queued(created.id, CREDS)
+    assert [item.prompt for item in restarted.get_session(created.id).queued_instructions] == ["/compact"]
+    assert not engine.opened.is_set()
+    with pytest.raises(RuntimeError, match="Start a new task"):
+        restarted.recover(created.id)
+    assert restarted.get_session(created.id).run_id == created.run_id
+    assert restarted.get_session(created.id).run_status == RunStatus.interrupted.value
+    assert len(restarted.control.store.list_runs()) == 1
+    # Unblock the simulated first process so its worker can exit.
     orphan = first._running[created.id].thread
     release.set()
     orphan.join(timeout=5)
@@ -251,7 +272,7 @@ def test_a_follow_up_behind_a_command_first_prompt_still_runs(
     service = service_with(tmp_path, engine)
     started, release = hold_preparation(monkeypatch, service)
     created = service.create_session(SessionCreateRequest(path=str(repo), prompt="/status"), CREDS, "fake", "fake-model")
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
 
     getattr(service, send)(created.id, "Now build the feature")
     if send == "steer":
@@ -274,7 +295,7 @@ def test_a_follow_up_queued_while_preparing_runs_after_the_first_turn(
     service = service_with(tmp_path, engine)
     started, release = hold_preparation(monkeypatch, service)
     created = create(service, repo)
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
 
     service.queue_turn(created.id, "Then add tests")
     with pytest.raises(RuntimeError, match="once the task workspace is ready"):
@@ -311,16 +332,16 @@ def test_setup_commands_report_progress_while_they_run(tmp_path: Path, monkeypat
     running, finish = threading.Event(), threading.Event()
     run_one = project_workspaces.ProjectCommandRunner._run_one
 
-    def slow(command, workspace, environment):
+    def slow(command, workspace, environment, *args):
         running.set()
         assert finish.wait(timeout=5)
-        return run_one(command, workspace, environment)
+        return run_one(command, workspace, environment, *args)
 
     monkeypatch.setattr(project_workspaces.ProjectCommandRunner, "_run_one", staticmethod(slow))
     created = service.create_session(
         SessionCreateRequest(workspace_mode=WorkspaceMode.worktree, project_id=project.id, prompt="Build it"), CREDS, "fake", "fake-model"
     )
-    assert running.wait(timeout=3)
+    assert running.wait(timeout=HANG_SECONDS)
 
     live = [event for event in service.events(created.id).items if event.title == "Install dependencies"]
     assert [(event.type, event.phase) for event in live] == [(EventType.command, "started")]
@@ -338,8 +359,11 @@ def test_deleting_a_task_while_it_prepares_removes_it_and_its_workspace(
     engine = FakeEngine()
     service = service_with(tmp_path, engine)
     started, release = hold_preparation(monkeypatch, service)
-    created = create(service, repo)
-    assert started.wait(timeout=3)
+    created = service.create_session(
+        SessionCreateRequest(path=str(repo), prompt="Build it", workspace_mode=WorkspaceMode.worktree),
+        CREDS, "fake", "fake-model",
+    )
+    assert started.wait(timeout=HANG_SECONDS)
     thread = service._running[created.id].thread
 
     service.delete_session(created.id)
@@ -354,13 +378,15 @@ def test_deleting_a_task_while_it_prepares_removes_it_and_its_workspace(
     # The worktree preparation made after the delete was released again.
     assert git_output(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
 
+    assert not (service.workspaces.snapshots_root / created.id).exists()
+
 
 def test_runtime_settings_wait_for_the_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = repository(tmp_path)
     service = service_with(tmp_path, FakeEngine())
     started, release = hold_preparation(monkeypatch, service)
     created = create(service, repo)
-    assert started.wait(timeout=3)
+    assert started.wait(timeout=HANG_SECONDS)
 
     for operation in (service.extension_inventory, service.platform_status):
         with pytest.raises(RuntimeError, match="still being prepared"):
@@ -405,10 +431,14 @@ def test_deleting_a_task_before_its_first_turn_rolls_back_its_new_branch(
         "fake",
         "fake-model",
     )
-    assert prepared.wait(timeout=3)
+    assert prepared.wait(timeout=HANG_SECONDS)
     assert "feat/aborted" in git_output(repo, "branch", "--list")
+    recovery = service.workspaces.snapshots_root / created.id
+    recovery.mkdir(parents=True, exist_ok=True)
+    (recovery / "prepared.patch").write_text("saved during preparation\n", encoding="utf-8")
     thread = service._running[created.id].thread
 
+    measure_before_discard(monkeypatch, service)
     service.delete_session(created.id)
     handoff.set()
     thread.join(timeout=5)
@@ -418,6 +448,116 @@ def test_deleting_a_task_before_its_first_turn_rolls_back_its_new_branch(
     assert "feat/aborted" not in git_output(repo, "branch", "--list")
     assert git_output(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
 
+    assert not recovery.exists()
+    assert_usage_refreshes_after_cleanup(service)
+
 
 def git_output(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+@pytest.mark.parametrize("delete_task, setup_fails", [(True, False), (True, True), (False, True)])
+def test_preparation_rollback_keeps_recovery_only_for_tasks_that_still_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delete_task: bool, setup_fails: bool,
+) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="App", folders=[ProjectFolder(id="app", name="App", path=str(repo))],
+        default_engine_id="fake", default_model="fake-model", environment=ProjectEnvironment(port_names=[]),
+    ))
+    started, resume = threading.Event(), threading.Event()
+
+    def setup(session, project, cancelled):
+        (Path(session.workspace_path) / "setup-output.txt").write_text("setup generated this\n")
+        started.set()
+        assert resume.wait(5)
+        if setup_fails:
+            raise WorkspaceError("Setup failed")
+
+    monkeypatch.setattr(service.session_factory, "_run_setup", setup)
+    created = service.create_session(
+        SessionCreateRequest(project_id=project.id, prompt="Go", workspace_mode=WorkspaceMode.worktree),
+        CREDS, "fake", "fake-model",
+    )
+    assert started.wait(timeout=HANG_SECONDS)
+    snapshots = []
+    snapshot_changes = service.workspaces._snapshot_changes
+
+    def track_snapshot(*args, **kwargs):
+        snapshots.append(args)
+        return snapshot_changes(*args, **kwargs)
+
+    monkeypatch.setattr(service.workspaces, "_snapshot_changes", track_snapshot)
+    thread = service._running[created.id].thread
+    try:
+        if delete_task:
+            measure_before_discard(monkeypatch, service)
+            service.delete_session(created.id)
+    finally:
+        resume.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    recovery = service.workspaces.snapshots_root / created.id
+    if delete_task:
+        assert service.list_sessions(True).items == []
+        assert not recovery.exists()
+        assert_usage_refreshes_after_cleanup(service)
+        assert snapshots == []
+        assert not (service.workspaces.worktrees_root / created.id).exists()
+    else:
+        assert service.get_session(created.id).status == SessionStatus.failed
+        assert "setup generated this" in (recovery / "app" / "cleanup.patch").read_text()
+    assert not (repo / "setup-output.txt").exists()
+
+
+@pytest.mark.parametrize("failure_step", ["create_branch", "allocate"])
+def test_partial_project_rollback_skips_snapshots_after_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_step: str,
+) -> None:
+    repo = repository(tmp_path)
+    service = service_with(tmp_path, FakeEngine())
+    project = service.projects.create(ProjectCreateRequest(
+        name="App", folders=[ProjectFolder(id="app", name="App", path=str(repo))],
+        default_engine_id="fake", default_model="fake-model",
+    ))
+    started, resume = threading.Event(), threading.Event()
+
+    def fail(*args):
+        started.set()
+        assert resume.wait(5)
+        raise WorkspaceError("Preparation failed")
+
+    target = service.workspaces if failure_step == "create_branch" else service.project_workspaces.ports
+    monkeypatch.setattr(target, failure_step, fail)
+    created = service.create_session(
+        SessionCreateRequest(project_id=project.id, prompt="Go", workspace_mode=WorkspaceMode.worktree),
+        CREDS, "fake", "fake-model",
+    )
+    assert started.wait(timeout=HANG_SECONDS)
+    thread = service._running[created.id].thread
+    snapshot = Mock(wraps=service.workspaces._snapshot_changes)
+    monkeypatch.setattr(service.workspaces, "_snapshot_changes", snapshot)
+    try:
+        workspace = service.workspaces.worktrees_root / created.id / "app"
+        (workspace / "generated.txt").write_text("generated during preparation\n")
+        service.delete_session(created.id)
+    finally:
+        resume.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert not workspace.exists()
+    snapshot.assert_not_called()
+
+
+def measure_before_discard(monkeypatch: pytest.MonkeyPatch, service: CodingService) -> None:
+    discard = service.workspaces.discard_recovery
+
+    def measure_then_discard(session_id: str) -> None:
+        recovery = service.workspaces.snapshots_root / session_id
+        recovery.mkdir(parents=True, exist_ok=True)
+        (recovery / "earlier.patch").write_bytes(b"x" * 8192)
+        assert service.workspace_usage.measure().removed_task_bytes > 0
+        discard(session_id)
+
+    monkeypatch.setattr(service.workspaces, "discard_recovery", measure_then_discard)

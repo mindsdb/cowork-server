@@ -36,16 +36,8 @@ sharedStorage:
 # THIS CHART. The first and third fail loudly. The second does not fail at all
 # until users notice.
 #
-#   1. Whatever deploys the release can create the kind. dev, staging and prod
-#      deploy with `helm upgrade` in-cluster as
-#      `system:serviceaccount:infrastructure:<env>-gha-runner`, which holds
-#      `create networkpolicies` only in the namespaces its deploy role lists;
-#      dev, staging and prod are among them. PR environments deploy through
-#      Argo CD, whose PR-environment project allows the kind. Where the
-#      deployer lacks it, the release fails and `--atomic` rolls the whole
-#      deploy back.
-#        kubectl --context <ctx> -n <ns> auth can-i create networkpolicies \
-#          --as=system:serviceaccount:infrastructure:<env>-gha-runner
+#   1. Whatever deploys the release can create the kind. Every environment
+#      deploys through Argo CD, whose projects allow it.
 #   2. That cluster's ingress controller actually matches the selectors below,
 #      and its namespace carries the label they select on. This one fails
 #      SILENTLY: the release succeeds, both replicas stay Ready because the
@@ -155,6 +147,22 @@ deployment:
   # in its own values file once auth, the inference gateway and the pod's anton
   # there serve those connections. tests/test_chart_values.py pins which are on.
   customApiTurnsEnabled: "false"
+  # Gives a member's org-mode turns the switched-on tools of the custom MCP
+  # servers they added, and opens the web routes that add them
+  # (COWORK_TURN_CUSTOM_MCP_ENABLED). Off in the base, so a PR environment stays
+  # off; an environment turns it on in its own file, last of the three custom
+  # MCP switches, after auth's and the gateway's.
+  customMcpTurnsEnabled: "false"
+  # Starts the turn's web search at the same time as Jev's decision
+  # (COWORK_TURN_SPECULATIVE_SEARCH_ENABLED), so every short message reaches the
+  # search provider before Jev says whether it needs the web. On in the base, so
+  # dev and PR environments measure it; staging and prod set "false" until the
+  # owner signs off on that privacy and billing trade. Off in the code.
+  speculativeSearchEnabled: "true"
+  # The realtime WebSocket: COWORK_WS_ENABLED and the /api/v1/ws Ingress
+  # (templates/ingress-websocket.yaml). On in the base because a PR
+  # environment renders values.yaml alone.
+  websocketEnabled: "true"
 
   # The draft-preview host name and the one page allowed to frame a draft. The
   # draft Ingress and the COWORK_DRAFT_* variables below are templated from
@@ -167,8 +175,7 @@ deployment:
   webOrigin: ""
 
   image:
-    # The build-push-ecr action derives the ECR repo name from the GitHub repo
-    # slug, so this must track the GitHub repo name (cowork-server).
+    # The module-name the build-image step in build-deploy.yml pushes to.
     repository: 168681354662.dkr.ecr.us-east-1.amazonaws.com/mindsdb-cowork-server
     # No command or args here: the image's CMD (Dockerfile) owns the uvicorn
     # command, one worker per pod, scaled with replicas. That includes
@@ -194,7 +201,8 @@ deployment:
   #           the stop of the artifact backfills' one task (the location,
   #           held-root and sort-time backfills; 2 s,
   #           LOCATION_BACKFILL_SHUTDOWN_SECONDS in cowork/server.py) and
-  #           scratchpad closes (5 s).
+  #           scratchpad closes (5 s, and alongside them the doc publish
+  #           worker's stop (3 s)).
   #   up to 8 s  last, only while a turn's artifact diff or record is still
   #           running, as during a file store stall: the wait for those
   #           (TURN_END_RECORD_DRAIN_SECONDS, cowork/db/units.py).
@@ -307,6 +315,9 @@ deployment:
       nginx.ingress.kubernetes.io/proxy-connect-timeout: "1200"
       nginx.ingress.kubernetes.io/proxy-read-timeout: "1200"
       nginx.ingress.kubernetes.io/proxy-send-timeout: "1200"
+      # The server's largest body cap, UPLOAD_MAX_BYTES in
+      # cowork/api/body_limits.py, which the server applies per route; the two
+      # change together (README.md, "Request size limits").
       nginx.ingress.kubernetes.io/proxy-body-size: 500m
       nginx.ingress.kubernetes.io/enable-cors: "true"
       nginx.ingress.kubernetes.io/cors-allow-credentials: "true"
@@ -491,7 +502,7 @@ deployment:
     # flag is written here and read there.
     - name: COWORK_STREAM_BACKEND
       value: "redis"
-    
+
     - name: COWORK_TURN_AUTH_INTERNAL_BASE_URL
       value: "http://auth:80"
 
@@ -527,6 +538,12 @@ deployment:
       value: '{{ $.Values.connectorDraftsEnabled }}'
     - name: COWORK_TURN_CUSTOM_API_ENABLED
       value: '{{ $.Values.customApiTurnsEnabled }}'
+    - name: COWORK_TURN_CUSTOM_MCP_ENABLED
+      value: '{{ $.Values.customMcpTurnsEnabled }}'
+    - name: COWORK_TURN_SPECULATIVE_SEARCH_ENABLED
+      value: '{{ $.Values.speculativeSearchEnabled }}'
+    - name: COWORK_WS_ENABLED
+      value: '{{ $.Values.websocketEnabled }}'
     - name: COWORK_TURN_DATASOURCE_PRODUCER_KEY_ID
       valueFrom:
         secretKeyRef:

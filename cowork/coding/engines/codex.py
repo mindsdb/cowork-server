@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,17 +18,20 @@ from typing import Any
 import httpx
 import psutil
 
+from cowork.common.settings import runtime_credential
+from cowork.coding import windows_setup
 from cowork.coding.contracts import (
     CodingEvent,
     EngineCapabilities,
     EngineCommand,
     EventType,
     ExtensionInventory,
+    PermissionMode,
     RuntimePlatformStatus,
     TerminalShellPreference,
 )
 from cowork.coding.control_errors import ModelDiscoveryAuthenticationError, ModelDiscoveryUnavailableError
-from cowork.coding.engines import codex_config, codex_events
+from cowork.coding.engines import codex_config, codex_events, turn_files
 from cowork.coding.engines.base import (
     ApprovalHandler,
     EngineCredentials,
@@ -39,6 +43,7 @@ from cowork.coding.engines.base import (
 )
 from cowork.coding.engines.codex_extensions import add_extension_response
 from cowork.coding.engines.codex_models import model_catalog
+from cowork.coding.site_gateway import SiteGateway, terminal_environment
 from cowork.coding.processes import (
     TERMINAL_ENV_MARKER,
     executable_name,
@@ -171,8 +176,8 @@ class CodexEngine:
         for row in payload.get("data", []) if isinstance(payload, dict) else []:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
-            # Image models share the listing too and cannot run a coding task.
-            if row.get("kind") in ("decision", "image") or row.get("embedding") is True:
+            # Image models share the listing too and cannot run a coding task, nor can a router.
+            if row.get("kind") in ("decision", "image", "router") or row.get("embedding") is True:
                 continue
             # Discovery describes what the MindsHub Responses API can run, not
             # what the current wallet can start right now. Keep disabled rows
@@ -183,6 +188,8 @@ class CodexEngine:
 
 
 class CodexEngineSession:
+    _gateway: SiteGateway | None = None
+
     def __init__(
         self,
         *,
@@ -202,35 +209,57 @@ class CodexEngineSession:
         if code_sandbox_on():
             raise RuntimeError(NO_CODE_MODE_DETAIL)
 
-        from openai_codex.client import CodexClient, CodexConfig
+        from openai_codex.client import CodexConfig
+
+        from cowork.coding.engines.codex_client import PatchFilesCodexClient
 
         if not credentials.minds_api_key:
-            raise RuntimeError("MindsHub is not connected. Sign in or configure a MindsHub API key first.")
+            raise RuntimeError(runtime_credential.missing_minds_key_message())
         # Thread IDs stored in CodingSession are only resumable from the Codex
         # home that owns their rollout files. Keep that home under Cowork's
         # persistent data root instead of inheriting the launching shell's
         # CODEX_HOME (or the user's unrelated Codex Desktop state).
-        codex_home = codex_config.persistent_home(cowork_root)
-        codex_home.mkdir(parents=True, exist_ok=True)
+        if config.windows_local:
+            from cowork.coding.windows_local import local_home
+            cowork_root = local_home(cowork_root)
+        codex_home = codex_config.prepare_home(cowork_root=cowork_root)
         self._config_path = codex_home / "config.toml"
         self._config_path.touch(exist_ok=True)
+        self._windows_local = config.windows_local
+        self._full_access = config.permission_mode == PermissionMode.full_access
         endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)
-        launch = codex_config.prepare_launch(config, workspace, endpoint)
+        self._resources = contextlib.ExitStack()
+        gateway = SiteGateway(approval_handler) if codex_config.uses_site_gateway(config) else None
+        self._gateway = gateway
+        if gateway is not None:
+            self._resources.callback(gateway.close)
+        try:
+            launch = codex_config.prepare_launch(config, workspace, endpoint, site_gateway=gateway is not None)
+        except Exception:
+            self._resources.close()
+            raise
         client_config = CodexConfig(
             cwd=str(workspace),
-            # Codex talks only to Cowork's loopback inference proxy. Keep the
-            # real credential in the server process, outside agent commands.
-            env=codex_config.client_environment(
-                codex_home,
-                config.environment,
-                config.inference_api_key or codex_config.LOCAL_PROXY_TOKEN,
-            ),
+            # Codex talks only to Cowork's loopback inference proxy, with the
+            # session's own credential (RuntimeManager.open_locked mints it).
+            # The real credential stays in the server process, outside agent
+            # commands.
+            env={
+                **codex_config.client_environment(
+                    codex_home,
+                    config.environment,
+                    inference_api_key=config.inference_api_key,
+                ),
+                **(gateway.environment if gateway is not None else {}),
+            },
             config_overrides=launch.config_overrides,
             client_name="mindshub_cowork",
             client_title="MindsHub Cowork",
         )
-        self._client = CodexClient(config=client_config, approval_handler=approval_handler)
+        self._client = PatchFilesCodexClient(config=client_config, approval_handler=approval_handler)
         self._workspace = workspace
+        self._turn_roots = tuple(dict.fromkeys([workspace, *map(Path, config.additional_dirs)]))
+        self._file_baselines: dict[str, dict[Path, set[str] | None]] = {}
         self._terminal_workspace = codex_config.terminal_workspace(
             cowork_root,
             config.session_id,
@@ -246,7 +275,7 @@ class CodexEngineSession:
         self._approval_policy = launch.approval_policy
         self._approvals_reviewer = launch.approvals_reviewer
         self._sandbox_policy = launch.sandbox_policy
-        self._secrets = tuple(value for value in (credentials.minds_api_key,) if value)
+        self._secrets = tuple(value for value in (credentials.minds_api_key, config.inference_api_key) if value)
         # The MCP servers Codex runs for this thread; they live under the
         # app-server next to the turn's commands and must outlive the turn.
         self._mcp_servers = tuple((server.command, tuple(server.args)) for server in (config.mcp_servers or ()))
@@ -259,11 +288,10 @@ class CodexEngineSession:
         # a turn-completion reap recognises terminal tabs by it.
         self._terminal_commands: set[tuple[str, ...]] = set()
         self._goal_states: dict[str, Any] = {}
-        self._catalog_resources = contextlib.ExitStack()
         try:
-            catalog_path = self._catalog_resources.enter_context(model_catalog(
+            catalog_path = self._resources.enter_context(model_catalog(
                 endpoint,
-                config.inference_api_key or codex_config.LOCAL_PROXY_TOKEN,
+                config.inference_api_key,
                 client_config.client_version,
                 config.model,
             ))
@@ -271,15 +299,16 @@ class CodexEngineSession:
                 client_config.config_overrides += (
                     f"model_catalog_json={codex_config.toml_string(str(catalog_path))}",
                 )
-            elif self._approvals_reviewer == "auto_review":
-                # The catalog is what points the reviewer at a model MindsHub
-                # serves. Without it every review would fail and deny, so ask
-                # the person instead.
-                logger.warning("No Codex model catalog for %s; approvals go to the person, not the reviewer", config.model)
-                self._approvals_reviewer = "user"
-            thread_params = {**launch.thread_params, "approvalsReviewer": self._approvals_reviewer}
+            compact_limit = codex_config.auto_compact_token_limit(has_catalog=bool(catalog_path))
+            if compact_limit:
+                client_config.config_overrides += (f"model_auto_compact_token_limit={compact_limit}",)
+            thread_params = launch.thread_params
             self._client.start()
             self._client.initialize()
+            if config.windows_local:
+                from cowork.coding.windows_local import ready
+                if not ready(self._client):
+                    raise RuntimeError("The Windows sandbox is not ready. Set up Local again.")
             self._register_skill_roots()
             if existing_session_id:
                 response = self._client.thread_resume(existing_session_id, thread_params)
@@ -289,7 +318,7 @@ class CodexEngineSession:
             try:
                 self._client.close()
             finally:
-                self._catalog_resources.close()
+                self._resources.close()
             raise
         self._session_id = response.thread.id
         self._notification_thread = threading.Thread(
@@ -312,6 +341,9 @@ class CodexEngineSession:
         prompt: str,
         attachments: tuple[EngineInputReference, ...] = (),
     ) -> str:
+        self._require_windows_sandbox()
+        before = {root: turn_files.untracked(root) for root in self._turn_roots}
+        self._start_gateway_turn()
         response = self._client.turn_start(
             self._session_id,
             codex_config.turn_input(prompt, attachments),
@@ -323,7 +355,7 @@ class CodexEngineSession:
                 "personality": self._personality,
                 "approvalPolicy": self._approval_policy,
                 "approvalsReviewer": self._approvals_reviewer,
-                "sandboxPolicy": self._sandbox_policy,
+                **self._sandbox_params(self._sandbox_policy),
                 "summary": "concise",
                 "collaborationMode": {
                     "mode": "plan" if self._task_mode == "plan" else "default",
@@ -335,14 +367,46 @@ class CodexEngineSession:
                 },
             },
         )
+        self._file_baselines[response.turn.id] = before
         return response.turn.id
 
+    def _windows_sandbox_home(self) -> Path | None:
+        """The Codex home whose sandbox this session's commands run in, on Windows."""
+        if sys.platform != "win32" or self._full_access:
+            return None
+        if not self._windows_local:
+            # Setting the sandbox up from Task settings records it here. Without it the agent's
+            # commands don't use this sandbox.
+            try:
+                config = tomllib.loads(self._config_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if (config.get("windows") or {}).get("sandbox") != "elevated":
+                return None
+        return self._config_path.parent
+
+    def _require_windows_sandbox(self, event: CodingEvent | None = None) -> None:
+        """Refuse to go on when the next command would show Windows' administrator prompt."""
+        home = self._windows_sandbox_home()
+        if home is None:
+            return
+        if event is not None:
+            windows_setup.note_output(home, str(event.data.get("aggregatedOutput") or event.text))
+        windows_setup.require(home)
+
+    def _start_gateway_turn(self) -> None:
+        if self._gateway is not None:
+            self._gateway.start_turn()
+
     def start_goal(self, objective: str) -> str:
+        self._require_windows_sandbox()
+        self._start_gateway_turn()
         state, turn_id = self._client.start_goal_operation(self._session_id, objective)
         self._goal_states[turn_id] = state
         return turn_id
 
     def resume_goal(self) -> str:
+        self._require_windows_sandbox()
         from openai_codex.generated.v2_all import ThreadGoalStatus
 
         goal = self.goal_status()
@@ -357,6 +421,7 @@ class CodexEngineSession:
         state = self._client.reserve_goal_operation(self._session_id)
         activated = False
         try:
+            self._start_gateway_turn()
             state.activate_turn_routing()
             self._client.thread_goal_set(self._session_id, status=ThreadGoalStatus.active)
             activated = True
@@ -390,6 +455,8 @@ class CodexEngineSession:
         return self.goal_status()
 
     def start_review(self) -> str:
+        self._require_windows_sandbox()
+        self._start_gateway_turn()
         from openai_codex.generated.v2_all import ReviewStartResponse
 
         response = self._client.request(
@@ -405,6 +472,14 @@ class CodexEngineSession:
         return response.turn.id
 
     def events(self, turn_id: str) -> Iterator[CodingEvent]:
+        for event in self._turn_events(turn_id):
+            yield event
+            # After a declined prompt the agent just tries the next command, which asks again. Ending the turn here
+            # closes the runtime.
+            if event.type == EventType.command and event.phase in ("completed", "failed"):
+                self._require_windows_sandbox(event)
+
+    def _turn_events(self, turn_id: str) -> Iterator[CodingEvent]:
         goal_state = self._goal_states.get(turn_id)
         if goal_state is not None:
             try:
@@ -413,9 +488,14 @@ class CodexEngineSession:
                 self._finish_cancel_watchdog(turn_id)
                 self._reap_turn_commands()
             return
+        before = self._file_baselines.pop(turn_id, {})
         try:
             while True:
                 notification = self._client.next_turn_notification(turn_id)
+                if notification.method == "turn/completed" and before:
+                    extra = turn_files.new_files_event(before, turn_id)
+                    if extra is not None:
+                        yield codex_events.redact_event(extra, self._secrets)
                 event = codex_events.map_codex_notification(notification.method, notification.payload)
                 if event is not None:
                     event = codex_events.redact_event(event, self._secrets)
@@ -581,6 +661,8 @@ class CodexEngineSession:
         watch.acknowledged.set()
 
     def compact(self) -> None:
+        # This can run hooks the person has trusted, and their connections go through the gateway.
+        self._start_gateway_turn()
         self._client.thread_compact(self._session_id)
 
     def goal_status(self) -> dict[str, Any] | None:
@@ -622,8 +704,8 @@ class CodexEngineSession:
         return inventory
 
     def fork(self, workspace: str, additional_dirs: tuple[str, ...] = ()) -> str:
-        sandbox_policy = dict(self._sandbox_policy)
-        if sandbox_policy.get("type") == "workspaceWrite":
+        sandbox_policy = self._sandbox_policy and dict(self._sandbox_policy)
+        if sandbox_policy and sandbox_policy.get("type") == "workspaceWrite":
             sandbox_policy["writableRoots"] = [workspace, *additional_dirs]
         response = self._client.thread_fork(
             self._session_id,
@@ -632,10 +714,16 @@ class CodexEngineSession:
                 "model": self._model,
                 "approvalPolicy": self._approval_policy,
                 "approvalsReviewer": self._approvals_reviewer,
-                "sandboxPolicy": sandbox_policy,
+                **self._sandbox_params(sandbox_policy),
             },
         )
         return response.thread.id
+
+    @staticmethod
+    def _sandbox_params(policy: dict | None) -> dict:
+        # With no policy the launch's permissions profile applies. Naming one
+        # here would replace the profile and what it denies.
+        return {"sandboxPolicy": policy} if policy is not None else {}
 
     def platform_status(self) -> RuntimePlatformStatus:
         if os.name != "nt":
@@ -774,7 +862,7 @@ class CodexEngineSession:
             try:
                 self._client.close()
             finally:
-                self._catalog_resources.close()
+                self._resources.close()
 
     def _cancel_watchdog(self, watch: _CancelWatch) -> None:
         if not self._settled(watch.acknowledged, _CANCEL_WATCHDOG_TIMEOUT_SECONDS):
@@ -826,6 +914,7 @@ class CodexEngineSession:
                     "command": command,
                     "cwd": str(self._terminal_workspace),
                     "env": {
+                        **(terminal_environment() if self._gateway is not None else {}),
                         **codex_config.interactive_shell_environment(command, self._terminal_workspace),
                         # Marks the shell (and everything started in it) as the
                         # user's, so finishing a turn never reaps a terminal tab

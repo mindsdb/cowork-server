@@ -78,10 +78,10 @@ def turns(monkeypatch):
     import cowork.handlers.responses as responses_mod
 
     started: list[str] = []
-    ending = SimpleNamespace(reason="completed", acted=True, stopped_by=None)
+    ending = SimpleNamespace(reason="completed", acted=True, stopped_by=None, handed_over=None)
 
     class CountingHandler:
-        def __init__(self, *, principal=None, interactive=True, schedule_id=None):
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
             pass
 
         async def handle(self, request):
@@ -94,7 +94,9 @@ def turns(monkeypatch):
             return stream()
 
     async def evidence(_conversation_id):
-        return scheduler._TurnEvidence(reason=ending.reason, acted=ending.acted, stopped_by=ending.stopped_by)
+        return scheduler._TurnEvidence(
+            reason=ending.reason, acted=ending.acted, stopped_by=ending.stopped_by, handed_over=ending.handed_over,
+        )
 
     monkeypatch.setattr(responses_mod, "ResponsesHandler", CountingHandler)
     monkeypatch.setattr(scheduler, "_turn_evidence", evidence)
@@ -177,6 +179,137 @@ async def test_a_turn_that_stops_at_a_limit_is_not_a_success(schedule_id, turns,
     assert (schedule.consecutive_failures, schedule.auto_paused_at) == (1, None)
 
 
+async def test_partial_refusal_counts_as_done_without_pausing(schedule_id, turns):
+    turns.ending.stopped_by = "partial_refusal"
+    # Repeat the three scheduled runs from ENG-5475, starting with a
+    # failure streak that the first delivered result should clear.
+    for index in range(3):
+        with get_open_session() as session:
+            schedule = session.get(Schedule, schedule_id)
+            schedule.next_run_at = SLOT + timedelta(seconds=5 * index)
+            if index == 0:
+                schedule.consecutive_failures = 2
+            session.add(schedule)
+            session.commit()
+        (slot,) = _poll(schedule_id)
+        await _run(slot)
+        schedule = _schedule(schedule_id)
+        assert (schedule.consecutive_failures, schedule.auto_paused_at, schedule.last_error) == (0, None, None)
+        assert ensure_utc(schedule.next_run_at) > slot.slot_at
+        assert _poll(schedule_id) == []
+
+    runs = _runs(schedule_id)
+    assert len(runs) == 3
+    assert [str(run.conversation_id) for run in runs] == turns.started
+    assert all((run.status, run.outcome, run.error) == (RunStatus.success, AttemptOutcome.partial_refusal, None)
+               for run in runs)
+
+
+async def test_declined_task_is_neither_success_nor_waiting(schedule_id, turns):
+    # The default fixture acted, but an action alone does not establish delivery.
+    turns.ending.stopped_by = "task_refused"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+    assert (run.status, run.outcome) == (RunStatus.failed, AttemptOutcome.task_refused)
+    assert "declined" in run.error
+    assert str(run.conversation_id) == turns.started[0]
+    assert _schedule(schedule_id).consecutive_failures == 1
+    assert _poll(schedule_id) == []
+
+
+async def test_run_waiting_for_an_answer_keeps_its_conversation(schedule_id, turns):
+    from cowork.models.notice import Notice
+    from sqlmodel import select
+
+    turns.ending.stopped_by = "question_unanswered"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+    assert (run.status, run.outcome) == (RunStatus.failed, AttemptOutcome.waiting_for_user)
+    assert str(run.conversation_id) == turns.started[0]
+    with get_open_session() as session:
+        notice = session.exec(select(Notice).where(Notice.source_id == str(run.id))).one()
+        assert notice.target["outcome"] == "waiting_for_user"
+        assert notice.target["conversationId"] == str(run.conversation_id)
+    assert _poll(schedule_id) == []
+    # Waiting on its owner is not the task failing: it never pauses the task.
+    assert _schedule(schedule_id).consecutive_failures == 0
+
+
+async def test_a_completed_reply_settles_the_run_it_answered(schedule_id, turns):
+    from cowork.services.schedules import settle_answered_run
+
+    turns.ending.stopped_by = "question_unanswered"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+
+    def settle(conversation_id):
+        with get_open_session() as session:
+            return settle_answered_run(ScopedSession(session, SYSTEM_SCOPE), conversation_id=conversation_id)
+
+    assert settle(uuid4()) is False
+    assert settle(run.conversation_id) is True
+    (run,) = _runs(schedule_id)
+    assert (run.status, run.outcome, run.error) == (RunStatus.success, AttemptOutcome.completed, None)
+    assert _schedule(schedule_id).last_error is None
+    assert settle(run.conversation_id) is False
+
+
+@pytest.mark.parametrize(("reason", "settled"), [("completed", True), ("cancelled", False), ("error", False)])
+async def test_only_a_reply_that_completes_settles_the_run(schedule_id, turns, monkeypatch, reason, settled):
+    from cowork.services.push import hooks
+
+    turns.ending.stopped_by = "question_unanswered"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (run,) = _runs(schedule_id)
+
+    async def terminal_reason(_handle):
+        return reason
+
+    monkeypatch.setattr(hooks, "_terminal_reason", terminal_reason)
+    await scheduler._settle_answered_run(SimpleNamespace(conversation_id=str(run.conversation_id)))
+    (run,) = _runs(schedule_id)
+    assert (run.outcome == AttemptOutcome.completed) is settled
+
+
+def test_a_scheduled_turn_never_settles_a_run(monkeypatch):
+    spawned = []
+    monkeypatch.setattr("cowork.services.push.dispatch.spawn", lambda coro: (spawned.append(coro), coro.close()))
+    lifecycle = SimpleNamespace(interactive=False, discarded=False, shutting_down=False)
+    scheduler.turn_ended(SimpleNamespace(lifecycle=lifecycle, conversation_id=str(uuid4())))
+    assert spawned == []
+    lifecycle.interactive = True
+    scheduler.turn_ended(SimpleNamespace(lifecycle=lifecycle, conversation_id=str(uuid4())))
+    assert len(spawned) == 1
+
+
+async def test_a_reply_to_an_older_run_leaves_a_newer_error(schedule_id, turns):
+    from cowork.services.schedules import settle_answered_run
+
+    turns.ending.stopped_by = "question_unanswered"
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    (waiting,) = _runs(schedule_id)
+    turns.ending.stopped_by = "round_cap"
+    with get_open_session() as session:
+        schedule = session.get(Schedule, schedule_id)
+        schedule.next_run_at = SLOT + timedelta(seconds=30)
+        session.add(schedule)
+        session.commit()
+    (slot,) = _poll(schedule_id)
+    await _run(slot)
+    newer_error = _schedule(schedule_id).last_error
+    assert "Max Steps" in newer_error
+
+    with get_open_session() as session:
+        assert settle_answered_run(ScopedSession(session, SYSTEM_SCOPE), conversation_id=waiting.conversation_id)
+    assert _runs(schedule_id)[0].outcome == AttemptOutcome.completed
+    assert _schedule(schedule_id).last_error == newer_error
+
+
 async def test_a_task_that_keeps_stopping_at_a_limit_pauses_itself(schedule_id, turns):
     session = get_open_session()
     try:
@@ -193,6 +326,23 @@ async def test_a_task_that_keeps_stopping_at_a_limit_pauses_itself(schedule_id, 
     schedule = _schedule(schedule_id)
     assert schedule.consecutive_failures == 3
     assert schedule.auto_paused_at is not None
+
+
+async def test_a_turn_that_handed_its_browser_over_is_not_a_success(schedule_id, turns):
+    # ENG-4340: a disconnected Gmail sent the agent to Google's sign-in page.
+    turns.ending.handed_over = "Sign in to Gmail to read the newest email."
+    (first,) = _poll(schedule_id)
+    await _run(first)
+
+    (run,) = _runs(schedule_id)
+    assert (run.status, run.outcome) == (RunStatus.failed, AttemptOutcome.failed_during_execution)
+    assert "Sign in to Gmail to read the newest email." in run.error
+    schedule = _schedule(schedule_id)
+    assert schedule.last_error == run.error
+    # A task that needs a sign-in every time fails every time: it counts
+    # toward auto-pause.
+    assert ensure_utc(schedule.next_run_at) > SLOT
+    assert schedule.consecutive_failures == 1
 
 
 async def test_a_hand_back_that_is_not_a_limit_stays_completed(schedule_id, turns):
@@ -405,7 +555,7 @@ def test_a_run_place_is_given_back_when_its_run_ends():
 def _client() -> httpx.AsyncClient:
     from cowork.server import create_app
 
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver")
 
 
 async def _run_now(schedule_id: UUID) -> httpx.Response:
@@ -541,6 +691,15 @@ async def test_run_now_gives_its_place_back_when_the_run_ends(schedule_id, turns
     assert shown["outcome"] == "completed"
 
 
+async def test_a_run_lists_the_slot_it_was_for(schedule_id, turns):
+    # The run list sets it beside the start time, so a late run shows.
+    await scheduler.execute_schedule(schedule_id, slot_at=SLOT)
+
+    async with _client() as client:
+        (shown,) = (await client.get(f"/api/v1/schedules/{schedule_id}/runs")).json()["runs"]
+    assert datetime.fromisoformat(shown["slotAt"]) == SLOT
+
+
 # --- What counts as the agent acting ----------------------------------------
 
 
@@ -591,6 +750,201 @@ def test_a_turn_says_why_it_stopped_early_in_its_final_response(tmp_path, monkey
     monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
     assert asyncio.run(scheduler._turn_stopped_by("c1")) == stopped_by
     assert asyncio.run(scheduler._turn_evidence("c1")).stopped_by == stopped_by
+
+
+def _tool_frames(call_id: str, name: str, call: dict | str) -> list[str]:
+    """A tool call's frames as the stream formatter writes them: its name, its
+    input, then its result."""
+    import json
+
+    content = call if isinstance(call, str) else json.dumps(call)
+    return [
+        _sse("response.in_progress", {"thought_role": "thought.progress", "content": name, "tool_use_id": call_id}),
+        _sse("response.in_progress", {"thought_role": "thought.progress", "content": content, "tool_use_id": call_id}),
+        _sse("response.in_progress", {"thought_role": "thought.scratchpad_result", "content": "ok", "tool_use_id": call_id}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("frames", "handed_over"),
+    [
+        (_tool_frames("t1", "browser", {"action": "open", "url": "https://mail.google.com"}), None),
+        (
+            _tool_frames("t1", "browser", {"action": "open", "url": "https://mail.google.com"})
+            + _tool_frames("t2", "browser", {"action": "hand_to_user", "reason": "Sign in  to\nGmail."}),
+            "Sign in to Gmail.",
+        ),
+        (_tool_frames("t1", "browser", {"action": "hand_to_user"}), "This step needs you."),
+        # Another tool's input that names the action is not a hand-over.
+        (_tool_frames("t1", "scratchpad", {"action": "hand_to_user"}), None),
+        (_tool_frames("t1", "browser", "not json"), None),
+    ],
+)
+def test_a_turn_says_when_it_handed_its_browser_over(tmp_path, monkeypatch, frames, handed_over):
+    buffer = FileStreamBuffer(tmp_path / "turn.jsonl")
+
+    async def fill():
+        await buffer.append("sse", {"sse": _sse("response.created")})
+        for frame in frames:
+            await buffer.append("sse", {"sse": frame})
+        await buffer.append("sse", {"sse": _sse("response.completed", {"response": {"status": "completed"}})})
+        await buffer.close("completed")
+
+    asyncio.run(fill())
+    monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
+    assert asyncio.run(scheduler._turn_handed_over("c1")) == handed_over
+    assert asyncio.run(scheduler._turn_evidence("c1")).handed_over == handed_over
+
+
+def test_a_hand_over_outranks_a_finished_turn_but_not_a_failure():
+    handed = scheduler._classify(scheduler._TurnEvidence(reason="completed", acted=True, handed_over="Sign in."))
+    assert handed.outcome == AttemptOutcome.failed_during_execution
+    failed = scheduler._classify(scheduler._TurnEvidence(reason="error", acted=True, handed_over="Sign in."))
+    assert failed.outcome == AttemptOutcome.failed_during_execution
+
+
+def _card(question_id, answer=None, summary=None):
+    asked = {"question_id": question_id, "prompt": "**Approve this change?**"}
+    if summary is not None:
+        asked["summary"] = summary
+    frames = [_sse("response.ask_user", asked)]
+    if answer is not None:
+        status, values = answer
+        frames.append(_sse("response.ask_user_answered", {"question_id": question_id, "status": status, "values": values}))
+    return frames
+
+
+@pytest.mark.parametrize(
+    ("frames", "refused"),
+    [
+        ([], ()),
+        (_card("write:a", ("answered", ["approve"])), ()),
+        (_card("write:a", ("timeout", [])), ("",)),
+        (_card("write:a", ("answered", ["cancel"])), ("",)),
+        # Asked, and the turn ended before anyone answered.
+        (_card("write:held:p1:abc"), ("",)),
+        # One approved card doesn't cover another that wasn't.
+        (_card("write:a", ("answered", ["approve"]), "delete `a.txt`")
+         + _card("write:b", ("timeout", []), "delete `b.txt`"), ("delete `b.txt`",)),
+        # A browser step or a plain question isn't write approval.
+        (_card("browser:approve:s1:p1", ("timeout", [])), ()),
+        (_card("q1", ("timeout", [])), ()),
+    ],
+)
+def test_a_turn_says_when_a_write_went_unapproved(tmp_path, monkeypatch, frames, refused):
+    buffer = FileStreamBuffer(tmp_path / "turn.jsonl")
+
+    async def fill():
+        await buffer.append("sse", {"sse": _sse("response.created")})
+        for frame in frames:
+            await buffer.append("sse", {"sse": frame})
+        await buffer.append("sse", {"sse": _sse("response.completed", {"response": {"status": "completed"}})})
+        await buffer.close("completed")
+
+    asyncio.run(fill())
+    monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
+    assert asyncio.run(scheduler._turn_refused_writes("c1")) == refused
+    assert asyncio.run(scheduler._turn_evidence("c1")).refused_writes == refused
+
+
+def test_a_refused_write_stops_a_finished_turn_short_and_outranks_a_limit():
+    end = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("",), stopped_by="round_cap",
+    ))
+    assert end.outcome == AttemptOutcome.writes_refused
+    assert end.error == scheduler._WRITES_REFUSED_ERROR, "a card that names no change keeps the general text"
+    failed = scheduler._classify(scheduler._TurnEvidence(reason="error", acted=True, refused_writes=("",)))
+    assert failed.outcome == AttemptOutcome.failed_during_execution
+
+
+def test_a_refused_write_error_names_the_change_its_card_named():
+    end = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `report.pdf`",),
+    ))
+    assert end.error.startswith(
+        "Run stopped short: it needed approval to delete `report.pdf`, and nobody approved it while the run "
+        "waited, so it wasn't made."
+    )
+    both = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `a.txt`", "send the held POST request to x.io"),
+    ))
+    assert "to delete `a.txt`; send the held POST request to x.io," in both.error
+    assert "so they weren't made." in both.error
+    long = scheduler._classify(scheduler._TurnEvidence(
+        reason="completed", acted=True, refused_writes=("delete `" + "x" * 2000 + "`",),
+    ))
+    assert len(long.error) < 700 and "…" in long.error
+
+
+@pytest.mark.parametrize("continued", [False, True])
+async def test_an_excluded_connector_is_a_blocked_outcome_when_the_run_stops(tmp_path, monkeypatch, continued):
+    from cowork.harnesses.anton_harness.schedule_connector_reporting import REPORT_BLOCKED_CONNECTOR
+
+    buffer = FileStreamBuffer(tmp_path / "turn.jsonl")
+    report = _sse("response.in_progress", {
+        "tool_use_id": "report", "tool_name": REPORT_BLOCKED_CONNECTOR,
+        "content": '{"blocked_connector": "Gmail"}',
+    })
+    await buffer.append("sse", {"sse": report})
+    if continued:
+        await buffer.append("sse", {"sse": _sse("response.in_progress", {
+            "tool_use_id": "alternate", "tool_name": "some_other_tool", "content": "Done",
+        })})
+    await buffer.close("completed")
+    monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
+
+    end = scheduler._classify(await scheduler._run_evidence("c1", _leaving_out_work_mail()))
+    if continued:
+        assert end.outcome == AttemptOutcome.completed
+    else:
+        assert end.outcome == AttemptOutcome.connector_blocked
+        assert "Gmail" in end.error
+
+
+_WORK_MAIL = {"engine": "gmail", "name": "Work mail"}
+
+
+def _leaving_out_work_mail() -> scheduler._ScheduledTurn:
+    return scheduler._ScheduledTurn(
+        principal=None, title="t", prompt="p", model=None, project_id=None, disabled_connections=[_WORK_MAIL],
+    )
+
+
+@pytest.mark.parametrize(
+    ("frames", "blocked"),
+    [
+        # anton streams the report call's name and input, and no result.
+        (_tool_frames("t1", "report_blocked_connector", _WORK_MAIL)[:2], "Gmail"),
+        (_tool_frames("t1", "report_blocked_connector", _WORK_MAIL), "Gmail"),
+        # The tool refuses a connection the task does not leave out.
+        (_tool_frames("t1", "report_blocked_connector", {"engine": "gmail", "name": "Personal"}), None),
+        (_tool_frames("t1", "report_blocked_connector", "not json"), None),
+        # The run went on with another tool after reporting.
+        (
+            _tool_frames("t1", "report_blocked_connector", _WORK_MAIL)
+            + _tool_frames("t2", "scratchpad", {"action": "exec"}),
+            None,
+        ),
+        (
+            _tool_frames("t1", "scratchpad", {"action": "exec"})
+            + _tool_frames("t2", "report_blocked_connector", _WORK_MAIL),
+            "Gmail",
+        ),
+    ],
+)
+async def test_a_run_that_reports_a_left_out_connection_is_read_from_the_calls_own_frames(
+    tmp_path, monkeypatch, frames, blocked,
+):
+    buffer = FileStreamBuffer(tmp_path / "turn.jsonl")
+    for frame in frames:
+        await buffer.append("sse", {"sse": frame})
+    await buffer.close("completed")
+    monkeypatch.setattr(scheduler, "registry", SimpleNamespace(get=lambda _cid: SimpleNamespace(buffer=buffer)))
+
+    evidence = await scheduler._run_evidence("c1", _leaving_out_work_mail())
+    assert evidence.blocked_connector == blocked
+    expected = AttemptOutcome.connector_blocked if blocked else AttemptOutcome.completed
+    assert scheduler._classify(evidence).outcome == expected
 
 
 def test_a_turn_with_no_buffer_counts_as_having_acted(monkeypatch):

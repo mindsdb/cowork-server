@@ -6,7 +6,8 @@ from anton.core.datasources.data_vault import is_secret_key
 
 from cowork.db.scoped import TenantScope
 from cowork.schemas.connectors import ConnectionDetailResponse, ConnectionSummaryResponse
-from cowork.services.connectors import app_held
+from cowork.services.connectors import app_held, slack_rest
+from cowork.services.connectors.custom_mcp import is_custom_mcp
 from cowork.services.connectors.identity import (
     VAULT_KEEP_SENTINEL as _SENTINEL,
     connection_display_name,
@@ -20,8 +21,8 @@ from cowork.services.connectors.vault_lock import discard_lock, lock_for
 class ConnectionsService:
     """Reads/writes the persisted connector vault (saved credentials).
 
-    Org mode keys the vault per org (``<vault_dir>/<org_id>``), the same as
-    ``SkillService``; local mode uses the shared root unchanged. ``scope``
+    Org mode keys the vault per member (own_vault_root); local mode uses the
+    shared root unchanged. ``scope``
     must be supplied by the caller (a request's ``TenantScope``, not
     recovered from anywhere else). The module-level ``service`` singleton
     below is LOCAL-MODE ONLY and must never be used to serve an org request.
@@ -102,7 +103,17 @@ class ConnectionsService:
             record = self._read_record(vault, engine, name)
             fields = (record or {}).get("fields") if record else {}
             fields = fields or {}
+            if is_custom_mcp(engine):
+                fields = self._held_custom_fields(name)
             user_label = str(fields.get("_user_label", "")).strip() or str(fields.get("_label", "")).strip() or None
+            method = fields.get("_method")
+            access_mode = None
+            # A custom MCP connection runs the tools the user picked, so no
+            # access mode describes it.
+            if method == app_held.MCP_METHOD and not is_custom_mcp(engine):
+                access_mode = app_held.effective_access_mode(own_vault_root(self.scope), engine, name, fields)
+            elif slack_rest.is_slack_rest(engine, fields):
+                access_mode = slack_rest.ACCESS_MODE
             result.append(ConnectionSummaryResponse(
                 engine=engine,
                 name=name,
@@ -116,8 +127,20 @@ class ConnectionsService:
                 custom=bool(spec.get("custom")),
                 managed=not self._can_change_in(vault, engine, name),
                 shared=self._is_shared_in(vault, engine, name),
+                method=method,
+                access_mode=access_mode,
             ))
         return result
+
+    def _held_custom_fields(self, name: str) -> dict[str, str]:
+        """A custom MCP connection's fields as the list and detail show them:
+        its method and the label held in memory, nothing from the vault file,
+        which agent code can write."""
+        fields = {"_method": "mcp"}
+        label = app_held.held_custom(own_vault_root(self.scope), name).get("label")
+        if label:
+            fields["_label"] = label
+        return fields
 
     def mcp_access_token(self, engine: str, name: str) -> str | None:
         """The stored access token of an MCP-method connection, for a server-side
@@ -135,9 +158,12 @@ class ConnectionsService:
         if record is None:
             return None
 
-        fields: dict = app_held.overlay(
-            own_vault_root(self.scope), engine, name, dict(record.get("fields") or {}), keys=("access_mode",)
-        )
+        if is_custom_mcp(engine):
+            fields: dict = self._held_custom_fields(name)
+        else:
+            fields = app_held.overlay(
+                own_vault_root(self.scope), engine, name, dict(record.get("fields") or {}), keys=("access_mode",)
+            )
         # Mask secrets. Prefer the record's explicit secure_keys; fall back to the
         # name heuristic so records saved before secure_keys was persisted don't
         # leak their secret values through this endpoint.
@@ -190,7 +216,10 @@ class ConnectionsService:
         record = self._read_record(self._vault(), engine, name)
         if record is None:
             return None
-        return dict(record.get("fields") or {})
+        # An MCP connection's token may be held in memory only, not in the file.
+        return app_held.overlay(
+            own_vault_root(self.scope), engine, name, dict(record.get("fields") or {}), keys=("access_token",)
+        )
 
     def patch_token(self, engine: str, name: str, updates: dict) -> bool:
         """Merge ``updates`` into an existing vault entry's fields.

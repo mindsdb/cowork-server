@@ -1,0 +1,7 @@
+{
+  "note": "The extensions every upload refuses (_ALWAYS_REFUSED in cowork/services/upload_types.py). The desktop and web app keeps an identical copy in mindsdb/cowork (src/renderer/cowork/__fixtures__/upload_refused_extensions.json, checked against REFUSED_EXTENSIONS in src/renderer/cowork/lib/uploadFileTypes.js) to refuse the same files before sending them; change both together.",
+  "extensions": [
+    "7z", "apk", "bz2", "com", "deb", "dll", "dmg", "dylib", "exe", "gz", "iso", "jar", "msi",
+    "pkg", "rar", "rpm", "scr", "so", "svg", "svgz", "tar", "tgz", "xz", "zip"
+  ]
+}

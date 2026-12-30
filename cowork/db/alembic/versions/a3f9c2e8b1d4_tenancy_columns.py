@@ -4,7 +4,9 @@ Additive only, all nullable, no backfill: desktop rows keep NULL (local mode
 never filters by org); cloud databases start empty and every cloud write is
 stamped by the scoped session layer. Deterministic on purpose — Alembic
 tracks applied revisions, so an unexpectedly different schema should fail
-loudly here rather than be tolerated.
+loudly here rather than be tolerated. The one exception is the upgrade of a
+database first built from the models (cowork/db/model_built_store.py), which
+already has the columns and indexes: there each is added only where missing.
 
 Revision ID: a3f9c2e8b1d4
 Revises: f7d2b9e4a1c6
@@ -15,6 +17,8 @@ from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
+
+from cowork.db.model_built_store import to_add
 
 
 # revision identifiers, used by Alembic.
@@ -66,12 +70,23 @@ _INDEXES: list[tuple[str, str, list[str]]] = [
 ]
 
 
+def _columns(table: str) -> set[str]:
+    return {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}
+
+
+def _indexes(table: str) -> set[str]:
+    return {index["name"] for index in sa.inspect(op.get_bind()).get_indexes(table)}
+
+
 def upgrade() -> None:
     """Upgrade schema."""
+    # A database first built from the models already has them (to_add).
     for table, column, type_ in _COLUMNS:
-        op.add_column(table, sa.Column(column, type_, nullable=True))
+        if to_add(present=column in _columns(table)):
+            op.add_column(table, sa.Column(column, type_, nullable=True))
     for name, table, columns in _INDEXES:
-        op.create_index(name, table, columns)
+        if to_add(present=name in _indexes(table)):
+            op.create_index(name, table, columns)
 
 
 def downgrade() -> None:

@@ -20,6 +20,8 @@ from cowork.handlers.probe import ProbeHandler
 from cowork.services.connectors.probe import CredentialProbe, ProbeOutcome
 from cowork.services.connectors.submissions import store
 
+pytestmark = pytest.mark.usefixtures("self_hosted_probe")
+
 _STEP_ONE = {"form_id": "fm_aaaaaaaaaa", "engine": "linkedin", "title": "LinkedIn", "fields": []}
 
 
@@ -234,7 +236,7 @@ async def test_the_probe_is_told_which_fields_are_already_saved(vault, probes):
     assert saved_fields == ["client_id", "client_secret"]
     prompt = CredentialProbe(
         engine="linkedin", credentials={}, llm_client=None, workspace=None, saved_fields=saved_fields,
-    )._build_prompt("/tmp/probe.env", ["DS_CLIENT_ID", "DS_CLIENT_SECRET", "DS_ACCESS_TOKEN"])
+    )._build_prompt(["DS_CLIENT_ID", "DS_CLIENT_SECRET", "DS_ACCESS_TOKEN"])
     assert "ALREADY SAVED ON THIS CONNECTION" in prompt
     assert "`client_id`, `client_secret`" in prompt
 

@@ -1,0 +1,169 @@
+"""Where Cowork keeps its own state, and which of it a Code Mode task may not read.
+
+A task's sandbox reads the whole disk, like Codex's own. Cowork's data homes
+and Electron profiles hold the master key, the database, refresh tokens and
+OAuth client secrets, so they are taken out of that read access. A task's
+workspace often sits inside a data home, and so do its skills and Codex's
+shell snapshots. Only those task paths are excepted inside a private home.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Iterable
+from itertools import batched
+from pathlib import Path
+
+from cowork.common.paths import cowork_home
+
+# Every build kind's data home (cowork's channels.ts), and the folder the
+# installer stages server credentials in for one account.
+_DATA_HOMES = (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable", ".cowork-provision")
+# Electron's user data for every build kind. prod's is frozen to `anton`.
+_ELECTRON_PROFILES = (
+    "anton", "cowork", "MindsHub Cowork", "MindsHub Cowork (Dev)",
+    "MindsHub Cowork (Preview)", "MindsHub Cowork (Staging)",
+)
+# Where a pkg installed with nobody signed in stages server credentials for every account.
+_SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
+
+
+def private_roots() -> list[Path]:
+    """Every folder that holds Cowork's private state, present or not.
+
+    The sandbox denies a path that does not exist yet, so a home or profile
+    another build creates while a task runs is denied from the start. Homes a
+    developer made by hand are found by prefix.
+    """
+    user = Path.home()
+    support = user / "Library" / "Application Support"
+    # ~/.anton/.env holds the CLI's provider keys.
+    roots = [cowork_home(), user / ".anton", _SYSTEM_PROVISION]
+    roots += [user / name for name in _DATA_HOMES]
+    roots += [support / name for name in _ELECTRON_PROFILES]
+    roots += sorted(user.glob(".cowork*"))
+    roots += sorted(support.glob("MindsHub Cowork*")) if support.is_dir() else []
+    return list(dict.fromkeys(_real(root) for root in roots))
+
+
+def private_filesystem(roots: Iterable[Path], granted: Iterable[Path], protected: Iterable[Path]) -> dict[str, str]:
+    """Keep private trees read-only at traversal points and deny every ungranted child.
+
+    Codex denies metadata as well as contents. Tools need metadata for
+    ancestors of their workspace, so denying an ancestor itself breaks Git and uv.
+    Compile exceptions from trusted task paths, independently of what exists on disk.
+    """
+    grants = set(granted)
+    if any(path != _real(path) for path in grants):
+        raise ValueError("A private task directory no longer points to its recorded location")
+    private = {_real(path) for path in protected}
+    roots = sorted({_real(path) for path in roots})
+    for path in (*roots, *private, *grants):
+        # Codex parses these characters as patterns even in absolute path keys.
+        if any(char in str(path) for char in '*?[]"\\'):
+            raise ValueError("Codex cannot safely represent this private storage path")
+    rules = {}
+    for root in roots:
+        if any(root.is_relative_to(store) for store in private):
+            continue
+        children: dict[Path, set[str]] = {}
+        for grant in grants:
+            if root not in grant.parents:
+                continue
+            for child in (grant, *grant.parents):
+                if child == root:
+                    break
+                children.setdefault(child.parent, set()).add(child.name)
+        if not children:
+            rules.update(_deny_tree(root))
+            continue
+        rules[str(root)] = "read"
+        for folder, names in children.items():
+            rules.update(deny_other_children(folder, names))
+    for path in private:
+        rules.update(_deny_tree(path))
+    return rules
+
+
+def _deny_tree(path: Path) -> dict[str, str]:
+    """Deny a path and everything under it, even to a command approved for more access.
+
+    An approved request can name a file under a denied folder, and Codex lets
+    the more specific path win. Codex 0.154 enforces glob denies for both reads and writes.
+    """
+    return {str(path): "none", str(path / "**"): "none"}
+
+
+def deny_other_children(folder: Path, names: set[str]) -> dict[str, str]:
+    patterns = _other_child_patterns(names)
+    if len(names) > 2 and all(re.fullmatch(r"[0-9a-f]{24}", name) for name in names):
+        patterns = _cache_patterns(patterns)
+    return {str(folder / pattern): "none" for pattern in patterns}
+
+
+def _cache_patterns(patterns: Iterable[str]) -> Iterable[str]:
+    """Keep large repository caches within macOS's command argument limit.
+
+    Codex 0.154 emits ancestor rules for every glob. Batch the many hash
+    prefix mismatches, leaving the recursive suffix outside the alternatives.
+    Keep exact names and length checks separate.
+    """
+    mismatches = []
+    for pattern in patterns:
+        if pattern.endswith("]**"):
+            mismatches.append(pattern[:-2])
+        else:
+            yield pattern
+    for group in batched(sorted(mismatches), 12):
+        prefix = "{" + ",".join(group) + "}" if len(group) > 1 else group[0]
+        yield prefix + "**"
+
+
+def _class_chars(chars: set[str]) -> str:
+    # A leading hyphen is literal in the Seatbelt regex character class.
+    return ("-" if "-" in chars else "") + "".join(sorted(chars - {"-"}))
+
+
+def _other_child_patterns(names: set[str]) -> Iterable[str]:
+    """Compile 'all children except these names' to Codex's macOS deny globs.
+
+    A sibling name is either a proper prefix of an allowed name or differs
+    at some character. The trailing double star also covers its descendants.
+    At a complete allowed name the separator must remain traversable.
+    """
+    if any(not all(char.isprintable() and char not in '*?[]!"^\\' for char in name) for name in names):
+        raise ValueError("Codex cannot safely represent this private workspace path")
+    prefixes: dict[str, set[str]] = {}
+    for name in sorted(names):
+        for index, char in enumerate(name):
+            prefixes.setdefault(name[:index], set()).add(char)
+        prefixes.setdefault(name, set())
+    lengths = {len(name) for name in names}
+    for length in range(1, max(lengths)):
+        shorter = [
+            prefix for prefix in prefixes
+            if len(prefix) == length and prefix not in names and prefix not in {".", ".."}
+        ]
+        if length in lengths or len(shorter) < 2:
+            yield from shorter
+        else:
+            # No grant has this length, so one pattern can cover all its prefixes.
+            pattern = ""
+            for column in zip(*shorter):
+                chars = set(column)
+                if len(chars) == 1:
+                    pattern += column[0]
+                else:
+                    pattern += f"[{_class_chars(chars)}]"
+            yield pattern
+    for prefix, next_chars in prefixes.items():
+        if not next_chars:
+            yield prefix + "?**"
+        else:
+            excluded = _class_chars(next_chars) + ("/" if prefix in names else "")
+            yield f"{prefix}[!{excluded}]**"
+
+
+def _real(path: Path) -> Path:
+    return Path(os.path.realpath(path.expanduser()))

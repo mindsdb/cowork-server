@@ -7,6 +7,25 @@ audience_fields:
   - allowed_team_ids
   - allowed_user_ids
   - allowed_emails
+# Who a role is given to, and the roles each kind gives (ENG-5283).
+principals:
+  ORG_PRINCIPAL: org
+  USER_PRINCIPAL_PREFIX: 'user:'
+  TEAM_PRINCIPAL_PREFIX: 'team:'
+  EMAIL_PRINCIPAL_PREFIX: 'email:'
+roles:
+  - viewer
+  - commenter
+  - editor
+  - owner
+share_roles:
+  artifact: [viewer, commenter]
+  project: [viewer, editor]
+  skill: [viewer, editor]
+default_share_role:
+  artifact: commenter
+  project: editor
+  skill: viewer
 codes:
   SHARE_ORG_REQUIRED_CODE: share_org_required
   INVALID_ID_CODE: invalid_id

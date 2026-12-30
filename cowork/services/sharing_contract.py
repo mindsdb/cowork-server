@@ -19,7 +19,9 @@ REPORT_ID_PATTERN under the same names.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Mapping
 from enum import StrEnum
+from typing import NamedTuple
 
 
 class AudienceField(StrEnum):
@@ -150,3 +152,205 @@ MAX_EMAILS_QUERY_CHARS = MAX_EMAILS_PER_REQUEST * (MAX_EMAIL_CHARS + 4)
 # The most members MindsHub's directory read returns; past it, it answers
 # ``truncated``. Mirrors MindsHub's bound; this server passes the flag on.
 MAX_DIRECTORY_ROWS = 500
+
+
+# ── Roles (ENG-5283) ──────────────────────────────────────────────────────
+#
+# What each person, team or the whole organization may do with what is
+# shared with them. The one vocabulary of roles: every module that stores,
+# checks or answers a role imports it from here. MindsHub's artifact rule
+# keeps an artifact's roles under the same principal keys and role names
+# (``principal_roles``); the app and mindshub_inference hold them under the
+# same names.
+
+
+class ShareRole(StrEnum):
+    """A role, narrowest first. ``owner`` is never stored: it is the
+    resource's owner, computed."""
+
+    VIEWER = "viewer"
+    COMMENTER = "commenter"
+    EDITOR = "editor"
+    OWNER = "owner"
+
+
+class SharedKind(StrEnum):
+    """What is shared: each kind offers its own roles."""
+
+    ARTIFACT = "artifact"
+    PROJECT = "project"
+    SKILL = "skill"
+
+
+# How much each role allows: a role allows what every lower one does.
+ROLE_RANK = {ShareRole.VIEWER: 0, ShareRole.COMMENTER: 1, ShareRole.EDITOR: 2, ShareRole.OWNER: 3}
+# The roles a share of each kind may give.
+SHARE_ROLES: dict[SharedKind, tuple[ShareRole, ...]] = {
+    SharedKind.ARTIFACT: (ShareRole.VIEWER, ShareRole.COMMENTER),
+    SharedKind.PROJECT: (ShareRole.VIEWER, ShareRole.EDITOR),
+    SharedKind.SKILL: (ShareRole.VIEWER, ShareRole.EDITOR),
+}
+# The role someone a share newly adds gets when the save names none.
+DEFAULT_SHARE_ROLE: dict[SharedKind, ShareRole] = {
+    SharedKind.ARTIFACT: ShareRole.COMMENTER,
+    SharedKind.PROJECT: ShareRole.EDITOR,
+    SharedKind.SKILL: ShareRole.VIEWER,
+}
+
+# Who a role is given to, as a principal key: a person by user id, a team by
+# id, a person outside the organization by lowercased address, or everyone in
+# the organization.
+ORG_PRINCIPAL = "org"
+USER_PRINCIPAL_PREFIX = "user:"
+TEAM_PRINCIPAL_PREFIX = "team:"
+EMAIL_PRINCIPAL_PREFIX = "email:"
+
+
+def user_principal(user_id: str) -> str:
+    return f"{USER_PRINCIPAL_PREFIX}{user_id.strip().lower()}"
+
+
+def team_principal(team_id: str) -> str:
+    return f"{TEAM_PRINCIPAL_PREFIX}{team_id.strip().lower()}"
+
+
+def email_principal(address: str) -> str:
+    return f"{EMAIL_PRINCIPAL_PREFIX}{address.strip().lower()}"
+
+
+def role_or_viewer(value: object) -> ShareRole:
+    """``value`` as a role, or ``viewer`` for anything that isn't one
+    (missing, unknown, or ``owner``, which is never given): fails closed."""
+    try:
+        role = ShareRole(value)
+    except ValueError:
+        return ShareRole.VIEWER
+    return ShareRole.VIEWER if role is ShareRole.OWNER else role
+
+
+def best_role(roles: Iterable[ShareRole | None]) -> ShareRole | None:
+    """The widest of ``roles``; None when there is none."""
+    found = [role for role in roles if role is not None]
+    return max(found, key=ROLE_RANK.__getitem__) if found else None
+
+
+def allows(role: ShareRole | None, needed: ShareRole) -> bool:
+    """Whether ``role`` allows what ``needed`` does."""
+    return role is not None and ROLE_RANK[role] >= ROLE_RANK[needed]
+
+
+def audience_principals(
+    *,
+    org_allowed: bool,
+    team_ids: Iterable[str] = (),
+    user_ids: Iterable[str] = (),
+    emails: Iterable[str] = (),
+) -> list[str]:
+    """The principal keys of an audience, in a stable order."""
+    keys = [ORG_PRINCIPAL] if org_allowed else []
+    keys += [team_principal(t) for t in team_ids]
+    keys += [user_principal(u) for u in user_ids]
+    keys += [email_principal(e) for e in emails]
+    return list(dict.fromkeys(keys))
+
+
+def _role_key(key: object) -> str:
+    """A sent principal key in its stored form: stripped and lowercased
+    (addresses and ids alike are stored lowercase)."""
+    return str(key).strip().lower()
+
+
+def checked_roles(
+    kind: SharedKind,
+    sent: Mapping[str, str] | None,
+    *,
+    principals: Iterable[str],
+    kept: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """The role of every principal of an audience (``principals``) after a
+    save: those ``sent`` names, the kind's default for the rest. A ValueError
+    for a key that names no principal of the audience (``org`` included,
+    without ``org_allowed``) and for a role the kind doesn't give.
+
+    ``sent`` None leaves the roles as they were: each principal keeps its
+    ``kept`` role, failing closed to ``viewer`` for one that isn't a role of
+    the kind, and one the save adds gets the default."""
+    allowed = SHARE_ROLES[kind]
+    default = DEFAULT_SHARE_ROLE[kind]
+    members = list(dict.fromkeys(principals))
+    if sent is None:
+        kept = {_role_key(k): v for k, v in (kept or {}).items()}
+        result: dict[str, str] = {}
+        for key in members:
+            if key not in kept:
+                result[key] = default.value
+                continue
+            role = role_or_viewer(kept[key])
+            result[key] = (role if role in allowed else ShareRole.VIEWER).value
+        return result
+    given: dict[str, str] = {}
+    strangers: list[str] = []
+    wrong: list[str] = []
+    for raw_key, raw_role in sent.items():
+        key = _role_key(raw_key)
+        if key not in members:
+            strangers.append(str(raw_key))
+            continue
+        if not isinstance(raw_role, str) or raw_role not in {role.value for role in allowed}:
+            wrong.append(f"{raw_key}: {raw_role!r}")
+            continue
+        given[key] = raw_role
+    if strangers:
+        raise ValueError(f"roles names someone this {kind} isn't shared with: {', '.join(strangers)}.")
+    if wrong:
+        offered = ", ".join(role.value for role in allowed)
+        raise ValueError(f"A {kind}'s roles are {offered}: {'; '.join(wrong)}.")
+    return {key: given.get(key, default.value) for key in members}
+
+
+class SplitRoles(NamedTuple):
+    """Roles as a project's or a skill's row stores them."""
+
+    org_role: str
+    team_roles: dict[str, str]
+    user_roles: dict[str, str]
+
+
+def split_roles(roles: Mapping[str, str], *, kind: SharedKind) -> SplitRoles:
+    """``roles`` by principal key, as three columns. Without an ``org`` key
+    the org role is the kind's default, which applies only once the row is
+    shared with everyone."""
+    teams = {k[len(TEAM_PRINCIPAL_PREFIX):]: v for k, v in roles.items() if k.startswith(TEAM_PRINCIPAL_PREFIX)}
+    users = {k[len(USER_PRINCIPAL_PREFIX):]: v for k, v in roles.items() if k.startswith(USER_PRINCIPAL_PREFIX)}
+    return SplitRoles(
+        org_role=roles.get(ORG_PRINCIPAL, DEFAULT_SHARE_ROLE[kind].value),
+        team_roles=teams,
+        user_roles=users,
+    )
+
+
+def joined_roles(
+    *,
+    org_allowed: bool,
+    team_ids: Iterable[str],
+    user_ids: Iterable[str],
+    org_role: str | None,
+    team_roles: Mapping[str, str] | None,
+    user_roles: Mapping[str, str] | None,
+    kind: SharedKind,
+) -> dict[str, str]:
+    """A row's three role columns as roles by principal key, for the
+    principals its audience names only. A principal the columns give no role,
+    or one the kind doesn't give, reads as ``viewer``: fails closed."""
+    allowed = SHARE_ROLES[kind]
+
+    def role(value: object) -> str:
+        found = role_or_viewer(value)
+        return (found if found in allowed else ShareRole.VIEWER).value
+
+    team_roles = team_roles or {}
+    user_roles = user_roles or {}
+    roles = {ORG_PRINCIPAL: role(org_role)} if org_allowed else {}
+    roles.update({team_principal(t): role(team_roles.get(t)) for t in team_ids})
+    roles.update({user_principal(u): role(user_roles.get(u)) for u in user_ids})
+    return roles

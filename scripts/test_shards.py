@@ -1,4 +1,4 @@
-"""Run four complete broad-suite partitions and verify their combined evidence."""
+"""Run complete broad-suite partitions balanced by recorded time and verify their combined evidence."""
 
 from __future__ import annotations
 
@@ -9,12 +9,16 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
+import statistics
 import subprocess
 import sys
+from typing import Annotated, Literal
 
 from coverage import Coverage, CoverageData
 from coverage.exceptions import CoverageException
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from scripts.blocking_guard_evidence import GuardEvidence, read_evidence, sidecar
 from scripts.pytest_inventory import source_identity
@@ -22,14 +26,37 @@ from scripts.test_inventory import Report, read_report, validate, validate_junit
 
 _COLLECTION = "test-inventory-broad-collection"
 _SHARD = "test-inventory-broad-shard-"
-_SHARD_COUNT = 4
+_SHARD_ARTIFACT = re.compile(r"test-inventory-broad-shard-(0|[1-9][0-9]*)-([1-9][0-9]*)-([1-9][0-9]*)")
+_PLAN = Path("scripts/test_shard_plan.json")
 _VARIABLE_CI_FIELDS = {"GITHUB_JOB", "GITHUB_RUN_ATTEMPT"}
+_HOST_RUNTIME_FIELDS = {"release", "logical_cpus"}
+_HOST_IMAGE_FIELDS = {"ImageOS", "ImageVersion"}
 
 
 def _require(condition: bool, message: str) -> None:
     """Reject invalid evidence without copying its contents into diagnostics."""
     if not condition:
         raise ValueError(message)
+
+
+class ShardPlan(BaseModel):
+    """The number of CI shards and each test module's recorded seconds from earlier shard runs."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+    schema_version: Literal[1]
+    shards: int = Field(ge=1)
+    seconds: dict[str, Annotated[float, Field(ge=0)]]
+
+
+def read_plan() -> ShardPlan:
+    """Read the checkout's committed shard plan; a missing or malformed plan stops the run."""
+    path = Path.cwd() / _PLAN
+    _require(path.is_file() and not path.is_symlink(), "Missing shard plan")
+    try:
+        return ShardPlan.model_validate_json(path.read_bytes())
+    except ValidationError as error:
+        raise ValueError("Invalid shard plan") from error
 
 
 def _context() -> tuple[str, int]:
@@ -92,7 +119,13 @@ def _module_path(name: str) -> str:
 
 
 def partition(collection: Report, modules: Iterable[str] = ()) -> list[list[str]]:
-    """Assign every collected module once using descending case counts and stable ties."""
+    """Assign every collected module once, slowest first by recorded seconds, with stable ties.
+
+    A module the plan has no time for weighs its case count times the median recorded
+    seconds per case, so a new module lands as if it ran at the suite's typical pace.
+    Without any recorded time that rate is one second, which balances by case count.
+    Shards with equal time take the next module in order of fewest cases.
+    """
     validate(collection)
     selection = collection.invocation.selection
     _require(collection.mode == "collection" and collection.cohort == "broad" and
@@ -109,14 +142,57 @@ def partition(collection: Report, modules: Iterable[str] = ()) -> list[list[str]
         counts.setdefault(_module_path(skipped.nodeid), 0)
     for module in modules:
         counts.setdefault(_module_path(module), 0)
-    groups: list[list[str]] = [[] for _ in range(_SHARD_COUNT)]
-    totals = [0] * _SHARD_COUNT
-    for module in sorted(counts, key=lambda name: (-counts[name], name)):
-        index = min(range(_SHARD_COUNT), key=lambda candidate: (totals[candidate], candidate))
+    plan = read_plan()
+    rates = [plan.seconds[name] / counts[name] for name in counts if counts[name] and name in plan.seconds]
+    rate = statistics.median(rates) if rates else 1.0
+    weights = {name: plan.seconds.get(name, counts[name] * rate) for name in counts}
+    groups: list[list[str]] = [[] for _ in range(plan.shards)]
+    totals = [0.0] * plan.shards
+    cases = [0] * plan.shards
+    for module in sorted(counts, key=lambda name: (-weights[name], name)):
+        index = min(range(plan.shards), key=lambda candidate: (totals[candidate], cases[candidate], candidate))
         groups[index].append(module)
-        totals[index] += counts[module]
-    _require(all(totals), "Every shard requires executable cases")
+        totals[index] += weights[module]
+        cases[index] += counts[module]
+    _require(all(cases), "Every shard requires executable cases")
     return [sorted(group) for group in groups]
+
+
+def record(inputs: Path) -> ShardPlan:
+    """Replace the plan's recorded seconds with each module's phase time from downloaded shard artifacts.
+
+    Each shard's newest attempt counts. A module recorded by two shards means the
+    artifacts come from different partitions, so the record refuses them.
+    """
+    newest: dict[int, tuple[int, Path]] = {}
+    runs = set()
+    for path in inputs.iterdir():
+        match = _SHARD_ARTIFACT.fullmatch(path.name)
+        if match is None:
+            continue
+        _require(path.is_dir() and not path.is_symlink(), "Invalid artifact directory")
+        index, attempt = int(match[1]), int(match[3])
+        runs.add(match[2])
+        if index not in newest or attempt > newest[index][0]:
+            newest[index] = (attempt, path)
+    _require(bool(newest), "Missing required artifact")
+    _require(len(runs) == 1, "Shard artifacts come from more than one workflow run")
+    seconds: dict[str, float] = {}
+    for index in sorted(newest):
+        report = read_report(_artifact_file(newest[index][1], "inventory.json"))
+        validate(report)
+        _require(report.mode == "execution" and report.cohort == f"broad-shard-{index}", "Wrong shard cohort/mode")
+        modules = {case.nodeid: case.module for case in report.collection.items}
+        shard: dict[str, float] = {}
+        for phase in report.phases:
+            module = modules[phase.nodeid]
+            shard[module] = shard.get(module, 0.0) + phase.duration
+        _require(not shard.keys() & seconds.keys(), "A module was recorded by two shards")
+        seconds.update(shard)
+    plan = read_plan()
+    updated = plan.model_copy(update={"seconds": {name: round(seconds[name], 2) for name in sorted(seconds)}})
+    (Path.cwd() / _PLAN).write_text(updated.model_dump_json(indent=2) + "\n")
+    return updated
 
 
 def _collection(inputs: Path) -> tuple[Path, Report, int]:
@@ -184,7 +260,7 @@ def _output(path: Path) -> Path:
 
 def run_shard(inputs: Path, output: Path, index: int) -> int:
     """Execute one complete module partition and propagate pytest's exit status."""
-    _require(index in range(_SHARD_COUNT), "Invalid shard index")
+    _require(index in range(read_plan().shards), "Invalid shard index")
     collection_path, collection, _ = _collection(inputs)
     declaration = _guard_evidence(collection_path, collection)
     groups = partition(collection, declaration.collected_files if declaration else ())
@@ -199,15 +275,32 @@ def run_shard(inputs: Path, output: Path, index: int) -> int:
     return subprocess.run(command, env=environment, check=False).returncode
 
 
+def _runner_differences(cohort: str, fields: Iterable[str]) -> None:
+    """Report host differences without printing metadata values."""
+    changed = sorted(fields)
+    if changed:
+        print(f"{cohort}: hosted runner metadata differs from collection ({', '.join(changed)})", file=sys.stderr)
+
+
+def _runner_identity(report: Report) -> dict[str, str]:
+    """Return CI fields that identify the runner platform and workflow run."""
+    return {key: value for key, value in report.environment.ci.items()
+            if key not in _VARIABLE_CI_FIELDS | _HOST_IMAGE_FIELDS}
+
+
 def _compatible(collection: Report, shard: Report) -> None:
     """Require compatible source and runtime while allowing carried producer attempts."""
     _require(shard.revision == shard.revision_end == collection.revision, "Shard source/configuration differs")
     _require(shard.reporter_digest == collection.reporter_digest, "Reporter differs")
-    _require(shard.environment.model_dump(exclude={"ci"}) == collection.environment.model_dump(exclude={"ci"}),
+    excluded = {"ci"} | _HOST_RUNTIME_FIELDS
+    _require(shard.environment.model_dump(exclude=excluded) == collection.environment.model_dump(exclude=excluded),
              "Shard runtime differs; rerun collection and its dependent jobs")
-    ci = lambda report: {k: v for k, v in report.environment.ci.items() if k not in _VARIABLE_CI_FIELDS}
-    _require(ci(collection) == ci(shard), "Runner/run metadata differs; rerun collection and its dependent jobs")
-    _require(all(os.environ.get(k) == v for k, v in ci(collection).items()), "Consumer runner/run metadata differs")
+    _require(_runner_identity(collection) == _runner_identity(shard),
+             "Runner/run metadata differs; rerun collection and its dependent jobs")
+    _runner_differences(shard.cohort, [
+        *(key for key in _HOST_RUNTIME_FIELDS if getattr(shard.environment, key) != getattr(collection.environment, key)),
+        *(key for key in _HOST_IMAGE_FIELDS if shard.environment.ci.get(key) != collection.environment.ci.get(key)),
+    ])
 
 
 def _coverage_data(path: Path) -> CoverageData:
@@ -234,7 +327,7 @@ def aggregate(inputs: Path, output: Path) -> dict[str, object]:
     declaration = _guard_evidence(collection_path, collection)
     groups = partition(collection, declaration.collected_files if declaration else ())
     reports, paths, attempts = [], [], []
-    for index in range(_SHARD_COUNT):
+    for index in range(len(groups)):
         path, report, attempt = latest_artifact(inputs, _SHARD + str(index))
         _require(report.mode == "execution" and report.cohort == f"broad-shard-{index}", "Wrong shard cohort/mode")
         _compatible(collection, report)
@@ -258,6 +351,10 @@ def aggregate(inputs: Path, output: Path) -> dict[str, object]:
         reports.append(report)
         paths.append(path)
         attempts.append(attempt)
+    _require(all(os.environ.get(k) == v for k, v in _runner_identity(collection).items()),
+             "Consumer runner/run metadata differs")
+    _runner_differences("aggregate", (key for key in _HOST_IMAGE_FIELDS
+                                      if os.environ.get(key) != collection.environment.ci.get(key)))
     _require(all(report.invocation.coverage == reports[0].invocation.coverage for report in reports),
              "Coverage configurations differ")
     items = [case for report in reports for case in report.collection.items]
@@ -300,7 +397,7 @@ def aggregate(inputs: Path, output: Path) -> dict[str, object]:
     if guard_result is not None:
         summary["blocking_guard"] = guard_result
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"Verified complete broad selection: {len(items)} cases across {_SHARD_COUNT} shards.")
+    print(f"Verified complete broad selection: {len(items)} cases across {len(groups)} shards.")
     return summary
 
 
@@ -313,11 +410,18 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--inputs", type=Path, required=True)
         command.add_argument("--output", type=Path, required=True)
         if name == "run":
-            command.add_argument("--index", type=int, choices=range(_SHARD_COUNT), required=True)
+            command.add_argument("--index", type=int, required=True)
+    record_command = commands.add_parser(
+        "record", help=f"rewrite {_PLAN}'s seconds from downloaded test-inventory-broad-shard-* artifacts")
+    record_command.add_argument("--inputs", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "run":
             return run_shard(args.inputs, args.output, args.index)
+        if args.command == "record":
+            plan = record(args.inputs)
+            print(f"Recorded {len(plan.seconds)} modules, {sum(plan.seconds.values()):.0f} seconds in all.")
+            return 0
         aggregate(args.inputs, args.output)
     except (OSError, ValueError, CoverageException) as error:
         reason = str(error) if isinstance(error, ValueError) else type(error).__name__

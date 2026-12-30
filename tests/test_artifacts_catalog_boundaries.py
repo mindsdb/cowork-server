@@ -275,7 +275,7 @@ async def test_identity_delete_passes_catalog_project_and_canonical_artifact_ids
     class ResolutionReached(Exception):
         pass
 
-    def resolve(_session, project_ref, requested_artifact_id):
+    def resolve(_session, project_ref, requested_artifact_id, *, hide_owner_only=True):
         seen["project_ref"] = project_ref
         seen["artifact_id"] = requested_artifact_id
         raise ResolutionReached

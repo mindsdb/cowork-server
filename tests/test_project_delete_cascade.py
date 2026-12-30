@@ -7,9 +7,9 @@ scheduled task.
 
 These run with `PRAGMA foreign_keys=ON`, following
 `test_schedule_runs.py::test_delete_schedule_with_runs_under_enforced_foreign_keys`
-(ENG-2356). SQLite leaves foreign keys unenforced by default and nothing turns
-them on, so without the pragma the broken ordering passes here exactly as it did
-in CI while failing in the cloud.
+(ENG-2356). SQLite leaves foreign keys unenforced on a connection that doesn't
+turn them on, so without the pragma the broken ordering would pass here while
+failing wherever they are enforced.
 """
 from __future__ import annotations
 
