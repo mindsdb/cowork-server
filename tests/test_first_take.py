@@ -14,6 +14,7 @@ from cowork.handlers.response_routing import DELEGATED_AGENTIC, RouteDecision, R
 from cowork.handlers.responses import ResponsesHandler
 from cowork.models.message import Message
 from cowork.schemas.responses import Role
+from cowork.turnqueue.producer import TurnLlm
 
 
 class _Buffer:
@@ -656,7 +657,10 @@ async def test_an_always_on_skill_starts_one_without_the_gate(monkeypatch):
     import cowork.handlers.responses as responses
 
     provider = _Provider(["Checking monthly sales."])
-    minted = {"correlation_id": "c", "llm": {"api_key": "turn-key"}}
+    minted = {
+        "correlation_id": "c",
+        "llm": TurnLlm(block={"api_key": "turn-key"}, turn_key_id=None, ttl_seconds=1200),
+    }
 
     async def router_binding():
         return None, minted

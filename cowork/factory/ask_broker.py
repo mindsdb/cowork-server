@@ -75,7 +75,9 @@ QUESTION_WITHDRAWN: EngineWithdrawal = "Agent withdrew the question"
 #: recovery ask ``cowork.factory.relaunch`` withdraws.
 RELAUNCH_WITHDRAW_REASON: EngineWithdrawal = "Agent relaunched"
 #: The reason an agent's session event gives the asks it withdraws; any other event interrupts them.
-SESSION_WITHDRAWALS: dict[str, EngineWithdrawal] = {"session.launching": RELAUNCH_WITHDRAW_REASON, "session.ended": "Agent ended"}
+SESSION_WITHDRAWALS: dict[str, EngineWithdrawal] = {
+    "session.launching": RELAUNCH_WITHDRAW_REASON, "session.ended": "Agent ended", "stopped": "Agent stopped",
+}
 #: How long past a Codex engine ask's deadline the Factory waits for the
 #: engine's own record of the close before it asks the engine's broker.
 ENGINE_RECORD_GRACE = timedelta(minutes=2)
@@ -830,8 +832,8 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, keeps_s
     """An end or relaunch and the withdrawals it causes occupy one stream transaction.
 
     A launcher's relaunch keeps an agent's submitted sign-off (``submitted_sign_off``), and so does an event with
-    ``keeps_sign_off``: Cowork's quit, and the exit of a process that ran no agent, which is Codex's trust step
-    (``session_launches.runs_the_trust_step``) or a relaunch that never came back
+    ``keeps_sign_off``: Cowork's quit, a Stop in the cloud (``cloud_stops``), and the exit of a process that ran no
+    agent, which is Codex's trust step (``session_launches.runs_the_trust_step``) or a relaunch that never came back
     (``session_launches.never_came_back``). The agent still waits at its sign-off, so none of them withdraws it. Any
     other end keeps only a Start work draft (``pending_start_draft``).
     An open ``skill_stop`` follows the sign-off's rule.

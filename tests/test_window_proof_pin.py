@@ -530,6 +530,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/coding/project-resources/inspect", ("POST",)): (
         "learn whether any path on this computer is a folder or a Git repository"
     ),
+    ("/api/v1/coding/project-resources/branches", ("POST",)): (
+        "learn the branches of any repository on this computer, or of any remote the person's own Git sign-in or a "
+        "GitHub account they connected can read"
+    ),
     ("/api/v1/coding/project-resources/clone", ("POST",)): (
         "clone any repository into a new folder anywhere on this computer, with the person's own Git sign-in "
         "or a GitHub account they connected, including copying any local repository, or fast-forward a clean "
@@ -963,6 +967,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
         "desktop main registers its capability hashes using the loopback bearer for an existing "
         "hosted launch in this store; adding an inference hash also requires the window proof"
     ),
+    ("/api/v1/factory/sessions/{session_id}/stop", ("POST",)): (
+        "MindsHub mode only: the desktop answers it 404, and the write itself checks that the signed-in person is the "
+        "agent's author, its project's owner or an organization admin (cloud_stops._stoppable)"
+    ),
     ("/api/v1/factory/sessions/{session_id}/tokens", ("DELETE",)): (
         "desktop main revokes the session's capabilities when its process exits"
     ),
@@ -1054,6 +1062,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/settings/validate", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-providers", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-decision-model", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/settings/test-web-search", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/validate-provider", ("POST",)): CHANGES_NOTHING,
     # Skills: sharing needs a signed-in person. The rest ask for the proof.
     ("/api/v1/skills/{skill_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,

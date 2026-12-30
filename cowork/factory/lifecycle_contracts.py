@@ -102,6 +102,20 @@ class LocalBranch(BaseModel):
     compare_error: CompareError | None = None
 
 
+class MissingCheckout(BaseModel):
+    """A deleted project's repository whose checkout Cowork can't check. A confirmed Close or Drop retires the
+    branch's records and removes nothing from disk. Mirrored by ``MissingCheckout`` in cowork's
+    src/renderer/cowork/factory/inbox/workItemLifecycle.ts."""
+
+    work_item_id: str
+    repo: str
+    branch: str
+    #: Where the checkout last was, or None when no record names it.
+    path: str | None
+    #: The Factory worktree folder that stays on disk, or None when none is there.
+    folder: str | None
+
+
 class Unavailable(BaseModel):
     work_item_id: str
     reason: str
@@ -124,4 +138,5 @@ class LifecycleResult(BaseModel):
     running_agents: list[RunningAgent] = Field(default_factory=list)
     uncommitted_files: list[LocalFile] = Field(default_factory=list)
     unpushed_branches: list[LocalBranch] = Field(default_factory=list)
+    missing_checkouts: list[MissingCheckout] = Field(default_factory=list)
     unavailable: list[Unavailable] = Field(default_factory=list)

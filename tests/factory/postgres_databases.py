@@ -39,6 +39,8 @@ from tests.integration.prereq import missing_prerequisite
 FACTORY_TEST_DATABASE = "COWORK_FACTORY_TEST_DATABASE"
 APP_ROLE = "cowork_factory_app"
 TEST_ORGANIZATION = "0f0f0f0f-0000-4000-8000-000000000001"
+#: The person whose own settings a test outside org mode reads and writes.
+TEST_PERSON = "0c000000-0000-4000-8000-0000000000ff"
 
 
 def factory_tests_on_postgresql() -> bool:
@@ -72,15 +74,20 @@ def _make_app_role(connection: sa.Connection) -> None:
     )
 
 
-def set_organization(*, connection: sa.Connection, organization: str = TEST_ORGANIZATION) -> None:
-    """Let the connection's open transaction read and write ``organization``'s Factory rows."""
-    connection.exec_driver_sql("SELECT set_config('cowork.org_id', %s, true)", (organization,))
+def set_organization(
+    *, connection: sa.Connection, organization: str = TEST_ORGANIZATION, person: str = TEST_PERSON,
+) -> None:
+    """Let the connection's open transaction read and write ``organization``'s Factory rows, and ``person``'s own."""
+    connection.exec_driver_sql(
+        "SELECT set_config('cowork.org_id', %s, true), set_config('cowork.user_id', %s, true)", (organization, person),
+    )
 
 
 def use_test_organization() -> None:
-    """Work for ``TEST_ORGANIZATION`` in a child process a test starts, which the ``test_organization`` fixture doesn't
-    reach."""
+    """Work for ``TEST_ORGANIZATION`` and ``TEST_PERSON`` in a child process a test starts, which the
+    ``test_organization`` fixture doesn't reach."""
     caller.organization_id = lambda: TEST_ORGANIZATION
+    caller.person_id = lambda: TEST_PERSON
 
 
 def create_database(*, server_uri: str, template: str | None = None) -> str:

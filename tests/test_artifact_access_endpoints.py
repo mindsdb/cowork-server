@@ -1544,8 +1544,9 @@ async def test_a_save_checks_each_role_and_gives_the_rest_commenter(
 @pytest.mark.parametrize(
     ("access", "refusal"),
     [
-        # Artifacts give viewer and commenter only.
-        ({"allowed_user_ids": [BOB], "roles": {f"user:{BOB}": "editor"}}, "roles are viewer, commenter"),
+        # Only a doc gives editor, and no artifact gives owner.
+        ({"allowed_user_ids": [BOB], "roles": {f"user:{BOB}": "editor"}}, "Only a doc can have editors"),
+        ({"allowed_user_ids": [BOB], "roles": {f"user:{BOB}": "owner"}}, "roles are viewer, commenter, editor"),
         # Someone the save doesn't share with.
         ({"allowed_user_ids": [BOB], "roles": {f"user:{DAVE}": "viewer"}}, "isn't shared with"),
         ({"allowed_emails": ["a@example.com"], "roles": {"email:b@example.com": "viewer"}}, "isn't shared with"),
@@ -1561,6 +1562,20 @@ async def test_a_bad_role_is_a_400_before_anything_is_published(
         await _save({"mode": "restricted", **access})
     assert caught.value.status_code == 400 and refusal in caught.value.detail
     assert publish_calls == []
+
+
+async def test_a_doc_can_have_editors_and_the_read_says_so(
+    as_owner, publish_calls, publish_context, stored_rule, monkeypatch,
+):
+    monkeypatch.setattr("cowork.docs.store.is_doc_folder", lambda folder: folder == as_owner)
+    mindshub_sharing_answers(monkeypatch, members=(BOB,))
+    await _save({"mode": "restricted", "allowed_user_ids": [BOB], "roles": {f"user:{BOB}": "editor"}})
+    assert publish_calls[-1]["roles"] == {f"user:{BOB}": "editor"}
+
+    _planted(as_owner)
+    monkeypatch.setattr(aw, "_offers_editor", awaitable(lambda scope, source, folder: folder == as_owner))
+    out = (await aw.artifact_access("proj", ARTIFACT_ID, ORG_SCOPE)).model_dump(by_alias=True, mode="json")
+    assert out["editorOffered"] is True
 
 
 async def test_a_role_for_the_default_team_is_everyones_and_one_for_someone_who_left_goes_with_them(

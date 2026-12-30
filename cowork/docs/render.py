@@ -494,6 +494,8 @@ def _axis_format(values: list[float], unit: str | None) -> Callable[[float], str
 
 # The editor's categorical order (light), so an export matches what the person saw.
 _PALETTE = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"]
+# The editor's dark steps of the same colours. Only diagrams take them: a chart is drawn once, in light.
+_PALETTE_DARK = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"]
 
 
 def _color(i: int) -> str:
@@ -951,6 +953,7 @@ PAGE_PALETTES: dict[str, dict[str, str]] = {
         "--purple": "#553789", "--ink-4": "#9b9fa3", "--accent-glow": "rgba(31,156,176,.3)",
         "--hover": "color-mix(in srgb,var(--ink) 7%,transparent)",
         "--press": "color-mix(in srgb,var(--ink) 11%,transparent)",
+        **{f"--series-{i}": colour for i, colour in enumerate(_PALETTE, 1)},
     },
     "dark": {
         "--bg": "#0f1113", "--surface": "#16191c", "--surface-2": "#1d2125", "--line": "#2a2f34",
@@ -961,6 +964,7 @@ PAGE_PALETTES: dict[str, dict[str, str]] = {
         "--purple": "#cdb8f3", "--ink-4": "#6f777f", "--accent-glow": "rgba(34,211,238,.45)",
         "--hover": "color-mix(in srgb,var(--ink) 8%,transparent)",
         "--press": "color-mix(in srgb,var(--ink) 12%,transparent)",
+        **{f"--series-{i}": colour for i, colour in enumerate(_PALETTE_DARK, 1)},
     },
 }
 

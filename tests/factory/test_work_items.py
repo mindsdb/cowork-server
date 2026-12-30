@@ -19,6 +19,7 @@ from cowork.factory.work_item_contracts import (
     new_work_item_id,
     short_work_item_id,
 )
+from cowork.factory.models import FactoryWorkItemRow
 from cowork.factory.work_items import (
     SessionAlreadyJoined,
     WorkItemAlreadyStarted,
@@ -30,7 +31,7 @@ from cowork.factory.work_items import (
     list_project_work_items,
     owned_work_item_id,
     patch_work_item,
-    read_owner_work_items,
+    read_listed_work_items,
     save_start_line,
     start_work_item,
 )
@@ -301,8 +302,8 @@ def test_event_failure_rolls_back_the_item_membership_and_prompt(store, monkeypa
             create_work_item(**scope, project_id=project, item=draft)
     item = create_work_item(**scope, project_id=project, item=draft)
     with read_transaction(db_uri=scope["db_uri"]) as session:
-        assert [listed.model_dump() for listed in read_owner_work_items(
-            session=session, owner_user_id="primary", with_repositories=True, with_dropped=True,
+        assert [listed.model_dump() for listed in read_listed_work_items(
+            session=session, belongs=FactoryWorkItemRow.owner_user_id == "primary", with_repositories=True, with_dropped=True,
         )] == [item.model_dump()]
     args = {**scope, "work_item_id": item.id}
     with monkeypatch.context() as m:
