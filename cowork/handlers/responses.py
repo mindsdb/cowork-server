@@ -27,6 +27,7 @@ from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSetti
 from cowork.common.settings.user_settings import (
     Provider,
     UserSettings,
+    WebSearchProvider,
     get_user_settings,
     inference_api_key_str,
     provider_api_key,
@@ -241,6 +242,18 @@ def _with_web_results(blocks: list[dict], web: fast_search.WebHandoff | None) ->
     """The agent's input with the turn's search results ahead of what the
     person typed, as a turn context block: never saved with the question."""
     return blocks if web is None else [web.block(), *blocks]
+
+
+def _own_search_target(settings) -> fast_search.SearchTarget | None:
+    """The organization's own search provider (``web_search_provider`` exa
+    or brave, with its key) as the server's search target; None otherwise.
+    Brave has no endpoint of its own to choose."""
+    provider = settings.resolved_web_search_provider
+    key = settings.web_search_api_key
+    if provider not in (WebSearchProvider.EXA, WebSearchProvider.BRAVE) or key is None:
+        return None
+    base_url = (settings.web_search_base_url or "").strip() if provider is WebSearchProvider.EXA else ""
+    return fast_search.SearchTarget(base_url=base_url, api_key=key.get_secret_value(), kind=provider.value)
 
 
 def _web_lead_events(web: fast_search.WebHandoff | None) -> list[dict]:
@@ -2344,10 +2357,15 @@ class ResponsesHandler:
                     return None
                 base_url = minds_chat_base_url(settings.minds_url)
             target = jev_route.JevTarget.mindshub(base_url, key)
-            # The turn answers on MindsHub: its web search is MindsHub's too.
-            self._search_target = fast_search.SearchTarget(base_url=base_url, api_key=key)
+            if settings.resolved_web_search_provider is WebSearchProvider.MINDSHUB:
+                # The turn answers on MindsHub: so does its search.
+                self._search_target = fast_search.SearchTarget(base_url=base_url, api_key=key)
             # The decisions model chosen in Settings, while MindsHub lists it; else Jev.
             model = jev_route.decision_model_for(settings, queue_settings)
+        own_search = _own_search_target(settings)
+        if own_search is not None:
+            # The organization's own provider: the server searches with it.
+            self._search_target = own_search
 
         async def ask(messages: list[dict]) -> jev_route.JevRoute:
             # Only now has the turn passed the code checks: the search starts
@@ -2425,6 +2443,8 @@ class ResponsesHandler:
         ):
             return
         query = fast_search.search_query(self._search_text)
+        # The deployment's switches (ANTON_INTERNET_RESEARCH_ENABLED,
+        # ANTON_WEB_SEARCH_ENABLED); ZDR keeps Jev on MindsHub from deciding at all.
         if query is None or "web_search" not in _allowed_web_tools(Provider.MINDS_CLOUD):
             return
         target, mode = self._search_target, fast_search.mode_for(query)
@@ -2557,27 +2577,20 @@ class ResponsesHandler:
             raise
 
     def _search_offered(self) -> bool:
-        """Whether this turn's search is one Cowork offers: MindsHub's (the
-        turn answers on MindsHub) or, on an in-process turn, the organization's
-        own provider (``web_search_provider`` with its key; a cloud pod never
-        gets it, `search_provider_offered`). A turn on someone's own model keys
-        with neither shows no sources, a remote one included: it runs exactly
-        as before these existed. Read from the turn's settings snapshot; False
-        when it can't be read."""
-        from cowork.common.settings.user_settings import WebSearchProvider, search_provider_offered
-
+        """Whether this turn's search is one Cowork offers, so the agent's own
+        searches are shown: the organization's ``web_search_provider`` (unset:
+        MindsHub on MindsHub, else none) is MindsHub on a turn that answers
+        there, or its own provider with a key. With "none", or own keys and no
+        provider, nothing new is shown: the turn runs as before these existed.
+        Read from the turn's settings snapshot; False when it can't be read."""
         try:
             settings = get_user_settings(self.scope)
         except Exception:
             return False
-        if settings.resolved_planning_provider is Provider.MINDS_CLOUD:
-            return True
-        provider = getattr(settings, "web_search_provider", WebSearchProvider.NONE)
-        return (
-            search_provider_offered()
-            and provider is not WebSearchProvider.NONE
-            and getattr(settings, "web_search_api_key", None) is not None
-        )
+        provider = settings.resolved_web_search_provider
+        if provider is WebSearchProvider.MINDSHUB:
+            return settings.resolved_planning_provider is Provider.MINDS_CLOUD
+        return provider is not WebSearchProvider.NONE and settings.web_search_api_key is not None
 
     def _formatter_sources(self, web: fast_search.WebHandoff | None) -> dict:
         """The formatter's ``web_sources`` keyword for an agent turn whose

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from cowork.common.settings.user_settings import Provider
+from cowork.common.settings.user_settings import Provider, WebSearchProvider
 from cowork.handlers import direct_answer, fast_search, jev_route
 from cowork.handlers.response_routing import (
     DELEGATED_AGENTIC,
@@ -359,6 +359,7 @@ async def test_jev_asks_with_the_context_note_while_the_search_runs(monkeypatch)
     settings = SimpleNamespace(
         resolved_planning_provider=Provider.MINDS_CLOUD, jev_decisions_enabled=True,
         decision_model_api_key=None, decision_model_url="", decision_model="", minds_url="",
+        resolved_web_search_provider=WebSearchProvider.MINDSHUB, web_search_api_key=None, web_search_base_url="",
     )
     monkeypatch.setattr(responses, "inference_api_key_str", lambda *_a: "stored-key")
     ask = handler._jev_gate(None, settings)
@@ -1259,3 +1260,35 @@ async def test_the_question_saved_before_the_search_is_the_one_the_producer_reus
     assert web is not None and lifecycle.question_id is not None
     rows, _, _ = await _saved_question(conversation_id)
     assert rows == [("user", "weather", True)]
+
+
+def test_markdown_is_stripped_from_every_source_title_and_quote():
+    snippet = (
+        "## Enterprise intelligence\n\n**Salesforce** is the [#1 AI CRM](https://salesforce.com/crm), where "
+        "*humans* and `agents` drive success together … ## An agentic coworker\n- Agentforce helps\n"
+        "> quoted | table | cell |\n|---|---|\n![logo](https://x/logo.png) snake_case stays."
+    )
+    found = fast_search.WebSearch(query="q", mode="fast", search_ms=1, results=(
+        fast_search.SearchResult(title="**Salesforce** | _CRM_", url="https://www.salesforce.com/", snippet=snippet),
+    ))
+
+    source = fast_search.sources_event(found, route="direct")["sources"][0]
+
+    assert source["title"] == "Salesforce CRM"
+    assert source["quote"].startswith("Enterprise intelligence Salesforce is the #1 AI CRM, where humans and agents")
+    assert "##" not in source["quote"] and "**" not in source["quote"] and "](" not in source["quote"]
+    assert "…" in source["quote"] or source["quote"].endswith("…")
+
+
+@pytest.mark.asyncio
+async def test_agent_step_sources_are_stripped_of_markdown_too(monkeypatch):
+    from cowork.harnesses.anton_harness.web_sources import TurnSources, WebSourcesStep
+    from cowork.services import favicons
+
+    monkeypatch.setattr(favicons, "warm", lambda *a, **k: None)
+    payload = TurnSources().update_event(WebSourcesStep(sources=({
+        "url": "https://www.salesforce.com/", "title": "## Salesforce", "snippet": "**An agentic** coworker",
+        "text": "", "published_date": None,
+    },)))
+
+    assert (payload["sources"][0]["title"], payload["sources"][0]["quote"]) == ("Salesforce", "An agentic coworker")

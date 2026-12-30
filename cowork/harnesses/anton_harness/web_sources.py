@@ -126,7 +126,7 @@ class TurnSources:
         (``step_ids``). A native search inside a model call carries the
         provider's own id (``srvtoolu_…``, ``ws_…``), which no step has: it
         goes out as null, and the app attaches it to the running step."""
-        from cowork.handlers.fast_search import SearchResult, _quote, _site
+        from cowork.handlers.fast_search import SearchResult, _quote, _site, display_title
         from cowork.services import favicons
 
         sources = clean_sources(getattr(event, "sources", None))
@@ -138,14 +138,15 @@ class TurnSources:
         missing: list[str] = []
         for source in sources:
             host = (urlsplit(source["url"]).hostname or "").lower()
+            result = SearchResult(
+                title=source["title"], url=source["url"], snippet=source["snippet"], text=source["text"],
+            )
             entry = {
                 "n": self.number(source["url"]),
                 "url": source["url"],
                 "site": _site(source["url"]),
-                "title": source["title"] or _site(source["url"]),
-                "quote": _quote(SearchResult(
-                    title=source["title"], url=source["url"], snippet=source["snippet"], text=source["text"],
-                )),
+                "title": display_title(result),
+                "quote": _quote(result),
                 "published_date": source["published_date"],
             }
             icon = favicons.cached_icon(host)

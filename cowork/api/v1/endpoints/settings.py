@@ -298,7 +298,6 @@ async def _reject_router_for_code(scope: TenantScope, updates: dict[str, Any]) -
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
-_SEARCH_NOT_OFFERED = "Your own web search provider isn't available on this deployment."
 _SEARCH_URL_UNSUPPORTED = (
     "A custom web search endpoint needs a newer agent than this server runs. Leave the endpoint "
     "blank to use the provider's own."
@@ -319,15 +318,9 @@ def _web_search_url_refusal(url: str) -> str | None:
 
 
 def _reject_web_search_url_without_host(*, updates: dict[str, Any]) -> None:
-    """400 on saving the organization's own web search where this deployment
-    doesn't offer it (turns on cloud pods), and on a ``web_search_base_url``
-    that can't be used (`_web_search_url_refusal`). Clearing is always fine."""
-    from cowork.common.settings.user_settings import WEB_SEARCH_SETTINGS, search_provider_offered
-
+    """400 on saving a ``web_search_base_url`` that can't be used
+    (`_web_search_url_refusal`). Clearing it is always fine."""
     updates = updates or {}
-    setting = any(updates.get(key) not in (None, "", "***", "none") for key in WEB_SEARCH_SETTINGS)
-    if setting and not search_provider_offered():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_SEARCH_NOT_OFFERED)
     raw = updates.get("web_search_base_url")
     refusal = _web_search_url_refusal(raw) if isinstance(raw, str) else None
     if refusal is not None:
@@ -915,33 +908,74 @@ class _TestWebSearchBody(CamelRequest):
 # through the vetted egress (https, public addresses only).
 @router.post("/test-web-search", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def check_web_search_provider(body: _TestWebSearchBody, scope: ScopeDep, principal: PrincipalDep):
-    """Run one tiny search on the organization's web search provider, the one
-    in the body over the stored one, so Settings can tell whether it works.
-    200 either way: ``{"ok", "error", "ms"}``, ``error`` a short message that
-    never carries the key."""
+    """Run one tiny search where the organization's web searches run, the
+    provider in the body over the stored one, so Settings can tell whether it
+    works. 200 either way: ``{"ok", "error", "ms"}``, ``error`` a short
+    message that never carries a key. "mindshub" takes no key: it searches
+    on MindsHub with the caller's own MindsHub access; "none" has nothing to test."""
     _require_org_admin_for(["web_search_provider"], scope, principal)
-    from cowork.common.settings.user_settings import search_provider_offered
-    from cowork.services.web_search_check import WEB_SEARCH_PROVIDERS, check_web_search
+    from cowork.common.settings.user_settings import WebSearchProvider
+    from cowork.handlers import fast_search
 
-    if not search_provider_offered():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_SEARCH_NOT_OFFERED)
     stored = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
-    provider = (body.provider or "").strip() or stored.web_search_provider.value
-    if provider not in WEB_SEARCH_PROVIDERS:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose Exa or Brave to test.")
+    stored_provider = stored.resolved_web_search_provider.value
+    provider = (body.provider or "").strip() or stored_provider
+    if provider == WebSearchProvider.MINDSHUB.value:
+        return await _probe_mindshub_search(stored, scope)
+    if provider not in (WebSearchProvider.EXA.value, WebSearchProvider.BRAVE.value):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="There is no web search to test.")
     stored_url = (stored.web_search_base_url or "").strip()
     url = stored_url if body.base_url is None else body.base_url.strip()
+    if provider == WebSearchProvider.BRAVE.value:
+        url = ""
     refusal = _web_search_url_refusal(url)
     if refusal is not None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refusal)
     key = (body.api_key or "").strip()
     if not key or key == "***":
-        if url != stored_url or provider != stored.web_search_provider.value:
+        if provider != stored_provider or (provider == WebSearchProvider.EXA.value and url != stored_url):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter the API key for this search provider.")
         key = stored.web_search_api_key.get_secret_value() if stored.web_search_api_key else ""
     if not key:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter the API key for this search provider.")
-    return await check_web_search(provider=provider, base_url=url, api_key=key)
+    return await fast_search.probe(fast_search.SearchTarget(base_url=url, api_key=key, kind=provider))
+
+
+async def _probe_mindshub_search(stored, scope: TenantScope) -> dict:
+    """One MindsHub search, on a key minted for it and revoked after on the
+    web (as content safety's check does), else on the stored MindsHub key.
+    400 when this deployment has no MindsHub access to search with."""
+    import asyncio
+    from uuid import uuid4
+
+    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str
+    from cowork.handlers import fast_search
+    from cowork.services.providers import minds_chat_base_url
+
+    if scope.org_mode and scope.org_id and scope.user_id and TurnQueueSettings().is_remote:
+        from cowork.turnqueue.producer import mint_llm_block, revoke_turn_key_quietly
+
+        correlation_id = f"search-check-{uuid4()}"
+        try:
+            block = await mint_llm_block(
+                org_id=scope.org_id, user_id=scope.user_id, correlation_id=correlation_id,
+                settings=TurnQueueSettings(), workspace_id=getattr(stored, "hub_workspace_id", "") or None,
+                ttl_seconds=60,
+            )
+            return await fast_search.probe(fast_search.SearchTarget(base_url=block["base_url"], api_key=block["api_key"]))
+        finally:
+            try:
+                async with asyncio.timeout(2):
+                    await revoke_turn_key_quietly(correlation_id)
+            except Exception:
+                pass
+    key = inference_api_key_str(stored, Provider.MINDS_CLOUD)
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="MindsHub search needs this server signed in to MindsHub.",
+        )
+    return await fast_search.probe(fast_search.SearchTarget(base_url=minds_chat_base_url(stored.minds_url), api_key=key))
 
 
 class _ValidateProviderBody(CamelRequest):

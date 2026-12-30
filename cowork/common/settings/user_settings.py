@@ -33,27 +33,17 @@ from cowork.common.settings.secret_files import SecretFileSettingsSource
 
 
 class WebSearchProvider(str, Enum):
-    """The web search the agent uses when its model has none of its own
-    (anton's fallback ``web_search`` tool): off, Exa (or an Exa-compatible
-    endpoint) or Brave, on the organization's own key (ENG-6076)."""
+    """Where the turn's web search runs (ENG-6076): MindsHub's (the early
+    search beside the route decision), none (no early search: turns run as
+    before it existed, the model keeps its own web search), or the
+    organization's own Exa (or Exa-compatible endpoint) or Brave key, which
+    the server's early search uses, and anton's fallback ``web_search`` tool
+    on in-process turns."""
 
+    MINDSHUB = "mindshub"
     NONE = "none"
     EXA = "exa"
     BRAVE = "brave"
-
-
-#: The settings of the organization's own web search (`WebSearchProvider`).
-WEB_SEARCH_SETTINGS = ("web_search_provider", "web_search_base_url", "web_search_api_key")
-
-
-def search_provider_offered() -> bool:
-    """Whether this deployment offers the organization's own web search.
-    Not where turns run on cloud pods (COWORK_TURN_BACKEND=remote): a pod's
-    anton gets no search provider, so a saved one would do nothing there.
-    The settings list marks them ``available: false`` and refuses writes."""
-    from cowork.common.settings.app_settings import TurnQueueSettings
-
-    return not TurnQueueSettings().is_remote
 
 
 def search_base_url_supported() -> bool:
@@ -1102,17 +1092,18 @@ class UserSettings(Settings):
         title="Decision Model",
         description="The model name your decision endpoint expects.",
     )
-    # The organization's own web search, for turns whose model has no native
-    # web search (an OpenAI-compatible endpoint, a local model): anton's
-    # fallback `web_search` tool runs on it (`harness._apply_user_credentials`).
-    # Native search comes first, anton decides that; MindsHub turns keep
-    # MindsHub's search. "none" leaves every turn as it was.
-    web_search_provider: Annotated[WebSearchProvider, ORG, PINNED] = Field(
-        default=WebSearchProvider.NONE,
+    # Where the turn's web search runs (`WebSearchProvider`); unset reads as
+    # `resolved_web_search_provider`. The server's early search uses it, and
+    # on an in-process turn anton's fallback `web_search` tool runs on an own
+    # provider (`harness._apply_user_credentials`). "none" leaves every turn as
+    # it was before the early search existed.
+    web_search_provider: Annotated[WebSearchProvider | None, ORG, PINNED] = Field(
+        default=None,
         title="Web Search Provider",
         description=(
-            "The web search the agent uses when its model has none of its own: none, Exa "
-            "(or an Exa-compatible endpoint) or Brave, with your own key."
+            "Where web searches run: MindsHub, none (the model's own web search only), or "
+            "Exa (or an Exa-compatible endpoint) or Brave, with your own key. Unset: MindsHub "
+            "when your models run on MindsHub, else none."
         ),
     )
     web_search_base_url: Annotated[str, ORG, PINNED] = Field(
@@ -1128,6 +1119,14 @@ class UserSettings(Settings):
         title="Web Search API Key",
         description="API key for your web search provider.",
     )
+
+    @property
+    def resolved_web_search_provider(self) -> WebSearchProvider:
+        """The stored choice, else MindsHub when the planning model runs on
+        MindsHub, else none."""
+        if self.web_search_provider is not None:
+            return self.web_search_provider
+        return WebSearchProvider.MINDSHUB if self.resolved_planning_provider is Provider.MINDS_CLOUD else WebSearchProvider.NONE
     first_take_enabled: bool = Field(
         default=True,
         title="Instant first take",

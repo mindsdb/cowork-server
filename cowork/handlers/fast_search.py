@@ -125,13 +125,26 @@ class WebSearch:
     searched_at: str = field(default_factory=lambda: datetime.now(timezone.utc).replace(microsecond=0).isoformat())
 
 
+SearchKind = Literal["mindshub", "exa", "brave"]
+
+
 @dataclass(frozen=True)
 class SearchTarget:
-    """MindsHub's inference base URL (incl. /v1) and the turn's key."""
+    """Where the turn's search runs: MindsHub's ``/v1/search`` (the inference
+    base URL incl. /v1, and the turn's key), or the organization's own Exa
+    (``base_url`` an Exa-compatible endpoint, blank for Exa's own) or Brave
+    key (`WebSearchProvider`)."""
 
     base_url: str
     api_key: str = field(repr=False)
+    kind: SearchKind = "mindshub"
 
+
+_EXA_BASE_URL = "https://api.exa.ai"
+_BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
+# Exa's cached index for an ordinary question, its live one for a current one,
+# as MindsHub's /v1/search maps the two modes.
+_EXA_TYPE = {"fast": "lite", "fresh": "auto"}
 
 _missing_until: dict[str, float] = {}
 
@@ -150,54 +163,137 @@ def _clean(value, limit: int) -> str:
     return " ".join(str(value).split())[:limit] if isinstance(value, str) else ""
 
 
-def _parse(body, *, query: str, mode: SearchMode, elapsed_ms: int) -> WebSearch | None:
-    if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+def _web_url(value) -> str | None:
+    if not isinstance(value, str):
         return None
+    parts = urlsplit(value)
+    return value if parts.scheme in ("http", "https") and parts.hostname else None
+
+
+def _result(*, title, url, snippet, text, published_date) -> SearchResult:
+    return SearchResult(
+        title=_clean(title, _TITLE_CHARS) or urlsplit(url).hostname or url,
+        url=url,
+        snippet=_clean(snippet, _TEXT_CHARS),
+        text=str(text)[:_TEXT_CHARS] if isinstance(text, str) else "",
+        published_date=published_date if isinstance(published_date, str) and published_date else None,
+    )
+
+
+def _results(kind: SearchKind, body) -> list[SearchResult]:
+    """The usable results of one provider's answer, at most `_NUM_RESULTS`."""
+    if not isinstance(body, dict):
+        return []
+    items = (body.get("web") or {}).get("results") if kind == "brave" else body.get("results")
     results: list[SearchResult] = []
-    for item in body["results"][:_NUM_RESULTS]:
-        if not isinstance(item, dict):
+    for item in items if isinstance(items, list) else []:
+        if len(results) >= _NUM_RESULTS:
+            break
+        url = _web_url(item.get("url")) if isinstance(item, dict) else None
+        if url is None:
             continue
-        url = item.get("url")
-        if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname:
-            continue
-        date = item.get("published_date")
-        results.append(SearchResult(
-            title=_clean(item.get("title"), _TITLE_CHARS) or urlsplit(url).hostname or url,
-            url=url,
-            snippet=_clean(item.get("snippet"), _TEXT_CHARS),
-            text=str(item.get("text"))[:_TEXT_CHARS] if isinstance(item.get("text"), str) else "",
-            published_date=date if isinstance(date, str) and date else None,
-        ))
+        if kind == "exa":
+            highlights = item.get("highlights")
+            snippet = " ".join(h for h in highlights if isinstance(h, str)) if isinstance(highlights, list) else ""
+            results.append(_result(
+                title=item.get("title"), url=url, snippet=snippet, text=item.get("text"),
+                published_date=item.get("publishedDate"),
+            ))
+        elif kind == "brave":
+            extra = item.get("extra_snippets")
+            text = " ".join(x for x in extra if isinstance(x, str)) if isinstance(extra, list) else ""
+            results.append(_result(
+                title=item.get("title"), url=url, snippet=item.get("description"), text=text,
+                published_date=item.get("page_age"),
+            ))
+        else:
+            results.append(_result(
+                title=item.get("title"), url=url, snippet=item.get("snippet"), text=item.get("text"),
+                published_date=item.get("published_date"),
+            ))
+    return results
+
+
+def _parse(body, *, query: str, mode: SearchMode, elapsed_ms: int, kind: SearchKind = "mindshub") -> WebSearch | None:
+    results = _results(kind, body)
     if not results:
         return None
-    reported = body.get("search_ms")
+    reported = body.get("search_ms") if kind == "mindshub" else None
     search_ms = reported if isinstance(reported, int) and not isinstance(reported, bool) and reported >= 0 else elapsed_ms
     return WebSearch(query=query, mode=mode, results=tuple(results), search_ms=search_ms)
+
+
+_own_client_for: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
+
+
+def _own_client() -> httpx.AsyncClient:
+    """The client for an organization's own provider, one per event loop. On
+    the hosted server it sends through the connectors' vetted egress
+    (``egress.PublicAddressTransport``: https, public addresses only), as
+    every request to an address an organization chose does; a desktop may
+    name a search endpoint on its own machine."""
+    global _own_client_for
+    from cowork.handlers.jev_route import _hosted
+
+    loop = asyncio.get_running_loop()
+    if _own_client_for is None or _own_client_for[0] is not loop or _own_client_for[1].is_closed:
+        if _hosted():
+            from cowork.services.connectors.egress import PublicAddressTransport
+
+            client = httpx.AsyncClient(transport=PublicAddressTransport(), follow_redirects=False, trust_env=False)
+        else:
+            client = httpx.AsyncClient(follow_redirects=False)
+        _own_client_for = (loop, client)
+    return _own_client_for[1]
+
+
+async def _send(target: SearchTarget, *, query: str, mode: SearchMode, num_results: int, timeout_seconds: float):
+    """One search request to ``target``, as its provider takes it."""
+    if target.kind == "exa":
+        return await _own_client().post(
+            f"{(target.base_url or _EXA_BASE_URL).rstrip('/')}/search",
+            headers={"x-api-key": target.api_key, "Content-Type": "application/json"},
+            json={
+                "query": query, "numResults": num_results, "type": _EXA_TYPE[mode],
+                "contents": {"highlights": True, "text": {"maxCharacters": _TEXT_CHARS}},
+            },
+            timeout=timeout_seconds,
+        )
+    if target.kind == "brave":
+        return await _own_client().get(
+            _BRAVE_URL,
+            params={"q": query, "count": num_results, **({"freshness": "pd"} if mode == "fresh" else {})},
+            headers={"X-Subscription-Token": target.api_key, "Accept": "application/json"},
+            timeout=timeout_seconds,
+        )
+    # The shared per-loop client the route gate's decisions use: the
+    # connection to MindsHub is usually open already.
+    from cowork.handlers.jev_route import _http_client, _trace_headers
+
+    return await _http_client().post(
+        f"{target.base_url.rstrip('/')}/search",
+        headers={**_trace_headers(), "Authorization": f"Bearer {target.api_key}"},
+        json={"query": query, "num_results": num_results, "mode": mode, "text_chars": _TEXT_CHARS},
+        timeout=timeout_seconds,
+    )
 
 
 async def search(
     target: SearchTarget, *, query: str, mode: SearchMode, timeout_seconds: float,
 ) -> WebSearch | None:
-    """One ``/v1/search`` call: the results, or None on any failure (a
+    """One search on ``target``: the results, or None on any failure (a
     timeout, a refusal, an inference without the endpoint, no results).
     Never raises, except the caller's cancel."""
-    if _endpoint_missing(target.base_url):
+    if target.kind == "mindshub" and _endpoint_missing(target.base_url):
         return None
-    # The shared per-loop client the route gate's decisions use: the
-    # connection to MindsHub is usually open already.
-    from cowork.handlers.jev_route import _http_client, _trace_headers
-
     started = time.monotonic()
     outcome = "ok"
     try:
         async with asyncio.timeout(timeout_seconds):
-            response = await _http_client().post(
-                f"{target.base_url.rstrip('/')}/search",
-                headers={**_trace_headers(), "Authorization": f"Bearer {target.api_key}"},
-                json={"query": query, "num_results": _NUM_RESULTS, "mode": mode, "text_chars": _TEXT_CHARS},
-                timeout=timeout_seconds,
+            response = await _send(
+                target, query=query, mode=mode, num_results=_NUM_RESULTS, timeout_seconds=timeout_seconds,
             )
-        if response.status_code == 404:
+        if response.status_code == 404 and target.kind == "mindshub":
             _missing_until[target.base_url] = time.monotonic() + _MISSING_ENDPOINT_SECONDS
             outcome = "http_404"
             return None
@@ -207,7 +303,7 @@ async def search(
         if len(response.content) > _MAX_RESPONSE_BYTES:
             outcome = "too_large"
             return None
-        found = _parse(response.json(), query=query, mode=mode, elapsed_ms=_ms(started))
+        found = _parse(response.json(), query=query, mode=mode, elapsed_ms=_ms(started), kind=target.kind)
         if found is None:
             outcome = "no_results"
         return found
@@ -225,8 +321,57 @@ async def search(
             # Fields, not template values: the log formatter drops those.
             logger.info(
                 "Web search gave no results; the turn runs without them",
-                extra={"event": "fast_search_failed", "outcome": outcome, "mode": mode, "duration_ms": _ms(started)},
+                extra={
+                    "event": "fast_search_failed", "outcome": outcome, "mode": mode, "provider": target.kind,
+                    "duration_ms": _ms(started),
+                },
             )
+
+
+_PROBE_QUERY = "weather"
+_PROBE_SECONDS = 10.0
+
+
+def _probe_error(status: int) -> str:
+    if status in (401, 403):
+        return "The search provider refused the API key."
+    if status == 402:
+        return "The search provider's account has no credit left."
+    if status == 429:
+        return "The search provider is rate limiting this key; try again in a moment."
+    if status == 404:
+        return "Nothing answers search requests at that address."
+    return f"The search provider answered {status}."
+
+
+async def probe(target: SearchTarget) -> dict:
+    """Settings' check of a search target: ``{"ok", "error", "ms"}`` for one
+    tiny search, ``error`` a few words that never carry the key or the
+    provider's own text, which can echo it. Never raises."""
+    started = time.monotonic()
+
+    def answer(error: str | None) -> dict:
+        return {"ok": error is None, "error": error, "ms": _ms(started)}
+
+    try:
+        response = await _send(target, query=_PROBE_QUERY, mode="fast", num_results=1, timeout_seconds=_PROBE_SECONDS)
+    except httpx.TimeoutException:
+        return answer("The search provider didn't answer in time.")
+    except Exception:
+        # The class only: a transport error's text can carry the request.
+        return answer("Couldn't reach the search provider at that address.")
+    if response.status_code != 200:
+        return answer(_probe_error(response.status_code))
+    try:
+        body = response.json()
+    except ValueError:
+        return answer("The search provider's answer wasn't search results.")
+    items = (body.get("web") or {}).get("results") if target.kind == "brave" and isinstance(body, dict) else (
+        body.get("results") if isinstance(body, dict) else None
+    )
+    if not isinstance(items, list):
+        return answer("The search provider's answer wasn't search results.")
+    return answer(None)
 
 
 def _ms(started: float) -> int:
@@ -316,11 +461,45 @@ def _site(url: str) -> str:
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s")
 
 
+# Markdown a page's own text carries into a search's passages. The app shows
+# a quote and a title as plain text, so the marks would show as written.
+_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_MD_LINE_MARK = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+|>+[ \t]?|[-*+][ \t]+|\d+[.)][ \t]+)")
+_MD_INLINE_HEADING = re.compile(r"(?:(?<=\s)|^)#{1,6}[ \t]+")
+# Not inside a word: snake_case and 2*3 stay as written.
+_MD_EMPHASIS = re.compile(r"(?<![\w*_])(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1(?![\w*_])")
+_MD_RULE = re.compile(r"(?m)^[ \t]*(?:[-*_][ \t]*){3,}$|^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$")
+
+
+def plain_text(text: str) -> str:
+    """``text`` without its markdown: headings, emphasis, inline code ticks,
+    links and images (their text kept), list and quote marks, table pipes and
+    rules, whitespace collapsed. Ellipses stay."""
+    if not text:
+        return ""
+    text = _MD_IMAGE.sub(lambda m: m.group(1), text)
+    text = _MD_LINK.sub(lambda m: m.group(1), text)
+    text = _MD_RULE.sub(" ", text)
+    text = _MD_LINE_MARK.sub("", text)
+    text = _MD_INLINE_HEADING.sub("", text)
+    for _ in range(2):  # nested **_x_**
+        text = _MD_EMPHASIS.sub(lambda m: m.group(2), text)
+    text = text.replace("`", "").replace("|", " ")
+    return " ".join(text.split())
+
+
+def display_title(result: SearchResult) -> str:
+    """A source's title as a card shows it: plain text, else its site."""
+    return plain_text(result.title) or _site(result.url)
+
+
 def _quote(result: SearchResult) -> str:
-    """The card's quote: the matched passage, else the page text's first sentence."""
-    text = result.snippet or ""
+    """The card's quote, plain text: the matched passage, else the page
+    text's first sentence."""
+    text = plain_text(result.snippet or "")
     if not text and result.text:
-        first = " ".join(result.text.split())
+        first = plain_text(result.text)
         text = _SENTENCE_END.split(first, maxsplit=1)[0]
     text = " ".join(text.split())
     if len(text) <= _QUOTE_CHARS:
@@ -344,7 +523,7 @@ def sources_event(
             "n": n,
             "url": result.url,
             "site": _site(result.url),
-            "title": result.title,
+            "title": display_title(result),
             "quote": _quote(result),
             "published_date": result.published_date,
         }

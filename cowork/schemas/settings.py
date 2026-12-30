@@ -26,10 +26,6 @@ class SettingResponse(BaseModel):
     # The value in force when nothing is stored; set for the turn budgets only,
     # so Settings can show the safety limits while the limits switch is off.
     default: str | None = None
-    # False for a setting this deployment doesn't offer, which Settings hides:
-    # the organization's own web search where turns run on cloud pods. Absent
-    # (None) for every other setting.
-    available: bool | None = None
 
 
 class ProviderProbeCard(CamelRequest):

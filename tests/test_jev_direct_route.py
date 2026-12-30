@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cowork.common.settings.user_settings import Provider
+from cowork.common.settings.user_settings import Provider, WebSearchProvider
 from cowork.handlers import direct_answer, jev_route
 from cowork.handlers.response_routing import (
     DELEGATED_AGENTIC,
@@ -222,6 +222,9 @@ def _settings(*, planning=Provider.MINDS_CLOUD, enabled=True, model="opus-5-5", 
         decision_model_url=own.get("url", ""),
         decision_model_api_key=SecretStr(own["key"]) if own.get("key") else None,
         decision_model=own.get("model", "jev"),
+        # Where searches run when unset: MindsHub on MindsHub, else none.
+        resolved_web_search_provider=WebSearchProvider.MINDSHUB if planning is Provider.MINDS_CLOUD else WebSearchProvider.NONE,
+        web_search_api_key=None, web_search_base_url="",
     )
 
 

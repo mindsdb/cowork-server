@@ -13,13 +13,11 @@ from cowork.common.event_clock import approvals_off_ms
 from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.user_settings import (
     BUDGET_SETTING_KEYS,
-    WEB_SEARCH_SETTINGS,
     is_chosen_budget,
     default_turn_limits,
     reject_unknown_harness,
     UserSettings,
     invalidate_user_settings_cache,
-    search_provider_offered,
     setting_is_operator_pinned,
     setting_is_org_scoped,
 )
@@ -294,6 +292,9 @@ class SettingService:
         field_val = getattr(settings, key)
 
         value = None
+        if key == "web_search_provider" and field_val is None:
+            # Unset: the provider turns use (MindsHub on MindsHub, else none).
+            field_val = settings.resolved_web_search_provider
         if not is_sensitive and field_val is not None:
             value = field_val.value if isinstance(field_val, Enum) else str(field_val)
             if key == "providers_json":
@@ -308,7 +309,6 @@ class SettingService:
             value=value,
             options=UserSettings.field_options(key),
             default=str(getattr(default_turn_limits(), key)) if key in BUDGET_SETTING_KEYS else None,
-            available=search_provider_offered() if key in WEB_SEARCH_SETTINGS else None,
         )
 
     def load(self) -> UserSettings:
@@ -416,7 +416,7 @@ class SettingService:
             return False
         current = self.load()
         for key in targets:
-            old = getattr(current, key)
+            old = current.resolved_web_search_provider if key == "web_search_provider" else getattr(current, key)
             old = old.value if isinstance(old, Enum) else str(old or "")
             if writes[key].strip() != old.strip():
                 return True

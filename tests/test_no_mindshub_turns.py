@@ -39,10 +39,15 @@ def _settings(provider: Provider, **extra):
         resolved_planning_provider=provider, resolved_router_provider=provider, resolved_coding_provider=provider,
         planning_provider=provider, decision_model_api_key=None, decision_model_url="", decision_model="",
         jev_decisions_enabled=True, minds_url="", minds_api_key=None, resolved_gate_model="gate-model",
-        web_search_provider=WebSearchProvider.NONE, web_search_api_key=None, web_search_base_url="",
+        web_search_provider=None, web_search_api_key=None, web_search_base_url="",
         first_take_enabled=False,
     )
     values.update(extra)
+    if "resolved_web_search_provider" not in extra:
+        stored = values["web_search_provider"]
+        values["resolved_web_search_provider"] = stored if stored is not None else (
+            WebSearchProvider.MINDSHUB if provider is Provider.MINDS_CLOUD else WebSearchProvider.NONE
+        )
     return SimpleNamespace(**values)
 
 
@@ -402,7 +407,7 @@ async def test_the_settings_list_the_provider_and_never_return_the_key():
     listed = await run_db(save_and_list, scope=LOCAL_SCOPE)
 
     assert listed["web_search_provider"].value == "exa"
-    assert listed["web_search_provider"].options == ["none", "exa", "brave"]
+    assert listed["web_search_provider"].options == ["mindshub", "none", "exa", "brave"]
     assert listed["web_search_base_url"].value == "https://api.exa.ai"
     key = listed["web_search_api_key"]
     assert (key.is_sensitive, key.is_set, key.value) == (True, True, None)
@@ -425,6 +430,17 @@ def test_a_search_endpoint_that_isnt_a_web_address_is_refused(monkeypatch, url):
     _reject_web_search_url_without_host(updates={"web_search_base_url": "https://api.exa.ai"})
 
 
+def _serve_own(monkeypatch, handler):
+    seen = []
+
+    def record(request):
+        seen.append(request)
+        return handler(request)
+
+    monkeypatch.setattr(fast_search, "_own_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(record)))
+    return seen
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider", "status", "body", "ok", "error"),
@@ -439,19 +455,11 @@ def test_a_search_endpoint_that_isnt_a_web_address_is_refused(monkeypatch, url):
 async def test_checking_the_search_provider_says_ok_or_why_and_never_echoes_the_key(
     monkeypatch, provider, status, body, ok, error,
 ):
-    from cowork.services import web_search_check
+    seen = _serve_own(monkeypatch, lambda request: httpx.Response(status, json=body))
 
-    seen = []
-
-    def handler(request):
-        seen.append(request)
-        return httpx.Response(status, json=body)
-
-    monkeypatch.setattr(web_search_check, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-
-    answer = await web_search_check.check_web_search(
-        provider=provider, base_url="https://search.example" if provider == "exa" else "", api_key="exa-secret-key",
-    )
+    answer = await fast_search.probe(fast_search.SearchTarget(
+        base_url="https://search.example" if provider == "exa" else "", api_key="exa-secret-key", kind=provider,
+    ))
 
     assert (answer["ok"], answer["error"]) == (ok, error)
     assert "exa-secret-key" not in json.dumps(answer)
@@ -466,14 +474,12 @@ async def test_checking_the_search_provider_says_ok_or_why_and_never_echoes_the_
 
 @pytest.mark.asyncio
 async def test_a_search_provider_that_cant_be_reached_is_named_without_its_error_text(monkeypatch):
-    from cowork.services import web_search_check
-
     def broken(request):
         raise httpx.ConnectError("connect to exa-secret-key@host failed", request=request)
 
-    monkeypatch.setattr(web_search_check, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(broken)))
+    _serve_own(monkeypatch, broken)
 
-    answer = await web_search_check.check_web_search(provider="exa", base_url="", api_key="exa-secret-key")
+    answer = await fast_search.probe(fast_search.SearchTarget(base_url="", api_key="exa-secret-key", kind="exa"))
 
     assert answer["ok"] is False and "exa-secret-key" not in json.dumps(answer)
 
@@ -483,7 +489,6 @@ async def test_the_stored_key_only_goes_to_the_stored_endpoint(monkeypatch):
     from fastapi import HTTPException
 
     from cowork.api.v1.endpoints import settings as endpoint
-    from cowork.services import web_search_check
 
     stored = _settings(
         Provider.ANTHROPIC, web_search_provider=WebSearchProvider.EXA, web_search_api_key=SecretStr("stored-key"),
@@ -495,8 +500,8 @@ async def test_the_stored_key_only_goes_to_the_stored_endpoint(monkeypatch):
 
     sent = []
 
-    async def check(**kwargs):
-        sent.append(kwargs)
+    async def check(target):
+        sent.append({"provider": target.kind, "base_url": target.base_url, "api_key": target.api_key})
         return {"ok": True, "error": None, "ms": 1}
 
     from cowork.common.settings import user_settings
@@ -504,7 +509,7 @@ async def test_the_stored_key_only_goes_to_the_stored_endpoint(monkeypatch):
     monkeypatch.setattr(user_settings, "search_base_url_supported", lambda: True)
     monkeypatch.setattr(endpoint, "run_db", run_db)
     monkeypatch.setattr(endpoint, "_require_org_admin_for", lambda *a: None)
-    monkeypatch.setattr(web_search_check, "check_web_search", check)
+    monkeypatch.setattr(fast_search, "probe", check)
 
     # The stored key, to the stored endpoint.
     assert (await endpoint.check_web_search_provider(
@@ -557,43 +562,45 @@ async def test_the_check_refuses_an_endpoint_the_installed_anton_cant_take(monke
     assert refused.value.status_code == 400
 
 
-# ── hosted: cloud pods get no provider, so it isn't offered ────────────────
+# ── hosted: the setting is offered, the server searches through vetted egress ──
 
 
 @pytest.mark.asyncio
-async def test_where_turns_run_on_pods_the_provider_is_marked_unavailable_and_refused(monkeypatch):
-    from fastapi import HTTPException
-
-    from cowork.api.v1.endpoints import settings as endpoint
+async def test_on_a_hosted_server_the_web_search_settings_are_listed_and_saved(monkeypatch):
     from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
     from cowork.db.scoped import LOCAL_SCOPE, unsafe_unscoped_session
     from cowork.db.units import run_db
     from cowork.services.settings import SettingService
 
     monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+    _reject_web_search_url_without_host(updates={"web_search_provider": "exa", "web_search_base_url": "https://api.exa.ai"})
 
     def listed(session):
         service = SettingService(unsafe_unscoped_session(session), session.scope)
-        return {s.key: s.available for s in service.list_settings()}
+        return {s.key: s.model_dump() for s in service.list_settings() if s.key.startswith("web_search_")}
 
-    available = await run_db(listed, scope=LOCAL_SCOPE)
-    assert {k: available[k] for k in ("web_search_provider", "web_search_base_url", "web_search_api_key")} == {
-        "web_search_provider": False, "web_search_base_url": False, "web_search_api_key": False,
-    }
-    # Every other setting carries no flag.
-    assert available["first_take_enabled"] is None
-    with pytest.raises(HTTPException):
-        _reject_web_search_url_without_host(updates={"web_search_provider": "exa"})
-    _reject_web_search_url_without_host(updates={"web_search_provider": "none"})
-    monkeypatch.setattr(endpoint, "_require_org_admin_for", lambda *a: None)
-    with pytest.raises(HTTPException):
-        await endpoint.check_web_search_provider(endpoint._TestWebSearchBody(), scope=None, principal=None)
+    listed_settings = await run_db(listed, scope=LOCAL_SCOPE)
+    assert set(listed_settings) == {"web_search_provider", "web_search_base_url", "web_search_api_key"}
+    assert all("available" not in setting for setting in listed_settings.values())
 
 
-@pytest.mark.parametrize("provider", [WebSearchProvider.NONE, WebSearchProvider.EXA])
-def test_a_remote_turn_on_own_keys_gets_no_agent_sources(monkeypatch, provider):
-    """A cloud pod on the organization's own Anthropic key: its native search
-    adds no new event, and a saved provider (which no pod gets) offers none."""
+@pytest.mark.asyncio
+async def test_on_a_hosted_server_the_own_provider_search_goes_out_through_vetted_egress(monkeypatch):
+    from cowork.handlers import jev_route as route_module
+    from cowork.services.connectors.egress import PublicAddressTransport
+
+    monkeypatch.setattr(route_module, "_hosted", lambda: True)
+    monkeypatch.setattr(fast_search, "_own_client_for", None)
+
+    client = fast_search._own_client()
+
+    assert isinstance(client._transport, PublicAddressTransport)
+
+
+@pytest.mark.parametrize(("provider", "shown"), [(None, False), (WebSearchProvider.NONE, False), (WebSearchProvider.EXA, True)])
+def test_a_remote_turn_on_own_keys_shows_agent_sources_only_with_a_provider(monkeypatch, provider, shown):
+    """A cloud pod on the organization's own Anthropic key: with no provider
+    (unset reads as none off MindsHub) its native search adds no new event."""
     import cowork.handlers.responses as responses
 
     monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
@@ -603,7 +610,7 @@ def test_a_remote_turn_on_own_keys_gets_no_agent_sources(monkeypatch, provider):
     handler = ResponsesHandler()
     handler._shows_sources = True
 
-    assert handler._formatter_sources(None) == {}
+    assert ("web_sources" in handler._formatter_sources(None)) is shown
 
 
 def test_a_remote_turn_on_mindshub_gets_agent_sources(monkeypatch):
@@ -746,3 +753,113 @@ async def test_decide_route_applies_the_connections_rule_only_without_jev():
 
     assert with_jev.reason == "jev_direct"
     assert without.reason == "connection_context_present"
+
+
+
+# ── "none" on MindsHub: no early search, nothing new ──────────────────────
+
+
+def _mindshub_settings(provider):
+    return _settings(Provider.MINDS_CLOUD, web_search_provider=provider)
+
+
+def test_none_on_mindshub_sets_no_search_target_and_shows_no_sources(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    settings = _mindshub_settings(WebSearchProvider.NONE)
+    monkeypatch.setattr(responses, "get_user_settings", lambda *_a, **_k: settings)
+    monkeypatch.setattr(responses, "inference_api_key_str", lambda *_a: "stored-key")
+    handler = ResponsesHandler()
+    handler._shows_sources = True
+
+    ask = handler._jev_gate(None, settings)
+
+    assert callable(ask)  # Jev still routes the turn
+    assert handler._search_target is None  # but no early search runs
+    handler._start_search(speculative=False)
+    assert handler.pending_search is None
+    assert handler._formatter_sources(None) == {}
+
+
+@pytest.mark.parametrize(
+    ("provider", "kind"), [(None, "mindshub"), (WebSearchProvider.MINDSHUB, "mindshub"), (WebSearchProvider.EXA, "exa")],
+)
+def test_the_early_search_runs_where_the_setting_says(monkeypatch, provider, kind):
+    import cowork.handlers.responses as responses
+
+    settings = _settings(
+        Provider.MINDS_CLOUD, web_search_provider=provider, web_search_api_key=SecretStr("exa-key"),
+        web_search_base_url="https://search.example",
+    )
+    monkeypatch.setattr(responses, "inference_api_key_str", lambda *_a: "stored-key")
+    handler = ResponsesHandler()
+
+    handler._jev_gate(None, settings)
+
+    assert handler._search_target.kind == kind
+    if kind == "exa":
+        assert (handler._search_target.base_url, handler._search_target.api_key) == ("https://search.example", "exa-key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "body"),
+    [
+        ("exa", {"results": [{"url": "https://a.example/x", "title": "## A title",
+                              "highlights": ["**Bold** fact.", "Second."], "text": "Page text.",
+                              "publishedDate": "2026-12-01"}]}),
+        ("brave", {"web": {"results": [{"url": "https://a.example/x", "title": "## A title",
+                                        "description": "**Bold** fact. Second.", "page_age": "2026-12-01"}]}}),
+    ],
+)
+async def test_an_own_provider_search_reads_its_results_like_mindshubs(monkeypatch, kind, body):
+    seen = _serve_own(monkeypatch, lambda request: httpx.Response(200, json=body))
+
+    found = await fast_search.search(
+        fast_search.SearchTarget(base_url="", api_key="k", kind=kind), query="q", mode="fresh", timeout_seconds=1.5,
+    )
+
+    (result,) = found.results
+    assert (result.url, result.published_date) == ("https://a.example/x", "2026-12-01")
+    event = fast_search.sources_event(found, route="direct")
+    assert event["sources"][0]["title"] == "A title"
+    assert event["sources"][0]["quote"] == "Bold fact. Second."
+    (request,) = seen
+    if kind == "exa":
+        assert json.loads(request.content)["type"] == "auto"  # a current question reads live pages
+    else:
+        assert request.url.params["freshness"] == "pd"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_key", ["minds-key", ""])
+async def test_checking_mindshub_search_needs_no_key_of_its_own(monkeypatch, stored_key):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import settings as endpoint
+    import cowork.common.settings.user_settings as user_settings_module
+
+    async def run_db(fn, scope):
+        return _settings(Provider.MINDS_CLOUD, minds_url="https://api.mindshub.ai")
+
+    probed = []
+
+    async def probe(target):
+        probed.append(target)
+        return {"ok": True, "error": None, "ms": 1}
+
+    monkeypatch.setattr(endpoint, "run_db", run_db)
+    monkeypatch.setattr(endpoint, "_require_org_admin_for", lambda *a: None)
+    monkeypatch.setattr(user_settings_module, "inference_api_key_str", lambda *_a: stored_key)
+    monkeypatch.setattr(fast_search, "probe", probe)
+    scope = SimpleNamespace(org_mode=False, org_id=None, user_id=None)
+
+    if stored_key:
+        answer = await endpoint.check_web_search_provider(endpoint._TestWebSearchBody(provider="mindshub"), scope=scope, principal=None)
+        assert answer["ok"] is True
+        (target,) = probed
+        assert (target.kind, target.api_key, target.base_url) == ("mindshub", "minds-key", "https://api.mindshub.ai/v1")
+    else:
+        with pytest.raises(HTTPException) as refused:
+            await endpoint.check_web_search_provider(endpoint._TestWebSearchBody(provider="mindshub"), scope=scope, principal=None)
+        assert refused.value.status_code == 400
