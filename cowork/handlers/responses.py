@@ -1433,7 +1433,7 @@ class ResponsesHandler:
         memory_off = memory_reads_off(
             memory_enabled=turn_settings.memory_enabled, memory_mode=turn_settings.memory_mode,
         )
-        learn_from_sites = getattr(turn_settings, "learn_from_sites", False) is True
+        learn_from_sites = turn_settings.learn_from_sites
         # Only a client that shows the sources gets their icons.
         self._shows_sources = fast_search.CLIENT_FEATURE in request.client_features
         with use_turn_settings(self.scope, turn_settings):
