@@ -510,3 +510,128 @@ async def test_turning_computer_control_on_reaches_the_next_call(inference, monk
             # The settings store outlives the test: put the switch back.
             await client.delete("/api/v1/settings/computer_control_enabled")
             computer.forget_for_call()
+
+
+# ── ElevenLabs voices (ENG-6109): GPT-Live listens, ElevenLabs speaks ──────
+
+SPEAKER = "speakerVoice01"
+LIVE = "flash-voice-1"
+
+
+@pytest.fixture
+def elevenlabs(monkeypatch):
+    """MindsHub audio available with a `live_voice` model, and a voice list."""
+    from types import SimpleNamespace
+
+    from cowork.api.v1.endpoints import audio as audio_ep
+    from cowork.api.v1.endpoints import videos
+    from cowork.common.settings.app_settings import LIVE_VOICE_ROLE
+
+    state = SimpleNamespace(model=LIVE, voices_fail=False, remembered={"id": SPEAKER, "name": "Ava"}, asked_list=0)
+
+    class Settings:
+        @property
+        def voiceover_voice(self):
+            return state.remembered
+
+        def audio_model_for(self, role):
+            return state.model if role == LIVE_VOICE_ROLE else None
+
+    async def settings(scope):
+        return Settings()
+
+    async def voice_list(request):
+        state.asked_list += 1
+        if state.voices_fail:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=502, detail="down")
+        return [{"id": SPEAKER, "name": "Ava", "labels": {"accent": "american"}, "hasSample": True}], {}
+
+    monkeypatch.setattr(videos, "_settings", settings)
+    monkeypatch.setattr(audio_ep, "_voice_list", voice_list)
+    return state
+
+
+def _text_only_answer(inference):
+    inference.answer = httpx.Response(201, json={
+        "session": {"id": "live_1", "output_modalities": ["text"]}, "transport": {"type": "webrtc", "sdp": "answer"},
+    })
+
+
+async def test_status_adds_the_elevenlabs_group_while_audio_is_available(inference, elevenlabs):
+    inference.answer = httpx.Response(400, json={})  # live voice is on
+    status = (await _call("GET", "/status")).json()
+
+    assert status["available"] is True
+
+    assert [v["name"] for v in status["voices"]] == list(voice.VOICE_STYLES)
+    assert status["elevenlabsVoices"] == [
+        {"id": SPEAKER, "name": "Ava", "description": None, "labels": {"accent": "american"}, "hasSample": True},
+    ]
+    assert status["elevenlabsDefaultVoice"] == {"id": SPEAKER, "name": "Ava"}
+
+
+@pytest.mark.parametrize("why", ["no_model", "list_fails", "zdr"])
+async def test_status_lists_only_gpt_live_voices_otherwise(inference, elevenlabs, zdr, why):
+    if why == "no_model":
+        elevenlabs.model = None
+    elif why == "list_fails":
+        elevenlabs.voices_fail = True
+    else:
+        zdr.on = True
+    inference.answer = httpx.Response(400, json={})
+    status = (await _call("GET", "/status")).json()
+    assert status["elevenlabsVoices"] == [] and status["elevenlabsDefaultVoice"] is None
+    if why == "zdr":
+        assert elevenlabs.asked_list == 0
+
+
+async def test_an_elevenlabs_call_asks_for_text_only_and_says_where_to_speak(inference, elevenlabs):
+    _text_only_answer(inference)
+    started = await _call("POST", "/session", json={"sdp": "offer", "voice": "cedar", "elevenlabsVoice": SPEAKER})
+
+    assert started.status_code == 200, started.text
+    session = json.loads(inference.seen[-1].content)["session"]
+    assert session["output_modalities"] == ["text"]
+    # GPT-Live's voice stays, for an inference that drops the field.
+    assert session["audio"] == {"output": {"voice": "cedar"}}
+    assert started.json()["relay"] == {
+        "url": "wss://api-pr-cowork-1.dev.mindshub.ai/v1/audio/speech/stream",
+        "voice": SPEAKER, "voiceName": "Ava", "model": LIVE,
+    }
+
+
+async def test_an_inference_that_drops_text_only_gets_a_gpt_live_call_with_no_relay(inference, elevenlabs):
+    started = await _call("POST", "/session", json={"sdp": "offer", "elevenlabsVoice": SPEAKER})
+    assert started.status_code == 200 and "relay" not in started.json()
+
+
+@pytest.mark.parametrize("body", [
+    {"sdp": "offer"},  # an app that predates ElevenLabs voices
+    {"sdp": "offer", "elevenlabsVoice": SPEAKER, "mode": "dictation"},
+])
+async def test_without_an_elevenlabs_call_the_session_is_unchanged(inference, elevenlabs, body):
+    _text_only_answer(inference)
+    started = await _call("POST", "/session", json=body)
+    assert "output_modalities" not in json.loads(inference.seen[-1].content)["session"]
+    assert "relay" not in started.json()
+
+
+async def test_without_audio_an_elevenlabs_call_speaks_in_gpt_live_s_voice(inference, elevenlabs):
+    elevenlabs.model = None
+    started = await _call("POST", "/session", json={"sdp": "offer", "elevenlabsVoice": SPEAKER})
+    assert started.status_code == 200
+    assert "output_modalities" not in json.loads(inference.seen[-1].content)["session"]
+    assert "relay" not in started.json()
+
+
+@pytest.mark.parametrize("bad", ["has space", "../x", "x" * 65, ""])
+async def test_a_malformed_elevenlabs_voice_is_refused(inference, elevenlabs, bad):
+    response = await _call("POST", "/session", json={"sdp": "offer", "elevenlabsVoice": bad})
+    assert response.status_code == 422 and inference.seen == []
+
+
+def test_the_relay_url_follows_the_inference_scheme(monkeypatch):
+    monkeypatch.setattr(voice, "minds_chat_base_url", lambda origin: "http://localhost:8000/v1")
+    assert voice.speech_stream_url() == "ws://localhost:8000/v1/audio/speech/stream"

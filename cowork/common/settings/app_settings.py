@@ -158,9 +158,12 @@ MUSIC_ROLE = "music"
 SOUND_EFFECTS_ROLE = "sound_effects"
 VOICEOVER_ROLE = "voiceover"
 AUDIO_ROLES: tuple[str, ...] = (MUSIC_ROLE, SOUND_EFFECTS_ROLE, VOICEOVER_ROLE)
+# The streaming voice a call speaks in when the person picks an ElevenLabs
+# voice (ENG-6109): an audio row too, but the call's, not Anton's.
+LIVE_VOICE_ROLE = "live_voice"
 # Every role a catalog row's `default_for` may name, which is what the parse
 # keeps and the `minds_role_defaults` cache holds.
-CATALOG_ROLE_NAMES: frozenset[str] = AGENT_ROLE_NAMES | {IMAGE_ROLE, VIDEO_ROLE, *AUDIO_ROLES}
+CATALOG_ROLE_NAMES: frozenset[str] = AGENT_ROLE_NAMES | {IMAGE_ROLE, VIDEO_ROLE, *AUDIO_ROLES, LIVE_VOICE_ROLE}
 
 # The table above, pivoted: role -> provider -> model. Anything that resolves a
 # role it was handed the name of reads this, so no caller has to line a role up

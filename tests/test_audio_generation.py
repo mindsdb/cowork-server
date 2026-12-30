@@ -380,3 +380,18 @@ def test_a_bad_voice_id_never_reaches_inference(client, audio_settings, inferenc
     response = client.post("/api/v1/audio/voices/..%2F..%2Fx/preview", json={"text": "Hi"})
     assert response.status_code in (404, 422)
     assert inference.requests == []
+
+
+def test_an_audio_row_may_claim_the_calls_live_voice_and_anton_never_gets_it(monkeypatch):
+    listing, _ = _fetch(monkeypatch, {
+        "": (200, [{"id": "sonnet", "kind": "chat", "default_for": ["live_voice"]}]),
+        "?kind=audio": (200, [{"id": "flash-1", "kind": "audio", "enabled": True, "default_for": ["live_voice"]}]),
+    })
+    assert listing.role_defaults["live_voice"] == "flash-1"
+    settings = _with_audio(
+        enabled=json.dumps({**json.loads(AUDIO_CATALOG), "flash-1": True}),
+        defaults=json.dumps({**json.loads(ROLE_DEFAULTS), "live_voice": "flash-1"}),
+    )
+    assert settings.audio_model_for("live_voice") == "flash-1"
+    assert "live_voice" not in settings.audio_models_for_agent
+    assert "flash-1" not in settings.audio_agent_env().values()

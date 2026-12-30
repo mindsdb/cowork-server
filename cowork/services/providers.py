@@ -24,6 +24,7 @@ from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import (
     AUDIO_ROLES,
     CATALOG_ROLE_NAMES,
+    LIVE_VOICE_ROLE,
     IMAGE_ROLE,
     VIDEO_ROLE,
     default_minds_api_host,
@@ -467,7 +468,7 @@ _VIDEO_KIND = "video"
 _AUDIO_KIND = "audio"
 # The roles each generating kind's rows may claim, and only those rows; a chat
 # row claims the chat roles.
-_KIND_ROLES = {_IMAGE_KIND: {IMAGE_ROLE}, _VIDEO_KIND: {VIDEO_ROLE}, _AUDIO_KIND: set(AUDIO_ROLES)}
+_KIND_ROLES = {_IMAGE_KIND: {IMAGE_ROLE}, _VIDEO_KIND: {VIDEO_ROLE}, _AUDIO_KIND: {*AUDIO_ROLES, LIVE_VOICE_ROLE}}
 _GENERATING_ROLES = set().union(*_KIND_ROLES.values())
 # The `kind` of a decisions model (Jev, d1), asked at /v1/decisions, never for chat.
 DECISION_KIND = "decision"

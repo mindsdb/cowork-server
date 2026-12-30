@@ -1,7 +1,8 @@
 """/voice: voice calls with the agent (ENG-4138, prototype).
 
 GET  /voice/status   whether this deployment's MindsHub Inference serves live voice
-POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic, "computer" for the widget's push-to-talk
+POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic, "computer" for the widget's push-to-talk;
+                     ``elevenlabsVoice`` for a call GPT-Live hears and ElevenLabs speaks (ENG-6109)
 POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator),
                      with the round's route, model and time in X-Operator-Route / -Model / -Ms
 POST /voice/next     on the desktop, the voice loop's one next computer-api.1 call (cowork.services.voice_computer)
@@ -18,6 +19,14 @@ MindsHub's 401, 402, 403 or 429, and answers 409 where live voice is off;
 operate keeps 401, 402, 403 or 429. Either puts a code and a sentence for the
 person in ``detail`` (inference's own sentence for a 402 or 429); any other
 failure is 424.
+
+ElevenLabs voices (ENG-6109): status lists them as ``elevenlabsVoices`` while
+MindsHub audio is available (the music switch, ZDR off, a ``live_voice``
+model). A call started with ``elevenlabsVoice`` asks GPT-Live for text only and,
+when its answer says so, carries ``relay: {url, voice, voiceName, model}``: the
+app streams GPT-Live's text to inference's speech relay at ``url`` and plays
+what comes back. Without ``relay`` (audio unavailable, or an inference that
+doesn't take text-only sessions) the call speaks in GPT-Live's voice as before.
 
 Under zero data retention voice is off: its models (GPT-Live, the operator's)
 aren't ZDR, so status answers unavailable and session and operate answer 403
@@ -100,6 +109,10 @@ class VoiceSessionRequest(BaseModel):
     # "computer": the floating widget's push-to-talk (ENG-5748), which only
     # listens too, with a hint that the speech is a command for the computer.
     mode: Literal["call", "dictation", "computer"] = "call"
+    # An ElevenLabs voice id from status's `elevenlabsVoices` (ENG-6109); calls only.
+    elevenlabs_voice: str | None = Field(default=None, alias="elevenlabsVoice", pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+    model_config = {"populate_by_name": True}
 
 
 def _person_memory(scope: TenantScope) -> dict[str, str]:
@@ -186,11 +199,44 @@ def _round_headers(model: str, ms: int, route: str = voice_operator.LLM_ROUTE) -
     return {"X-Operator-Route": route, "X-Operator-Model": model, "X-Operator-Ms": str(ms)}
 
 
+async def _live_voice(request: Request, scope: TenantScope):
+    """The caller's settings and the ``live_voice`` model while MindsHub audio
+    is available, ZDR already read as off; else None (ENG-6109)."""
+    from cowork.api.v1.endpoints.videos import _settings
+    from cowork.common.settings.app_settings import LIVE_VOICE_ROLE
+
+    try:
+        settings = await _settings(scope)
+        # The music switch, MindsHub, member restrictions and ZDR-blocked
+        # models, as every audio role (UserSettings.audio_model_for).
+        if (model := settings.audio_model_for(LIVE_VOICE_ROLE)) is None:
+            return None
+    except Exception:
+        logger.warning("voice: couldn't read the audio settings, so no ElevenLabs voices", exc_info=True)
+        return None
+    return settings, model
+
+
+async def _elevenlabs_voices(request: Request, scope: TenantScope) -> dict:
+    """Status's ElevenLabs group, or nothing: a failed voice list never fails status."""
+    from cowork.api.v1.endpoints.audio import _voice_list
+
+    live = await _live_voice(request, scope)
+    if live is None:
+        return {}
+    try:
+        voices, _samples = await _voice_list(request)
+    except HTTPException:
+        return {}
+    return {"elevenlabs_voices": voices, "elevenlabs_default_voice": live[0].voiceover_voice}
+
+
 @router.get("/status", response_model=voice.VoiceStatus, dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def voice_status(request: Request, scope: TenantScope = Depends(get_tenant_scope)) -> voice.VoiceStatus:
     if await _zdr_state(request, scope) is not ZdrState.OFF:
         return voice.VoiceStatus(available=False)
-    return voice.VoiceStatus(available=await voice.available(mindshub_credential(request)))
+    available = await voice.available(mindshub_credential(request))
+    return voice.VoiceStatus(available=available, **(await _elevenlabs_voices(request, scope) if available else {}))
 
 
 @router.post("/session", dependencies=[Depends(require(AuthenticatedInOrgMode))])
@@ -214,10 +260,25 @@ async def voice_session(
             raise _refuse_under_zdr(zdr, body.mode)
         memory, computer_on = await others
         context = voice.voice_context(tz_name=body.timezone, memory=memory, computer=computer_on)
+    # Spoken by ElevenLabs only while MindsHub audio is available; else the
+    # call goes on in GPT-Live's voice, as an app that sends no voice id gets.
+    live = await _live_voice(request, scope) if body.mode == "call" and body.elevenlabs_voice else None
     try:
-        return await voice.start_session(mindshub_credential(request), body.sdp, body.voice, context, body.mode)
+        created = await voice.start_session(
+            mindshub_credential(request), body.sdp, body.voice, context, body.mode, text_only=live is not None,
+        )
     except voice.VoiceError as exc:
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
+    if live is not None and voice.speaks_text_only(created):
+        settings, model = live
+        remembered = settings.voiceover_voice or {}
+        created["relay"] = {
+            "url": voice.speech_stream_url(),
+            "voice": body.elevenlabs_voice,
+            "voiceName": remembered.get("name") if remembered.get("id") == body.elevenlabs_voice else None,
+            "model": model,
+        }
+    return created
 
 
 async def _call_memory(scope: TenantScope) -> dict[str, str]:
