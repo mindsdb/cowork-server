@@ -336,8 +336,12 @@ _TASK_COMPLETE_RE = re.compile(r"([`*]{0,3})<task-complete ?/?>\1\Z", re.IGNOREC
 # only sends the task to the agent, which records how such a run ended.
 _TASK_LEFT_OPEN_RE = re.compile(
     r"\b(?:please|kindly|bitte|por favor|merci de)\b|\blet (?:me|us) know\b"
-    r"|\b(?:tell|give|send|show) (?:me|us)\b|\bI(?:['’]d| would| will|['’]ll)? need\b"
+    r"|\b(?:tell|give|send|show) (?:me|us)\b|\bI(?:['’]d| would| will|['’]ll)?(?: still)? need\b"
     r"|\bif you(?:['’]d like| (?:share|provide|send|paste|tell|give|upload|want|like|would like))\b"
+    r"|\b(?:do|did) you mean\b"
+    r"|\b(?:once|when|after|until|as soon as) you(?:['’]ve| have)? "
+    r"(?:shared?|provided?|sen[dt]|pasted?|tell|told|give|given|upload(?:ed)?|attach(?:ed)?|confirm(?:ed)?|connect(?:ed)?)\b"
+    r"|\byou(?:['’]ll| will)? need to (?:share|provide|send|paste|tell|give|upload|attach|confirm|connect)\b"
     r"|(?:^|[.!:]\s+)(?:share|paste|send|upload|provide|specify|attach|enter)\b"
     r"|\bI (?:can['’]?t|cannot|can not|won['’]?t|don['’]t have|do not have)\b|\bI(?:['’]m| am) (?:unable|not able)\b"
     # Japanese か and ください, Chinese 请, Korean 주세요, and the Greek question mark, typed as a semicolon.

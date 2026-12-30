@@ -204,6 +204,13 @@ async def test_a_reply_the_provider_cut_off_is_not_an_answer(stop_reason, chunks
     "I need the sales report before I can summarize it.",
     "Share the numbers and I'll add them up.",
     "If you share the report, I can summarize it.",
+    "Which country did you mean",
+    "I can summarize it once you've uploaded the report.",
+    "The summary will follow after you send the figures.",
+    "The summary is on hold until you confirm the region.",
+    "I can finish this when you share the file.",
+    "I still need the report.",
+    "You’ll need to upload the report first.",
     "I can't help with that request.",
     "I’m unable to do that.",
     "どの国ですか\n- フランス",
@@ -222,6 +229,9 @@ def test_an_answer_that_asks_or_declines_is_recognized(answer):
     "The report covers May; June is next.",
     "Tuesday 29 December 2026.",
     "Stay hydrated and take short walks. Consistency beats intensity.",
+    "Once you know the basics, practice daily.",
+    "Rest after you exercise.",
+    "Once you add the salt, stir well. You need to rest when you feel tired.",
     "お茶は体にいいです。",
 ])
 def test_a_plain_answer_leaves_nothing_open(answer):
@@ -350,6 +360,8 @@ async def test_a_scheduled_answer_from_web_sources_is_held_to_the_same_checks(mo
     (f"Please tell me which country you mean.{_DONE}", "end_turn", AttemptOutcome.waiting_for_user),
     ("Which country do you mean", "end_turn", AttemptOutcome.waiting_for_user),
     ("I can summarize it once you upload the report.", "end_turn", AttemptOutcome.waiting_for_user),
+    (f"Which country do you mean{_DONE}", "end_turn", AttemptOutcome.waiting_for_user),
+    (f"I can summarize it once you upload the report.{_DONE}", "end_turn", AttemptOutcome.waiting_for_user),
     ("Here is the first half of", "content_filter", AttemptOutcome.waiting_for_user),
 ])
 @pytest.mark.parametrize("on_jev", [True, False])
