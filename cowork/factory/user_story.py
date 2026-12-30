@@ -81,10 +81,10 @@ def newest_user_version(*, session: Session, page_id: str, signed: int | None = 
     )).one()
 
 
-def newest_edit_since(*, session: Session, page_id: str, at: datetime) -> int | None:
-    """The newest version of the page that the user or an outside edit of its file wrote after ``at``, or None when
-    nobody but Cowork's agents wrote it since."""
+def newest_edit_since(*, session: Session, page_id: str, at: datetime, signed: int | None) -> int | None:
+    """The newest version of the page that the user or an outside edit of its file wrote after both ``at`` and the
+    version ``signed``, which holds the last signed plan, or None when nobody but Cowork's agents wrote it since."""
     return session.exec(select(func.max(PageVersionRow.version)).where(
-        PageVersionRow.page_id == page_id, PageVersionRow.created_at > at,
+        PageVersionRow.page_id == page_id, PageVersionRow.created_at > at, PageVersionRow.version > (signed or 0),
         col(PageVersionRow.actor)["kind"].as_string().in_(("user", "external")),
     )).one()

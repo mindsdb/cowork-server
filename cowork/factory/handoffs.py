@@ -25,7 +25,9 @@ from cowork.factory.contract import (
     DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
     ModelId, StartHarness,
 )
-from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
+from cowork.factory.events import (
+    END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded, SessionLaunchingData,
+)
 from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
@@ -996,6 +998,28 @@ def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | No
     return first_writer(item.work_kind) if flow_agent in WRITERS else None
 
 
+def _plan_started_at(*, session: Session, launch: FactoryEventRow) -> datetime:
+    """When the Plan of ``launch`` started: the first launch of its session, or of the earliest session it goes on
+    from, as a new attempt after a Send back or a run again (``redo_of``) or from a resume card (``continues``). A
+    relaunch and a new attempt come after edits the draft may not hold, so neither moves the start."""
+    started = launch
+    seen: set[str] = set()
+    session_id: str | None = launch.session_id
+    while session_id is not None and session_id not in seen:
+        seen.add(session_id)
+        first = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == session_id, FactoryEventRow.source == "launcher",
+            FactoryEventRow.kind == "session.launching",
+        ).order_by(col(FactoryEventRow.seq)).limit(1)).first()
+        if first is None:
+            # A records delete removed the earlier session.
+            break
+        started = first
+        data = SessionLaunchingData.model_validate(first.data)
+        session_id = data.redo_of or data.continues
+    return started.at
+
+
 def sign_off_then(
     *, session: Session, item: WorkItem, flow_agent: FlowAgent, launch: FactoryEventRow,
     suggested: SuggestedPicks | None,
@@ -1006,7 +1030,8 @@ def sign_off_then(
     next agent's ``next_pick`` is the pick its opened ask would propose: the hand-off's opening with ``suggested``
     laid over it, as ``_open`` lays it, and its ``next_start_line_heads`` the opening words of that ask's start line,
     which a Sign off opens with no note and no Library page to update. Plan's ``replaces_edit`` is the newest version
-    of the User story that the user or an outside edit wrote since ``launch``, which the signed plan replaces.
+    of the User story that the user or an outside edit wrote since Plan started (``_plan_started_at``) and since the
+    last signed version, which the signed plan replaces.
 
     None while the work item has no kind, since no agent follows Plan yet. None too where the agent's own work goes
     on and only Cowork's line would carry it there, on a harness Cowork has no sender for
@@ -1019,7 +1044,10 @@ def sign_off_then(
     send_back_to = send_back_target(item=item, flow_agent=flow_agent)
     replaces_edit = None
     if flow_agent == "start_work" and item.notes_page_id is not None:
-        replaces_edit = newest_edit_since(session=session, page_id=item.notes_page_id, at=launch.at)
+        replaces_edit = newest_edit_since(
+            session=session, page_id=item.notes_page_id, at=_plan_started_at(session=session, launch=launch),
+            signed=signed_story_version(session=session, work_item_id=item.id),
+        )
     if flow_agent == "start_work" and _offers_linear_ticket(session=session, item=item, harness=launch.harness):
         # Plan's ticket has a line on every harness, an Anton Plan's by its own sender (``anton_ticket_line``).
         return SignOffThen(goes_on="linear_ticket", send_back_to=send_back_to, replaces_edit=replaces_edit)
