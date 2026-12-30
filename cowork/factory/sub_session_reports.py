@@ -37,11 +37,12 @@ _ASKS = "what you found, what you changed with its folder and each commit, and w
 
 def _line(*, row: SessionProjection, parent_name: str | None) -> str:
     assert row.sub_session is not None
+    parent = row.sub_session.parent_title
     if parent_name is None:
-        return (f"{row.sub_session.parent_title} has ended. Write your report in your own section of the work item's "
+        return (f"{parent} has ended. Write your report in your own section of the work item's "
                 f"findings page now: {_ASKS}. Then say that you did.")
-    return (f"Send {parent_name} your report now with mail_send, in one message: {_ASKS}. If {parent_name} no longer "
-            "takes mail, write it in your own section of the work item's findings page and say so.")
+    return (f"Send {parent} your report now, in one message to {parent_name} with mail_send: {_ASKS}. If {parent} no "
+            "longer takes mail, write it in your own section of the work item's findings page and say so.")
 
 
 def ask_for_report_in_transaction(*, session: Session, owner: str, session_id: str) -> str | None:

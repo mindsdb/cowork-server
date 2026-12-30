@@ -266,6 +266,7 @@ def test_it_starts_in_its_parents_mode_and_never_in_one_that_skips_every_ask(par
     ("answered", "keep_planning", "plan", False),
     ("open", None, "plan", False),
     ("answered_in_tab", None, "acceptEdits", True),
+    ("answered_in_tab", None, "auto", True),
     ("answered_in_tab", None, "plan", False),
     ("answered_in_tab", None, None, False),
 ])
@@ -273,8 +274,7 @@ async def test_a_writers_sub_session_may_write_only_once_its_plan_is_approved(bu
     with write_transaction(db_uri=build.db_uri) as db:
         plan = db.exec(select(AskRow).where(AskRow.session_id == build.session_id, AskRow.kind == "plan_review")).one()
         plan.state, plan.decision = state, decision
-        row = db.get(FactorySessionRow, build.session_id)
-        row.projection = {**row.projection, "permission_mode": mode}
+        # A Claude Code agent's hooks record its mode on its tab alone.
         db.get(FactoryHostedTab, build.session_id).permission_mode = mode
     assert (await _opening(build, build.session_id)).json()["may_write"] is may_write
 
@@ -598,7 +598,7 @@ async def test_report_to_its_parent_types_one_line_and_the_mail_it_sends_is_the_
     assert pressed.status_code == 200, pressed.text
     parent_name = _projection(build, build.session_id).name
     line = pressed.json()["record"]["text"]
-    assert line.startswith(f"Send {parent_name} your report now with mail_send")
+    assert line.startswith(f"Send Build your report now, in one message to {parent_name} with mail_send: ")
     asked = _projection(build, session_id).sub_session_report
     assert (asked.to, asked.arrived_at, asked.mail_id) == ("parent", None, None) and asked.asked_at is not None
     # Desktop main writes the queued record again each second. The press counts once.

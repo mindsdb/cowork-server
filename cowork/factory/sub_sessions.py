@@ -141,9 +141,9 @@ def _refused(reason: SubSessionRefusal, *, git: str | None = None) -> AskError:
     return AskError(status_code=409, body={"reason": reason, **({"git": git} if git else {})})
 
 
-def _plan_approved(*, session: Session, parent: SessionProjection) -> bool:
+def _plan_approved(*, session: Session, parent: SessionProjection, mode: str | None) -> bool:
     """Whether a writer's newest plan is approved, so its go to change files stands. A plan answered in Claude Code's
-    own dialog leaves no decision; a rejected one keeps the agent in ``plan`` mode."""
+    own dialog leaves no decision; a rejected one keeps the agent in ``plan`` mode, which its tab records (``mode``)."""
     asks = session.exec(select(AskRow).where(
         AskRow.session_id == parent.session_id, AskRow.kind == "plan_review", col(AskRow.kept_from).is_(None),
     ).order_by(col(AskRow.opened_seq).desc())).all()
@@ -154,10 +154,10 @@ def _plan_approved(*, session: Session, parent: SessionProjection) -> bool:
     if plan.state == "answered":
         return plan.decision in ("approve_review_edits", "plan_accepted")
     return (plan.state == "answered_in_tab" and parent.harness == "claude_code"
-            and parent.permission_mode not in (None, "plan"))
+            and mode not in (None, "plan"))
 
 
-def _may_write(*, session: Session, item: WorkItem, parent: SessionProjection) -> bool:
+def _may_write(*, session: Session, item: WorkItem, parent: SessionProjection, mode: str | None) -> bool:
     """Whether a sub-session of ``parent`` may change files: its commits then have a parent that can take them."""
     if parent.sub_session is not None:
         return parent.sub_session.may_write
@@ -165,7 +165,7 @@ def _may_write(*, session: Session, item: WorkItem, parent: SessionProjection) -
         return False
     # A part's plan is its Build's, which was approved before the part started.
     return (launch_part_label(session=session, session_id=parent.session_id) is not None
-            or _plan_approved(session=session, parent=parent))
+            or _plan_approved(session=session, parent=parent, mode=mode))
 
 
 def _next_number(*, session: Session, work_item_id: str) -> int:
@@ -198,17 +198,18 @@ def _read_parent(*, session: Session, owner: str, parent_session_id: str) -> _Pa
     part = launch_part_label(session=session, session_id=row.session_id)
     title = above.title if above is not None else FLOW_AGENT_LABELS[row.flow_agent] + (f" {part}" if part else "")
     tab = session.get(FactoryHostedTab, row.session_id)
+    mode = (tab.permission_mode if tab is not None else None) or row.permission_mode
     conversation = tab.harness_session_id if tab is not None and row.harness == "claude_code" else None
     empty = conversation is not None and latest_conversation_empty_in_transaction(session=session, session_id=row.session_id)
     link = SubSessionLink(
         parent_session_id=row.session_id, root_agent=above.root_agent if above is not None else row.flow_agent,
         numbers=(*(above.numbers if above is not None else ()), _next_number(session=session, work_item_id=item.id)),
         fork_of=None if empty else conversation,
-        may_write=_may_write(session=session, item=item, parent=row),
+        may_write=_may_write(session=session, item=item, parent=row, mode=mode),
     )
     return _Parent(row=row, item=item, title=title, link=link, conversation_empty=empty,
                    own_commits=above is not None or part is not None,
-                   permission_mode=(tab.permission_mode if tab is not None else None) or row.permission_mode)
+                   permission_mode=mode)
 
 
 def sub_session_opening(*, db_uri: str, owner: str, parent_session_id: str) -> SubSessionOpening:
