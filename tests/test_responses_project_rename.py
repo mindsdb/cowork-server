@@ -59,13 +59,12 @@ def _rename_project(client: TestClient, project_id: str, name: str) -> dict:
 
 
 def test_rename_then_resolve_by_new_name():
-    svc = ProjectService(
-        ScopedSession(Session(get_engine(get_app_settings().database.uri)), LOCAL_SCOPE)
-    )
-    project = svc.create_project("eng1028-svc")
-    renamed = svc.update_project(project.id, name="eng1028-svc-renamed")
-    assert renamed.name == "eng1028-svc-renamed"
-    assert svc.get_project_by_name("eng1028-svc-renamed").id == project.id
+    with Session(get_engine(get_app_settings().database.uri)) as db:
+        svc = ProjectService(ScopedSession(db, LOCAL_SCOPE))
+        project = svc.create_project("eng1028-svc")
+        renamed = svc.update_project(project.id, name="eng1028-svc-renamed")
+        assert renamed.name == "eng1028-svc-renamed"
+        assert svc.get_project_by_name("eng1028-svc-renamed").id == project.id
 
 
 def test_existing_conversation_survives_stale_project_name(client):
