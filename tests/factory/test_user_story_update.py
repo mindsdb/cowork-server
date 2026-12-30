@@ -6,9 +6,11 @@ from datetime import UTC, datetime
 from typing import get_args
 
 import pytest
+from sqlmodel import select
 
 from cowork.factory import mcp_tools
 from cowork.factory.anton_bridge import agent_scope, agent_tools
+from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import Harness
 from cowork.factory.go_records import GoPick
 from cowork.factory.models import AskRow, FactoryWorkItemRow
@@ -119,9 +121,20 @@ async def test_only_the_stages_newest_agent_updates_the_story(signed_story, fact
     assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", "In review.")
 
 
+async def split_plan(scope, client, token, *, labels):
+    """The Build of ``token`` proposes parts named ``labels``, and the person approves the split."""
+    parts = [{"label": label, "behavior": f"Part {label}", "repository_ids": [], "low_hours": 1, "high_hours": 2}
+             for label in labels]
+    await mcp.library_call(client, token, "step_done", agent_step="plan", summary="Split this fix", parts=parts)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        plan = db.exec(select(AskRow).where(AskRow.work_item_id == scope.work_item_id, AskRow.kind == "plan_review")).one()
+        settle_in_transaction(session=db, row=plan, decision="approve_review_edits", source="window", answered_in="inbox")
+
+
 async def test_a_builds_part_is_refused_and_the_build_that_owns_the_split_is_not(signed_story, factory_home):
     item, scope, _, client = await signed_story()
     owner = started(scope, "owner")
+    await split_plan(scope, client, owner, labels=["a"])
     part = started(scope, "part-a", part_label="a")
     assert await mcp.library_call(client, part, TOOL, state="Part a is done.") == NOT_THE_STAGES_AGENT
     assert await mcp.library_call(client, owner, TOOL, state="Two parts are in progress.") == {"version": 3}
@@ -133,6 +146,15 @@ async def test_a_builds_part_is_refused_and_the_build_that_owns_the_split_is_not
         db.add(row)
     assert await mcp.library_call(client, owner, TOOL, state="Part b is done.") == NOT_THE_STAGES_AGENT
     assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", "Two parts are in progress.")
+
+
+async def test_a_build_whose_label_no_approved_split_names_owns_its_stage(signed_story, factory_home):
+    """The coordinator can propose a Build with any label. With no split that names it, the Build runs the whole stage,
+    and its frame tells it to update the story."""
+    item, scope, _, client = await signed_story()
+    builder = started(scope, "builder", part_label="API")
+    assert await mcp.library_call(client, builder, TOOL, state="Built.") == {"version": 3}
+    assert note_text(factory_home, item.notes_page_id) == PLAN.replace("Nothing started.", "Built.")
 
 
 async def test_plan_and_the_coordinator_are_refused(signed_story, factory_home):

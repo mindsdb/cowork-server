@@ -24,6 +24,7 @@ from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_records import Harness, Proposal, proposal_of
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
+from cowork.factory.go_records import launch_go
 from cowork.factory.handoffs import (
     PLAN_STEPS, flow_agents, following_agent, sign_off_successor, stage_names, step_allowed,
 )
@@ -526,6 +527,14 @@ def names_split_part(*, session: Session, item: WorkItem, proposal: Proposal | N
     split = next((plan for plan in plans if plan.parts), None)
     return (split is not None and split.state == "answered" and split.decision == "approve_review_edits"
             and any(part["label"] == proposal.part_label for part in split.parts))
+
+
+def builds_a_split_part(*, session: Session, session_id: str, item: WorkItem) -> bool:
+    """Whether this session builds one part of the work item's approved split (``names_split_part``), or one its parts
+    list. Unlike ``builds_a_part``, a Build whose go has a label of the proposer's own is none: it owns its stage."""
+    go = launch_go(session=session, session_id=session_id)
+    return (go is not None and names_split_part(session=session, item=item, proposal=proposal_of(row=go))
+            or any(part.session_id == session_id for part in item.parts))
 
 
 def frame_step_ids() -> dict[FlowAgent, frozenset[str]]:
