@@ -1,0 +1,1305 @@
+{
+ "commit": "41d7ce2f9762d6c371fef77180e222e61dac4a33",
+ "walks": [
+  {
+   "cell": {
+    "agent": "start_work",
+    "harness": "claude_code",
+    "mode": "manual"
+   },
+   "tools": [
+    "ask_user",
+    "github_issue_get",
+    "github_pr_status",
+    "library_read",
+    "library_write",
+    "linear_issue_create",
+    "linear_issue_get",
+    "linear_issue_update",
+    "mail_done",
+    "mail_read",
+    "mail_reply",
+    "mail_send",
+    "mail_wait",
+    "mail_who",
+    "memory_propose",
+    "memory_read",
+    "project_context",
+    "repository_add",
+    "resume_card_write",
+    "search_work",
+    "session_close",
+    "session_findings",
+    "session_get",
+    "session_list",
+    "step_done",
+    "tray_read",
+    "work_item_get",
+    "work_item_note_append"
+   ],
+   "calls": {
+    "estimate_set": "wrong_agent",
+    "work_item_note_append": "ok",
+    "repository_add": "invalid_argument",
+    "linear_issue_update": "linear_connection_missing",
+    "library_write": "ok",
+    "work_item_get": "ok",
+    "session_get": "ok",
+    "mail_who": "ok"
+   },
+   "steps": [
+    {
+     "does": "runs",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": null,
+     "handoff_under_way": false,
+     "asks": [],
+     "agents": [
+      "start_work starting"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "calls each tool",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": null,
+     "handoff_under_way": false,
+     "asks": [],
+     "agents": [
+      "start_work starting"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "asks for its sign-off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "start_work needs_you"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "the person asks for the next agent by hand",
+     "answer": "409 ask_open",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "start_work needs_you"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "is signed off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "next_agent",
+       "handoff": "next",
+       "asks_for": "build",
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "the person starts the next agent",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    }
+   ]
+  },
+  {
+   "cell": {
+    "agent": "start_work",
+    "harness": "claude_code",
+    "mode": "auto"
+   },
+   "tools": [
+    "ask_user",
+    "github_issue_get",
+    "github_pr_status",
+    "library_read",
+    "library_write",
+    "linear_issue_create",
+    "linear_issue_get",
+    "linear_issue_update",
+    "mail_done",
+    "mail_read",
+    "mail_reply",
+    "mail_send",
+    "mail_wait",
+    "mail_who",
+    "memory_propose",
+    "memory_read",
+    "project_context",
+    "repository_add",
+    "resume_card_write",
+    "search_work",
+    "session_close",
+    "session_findings",
+    "session_get",
+    "session_list",
+    "step_done",
+    "tray_read",
+    "work_item_get",
+    "work_item_note_append"
+   ],
+   "calls": {
+    "estimate_set": "wrong_agent",
+    "work_item_note_append": "ok",
+    "repository_add": "invalid_argument",
+    "linear_issue_update": "linear_connection_missing",
+    "library_write": "ok",
+    "work_item_get": "ok",
+    "session_get": "ok",
+    "mail_who": "ok"
+   },
+   "steps": [
+    {
+     "does": "runs",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": null,
+     "handoff_under_way": false,
+     "asks": [],
+     "agents": [
+      "start_work starting"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "calls each tool",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": null,
+     "handoff_under_way": false,
+     "asks": [],
+     "agents": [
+      "start_work starting"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "asks for its sign-off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "start_work needs_you"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "the person asks for the next agent by hand",
+     "answer": "409 ask_open",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "start_work needs_you"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "is signed off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "next_agent",
+       "handoff": "next",
+       "asks_for": "build",
+       "auto": "start",
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "the person starts the next agent",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "start_work",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    }
+   ]
+  },
+  {
+   "cell": {
+    "agent": "build",
+    "harness": "claude_code",
+    "mode": "manual"
+   },
+   "tools": [
+    "ask_user",
+    "estimate_set",
+    "github_issue_get",
+    "github_pr_status",
+    "library_read",
+    "library_write",
+    "linear_issue_create",
+    "linear_issue_get",
+    "linear_issue_update",
+    "mail_done",
+    "mail_read",
+    "mail_reply",
+    "mail_send",
+    "mail_wait",
+    "mail_who",
+    "memory_propose",
+    "memory_read",
+    "pr_create_draft",
+    "project_context",
+    "repository_add",
+    "resume_card_write",
+    "search_work",
+    "session_close",
+    "session_findings",
+    "session_get",
+    "session_list",
+    "step_done",
+    "tray_read",
+    "work_item_get",
+    "work_item_note_append"
+   ],
+   "calls": {
+    "estimate_set": "ok",
+    "work_item_note_append": "ok",
+    "repository_add": "invalid_argument",
+    "linear_issue_update": "linear_connection_missing",
+    "library_write": "ok",
+    "work_item_get": "ok",
+    "session_get": "ok",
+    "mail_who": "ok"
+   },
+   "steps": [
+    {
+     "does": "runs",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": null,
+     "handoff_under_way": false,
+     "asks": [],
+     "agents": [
+      "build starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "calls each tool",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": null,
+     "handoff_under_way": false,
+     "asks": [],
+     "agents": [
+      "build starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "asks for its sign-off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "the person asks for the next agent by hand",
+     "answer": "409 ask_open",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "is signed off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "hands off after its draft PR",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [
+      {
+       "kind": "next_agent",
+       "handoff": "next",
+       "asks_for": "review",
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build working",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "the person starts the next agent",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    }
+   ]
+  },
+  {
+   "cell": {
+    "agent": "build",
+    "harness": "claude_code",
+    "mode": "auto"
+   },
+   "tools": [
+    "ask_user",
+    "estimate_set",
+    "github_issue_get",
+    "github_pr_status",
+    "library_read",
+    "library_write",
+    "linear_issue_create",
+    "linear_issue_get",
+    "linear_issue_update",
+    "mail_done",
+    "mail_read",
+    "mail_reply",
+    "mail_send",
+    "mail_wait",
+    "mail_who",
+    "memory_propose",
+    "memory_read",
+    "pr_create_draft",
+    "project_context",
+    "repository_add",
+    "resume_card_write",
+    "search_work",
+    "session_close",
+    "session_findings",
+    "session_get",
+    "session_list",
+    "step_done",
+    "tray_read",
+    "work_item_get",
+    "work_item_note_append"
+   ],
+   "calls": {
+    "estimate_set": "ok",
+    "work_item_note_append": "ok",
+    "repository_add": "invalid_argument",
+    "linear_issue_update": "linear_connection_missing",
+    "library_write": "ok",
+    "work_item_get": "ok",
+    "session_get": "ok",
+    "mail_who": "ok"
+   },
+   "steps": [
+    {
+     "does": "runs",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": null,
+     "handoff_under_way": false,
+     "asks": [],
+     "agents": [
+      "build starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "calls each tool",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": null,
+     "handoff_under_way": false,
+     "asks": [],
+     "agents": [
+      "build starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "asks for its sign-off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": "sign_off",
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "the person asks for the next agent by hand",
+     "answer": "409 ask_open",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": false,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": "sign_off",
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "is signed off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "hands off after its draft PR",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [
+      {
+       "kind": "next_agent",
+       "handoff": "next",
+       "asks_for": "review",
+       "auto": "start",
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build working",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "the person starts the next agent",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "build",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    }
+   ]
+  },
+  {
+   "cell": {
+    "agent": "review",
+    "harness": "claude_code",
+    "mode": "manual"
+   },
+   "tools": [
+    "ask_user",
+    "github_issue_get",
+    "github_pr_status",
+    "library_read",
+    "library_write",
+    "linear_issue_get",
+    "linear_issue_update",
+    "mail_done",
+    "mail_read",
+    "mail_reply",
+    "mail_send",
+    "mail_wait",
+    "mail_who",
+    "memory_propose",
+    "memory_read",
+    "pr_create_draft",
+    "project_context",
+    "repository_add",
+    "resume_card_write",
+    "search_work",
+    "session_close",
+    "session_findings",
+    "session_get",
+    "session_list",
+    "step_done",
+    "tray_read",
+    "work_item_get",
+    "work_item_note_append"
+   ],
+   "calls": {
+    "estimate_set": "wrong_agent",
+    "work_item_note_append": "ok",
+    "repository_add": "invalid_argument",
+    "linear_issue_update": "linear_connection_missing",
+    "library_write": "ok",
+    "work_item_get": "ok",
+    "session_get": "ok",
+    "mail_who": "ok"
+   },
+   "steps": [
+    {
+     "does": "runs",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": null,
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "calls each tool",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": null,
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "asks for its sign-off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build working",
+      "review needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "is signed off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "hands off to the close",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "ask_for_reviews",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    }
+   ]
+  },
+  {
+   "cell": {
+    "agent": "review",
+    "harness": "claude_code",
+    "mode": "auto"
+   },
+   "tools": [
+    "ask_user",
+    "github_issue_get",
+    "github_pr_status",
+    "library_read",
+    "library_write",
+    "linear_issue_get",
+    "linear_issue_update",
+    "mail_done",
+    "mail_read",
+    "mail_reply",
+    "mail_send",
+    "mail_wait",
+    "mail_who",
+    "memory_propose",
+    "memory_read",
+    "pr_create_draft",
+    "project_context",
+    "repository_add",
+    "resume_card_write",
+    "search_work",
+    "session_close",
+    "session_findings",
+    "session_get",
+    "session_list",
+    "step_done",
+    "tray_read",
+    "work_item_get",
+    "work_item_note_append"
+   ],
+   "calls": {
+    "estimate_set": "wrong_agent",
+    "work_item_note_append": "ok",
+    "repository_add": "invalid_argument",
+    "linear_issue_update": "linear_connection_missing",
+    "library_write": "ok",
+    "work_item_get": "ok",
+    "session_get": "ok",
+    "mail_who": "ok"
+   },
+   "steps": [
+    {
+     "does": "runs",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": null,
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "calls each tool",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": null,
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "asks for its sign-off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": "sign_off",
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build working",
+      "review needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "is signed off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "hands off to the close",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "ask_for_reviews",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    }
+   ]
+  },
+  {
+   "cell": {
+    "agent": "review",
+    "harness": "codex_tab",
+    "mode": "manual"
+   },
+   "tools": [
+    "ask_user",
+    "github_issue_get",
+    "github_pr_status",
+    "library_read",
+    "library_write",
+    "linear_issue_get",
+    "linear_issue_update",
+    "mail_done",
+    "mail_read",
+    "mail_reply",
+    "mail_send",
+    "mail_wait",
+    "mail_who",
+    "memory_read",
+    "pr_create_draft",
+    "project_context",
+    "repository_add",
+    "resume_card_write",
+    "search_work",
+    "session_close",
+    "session_findings",
+    "session_get",
+    "session_list",
+    "step_done",
+    "tray_read",
+    "work_item_get",
+    "work_item_note_append"
+   ],
+   "calls": {
+    "estimate_set": "wrong_agent",
+    "work_item_note_append": "ok",
+    "repository_add": "invalid_argument",
+    "linear_issue_update": "linear_connection_missing",
+    "library_write": "ok",
+    "work_item_get": "ok",
+    "session_get": "ok",
+    "mail_who": "ok"
+   },
+   "steps": [
+    {
+     "does": "runs",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": null,
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "calls each tool",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": null,
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "reports its plan",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "fix_plan",
+     "handoff_under_way": true,
+     "asks": [
+      {
+       "kind": "plan_review",
+       "handoff": "plan",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build working",
+      "review needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "has its plan approved",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "fix_plan",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "asks for its sign-off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build working",
+      "review needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "is signed off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "hands off to the close",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "ask_for_reviews",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    }
+   ]
+  },
+  {
+   "cell": {
+    "agent": "review",
+    "harness": "codex_tab",
+    "mode": "auto"
+   },
+   "tools": [
+    "ask_user",
+    "github_issue_get",
+    "github_pr_status",
+    "library_read",
+    "library_write",
+    "linear_issue_get",
+    "linear_issue_update",
+    "mail_done",
+    "mail_read",
+    "mail_reply",
+    "mail_send",
+    "mail_wait",
+    "mail_who",
+    "memory_read",
+    "pr_create_draft",
+    "project_context",
+    "repository_add",
+    "resume_card_write",
+    "search_work",
+    "session_close",
+    "session_findings",
+    "session_get",
+    "session_list",
+    "step_done",
+    "tray_read",
+    "work_item_get",
+    "work_item_note_append"
+   ],
+   "calls": {
+    "estimate_set": "wrong_agent",
+    "work_item_note_append": "ok",
+    "repository_add": "invalid_argument",
+    "linear_issue_update": "linear_connection_missing",
+    "library_write": "ok",
+    "work_item_get": "ok",
+    "session_get": "ok",
+    "mail_who": "ok"
+   },
+   "steps": [
+    {
+     "does": "runs",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": null,
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "calls each tool",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": null,
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review starting",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "reports its plan",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "fix_plan",
+     "handoff_under_way": true,
+     "asks": [
+      {
+       "kind": "plan_review",
+       "handoff": "plan",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build working",
+      "review needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "has its plan approved",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "fix_plan",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "asks for its sign-off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [
+      {
+       "kind": "sign_off",
+       "handoff": "sign_off",
+       "asks_for": null,
+       "auto": null,
+       "auto_hold": null
+      }
+     ],
+     "agents": [
+      "build working",
+      "review needs_you",
+      "start_work working"
+     ],
+     "needs_you": true,
+     "running": true
+    },
+    {
+     "does": "is signed off",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "sign_off",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    },
+    {
+     "does": "hands off to the close",
+     "answer": "ok",
+     "state": "in_progress",
+     "flow_step": "review",
+     "agent_step": "ask_for_reviews",
+     "handoff_under_way": true,
+     "asks": [],
+     "agents": [
+      "build working",
+      "review working",
+      "start_work working"
+     ],
+     "needs_you": false,
+     "running": true
+    }
+   ]
+  }
+ ]
+}
