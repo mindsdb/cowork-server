@@ -43,7 +43,7 @@ from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
 from cowork.db.units import DatabaseBusy, run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
-from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
+from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, question_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
 from cowork.harnesses.memory.policy import memory_policy, memory_reads_off
@@ -333,6 +333,59 @@ def _apply_user_credentials(anton_settings, user) -> None:
     router_model = getattr(user, "router_model", None)
     if router_model is not None and hasattr(anton_settings, "router_model"):
         anton_settings.router_model = router_model
+
+    _apply_web_search_provider(anton_settings, user)
+
+
+def _apply_web_search_provider(anton_settings, user) -> None:
+    """The organization's own web search (``web_search_provider``, ENG-6076)
+    onto anton's fallback ``web_search`` tool settings, which anton uses only
+    when the turn's model has no native web search. Applied only when a
+    provider and its key are both set: otherwise anton's settings are left
+    exactly as they were. A search endpoint that can't be used
+    (`_search_endpoint_refusal`) leaves them as they were too, with a warning."""
+    from pydantic import SecretStr
+
+    from cowork.common.settings.user_settings import WebSearchProvider
+
+    provider = getattr(user, "web_search_provider", None)
+    key = getattr(user, "web_search_api_key", None)
+    key = key.get_secret_value() if isinstance(key, SecretStr) else (key or "")
+    if provider not in (WebSearchProvider.EXA, WebSearchProvider.BRAVE) or not key:
+        return
+    base_url = (getattr(user, "web_search_base_url", "") or "").strip() if provider is WebSearchProvider.EXA else ""
+    refusal = _search_endpoint_refusal(base_url, anton_settings) if base_url else None
+    if refusal is not None:
+        # The key was saved for that endpoint: it never goes to another one.
+        logger.warning(
+            "The organization's web search endpoint can't be used; the turn has no web search provider",
+            extra={"event": "web_search_provider_skipped", "reason": refusal},
+        )
+        return
+    anton_settings.external_search_provider = provider.value
+    if provider is WebSearchProvider.EXA:
+        anton_settings.exa_api_key = key
+        if base_url:
+            anton_settings.exa_base_url = base_url
+    else:
+        anton_settings.brave_api_key = key
+
+
+def _search_endpoint_refusal(base_url: str, anton_settings) -> str | None:
+    """Why the organization's search endpoint can't go to this turn's anton,
+    or None. The installed anton must take one (``exa_base_url``). On a
+    server with organization tenancy it never does: anton's own client isn't
+    pinned to a vetted address, so a name that resolves elsewhere later
+    (DNS rebinding) would reach an internal address. The server's own early
+    search keeps using it, through the pinned egress (`fast_search`). A
+    desktop's own machine may name any address."""
+    from cowork.handlers.jev_route import _hosted
+
+    if "exa_base_url" not in type(anton_settings).model_fields:
+        return "anton_without_exa_base_url"
+    if _hosted():
+        return "org_tenancy"
+    return None
 
 
 def anton_settings_for_user(user):
@@ -1611,7 +1664,7 @@ class AntonHarness:
                         extra=log_context(conversation_id=conv_id),
                     )
             try:
-                summaries = _turn_revision_summaries(session, turn_seed_len, prompt_text(input))
+                summaries = _turn_revision_summaries(session, turn_seed_len, question_text(input))
                 # It waits on each touched artifact's lock and parses its
                 # journal, so it runs off the event loop the server shares.
                 changes = await run_efs(
@@ -1707,7 +1760,7 @@ class AntonHarness:
             compacted = False  # set if anton compacts or hard-truncates history mid-turn
             addon_channel = addons.open(
                 str(conv_id), session,
-                task=prompt_text(input),
+                task=question_text(input),
                 progress=partial(_turn_progress, session=session, seed_len=seed_len),
                 **({"usage_observer": observer} if observer is not None else {}),
             )
@@ -1729,7 +1782,7 @@ class AntonHarness:
             if factory_workspace is not None and (owner := factory_owner_user_id()):
                 working_folders = SessionWorkingFolders(db_uri=factory_store, owner=owner, session_id=str(conv_id))
             yield TurnContext(
-                question=prompt_text(input),
+                question=question_text(input),
                 files=AgentFiles.on_this_server(
                     project_path,
                     project_id=conv_project_id,
