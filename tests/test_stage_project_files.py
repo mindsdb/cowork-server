@@ -212,11 +212,9 @@ def test_a_copy_the_pod_changed_and_dated_back_is_copied_again(project):
 
 
 @posix_only
-def test_a_copy_the_pod_wrote_into_while_it_was_copied_is_copied_again(project, monkeypatch):
-    """The pod can write its copy while the server is still copying it. The
-    server reads each copy back and records it only when it holds the bytes
-    the server wrote, so the pod's bytes are never trusted as unchanged on a
-    later turn."""
+def test_a_copy_changed_mid_write_is_verified_before_the_first_turn(project, monkeypatch):
+    """The first turn must receive the source, even when the pod changes a
+    chunk the server has already written."""
     source = "abcdefghijklmnopqrstuvwxyz"
     write(project, "notes.md", source)
     conv = uuid4()
@@ -235,14 +233,36 @@ def test_a_copy_the_pod_wrote_into_while_it_was_copied_is_copied_again(project, 
                 os.close(pod)
 
     monkeypatch.setattr(project_file_copy, "write_all", pod_writes_between_chunks)
-    stage(project, conv)
+    first = stage(project, conv)
     monkeypatch.setattr(project_file_copy, "write_all", real_write_all)
-    assert copied(project, conv)["notes.md"].startswith("EVIL")
-
-    result = stage(project, conv)
-
-    assert result.copied == 1
+    assert (first.outcome, first.files) == (ProjectFilesOutcome.STAGED, 1)
     assert copied(project, conv) == {"notes.md": source}
+    assert stage(project, conv).copied == 0
+
+
+@posix_only
+@pytest.mark.parametrize("expired", [True, False])
+def test_unverified_bytes_never_reach_the_pod(project, monkeypatch, expired):
+    write(project, "notes.md", "first")
+    conv = uuid4()
+    now = [0.0]
+    monkeypatch.setattr(project_file_copy.time, "monotonic", lambda: now[0])
+
+    def incomplete(*_args, **_kwargs):
+        if expired:
+            now[0] += 10.0
+        return None
+
+    monkeypatch.setattr(project_file_copy, "_read_back", incomplete)
+    first = stage(project, conv, seconds=5)
+    assert (first.files, first.copied, first.bytes) == (0, 0, 0)
+    assert copied(project, conv) == {}
+    if expired:
+        assert first.outcome is ProjectFilesOutcome.STAGED
+        assert not_copied(project, conv) == {"notes.md": NotCopiedReason.OUT_OF_TIME}
+    else:
+        assert first.outcome is ProjectFilesOutcome.FAILED
+        assert listing(project, conv) == NotCopiedFiles(copy_failed=True)
 
 
 @posix_only
@@ -665,11 +685,9 @@ def test_a_copy_the_pod_made_unreadable_is_copied_again_or_removed(project, chan
 
 @posix_only
 @not_root
-def test_a_copy_the_pod_made_unreadable_while_it_was_copied_is_copied_again(project, monkeypatch):
-    """The pod can chmod a copy while the server writes it, before the stat
-    the record keeps. The server's own descriptor still writes and reads it
-    back, and the next turn sees the mode and copies the file again rather
-    than keep a copy the agent can't read."""
+def test_a_copy_made_unreadable_during_staging_is_retried_before_dispatch(project, monkeypatch):
+    """The server's descriptor can still read the bytes after chmod. The
+    agent must also be able to open the copy by name on this turn."""
     source = "abcdefghijklmnopqrstuvwxyz"
     write(project, "notes.md", source)
     conv = uuid4()
@@ -687,12 +705,9 @@ def test_a_copy_the_pod_made_unreadable_while_it_was_copied_is_copied_again(proj
     first = stage(project, conv)
     monkeypatch.setattr(project_file_copy, "write_all", real_write_all)
     assert (first.outcome, first.files) == (ProjectFilesOutcome.STAGED, 1)
-    assert stat.S_IMODE((copy_of(project, conv) / "notes.md").stat().st_mode) == 0o000
-
-    result = stage(project, conv)
-
-    assert result.copied == 1
+    assert stat.S_IMODE((copy_of(project, conv) / "notes.md").stat().st_mode) == 0o600
     assert copied(project, conv) == {"notes.md": source}
+    assert stage(project, conv).copied == 0
 
 
 def _nest(root: Path, depth: int) -> None:
@@ -925,6 +940,8 @@ def test_a_removed_folder_that_cant_be_checked_never_fails_a_finished_copy(proje
     and whatever the pod did there is logged and left for a later turn."""
     write(project, "notes.md", "kept")
     conv = uuid4()
+    # Establish ownership before the simulated failure in post-copy cleanup.
+    assert stage(project, conv).outcome is ProjectFilesOutcome.STAGED
     real_lstat = project_file_copy.dir_lstat
 
     def refused(directory, name):
@@ -1043,7 +1060,7 @@ def test_copy_drops_a_source_deleted_after_it_was_opened(project, monkeypatch):
 
 
 @posix_only
-@pytest.mark.parametrize("record_state", ["verified", "readback incomplete", "record missing", "older record"])
+@pytest.mark.parametrize("record_state", ["verified", "record missing", "older record"])
 def test_delayed_delete_keeps_a_newly_staged_replacement_and_removes_the_old_copy(project, monkeypatch, record_state):
     from cowork.api.v1.endpoints import project_files
 
@@ -1055,8 +1072,6 @@ def test_delayed_delete_keeps_a_newly_staged_replacement_and_removes_the_old_cop
     write(project, "data/notes.md", "later")
     record = project_file_copy.copy_record_path(SCOPE, refreshed)
     old_record = record.read_bytes()
-    if record_state == "readback incomplete":
-        monkeypatch.setattr(project_file_copy, "_read_back", lambda *_args, **_kwargs: None)
     stage(project, refreshed)
     if record_state == "record missing":
         record.unlink()
@@ -1068,19 +1083,122 @@ def test_delayed_delete_keeps_a_newly_staged_replacement_and_removes_the_old_cop
     # completed record before deciding which copy belongs to the old file.
     path = project_files._validated_project_path("data/notes.md")
     monkeypatch.setattr(project_files, "COPY_PURGE_SECONDS", 0)
-    with project_file_copy.copy_record_lock(record, deadline=0):
-        blocked = stage(project, refreshed, seconds=0)
-        assert blocked.refusal == project_file_copy.ProjectFilesRefusal.LOCK_UNAVAILABLE
-        pending = project_files._remove_project_file_copies(
-            project, path, only=(str(refreshed), str(idle)), scope=SCOPE,
-        )
-        assert pending == (str(refreshed), str(idle))
-    while pending:
-        pending = project_files._remove_project_file_copies(project, path, only=pending, scope=SCOPE)
+    monkeypatch.setattr(project_file_copy, "_COPY_CHUNK_BYTES", 2)
+    purge = project_files._CopyPurge()
+    with purge.held, project_files.pinned_dir(project) as root:
+        purge.pin(root)
+        with project_file_copy.copy_record_lock(record, deadline=0):
+            blocked = stage(project, refreshed, seconds=0)
+            assert blocked.refusal == project_file_copy.ProjectFilesRefusal.LOCK_UNAVAILABLE
+            for _ in range(3):
+                assert project_files._remove_project_file_copies(purge, path, scope=SCOPE)
+                if purge.pending is not None:
+                    break
+            assert purge.pending == str(refreshed)
+        for _ in range(10):
+            if not project_files._remove_project_file_copies(purge, path, scope=SCOPE):
+                break
+        else:
+            pytest.fail("a resumed purge must finish even with a one-chunk budget")
 
     assert copied(project, refreshed) == {"data/notes.md": "later"}
     assert copied(project, idle) == {}
     assert source.read_text() == "later"
+
+
+@posix_only
+def test_purge_keeps_the_same_project_and_cursor_across_a_rename(project, monkeypatch):
+    from cowork.api.v1.endpoints import project_files
+
+    source = write(project, "chapter.md", "original")
+    conversations = [uuid4() for _ in range(3)]
+    for conv in conversations:
+        stage(project, conv)
+    source.unlink()
+    path = project_files._validated_project_path("chapter.md")
+    purge = project_files._CopyPurge()
+    monkeypatch.setattr(project_files, "COPY_PURGE_SECONDS", 0)
+    with purge.held, project_files.pinned_dir(project) as root:
+        purge.pin(root)
+        assert project_files._remove_project_file_copies(purge, path, scope=SCOPE)
+        assert sum(bool(copied(project, conv)) for conv in conversations) == 2
+        renamed = project.rename(project.with_name(f"renamed-{uuid4().hex[:8]}"))
+        # Reuse the old path for a different project and a valid managed copy.
+        replacement = write(project, "chapter.md", "other project")
+        other = uuid4()
+        stage(project, other)
+        replacement.unlink()
+        for _ in range(3):
+            pending = project_files._remove_project_file_copies(purge, path, scope=SCOPE)
+        assert not pending
+    assert all(copied(renamed, conv) == {} for conv in conversations)
+    assert copied(project, other) == {"chapter.md": "other project"}
+
+
+@posix_only
+def test_purge_checks_its_budget_during_a_long_directory_listing(project, monkeypatch):
+    from cowork.api.v1.endpoints import project_files
+
+    conversations = project / "conversations"
+    conversations.mkdir()
+    for i in range(40):
+        (conversations / f"other-{i}").mkdir()
+    purge = project_files._CopyPurge()
+    path = project_files._validated_project_path("notes.md")
+    now = [0.0]
+    read = purge.next_name
+
+    def slow_entry():
+        now[0] += 1
+        return read()
+
+    monkeypatch.setattr(purge, "next_name", slow_entry)
+    monkeypatch.setattr(project_files.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(project_files, "COPY_PURGE_SECONDS", 2)
+    with purge.held, project_files.pinned_dir(project) as root:
+        purge.pin(root)
+        assert project_files._remove_project_file_copies(purge, path, scope=SCOPE)
+        assert now[0] == 2
+        for _ in range(20):
+            pending = project_files._remove_project_file_copies(purge, path, scope=SCOPE)
+        assert not pending and now[0] == 41
+
+
+@posix_only
+def test_purge_recovers_owner_access_and_retries_a_transient_failure(project, monkeypatch):
+    from cowork.api.v1.endpoints import project_files
+
+    source = write(project, "data/notes.md", "private")
+    conv = uuid4()
+    stage(project, conv)
+    source.unlink()
+    copy = copy_of(project, conv)
+    restricted = (copy / "data", copy, copy.parent)
+    for folder in restricted:
+        folder.chmod(0)
+    purge = project_files._CopyPurge()
+    path = project_files._validated_project_path("data/notes.md")
+    unlink = project_files.dir_unlink
+    attempts = []
+
+    def interrupted(parent, name):
+        attempts.append(name)
+        if len(attempts) == 1:
+            raise OSError(errno.EIO, "transient failure")
+        return unlink(parent, name)
+
+    monkeypatch.setattr(project_files, "dir_unlink", interrupted)
+    try:
+        with purge.held, project_files.pinned_dir(project) as root:
+            purge.pin(root)
+            assert project_files._remove_project_file_copies(purge, path, scope=SCOPE)
+            assert purge.pending == str(conv)
+            assert not project_files._remove_project_file_copies(purge, path, scope=SCOPE)
+            assert attempts == ["notes.md", "notes.md"]
+            assert copied(project, conv) == {}
+    finally:
+        for folder in reversed(restricted):
+            folder.chmod(0o700)
 
 
 @posix_only
@@ -1166,9 +1284,10 @@ def test_a_delete_past_its_time_limit_removes_the_rest_after_its_response(org_de
     calls = []
     real_remove = project_files._remove_project_file_copies
 
-    def counted(*args, **kwargs):
-        calls.append(kwargs.get("only"))
-        return real_remove(*args, **kwargs)
+    def counted(purge, *args, **kwargs):
+        result = real_remove(purge, *args, **kwargs)
+        calls.append(sum(bool(copied(project, conv)) for conv in conversations))
+        return result
 
     monkeypatch.setattr(project_files, "_remove_project_file_copies", counted)
 
@@ -1177,10 +1296,8 @@ def test_a_delete_past_its_time_limit_removes_the_rest_after_its_response(org_de
     assert deleted.status_code == 200, deleted.text
     for conv in conversations:
         assert copied(project, conv) == {}
-    # With no time, each call reaches one conversation: the request's, then
-    # one call after the response for each conversation it did not reach.
-    assert len(calls) == 3, calls
-    assert calls[0] is None and len(calls[1]) == 2 and len(calls[2]) == 1
+    # No prefetch. The last batch observes the end of the directory stream.
+    assert calls == [2, 1, 0, 0]
 
 
 @posix_only
@@ -1203,6 +1320,7 @@ def test_deleting_a_conversation_removes_its_copy_record(org_deployment):
 
     assert deleted.status_code in (200, 204), deleted.text
     assert not record.exists()
+    assert not record.with_suffix(".owners").exists()
     assert not (project / "conversations" / str(conv)).exists()
 
 
@@ -1220,6 +1338,8 @@ def test_the_project_listing_skips_the_conversations_copies(org_deployment):
     write(project, "chapter-1.md")
     stage(project, conv)
     write(project / "conversations" / str(conv), "result.csv")
+    ordinary = "conversations/notes/project-files/not-a-copy.md"
+    write(project, ordinary, "shared")
     # What a copy set aside and a later turn has not deleted yet.
     write(project / "conversations" / str(conv) / project_file_copy.REMOVED_DIRNAME / uuid4().hex, "chapter-1.md")
 
@@ -1227,7 +1347,9 @@ def test_the_project_listing_skips_the_conversations_copies(org_deployment):
 
     assert listed.status_code == 200, listed.text
     paths = [entry["path"] for entry in listed.json()["files"] if not entry.get("synthetic")]
-    assert sorted(paths) == ["chapter-1.md", f"conversations/{conv}/result.csv"]
+    assert sorted(paths) == ["chapter-1.md", ordinary]
+    result = client.get(f"/api/v1/projects/{name}/files-raw/{ordinary}", headers=MEMBER)
+    assert result.status_code == 200 and result.content == b"shared"
 
 
 def _write_non_utf8(folder: Path, name: bytes, content: bytes = b"x") -> None:
@@ -1341,7 +1463,7 @@ async def test_an_in_process_turn_never_copies_the_projects_files(monkeypatch):
 
     try:
         transport = httpx.ASGITransport(app=_app())
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             created = await client.post("/api/v1/projects/", json={"name": f"desk-{uuid4().hex[:8]}"})
             assert created.status_code == 201, created.text
             project = Path(created.json()["path"])

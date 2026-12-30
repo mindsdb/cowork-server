@@ -67,3 +67,20 @@ def test_the_session_builder_passes_the_inline_visuals_setting():
     source = inspect.getsource(harness.AntonHarness._build_turn_session)
     assert "**supported_kwargs(ChatSessionConfig, inline_visuals=user.inline_visuals is not False)" in source
     assert UserSettings.model_fields["inline_visuals"].default is True
+
+
+def test_the_session_builder_passes_the_suggest_next_steps_setting():
+    """ENG-5349: on by default in Cowork; an older anton drops the field."""
+    from cowork.common.settings.user_settings import UserSettings
+
+    source = inspect.getsource(harness.AntonHarness._build_turn_session)
+    assert "**supported_kwargs(ChatSessionConfig, proactive_mode=user.proactive_mode is not False)" in source
+    assert UserSettings.model_fields["proactive_mode"].default is True
+
+
+def test_the_session_builder_tells_anton_where_the_person_is():
+    """ENG-5349: read only with the setting on; an older anton drops the field."""
+    source = inspect.getsource(harness.AntonHarness._build_turn_session)
+    assert "if user.proactive_mode is not False:" in source
+    assert "connectors_total=len(vault_connections), plan=await desktop_plan()" in source
+    assert "**supported_kwargs(ChatSessionConfig, user_progress=progress or None)" in source

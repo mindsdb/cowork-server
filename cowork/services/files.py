@@ -2,22 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
+import io
 import logging
 import os
-import re
 import shutil
 import stat
-from contextlib import closing
+from contextlib import ExitStack, closing
 from functools import partial
 from pathlib import Path
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 from uuid import UUID
 
 from fastapi import UploadFile
 
 from cowork.common.logger import log_context
 from cowork.common.paths import (
+    O_NOCTTY,
     O_NOFOLLOW,
+    O_NONBLOCK,
     PinnedDir,
     dir_chmod_folder,
     dir_lstat,
@@ -31,7 +34,9 @@ from cowork.common.paths import (
     open_fd,
     open_pinned_child,
     pinned_dir,
+    read_bounded,
     safe_join,
+    write_all,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession, TenantScope, scoped_storage_root
@@ -40,8 +45,15 @@ from cowork.models.file import File
 from cowork.schemas.files import FileResponse, StoredFileContent
 from cowork.services.artifact_roots import SERVER_PROJECT_FOLDERS
 from cowork.services.project_file_view import OS_FILES, WalkState, walk_ordinary_files
+from cowork.services.upload_types import checked_upload
 
 logger = logging.getLogger(__name__)
+
+#: The size of the chunks an upload is copied to storage in. A copy holds one
+#: chunk in memory at a time, so its memory stays flat whatever the file's
+#: size. The project file upload (_write_bytes_at_project_root in
+#: cowork.api.v1.endpoints.project_files) copies in the same chunks.
+UPLOAD_COPY_CHUNK_BYTES = 1024 * 1024
 
 #: Removals of an upload's folder whose row was refused, held here until each
 #: ends so the event loop keeps a reference to it.
@@ -155,71 +167,112 @@ def _restore_tree_access(parent: PinnedDir, name: str) -> None:
 
 
 def stage_project_instructions(
-    project_path: str | Path, conversation_id: str | UUID
+    project_path: str | Path, conversation_id: str | UUID, *, strict: bool = False,
 ) -> bool:
-    """Copy the project's ``anton.md`` into the conversation workspace so the
-    pod picks it up: anton reads ``<workspace>/.anton/anton.md``, but the pod's
-    workspace is the conversation dir while the project's Instructions live at
-    the project root — the same project-level/conversation-scoped delivery gap
-    as attachments. Re-copied every turn (the file is tiny), best-effort.
-    Returns whether an instruction file is in place. ``.anton/anton.md`` matches
-    anton's Workspace and cowork's project_files endpoint.
-    """
+    """Refresh the instructions the pod reads at <workspace>/.anton/anton.md.
+    False means there were no instructions, including a successful clear.
+    A cloud turn requests strict staging so an error refuses the turn before
+    it can read stale instructions. Older callers get a best-effort False."""
     try:
-        conv_seg = str(
-            UUID(str(conversation_id))
-        )  # path segment must be a real id, never `..`
-    except (ValueError, TypeError):
+        conv_seg = str(UUID(str(conversation_id)))
+        project = Path(project_path)
+        if not is_child_name(project.name):
+            raise ValueError("invalid project folder")
+        with pinned_dir(project.parent, nofollow_base=True) as parent:
+            with closing(open_pinned_child(parent, project.name)) as root:
+                if root.fd is None:
+                    # Windows local mode has no descriptor-relative no-follow open.
+                    safe_join(project, ".anton", "anton.md")
+                    safe_join(project, "conversations", conv_seg, ".anton", "anton.md")
+                return _refresh_instructions(root, conv_seg)
+    except (OSError, TypeError, ValueError) as error:
+        if strict:
+            if isinstance(error, OSError):
+                raise
+            raise OSError(errno.EINVAL, "invalid instructions path") from error
+        logger.warning("Could not stage project instructions", exc_info=True)
         return False
-    conv_root = Path(project_path) / "conversations" / conv_seg
-    # Containment: the workspace is writable by the (untrusted) pod, so resolve
-    # symlinks and refuse a dest that escapes the conversation dir — a planted
-    # `.anton` symlink must not redirect the write into another tenant's tree.
-    try:
-        dest = safe_join(conv_root, ".anton", "anton.md")
-    except ValueError:
-        logger.warning(
-            "staged instructions path escapes workspace for conversation %s",
-            conversation_id,
-        )
-        return False
-    src = _instructions_path(project_path)
-    if not src.is_file():
-        # Instructions removed at the project → clear the stale staged copy so
-        # the agent stops seeing them. Cleared by truncating IN PLACE, never by
-        # unlink: the sandbox pod caches NFS handles for this file (gVisor
-        # gofer), and deleting the inode leaves the pod failing every stat
-        # with ESTALE until the pod is recycled — retries inside the pod
-        # cannot recover it (ENG-1817). Truncation keeps the inode, so the
-        # pod's cached handle stays valid and reads empty content instead.
-        # O_NOFOLLOW + no O_CREAT: the workspace is writable by the untrusted
-        # pod and safe_join is not atomic, so a symlink planted at dest after
-        # the check must fail (ELOOP) rather than truncate its target, and a
-        # file that vanished in between must not be recreated here. Windows
-        # has no O_NOFOLLOW (the constant is 0 there), which leaves only that
-        # post-check race open; Windows runs local mode only, with no untrusted
-        # pod to plant the link (see ``cowork.common.paths``).
+
+
+def _refresh_instructions(project: PinnedDir, conv_seg: str) -> bool:
+    """Open every component without following links. Restore the workspace
+    and .anton folder modes before attempting to edit or clear an old copy."""
+    flags = O_NOFOLLOW | O_NONBLOCK | O_NOCTTY
+    with ExitStack() as stack:
         try:
-            if dest.is_file() and dest.stat().st_size > 0:
-                fd = open_fd(dest, os.O_WRONLY | os.O_TRUNC | O_NOFOLLOW)
-                os.close(fd)
-        except OSError:
-            pass
-        return False
-    try:
-        # anton.md is tiny — always overwrite rather than skip on a size/mtime
-        # match: a same-length edit that lands on the same mtime second (both
-        # files share the EFS clock) would otherwise serve stale instructions.
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        return True
-    except OSError:
-        logger.warning(
-            "could not stage instructions for conversation %s",
-            conversation_id,
-            exc_info=True,
-        )
-        return False
+            source_dir = stack.enter_context(closing(open_pinned_child(project, ".anton")))
+            src = dir_open(source_dir, "anton.md", os.O_RDONLY | flags)
+        except FileNotFoundError:
+            src = None
+        if src is not None:
+            stack.callback(os.close, src)
+            source = os.fstat(src)
+            if not stat.S_ISREG(source.st_mode) or source.st_nlink != 1:
+                raise OSError(errno.EINVAL, "expected one regular project instructions file")
+
+        if src is not None:
+            _make_dir(project, "conversations")
+        try:
+            conversations = stack.enter_context(closing(open_pinned_child(project, "conversations")))
+            if src is not None:
+                _make_dir(conversations, conv_seg)
+            workspace = stack.enter_context(closing(_open_workspace_folder(conversations, conv_seg)))
+            if src is not None:
+                _make_dir(workspace, ".anton")
+            target = stack.enter_context(closing(_open_workspace_folder(workspace, ".anton")))
+            create = os.O_CREAT if src is not None else 0
+            dst = dir_open(target, "anton.md", os.O_RDWR | create | flags, 0o600)
+        except FileNotFoundError:
+            if src is None:
+                return False
+            raise
+        stack.callback(os.close, dst)
+        before = os.fstat(dst)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise OSError(errno.EINVAL, "expected one regular staged instructions file")
+
+        # Never unlink a staged file. A warm pod may hold the inode through
+        # NFS and get ESTALE on every subsequent open if it is replaced.
+        # Check the descriptor before truncating, including on a clear.
+        if src is not None or before.st_size:
+            os.ftruncate(dst, 0)
+        if src is not None:
+            # Always restage, including same-size edits in one mtime second.
+            digest = hashlib.sha256()
+            for chunk in read_bounded(src, source.st_size):
+                write_all(dst, chunk)
+                digest.update(chunk)
+            os.fsync(dst)
+            written = os.fstat(dst)
+            os.lseek(dst, 0, os.SEEK_SET)
+            check = hashlib.sha256()
+            for chunk in read_bounded(dst, source.st_size):
+                check.update(chunk)
+            current = dir_lstat(source_dir, "anton.md")
+            if (
+                not os.path.samestat(source, current)
+                or current.st_ctime_ns != source.st_ctime_ns
+                or check.digest() != digest.digest()
+                or not _folder_still_named(source_dir, project, ".anton")
+            ):
+                raise OSError(errno.EAGAIN, "instructions changed while staging")
+
+        final = dir_lstat(target, "anton.md")
+        if (
+            not os.path.samestat(before, final)
+            or final.st_nlink != 1
+            or final.st_size != (source.st_size if src is not None else 0)
+            or (src is not None and final.st_ctime_ns != written.st_ctime_ns)
+            or not _folder_still_named(target, workspace, ".anton")
+            or not _folder_still_named(workspace, conversations, conv_seg)
+            or not _folder_still_named(conversations, project, "conversations")
+        ):
+            raise OSError(errno.EAGAIN, "staged instructions changed before dispatch")
+        return src is not None
+
+
+def _folder_still_named(folder: PinnedDir, parent: PinnedDir, name: str) -> bool:
+    return folder.fd is None or os.path.samestat(os.fstat(folder.fd), dir_lstat(parent, name))
 
 
 def project_holds_ordinary_files(project_path: str | Path) -> bool:
@@ -232,10 +285,11 @@ def project_holds_ordinary_files(project_path: str | Path) -> bool:
     first. A missing folder holds none; any other read error raises, and the
     caller decides."""
     try:
+        state = WalkState()
         with pinned_dir(project_path) as project, closing(
-            walk_ordinary_files(project, state=WalkState())
+            walk_ordinary_files(project, state=state)
         ) as walk:
-            return next(walk, None) is not None
+            return next(walk, None) is not None or state.truncated
     except (FileNotFoundError, NotADirectoryError):
         return False
 
@@ -271,48 +325,24 @@ def _instructions_path(project_path: str | Path) -> Path:
     return Path(project_path) / ".anton" / "anton.md"
 
 
-# The boilerplate of the template anton writes into ``.anton/anton.md`` when it
-# sets up a workspace (``anton.workspace.ANTON_MD_TEMPLATE``), matched as
-# loosely as anton matches it: any date, CRLF, a BOM, a reflowed comment, and
-# the heading or the date line deleted. Mirrors ``anton.workspace.
-# anton_md_user_text``, which the locked anton-agent does not ship yet (it
-# first ships in 2.26.11.9.2rc2): delete this copy and import that function
-# once the lock reaches a final anton release at or after 2.26.11.9.2.
-# tests/test_response_routing.py pins it to the installed anton's template.
-_TEMPLATE_HEADER_RE = re.compile(
-    r"\A\ufeff?\s*(?:# Anton Workspace[ \t\r]*$)?"
-    r"(?:\s*Created:[ \t]*\d{4}-\d{2}-\d{2}[ \t\r]*$)?",
-    re.MULTILINE,
-)
-_TEMPLATE_COMMENT_RE = re.compile(
-    r"<!--\s*Add project context, conventions, and notes below\.\s*"
-    r"Anton reads this file at the start of every conversation\.\s*-->"
-)
-
-
-def instructions_user_text(content: str) -> str:
-    """What the user wrote in an ``anton.md``, without anton's template
-    boilerplate: "" for a blank file or the untouched template."""
-    text = _TEMPLATE_HEADER_RE.sub("", content)
-    return _TEMPLATE_COMMENT_RE.sub("", text).strip()
-
-
 def project_has_instructions(project_path: str | Path) -> bool:
-    """Whether the project has instructions: a regular ``.anton/anton.md``
-    holding text the user wrote (``stage_project_instructions`` gives the
-    agent that file, and only when it is a regular file). The template anton
-    writes when it sets up a workspace is not instructions, so a project the
-    agent has worked in once still routes like one with none. A missing path
-    or a non-file there means none; any other read error raises. ``is_file``
-    comes first so a pipe or a device at that path is never opened."""
+    """Ignore the stock template. An incomplete read cannot rule out user instructions."""
+    from anton.workspace import anton_md_user_text
+
     path = _instructions_path(project_path)
     try:
-        if not path.is_file():
-            return False
-        content = path.read_bytes().decode("utf-8", errors="replace")
-    except (FileNotFoundError, NotADirectoryError):
+        fd = open_fd(path, os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return False
-    return bool(instructions_user_text(content))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        limit = 64 * 1024
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            content = stream.read(limit + 1)
+        return len(content) > limit or bool(anton_md_user_text(content.decode("utf-8", errors="replace")))
+    finally:
+        os.close(fd)
 
 
 class ProjectContext(NamedTuple):
@@ -343,6 +373,77 @@ def read_project_context(project_path: str | Path, *, files_known: bool, cloud: 
     )
 
 
+def project_file_names(project_path: str | Path, *, limit: int = 30) -> list[str]:
+    """Up to ``limit`` names of what the user or the agent put in a project
+    folder, as paths relative to it: its files first, then those one folder
+    down, skipping hidden entries (``.anton``), the server's own folders and
+    OS files. A missing folder holds none. In the order the folder lists them,
+    and it stops at ``limit``: every routed turn in the project reads it
+    (`response_routing.context_note`), so a large folder costs no more."""
+    def kept(entry: os.DirEntry) -> bool:
+        name = entry.name.casefold()
+        return not (name.startswith(".") or name in SERVER_PROJECT_FOLDERS or name in OS_FILES)
+
+    names: list[str] = []
+    folders: list[str] = []
+    try:
+        with os.scandir(project_path) as entries:
+            for entry in entries:
+                if len(names) >= limit:
+                    break
+                if not kept(entry):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if len(folders) < limit:
+                        folders.append(entry.name)
+                else:
+                    names.append(entry.name)
+    except FileNotFoundError:
+        return []
+    for folder in folders:
+        if len(names) >= limit:
+            break
+        try:
+            with os.scandir(os.path.join(project_path, folder)) as inner:
+                for child in inner:
+                    if len(names) >= limit:
+                        break
+                    if kept(child):
+                        names.append(f"{folder}/{child.name}" + ("/" if child.is_dir(follow_symlinks=False) else ""))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return names
+
+
+#: How much of the project's instructions file is read for its first line.
+_INSTRUCTIONS_HEAD_BYTES = 4096
+
+
+def project_instructions_line(project_path: str | Path) -> str:
+    """The first non-empty line of the project's instructions
+    (``.anton/anton.md``), or "" when it has none. Read without following a
+    link, and only its head."""
+    path = Path(project_path) / ".anton" / "anton.md"
+    try:
+        # Non-blocking, so a FIFO planted under the name can't stall the read.
+        fd = open_fd(path, os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        head = os.read(fd, _INSTRUCTIONS_HEAD_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    for line in head.splitlines():
+        line = line.strip().lstrip("#").strip()
+        if line:
+            return line
+    return ""
+
+
 def attachment_purpose(session_id: str) -> str:
     """Canonical purpose tag for conversation attachments. The composer
     uploads against a client-allocated conversation id, and the rail's
@@ -358,7 +459,7 @@ def attachment_purpose(session_id: str) -> str:
     return f"attachment:{session_id}"
 
 
-def _secure_attachments_dir(conv_dir: Path) -> PinnedDir | None:
+def _secure_attachments_dir(conv_dir: Path, dirname: str = "attachments") -> PinnedDir | None:
     """Return a symlink-safe handle for ``<conv_dir>/attachments``.
 
     The worker pod mounts the conversation dir read-write, so it can replace
@@ -383,7 +484,7 @@ def _secure_attachments_dir(conv_dir: Path) -> PinnedDir | None:
         # state (the pod mounts INTO <conv>, it does not create it), so creating
         # them is trusted. Only the `attachments` child below is agent-reachable.
         with pinned_dir(conv_dir, create=True, nofollow_base=True) as conv:
-            return _secure_workspace_child(conv, "attachments")
+            return _secure_workspace_child(conv, dirname)
     except OSError:
         return None
 
@@ -482,6 +583,110 @@ def _make_dir(parent: PinnedDir, name: str) -> None:
         pass
 
 
+# Web copies of a conversation's images, for a page (ENG-5493): a folder of
+# its own beside `attachments`, so a cloud pod, which shows every file under
+# `attachments/` to the model, never sees an image twice.
+WEB_IMAGES_DIRNAME = "attachments-web"
+# The longest side of a web copy: sharp on a full-width slide.
+WEB_IMAGE_MAX_SIDE = 1920
+# An image already this small (and no wider) is copied as it is.
+WEB_IMAGE_KEEP_BYTES = 600 * 1024
+_WEB_IMAGE_MAX_PIXELS = 60_000_000
+_WEB_IMAGE_FORMATS = {"PNG", "JPEG", "WEBP"}
+
+
+def web_image_name(file_id: UUID | str, name: str, *, converted: bool) -> str:
+    """The web copy's file name: the upload's stem and the start of its id, so
+    two pasted screenshots both called `image.png` never share a name once
+    anton's page builder copies them next to the page."""
+    leaf = Path(name).name or "image"
+    stem, suffix = Path(leaf).stem or "image", Path(leaf).suffix.lower() or ".png"
+    short = str(file_id).replace("-", "")[:8]
+    return f"{stem}-{short}{'.webp' if converted else suffix}"
+
+
+def _web_image_bytes(src: Path, size: int) -> tuple[bytes, bool] | None:
+    """The web copy of the image at *src* and whether it was converted, or None
+    when it isn't an image worth a copy (not PNG/JPEG/WebP, animated, unreadable).
+
+    Small images are kept byte for byte. Larger ones are scaled to
+    WEB_IMAGE_MAX_SIDE and saved as WebP: anton embeds a page's attached images
+    in the page, at most about 6 MB of text in all, and a retina screenshot
+    alone can pass that, so it was dropped ("NOT available").
+    """
+    from PIL import Image
+
+    try:
+        with Image.open(src) as im:
+            if im.format not in _WEB_IMAGE_FORMATS or getattr(im, "is_animated", False):
+                return None
+            if im.width * im.height > _WEB_IMAGE_MAX_PIXELS:
+                return None
+            if size <= WEB_IMAGE_KEEP_BYTES and max(im.size) <= WEB_IMAGE_MAX_SIDE:
+                return src.read_bytes(), False
+            im.load()
+            frame = im.convert("RGBA") if im.mode in ("P", "LA", "RGBA") else im.convert("RGB")
+            frame.thumbnail((WEB_IMAGE_MAX_SIDE, WEB_IMAGE_MAX_SIDE), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            frame.save(out, format="WEBP", quality=88, method=4)
+            data = out.getvalue()
+    except Exception:
+        logger.warning("could not make a web copy of an attached image", exc_info=True)
+        return None
+    return data, True
+
+
+def _existing_web_copy(web: PinnedDir, file_id: str) -> str | None:
+    """The name of the web copy already in ``<web>/<file_id>/``, if one is."""
+    try:
+        st = dir_lstat(web, file_id)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        dir_unlink(web, file_id)
+        return None
+    id_dir = open_pinned_child(web, file_id)
+    try:
+        for entry in dir_scandir(id_dir):
+            if entry.is_file(follow_symlinks=False):
+                return entry.name
+    finally:
+        id_dir.close()
+    return None
+
+
+def _write_web_copy(web: PinnedDir, file_id: str, name: str, data: bytes) -> None:
+    """Write *data* to ``<web>/<file_id>/<name>`` without following a link."""
+    try:
+        dir_mkdir(web, file_id)
+    except FileExistsError:
+        pass
+    id_dir = open_pinned_child(web, file_id)
+    try:
+        fd = dir_open(id_dir, name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW, 0o600)
+        with open(fd, "wb") as dst:
+            dst.write(data)
+    finally:
+        id_dir.close()
+
+
+def staged_attachment_path(
+    project_path: str | Path, conversation_id: UUID | str, file_id: UUID | str, name: str
+) -> Path | None:
+    """Where ``FileService.stage_conversation_attachments`` puts an attachment
+    in the project: ``<project>/conversations/<conv>/attachments/<file_id>/<name>``.
+    None for an id that isn't one, so no segment can be ``..``."""
+    try:
+        conv_seg = str(UUID(str(conversation_id)))
+        file_seg = str(UUID(str(file_id)))
+    except (ValueError, TypeError):
+        return None
+    leaf = Path(name).name
+    if not leaf or leaf in {".", ".."}:
+        return None
+    return Path(project_path) / "conversations" / conv_seg / "attachments" / file_seg / leaf
+
+
 def _stage_attachment(
     attach: PinnedDir, file_id: str, name: str, src: Path, size: int
 ) -> None:
@@ -549,16 +754,27 @@ def upload_basename(*, name: str | None) -> str | None:
     return None if basename in ("", ".", "..") else basename
 
 
-def _write_upload(file_dir: Path, name: str, contents: bytes) -> Path:
-    """Write an upload into its own new folder, or leave no folder behind."""
+class _WrittenUpload(NamedTuple):
+    """Where _write_upload put an upload, and how many bytes it copied."""
+
+    path: Path
+    size: int
+
+
+def _write_upload(*, file_dir: Path, name: str, source: BinaryIO) -> _WrittenUpload:
+    """Copy ``source``, from where it stands to its end, into a new file in its
+    own new folder, in chunks of UPLOAD_COPY_CHUNK_BYTES. Any failure, one
+    halfway through the copy included, leaves no folder behind."""
     try:
         file_dir.mkdir(parents=True)
         dest = file_dir / name
-        dest.write_bytes(contents)
+        with dest.open("wb") as out:
+            shutil.copyfileobj(source, out, UPLOAD_COPY_CHUNK_BYTES)
+            size = out.tell()
     except Exception:
         shutil.rmtree(file_dir, ignore_errors=True)
         raise
-    return dest
+    return _WrittenUpload(path=dest, size=size)
 
 
 def _insert_file(session, *, file: File) -> File:
@@ -576,30 +792,54 @@ def _files_root(scope: TenantScope) -> Path:
 
 
 async def store_file(
-    *, scope: TenantScope, filename: str, content_type: str, data: bytes, purpose: str
+    *,
+    scope: TenantScope,
+    filename: str,
+    content_type: str,
+    source: BinaryIO,
+    purpose: str,
+    check_type: bool = False,
 ) -> File:
-    """Save ``data`` as a new file named ``filename``, which the caller has
-    already reduced to a safe basename (upload_basename), and return its
-    loaded row.
+    """Save what ``source`` holds, from where it stands to its end, as a new
+    file named ``filename``, which the caller has already reduced to a safe
+    basename (upload_basename), and return its loaded row.
 
     The storage root refuses a scope with no organization where files are
     partitioned (scoped_storage_root), so a missing principal fails before any
-    bytes hit disk. The bytes go to the file store, then the row to the
-    database, each in a worker thread of its own: no pooled connection waits on
-    the file server, and the event loop waits for neither.
+    bytes hit disk. The bytes are copied to the file store in chunks of
+    UPLOAD_COPY_CHUNK_BYTES, so memory stays flat whatever the file's size,
+    then the row goes to the database, each in a worker thread of its own: no
+    pooled connection waits on the file server, and the event loop waits for
+    neither. The row's size is the count of bytes copied.
+
+    When content safety is required, at most MAX_FILE_BYTES + 1 bytes are read
+    from ``source`` and checked (check_file_bytes refuses more than
+    MAX_FILE_BYTES with 413), and the store gets exactly those checked bytes,
+    never ``source`` again.
+
+    With ``check_type``, a file whose type is not allowed raises
+    UnsupportedFileType (cowork.services.upload_types) and nothing is stored.
     """
-    from cowork.services.content_safety import check_file_bytes
-    await check_file_bytes(data, content_type=content_type or '', purpose='input', scope=scope)
+    from cowork.services.content_safety import ContentSafetySettings, MAX_FILE_BYTES, check_file_bytes
+    if ContentSafetySettings().required:
+        checked = source.read(MAX_FILE_BYTES + 1)
+        await check_file_bytes(checked, content_type=content_type or '', purpose='input', scope=scope)
+        source = io.BytesIO(checked)
+    if check_type:
+        source = checked_upload(source, filename)
     file = File(
         filename=filename,
         content_type=content_type or "application/octet-stream",
-        size=len(data),
+        size=0,
         purpose=purpose,
         path="",
     )
     file_dir = _files_root(scope) / str(file.id)
-    dest = await run_efs(partial(_write_upload, file_dir, filename, data), scope=scope)
-    file.path = str(dest)
+    written = await run_efs(
+        partial(_write_upload, file_dir=file_dir, name=filename, source=source), scope=scope
+    )
+    file.size = written.size
+    file.path = str(written.path)
     try:
         return await run_db(partial(_insert_file, file=file), scope=scope)
     except Exception:
@@ -611,14 +851,20 @@ async def store_file(
 
 
 async def save_upload(upload: UploadFile, *, purpose: str, scope: TenantScope) -> File:
-    """Save an uploaded file in ``scope`` (store_file) and return its row."""
-    contents = await upload.read()
+    """Save an uploaded file in ``scope`` (store_file) and return its row,
+    or raise UnsupportedFileType for a type users may not upload.
+
+    store_file copies the upload in chunks straight from its spool, the
+    temporary file Starlette's multipart parser wrote and rewound to its start
+    (starlette.formparsers.MultiPartParser), so memory stays flat whatever the
+    file's size."""
     return await store_file(
         scope=scope,
         filename=upload_basename(name=upload.filename) or "upload",
         content_type=upload.content_type,
-        data=contents,
+        source=upload.file,
         purpose=purpose,
+        check_type=True,
     )
 
 
@@ -852,3 +1098,62 @@ class FileService:
         finally:
             attach.close()
         return staged
+
+    def stage_web_images(
+        self, conversation_id: UUID | str, project_path: str | Path
+    ) -> dict[str, Path]:
+        """Web copies of this conversation's images, for a page (ENG-5493):
+        ``<project>/conversations/<conv>/attachments-web/<file_id>/<web name>``,
+        each named uniquely (``web_image_name``) and scaled down when large
+        (``_web_image_bytes``). Returns file id -> the copy's path.
+
+        For a turn run in this server, which hands the agent these paths. Same
+        guards as stage_conversation_attachments: the folder pinned without
+        following a link, only bytes under this org's files root, a deleted
+        attachment's copy pruned. A copy already there is kept, since a file
+        id's bytes never change. Best-effort per file.
+        """
+        try:
+            conv_seg = str(UUID(str(conversation_id)))
+        except (ValueError, TypeError):
+            return {}
+        conv_dir = Path(project_path) / "conversations" / conv_seg
+        web = _secure_attachments_dir(conv_dir, WEB_IMAGES_DIRNAME)
+        if web is None:
+            logger.warning("could not secure the web images dir for conversation %s", conversation_id)
+            return {}
+        try:
+            files_root = self._root_dir().resolve()
+        except Exception:
+            files_root = None
+        out: dict[str, Path] = {}
+        kept: set[str] = set()
+        try:
+            for row in self.list_file_rows(attachment_purpose(str(conversation_id))):
+                if not (row.content_type or "").startswith("image/") or not row.path:
+                    continue
+                try:
+                    src = Path(row.path)
+                    if not src.is_file():
+                        continue
+                    if files_root is not None and files_root not in src.resolve().parents:
+                        continue
+                    file_id = str(row.id)
+                    existing = _existing_web_copy(web, file_id)
+                    if existing is None:
+                        made = _web_image_bytes(src, row.size or src.stat().st_size)
+                        if made is None:
+                            continue
+                        data, converted = made
+                        existing = web_image_name(file_id, src.name, converted=converted)
+                        _write_web_copy(web, file_id, existing, data)
+                    kept.add(file_id)
+                    out[file_id] = conv_dir / WEB_IMAGES_DIRNAME / file_id / existing
+                except (OSError, ValueError):
+                    logger.warning(
+                        "could not make a web copy of attachment %s", getattr(row, "id", "?"), exc_info=True,
+                    )
+            _prune_staged_attachments(web, kept)
+        finally:
+            web.close()
+        return out

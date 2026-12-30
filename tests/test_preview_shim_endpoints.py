@@ -17,15 +17,17 @@ _HTML = "<html><head></head><body><h1>Report</h1></body></html>"
 
 
 def test_shim_is_present_without_comments():
-    out = prepare_preview_html(_HTML, comments=False)
+    out = prepare_preview_html(_HTML, comment_layer=None)
     assert "anton-preview" in out
     assert "anton-comments" not in out
 
 
-def test_comments_layer_rides_on_top_of_the_shim():
-    out = prepare_preview_html(_HTML, comments=True)
+@pytest.mark.parametrize("version", [1, 2])
+def test_comments_layer_rides_on_top_of_the_shim(version):
+    out = prepare_preview_html(_HTML, comment_layer=version)
     assert out.index("anton-preview") < out.index("anton-comments")
     assert out.index("anton-comments") < out.index("</body>")
+    assert f"var V2 = {version} === 2;" in out
 
 
 # Absolute and protocol-relative URLs, up to the first quote, space, bracket or paren.
@@ -34,18 +36,18 @@ _REMOTE_REF_RE = re.compile(r"(?:https?:)?//[a-z0-9-]+(?:\.[a-z0-9-]+)+[^\s'\"<>
 _NOT_FETCHED = {"http://www.w3.org/2000/svg"}
 
 
-@pytest.mark.parametrize("comments", [False, True])
-def test_injection_references_no_remote_host(comments):
+@pytest.mark.parametrize("comment_layer", [None, 1, 2])
+def test_injection_references_no_remote_host(comment_layer):
     # On web the preview is a srcdoc that inherits the app shell's CSP, so a
     # remote file the platform injects is blocked and the shim reports the
     # block as the artifact's own error (the comment layer's Google Fonts
     # link did exactly that on every web HTML preview).
-    out = prepare_preview_html(_HTML, comments=comments)
+    out = prepare_preview_html(_HTML, comment_layer=comment_layer)
     assert [ref for ref in _REMOTE_REF_RE.findall(out) if ref not in _NOT_FETCHED] == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("query, expect_comments", [(b"", False), (b"__antonComments=1", True)])
+@pytest.mark.parametrize("query, expect_comments", [(b"", None), (b"__antonComments=1", 1), (b"__antonComments=2", 2)])
 async def test_proxy_root_document_gets_the_shim(tmp_path, monkeypatch, query, expect_comments):
     # Fullstack previews never reach the file endpoints above; the proxy is
     # their equivalent injection point. Storage is native there, so the shim's
@@ -101,7 +103,11 @@ async def test_proxy_root_document_gets_the_shim(tmp_path, monkeypatch, query, e
     assert response.status_code == 200
     body = response.body.decode("utf-8")
     assert "anton-preview" in body
-    assert ("anton-comments" in body) is expect_comments
+    if expect_comments:
+        assert "anton-comments" in body
+        assert f"var V2 = {expect_comments} === 2;" in body
+    else:
+        assert "anton-comments" not in body
     assert 'content="/api/v1/artifacts/proxy/shim-proxy-test-token"' in body
     # The upstream's stale length (60 bytes) must not survive the patch; the
     # framework recomputes it from the injected body.

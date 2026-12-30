@@ -443,3 +443,116 @@ def test_the_route_accepts_exactly_the_formats_the_card_lists(tmp_path, local_mo
         )
         expected = 200 if export_format in listed else 422
         assert response.status_code == expected, (export_format, response.text)
+
+
+# ── a slide deck's own exports ───────────────────────────────────────────────
+
+_DECK_HTML = "<!doctype html><html><body><section>One</section></body></html>"
+
+
+def _deck_cards(world, viewer: str) -> dict[str, dict]:
+    with _scoped(world.org_id, viewer) as session:
+        cards = [card.to_json() for card in artifacts_ep._artifact_cards(session, [world.source])]
+    return {card["slug"]: card for card in cards}
+
+
+@pytest.fixture
+def deck_world(tmp_path, org_deployment):
+    """An org project holding a deck its creator owns, the same page not
+    marked a deck, and a full-stack app whose metadata says deck."""
+    org_id, creator, member = str(uuid4()), str(uuid4()), str(uuid4())
+    project = make_project(tmp_path, org_id)
+    source = project_root(project)
+    ids = {}
+    for slug, files, metadata in (
+        ("deck", {"index.html": _DECK_HTML}, {"type": "html-app", "primary": "index.html", "presentation": True}),
+        ("page", {"index.html": _DECK_HTML}, {"type": "html-app", "primary": "index.html"}),
+        (
+            "app",
+            {"static/index.html": _DECK_HTML, "backend.py": "x = 1\n"},
+            {"type": "fullstack-stateless-app", "primary": "static/index.html", "presentation": True},
+        ),
+        ("loose", {"index.html": _DECK_HTML}, {"type": "html-app", "primary": "index.html", "presentation": "yes"}),
+    ):
+        ids[slug], _folder = _write_artifact(source.base, slug, files, **metadata)
+        with _scoped(org_id, creator) as session:
+            ownership.record_artifact_owner(session, project.id, slug, creator, action="create")
+    return SimpleNamespace(org_id=org_id, creator=creator, member=member, project=project, source=source, ids=ids)
+
+
+def test_org_cards_offer_deck_exports_while_org_export_is_off(deck_world):
+    """Org export stays off for documents; a deck's exports convert nothing on the server."""
+    cards = _deck_cards(deck_world, deck_world.creator)
+
+    assert cards["deck"]["presentation"] is True
+    assert cards["deck"]["capabilities"]["deckExports"] == ["pdf", "pptx", "google-slides"]
+    assert cards["deck"]["capabilities"]["exportFormats"] == []
+    for slug in ("page", "app", "loose"):
+        assert "presentation" not in cards[slug]
+        assert cards[slug]["capabilities"]["deckExports"] == []
+
+
+def test_a_member_who_cannot_edit_the_deck_gets_pdf_only(deck_world):
+    cards = _deck_cards(deck_world, deck_world.member)
+
+    assert cards["deck"]["capabilities"]["canEdit"] is False
+    assert cards["deck"]["capabilities"]["deckExports"] == ["pdf"]
+
+
+async def test_the_org_workspace_response_offers_deck_exports(deck_world, monkeypatch):
+    _role_permissions(monkeypatch, artifact_manage=True)
+    with _scoped(deck_world.org_id, deck_world.creator) as session:
+        result = await workspace_ep.artifact_source(
+            str(deck_world.project.id), deck_world.ids["deck"], session.scope, path=None
+        )
+
+    assert result["capabilities"]["deckExports"] == ["pdf", "pptx", "google-slides"]
+    assert result["capabilities"]["exportFormats"] == []
+
+
+@pytest.mark.parametrize(
+    ("can_address", "expected"), [(True, ["pdf", "pptx", "google-slides"]), (False, ["pdf"])]
+)
+async def test_the_live_recheck_keeps_the_agent_exports_only_for_who_may_run_a_turn(
+    monkeypatch, can_address, expected
+):
+    from cowork.services import product_permissions
+
+    async def decide(_scope, permission):
+        return can_address if permission == "product.execute" else True
+
+    monkeypatch.setattr(product_permissions, "has_product_permission", decide)
+    monkeypatch.setattr(workspace_ep, "has_product_permission", decide)
+    current = await workspace_ep._current_capabilities(
+        TenantScope(org_mode=True, org_id="org", user_id="user"),
+        {
+            "canEdit": True,
+            "canAddressWithAgent": True,
+            "canResolveComments": True,
+            "exportFormats": [],
+            "deckExports": ["pdf", "pptx", "google-slides"],
+        },
+    )
+
+    assert current["deckExports"] == expected
+
+
+def test_the_local_workspace_response_offers_deck_exports_beside_the_conversions(
+    tmp_path, local_mode, monkeypatch
+):
+    source = _local_source(tmp_path)
+    artifact_id, folder = _write_artifact(
+        source.base, "deck", {"index.html": _DECK_HTML}, type="html-app", primary="index.html", presentation=True
+    )
+    monkeypatch.setattr(
+        workspace_ep,
+        "review_artifact_for_request",
+        awaitable(lambda *_args: (source, folder, ArtifactMetadata.parse((folder / "metadata.json").read_text()), True)),
+    )
+    from cowork.server import create_app
+
+    response = TestClient(create_app()).get(f"/api/v1/artifacts/workspace/local/{artifact_id}")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["capabilities"]["deckExports"] == ["pdf", "pptx", "google-slides"]
+    assert response.json()["capabilities"]["exportFormats"] == ["docx"]

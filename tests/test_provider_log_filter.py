@@ -235,7 +235,6 @@ async def test_real_credential_probe_keeps_verdict_but_sanitizes_log(
             raise error
         return session
 
-    monkeypatch.setattr(probe_module, "_probe_tmp_dir", lambda: tmp_path)
     monkeypatch.setattr(probe_module, "build_chat_session", build)
     monkeypatch.setattr(probe_module, "close_session_scratchpads", lambda s, **kwargs: closed.append(s))
     logged = owned_logger(probe_module.__name__)
@@ -248,7 +247,6 @@ async def test_real_credential_probe_keeps_verdict_but_sanitizes_log(
     prefix = "Could not start probe: " if stage == "build" else "Probe crashed: "
     assert outcome.error == prefix + str(error)
     assert closed == ([] if stage == "build" else [session])
-    assert not list(tmp_path.glob("probe-*.env"))
     _assert_safe(caplog, logged.logger.name)
     assert PRIVATE not in logged.output()
     assert PRIVATE in repr(error.body)
@@ -271,7 +269,7 @@ async def test_real_probe_handler_keeps_sse_outcome_but_sanitizes_iteration_erro
         form=SimpleNamespace(form_id="probe-form", model_dump=lambda: {"form_id": "probe-form"})))
     monkeypatch.setattr(handler_module, "_read_probe_settings",
                         lambda _session: SimpleNamespace(resolved_planning_provider=None))
-    monkeypatch.setattr("cowork.services.providers.web_tool_kwargs_for", lambda _: {})
+    monkeypatch.setattr("cowork.services.providers.web_tool_kwargs_for", lambda _, **__: {})
     monkeypatch.setattr(handler_module.ProbeHandler, "_build_llm_client", lambda *a, **kw: object())
     monkeypatch.setattr(handler_module, "CredentialProbe", lambda **kw: SimpleNamespace(run=failed_probe))
     logged = owned_logger(handler_module.__name__)

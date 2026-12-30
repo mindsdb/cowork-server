@@ -123,7 +123,9 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError
+from anton.core.mcp.access import returns_records
+from anton.core.mcp.names import parse_namespaced_tool_name
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, ValidationError
 
 from cowork.common.history_scrub import scrub_credentials
 from cowork.common.logger import get_logger
@@ -149,16 +151,6 @@ from cowork.schemas.project_files import CANONICAL_PROJECT_MEMORY_PATHS
 
 if TYPE_CHECKING:
     from anton.core.mcp.names import ToolNameParts
-
-try:
-    from anton.core.mcp.access import returns_records
-    from anton.core.mcp.names import parse_namespaced_tool_name
-except ImportError:
-    # An anton older than mindsdb/anton#585 cannot say which connector tools
-    # return the customer's records. There no connector tool is evidence
-    # (_records_tool).
-    returns_records = None
-    parse_namespaced_tool_name = None
 
 logger = get_logger(__name__)
 
@@ -190,6 +182,36 @@ _MEMORY_FOLDERS = frozenset(
 )
 
 
+# The notes anton puts into printed output it cut (anton.core.backends.wire):
+# one where the text was left out and one after the kept end. Their numbers
+# are not what the cell printed. History rows can hold the single note older
+# anton wrote, with the sentence that introduced the kept end.
+_TRUNCATION_NOTES = re.compile(
+    r"\n(?:\.\.\.)?\nAttention! The output (?:has been|was) truncated because it reached the [^\n]*(?:\n(?:\.\.\.\n)?|\Z)"
+    r"|\n\n\.\.\. \(truncated, \d+ chars total\)[^\n]*(?:\nThe last [\d,]+ characters of the output follow\.)?(?:\n+|\Z)"
+)
+
+
+# How the note says where the pad keeps the whole output, which later cells read.
+_SAVED_OUTPUT_NAME = "last_output"
+_SAVED_OUTPUT_NOTE = f"available in the variable `{_SAVED_OUTPUT_NAME}`"
+
+
+def _without_truncation_notes(stdout: str) -> str:
+    """``stdout`` with a line break for each note, so the text on its two
+    sides is not read as one number."""
+    return _TRUNCATION_NOTES.sub("\n", stdout)
+
+
+# What anton puts before a print_to_user() text it cut (anton.core.backends.user_text).
+_SHOWN_CUT_NOTE = re.compile(r"\AShowing the first [\d,]+ of [\d,]+ characters\.\n\n")
+
+
+def shown_text(message: str) -> str:
+    """The text of a print_to_user() message, without the note that it was cut."""
+    return _SHOWN_CUT_NOTE.sub("", message)
+
+
 class CellResult(BaseModel):
     """A scratchpad cell's result as anton sends it, json.dumps(asdict(Cell)),
     or as the formatter rebuilds it from a replayed history row. What the cell
@@ -198,7 +220,7 @@ class CellResult(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    stdout: str
+    stdout: Annotated[str, AfterValidator(_without_truncation_notes)]
     code: str = ""
     description: str = ""
 
@@ -296,6 +318,9 @@ class TurnStep:
     # from data such a cell read names it. Only the last MAX_EARLIER_CELLS
     # such cells are read.
     earlier_turn: bool = False
+    # What the cell showed the user with print_to_user(). Anton sends it as a
+    # message of its own, so it is not in the cell's stdout.
+    shown: str = ""
 
 
 @dataclass(frozen=True)
@@ -968,11 +993,17 @@ def _describe_steps(steps: Sequence[TurnStep]) -> list[_DescribedStep]:
         if not ran_cell(step):
             continue
         cell = step.cell if step.cell is not None else _cell_result(step.content)
+        if step.shown:
+            # The matcher reads only stdout, so what the cell showed joins it.
+            cell = cell or CellResult(stdout="")
+            cell = cell.model_copy(update={"stdout": f"{cell.stdout}\n{step.shown}"})
         code = call.code or (cell.code if cell is not None else "")
         pad = pads.setdefault(call.name, _Pad())
         reading = read_cell(code, names=pad.names, functions=pad.functions, clients=pad.clients)
         drawn_from = pad.drawn_from(reading.loaded_names) - {step.tool_use_id}
         pad.record(reading, tool_use_id=step.tool_use_id)
+        if _SAVED_OUTPUT_NOTE in step.content:
+            pad.lineage[_SAVED_OUTPUT_NAME] = drawn_from | {step.tool_use_id}
         described_cell = _describe_cell(
             step, code=code, reading=reading, cell=cell, drawn_from=drawn_from, memory_cells=memory_cells,
         )
@@ -1006,10 +1037,7 @@ def _records_tool(*, name: str) -> ToolNameParts | None:
     ``returns_records`` says the tool returns the customer's records, such
     as CRM objects or campaign analytics. None for any other name: a tool
     anton runs itself, a connector tool that returns docs, schema or account
-    details, a write tool, a tool of an engine anton has not classified, and
-    every name when the installed anton cannot classify them."""
-    if parse_namespaced_tool_name is None:
-        return None
+    details, a write tool, or a tool of an engine anton has not classified."""
     parts = parse_namespaced_tool_name(name=name)
     if parts is None or not returns_records(engine=parts.engine, tool=parts.tool_name):
         return None

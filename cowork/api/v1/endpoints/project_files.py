@@ -5,7 +5,9 @@ This is not necessarily final state — it was migrated to eliminate
 compat stubs and may be refactored later.
 """
 
+import asyncio
 import errno
+import io
 import logging
 import mimetypes
 import ntpath
@@ -21,19 +23,22 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any, BinaryIO, NamedTuple
 from uuid import UUID
 
+from anton.core.artifacts import staging_contract as sc
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from cowork.api.body_limits import UploadFormRoute
 from cowork.api.v1.content_disposition import attachment_disposition
 from cowork.api.v1.endpoints.connectors.sharepoint import (
     _KEY_NO_LONGER_WORKS,
     _granted_site,
     _stored_connection,
 )
+from cowork.preview_host.listener import current_preview_listener, preview_url
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, WindowProof, require
 from cowork.api.v1.pinned_response import PinnedStreamingResponse
 
@@ -64,7 +69,7 @@ from cowork.db.scoped import (
     TenantScope,
     get_tenant_scope,
 )
-from cowork.db.units import FilesystemBusy, run_efs, run_efs_unit
+from cowork.db.units import FilesystemBusy, run_efs, run_efs_cleanup, run_efs_unit
 from cowork.models.project import Project
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, get_principal
@@ -79,19 +84,24 @@ from cowork.schemas.project_files import (
     ProjectUploadResult,
 )
 from cowork.schemas.shared_resources import MutableResourceCapabilities
-from cowork.services import folder_listing
+from cowork.services import artifact_bundle, folder_listing
 from cowork.schemas.sharepoint import (
     SharePointImportedFile,
     SharePointImportResponse,
     SharePointSkippedItem,
 )
+from cowork.services.artifact_ownership import project_root_source
+from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifact_owner
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
     PROJECT_FILES_DIRNAME,
     REMOVED_DIRNAME,
     SERVER_PROJECT_FOLDERS,
+    ArtifactLocation,
     ProjectRow,
+    artifact_location,
+    is_artifact_housekeeping,
     recorded_source,
     workspace_conversation_id,
 )
@@ -102,8 +112,17 @@ from cowork.services.connectors.sharepoint import (
     SharePointError,
     SharePointErrorKind,
 )
-from cowork.services.project_file_copy import CopyLockBusy, copy_matches_current_file, copy_record_lock, copy_record_path
+from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES, _open_workspace_folder
+from cowork.services.project_file_copy import (
+    CopyComparison,
+    CopyLockBusy,
+    copy_matches_current_file,
+    copy_record_lock,
+    copy_record_path,
+    open_copy_workspace,
+)
 from cowork.services.project_file_view import ABSENT_ERRNOS, NOT_A_PROJECT_FILE_NAME, ordinary_path
+from cowork.services.upload_types import UnsupportedFileType, check_text, checked_upload
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
 from cowork.services.shared_resources import (
@@ -123,7 +142,7 @@ logger = logging.getLogger(__name__)
 # discoverable by reading scoped.py. (preview_asset checks a mount token
 # instead of taking ScopedSessionDep, but the token is scoped per-mount, not
 # a bypass, so it needs nothing of its own here.)
-router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
+router = APIRouter(route_class=UploadFormRoute, dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
@@ -155,6 +174,15 @@ def _workspaces_private(scope: TenantScope) -> bool:
     )
 
 
+def _workspace_segment(rel_posix: str) -> str | None:
+    """The `<id>` of a `conversations/<id>` path, or None for a shared project file.
+    Case-folded: a case-insensitive disk opens the same folder for any spelling."""
+    parts = rel_posix.split("/", 2)
+    if len(parts) < 2 or parts[0].casefold() != CONVERSATIONS_DIRNAME:
+        return None
+    return parts[1]
+
+
 @dataclass(frozen=True)
 class _PreviewMount:
     """A directory one preview token may read, and who may read it.
@@ -184,6 +212,13 @@ class _PreviewMount:
     # without re-reading the scope.
     workspaces_private: bool
     expires_at: float
+    # In org mode one project's artifacts tree holds every member's artifacts,
+    # some hidden from others, so a mount reaches only the artifact folder its file
+    # was minted in and those the minter could see at the mint. A folder made
+    # after the mint stays out of reach until the page is mounted again.
+    artifact_folder: ArtifactLocation | None = None
+    artifacts_private: bool = False
+    visible_artifacts: frozenset[ArtifactLocation] = frozenset()
 
     def readable_by(self, scope: TenantScope) -> bool:
         """Where projects are partitioned (org mode, or a person's partition)
@@ -207,6 +242,20 @@ class _PreviewMount:
         mounted file itself lived in is reachable, and a mount taken on a shared
         file reaches no workspace at all.
         """
+        if self.artifacts_private:
+            try:
+                parts = target.relative_to(self.project_base).parts
+            except ValueError:
+                return False
+            if is_artifact_housekeeping(parts):
+                return False
+            location = artifact_location(parts)
+            if (
+                location is not None
+                and location != self.artifact_folder
+                and location not in self.visible_artifacts
+            ):
+                return False
         if not self.workspaces_private:
             # Nowhere keeps workspaces apart (desktop, the operator view, a
             # partition's own projects, or a deployment that shares
@@ -216,10 +265,8 @@ class _PreviewMount:
             rel = target.relative_to(self.project_base).as_posix()
         except ValueError:
             return False
-        parts = rel.split("/", 2)
-        if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
-            return True  # shared project file
-        return parts[1] == self.workspace
+        segment = _workspace_segment(rel)
+        return segment is None or segment == self.workspace
 
 
 _PROJECT_PREVIEW_MOUNTS: dict[str, _PreviewMount] = {}
@@ -233,13 +280,16 @@ def _mount_workspace(target: Path, base: Path) -> str | None:
         rel = target.relative_to(base.resolve()).as_posix()
     except (ValueError, OSError):
         return None
-    parts = rel.split("/", 2)
-    if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
-        return None
-    return parts[1]
+    return _workspace_segment(rel)
 
 
-def _register_preview_mount(target: Path, base: Path, scope: TenantScope) -> str:
+def _register_preview_mount(
+    target: Path,
+    base: Path,
+    scope: TenantScope,
+    *,
+    visible_artifacts: frozenset[ArtifactLocation] = frozenset(),
+) -> str:
     """Mint a token for `target`'s directory and bind it to the caller.
 
     Expired records are dropped here rather than on read: minting is rare and
@@ -276,6 +326,9 @@ def _register_preview_mount(target: Path, base: Path, scope: TenantScope) -> str
         user_id=scope.user_id,
         workspaces_private=_workspaces_private(scope),
         expires_at=now + PREVIEW_TOKEN_TTL_SECONDS,
+        artifact_folder=_artifact_location_of(target, base),
+        artifacts_private=scope.org_mode,
+        visible_artifacts=visible_artifacts,
     )
     return token
 
@@ -549,7 +602,7 @@ def _instructions_fields_from_access(
         if modified is not None
         else None
     )
-    can_change = not pending and access.can_change(project.created_by)
+    can_change = not pending and access.can_edit_project_instructions(project)
     return {
         "attribution": access.attribution(
             PROJECT_INSTRUCTIONS,
@@ -608,6 +661,28 @@ def _instructions_fields(
     )
 
 
+INSTRUCTIONS_EDITOR_REFUSAL = (
+    "Only the project's owner or an editor can edit project instructions"
+)
+
+
+def _require_project_editor(project_name: str, scoped: ScopedSession) -> None:
+    """403 unless the caller may change the project's files: its owner or
+    an editor in MindsHub mode (ENG-5283; a viewer reads only), anyone in
+    scope elsewhere. 404 for a project they can't see. Every route that
+    writes, uploads or deletes a project file asks this first."""
+    from cowork.services.project_access import (
+        VIEWER_WRITE_REFUSAL,
+        edits_project,
+        visibility_applies,
+    )
+
+    if not visibility_applies(scoped.scope):
+        return
+    if not edits_project(scoped, _project_for_name(project_name, scoped)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=VIEWER_WRITE_REFUSAL)
+
+
 def _require_instructions_change(
     project_name: str,
     scoped: ScopedSession,
@@ -629,10 +704,18 @@ def _require_instructions_change(
             scoped.refresh(project)
         if project.name != selected_name:
             raise HTTPException(status_code=404, detail="Project not found")
-        access.require_change(
-            project.created_by,
-            detail="Only the project creator or an organization admin can edit project instructions",
-        )
+        if not access.can_edit_project_instructions(project):
+            from cowork.services.project_access import (
+                ORG_GENERAL_INSTRUCTIONS_REFUSAL,
+                instructions_take_an_admin,
+                visibility_applies,
+            )
+
+            admin_only = visibility_applies(scoped.scope) and instructions_take_an_admin(project)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=ORG_GENERAL_INSTRUCTIONS_REFUSAL if admin_only else INSTRUCTIONS_EDITOR_REFUSAL,
+            )
         coordination.enter_context(
             access.coordination_lock(
                 PROJECT_INSTRUCTIONS,
@@ -664,6 +747,26 @@ def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
 
 
 _COPY_DIRNAMES = frozenset({PROJECT_FILES_DIRNAME, REMOVED_DIRNAME})
+
+
+def _in_conversation_workspace(rel_posix: str) -> bool:
+    """Whether a project path sits in a `conversations/<id>/` workspace: a
+    conversation's uploads, its scratch output and the staged folders it kept.
+    Those are the conversation's files, not the project's, so the project files
+    listing leaves them out. A `conversations/` folder whose child is not a
+    conversation id is the user's own and stays listed."""
+    seg = _workspace_segment(rel_posix)
+    # Something below the id: a file named like an id directly in
+    # `conversations/` is not a workspace.
+    if seg is None or len(rel_posix.split("/", 2)) < 3:
+        return False
+    try:
+        UUID(seg)
+    except ValueError:
+        return False
+    return True
+
+
 def _conversation_workspace_ok(
     rel_posix: str, scoped: ScopedSession, cache: dict | None = None
 ) -> bool:
@@ -677,10 +780,9 @@ def _conversation_workspace_ok(
     scope = scoped.scope
     if not _workspaces_private(scope):
         return True
-    parts = rel_posix.split("/", 2)
-    if len(parts) < 2 or parts[0] != CONVERSATIONS_DIRNAME:
+    seg = _workspace_segment(rel_posix)
+    if seg is None:
         return True  # shared project file
-    seg = parts[1]
     if cache is not None and seg in cache:
         return cache[seg]
     try:
@@ -724,12 +826,132 @@ def _is_project_files_copy(rel_posix: str, scope: TenantScope) -> bool:
     case-folded, as a case-insensitive file system would open them."""
     if not scope.org_mode:
         return False
-    parts = rel_posix.split("/", 3)
-    return (
-        len(parts) >= 3
-        and parts[0].casefold() == CONVERSATIONS_DIRNAME
-        and parts[2].casefold() in _COPY_DIRNAMES
-    )
+    return _in_conversation_workspace(rel_posix) and rel_posix.split("/", 3)[2].casefold() in _COPY_DIRNAMES
+
+
+def _require_artifact_not_hidden_for_mutation(
+    project_name: str, path: _ValidatedProjectPath, scoped: ScopedSession
+) -> None:
+    """403 "Artifact owner is unknown", as for a missing artifact folder, when
+    a PUT or DELETE targets an artifact hidden from the caller, so the
+    generic routes don't confirm that it exists. Runs before
+    _require_artifact_owner_for_mutation, which then decides everything else.
+    Conversation roots are their creator's alone already
+    (_require_workspace_path)."""
+    if not scoped.scope.org_mode:
+        return
+    location = artifact_location(path.parts)
+    if location is None or location.root[0] == CONVERSATIONS_DIRNAME:
+        return
+    base = Path(_project_for_name(project_name, scoped).path)
+    if _owner_only_hidden_folders(base, {location}, scoped):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_UNKNOWN)
+
+
+def _owner_only_hidden_folders(
+    base: Path, locations: set[ArtifactLocation], scoped: ScopedSession
+) -> set[ArtifactLocation]:
+    """Which of ``locations`` hold an artifact its owner kept from this caller
+    ("Only me" or behind a password), as the artifact list hides it. A folder
+    whose id could not be read counts as hidden. Org mode only."""
+    if not scoped.scope.org_mode or not locations:
+        return set()
+    from cowork.services.artifact_identity import artifact_ids_below
+    from cowork.services.artifact_owner_choice import owner_only_hidden
+
+    names_by_root: dict[tuple[str, ...], set[str]] = {}
+    for root_parts, name in locations:
+        names_by_root.setdefault(root_parts, set()).add(name)
+    hidden: set[ArtifactLocation] = set()
+    by_id: dict[str, set[ArtifactLocation]] = {}
+    for root_parts, names in names_by_root.items():
+        listed = artifact_ids_below(base=base.joinpath(*root_parts), slugs=names)
+        hidden.update(ArtifactLocation(root_parts, name) for name in listed.unreadable)
+        for name, artifact_id in listed.ids.items():
+            by_id.setdefault(artifact_id, set()).add(ArtifactLocation(root_parts, name))
+    for artifact_id in owner_only_hidden(scoped, by_id):
+        hidden.update(by_id[artifact_id])
+    return hidden
+
+
+def _owner_only_hidden_in_root(
+    base: Path,
+    location: ArtifactLocation,
+    scoped: ScopedSession,
+    hidden_by_root: dict[tuple[str, ...], set[str]],
+) -> bool:
+    """Whether ``location`` is hidden (_owner_only_hidden_folders), looked up
+    once per artifacts root for every entry in it and kept in
+    ``hidden_by_root``, so a listing asks once per root, not once per file."""
+    root_parts, name = location
+    hidden = hidden_by_root.get(root_parts)
+    if hidden is None:
+        try:
+            names = {entry.name for entry in os.scandir(base.joinpath(*root_parts))}
+        except OSError:
+            # Check this row alone and cache nothing: a partial set would let
+            # the root's other hidden folders through.
+            return bool(_owner_only_hidden_folders(base, {location}, scoped))
+        names.add(name)
+        hidden = {
+            hidden_name
+            for _root, hidden_name in _owner_only_hidden_folders(
+                base, {ArtifactLocation(root_parts, n) for n in names}, scoped
+            )
+        }
+        hidden_by_root[root_parts] = hidden
+    return name in hidden
+
+
+def _artifact_location_of(target: Path, base: Path) -> ArtifactLocation | None:
+    try:
+        parts = target.relative_to(base.resolve()).parts
+    except (ValueError, OSError):
+        return None
+    return artifact_location(parts)
+
+
+def _require_readable_artifact_file(target: Path, base: Path, scoped: ScopedSession) -> None:
+    """In org mode, 404, as for a missing file, when ``target`` is an
+    artifact's housekeeping file, for its owner too, or belongs to an artifact
+    another member hides from the caller."""
+    if not scoped.scope.org_mode:
+        return
+    location = _artifact_location_of(target, base)
+    if location is None:
+        return
+    if is_artifact_housekeeping(target.relative_to(base.resolve()).parts) or _owner_only_hidden_folders(
+        base, {location}, scoped
+    ):
+        raise HTTPException(status_code=404, detail="File not found")
+
+
+def _artifacts_visible_to_mount(
+    target: Path, base: Path, scoped: ScopedSession
+) -> frozenset[ArtifactLocation]:
+    """The artifact folders a preview mount of ``target`` contains whole, in
+    the project's artifacts root or the mounted file's own workspace root,
+    less those hidden from the caller. Org mode only. A mount inside
+    one artifact folder contains no root, so it costs no scan."""
+    if not scoped.scope.org_mode:
+        return frozenset()
+    project_base = base.resolve()
+    roots = [_ARTIFACTS_SUBPATH]
+    workspace = _mount_workspace(target, base)
+    if workspace is not None:
+        roots.append((CONVERSATIONS_DIRNAME, workspace, *_ARTIFACTS_SUBPATH))
+    visible: set[ArtifactLocation] = set()
+    for root in roots:
+        if not project_base.joinpath(*root).is_relative_to(target.parent):
+            continue
+        try:
+            names = {entry.name for entry in os.scandir(project_base.joinpath(*root))}
+        except OSError:
+            # Left out, so the mount refuses that root's folders.
+            continue
+        locations = {ArtifactLocation(root, name) for name in names}
+        visible |= locations - _owner_only_hidden_folders(project_base, locations, scoped)
+    return frozenset(visible)
 
 
 async def _authorize_artifact_file_mutation(
@@ -755,7 +977,9 @@ async def _authorize_artifact_file_mutation(
             return
         parts = parts[2:]
     artifact_root = (".anton", "artifacts")
-    if parts[:2] == artifact_root or parts == artifact_root[:1]:
+    # A turn adopts what its conversation's staging folder holds as new artifacts.
+    staging_root = tuple(sc.STAGING_RELPATH.split("/"))
+    if parts[:2] == artifact_root or parts == artifact_root[:1] or parts[:2] == staging_root:
         await require_product_permission(scope, "artifact.manage")
 
 
@@ -795,6 +1019,38 @@ def _require_canonical_workspace(path: _ValidatedProjectPath, scoped: ScopedSess
         return  # not a conversation workspace: a shared project folder
     if workspace_conversation_id(parts[1]) is None:
         raise HTTPException(status_code=404, detail="File not found")
+
+
+_ARTIFACTS_ROOT_REFUSED = "Only an artifact's owner can change files in the artifacts folder"
+
+
+def _require_artifact_owner_for_mutation(
+    path: _ValidatedProjectPath, scoped: ScopedSession, project_name: str
+) -> None:
+    """In org mode, a path at or below `.anton/artifacts/<slug>` changes
+    only for that artifact's owner, as in the artifact routes. Every other
+    spelling or entry of the root is refused: nobody owns it, and a file
+    planted there could stand in for the root. A conversation's legacy root
+    is its creator's alone already (_require_workspace_path)."""
+    parts = path.parts
+    if not scoped.scope.org_mode or parts[0] == CONVERSATIONS_DIRNAME:
+        return
+    folded = tuple(part.casefold() for part in parts)
+    in_root = folded[:2] == _ARTIFACTS_SUBPATH or folded == _ARTIFACTS_SUBPATH[:1]
+    if not in_root:
+        return
+    if parts[:2] != _ARTIFACTS_SUBPATH or len(parts) < 3 or parts[2].startswith("."):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_ARTIFACTS_ROOT_REFUSED)
+    # The owner is looked up by the folder's name on disk, never by the request's
+    # text, so an unknown name from a request writes nothing to the owner log.
+    try:
+        with _opened_selected_project_directory(project_name, scoped) as directory:
+            with _opened_existing_project_entry(directory, parts[:3]) as (_, slug):
+                pass
+    except OSError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_OWNER_UNKNOWN) from None
+    project = _project_for_name(project_name, scoped)
+    require_artifact_owner(scoped, project_root_source(project), slug)
 
 
 @contextmanager
@@ -938,9 +1194,16 @@ def _create_project_temp(parent: PinnedDir, prefix: str, mode: int) -> tuple[str
 
 
 def _write_bytes_at_project_root(
-    root: PinnedDir, path: _ValidatedProjectPath, data: bytes
+    *, root: PinnedDir, path: _ValidatedProjectPath, source: BinaryIO
 ) -> os.stat_result:
-    """Write a validated relative path below an already-pinned project root."""
+    """Write a validated relative path below an already-pinned project root.
+
+    Copies ``source``, from where it stands to its end, to a temporary entry
+    beside the target in chunks of UPLOAD_COPY_CHUNK_BYTES, so memory stays
+    flat whatever the file's size, then renames it into place. Any failure,
+    one halfway through the copy included, leaves the target as it was and
+    removes the temporary entry. Returns the written file's stat.
+    """
     dirs = tuple(os.path.basename(part) for part in path.parts[:-1])
     name = os.path.basename(path.parts[-1])
     if dirs != path.parts[:-1] or name != path.parts[-1]:
@@ -964,7 +1227,8 @@ def _write_bytes_at_project_root(
             try:
                 if existing is not None and hasattr(os, "fchmod"):
                     os.fchmod(fd, mode)
-                write_all(fd, data)
+                while chunk := source.read(UPLOAD_COPY_CHUNK_BYTES):
+                    write_all(fd, chunk)
                 result = os.fstat(fd)
             finally:
                 os.close(fd)
@@ -1323,13 +1587,50 @@ def _write_project_bytes(
     scoped: ScopedSession,
 ) -> os.stat_result:
     with _opened_selected_project_directory(project_name, scoped) as directory:
-        return _write_bytes_at_project_root(directory, path, data)
+        return _write_bytes_at_project_root(root=directory, path=path, source=io.BytesIO(data))
+
+
+# The request and each background batch get a bounded slice of the same scan.
+COPY_PURGE_SECONDS = 2.0
+_COPY_PURGE_ENTRIES = 256
+_COPY_PURGE_ATTEMPTS = 3
+
+
+@dataclass
+class _CopyPurge:
+    """One deletion's cursor. The project handle is a duplicate of the one
+    used for the unlink. A rename cannot divert later batches to another
+    project. No database session, copy lock or file-store slot spans batches."""
+
+    held: ExitStack = field(default_factory=ExitStack)
+    project: PinnedDir | None = None
+    conversations: PinnedDir | None = None
+    entries: Iterator[os.DirEntry[str]] | None = None
+    pending: str | None = None
+    comparison: CopyComparison = field(default_factory=CopyComparison)
+    attempts: int = 0
+    scan_failures: int = 0
+
+    def pin(self, directory: PinnedDir) -> None:
+        self.project = _detached_root(directory)
+        self.held.callback(self.project.close)
+
+    def next_name(self) -> str | None:
+        if self.entries is None:
+            assert self.project is not None
+            self.conversations = open_pinned_child(self.project, CONVERSATIONS_DIRNAME)
+            self.held.callback(self.conversations.close)
+            self.entries = self.held.enter_context(dir_scandir(self.conversations))
+        entry = next(self.entries, None)
+        return None if entry is None else entry.name
 
 
 def _delete_project_entry(
     project_name: str,
     path: _ValidatedProjectPath,
     scoped: ScopedSession,
+    *,
+    purge: _CopyPurge | None = None,
 ) -> None:
     with _opened_selected_project_directory(project_name, scoped) as directory:
         with _opened_existing_project_entry(directory, path.parts) as (
@@ -1341,123 +1642,114 @@ def _delete_project_entry(
                 raise HTTPException(status_code=404, detail="File not found")
             if stat.S_ISDIR(target_stat.st_mode):
                 raise HTTPException(status_code=400, detail="Path is a directory")
+            if purge is not None:
+                purge.pin(directory)
             dir_unlink(parent, disk_name)
 
 
-#: How long one call of _remove_project_file_copies spends removing a deleted
-#: file's copies from the project's conversations, so it holds a file store
-#: slot no longer than that, however many conversations the project has.
-COPY_PURGE_SECONDS = 2.0
+def _remove_one_copy(
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope, deadline: float,
+) -> bool:
+    """True when this workspace is done. A long comparison may need another batch."""
+    assert purge.project is not None and purge.conversations is not None and purge.pending is not None
+    record = copy_record_path(scope, purge.pending)
+    with ExitStack() as opened:
+        opened.enter_context(copy_record_lock(record, deadline=deadline))
+        conversation = open_copy_workspace(record, purge.project, purge.conversations, purge.pending)
+        if conversation is None:
+            return True
+        opened.callback(conversation.close)
+        # Open only the path's own components. The pod can fill these folders
+        # or take away their owner's access between turns.
+        parent = conversation
+        for part in (PROJECT_FILES_DIRNAME, *path.parts[:-1]):
+            parent = _open_workspace_folder(parent, part)
+            opened.callback(parent.close)
+        name = os.path.basename(path.parts[-1])
+        current = copy_matches_current_file(
+            record, path.parts, project=purge.project, target=parent,
+            comparison=purge.comparison, deadline=deadline,
+        )
+        if current is None:
+            return False
+        if not current and not stat.S_ISDIR(dir_lstat(parent, name).st_mode):
+            dir_unlink(parent, name)
+    return True
 
 
 def _remove_project_file_copies(
-    project_path: Path, path: _ValidatedProjectPath, *, scope: TenantScope, only: tuple[str, ...] | None = None,
-) -> tuple[str, ...]:
-    """Remove a deleted project file's copy from every conversation's
-    project-files folder in the project (stage_project_files), so nobody
-    reads it there, whether or not that conversation runs another turn: from
-    the conversation folders named in ``only``, or from each one there when
-    None. Each folder on the way, the project's own included, is opened
-    without following a link; a conversation whose copy is missing or
-    reached through a link is skipped, and one that can't be cleared is
-    logged. The file itself is already gone, so nothing here fails the
-    delete. The copy's folders are the pod's, so the path's names, already
-    validated, are opened directly: no folder there is ever listed, and each
-    conversation costs one open per path component.
-
-    Runs with no database session (delete_project_file) and stops after
-    COPY_PURGE_SECONDS, once it has reached at least one conversation.
-    Returns the conversations still waiting, including one being staged.
-    A later staging of a replacement at the same path keeps its verified copy."""
-    if not ordinary_path(path.parts):
-        return ()
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope,
+) -> bool:
+    """Return True for more work. Advance at least one entry per batch, even
+    if a slow listing spends the budget. Retain a busy or interrupted entry
+    for the next batch. Persistent errors are logged once, then skipped."""
     deadline = time.monotonic() + COPY_PURGE_SECONDS
-    held = ExitStack()
-    try:
-        try:
-            parent = held.enter_context(pinned_dir(project_path.parent, nofollow_base=True))
-            project = open_pinned_child(parent, project_path.name)
-            held.callback(project.close)
-            conversations = open_pinned_child(project, CONVERSATIONS_DIRNAME)
-            held.callback(conversations.close)
-        except OSError as error:
-            if error.errno not in ABSENT_ERRNOS:
-                logger.warning("could not open the project's conversations to remove a deleted file's copies", exc_info=True)
-            return ()
-        if only is not None:
-            conversation_names = list(only)
-        else:
+    for reached in range(_COPY_PURGE_ENTRIES):
+        if reached and time.monotonic() >= deadline:
+            return True
+        if purge.pending is None:
             try:
-                with dir_scandir(conversations) as scan:
-                    conversation_names = [entry.name for entry in scan]
-            except OSError:
-                logger.warning(
-                    "could not list the project's conversations to remove a deleted file's copies", exc_info=True,
-                )
-                return ()
-        for reached, conversation_name in enumerate(conversation_names):
-            if reached and time.monotonic() >= deadline:
-                return tuple(conversation_names[reached:])
+                name = purge.next_name()
+            except OSError as error:
+                if error.errno in ABSENT_ERRNOS:
+                    return False
+                purge.scan_failures += 1
+                if purge.scan_failures < _COPY_PURGE_ATTEMPTS:
+                    # An interrupted directory stream may already be closed.
+                    # Start again from the same pinned project.
+                    purge.entries = None
+                    return True
+                logger.warning("Could not list conversations to remove a deleted file's copies", exc_info=True)
+                return False
+            if name is None:
+                return False
             try:
-                UUID(conversation_name)
+                if name != str(UUID(name)):
+                    continue
             except ValueError:
                 continue
-            try:
-                with ExitStack() as opened:
-                    record = copy_record_path(scope, conversation_name)
-                    opened.enter_context(copy_record_lock(record, deadline=deadline))
-                    conversation = open_pinned_child(conversations, conversation_name)
-                    opened.callback(conversation.close)
-                    copies = open_pinned_child(conversation, PROJECT_FILES_DIRNAME)
-                    opened.callback(copies.close)
-                    # The pod can fill these folders, so each name is opened
-                    # directly rather than looked up in a listing.
-                    parent = opened.enter_context(
-                        _opened_pinned_descendant(copies, path.parts[:-1], create=False)
-                    )
-                    name = os.path.basename(path.parts[-1])
-                    if copy_matches_current_file(record, path.parts, project=project, target=parent):
-                        continue
-                    if not stat.S_ISDIR(dir_lstat(parent, name).st_mode):
-                        dir_unlink(parent, name)
-            except CopyLockBusy:
-                return tuple(conversation_names[reached:])
-            except (OSError, ValueError) as error:
-                # A ValueError is a name dir_unlink refuses (is_child_name).
-                if isinstance(error, OSError) and error.errno in ABSENT_ERRNOS:
-                    continue
+            purge.pending = name
+            purge.comparison = CopyComparison()
+            purge.attempts = 0
+        try:
+            if not _remove_one_copy(purge, path, scope=scope, deadline=deadline):
+                return True
+        except CopyLockBusy:
+            return True
+        except (OSError, ValueError) as error:
+            if not isinstance(error, OSError) or error.errno not in ABSENT_ERRNOS:
+                purge.attempts += 1
+                if purge.attempts < _COPY_PURGE_ATTEMPTS:
+                    return True
                 logger.warning(
                     "Could not remove a deleted project file's copy from a conversation",
                     exc_info=True,
                     extra={
                         "event": "project_file_copy_not_removed",
-                        **log_context(conversation_id=conversation_name),
+                        **log_context(conversation_id=purge.pending),
                     },
                 )
-        return ()
-    finally:
-        held.close()
+        purge.pending = None
+        purge.attempts = 0
+    return True
 
 
 async def _finish_removing_project_file_copies(
-    project_path: Path, path: _ValidatedProjectPath, only: tuple[str, ...] | None, *, scope: TenantScope,
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope,
 ) -> None:
-    """Remove a deleted file's copies from the conversations the delete's own
-    call did not reach (``only``, or every one when None), after the
-    response, a COPY_PURGE_SECONDS call at a time, so no call holds a file
-    store slot longer than the delete's own. Each call waits for its slot as
-    long as it takes (``run_efs`` with no deadline): nothing else removes the
-    copy from a conversation that runs no other turn. Never raises: logged."""
+    """Finish the same cursor after the response, releasing its slot between batches."""
     try:
         while True:
-            only = await run_efs(
-                partial(_remove_project_file_copies, project_path, path, scope=scope, only=only),
-                scope=scope, deadline=False,
-            )
-            if not only:
+            if purge.attempts or (purge.scan_failures and purge.entries is None):
+                await asyncio.sleep(0.05)
+            if not await run_efs(
+                partial(_remove_project_file_copies, purge, path, scope=scope), scope=scope, deadline=False,
+            ):
                 return
     except Exception:
         logger.exception("could not finish removing a deleted project file's copies")
+    finally:
+        await run_efs_cleanup(purge.held.close, scope=scope)
 
 
 def _read_project_bytes(
@@ -1656,16 +1948,36 @@ def _list_project_files(
     _conv_cache: dict = {}
     budget = folder_listing.WalkBudget()
     truncated = False
-    def skip_copy(directory: Path) -> bool:
-        return _is_project_files_copy(directory.relative_to(base).as_posix(), scoped.scope)
+    hidden_by_root: dict[tuple[str, ...], set[str]] = {}
+    # Conversation workspaces are pruned from the walk, not filtered after it:
+    # a cloud conversation's workspace is its pod's whole working directory,
+    # which can spend the entry budget and mark the listing truncated.
+    def skip_dir(directory: Path) -> bool:
+        try:
+            rel = directory.relative_to(base).as_posix()
+        except ValueError:
+            return False
+        return _in_conversation_workspace(rel + "/")
 
-    for p in folder_listing.iter_folder_files(base, budget, skip_directory=skip_copy if scoped.scope.org_mode else None):
+    for p in folder_listing.iter_folder_files(base, budget, skip_dir=skip_dir):
         meta = folder_listing.file_meta(p, base)
         if not (meta and _conversation_workspace_ok(meta["path"], scoped, _conv_cache)):
             continue
+        # A file that resolves into a workspace through a link is left out too.
+        if _in_conversation_workspace(meta["path"]):
+            continue
+        parts = tuple(meta["path"].split("/"))
+        if scoped.scope.org_mode and is_artifact_housekeeping(parts):
+            continue
+        location = artifact_location(parts)
+        if location is not None and _owner_only_hidden_in_root(
+            base, location, scoped, hidden_by_root
+        ):
+            continue
         # Counted after the filters, not before: budgeting candidates let a
         # subtree the caller cannot see (another member's conversation
-        # workspace) spend the whole listing on rows that are then dropped.
+        # workspace, a hidden artifact) spend the whole listing on
+        # rows that are then dropped.
         if len(files) >= folder_listing.MAX_LISTED_FILES:
             truncated = True
             break
@@ -1743,6 +2055,7 @@ def _read_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped)
     try:
         resolved_parts = target.relative_to(base.resolve()).parts
     except ValueError as exc:
@@ -2026,6 +2339,21 @@ def _forget_artifact_folder_delete(scoped: ScopedSession, *, project_name: str, 
     _record_folder_time(scoped, project=project, folder=folder)
 
 
+def _check_written_type(path: _ValidatedProjectPath, content: str) -> None:
+    """415 for a text write the upload allowlist refuses (an .svg name, a NUL).
+    Artifact folders are exempt: they hold agent-made pages and assets, SVG
+    included, which this route may rewrite."""
+    parts = path.parts
+    if parts[0] == CONVERSATIONS_DIRNAME:
+        parts = parts[2:]
+    if parts[:2] == _ARTIFACTS_SUBPATH:
+        return
+    try:
+        check_text(path.parts[-1], content.encode("utf-8", "surrogatepass"))
+    except UnsupportedFileType as exc:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail=exc.detail) from exc
+
+
 @router.put(
     "/{project_name}/files/{path:path}",
     response_model=ProjectFileWriteResponse,
@@ -2040,6 +2368,7 @@ async def write_project_file(
     principal: Principal | None = Depends(get_principal),
 ):
     from cowork.services.content_safety import check_content
+    _check_written_type(path, req.content or "")
     await check_content(req.content, purpose='input', scope=scope)
     return await run_efs_unit(
         partial(_write_project_file, project_name=project_name, path=path, req=req, principal=principal), scope=scope
@@ -2054,6 +2383,7 @@ def _write_project_file(
     req: _FileWriteRequest,
     principal: Principal | None,
 ):
+    _require_project_editor(project_name, scoped)
     _require_workspace_path(path, scoped)
     _require_canonical_workspace(path, scoped)
     classification_base = (
@@ -2064,6 +2394,8 @@ def _write_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_not_hidden_for_mutation(project_name, path, scoped)
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     body = req.content or ""
     encoded = body.encode("utf-8")
@@ -2218,16 +2550,21 @@ def _write_project_file(
 
 # Unset fields stay out of each result: a written file has no error, a refused
 # one no size.
-@router.post("/{project_name}/files/upload", response_model=ProjectUploadResponse, response_model_exclude_unset=True)
+@router.post(
+    "/{project_name}/files/upload",
+    response_model=ProjectUploadResponse,
+    response_model_exclude_unset=True,
+    dependencies=[Depends(require(WindowProof))],
+)
 async def upload_project_files(
     project_name: str,
     scope: ScopeDep,
     files: list[UploadFile] = File(...),
 ):
     # The project lookup and the writes run together on the file store's
-    # threads. Each upload is read there from its own spool, one at a time and
-    # only once the project is found, so a request holds at most one file's
-    # bytes in memory.
+    # threads. Each upload is copied there from its own spool in chunks of
+    # UPLOAD_COPY_CHUNK_BYTES, one file at a time and only once the project is
+    # found, so a request's memory stays flat whatever a file's size.
     from cowork.services.content_safety import ContentSafetySettings, MAX_FILE_BYTES, check_file_bytes
     if not ContentSafetySettings().required:
         return await run_efs_unit(partial(_write_uploads, project_name=project_name, uploads=files), scope=scope)
@@ -2250,6 +2587,7 @@ async def upload_project_files(
 
 
 def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[UploadFile]) -> ProjectUploadResponse:
+    _require_project_editor(project_name, scoped)
     results: list[ProjectUploadResult] = []
     with _opened_project_directory_inventory(scoped) as inventory:
         selected_project_name = os.path.basename(project_name)
@@ -2286,11 +2624,14 @@ def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[Up
                 results.append(ProjectUploadResult(name=safe_name, ok=False, error=NOT_A_PROJECT_FILE_NAME))
                 continue
             try:
-                data = upload.file.read()
-                _write_bytes_at_project_root(
-                    directory, _ValidatedProjectPath((safe_name,)), data
+                written = _write_bytes_at_project_root(
+                    root=directory,
+                    path=_ValidatedProjectPath((safe_name,)),
+                    source=checked_upload(upload.file, safe_name),
                 )
-                results.append(ProjectUploadResult(name=safe_name, ok=True, size=len(data)))
+                results.append(ProjectUploadResult(name=safe_name, ok=True, size=written.st_size))
+            except UnsupportedFileType as exc:
+                results.append(ProjectUploadResult(name=safe_name, ok=False, error=exc.detail))
             except Exception as exc:
                 logger.error("Failed to write file %s: %s", safe_name, exc)
                 results.append(ProjectUploadResult(name=safe_name, ok=False, error="File write failed"))
@@ -2411,7 +2752,7 @@ def _project_import_lock(project_id: UUID) -> Iterator[None]:
 
 @router.post(
     "/{project_name}/files/import/sharepoint",
-    dependencies=[Depends(require(DesktopOnly))],
+    dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))],
     response_model=SharePointImportResponse,
 )
 def import_sharepoint_files(
@@ -2484,48 +2825,25 @@ async def delete_project_file(
     copies leave every conversation's project-files folder: within
     COPY_PURGE_SECONDS on the request, with no database session held, and
     the conversations that call did not reach after the response."""
-    deleted = await run_efs_unit(
-        partial(_delete_project_file_and_find_copies, project_name=project_name, path=path, principal=principal),
-        scope=scope,
-    )
-    if deleted.copies_in is not None:
-        try:
-            rest: tuple[str, ...] | None = await run_efs(
-                partial(_remove_project_file_copies, deleted.copies_in, path, scope=scope), scope=scope,
-            )
-        except FilesystemBusy:
-            # The delete is done; every copy goes after the response.
-            rest = None
-        if rest is None or rest:
-            background_tasks.add_task(
-                _finish_removing_project_file_copies, deleted.copies_in, path, rest, scope=scope,
-            )
-    return deleted.response
-
-
-class _DeletedProjectFile(NamedTuple):
-    response: ProjectFileDeleteResponse
-    #: Org mode: the project's folder, whose conversations hold copies of
-    #: the deleted file for the route to remove next; None otherwise.
-    copies_in: Path | None
-
-
-def _delete_project_file_and_find_copies(
-    scoped: ScopedSession,
-    *,
-    project_name: str,
-    path: ProjectMutationPathDep,
-    principal: Principal | None,
-) -> _DeletedProjectFile:
-    """The delete's unit: _delete_project_file, and in org mode the folder
-    whose conversations' copies of an ordinary file go once it commits."""
-    response = ProjectFileDeleteResponse.model_validate(
-        _delete_project_file(scoped, project_name=project_name, path=path, principal=principal)
-    )
-    copies_in = None
-    if scoped.scope.org_mode and ordinary_path(path.parts):
-        copies_in = _project_dir(project_name, scoped)
-    return _DeletedProjectFile(response=response, copies_in=copies_in)
+    purge = _CopyPurge() if scope.org_mode and ordinary_path(path.parts) else None
+    try:
+        deleted = await run_efs_unit(
+            partial(_delete_project_file, project_name=project_name, path=path, principal=principal, purge=purge),
+            scope=scope,
+        )
+        response = ProjectFileDeleteResponse.model_validate(deleted)
+        if purge is not None:
+            try:
+                pending = await run_efs(partial(_remove_project_file_copies, purge, path, scope=scope), scope=scope)
+            except FilesystemBusy:
+                pending = True
+            if pending:
+                background_tasks.add_task(_finish_removing_project_file_copies, purge, path, scope=scope)
+                purge = None  # The background task owns the handles now.
+        return response
+    finally:
+        if purge is not None and purge.project is not None:
+            await run_efs_cleanup(purge.held.close, scope=scope)
 
 
 def _delete_project_file(
@@ -2534,7 +2852,9 @@ def _delete_project_file(
     project_name: str,
     path: ProjectMutationPathDep,
     principal: Principal | None,
+    purge: _CopyPurge | None = None,
 ):
+    _require_project_editor(project_name, scoped)
     _require_workspace_path(path, scoped)
     classification_base = (
         _project_dir(project_name, scoped) if scoped.scope.org_mode else None
@@ -2544,6 +2864,8 @@ def _delete_project_file(
         scoped,
         base=classification_base,
     )
+    _require_artifact_not_hidden_for_mutation(project_name, path, scoped)
+    _require_artifact_owner_for_mutation(path, scoped, project_name)
     is_instructions_path = _is_instructions_path(path, classification_base)
     instructions_context: _InstructionsDeleteContext | None = None
     if is_instructions_path:
@@ -2597,7 +2919,7 @@ def _delete_project_file(
             coordination_context=coordination_context,
         )
     try:
-        _delete_project_entry(project_name, path, scoped)
+        _delete_project_entry(project_name, path, scoped, purge=purge)
     except HTTPException:
         if instructions_context is not None:
             _close_instruction_context(instructions_context)
@@ -2646,7 +2968,8 @@ def _delete_project_file(
 
 
 @router.delete(
-    "/{project_name}/skill_drafts/{slug}", status_code=status.HTTP_204_NO_CONTENT
+    "/{project_name}/skill_drafts/{slug}", status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require(WindowProof))],
 )
 async def delete_skill_draft(
     project_name: str,
@@ -2668,6 +2991,7 @@ def _delete_skill_draft(
     project_name: str,
     slug: str,
 ):
+    _require_project_editor(project_name, scoped)
     safe_slug = os.path.basename(slug)
     if (
         safe_slug != slug
@@ -2696,34 +3020,70 @@ def _delete_skill_draft(
         return
 
 
-@router.post("/preview-mount-file")
+@router.post("/preview-mount-file", dependencies=[Depends(require(WindowProof))])
 async def preview_mount_file(
     req: _PreviewMountRequest,
     scope: ScopeDep,
 ):
-    return await run_efs_unit(partial(_preview_mount_file, req=req), scope=scope)
+    listening = current_preview_listener() is not None
+    result = await run_efs_unit(partial(_preview_mount_file, req=req, need_file_only=listening), scope=scope)
+    file_only = result.pop("fileOnly", None)
+    # Without a computed fileOnly (the listener appeared after the unit ran) no
+    # link is issued, so a folder listing is never granted by default.
+    if file_only is not None:
+        url = preview_url(
+            "project_asset",
+            {"token": result["token"], "file": result["entry"] if file_only else "", "page": result["entry"]},
+            (result["entry"],),
+        )
+        if url:
+            result["previewUrl"] = url
+    return result
+
+
+def _mount_is_one_file(parent: Path, base: Path) -> bool:
+    """Whether a link may read the mounted page alone: its folder is the
+    project root, anything under `.anton/`, `conversations/` itself, or a
+    folder holding either of them (names compared case-insensitively, as a
+    case-insensitive file system resolves them)."""
+    rel = tuple(part.casefold() for part in parent.relative_to(base).parts)
+    if not rel or ".anton" in rel or rel == (CONVERSATIONS_DIRNAME.casefold(),):
+        return True
+    try:
+        children = {child.name.casefold() for child in parent.iterdir()}
+    except OSError:
+        # An unreadable folder fails closed: the link reads the page alone.
+        return True
+    return CONVERSATIONS_DIRNAME.casefold() in children or ".anton" in children
 
 
 def _preview_mount_file(
     scoped: ScopedSession,
     *,
     req: _PreviewMountRequest,
+    need_file_only: bool = False,
 ):
     base = _project_dir(req.name, scoped)
     target = _safe_relpath(req.path, base)
     _require_workspace_access(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     if target.suffix.lower() not in (".html", ".htm"):
         raise HTTPException(
             status_code=415, detail="Preview mount is only available for HTML files"
         )
-    token = _register_preview_mount(target, base, scoped.scope)
-    return {
+    token = _register_preview_mount(
+        target, base, scoped.scope, visible_artifacts=_artifacts_visible_to_mount(target, base, scoped)
+    )
+    result = {
         "token": token,
         "entry": target.name,
         "relUrl": f"/projects/preview-asset/{token}/{target.name}",
     }
+    if need_file_only:
+        result["fileOnly"] = _mount_is_one_file(target.parent, base.resolve())
+    return result
 
 
 @router.get("/preview-asset/{token}/{rel_path:path}")
@@ -2733,7 +3093,14 @@ async def preview_asset(
     return await run_efs(partial(_preview_asset, token=token, rel_path=rel_path, scope=scope), scope=scope)
 
 
-def _preview_asset(*, token: str, rel_path: str, scope: TenantScope):
+def _preview_asset(
+    *,
+    token: str,
+    rel_path: str,
+    scope: TenantScope,
+    only_file: str = "",
+    refuse_service_files_for: str | None = None,
+):
     # An unknown token, an expired one and another member's one all answer the
     # same 404: which of the three it was is itself information about somebody
     # else's files.
@@ -2769,6 +3136,21 @@ def _preview_asset(*, token: str, rel_path: str, scope: TenantScope):
         rel = ""
     if _is_project_files_copy(rel, scope):
         raise HTTPException(status_code=404, detail="Asset not found")
+    if only_file and target != (parent / only_file).resolve():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    if refuse_service_files_for is not None:
+        if any(
+            artifact_bundle.served_path_refused(candidate, refuse_service_files_for, anton_names=False)
+            for candidate in (rel_path, target.relative_to(parent).as_posix())
+        ):
+            raise HTTPException(status_code=404, detail="Asset not found")
+        # A cell can hard-link any of the person's files into the project. The
+        # page is the file the person chose to open, so it is exempt.
+        try:
+            if target != (parent / refuse_service_files_for).resolve() and target.lstat().st_nlink != 1:
+                raise HTTPException(status_code=404, detail="Asset not found")
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Asset not found") from exc
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     return _pinned_stream(
         target,
@@ -2797,6 +3179,7 @@ def _download_project_file(
     base = _project_dir(project_name, scoped)
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
+    _require_readable_artifact_file(target, base, scoped)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"

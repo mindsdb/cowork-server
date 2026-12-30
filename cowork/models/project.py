@@ -1,7 +1,12 @@
+from typing import TYPE_CHECKING
+
 import sqlalchemy as sa
 from sqlmodel import Field, Relationship
 
 from cowork.models.base import BaseSQLModel
+
+if TYPE_CHECKING:
+    from cowork.models.project_access import ProjectAccess, ProjectSelection
 
 
 class Project(BaseSQLModel, table=True):
@@ -30,21 +35,26 @@ class Project(BaseSQLModel, table=True):
     # `schedules.project_id` foreign key -- ENG-2357. The cascade also reaches
     # each schedule's runs through `Schedule.runs` (ENG-2356), so the whole
     # subtree goes in one correctly-ordered flush.
-    #
-    # SQLite never surfaced either bug: it does not enforce foreign keys unless
-    # `PRAGMA foreign_keys=ON`, and nothing sets it. Desktop and the whole test
-    # suite run SQLite; only the hosted Postgres complains.
     schedules: list["Schedule"] = Relationship(
         sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
     # The repositories and local folders the project holds, read and changed
-    # only through cowork.services.project_repositories. The cascade is what
-    # deletes them with the project on SQLite, for the reason above.
+    # only through cowork.services.project_repositories. The cascade deletes
+    # them in the project delete's own flush, before the project row.
     repositories: list["ProjectRepository"] = Relationship(
         sa_relationship_kwargs={
             "cascade": "all, delete-orphan",
             "order_by": "ProjectRepository.position",
         },
+    )
+    # Who the project is shared with and who selected it (ENG-4943), read and
+    # changed only through cowork.services.project_access. The cascades delete
+    # them with the project on SQLite, for the reason above.
+    sharing_rows: list["ProjectAccess"] = Relationship(
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
+    selections: list["ProjectSelection"] = Relationship(
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
     )
 
     # Code mode's settings for the project, one column each. NULL means

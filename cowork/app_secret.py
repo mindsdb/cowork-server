@@ -57,7 +57,7 @@ import threading
 from collections.abc import Callable
 from typing import Annotated, TextIO
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from cowork.common.paths import open_fd
 
@@ -65,8 +65,8 @@ from cowork.common.paths import open_fd
 # under the same names: STDIN_FLAG, HANDOFF_PROTOCOL, WINDOW_PROOF_HEADER and
 # SERVER_REFUSAL_PREFIX in src/shared/server-launch.ts, and HEADER and
 # CHALLENGE_HEADER in src/main/app-secret.ts. It also builds the hand-off line
-# with LaunchHandoff's keys (app_secret, auth_token, window_proof and
-# stdin_held_open), in launchStdinLine (src/shared/server-launch.ts) and in
+# with LaunchHandoff's keys (app_secret, auth_token, window_proof,
+# stdin_held_open and minds_api_origin), in launchStdinLine (src/shared/server-launch.ts) and in
 # scripts/start-server.mjs.
 # Its installer builds (.github/workflows/build-macos-pkg.yml,
 # build-linux-deb.yml and build-windows-installer.yml) read the
@@ -86,6 +86,7 @@ HANDOFF_PROTOCOL = 2
 #: pipe off descriptor 0 and watches it when the hand-off carries
 #: ``"stdin_held_open": true`` (``_take_stdin``, ``watch_pipe``).
 STDIN_WATCH_CAPABILITY = "stdin-watch"
+CONNECTOR_SECRETS_CAPABILITY = "connector-secrets-stdin"
 #: What starts the one line the server prints when it refuses to start
 #: (cowork.cli.main, and cowork.db.migration_backup.back_up_before_migrating
 #: when the copy a migration takes first fails). The desktop finds that line
@@ -96,7 +97,7 @@ READ_TIMEOUT_SECONDS = 10.0
 
 _SECRET_SHAPE = re.compile(r"[0-9a-f]{32,128}")
 _CHALLENGE_SHAPE = re.compile(r"[0-9a-fA-F]{32,128}")
-_MAX_LINE = 4096
+_MAX_LINE = 64 * 1024
 _NO_STDIN = "no launch hand-off can arrive: the server has no stdin"
 _NOT_UTF8 = "the launch hand-off on stdin is not valid UTF-8"
 
@@ -116,6 +117,21 @@ def _secret_shape(value: str) -> str:
 _HandoffSecret = Annotated[str, AfterValidator(_secret_shape), Field(repr=False)]
 
 
+def _minds_api_origin(value: str) -> str:
+    """A bare HTTP(S) origin, including a private deployment's optional port."""
+    if not re.fullmatch(r"https?://(?:[\w.-]+|\[[0-9a-f:.]+\])(?::[0-9]+)?/?", value, re.IGNORECASE | re.ASCII):
+        raise ValueError("expected an HTTP(S) origin")
+    return str(AnyHttpUrl(value)).removesuffix("/")
+
+
+def _legacy_minds_api_origin() -> str:
+    # cli.main reads the hand-off before load_dotenv. Capture an older app's
+    # channel now so later environment changes cannot change this server's pin.
+    from cowork.common.settings.app_settings import default_minds_api_host
+
+    return default_minds_api_host()
+
+
 class LaunchHandoff(BaseModel):
     """The launch hand-off's line. Keys this server does not know are
     ignored, so a newer app can add keys for a newer server."""
@@ -129,6 +145,20 @@ class LaunchHandoff(BaseModel):
     #: means the app stopped this server, quit or crashed (watch_pipe).
     #: Opt-in: an app that writes the line and then closes stdin leaves it out.
     stdin_held_open: bool = False
+    minds_api_origin: Annotated[str, AfterValidator(_minds_api_origin)] = Field(default_factory=_legacy_minds_api_origin)
+
+    connector_secrets: dict[str, SecretStr] = Field(default_factory=dict, repr=False, exclude=True)
+
+    @field_validator("connector_secrets", mode="before")
+    @classmethod
+    def validate_connector_secrets(cls, values: object) -> object:
+        from cowork.common.launch_environment import DESKTOP_CONNECTOR_SECRETS
+
+        if not isinstance(values, dict) or not all(isinstance(value, str) for value in values.values()):
+            raise ValueError("expected desktop connector credentials")
+        # A newer desktop may send a connector this server predates. Drop it
+        # rather than refuse the hand-off, which would stop the server starting.
+        return {name: value for name, value in values.items() if name in DESKTOP_CONNECTOR_SECRETS}
 
 
 class LaunchHandoffError(Exception):
@@ -137,6 +167,10 @@ class LaunchHandoffError(Exception):
 
 
 _handoff: LaunchHandoff | None = None
+
+# COWORK_APP_SECRET_STDIN as the spawn environment set it. Read once by cli.py before
+# load_dotenv, because .env is writable by agent code.
+_launch_protocol: str | None = None
 
 
 def get_app_secret() -> str | None:
@@ -148,6 +182,11 @@ def held_handoff() -> LaunchHandoff | None:
     return _handoff
 
 
+def desktop_minds_api_origin() -> str | None:
+    """The immutable API origin from desktop launch, or None for a standalone server."""
+    return _handoff.minds_api_origin if _handoff is not None else None
+
+
 def held_protocol() -> int | None:
     """Which hand-off this server holds: HANDOFF_PROTOCOL, SECRET_PROTOCOL
     for the app secret alone, or None."""
@@ -156,6 +195,20 @@ def held_protocol() -> int | None:
     if _secret is not None:
         return SECRET_PROTOCOL
     return None
+
+
+def record_launch_protocol(value: str | None) -> None:
+    global _launch_protocol
+    _launch_protocol = value.strip() if value else None
+
+
+def launched_without_handoff() -> bool:
+    """Whether a desktop shell started this server with the app secret alone.
+
+    True even when that secret never arrived: such a server holds no window
+    proof either, which is what the callers care about.
+    """
+    return _launch_protocol == str(SECRET_PROTOCOL)
 
 
 def matches(given: str | None) -> bool:

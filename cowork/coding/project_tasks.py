@@ -61,7 +61,9 @@ class ProjectTaskOperations:
             return self.project_workspaces.diff(session.workspaces)
         return self.workspaces.diff(session.workspace_path, session.base_revision)
 
-    def review_file_action(self, session_id: str, folder_id: str | None, path: str, action: str):
+    def review_file_action(
+        self, session_id: str, folder_id: str | None, path: str, action: str, review_version: str | None = None,
+    ):
         with self.maintenance_session(
             session_id,
             "Wait for the active turn to finish before changing review state",
@@ -72,11 +74,15 @@ class ProjectTaskOperations:
                     raise WorkspaceError("Choose a file from this task")
                 if not is_git_workspace(selected):
                     raise WorkspaceError("Review actions require a Git task workspace")
-                self.workspaces.review_file_action(selected.workspace_path, path, action)
+                self.workspaces.review_file_action(
+                    selected.workspace_path, path, action, base_revision=selected.base_revision, expected_version=review_version,
+                )
             else:
                 if session.base_revision is None:
                     raise WorkspaceError("Review actions require a Git task workspace")
-                self.workspaces.review_file_action(session.workspace_path, path, action)
+                self.workspaces.review_file_action(
+                    session.workspace_path, path, action, base_revision=session.base_revision, expected_version=review_version,
+                )
             if session.workspaces:
                 return self.project_workspaces.diff(session.workspaces)
             return self.workspaces.diff(session.workspace_path, session.base_revision)
@@ -87,22 +93,17 @@ class ProjectTaskOperations:
             "Wait for the active turn to finish before changing task branches",
         ) as session:
             if session.workspaces:
-                states = []
-                for workspace in session.workspaces:
-                    if not is_git_workspace(workspace):
-                        continue
-                    state = self.workspaces.create_branch(workspace.workspace_path, name)
-                    states.append(state.model_copy(update={
-                        "folder_id": workspace.folder_id,
-                        "folder_name": workspace.folder_name,
-                    }))
+                folders = [item for item in session.workspaces if is_git_workspace(item)]
+                states = self.workspaces.create_branches([item.workspace_path for item in folders], name)
                 if not states:
                     raise WorkspaceError("This project does not contain a Git folder")
                 self.emit(
                     session.id,
                     CodingEvent(type=EventType.session, title="Branches created", text=name, phase="completed"),
                 )
-                return states[0]
+                return states[0].model_copy(update={
+                    "folder_id": folders[0].folder_id, "folder_name": folders[0].folder_name,
+                })
             if session.base_revision is None:
                 raise WorkspaceError("This task is not using a Git worktree")
             state = self.workspaces.create_branch(session.workspace_path, name)
@@ -117,8 +118,13 @@ class ProjectTaskOperations:
             session_id,
             "Wait for the active turn to finish before committing task changes",
         ) as session:
+            checks = self.project_workspaces.check_policy(
+                session.project_id or session.id,
+                session.effective_permission_mode,
+                session.network_access,
+            )
             if session.workspaces:
-                states = self.project_workspaces.commit(session.workspaces, message)
+                states = self.project_workspaces.commit(session.workspaces, message, checks)
                 if not states:
                     raise WorkspaceError("This project does not contain a Git folder")
                 self.emit(
@@ -133,7 +139,9 @@ class ProjectTaskOperations:
                 return states[0]
             if session.base_revision is None:
                 raise WorkspaceError("This task is not using a Git worktree")
-            state = self.workspaces.commit(session.workspace_path, message)
+            state = self.workspaces.commit(
+                session.workspace_path, message, checks, workspace_kind=session.workspace_kind,
+            )
             self.emit(
                 session.id,
                 CodingEvent(
@@ -145,7 +153,9 @@ class ProjectTaskOperations:
             )
             return state
 
-    def apply_to_source(self, session_id: str) -> dict[str, str | None]:
+    def apply_to_source(
+        self, session_id: str, review_versions: dict[str, str] | None = None,
+    ) -> dict[str, str | None]:
         with self.maintenance_session(
             session_id,
             "Wait for the active turn to finish before applying task changes",
@@ -154,7 +164,7 @@ class ProjectTaskOperations:
             if session.workspace_mode == WorkspaceMode.in_place:
                 raise WorkspaceError("This task works in the original folders, so its changes are already there")
             if session.workspaces:
-                applied = self.project_workspaces.apply(session.id, session.workspaces)
+                applied = self.project_workspaces.apply(session.id, session.workspaces, review_versions)
                 text = (
                     f"Applied reviewed changes across {len(applied)} project folders."
                     if applied else "No changes to apply."
@@ -171,6 +181,7 @@ class ProjectTaskOperations:
                 session.source_path,
                 session.workspace_path,
                 session.base_revision,
+                expected_version=review_versions.get("", "") if review_versions is not None else None,
             )
             text = (
                 "Applied the task diff to the source working tree. A recovery patch was saved first."
@@ -198,6 +209,11 @@ class ProjectTaskOperations:
                 session.workspaces,
                 "validate",
                 session.allocated_ports,
+                policy=self.project_workspaces.check_policy(
+                    project.id,
+                    session.effective_permission_mode,
+                    session.network_access,
+                ),
             )
             for result in results:
                 self.emit(

@@ -94,6 +94,74 @@ def _project_with_a_conversation(client: TestClient, prefix: str) -> tuple[dict,
     return created.json(), Path(created.json()["path"]), UUID(conversation.json()["id"])
 
 
+@posix_only
+@pytest.mark.parametrize("name", ["project-files", "project-files/notes.md", ".project-files-removed/old.md"])
+@pytest.mark.parametrize("allowance", [0, 50])
+@pytest.mark.parametrize("cache", ["missing", "corrupt", "empty"])
+def test_first_copy_never_claims_an_occupied_name(project, name, allowance, cache):
+    conv = uuid4()
+    _write(project, "notes.md", "project data")
+    workspace = _copy_of(project, conv).parent
+    original = _write(workspace, name)
+    original.write_bytes(b"owner data\x00\xff")
+    record = project_file_copy.copy_record_path(SCOPE, conv)
+    if cache != "missing":
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_bytes(b"bad cache" if cache == "corrupt" else b"{}")
+
+    first = _stage(project, conv, max_files=allowance)
+
+    assert first.outcome is ProjectFilesOutcome.REFUSED
+    assert first.refusal is project_file_copy.ProjectFilesRefusal.UNCLAIMED
+    assert original.read_bytes() == b"owner data\x00\xff"
+    assert not record.with_suffix(".owners").exists()
+
+
+@posix_only
+def test_cleanup_before_initialization_keeps_workspace_data_on_delete_and_move(org_deployment):
+    client = TestClient(_app())
+    left, project, conv = _project_with_a_conversation(client, "previous")
+    joined, other, _ = _project_with_a_conversation(client, "next")
+    # A valid ownership marker for this conversation in a different project
+    # must not authorize cleanup here.
+    assert _stage(other, conv).outcome is ProjectFilesOutcome.STAGED
+    _write(project, "notes.md", "source")
+    original = _write(_copy_of(project, conv), "notes.md", "private result")
+    removed = _write(original.parent.parent, ".project-files-removed/old.md", "other result")
+
+    workspace = original.parent.parent
+    workspace.chmod(0o500)
+    try:
+        deleted = client.delete(f"/api/v1/projects/{left['name']}/files/notes.md", headers=MEMBER)
+        assert deleted.status_code == 200, deleted.text
+        assert original.read_bytes() == b"private result"
+        moved = client.patch(f"/api/v1/conversations/{conv}", json={"projectId": joined["id"]}, headers=MEMBER)
+        assert moved.status_code == 200, moved.text
+        assert original.read_bytes() == b"private result"
+        assert removed.read_bytes() == b"other result"
+        assert workspace.stat().st_mode & 0o777 == 0o500
+    finally:
+        workspace.chmod(0o700)
+
+
+@posix_only
+@pytest.mark.parametrize("metadata", ["missing", "malformed"])
+def test_lost_ownership_cannot_be_reconstructed_from_a_valid_cache(project, metadata):
+    conv = uuid4()
+    source = _write(project, "notes.md", "source")
+    _stage(project, conv)
+    marker = project_file_copy.copy_record_path(SCOPE, conv).with_suffix(".owners")
+    if metadata == "missing":
+        marker.unlink()
+    else:
+        marker.write_bytes(b"bad marker")
+    source.unlink()
+
+    assert _stage(project, conv).outcome is ProjectFilesOutcome.REFUSED
+    assert not project_file_copy.remove_project_files_copy(project, conv, scope=SCOPE)
+    assert (_copy_of(project, conv) / "notes.md").read_bytes() == b"source"
+
+
 # ── A conversation deleted while its copy runs ──────────────────────────
 
 

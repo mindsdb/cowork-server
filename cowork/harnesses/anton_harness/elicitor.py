@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 
 from anton.core.interaction.elicit import AskAnswer, AskRequest
 
@@ -18,13 +19,20 @@ from cowork.streaming.answers import AnswerBroker
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["DEFAULT_TIMEOUT_S", "CoworkElicitor"]
+__all__ = ["DEFAULT_TIMEOUT_S", "CoworkElicitor", "RemoteAskRequest"]
 
 # Long enough for a real decision, short enough that a forgotten card returns
 # the model to work. There is no other bound: dispatch_tool is not wrapped in
 # wait_for and there is no turn idle timeout. Named so the harness's call site
 # does not have to restate it — one number, one place.
 DEFAULT_TIMEOUT_S = 300
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteAskRequest(AskRequest):
+    """A relayed card can carry a summary even on older server-side Anton versions."""
+
+    summary: str = ""
 
 
 class CoworkElicitor:

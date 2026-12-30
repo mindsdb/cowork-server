@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import io
 import logging
 import os
 import stat
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, NamedTuple
@@ -17,15 +18,26 @@ from uuid import UUID, uuid4
 
 import re2
 from redis.exceptions import WatchError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from anton.core.dispatch import OutboundMessage
 from cowork.handlers._turn_history import reject_unreplayable_tool_rows
+from cowork.handlers.turn_errors import ZDR_RESTRICTED_CODE, friendly_turn_error
 from cowork.build_info import build_trace_metadata
 from cowork.channels.registry import PluginRegistry, get_registry
 from cowork.channels.sharing import shared_state
 from cowork.common.logger import log_context
-from cowork.common.paths import O_NOFOLLOW, O_NONBLOCK, dir_open, is_child_name, opened_subdir_nofollow, read_bounded
+from cowork.common.paths import (
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    PinnedDir,
+    dir_open,
+    is_child_name,
+    opened_subdir_nofollow,
+    read_bounded,
+)
+from cowork.db.foreign_keys import refused_by_foreign_key
 from cowork.db.scoped import (
     LOCAL_SCOPE,
     SYSTEM_SCOPE,
@@ -35,7 +47,7 @@ from cowork.db.scoped import (
     scope_for_org,
     unsafe_unscoped_session,
 )
-from cowork.db.units import FilesystemBusy, conversation_writes, run_db, run_efs, run_efs_unit
+from cowork.db.units import FilesystemBusy, conversation_writes, run_db, run_efs, run_efs_unit, run_on_unit_threads
 from cowork.handlers.responses import stage_remote_workspace
 from cowork.handlers.turn_errors import PROJECT_FILES_REFUSED_MESSAGE
 from cowork.harnesses.base import ChannelContext, HarnessProvider, get_harness
@@ -52,6 +64,8 @@ from cowork.services.channels import ChannelConfigService, resolve_installation_
 from cowork.services.conversations import ConversationService
 from cowork.services.files import store_file, upload_basename
 from cowork.services.project_file_copy import ProjectFilesRefused
+from cowork.services import model_list_refresh
+from cowork.services.model_list_refresh import refresh_saved_model_list_if_stale
 from cowork.services.settings import unit_setting_service
 from cowork.services.skills import SkillService
 from cowork.streaming import turn_claim
@@ -163,10 +177,28 @@ _QUIET_REGEX_OPTIONS.log_errors = False
 
 @dataclass(frozen=True)
 class TurnFile:
-    """One file a turn produced, read for an adapter's send_attachment hook."""
+    """One file a turn produced, read for an adapter's send_attachment hook.
+    ``note`` is a line sent before it, when the file needs one (a multi-file
+    page sent as a zip)."""
 
     filename: str
     data: bytes
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class TurnLink:
+    """A multi-file page the turn produced that is shared: its link is sent
+    as a message instead of a file, so the page's access rule still holds."""
+
+    text: str
+
+
+#: The line sent with a multi-file page that isn't shared (ENG-5509).
+BUNDLE_ZIP_NOTE = (
+    "This page has its own images and files, so it comes as a .zip: "
+    "unzip it and open {page}."
+)
 
 
 @dataclass(frozen=True)
@@ -190,7 +222,87 @@ class _TurnSetup(NamedTuple):
     settings: UserSettings
 
 
-def read_turn_files(*, project_path: str, paths: Sequence[str], max_bytes: int) -> list[TurnFile]:
+def _shared_link(folder: Path, page_rel: str, *, pinned: PinnedDir) -> str:
+    """The live link of the static page at *page_rel*, or "" when it isn't
+    shared. The record sits beside the page in the agent-writable folder, so
+    it is read below *pinned* with no link followed, and only an https URL
+    counts."""
+    from cowork.services.artifacts import _published_url_for, load_record_below
+
+    record = load_record_below(pinned, PurePosixPath(page_rel).parent.parts)
+    url = _published_url_for(folder, folder / page_rel, published_map=record)
+    return url if url.startswith("https://") and not any(ch.isspace() for ch in url) else ""
+
+
+def _bundled_turn_item(
+    project: Path, folder_parts: tuple[str, ...], page_rel: str, max_bytes: int
+) -> TurnFile | TurnLink | None:
+    """What to send for a multi-file page (ENG-5509): its shared link when
+    it is published, else its bundle as a zip with a one-line note. None for
+    anything else (a single-file page, a document, an anton without the bundle
+    module), which goes out as the file itself; also None when the zip would
+    be past the adapter's cap or the bundle can't be listed, so the page
+    alone still goes.
+
+    The artifact folder is opened without following a link before anton
+    reads it, and anton reads every file below it the same way.
+    """
+    from cowork.services import artifact_bundle
+
+    if PurePosixPath(page_rel).suffix.lower() not in {".html", ".htm"}:
+        return None
+    folder = project.joinpath(*folder_parts)
+    # Opened from the project with no link followed at any component, and
+    # held: every bundle read below checks it is still this folder.
+    with opened_subdir_nofollow(project, *folder_parts) as pinned, artifact_bundle.holding(folder, pinned):
+        return _bundled_turn_item_in(folder, page_rel, max_bytes, pinned=pinned)
+
+
+def _bundled_turn_item_in(
+    folder: Path, page_rel: str, max_bytes: int, *, pinned: PinnedDir
+) -> TurnFile | TurnLink | None:
+    from cowork.services import artifact_bundle
+    from cowork.services.artifacts import _load_metadata
+
+    metadata = _load_metadata(folder)
+    if not artifact_bundle.is_bundle_artifact(metadata, page_rel):
+        return None
+    try:
+        files = artifact_bundle.bundle_listing(folder, page_rel)
+    except (artifact_bundle.BundleTooLargeError, artifact_bundle.BundleUnavailable):
+        files = None
+    link = _shared_link(folder, page_rel, pinned=pinned)
+    if files is not None and len(files) <= 1:
+        return None
+    if link:
+        name = (metadata.name if metadata is not None and isinstance(metadata.name, str) else "") or folder.name
+        return TurnLink(text=f"{name}: {link}")
+    if files is None or sum(f.size for f in files) > max_bytes:
+        # Nothing to zip, or more than the adapter takes even before
+        # compression (images barely compress): the page goes alone.
+        return None
+    api = artifact_bundle.bundle_api()
+    buffer = io.BytesIO()
+    try:
+        artifact_bundle.checked_folder(folder)
+        api.write_bundle_zip(folder, buffer, primary=page_rel)
+        artifact_bundle.checked_folder(folder)
+    except (api.BundleError, OSError, artifact_bundle.BundleUnavailable):
+        log.warning("channel turn: could not zip a multi-file page to send", exc_info=True)
+        return None
+    if buffer.tell() > max_bytes:
+        return None
+    stem = artifact_bundle.download_stem(folder, metadata)
+    return TurnFile(
+        filename=f"{stem}.zip",
+        data=buffer.getvalue(),
+        note=BUNDLE_ZIP_NOTE.format(page=page_rel),
+    )
+
+
+def read_turn_files(
+    *, project_path: str, paths: Sequence[str], max_bytes: int
+) -> list[TurnFile | TurnLink]:
     """The files to send for a turn's artifact paths, at most
     MAX_TURN_ATTACHMENTS: each path that lies under the project's artifacts
     base and is a regular file of at most ``max_bytes``, the adapter's own
@@ -201,10 +313,14 @@ def read_turn_files(*, project_path: str, paths: Sequence[str], max_bytes: int) 
     and the file itself are opened without following a link: a link it
     planted fails to open instead of sending a file from outside the folder.
     A path whose file can't be read is skipped.
+
+    A multi-file page (ENG-5509) goes out as its shared link when it is
+    published, else as a zip of its bundle with a one-line note
+    (_bundled_turn_item).
     """
     project = Path(project_path)
     base = project_artifacts_base(project_path).relative_to(project).parts
-    files: list[TurnFile] = []
+    files: list[TurnFile | TurnLink] = []
     seen: set[str] = set()
     for path in paths:
         if len(files) == MAX_TURN_ATTACHMENTS:
@@ -218,6 +334,16 @@ def read_turn_files(*, project_path: str, paths: Sequence[str], max_bytes: int) 
             continue
         # Below the base's folders: one artifact folder, then the file.
         if parts[: len(base)] != base or len(parts) < len(base) + 2 or not all(map(is_child_name, parts)):
+            continue
+        try:
+            bundled = _bundled_turn_item(
+                project, parts[: len(base) + 1], "/".join(parts[len(base) + 1 :]), max_bytes
+            )
+        except OSError:
+            log.warning("channel turn: could not read an artifact's folder to send", exc_info=True)
+            continue
+        if bundled is not None:
+            files.append(bundled)
             continue
         try:
             with opened_subdir_nofollow(project, *parts[:-1]) as folder:
@@ -651,6 +777,8 @@ class AntonChannelRuntime:
                 display_name=binding.display_name,
                 instructions=binding.instructions,
             )
+            # The turn's model resolves from the saved model list; refresh it if stale. Never raises.
+            await refresh_saved_model_list_if_stale(scope)
             # Nested get_user_settings() reads (model/provider) must resolve
             # against this org, not fall back to local/global. The lease
             # keeps a turn of this conversation on another replica from
@@ -726,7 +854,10 @@ class AntonChannelRuntime:
         the next message starts in."""
         ChannelBindingService(scoped).detach_conversation(binding)
         project = scoped.get(Project, binding.anton_project_id or self._resolve_default_project_id(scoped))
-        return project.name if project else "general"
+        from cowork.services.projects import display_label
+
+        # The label the person reads, never a built-in project's slug.
+        return display_label(project) if project else "general"
 
     @staticmethod
     def _find_binding(scoped: ScopedSession, *, channel_type: str, event: Any) -> ChannelBinding | None:
@@ -806,11 +937,15 @@ class AntonChannelRuntime:
             ):
                 return existing
         topic = f"{binding.channel_type}: {binding.display_name or binding.external_group_id}"[:80]
-        conversation = ConversationService(scoped).create_conversation(
-            topic=topic,
-            project_id=binding.anton_project_id or self._resolve_default_project_id(scoped),
-            channel_type=binding.channel_type if shared is True else None,
-        )
+        from cowork.services.project_access import acting_for_standing_work
+
+        project_id = binding.anton_project_id or self._resolve_default_project_id(scoped)
+        with acting_for_standing_work(scoped.scope, binding.anton_project_id):
+            conversation = ConversationService(scoped).create_conversation(
+                topic=topic,
+                project_id=project_id,
+                channel_type=binding.channel_type if shared is True else None,
+            )
         binding.anton_conversation_id = conversation.id
         scoped.add(binding)
         scoped.commit()
@@ -886,10 +1021,19 @@ class AntonChannelRuntime:
                 conversation=conversation, input=blocks, channel_context=channel_context,
                 trace_metadata=build_trace_metadata(),
             )
-        await stage_remote_workspace(conv_id=conversation.id, scope=scope)
+        try:
+            staged = await stage_remote_workspace(conv_id=conversation.id, scope=scope)
+        except (PoolTimeoutError, FilesystemBusy, ProjectFilesRefused):
+            raise
+        except Exception as exc:
+            from cowork.services.project_file_copy import ProjectFilesRefusal
+
+            log.exception("Could not prepare the channel workspace")
+            raise ProjectFilesRefused(conversation.id, ProjectFilesRefusal.NOT_A_PROJECT) from exc
         # Known gap: channel_context (group/DM framing, per-channel instructions) has no
         # remote job field yet, so it's dropped here — unused on this path in org mode.
         return remote_turn_events(
+            staged_workspace=staged,
             scope=scope,
             conv_id=conversation.id,
             org_id=scope.org_id,
@@ -972,15 +1116,20 @@ class AntonChannelRuntime:
                     harness, harness_id, scope, conversation, blocks, text, channel_context, turn_rows,
                     setup.settings,
                 )
+                async for _chunk in harness.formatter(
+                    stream, harness_id, event_sink, routers=setup.settings._minds_router_ids(),
+                ):
+                    pass
             except ProjectFilesRefused:
-                stream = None
                 failure_message = PROJECT_FILES_REFUSED_MESSAGE
-            try:
-                if failure_message is None:
-                    async for _chunk in harness.formatter(stream, harness_id, event_sink):
-                        pass
             except RemoteTurnFailed as exc:
                 failure_message = exc.message
+                if exc.code == ZDR_RESTRICTED_CODE:
+                    # The saved list still offers the refused model; refresh it for the next turn.
+                    model_list_refresh.schedule_refresh_after_zdr_refusal(scope)
+            except Exception as exc:
+                await _refresh_if_zdr_refusal(scope, exc)
+                raise
             finally:
                 # Persist the user message only after the harness has read this
                 # turn's history (it reads via a fresh query). Persisting earlier
@@ -1016,6 +1165,11 @@ class AntonChannelRuntime:
         the reply the agent produced is delivered anyway. No HTTP caller waits
         on a channel turn, so the retries need not end within POOL_TIMEOUT.
 
+        A conversation deleted while the turn ran has nowhere to keep the
+        row: the messages table's foreign key refuses it. That save is logged
+        and dropped, and the turn goes on, for the same reason. Any other
+        refusal still raises.
+
         Each try holds the conversation's write lock, as every message writer
         in this process does: a turn sent from the UI into this conversation
         saves from a worker thread, and two writers numbering rows at once
@@ -1024,6 +1178,14 @@ class AntonChannelRuntime:
             try:
                 async with conversation_writes(conversation_id):
                     await run_db(save, scope=scope)
+                return
+            except IntegrityError as exc:
+                if not refused_by_foreign_key(exc):
+                    raise
+                log.warning(
+                    "channel turn: the conversation was deleted before a message was saved; the message is dropped",
+                    extra={"event": "turn_row_dropped", "step": f"save_{what}", **log_context(conversation_id=conversation_id)},
+                )
                 return
             except PoolTimeoutError:
                 if attempt == _SAVE_TRIES:
@@ -1062,7 +1224,7 @@ class AntonChannelRuntime:
                 scope=scope,
                 filename=upload_basename(name=attachment.filename) or "file",
                 content_type=attachment.mime_type,
-                data=data,
+                source=io.BytesIO(data),
                 purpose="channel",
             )
             if (attachment.mime_type or "").startswith("image/"):
@@ -1110,6 +1272,14 @@ class AntonChannelRuntime:
             )
             return
         for file in files:
+            if isinstance(file, TurnLink) or file.note:
+                text = file.text if isinstance(file, TurnLink) else file.note
+                try:
+                    await adapter.deliver(OutboundMessage(address=event.address, text=text))
+                except Exception:
+                    log.warning("channel %s: failed sending an artifact's link or note", event.address.channel_type)
+                if isinstance(file, TurnLink):
+                    continue
             try:
                 await sender(address=event.address, data=file.data, filename=file.filename)
             except Exception:
@@ -1122,3 +1292,14 @@ class AntonChannelRuntime:
             return
         await adapter.deliver(OutboundMessage(address=event.address, text=reply))
         log.info("channel %s: delivered reply to %s", channel_type, event.address.platform_id)
+
+
+async def _refresh_if_zdr_refusal(scope: TenantScope, exc: Exception) -> None:
+    """Refresh the saved model list when an in-process turn died on a ZDR refusal. Never raises."""
+    try:
+        friendly = await run_on_unit_threads(partial(friendly_turn_error, exc))
+    except Exception:
+        log.debug("channel turn: could not classify the turn's error", exc_info=True)
+        return
+    if friendly is not None and friendly[0] == ZDR_RESTRICTED_CODE:
+        model_list_refresh.schedule_refresh_after_zdr_refusal(scope)

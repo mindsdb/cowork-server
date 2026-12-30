@@ -148,17 +148,24 @@ def post_scheduled_run_notice(scoped: ScopedSession, *, run_id: UUID) -> Notice 
     ).first()
     if already is not None or not _wants(session, schedule, kind):
         return None
+    specific = {
+        AttemptOutcome.waiting_for_user: "Scheduled task needs your answer",
+        AttemptOutcome.partial_refusal: "Scheduled task partly completed",
+        AttemptOutcome.task_refused: "Scheduled task declined",
+    }.get(run.outcome)
+    summary = specific or _RUN_FALLBACK[kind]
     try:
         return post_notice(
             session, org_id=schedule.org_id, user_id=schedule.created_by, kind=kind,
             subject=schedule.title or "",
             target={
+                **({"outcome": run.outcome} if specific else {}),
                 "scheduleId": str(schedule.id),
                 "runId": str(run.id),
                 "conversationId": str(run.conversation_id) if run.conversation_id else None,
             },
             fallback=NoticeFallback(
-                summary=f"{_RUN_FALLBACK[kind]}: {schedule.title}" if schedule.title else _RUN_FALLBACK[kind],
+                summary=f"{summary}: {schedule.title}" if schedule.title else summary,
                 destination=NoticeDestination(
                     kind="conversation" if run.conversation_id else "schedule",
                     id=run.conversation_id or schedule.id,

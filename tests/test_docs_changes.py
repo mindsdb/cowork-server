@@ -4,10 +4,12 @@ from __future__ import annotations
 import random
 import re
 import time
+import timeit
 
 import pytest
 
 from cowork.docs.changes import _EMPHASIS, _plain, describe
+from cowork.docs.ops import apply_ops, build_new_doc
 
 # _plain as it was when links and chips were one regex each. These regexes are
 # quadratic on marks that never close; the scans must read every text the same way.
@@ -96,12 +98,34 @@ def test_a_cell_names_its_row_and_column(columns, before, after, summary):
     assert describe(_table_doc(columns, [before]), _table_doc(columns, [after])) == summary
 
 
+_TABLE = "| Vendor | Price |\n| --- | ---: |\n| Acme | 10 |\n| Beta | 20 |"
+_CHART = '```chart\n{"type":"bar","title":"Cost","source":{"table":"%s","x":"Vendor","y":["Price"]}}\n```'
+
+
+@pytest.mark.parametrize("chart_first", [True, False])
+def test_a_chart_that_kept_its_data_is_no_change_of_its_own(chart_first):
+    """The person deleted a table: that is the row in the history, not the chart left as it looked."""
+    doc = build_new_doc("Plan", markdown=f"{_TABLE}\n\n{_CHART % 'previous'}")
+    table, chart = doc["tabs"][0]["blocks"]
+    if chart_first:
+        doc["tabs"][0]["blocks"].reverse()
+    gone, _ = apply_ops(doc, [{"op": "delete", "target": [table["id"]]}], by="user")
+    assert describe(doc, gone) == "Removed a table"
+    assert describe(gone, doc) == "Added a table"
+    unlabelled, _ = apply_ops(doc, [{"op": "delete_column", "table": table["id"], "col": "Vendor"}], by="user")
+    assert describe(doc, unlabelled) == "Removed column “Vendor”"
+    # Changed besides, the chart is named.
+    renamed, _ = apply_ops(gone, [{"op": "update", "id": chart["id"], "set": {"title": "Spend"}}], by="user")
+    assert describe(doc, renamed) == "Changed the chart “Spend”, and 1 more change"
+
+
 def test_a_summary_of_a_table_with_long_names_is_quick():
     """Each changed cell's line names its row and column; reading those names per cell took 4 s here."""
     columns = [f"{n} " + "a" * 20_000 for n in range(40)]
     old = _table_doc(columns, [[f"Row {r}"] + ["1"] * 39 for r in range(250)])
     new = _table_doc(columns, [[f"Row {r}"] + ["2"] * 39 for r in range(250)])
-    start = time.perf_counter()
+    # Best of three, timed with the collector off: a shared runner can stall
+    # one call for a second, while the slow version took 4 s every time.
+    assert min(timeit.repeat(lambda: describe(old, new), number=1, repeat=3)) < 1.0
     summary = describe(old, new)
-    assert time.perf_counter() - start < 1.0
     assert summary.endswith(f", and {250 * 39 - 1} more cells")

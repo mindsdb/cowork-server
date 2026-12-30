@@ -11,15 +11,20 @@ restore is undone by restoring the version it replaced.
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from . import applied
+from .applied import without_applied
 from .changes import describe
 from .model import Doc, DocError, normalize_doc
 from .service import render_page
+from .rebase import Trail
 from .store import HISTORY_KEEP, list_history, load_doc, mutate_doc, open_session, read_version_bytes
 
 # The menu lists this many; every kept version can be asked for.
@@ -51,8 +56,9 @@ def _load_version(folder: Path, rev: int) -> Doc:
     return normalize_doc(doc)
 
 
-def list_versions(folder: Path, *, limit: int = LIST_LIMIT) -> dict[str, Any]:
-    """The doc now and its newest ``limit`` kept versions, newest first: who, when, and what changed."""
+def list_versions(folder: Path, *, limit: int = LIST_LIMIT, user_id: str | None = None) -> dict[str, Any]:
+    """The doc now and its newest ``limit`` kept versions, newest first: who, when, and what changed.
+    ``user_id`` is who asks: what they wrote is marked ``own``."""
     current = load_doc(folder)
     kept = [e for e in reversed(list_history(folder)) if isinstance(e.get("rev"), int) and e["rev"] < current["rev"]]
     loaded: dict[int, Doc | None] = {current["rev"]: current}
@@ -92,20 +98,26 @@ def list_versions(folder: Path, *, limit: int = LIST_LIMIT) -> dict[str, Any]:
     shown = kept[-limit:]
     for n, entry in enumerate(shown, start=len(kept) - len(shown)):
         before = kept[n - 1] if n else None
-        versions.append(_entry(entry, summary(before, entry["rev"], first=bool(entry.get("first")))))
+        versions.append(_entry(entry, summary(before, entry["rev"], first=bool(entry.get("first"))), user_id))
     session = open_session(folder) or {}
     now = {"rev": current["rev"], "at": session.get("last") or current.get("updated_at"), "by": session.get("by"),
+           "people": session.get("people"), "agent": session.get("agent"),
            **({"restored_from": session["own"]["restored_from"]} if "restored_from" in session.get("own", {}) else {})}
     return {
-        "current": _entry(now, summary(kept[-1] if kept else None, current["rev"], first=bool(session.get("first")))),
+        "current": _entry(now, summary(kept[-1] if kept else None, current["rev"], first=bool(session.get("first"))),
+                          user_id),
         "versions": list(reversed(versions)),
     }
 
 
-def _entry(entry: dict[str, Any], summary: str | None) -> dict[str, Any]:
+def _entry(entry: dict[str, Any], summary: str | None, user_id: str | None) -> dict[str, Any]:
     out = {"rev": entry["rev"], "at": entry.get("at"), "by": entry.get("by"), "summary": summary}
     if isinstance(entry.get("restored_from"), dict):
         out["restoredFrom"] = entry["restored_from"]
+    if isinstance(entry.get("people"), list):
+        out["people"] = [{"id": p, "own": p == user_id} for p in entry["people"]]
+    if entry.get("agent"):
+        out["agent"] = True  # beside the people: the agent wrote too
     return out
 
 
@@ -114,31 +126,46 @@ def _first_draft(doc: Doc) -> str:
     return "First draft" + (f" · {tabs} tabs" if tabs > 1 else "")
 
 
-def restore(folder: Path, rev: int, *, by: str = "user") -> tuple[Doc, int]:
-    """Bring version ``rev`` back as the doc's newest write; returns (the doc now, the rev it replaced).
+class Restore(NamedTuple):
+    """Bringing a version back, as a write: its change and the version it is."""
 
-    The doc as it was is kept as a version first, so restoring the rev
-    returned undoes this. Every block takes the new rev, so an edit made
+    change: Callable[[Doc, Trail], tuple[Doc, None]]
+    own_version: dict[str, Any]
+
+
+def restore_change(folder: Path, rev: int, *, by: str = "user") -> Restore:
+    """The write that brings version ``rev`` back as the doc's newest.
+
+    The doc as it was is kept as a version first, so restoring the rev it
+    replaced undoes this. Every block takes the new rev, so an edit made
     against the doc before the restore (the agent mid-reply, say) is refused
     as stale rather than written over it, and ``by`` as its author: the
     restore wrote it, whoever wrote it first.
     """
     entry = next((e for e in list_history(folder) if e.get("rev") == rev), None)
     old = read_version(folder, rev)
-    replaced: list[int] = []
 
-    def change(current: Doc) -> tuple[Doc, None]:
-        replaced.append(current["rev"])
-        restored = {**old, "id": current["id"], "rev": current["rev"] + 1, "created_at": current.get("created_at")}
+    def change(current: Doc, _trail: Trail) -> tuple[Doc, None]:
+        restored = {**without_applied(copy.deepcopy(old)), "id": current["id"], "rev": current["rev"] + 1,
+                    "created_at": current.get("created_at")}
+        if applied.FIELD in current:
+            # What each client has sent is about the clients, not about the text brought back.
+            restored[applied.FIELD] = current[applied.FIELD]
         for tab in restored["tabs"]:
             for block in tab["blocks"]:
                 block["v"] = restored["rev"]
                 block["by"] = by
         return restored, None
 
-    doc, _ = mutate_doc(folder, change, by=by, own_version={"restored_from": {"rev": rev, "at": (entry or {}).get("at")}},
+    return Restore(change, {"restored_from": {"rev": rev, "at": (entry or {}).get("at")}})
+
+
+def restore(folder: Path, rev: int, *, by: str = "user") -> tuple[Doc, int]:
+    """Restore at once, for a caller with no event loop; returns (the doc now, the rev it replaced)."""
+    write = restore_change(folder, rev, by=by)
+    doc, _ = mutate_doc(folder, write.change, by=by, own_version=write.own_version,
                         after=lambda d: render_page(folder, d))
-    return doc, replaced[0]
+    return doc, doc["rev"] - 1
 
 
-__all__ = ["LIST_LIMIT", "LIST_MAX", "list_versions", "read_version", "restore"]
+__all__ = ["LIST_LIMIT", "LIST_MAX", "Restore", "list_versions", "read_version", "restore", "restore_change"]

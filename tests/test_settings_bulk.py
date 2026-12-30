@@ -142,7 +142,7 @@ async def test_bulk_endpoint_turns_the_limits_switch_on_with_new_budgets():
 async def test_test_providers_does_not_persist(monkeypatch):
     from cowork.api.v1.endpoints import settings as ep
 
-    async def fake_ping(providers):
+    async def fake_ping(providers, *, minds_fallback_url=None):
         from cowork.services.providers import ProviderPingResults
 
         return ProviderPingResults(
@@ -264,8 +264,7 @@ async def test_the_organizations_own_decision_model_and_the_browser_save_togethe
 
 
 async def test_an_own_decision_model_the_browser_cant_reach_doesnt_turn_it_on(monkeypatch):
-    """No proxy URL on the web, or an anton that predates it on the desktop:
-    the browser would never ask the organization's model, so it can't be
+    """No proxy URL on the web: the browser would never ask the organization's model, so it can't be
     what lets the browser on, and the refusal says why."""
     from cowork.services import browser
 

@@ -265,8 +265,8 @@ def test_two_saves_racing_to_record_an_artifacts_first_choice_both_succeed_on_po
     stage = choices._stage_choice
     raced: list = []
 
-    def stage_then_race(session, *, key, choice):
-        stage(session, key=key, choice=choice)
+    def stage_then_race(session, *, key, choice, owner_only=None):
+        stage(session, key=key, choice=choice, owner_only=owner_only)
         if not raced:
             # The other save found no row either, and commits its own first.
             raced.append(choice)
@@ -302,7 +302,7 @@ def test_a_refused_saves_restore_checks_the_stamp_its_narrowing_wrote_on_postgre
     stage = choices._stage_choice
     locked: list = []
 
-    def stage_while_another_session_tries_the_lock(session, *, key, choice):
+    def stage_while_another_session_tries_the_lock(session, *, key, choice, owner_only=None):
         with engine.connect() as other:
             with pytest.raises(OperationalError):
                 other.execute(
@@ -310,7 +310,7 @@ def test_a_refused_saves_restore_checks_the_stamp_its_narrowing_wrote_on_postgre
                     {"key": key},
                 )
             locked.append(key)
-        return stage(session, key=key, choice=choice)
+        return stage(session, key=key, choice=choice, owner_only=owner_only)
 
     monkeypatch.setattr(choices, "_stage_choice", stage_while_another_session_tries_the_lock)
     narrowing = choices.narrow_before_save(key=key, chosen=password, scope=scope)
@@ -369,8 +369,8 @@ def test_a_record_waits_for_a_restore_in_progress_and_writes_its_mode_over_it_on
     restoring = threading.Event()
     record_waits = threading.Event()
 
-    def stage_then_hold_a_restore(session, *, key, choice):
-        stamp = stage(session, key=key, choice=choice)
+    def stage_then_hold_a_restore(session, *, key, choice, owner_only=None):
+        stamp = stage(session, key=key, choice=choice, owner_only=owner_only)
         if choice == public:
             # The restore keeps the row's lock until the record waits on it.
             restoring.set()

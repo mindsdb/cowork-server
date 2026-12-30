@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from cowork import app_secret
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnly, WindowProof, require
-from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings
+from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings, TurnQueueSettings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import run_db, run_efs, unit_session
 from cowork.schemas.connectors import (
@@ -20,11 +20,14 @@ from cowork.schemas.connectors import (
     DirectSaveRequest,
     DirectSaveResponse,
     PatchPickedFilesBody,
+    TOOL_CONTEXT_DESCRIPTION_CHARS,
+    ToolContextRequest,
+    ToolContextResponse,
 )
 from cowork.services.connectors import app_held, slack_rest
 from cowork.services.connectors.catalog import ConnectorCatalog
 from cowork.services.connectors.connections import ConnectionsService
-from cowork.services.connectors.custom_mcp import is_connection_id, is_custom_mcp
+from cowork.services.connectors.custom_mcp import CUSTOM_MCP_ENGINE, is_connection_id, is_custom_mcp
 from cowork.services.connectors.developer_validation import (
     DeveloperCredentialError,
     DeveloperProviderUnavailable,
@@ -41,8 +44,8 @@ from cowork.services.connectors.sharepoint import ENGINE as SHAREPOINT, generic_
 _log = logging.getLogger("cowork.connectors.connections")
 router = APIRouter()
 
-# Every route resolves the tenant scope: the vault is org-keyed, the same as
-# SkillService/skills.py, and must never be read/written through the unscoped
+# Every route resolves the tenant scope: in org mode the vault is per member
+# (own_vault_root), and must never be read/written through the unscoped
 # module-level `service` singleton on an org request.
 ScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
@@ -94,7 +97,7 @@ async def list_connections(scope: ScopeDep, request: Request):
         # The card reads a missing status as healthy, like the local vault's
         # list, so only the one actionable state is passed on; auth's
         # "active" would otherwise render as an unknown status.
-        return [
+        built_in = [
             ConnectionSummaryResponse(
                 engine=c["engine"],
                 name=c["name"],
@@ -106,8 +109,100 @@ async def list_connections(scope: ScopeDep, request: Request):
             for item in catalogue.get("items", [])
             for c in item.get("connections", [])
         ]
+        return built_in + await _org_custom_mcp_connections(request)
     specs = await run_db(lambda session: ConnectorCatalog(session).get_connectors(), scope=scope)
     return ConnectionsService(scope).list(specs)
+
+
+async def _org_custom_mcp_connections(request: Request) -> list[ConnectionSummaryResponse]:
+    """The member's own custom MCP servers from auth, as connection rows, when the setting is on.
+
+    Empty, with a warning, when auth cannot list them (its setting off answers
+    404): the built-in connectors must list whatever happens here.
+    """
+    if not TurnQueueSettings().custom_mcp_enabled:
+        return []
+    try:
+        answer = await auth_proxy.proxy_custom_mcp("GET", "/connections", request, OAuthSettings())
+    except HTTPException as exc:
+        _log.warning("custom MCP servers left out of the connection list: auth answered %s", exc.status_code)
+        return []
+    items = answer.get("items")
+    if not isinstance(items, list):
+        _log.warning("custom MCP servers left out of the connection list: auth's answer has no list")
+        return []
+    rows = []
+    for item in items:
+        if not isinstance(item, dict) or not is_connection_id(item.get("name")):
+            continue
+        label = item.get("label") if isinstance(item.get("label"), str) else None
+        server_url = item.get("server_url") if isinstance(item.get("server_url"), str) else None
+        rows.append(ConnectionSummaryResponse(
+            engine=CUSTOM_MCP_ENGINE,
+            name=item["name"],
+            label=label,
+            user_label=label,
+            server_url=server_url,
+            status="needs_reconnect" if item.get("status") == "needs_reconnect" else None,
+        ))
+    return rows
+
+
+def _anton_tool_context():
+    """anton's MCP tool-context helper, or ``None`` when the installed anton
+    predates it, so an older anton shows no sizes instead of failing."""
+    try:
+        # Optional: only anton releases with the helper have this module.
+        from anton.core.mcp.tool_context import describe_mcp_tool_context_async
+    except ImportError:
+        return None
+    return describe_mcp_tool_context_async
+
+
+def _display_description(text: str) -> str:
+    """The display copy of a tool description: a text over
+    TOOL_CONTEXT_DESCRIPTION_CHARS is cut there and ends with an ellipsis, so
+    the panel never shows a cut description as complete."""
+    if len(text) <= TOOL_CONTEXT_DESCRIPTION_CHARS:
+        return text
+    return text[:TOOL_CONTEXT_DESCRIPTION_CHARS] + "…"
+
+
+# AuthenticatedInOrgMode, and the app secret where the server holds one: the
+# route opens a live session to each MCP server with its stored token, which
+# other code on the desktop must not trigger (as the custom MCP routes).
+@router.post(
+    "/tool-context",
+    response_model=ToolContextResponse,
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require_app_secret)],
+)
+async def connection_tool_context(body: ToolContextRequest, scope: ScopeDep):
+    """The MCP tools each of the caller's connections would send with a
+    message, with estimated sizes, leaving out the chat's turned-off ones.
+
+    Input: the chat's turned-off connections (at most
+    MAX_TOOL_CONTEXT_DISABLED). Output: one entry per MCP connection, in turn
+    order, with tool names as the turn registers them. Opens and closes one
+    MCP session per connection. Org mode, whose turns run in a pod, and an
+    anton without the helper answer an empty list.
+    """
+    describe = _anton_tool_context()
+    if scope.org_mode or describe is None:
+        return ToolContextResponse(connections=[])
+    hidden = frozenset((item.engine, item.name) for item in body.disabled_connections)
+
+    def _read() -> tuple[object, list[dict]]:
+        """The scope's turn vault without the hidden connections, and its
+        connection list; runs on the file store's threads (run_efs)."""
+        vault = app_held.scoped_turn_vault(scope, hidden)
+        return vault, vault.list_connections()
+
+    vault, connections = await run_efs(_read, scope=scope)
+    rows = await describe(vault, connections)
+    for row in rows:
+        for tool in row["tools"]:
+            tool["description"] = _display_description(tool["description"])
+    return ToolContextResponse(connections=rows)
 
 
 # Non-secret fields surfaced from auth's connection-detail response —
@@ -447,7 +542,7 @@ _ORG_PICKED_FILE_REMOVAL_ENGINES = frozenset({"notion"})
 # stick for them yet (auth has no route for them).
 @router.delete(
     "/{engine}/{name}/picked-files/{file_id}",
-    dependencies=[Depends(require(AuthenticatedInOrgMode))],
+    dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))],
 )
 async def delete_picked_file(
     engine: str, name: str, file_id: str, project: str, scope: ScopeDep, request: Request = None,

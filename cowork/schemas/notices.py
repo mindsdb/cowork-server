@@ -8,7 +8,8 @@ from cowork.schemas.base import CamelResponse
 
 
 class NoticeDestination(CamelResponse):
-    kind: Literal["schedule", "conversation"]
+    # "project": a project shared with the reader (ENG-4943).
+    kind: Literal["schedule", "conversation", "project"]
     id: UUID
 
 

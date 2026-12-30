@@ -1,0 +1,40 @@
+name: Recheck anton on the ready release PR
+
+# The release PR opens as a draft and is marked ready when staging freezes.
+# Rerun its final-release-lock then, so the check reads PyPI's newest anton
+# final again. dev-build-deploy.yml doesn't run on ready_for_review, because
+# that would restart the whole pipeline.
+
+on:
+  pull_request:
+    types: [ready_for_review]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rerun:
+    if: github.head_ref == 'staging' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45 # waits up to 40 minutes for the release PR's run
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write # rerun final-release-lock
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.11.30"
+          python-version: "3.12"
+
+      - name: Rerun final-release-lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: uv run --no-project --with packaging==26.3 python scripts/anton_final_lock_pr.py --rerun-release-check

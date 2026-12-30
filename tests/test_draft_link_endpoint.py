@@ -89,6 +89,13 @@ def test_the_link_starts_with_the_bare_draft_origin(api, reviewed, monkeypatch):
     assert url.startswith(f"https://{DRAFT_HOST}/_t/v1.")
 
 
+def test_an_empty_json_body_still_issues_a_link(api, reviewed):
+    response = api.post(LINK, headers=IDENTITY, json={})
+
+    assert response.status_code == 200
+    assert response.json()["url"]
+
+
 def test_issues_a_signed_link_to_the_primary_file(api, reviewed):
     seen, _ = reviewed
 

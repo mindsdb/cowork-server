@@ -63,7 +63,7 @@ class Turns:
 class StreamingHarness:
     """get_harness() stand-in whose formatter reads the turn's stream to its end."""
 
-    async def formatter(self, stream, harness_id, event_sink):
+    async def formatter(self, stream, harness_id, event_sink, *, routers):
         async for chunk in stream:
             yield chunk
 

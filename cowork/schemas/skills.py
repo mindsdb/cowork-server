@@ -41,8 +41,13 @@ class SkillSharingRequest(CamelRequest):
     (everyone at the org), ``allowed_team_ids``, ``allowed_user_ids`` (user
     ids of people in the org) and ``always_on`` (put a skill shared with
     everyone or a team in every turn's prompt of the org or the team instead
-    of recalling it on demand). Each is accepted in camelCase too; a field
-    left out keeps what the skill has. In single-tenant mode, where a person
+    of recalling it on demand), and ``roles``: each principal's role by
+    principal key (``org``, ``team:<id>``, ``user:<id>``), ``viewer`` or
+    ``editor``, ``viewer`` for one it leaves out; None keeps each one's role
+    and gives anyone the save adds ``viewer``
+    (cowork.services.sharing_contract.checked_roles). Each is accepted in
+    camelCase too; a field left out keeps what the skill has. In
+    single-tenant mode, where a person
     shares their own skills one at a time, ``shared`` shares one with
     everyone, read-only, or stops sharing it.
     """
@@ -52,12 +57,14 @@ class SkillSharingRequest(CamelRequest):
     allowed_team_ids: list[str] | None = None
     allowed_user_ids: list[str] | None = None
     always_on: bool | None = None
+    roles: dict[str, str] | None = None
 
 
 class SkillAccessView(CamelResponse):
     """Who a skill is shared with in MindsHub mode (its skill_access row).
-    All empty elsewhere. ``allowed_user_ids`` is listed only to whoever may
-    change it (owner or admin). ``always_on``: a skill shared with everyone
+    All empty elsewhere. ``allowed_user_ids`` and ``roles`` (each
+    principal's role by principal key) are listed only to whoever may
+    change them (owner or admin). ``always_on``: a skill shared with everyone
     or a team, in every turn's prompt of the org or the team; false for one
     recalled on demand, a built-in, a managed skill, and outside MindsHub
     mode."""
@@ -66,14 +73,18 @@ class SkillAccessView(CamelResponse):
     allowed_team_ids: list[str] = Field(default_factory=list)
     allowed_user_ids: list[str] = Field(default_factory=list)
     always_on: bool = False
+    roles: dict[str, str] = Field(default_factory=dict)
 
 
 class SkillOwner(CamelResponse):
     """The skill's owner, by user id. ``email`` only when the owner is the
-    caller; anyone else is named through GET /hub/people/?ids=."""
+    caller; anyone else is named through GET /hub/people/?ids=. ``is_owner``
+    says whether the owner is the caller, which the app groups the skills
+    page by (Yours, Shared by others), whether or not their email is known."""
 
     id: str | None = None
     email: str | None = None
+    is_owner: bool = False
 
 
 class SkillUpdateRequest(CamelRequest):

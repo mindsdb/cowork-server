@@ -362,6 +362,13 @@ def _user_turn(conversation_id: str, seq: int, at: datetime, content="task") -> 
         session.close()
 
 
+async def test_usage_uses_the_desktop_origin(gateway, private_inference_launch):
+    await comparison_usage.comparison_usage([("a", "first", [], None)], bearer_token="test-comparison")
+
+    [request] = gateway["sent"]
+    assert str(request.url) == f"{private_inference_launch}/v1/usage/sessions/first"
+
+
 def test_reads_each_side_from_this_deployments_gateway_as_the_caller(client, gateway):
     comparison = _comparison(client)
     side_a, side_b = comparison["sides"]

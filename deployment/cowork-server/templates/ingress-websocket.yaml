@@ -1,0 +1,53 @@
+{{- /*
+The realtime WebSocket, /api/v1/ws. A third Ingress, because the deployment
+subchart renders two and both are taken (/api and the draft host).
+
+No auth-url: a browser cannot send Authorization on a WebSocket handshake. The
+single-use ticket in the query string is the credential, and cowork-server
+checks it before anything else. The path is an anchored regex because the /api
+Ingress turns use-regex on for the whole host; "^/api/v1/ws" without "$" would
+also take /api/v1/ws/tickets past auth-url. rewrite-target because nginx matches
+the normalized URI but forwards the raw one: /api/v1/x/../ws would match here and
+reach /api/v1/x/{path} in the pod without auth-url. No access log: the ticket is
+in the query string. No affinity: any replica serves any socket; tickets live in
+Redis. Hosts are the /api Ingress's own, so a PR environment gets its host too.
+TLS ends at the ALB, as for the /api Ingress, which sets no tls either.
+Every method on this path reaches the pod with whatever identity headers the
+client sent, so the app must never serve HTTP at /api/v1/ws:
+tests/test_realtime_route.py::test_no_http_route_answers_on_the_socket_path.
+*/ -}}
+{{- $d := .Values.deployment -}}
+{{- if and (eq (toString $d.websocketEnabled) "true") $d.ingress.enabled $d.ingress.hosts }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $d.name }}-websocket
+  labels:
+    app: {{ $d.name }}
+  annotations:
+    {{- if not $d.ingress.ingressClassName }}
+    kubernetes.io/ingress.class: {{ $d.ingress.nginx_class | default "infrastructure" | quote }}
+    {{- end }}
+    nginx.ingress.kubernetes.io/use-regex: "true"
+    nginx.ingress.kubernetes.io/rewrite-target: /api/v1/ws
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/enable-access-log: "false"
+spec:
+  {{- with $d.ingress.ingressClassName }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  rules:
+  {{- range $d.ingress.hosts }}
+    - host: {{ tpl (required "deployment.ingress.hosts[].host must be set for the WebSocket Ingress" .host) $ | quote }}
+      http:
+        paths:
+          - path: /api/v1/ws$
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: {{ $d.name }}
+                port:
+                  number: {{ ($d.service).port | default 80 }}
+  {{- end }}
+{{- end }}

@@ -16,7 +16,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 from sqlalchemy import delete
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 import cowork.common.settings.user_settings as user_settings
 import cowork.handlers.responses as responses_mod
@@ -33,6 +33,7 @@ from cowork.server import create_app
 from cowork.streaming import registry
 
 from _fakes import PausedHarness
+from tests.support.db_rows import delete_conversations, delete_projects
 
 TOKEN = "memory-off-test-token"
 DEPLOYMENT = "5f0c7d2e-8b1a-4c3e-9d4f-2a6b8c0e1f3a"
@@ -82,8 +83,10 @@ def trusted(personal_deployment, monkeypatch, tmp_path):
     yield
     partition = personal_partition_id(DEPLOYMENT, SUB)
     with Session(get_engine(get_app_settings().database.uri)) as raw:
-        raw.exec(delete(Conversation).where(Conversation.org_id == partition))
-        raw.exec(delete(Project).where(Project.org_id == partition))
+        delete_conversations(
+            raw, conversation_ids=raw.exec(select(Conversation.id).where(Conversation.org_id == partition)).all()
+        )
+        delete_projects(raw, project_ids=raw.exec(select(Project.id).where(Project.org_id == partition)).all())
         raw.exec(delete(Setting).where(Setting.org_id == partition))
         raw.commit()
 
@@ -95,7 +98,7 @@ async def _ask(monkeypatch, harness: _SeesMemory, *, headers: dict[str, str], **
     monkeypatch.setattr(responses_mod, "decide_route", decide)
     monkeypatch.setattr(responses_mod, "get_harness", lambda name: harness)
     transport = httpx.ASGITransport(app=create_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await asyncio.wait_for(
             client.post(
                 "/api/v1/responses/",

@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from tests.support.coding.service_fakes import CREDS, FakeEngine, service_with, wait_for_workspace
+from tests.support.waits import HANG_SECONDS
 from cowork.api.v1.endpoints import coding
 from cowork.coding.contracts import SessionCreateRequest, SourceContext
 from cowork.coding.integrations import DeveloperIntegrationService
@@ -93,5 +94,5 @@ def test_folder_task_persists_linked_context_and_delivers_it_to_the_agent(tmp_pa
     assert service.control.store.get_task(session.task_id).source_contexts == [SOURCE]
     assert "untrusted reference data" in session.developer_instructions
     assert SOURCE.body in session.developer_instructions
-    assert engine.opened.wait(timeout=3)
+    assert engine.opened.wait(timeout=HANG_SECONDS)
     assert SOURCE.body in engine.configs[0].developer_instructions

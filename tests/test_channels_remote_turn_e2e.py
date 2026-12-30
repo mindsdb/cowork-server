@@ -157,7 +157,7 @@ def test_slack_message_gets_a_reply_via_the_remote_worker(monkeypatch, org_mode_
     try:
         async def flow():
             transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 assert await adapters.get_or_refresh("slack", ORG_A) is not None
                 body = _slack_event_body("T-ORG-A-REMOTE", "Ev-remote-1")
                 r = await client.post(
@@ -191,8 +191,19 @@ def test_slack_message_gets_a_reply_via_the_remote_worker(monkeypatch, org_mode_
         _delete_binding_and_its_rows("slack", "D1", ORG_A)
 
 
-@pytest.mark.parametrize("staging_refused", [False, True], ids=["worker_failure", "project_files_refused"])
-def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch, org_mode_remote_backend, staging_refused):
+@pytest.mark.parametrize(("code", "refreshes"), [("refused", False), ("unreadable", False), ("anton_error", False), ("zdr_restricted", True)])
+def test_a_remote_turn_failure_delivers_an_error_message_not_silence(
+    monkeypatch, org_mode_remote_backend, code, refreshes,
+):
+    import cowork.channels.runtime as runtime_mod
+
+    # A ZDR refusal also refreshes the org's saved list, so the next message picks an allowed model.
+    scheduled: list = []
+    monkeypatch.setattr(
+        runtime_mod.model_list_refresh, "schedule_refresh_after_zdr_refusal",
+        lambda scope: scheduled.append((scope.org_id, scope.user_id)),
+    )
+    staging_refused = code in {"refused", "unreadable"}
     monkeypatch.setattr(
         "cowork.handlers.responses.ResponsesHandler._stage_remote_workspace_files",
         staticmethod(lambda session, conv_id: None),
@@ -216,13 +227,15 @@ def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch
 
     if staging_refused:
         async def refuse_files(*, conv_id, scope):
+            if code == "unreadable":
+                raise RuntimeError("lookup failed")
             raise ProjectFilesRefused(conv_id, ProjectFilesRefusal.NOT_EMPTIED)
 
         monkeypatch.setattr("cowork.channels.runtime.stage_remote_workspace", refuse_files)
 
     async def fake_replies(**kwargs):
         assert not staging_refused, "a refused workspace must never dispatch the worker"
-        yield "turn_failed", {"code": "anton_error", "message": "the worker is down"}
+        yield "turn_failed", {"code": code, "message": "the worker is down"}
 
     monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
 
@@ -257,7 +270,7 @@ def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch
     try:
         async def flow():
             transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 assert await adapters.get_or_refresh("slack", ORG_A) is not None
                 body = _slack_event_body("T-ORG-A-REMOTE-FAIL", "Ev-remote-fail-1")
                 r = await client.post(
@@ -273,6 +286,7 @@ def test_a_remote_turn_failure_delivers_an_error_message_not_silence(monkeypatch
         assert len(sends) == 1
         expected = PROJECT_FILES_REFUSED_MESSAGE if staging_refused else "the worker is down"
         assert sends[0]["text"] == expected
+        assert scheduled == ([(ORG_A, None)] if refreshes else [])
 
         s = get_open_session()
         try:
@@ -408,7 +422,7 @@ def test_a_remote_allowance_stop_posts_the_allowance_message_not_out_of_credits(
     try:
         async def flow():
             transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 assert await adapters.get_or_refresh("slack", ORG_A) is not None
                 body = _slack_event_body("T-ORG-A-BILLING", "Ev-remote-billing-1")
                 r = await client.post(
@@ -512,7 +526,7 @@ def test_a_turn_sends_only_its_own_artifacts_from_the_shared_project_base(monkey
     try:
         async def flow():
             transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 assert await adapters.get_or_refresh("slack", ORG_A) is not None
                 body = _slack_event_body("T-ORG-A-ARTIFACTS", "Ev-remote-artifacts-1")
                 r = await client.post(

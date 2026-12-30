@@ -154,6 +154,28 @@ def test_record_with_an_empty_owner_writes_nothing(tmp_path, org_id):
         ).unknown
 
 
+def test_claim_says_whether_this_call_created_the_row(tmp_path, org_id, users):
+    project = make_project(tmp_path, org_id)
+    with scoped(org_id) as session:
+        assert ownership.claim_artifact_owner(
+            session, project.id, "report", users[0], action="create"
+        ) == (users[0], True)
+    with scoped(org_id) as session:
+        assert ownership.claim_artifact_owner(
+            session, project.id, "report", users[0], action="create"
+        ) == (users[0], False)
+        assert ownership.claim_artifact_owner(
+            session, project.id, "report", users[1], action="create"
+        ) == (users[0], False)
+        assert ownership.claim_artifact_owner(
+            session, project.id, "other", None, action="create"
+        ) == (None, False)
+    with scoped(None) as session:
+        assert ownership.claim_artifact_owner(
+            session, project.id, "local", users[0], action="create"
+        ) == (None, False)
+
+
 def test_a_255_character_slug_is_recorded(tmp_path, org_id, users):
     project = make_project(tmp_path, org_id)
     slug = "s" * 255

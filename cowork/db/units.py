@@ -469,13 +469,15 @@ def _efs_slots() -> anyio.CapacityLimiter:
     return limiter
 
 
-def _efs_share_key(scope: TenantScope, *, for_copy: bool = False) -> str | None:
+def _efs_share_key(scope: TenantScope, share_as: str | None = None, *, for_copy: bool = False) -> str | None:
     """The key of the caller's share of the EFS slots (_efs_share): its
     person's user id, ``org:<org_id>`` for an organization's work with no
-    person, ``org:<org_id>:copy`` for that work's copies of a project's files
-    (``for_copy``), or None where one person owns the deployment."""
+    person, a separate copy share for an organization's channel turns, or a
+    caller-supplied share. Local single-user deployments have no share."""
     if not scope.partitioned:
         return None
+    if share_as:
+        return share_as
     if scope.user_id:
         return scope.user_id
     if for_copy:
@@ -483,7 +485,7 @@ def _efs_share_key(scope: TenantScope, *, for_copy: bool = False) -> str | None:
     return f"org:{scope.org_id}"
 
 
-def _efs_share(scope: TenantScope, *, for_copy: bool = False) -> anyio.CapacityLimiter | None:
+def _efs_share(scope: TenantScope, share_as: str | None = None, *, for_copy: bool = False) -> anyio.CapacityLimiter | None:
     """The caller's share of the EFS slots, or None where one person owns the
     deployment (the desktop, the operator view) and there is nobody to keep
     apart. A share lives while someone waits for it or holds it.
@@ -501,7 +503,7 @@ def _efs_share(scope: TenantScope, *, for_copy: bool = False) -> anyio.CapacityL
     new bindings, staging and artifact sends wait for. A person's copy takes
     the person's own share.
     """
-    key = _efs_share_key(scope, for_copy=for_copy)
+    key = _efs_share_key(scope, share_as, for_copy=for_copy)
     if key is None:
         return None
     try:
@@ -581,6 +583,7 @@ async def _efs_task(
 async def _run_on_efs(
     fn: Callable[[], T], *, scope: TenantScope, deadline: bool, unit_slots: tuple[anyio.CapacityLimiter, ...],
     for_copy: bool = False,
+    share_as: str | None = None,
 ) -> T:
     """``run_efs`` for each of its callers: ``unit_slots`` is what a database
     unit (``run_efs_unit``) takes after its file store slot, in order, or
@@ -591,7 +594,8 @@ async def _run_on_efs(
     start = _EfsStart()
     work = asyncio.ensure_future(
         _efs_task(
-            fn, share=_efs_share(scope, for_copy=for_copy), share_key=_efs_share_key(scope, for_copy=for_copy),
+            fn, share=_efs_share(scope, share_as, for_copy=for_copy),
+            share_key=_efs_share_key(scope, share_as, for_copy=for_copy),
             unit_slots=unit_slots, deadline=until, start=start,
         )
     )
@@ -605,7 +609,9 @@ async def _run_on_efs(
         raise
 
 
-async def run_efs(fn: Callable[[], T], *, scope: TenantScope, deadline: bool = True) -> T:
+async def run_efs(
+    fn: Callable[[], T], *, scope: TenantScope, deadline: bool = True, share_as: str | None = None,
+) -> T:
     """Run ``fn``, which works on the shared file store, in a worker thread and
     return its result.
 
@@ -616,8 +622,12 @@ async def run_efs(fn: Callable[[], T], *, scope: TenantScope, deadline: bool = T
     once and ``fn`` never runs. Once ``fn`` runs, a cancel of the caller waits
     for it to return before it propagates, as ``run_db`` does, so a lock it
     holds is released before the caller unwinds.
+
+    ``share_as`` takes the slot from a share of that name instead of the
+    caller's own, for work done for several people at once, such as a doc's
+    writer. Prefix it, so it never matches a person's key.
     """
-    return await _run_on_efs(fn, scope=scope, deadline=deadline, unit_slots=())
+    return await _run_on_efs(fn, scope=scope, deadline=deadline, unit_slots=(), share_as=share_as)
 
 
 async def run_efs_cleanup(fn: Callable[[], T], *, scope: TenantScope) -> T:

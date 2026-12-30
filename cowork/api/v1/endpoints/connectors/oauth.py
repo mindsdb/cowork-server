@@ -12,7 +12,7 @@ from cowork.api.v1.permissions import AuthenticatedInOrgMode, LoopbackDesktopOnl
 from cowork.common.settings.app_settings import ConnectorSettings, OAuthSettings, get_app_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import run_efs
-from cowork.schemas.connectors import OAuthStartRequest, OAuthStartResponse, PickerTokenResponse
+from cowork.schemas.connectors import OAuthFinishRequest, OAuthStartRequest, OAuthStartResponse, PickerTokenResponse
 from cowork.services.connectors.notion_pages import is_token_rejection
 from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.oauth.config import OAUTH_SERVICES
@@ -199,21 +199,9 @@ async def get_mcp_identity(engine: str, body: McpIdentityRequest):
     # Only an MCP engine's identity needs a tool call Electron can't make itself.
     if engine not in registry.mcp_engines():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No MCP identity resolution for {engine!r}.")
-    # Capability-gated like the harness's own discovery call. Every anton this
-    # server can start with has anton.core.mcp (ENG-1816): it predates the
-    # anton.core.artifacts.internal_files constants the server imports at
-    # startup. So the 501 serves only an anton too old to start this server,
-    # and says what is true there: this build cannot do MCP identity
-    # resolution at all.
-    try:
-        from anton.core.mcp.servers import mcp_server_url
-        from anton.core.mcp.wiring import call_mcp_tool
-    except ImportError as exc:
-        _log.warning("MCP identity resolution unavailable for %s: installed anton has no anton.core.mcp", engine)
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail=f"This build's anton has no MCP client, so {engine} identity cannot be resolved.",
-        ) from exc
+    from anton.core.mcp.servers import mcp_server_url
+    from anton.core.mcp.wiring import call_mcp_tool
+
     # An anton that predates this engine's server URL would otherwise fail
     # inside call_mcp_tool, and the user would be told to try again.
     if mcp_server_url(engine) is None:
@@ -313,6 +301,16 @@ async def oauth_status(request: Request, scope: ScopeDep, state: str = Query(...
     if outcome.get("status") in {"success", "error"}:
         oauth_service.clear_outcome(state, settings)
     return outcome
+
+
+# AuthenticatedInOrgMode: forwards to auth_proxy.proxy_finish, which binds the
+# sign-in to the caller's own session; auth refuses anyone but its starter.
+@router.post("/finish", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def finish_oauth(body: OAuthFinishRequest, request: Request, scope: ScopeDep):
+    """Finish a web sign-in for the member who started it. Org mode only: the desktop finishes on its own loopback."""
+    if not scope.org_mode:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not available outside org deployments")
+    return await auth_proxy.proxy_finish(body.completion, request, OAuthSettings())
 
 
 # OpenByDesign, standalone reason: this is the OAuth provider's own redirect

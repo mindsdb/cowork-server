@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Iterator, Literal, NamedTuple
 from uuid import UUID
 
+from anton.core.memory.hippocampus import Hippocampus
 from fastapi import HTTPException, status
 from pydantic import (
     BaseModel,
@@ -31,7 +32,7 @@ from cowork.db.scoped import (
     user_store_tiers_segments,
 )
 from cowork.harnesses.memory.policy import MEMORY_OFF_KEPT, resolve_memory_policy
-from cowork.harnesses.memory.registry import MemorySlot
+from cowork.harnesses.memory.registry import MemorySlot, SLOT_REGISTRY
 from cowork.harnesses.memory.store import (
     MEMORY_STORE,
     PROJECT_TIERS_DIRNAME,
@@ -63,7 +64,7 @@ from cowork.services.shared_resources import (
 )
 
 if TYPE_CHECKING:
-    from anton.core.memory.hippocampus import Hippocampus
+    from anton.core.memory.cortex import CompactionPlan
 
 
 logger = logging.getLogger(__name__)
@@ -201,6 +202,10 @@ class _WireEngram(BaseModel):
         return value[:64]
 
     @property
+    def targets_project(self) -> bool:
+        return self.scope == "project" and self.kind != "profile"
+
+    @property
     def slot(self) -> MemorySlot:
         return MemorySlot.LESSONS if self.kind == "lesson" else MemorySlot.RULES
 
@@ -210,14 +215,14 @@ def _one_line(text: str) -> str:
     one entry per line with an HTML-comment metadata tail. Spaces and tabs inside
     a line are the user's formatting and are preserved.
 
-    Mirrors Hippocampus._entry_text deliberately: this must hold whichever anton
+    Mirrors anton's hippocampus.entry_text deliberately: this must hold whichever anton
     version is pinned, since the wire data is untrusted and the pin can lag.
     """
     text = text.replace("<!--", "<!-").replace("-->", "->")
     return " ".join(line.strip() for line in text.splitlines()).strip()
 
 
-def _validated_engrams(entries: list[dict]) -> list[_WireEngram]:
+def _validated_engrams(entries: list[dict], *, log_drops: bool = True) -> list[_WireEngram]:
     """The entries worth writing, with their text already neutralized.
 
     A pod's payload is untrusted, so anything unparseable, and anything whose
@@ -239,12 +244,29 @@ def _validated_engrams(entries: list[dict]) -> list[_WireEngram]:
         if not text:
             continue
         validated.append(entry.model_copy(update={"text": text}))
-    if project_profiles:
+    if project_profiles and log_drops:
         logger.warning(
             "Dropped remote-turn profile entries with project scope",
             extra={"event": "turn_memory_project_profile_dropped", "count": project_profiles},
         )
     return validated
+
+
+@dataclass(frozen=True)
+class TurnMemoryWrite:
+    """Where a remote turn's memory went: the conversation's project, and how
+    many entries each tier accepted, including duplicates."""
+
+    project_id: UUID
+    personal: int
+    project: int
+
+
+def turn_memory_write(entries: list[dict], project_id: UUID, *, applied: int) -> TurnMemoryWrite:
+    # Personal writes run first. A refused project write must never trigger compaction.
+    validated = _validated_engrams(entries, log_drops=False)
+    personal = min(applied, sum(not entry.targets_project for entry in validated))
+    return TurnMemoryWrite(project_id=project_id, personal=personal, project=min(applied, len(validated)) - personal)
 
 
 def _encode_engram(hippocampus: "Hippocampus", entry: _WireEngram) -> None:
@@ -585,20 +607,33 @@ def _matching_ids(
     }
 
 
-def _forget_in_slot(
-    hippocampus: "Hippocampus", slot: MemorySlot, wanted: frozenset[str]
-) -> int:
-    """Remove the entries of ``slot`` that match ``wanted``, by id through
-    anton's own deleter for the slot; returns how many it removed."""
-    ids = _matching_ids(hippocampus, slot, wanted)
-    delete = {
-        MemorySlot.PROFILE: hippocampus.del_identity,
-        MemorySlot.RULES: hippocampus.del_rule,
-        MemorySlot.LESSONS: hippocampus.del_lesson,
-    }[slot]
-    for entry_id in sorted(ids):
-        delete(entry_id)
-    return len(ids)
+def _forget_in_slot(store: MemoryStore, slot: MemorySlot, wanted: frozenset[str]) -> int:
+    """Remove only matching lines from a verified snapshot under Anton's writer lock."""
+    from anton.core.memory.hippocampus import _lesson_lines, _rule_lines, rewrite_if_unchanged
+
+    exists, text = snapshot = store.read_checked(slot)
+    if not exists:
+        return 0
+    if slot is MemorySlot.PROFILE:
+        # Hippocampus reads both plain and bulleted profile lines as identities.
+        lines = [
+            (line, line.strip().removeprefix("- ") if not line.strip().startswith("#") else "")
+            for line in text.splitlines(keepends=True)
+        ]
+    else:
+        parse = _rule_lines if slot is MemorySlot.RULES else _lesson_lines
+        lines = [(line, entry.text if entry is not None else "") for line, entry in parse(text)]
+    kept = [line for line, value in lines if not value or normalize_memory_line(value) not in wanted]
+    removed = len(lines) - len(kept)
+    if not removed:
+        return 0
+    # The library installed on the host can differ from the pod's version.
+    # A tolerant reread here would treat a temporary error as an empty profile.
+    written = rewrite_if_unchanged(
+        store.root / SLOT_REGISTRY[slot].filename, "".join(kept),
+        read=lambda _: store.read_checked(slot), snapshot=snapshot,
+    )
+    return removed if written else 0
 
 
 def apply_turn_forget(
@@ -616,7 +651,7 @@ def apply_turn_forget(
     a cloud turn's removal happens here. Like apply_turn_memory, it goes
     through the caller's ``scope``, so a pod can't reach another org's memory.
     Each request removes the entries of the tier it names whose text matches
-    it (normalize_memory_line), by id through anton's own Hippocampus.
+    it (normalize_memory_line), preserving the other lines in the slot.
 
     The caller's own tier is changed first and on its own, as a write is. The
     project tier changes only where apply_turn_memory would write to it:
@@ -624,8 +659,6 @@ def apply_turn_forget(
     who passes the slot's authorship gate (_forget_project_slot). A refused
     request is logged at WARNING and removes nothing from that slot.
     """
-    from anton.core.memory.hippocampus import Hippocampus
-
     validated = _validated_forgets(entries)
     removed = 0
 
@@ -633,9 +666,9 @@ def apply_turn_forget(
         normalize_memory_line(entry.text) for entry in validated if entry.scope == "global"
     )
     if global_wanted:
-        global_hc = Hippocampus(GlobalMemoryStore(scope=scope).root)
+        global_store = GlobalMemoryStore(scope=scope)
         for slot in MemorySlot:
-            removed += _forget_in_slot(global_hc, slot, global_wanted)
+            removed += _forget_in_slot(global_store, slot, global_wanted)
 
     project_wanted = frozenset(
         normalize_memory_line(entry.text) for entry in validated if entry.scope == "project"
@@ -650,9 +683,9 @@ def apply_turn_forget(
         return removed
 
     if not scope.org_mode:
-        project_hc = Hippocampus(ProjectMemoryStore(Path(project_path)).root)
+        project_store = ProjectMemoryStore(Path(project_path))
         for slot in PROJECT_SLOTS:
-            removed += _forget_in_slot(project_hc, slot, project_wanted)
+            removed += _forget_in_slot(project_store, slot, project_wanted)
         return removed
 
     # The same trusted identity a project write needs (apply_turn_memory).
@@ -721,7 +754,9 @@ def _forget_project_slot(
         try:
             # Matched again under the lock: the slot may have changed while
             # this waited for it.
-            removed = _forget_in_slot(hippocampus, slot, wanted)
+            removed = _forget_in_slot(store, slot, wanted)
+            if not removed:
+                return 0
             after = store.read_state(slot)
             if after.content != before.content or after.exists != before.exists:
                 access.record_update(PROJECT_MEMORY, key, action="update")
@@ -734,6 +769,70 @@ def _forget_project_slot(
                 )
             raise
     return removed
+
+
+def project_slots_to_compact(
+    session: ScopedSession, *, principal: Principal | None, project_id: UUID
+) -> tuple[Path, list[MemorySlot]] | None:
+    """The project's memory folder and the slots this person may rewrite, checked
+    before anything is minted so a refused author costs no model call. None when
+    the project is gone."""
+    project = session.get(Project, project_id)
+    if project is None:
+        return None
+    access = SharedResourceAccess(session, principal)
+    slots = [
+        slot
+        for slot in PROJECT_SLOTS
+        if access.can_change(
+            access.creator_id(PROJECT_MEMORY, project_memory_resource_key(project.id, slot.value))
+        )
+    ]
+    return _project_store(scope=session.scope, project=project).root, slots
+
+
+def apply_project_compaction(
+    session: ScopedSession,
+    *,
+    principal: Principal | None,
+    project_id: UUID,
+    planned_root: Path,
+    plans: list[tuple[MemorySlot, CompactionPlan]],
+) -> list[MemorySlot]:
+    """Write compaction plans into a project's memory under the locks, author
+    check and audit an edit from the memory editor takes.
+
+    A project renamed or deleted since the plan, a file changed since the plan,
+    or a slot this person may no longer change is skipped. Returns the slots
+    actually rewritten.
+    """
+    access = SharedResourceAccess(session, principal)
+    written: list[MemorySlot] = []
+    for slot, plan in plans:
+        try:
+            with _project_slot_coordination(session, access, project_id, slot) as (_project, store, key):
+                if store.root != planned_root:
+                    continue
+                with access.mutation_lock(
+                    PROJECT_MEMORY,
+                    key,
+                    resource_exists=lambda: _slot_holds_content(store.read_state(slot)),
+                ) as attribution:
+                    if attribution is not None and not access.can_change(attribution.created_by_id):
+                        continue
+                    before = store.read_state(slot)
+                    if not plan.apply(Hippocampus(store.root)):
+                        continue
+                    try:
+                        access.record_update(PROJECT_MEMORY, key, action="update")
+                    except Exception:
+                        _restore_project_slot(store, slot, before)
+                        raise
+                    written.append(slot)
+        except (ValueError, HTTPException) as exc:
+            # The project is gone, or the slot is gone or still being claimed.
+            logger.info("memory-compaction: project %s slot skipped (%s)", slot.value, type(exc).__name__)
+    return written
 
 
 class PersonMemoryResetError(ValueError):
@@ -1041,7 +1140,11 @@ class MemoryService:
         ]
         items.extend(_managed_responses())
 
-        projects = list(self.session.exec(self.session.select(Project)).all())
+        # Only the projects the caller can see: in MindsHub mode a project is
+        # private until shared (ENG-4943), and so is its memory.
+        from cowork.services.project_access import visible_projects
+
+        projects = visible_projects(self.session, self.session.exec(self.session.select(Project)).all())
         visible = {project.id for project in projects}
         stores: dict[UUID, ProjectMemoryStore]
         if policy.shared:
@@ -1305,7 +1408,10 @@ class MemoryService:
     def _resolve_project(self, project_id: UUID | None) -> Project:
         if project_id is None:
             raise ValueError("project_id is required for project-scoped memory.")
-        project = self.session.get(Project, project_id)
+        # A project the caller can't see is not found (ENG-4943).
+        from cowork.services.project_access import visible_project_or_none
+
+        project = visible_project_or_none(self.session, project_id)
         if project is None:
             raise ValueError(f"Project {project_id} not found.")
         return project

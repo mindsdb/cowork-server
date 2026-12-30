@@ -104,7 +104,7 @@ def _publish(folder, artifacts_base, **kwargs):
 
 
 def _approved(folder, artifacts_base):
-    key = publish._authorization_key(folder, artifacts_base, None, None)
+    key = publish._authorization_key(folder, "index.html", artifacts_base, None, None)
     return stored_approvals(artifact_key=key, artifact_dir=folder, scope=None)
 
 
@@ -246,7 +246,7 @@ def test_the_pending_list_for_the_dialog(app, artifacts_base, monkeypatch):
     assert publish.pending_datasources(str(app), scope=None) == [
         {"engine": "postgres", "name": "scm", "label": "Sales DB (postgres)"}
     ]
-    key = publish._authorization_key(app, artifacts_base, None, None)
+    key = publish._authorization_key(app, "index.html", artifacts_base, None, None)
     from cowork.services.datasource_approval import record_approval
     record_approval(artifact_key=key, artifact_dir=app, datasources={SCM}, scope=None)
     assert publish.pending_datasources(str(app), scope=None) == []
@@ -350,7 +350,7 @@ def test_a_stored_approval_stops_inheriting(artifacts_base, upload):
         [{"engine": "postgres", "name": "scm"}, {"engine": "mysql", "name": "late"}],
         slug="two",
     )
-    key = publish._authorization_key(folder, artifacts_base, None, None)
+    key = publish._authorization_key(folder, "index.html", artifacts_base, None, None)
     from cowork.services.datasource_approval import record_approval
     record_approval(artifact_key=key, artifact_dir=folder, datasources={SCM}, scope=None)
     published_at = _published_before_approvals(folder, artifacts_base)

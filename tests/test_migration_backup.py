@@ -490,6 +490,7 @@ def test_a_postgresql_database_migrates_on_the_engine_it_was_given(monkeypatch):
 
     upgraded: list[object] = []
     monkeypatch.setattr(migrations, "_migrate_sqlite_file", no_sqlite_file_path)
+    monkeypatch.setattr(migrations, "_refuse_unstamped_schema", lambda connection, **_kwargs: None)
     monkeypatch.setattr(migrations, "_stamp_existing_schema", lambda config, connection: None)
     monkeypatch.setattr(migrations, "_assert_db_not_ahead", lambda config, connection: None)
     monkeypatch.setattr(

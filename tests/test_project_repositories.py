@@ -18,6 +18,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from _project_sharing import projects_shared_with_the_org  # noqa: F401
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
@@ -41,6 +42,7 @@ from cowork.coding.project_models import (
 from cowork.coding.contracts import PermissionMode, WorkspaceMode
 from cowork.coding.skill_models import ProjectSkillSource
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.connection_rules import APP_RULES, install_connection_rules
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.db.session import get_engine
 from cowork.models.project import Project
@@ -115,11 +117,12 @@ def _rows(project_id: str) -> list[ProjectRepository]:
 
 @pytest.fixture()
 def db(tmp_path, monkeypatch):
-    """An in-memory database with foreign keys off, as the desktop's SQLite runs."""
+    """An in-memory database with the desktop's connection rules, foreign keys on among them."""
     monkeypatch.setenv("COWORK_HOME", str(tmp_path))
     monkeypatch.setenv("COWORK_PROJECTS_DIR", str(tmp_path / "projects"))
     get_app_settings.cache_clear()
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    install_connection_rules(engine, rules=APP_RULES)
     SQLModel.metadata.create_all(engine)
     yield engine
     get_app_settings.cache_clear()
@@ -535,9 +538,11 @@ def test_a_project_with_only_a_remote_repository_keeps_its_allocated_folder(loca
     assert not any(key.startswith("code_") or key in {"repositories", "type"} for key in after)
 
 
-def test_deleting_a_project_deletes_its_rows_with_foreign_keys_off(local_api):
+def test_deleting_a_project_deletes_its_rows_with_foreign_keys_on(local_api):
+    """The app's SQLite enforces foreign keys, so the project's rows must be
+    gone before its own row, or the delete fails."""
     with get_engine(get_app_settings().database.uri).connect() as connection:
-        assert connection.execute(text("PRAGMA foreign_keys")).scalar() == 0
+        assert connection.execute(text("PRAGMA foreign_keys")).scalar() == 1
     project = _create_project(local_api, "doomed")
     url = f"/api/v1/projects/{project['id']}/repositories"
     local_api.post(url, json=_remote("one", "https://github.com/example/one"))
@@ -756,7 +761,8 @@ def test_org_mode_refuses_a_body_naming_this_machine_even_over_loopback(org_api,
     assert refused.json()["detail"] == "local requests only"
 
 
-def test_org_mode_lets_only_the_creator_or_an_admin_change_the_rows(org_api):
+@pytest.mark.usefixtures("projects_shared_with_the_org")
+def test_org_mode_lets_only_the_owner_change_the_rows(org_api):
     delta = _create_project(org_api, f"delta-{uuid4().hex[:6]}", headers=A)
     url = f"/api/v1/projects/{delta['id']}/repositories"
     assert org_api.post(url, json=_remote(), headers=A).status_code == 201
@@ -768,9 +774,11 @@ def test_org_mode_lets_only_the_creator_or_an_admin_change_the_rows(org_api):
     assert org_api.delete(f"{url}/remote", headers=A_PEER).status_code == 403
     assert _repositories(org_api, delta["id"], headers=A_PEER) == _repositories(org_api, delta["id"], headers=A)
 
+    # MindsHub mode (ENG-4943): an admin gets no extra rights over a project
+    # someone owns.
     admin_add = org_api.post(url, json=_remote("admin", "https://github.com/example/admin"), headers=A_ADMIN)
-    assert admin_add.status_code == 201, admin_add.text
-    assert [item["id"] for item in _repositories(org_api, delta["id"], headers=A)] == ["remote", "admin"]
+    assert admin_add.status_code == 403, admin_add.text
+    assert [item["id"] for item in _repositories(org_api, delta["id"], headers=A)] == ["remote"]
 
 
 def test_org_mode_never_gives_one_organization_anothers_rows(org_api):

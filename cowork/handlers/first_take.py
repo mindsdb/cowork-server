@@ -42,6 +42,7 @@ from cowork.handlers.response_routing import (
     denies_our_product,
     names_foreign_product,
     names_gate_tool,
+    promises_memory,
     with_deployment_identity,
 )
 
@@ -112,13 +113,10 @@ def take_history(history: list[dict]) -> list[dict]:
 
 
 def _shippable(text: str) -> bool:
-    """Whether the take so far may stay on screen, by the gate's own guards.
-
-    A take saying it can't save or read something stays on screen until the
-    agent answers, so the capability denial withdraws it too."""
+    """Check the full sentence. A description of work can use change verbs."""
     return not (
         names_foreign_product(text) or denies_our_product(text) or names_gate_tool(text)
-        or denies_agent_capability(text)
+        or denies_agent_capability(text) or promises_memory(text)
     )
 
 
@@ -252,9 +250,6 @@ class FirstTake:
             # The take is optional: a failure only means there is none.
             outcome = type(exc).__name__
         finally:
-            if outcome not in {"shown", "empty", "withdrawn"} and self._first_word_at is not None:
-                # A cut-off fragment must not stay on screen.
-                self._queue.put_nowait(_sse(CLEARED, {}))
             self._queue.put_nowait(_FINISHED)
             # warning, not info: deployments log at WARNING, and this line is
             # how the take's speed and cost are measured. Fields, not template
@@ -285,6 +280,7 @@ class FirstTake:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _TOTAL_SECONDS
         first_word_by = loop.time() + _FIRST_WORD_SECONDS
+        chunks: list[str] = []
         text = ""
         try:
             while True:
@@ -293,7 +289,9 @@ class FirstTake:
                 if budget <= 0:
                     raise TimeoutError
                 event = await asyncio.wait_for(anext(events, _FINISHED), budget)
-                if event is _FINISHED or isinstance(event, StreamToolUseStart):
+                if isinstance(event, StreamToolUseStart):
+                    return "withdrawn"
+                if event is _FINISHED:
                     break
                 if not isinstance(event, StreamTextDelta) or not event.text:
                     continue
@@ -308,21 +306,22 @@ class FirstTake:
                     if not delta:
                         break
                 text += delta
-                if not _shippable(text):
-                    # Same guards as the gate's answers. Words already shown
-                    # come off; nothing after them goes out.
-                    self._queue.put_nowait(_sse(CLEARED, {}))
+                if len(text) > 2048 or len(text.split()) > _MAX_WORDS:
                     return "withdrawn"
-                if len(text.split()) > _MAX_WORDS:
-                    break
                 if self._first_word_at is None:
                     self._first_word_at = time.monotonic()
-                self._queue.put_nowait(_sse(DELTA, {"delta": delta}))
+                chunks.append(delta)
                 if cut is not None:
                     break
         finally:
             await _close(events)
         if not text.strip():
             return "empty"
+        # A later chunk can turn the opening into a denial or a false promise.
+        if not _shippable(text):
+            self._queue.put_nowait(_sse(CLEARED, {}))
+            return "withdrawn"
+        for chunk in chunks:
+            self._queue.put_nowait(_sse(DELTA, {"delta": chunk}))
         self._queue.put_nowait(_sse(DONE, {}))
         return "shown"

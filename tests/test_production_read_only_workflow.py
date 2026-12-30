@@ -93,7 +93,7 @@ def test_workflow_is_manual_and_prod_scoped() -> None:
         "environment",
         "steps",
     }
-    assert production_job["runs-on"] == "mdb-prod"
+    assert production_job["runs-on"] == "ubuntu-latest"
     assert production_job["timeout-minutes"] == 10
     assert production_job["if"] == "github.ref == 'refs/heads/main'"
     assert production_job["environment"] == {"name": "prod-read-only"}
@@ -139,8 +139,7 @@ def test_workflow_runs_only_the_read_only_selection_and_notifies() -> None:
             "uses": "astral-sh/setup-uv@v7",
             "with": {
                 "version": "0.12.2",
-                "cache-local-path": "/home/runner/_work/_tool/uv-local-cache",
-                "prune-cache": False,
+                "enable-cache": True,
                 "python-version": "3.12",
             },
         },

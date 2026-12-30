@@ -87,6 +87,11 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     "projects": PersonalResource.PROJECTS,
     # A project's repositories and local folders belong to it and go with it.
     "project_repositories": PersonalResource.PROJECTS,
+    # Who a project is shared with, and the project each person selected:
+    # MindsHub mode only, where every resource is partitioned, so these
+    # entries decide nothing in a personal scope.
+    "project_access": PersonalResource.PROJECTS,
+    "project_selections": PersonalResource.PROJECTS,
     "artifact_identities": PersonalResource.PROJECTS,
     # The sharing an artifact's owner last chose: MindsHub mode only, where
     # every resource is partitioned, so this entry decides nothing in
@@ -135,6 +140,10 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     "push_devices": PersonalResource.SETTINGS,
     # SettingService routes its own rows; ScopedSession leaves this table alone.
     "settings": PersonalResource.SETTINGS,
+    # A person's saved doc themes, kept with their appearance settings. The
+    # service also filters by the person, so a deployment that leaves settings
+    # shared still shows each person only their own.
+    "doc_theme": PersonalResource.SETTINGS,
 }
 
 # None keeps a store in each person's partition in every personal scope,
@@ -160,4 +169,7 @@ STORE_RESOURCE: dict[str, PersonalResource | None] = {
     # candidate credentials never reach another person's cells. The operator
     # view keeps the base store.
     "sandbox": None,
+    # Lessons the browser agent keeps per site (cowork.services.browser):
+    # always one person's, even where memory is shared across the org.
+    "site_lessons": None,
 }

@@ -60,6 +60,14 @@ EVENT_FIELDS = frozenset(
         "attempt",
         "attempts",
         "count",
+        # A realtime WebSocket connection, how it closed, and the ticket that
+        # opened it as a sha256 prefix, never the ticket (cowork.realtime).
+        "connection_id",
+        "close_code",
+        "ticket_digest",
+        # The page origin a refused realtime handshake named; "host" above
+        # carries the Host it was sent to (cowork.api.v1.permissions).
+        "origin",
         # A heal sweep pass's projects that fell short, and those it listed
         # again only because an earlier pass fell short
         # (cowork.services.artifact_heal_sweep.run_heal_sweep).
@@ -117,11 +125,13 @@ EVENT_FIELDS = frozenset(
         "in_flight",
         "limiter",
         # The key of the file store share a refused request waited for
-        # (cowork.db.units._efs_share_key): a user id, org:<org id>, or
-        # org:<org id>:copy for an organization's copies of a project's files.
+        # A user, an organization, its copy share or a shared resource such as doc:<slug>.
         "share",
         "step",
         "steps",
+        # A desktop turn key's client-side id, desktop-<uuid>; not a secret
+        # (cowork.services.inference_key).
+        "instance_id",
         # A turn key mint's purpose and the lifetimes it asked for and got
         # (cowork.turnqueue.auth_keys._request_turn_key).
         "purpose",
@@ -131,6 +141,11 @@ EVENT_FIELDS = frozenset(
         "from_revision",
         "to_revision",
         "backup_bytes",
+        # A table the orphan repair changed and how many of its rows it
+        # deleted or nulled (cowork.db.foreign_keys.repair_orphans).
+        "table",
+        "deleted_rows",
+        "nulled_rows",
         "ttl_seconds",
         # A .env line the launch environment overrides: its file, the name as
         # the line spells it, and its value (cowork.server.lifespan).
@@ -261,6 +276,15 @@ def _event_schema(logger, method_name, event_dict):
         "log_level": record.levelname,
         "message": event_dict["message"],
     }
+    if event_dict.get("event") == "memory_forget":
+        for key, allowed in (("action", ("removed", "requested")), ("tier", ("global", "project"))):
+            value = getattr(record, key, None)
+            if isinstance(value, str) and value in allowed:
+                payload[key] = value
+    if event_dict.get("event") == "direct_answer_timeout":
+        phase = getattr(record, "phase", None)
+        if phase in ("first_event", "idle", "total", "close"):
+            payload["phase"] = phase
     for field in EVENT_FIELDS:
         value = event_dict.get(field)
         if (

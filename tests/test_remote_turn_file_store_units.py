@@ -797,7 +797,7 @@ async def test_an_always_on_skill_is_read_on_the_file_store_threads_at_a_turns_s
             partial(handler._read_turn_start, request=request, has_disabled_connections=False), scope=scope,
         )
         assert start.always_on_unread
-        start = await handler._settle_always_on(start)
+        start = await handler._settle_always_on(start, read_history=True)
         with use_turn_settings(scope, start.settings):
             await handler._produce_remote(
                 conv_id=conv_id, input_text="What is 12 times 7?", original_content="What is 12 times 7?",
@@ -875,3 +875,43 @@ async def test_a_busy_file_store_drops_a_memory_save_with_a_warning(monkeypatch,
     [record] = [r for r in caplog.records if r.name == responses_mod.logger.name]
     assert (record.levelname, record.getMessage()) == ("WARNING", MEMORY_WARNING)
     assert (record.conversation_id, record.request_id) == (str(conv_id), "corr-1")
+
+
+@pytest.mark.parametrize("when", ["before_copy", "after_copy"])
+def test_renamed_project_cannot_dispatch_with_an_earlier_workspace(org_conversation, monkeypatch, when):
+    from cowork.services import project_file_copy
+
+    conv = org_conversation
+    client = TestClient(create_app())
+    project_id = client.get(f"/api/v1/conversations/{conv.id}", headers=MEMBER).json()["projectId"]
+    (conv.project_path / "chapter.md").write_text("old")
+    asyncio.run(stage_remote_workspace(conv_id=conv.id, scope=conv.scope))
+    (conv.project_path / "chapter.md").write_text("new")
+    stage = project_file_copy.stage_project_files
+
+    def rename():
+        response = client.patch(
+            f"/api/v1/projects/{project_id}", json={"name": f"renamed-{uuid4().hex[:8]}"}, headers=MEMBER,
+        )
+        assert response.status_code == 200
+
+    def interleave(*args, **kwargs):
+        if when == "before_copy":
+            rename()
+        return stage(*args, **kwargs)
+
+    monkeypatch.setattr(project_file_copy, "stage_project_files", interleave)
+    prepared = asyncio.run(stage_remote_workspace(conv_id=conv.id, scope=conv.scope))
+    if when == "after_copy":
+        rename()
+
+    async def seed():
+        from cowork.db.units import run_db
+
+        return await run_db(lambda s: ResponsesHandler._remote_workspace(s, conv.id), scope=conv.scope)
+
+    workspace = asyncio.run(seed())
+    assert workspace.project_id == project_id
+    with pytest.raises(project_file_copy.ProjectFilesRefused) as refused:
+        prepared.check(conv.id, workspace)
+    assert refused.value.refusal is project_file_copy.ProjectFilesRefusal.WORKSPACE_CHANGED

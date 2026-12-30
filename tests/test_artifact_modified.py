@@ -1,13 +1,21 @@
 """Tests for the published-artifact `modified` badge + update flow (2026-06-23)."""
 
+import inspect
 import json
 import os
 import sys
 from pathlib import Path
 
+import pytest
+
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.schemas.artifact_access import ArtifactAccessRequest
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.artifacts import _content_mtime, _user_files_with_mtimes
+
+#: Frames the deep tree test leaves above the stack it starts on, and levels
+#: its tree goes past the limit that leaves.
+DEEP_TREE_STACK_HEADROOM = 100
 
 
 def _touch(path: Path, mtime: float) -> None:
@@ -63,8 +71,14 @@ def test_user_files_with_mtimes_survives_a_deep_tree(tmp_path: Path):
     one `os.mkdir` per level instead. Torn down the same way afterwards —
     pytest's own tmp_path cleanup uses `shutil.rmtree`, which would otherwise
     hit the very RecursionError this test exists to rule out.
+
+    The test lowers the recursion limit for its own run rather than building
+    past the default one: 1,200 levels of `/d` make a 2,400-byte path, and
+    macOS refuses a path over 1,024 bytes. A walker that recursed once per
+    level still runs out of stack at this depth.
     """
-    depth = sys.getrecursionlimit() + 200
+    limit = len(inspect.stack(0)) + DEEP_TREE_STACK_HEADROOM
+    depth = limit + DEEP_TREE_STACK_HEADROOM
     root = tmp_path / "deep"
     root.mkdir()
     current = root
@@ -76,11 +90,14 @@ def test_user_files_with_mtimes_survives_a_deep_tree(tmp_path: Path):
     bottom_file = current / "index.html"
     bottom_file.write_text("<h1>deep</h1>", encoding="utf-8")
 
+    previous_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(limit)
     try:
         files = [p for p, _ in _user_files_with_mtimes(root)]
-        assert bottom_file in files
     finally:
+        sys.setrecursionlimit(previous_limit)
         _rmtree_iterative(root)
+    assert bottom_file in files
 
 
 def test_prepare_artifact_card_walks_folder_once(tmp_path: Path, monkeypatch):
@@ -107,7 +124,6 @@ def test_prepare_artifact_card_walks_folder_once(tmp_path: Path, monkeypatch):
         0,
         artifact_id=artifact_id,
         meta=ArtifactMetadata.model_validate(meta),
-        published_map={},
         project_id=None,
         project_name="proj",
         pinned_folder=None,
@@ -195,6 +211,7 @@ class _FakeUserSettings:
 
 class _FakeAppSettings:
     publish_token = None
+    deployment_kind = None
 
     class connector:  # noqa: N801
         vault_dir = "/tmp/does-not-matter"
@@ -827,3 +844,126 @@ def test_content_clock_ignores_inline_snapshot_json(tmp_path: Path):
     _touch(snapshot, 6000)
     assert _content_mtime(tmp_path) == 1000
     assert content_mtime_ns(tmp_path) == 1000 * 1_000_000_000
+
+
+# ---------------------------------------------------------------------------
+# A static artifact whose page sits in a subfolder: a publish writes the record
+# beside the page, not at the artifact's root
+# ---------------------------------------------------------------------------
+
+def _publish_nested(tmp_path: Path, *, primary: str | None = "dist/index.html", access=None) -> Path:
+    root = tmp_path / "site-art"
+    (root / "dist").mkdir(parents=True, exist_ok=True)
+    page = root / "dist" / "index.html"
+    page.write_text("<h1>hi</h1>", encoding="utf-8")
+    (root / "metadata.json").write_text(
+        json.dumps({"id": "site-art", "type": "html-app", "primary": primary}), encoding="utf-8"
+    )
+    with _patched_publish(tmp_path, md5=hashlib.md5(_zip_html(page)).hexdigest()):
+        _publish(root, tmp_path, access=access)
+    assert (root / "dist" / ".published.json").is_file()
+    assert not (root / ".published.json").exists()
+    return root
+
+
+@pytest.mark.parametrize("primary", ["dist/index.html", None])
+def test_card_reads_the_record_beside_a_nested_page(tmp_path: Path, primary):
+    root = _publish_nested(
+        tmp_path, primary=primary, access=ArtifactAccessRequest(mode="password", password="pw"),
+    )
+    with _patch_scan(tmp_path):
+        card = card_for_folder(root, scope=LOCAL_SCOPE).to_json()
+        status = artifact_status(str(root), scope=LOCAL_SCOPE)
+    for read in (card, status):
+        assert read["publishedUrl"] == "https://4nton.ai/a/uuid-1"
+        assert read["accessMode"] == "password"
+        assert read["reportId"] == "uuid-1"
+        assert read["modified"] is False
+
+
+def test_a_changed_nested_page_is_modified(tmp_path: Path):
+    root = _publish_nested(tmp_path)
+    page = root / "dist" / "index.html"
+    page.write_text("<h1>CHANGED</h1>", encoding="utf-8")
+    _touch(page, publish_mod._content_mtime(root) + 100)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["modified"] is True
+
+
+def test_a_touched_nested_page_heals_the_record_beside_it(tmp_path: Path):
+    root = _publish_nested(tmp_path)
+    record = root / "dist" / ".published.json"
+    old = json.loads(record.read_text(encoding="utf-8"))["index.html"]["published_mtime"]
+    _touch(root / "dist" / "index.html", old + 100)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["modified"] is False
+    assert json.loads(record.read_text(encoding="utf-8"))["index.html"]["published_mtime"] == old + 100
+    assert not (root / ".published.json").exists()
+
+
+def test_a_published_nested_page_is_read_without_rebuilding_its_bundle(tmp_path: Path, monkeypatch):
+    """The record is written beside the page after the publish took its mtime,
+    and a file outside the page's folder can be the newest: neither makes the
+    page look touched, so a read rebuilds nothing and writes nothing."""
+    root = tmp_path / "site-art"
+    (root / "dist").mkdir(parents=True)
+    notes = root / "notes.txt"
+    notes.write_text("x", encoding="utf-8")
+    _touch(notes, time.time() + 50)
+    root = _publish_nested(tmp_path)
+    record = root / "dist" / ".published.json"
+    _touch(record, time.time() + 100)
+    before = record.read_bytes()
+    monkeypatch.setattr(
+        publish_mod, "compute_publish_md5", lambda *_a, **_kw: pytest.fail("rebuilt the bundle")
+    )
+    with _patch_scan(tmp_path):
+        card = card_for_folder(root, scope=LOCAL_SCOPE)
+    assert card.modified is False
+    assert card.file_count == 2
+    assert card.mtime == int(notes.stat().st_mtime)
+    assert record.read_bytes() == before
+
+
+def test_a_record_at_the_root_is_not_a_nested_pages(tmp_path: Path):
+    """A root record keyed by the same file name belongs to another page."""
+    root = _publish_nested(tmp_path)
+    (root / "dist" / ".published.json").unlink()
+    _record(root)
+    with _patch_scan(tmp_path):
+        assert card_for_folder(root, scope=LOCAL_SCOPE).to_json()["publishedUrl"] == ""
+
+
+def test_the_card_and_the_publisher_agree_on_the_record(tmp_path: Path):
+    """published_page is the resolver's answer without its folder walk."""
+    from cowork.services.artifacts import _pick_primary, _rel_in_folder, _user_files, published_page
+
+    cases = {
+        "static": ({"type": "html-app", "primary": "index.html"}, ["index.html"]),
+        "nested": ({"type": "html-app", "primary": "dist/index.html"}, ["dist/index.html"]),
+        "no-hint": ({"type": "mixed"}, ["site/a/page.html"]),
+        "fullstack": (
+            {"type": "fullstack-stateless-app", "primary": "static/index.html"},
+            ["backend.py", "static/index.html"],
+        ),
+        "doc": ({"type": "document", "primary": "plan.cdoc.json"}, ["plan.cdoc.json", "doc.html"]),
+    }
+    if os.name != "nt":
+        cases["fullstack-link"] = (
+            {"type": "fullstack-stateless-app", "primary": "static/index.html"},
+            ["backend.py", "static/app.html"],
+        )
+        (tmp_path / "fullstack-link" / "static").mkdir(parents=True)
+        (tmp_path / "fullstack-link" / "static" / "index.html").symlink_to("app.html")
+    for name, (meta, files) in cases.items():
+        root = tmp_path / name
+        for rel in files:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("{}", encoding="utf-8")
+        (root / "metadata.json").write_text(json.dumps({"id": name, **meta}), encoding="utf-8")
+        _target, published_dir, key, _full = publish_mod._resolve_publish_target(
+            root, container_dirs=[tmp_path]
+        )
+        primary = _pick_primary(root, _user_files(root), primary_hint=meta.get("primary"))
+        page = published_page(root, _rel_in_folder(root, primary), artifact_type=meta["type"])
+        assert (page.parent, page.name) == (published_dir, key), name

@@ -16,6 +16,7 @@ from cowork.schemas.schedules import AttemptOutcome, RunStatus
 from cowork.services.projects import GENERAL_PROJECT_ID
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession
 from cowork.services.schedules import ScheduleRunService, ScheduleService
+from tests.support.db_rows import delete_projects
 
 #: The member a schedule in an organization belongs to (_execute_with_terminal).
 ORG_SCHEDULE_OWNER = "u-schedule-owner"
@@ -376,8 +377,12 @@ def test_a_finished_runs_status_follows_from_its_outcome(outcome):
 
     finished = run_service.finish_run(run.id, outcome=outcome)
 
-    expected = {AttemptOutcome.cancelled: RunStatus.cancelled, AttemptOutcome.completed: RunStatus.success,
-                None: RunStatus.success}.get(outcome, RunStatus.failed)
+    expected = {
+        AttemptOutcome.cancelled: RunStatus.cancelled,
+        AttemptOutcome.completed: RunStatus.success,
+        AttemptOutcome.partial_refusal: RunStatus.success,
+        None: RunStatus.success,
+    }.get(outcome, RunStatus.failed)
     assert (finished.outcome, finished.status) == (outcome, expected)
 
 
@@ -535,6 +540,53 @@ def test_execute_schedule_resolves_default_sentinel_to_none(monkeypatch):
         assert captured, "handler was never invoked"
         # None → _apply_model_override is a no-op → account defaults apply.
         assert captured[0].model is None
+    finally:
+        s = get_open_session()
+        ScheduleService(ScopedSession(s, SYSTEM_SCOPE)).delete_schedule(schedule_id)
+        s.close()
+
+
+def test_execute_schedule_refreshes_a_stale_model_list_before_its_turn(monkeypatch):
+    """The run resolves its model from the saved list, so a stale one is refreshed first."""
+    import asyncio
+
+    import cowork.handlers.responses as responses_mod
+    from cowork.db.session import get_open_session
+    from cowork.scheduler import execute_schedule
+    from cowork.services import model_list_refresh
+
+    order: list = []
+
+    async def refreshed(scope):
+        order.append("refresh")
+
+    class FakeHandler:
+        def __init__(self, *, principal=None, interactive=True, schedule_id=None, schedule_timezone=None):
+            pass
+
+        async def handle(self, request):
+            order.append("turn")
+
+            async def _gen():
+                if False:
+                    yield
+
+            return _gen()
+
+    monkeypatch.setattr(model_list_refresh, "refresh_saved_model_list_if_stale", refreshed)
+    monkeypatch.setattr(responses_mod, "ResponsesHandler", FakeHandler)
+
+    session = get_open_session()
+    schedule_id = ScheduleService(ScopedSession(session, SYSTEM_SCOPE)).create_schedule(
+        title="refresh test", prompt="hi", cadence="daily",
+        next_run_at=datetime(2026, 6, 25, 9, 0, tzinfo=timezone.utc), model="default",
+        timezone="UTC", project_id=GENERAL_PROJECT_ID, enabled=True,
+    ).id
+    session.close()
+
+    try:
+        asyncio.run(execute_schedule(schedule_id, is_manual=False))
+        assert order[:2] == ["refresh", "turn"]
     finally:
         s = get_open_session()
         ScheduleService(ScopedSession(s, SYSTEM_SCOPE)).delete_schedule(schedule_id)
@@ -1429,10 +1481,9 @@ def test_execute_schedule_derives_service_principal_in_org_mode(monkeypatch, gra
         s = get_open_session()
         scoped_s = ScopedSession(s, SYSTEM_SCOPE)
         ScheduleService(scoped_s).delete_schedule(schedule_id)
-        project_row = scoped_s.get(Project, project.id)
-        if project_row is not None:
-            scoped_s.delete(project_row)
-            s.commit()
+        # With the conversation the run made under it.
+        delete_projects(s, project_ids=[project.id])
+        s.commit()
         s.close()
         monkeypatch.delenv("COWORK_TENANCY_MODE", raising=False)
         get_app_settings.cache_clear()

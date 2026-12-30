@@ -1,33 +1,94 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import threading
+import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
-from cowork.coding.contracts import CodingEvent, CodingSession, SessionStatus, utc_now
+from cowork.coding.contracts import CodingEvent, CodingSession, utc_now
+
+logger = logging.getLogger(__name__)
 
 MAX_EVENTS = 6_000
 MAX_EVENT_FILE_BYTES = 32 * 1024 * 1024
-MAX_RECENT_EVENTS = 512
+# Events kept in memory per session; a reader further behind reads the file.
+MAX_RECENT_EVENTS_PER_SESSION = 128
+# Windows refuses to replace a file another thread has open, and to open one
+# mid-replace. list_sessions reads session.json files without a lock, so both
+# sides retry such a refusal for up to about 0.1 s there.
+_WINDOWS = os.name == "nt"
+_SHARING_RETRIES = 20
+_SHARING_RETRY_SECONDS = 0.005
+
+
+def _retry_windows_sharing[Result](operation: Callable[[], Result]) -> Result:
+    attempts = 1
+    while True:
+        try:
+            return operation()
+        except PermissionError:
+            if not _WINDOWS or attempts >= _SHARING_RETRIES:
+                raise
+            attempts += 1
+            time.sleep(_SHARING_RETRY_SECONDS)
+
+
+def _recent_events() -> deque[CodingEvent]:
+    return deque(maxlen=MAX_RECENT_EVENTS_PER_SESSION)
+
+
+@dataclass(eq=False)
+class _SessionState:
+    """One session's in-memory state, guarded by its own lock.
+
+    ``watchers`` has a lock of its own so that a stream can register from the
+    event loop without waiting behind an event write.
+    """
+
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    recent: deque[CodingEvent] = field(default_factory=_recent_events)
+    last_sequence: int | None = None
+    retained_count: int | None = None
+    source_event_ids: set[str] | None = None
+    watchers: set[Callable[[], None]] = field(default_factory=set)
+    watchers_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Set by delete_session. A caller that was waiting for this lock takes
+    # the session's new state instead, so one session never has two locks.
+    retired: bool = False
+
+    def forget_events(self) -> None:
+        self.recent.clear()
+        self.last_sequence = None
+        self.retained_count = None
+        self.source_event_ids = None
+
+    def watcher_snapshot(self) -> tuple[Callable[[], None], ...]:
+        with self.watchers_lock:
+            return tuple(self.watchers)
 
 
 class CodingStore:
-    """Versioned, bounded, crash-safe local persistence for coding sessions."""
+    """Versioned, bounded, crash-safe local persistence for coding sessions.
+
+    Each session has its own lock, so a write to one session never waits for
+    another. No store call made under one session's lock takes another's.
+    """
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self.sessions_root = root / "sessions"
         self.sessions_root.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        self._changed = threading.Condition(self._lock)
-        self._recent_events: deque[tuple[str, CodingEvent]] = deque(maxlen=MAX_RECENT_EVENTS)
-        self._last_sequences: dict[str, int] = {}
-        self._retained_counts: dict[str, int] = {}
-        self._source_event_ids: dict[str, set[str]] = {}
+        # Guards only the lookup, creation and removal of session states.
+        self._states_lock = threading.Lock()
+        self._states: dict[str, _SessionState] = {}
 
     def _dir(self, session_id: str) -> Path:
         if not session_id or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in session_id):
@@ -40,8 +101,26 @@ class CodingStore:
     def _events_path(self, session_id: str) -> Path:
         return self._dir(session_id) / "events.jsonl"
 
+    def _state(self, session_id: str) -> _SessionState:
+        self._dir(session_id)
+        with self._states_lock:
+            state = self._states.get(session_id)
+            if state is None:
+                state = self._states[session_id] = _SessionState()
+            return state
+
+    @contextmanager
+    def _locked(self, session_id: str) -> Iterator[_SessionState]:
+        """Hold the session's lock for the block and yield its current state."""
+        while True:
+            state = self._state(session_id)
+            with state.lock:
+                if not state.retired:
+                    yield state
+                    return
+
     def save_session(self, session: CodingSession, *, touch_updated_at: bool = True) -> None:
-        with self._lock:
+        with self._locked(session.id):
             target_dir = self._dir(session.id)
             target_dir.mkdir(parents=True, exist_ok=True)
             if touch_updated_at:
@@ -50,8 +129,7 @@ class CodingStore:
             temp = target.with_suffix(".tmp")
             data = session.model_dump_json(indent=2)
             temp.write_text(data + "\n", encoding="utf-8")
-            os.replace(temp, target)
-            self._changed.notify_all()
+            _retry_windows_sharing(partial(os.replace, temp, target))
 
     def update_session(
         self,
@@ -60,56 +138,62 @@ class CodingStore:
         *,
         touch_updated_at: bool = True,
     ) -> CodingSession:
-        """Apply a state transition to the latest persisted session atomically."""
-        with self._lock:
+        """Apply a state transition to the latest persisted session atomically.
+
+        ``update`` runs under this session's lock, so it must not call the
+        store for another session.
+        """
+        with self._locked(session_id):
             session = self.load_session(session_id)
             update(session)
             self.save_session(session, touch_updated_at=touch_updated_at)
             return session
 
     def load_session(self, session_id: str) -> CodingSession:
-        with self._lock:
+        with self._locked(session_id):
             raw = json.loads(self._meta_path(session_id).read_text(encoding="utf-8"))
             return self._migrate(raw)
 
     def list_sessions(self) -> list[CodingSession]:
-        with self._lock:
-            sessions: list[CodingSession] = []
-            for path in self.sessions_root.glob("*/session.json"):
-                try:
-                    sessions.append(self._migrate(json.loads(path.read_text(encoding="utf-8"))))
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    continue
-            return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
+        # No lock: save_session replaces session.json whole, so each read sees
+        # a complete file, and one a delete removes mid-list is skipped.
+        sessions: list[CodingSession] = []
+        for path in self.sessions_root.glob("*/session.json"):
+            try:
+                text = _retry_windows_sharing(partial(path.read_text, encoding="utf-8"))
+                sessions.append(self._migrate(json.loads(text)))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+        return sorted(sessions, key=lambda item: item.updated_at, reverse=True)
 
     def delete_session(self, session_id: str) -> None:
-        with self._lock:
+        with self._locked(session_id) as state:
             target = self._dir(session_id)
             if not target.is_dir():
                 raise FileNotFoundError(session_id)
             shutil.rmtree(target)
-            self._recent_events = deque(
-                ((stored_id, event) for stored_id, event in self._recent_events if stored_id != session_id),
-                maxlen=MAX_RECENT_EVENTS,
-            )
-            self._last_sequences.pop(session_id, None)
-            self._retained_counts.pop(session_id, None)
-            self._source_event_ids.pop(session_id, None)
-            self._changed.notify_all()
+            state.retired = True
+            with self._states_lock:
+                if self._states.get(session_id) is state:
+                    del self._states[session_id]
+        self._notify(state.watcher_snapshot())
 
     def copy_event_history(self, source_id: str, target: CodingSession) -> None:
-        """Copy a task's visible history into a newly persisted fork."""
-        with self._lock:
+        """Copy a task's visible history into a newly persisted fork.
+
+        The copy runs under the source's lock and the save under the
+        target's, one after the other.
+        """
+        with self._locked(source_id):
             source = self._events_path(source_id)
             destination = self._events_path(target.id)
             destination.parent.mkdir(parents=True, exist_ok=True)
             if source.exists():
                 shutil.copyfile(source, destination)
             target.event_count = self.load_session(source_id).event_count
+        with self._locked(target.id) as state:
             self.save_session(target)
-            self._last_sequences.pop(target.id, None)
-            self._retained_counts.pop(target.id, None)
-            self._source_event_ids.pop(target.id, None)
+            state.forget_events()
 
     def append_event(
         self,
@@ -122,111 +206,120 @@ class CodingStore:
         An event carrying a ``source_event_id`` already stored for the session is
         a redelivery: ``update`` is still applied, so metadata a crash left
         behind catches up, but the stored event is returned instead of a copy.
+
+        ``update`` runs under this session's lock, so it must not call the
+        store for another session. The session's watchers run after a new
+        event is written, outside the lock.
         """
-        with self._lock:
-            session = self.load_session(session_id)
-            last_sequence = self._last_sequences.get(session_id)
-            retained_count = self._retained_counts.get(session_id)
-            source_ids = self._source_event_ids.get(session_id)
-            if last_sequence is None or retained_count is None or source_ids is None:
-                stored = self.events_after(session_id)
-                if last_sequence is None:
-                    last_sequence = stored[-1].seq if stored else 0
-                if retained_count is None:
-                    retained_count = len(stored)
-                if source_ids is None:
-                    source_ids = {item.source_event_id for item in stored if item.source_event_id}
-                    self._source_event_ids[session_id] = source_ids
-            if update is not None:
-                update(session)
-            if event.source_event_id and event.source_event_id in source_ids:
+        written = False
+        try:
+            with self._locked(session_id) as state:
+                session = self.load_session(session_id)
+                last_sequence = state.last_sequence
+                retained_count = state.retained_count
+                source_ids = state.source_event_ids
+                if last_sequence is None or retained_count is None or source_ids is None:
+                    stored = self.events_after(session_id)
+                    if last_sequence is None:
+                        last_sequence = stored[-1].seq if stored else 0
+                    if retained_count is None:
+                        retained_count = len(stored)
+                    if source_ids is None:
+                        source_ids = {item.source_event_id for item in stored if item.source_event_id}
+                        state.source_event_ids = source_ids
+                if update is not None:
+                    update(session)
+                if event.source_event_id and event.source_event_id in source_ids:
+                    session.event_count = max(session.event_count, last_sequence)
+                    self.save_session(session)
+                    return next(item for item in self.events_after(session_id) if item.source_event_id == event.source_event_id)
+                event.seq = max(session.event_count, last_sequence) + 1
+                session.event_count = event.seq
+                target_dir = self._dir(session.id)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                path = self._events_path(session.id)
+                with path.open("a", encoding="utf-8", newline="\n") as handle:
+                    handle.write(event.model_dump_json() + "\n")
+                    handle.flush()
+                written = True
+                state.last_sequence = event.seq
+                state.retained_count = retained_count + 1
+                if event.source_event_id:
+                    source_ids.add(event.source_event_id)
+                state.recent.append(event)
+                if state.retained_count > MAX_EVENTS or path.stat().st_size > MAX_EVENT_FILE_BYTES:
+                    self._compact_events(session)
                 self.save_session(session)
-                return next(item for item in self.events_after(session_id) if item.source_event_id == event.source_event_id)
-            event.seq = max(session.event_count, last_sequence) + 1
-            session.event_count = event.seq
-            target_dir = self._dir(session.id)
-            target_dir.mkdir(parents=True, exist_ok=True)
-            path = self._events_path(session.id)
-            with path.open("a", encoding="utf-8", newline="\n") as handle:
-                handle.write(event.model_dump_json() + "\n")
-                handle.flush()
-            self._last_sequences[session_id] = event.seq
-            self._retained_counts[session_id] = retained_count + 1
-            if event.source_event_id:
-                source_ids.add(event.source_event_id)
-            self._recent_events.append((session.id, event))
-            if self._retained_counts[session_id] > MAX_EVENTS or path.stat().st_size > MAX_EVENT_FILE_BYTES:
-                self._compact_events(session)
-            self.save_session(session)
-            self._changed.notify_all()
-            return event
+                return event
+        finally:
+            if written:
+                self._notify(state.watcher_snapshot())
 
     def events_after(self, session_id: str, after: int = 0) -> list[CodingEvent]:
-        with self._lock:
-            recent = [event for stored_id, event in self._recent_events if stored_id == session_id]
-            if recent and after >= recent[0].seq - 1:
-                return [event for event in recent if event.seq > after]
+        with self._locked(session_id) as state:
+            if state.last_sequence is not None and after >= state.last_sequence:
+                return []
+            if state.recent and after >= state.recent[0].seq - 1:
+                return [event for event in state.recent if event.seq > after]
             path = self._events_path(session_id)
             if not path.exists():
+                state.last_sequence = 0
                 return []
             events: list[CodingEvent] = []
+            last_sequence = 0
             for line in path.read_text(encoding="utf-8").splitlines():
                 try:
                     event = CodingEvent.model_validate_json(line)
                 except ValueError:
                     continue
+                last_sequence = event.seq
                 if event.seq > after:
                     events.append(event)
+            state.last_sequence = last_sequence
             return events
 
-    def wait_for_events(self, session_id: str, after: int, timeout: float = 15.0) -> list[CodingEvent]:
-        with self._changed:
-            events = self.events_after(session_id, after)
-            if events:
-                return events
-            self._changed.wait(timeout=timeout)
-            return self.events_after(session_id, after)
+    def watch(self, *, session_id: str, callback: Callable[[], None]) -> Callable[[], None]:
+        """Call ``callback`` after each new event of the session and when it is deleted.
 
-    def reconcile_interrupted(self) -> list[str]:
-        """A new server process cannot own a previous process's active turn.
-        Marks each such task interrupted and returns their ids."""
-        interrupted: list[str] = []
-        for session in self.list_sessions():
-            if session.status not in {SessionStatus.running, SessionStatus.awaiting_approval}:
-                continue
-            interrupted.append(session.id)
-            self.append_event(
-                session.id,
-                CodingEvent(
-                    type="session",
-                    title="Task interrupted",
-                    text="The app stopped while this task was running. Send a follow-up to resume the same coding session.",
-                    phase="failed",
-                ),
-                self._mark_interrupted,
-            )
-        return interrupted
+        The callback runs on the writing thread, outside the session's lock,
+        and must return quickly. Returns a function that stops the calls.
+        """
+        state = self._state(session_id)
+        with state.watchers_lock:
+            state.watchers.add(callback)
+
+        def unwatch() -> None:
+            with state.watchers_lock:
+                state.watchers.discard(callback)
+
+        return unwatch
+
+    @staticmethod
+    def _notify(watchers: tuple[Callable[[], None], ...]) -> None:
+        for watcher in watchers:
+            try:
+                watcher()
+            except Exception:
+                logger.exception(
+                    "Coding event watcher failed",
+                    extra={"event": "coding_event_watcher_failed", "operation": "notify_watchers"},
+                )
 
     def _compact_events(self, session: CodingSession) -> None:
-        path = self._events_path(session.id)
-        events = self.events_after(session.id, 0)[-MAX_EVENTS // 2 :]
-        # Preserve monotonic sequence ids across compaction; clients can keep
-        # their cursor and simply receive the retained tail.
-        temp = path.with_suffix(".tmp")
-        temp.write_text("".join(event.model_dump_json() + "\n" for event in events), encoding="utf-8")
-        os.replace(temp, path)
-        self._retained_counts[session.id] = len(events)
-        self._source_event_ids[session.id] = {item.source_event_id for item in events if item.source_event_id}
-        if events:
-            first_retained = events[0].seq
-            self._recent_events = deque(
-                (
-                    (stored_id, event)
-                    for stored_id, event in self._recent_events
-                    if stored_id != session.id or event.seq >= first_retained
-                ),
-                maxlen=MAX_RECENT_EVENTS,
-            )
+        with self._locked(session.id) as state:
+            path = self._events_path(session.id)
+            events = self.events_after(session.id, 0)[-MAX_EVENTS // 2 :]
+            # Preserve monotonic sequence ids across compaction; clients can keep
+            # their cursor and simply receive the retained tail.
+            temp = path.with_suffix(".tmp")
+            temp.write_text("".join(event.model_dump_json() + "\n" for event in events), encoding="utf-8")
+            os.replace(temp, path)
+            state.retained_count = len(events)
+            state.source_event_ids = {item.source_event_id for item in events if item.source_event_id}
+            if events:
+                first_retained = events[0].seq
+                while state.recent and state.recent[0].seq < first_retained:
+                    state.recent.popleft()
 
     @staticmethod
     def _migrate(raw: dict) -> CodingSession:
@@ -234,10 +327,3 @@ class CodingStore:
         if version != 1:
             raise ValueError(f"unsupported coding session schema {version}")
         return CodingSession.model_validate(raw)
-
-    @staticmethod
-    def _mark_interrupted(session: CodingSession) -> None:
-        session.status = SessionStatus.interrupted
-        session.active_turn_id = None
-        session.pending_approval = None
-        session.pending_question = None

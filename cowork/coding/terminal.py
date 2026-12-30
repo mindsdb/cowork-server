@@ -7,6 +7,8 @@ from collections import deque
 from cowork.coding.contracts import TerminalChunk, TerminalPage, TerminalStatus
 
 _MAX_BUFFER_CHARS = 4 * 1024 * 1024
+# The longest a wait goes without checking its stop event.
+_STOP_CHECK_SECONDS = 0.25
 
 
 class TerminalBuffer:
@@ -55,14 +57,20 @@ class TerminalBuffer:
         with self._condition:
             return self._page_locked(after)
 
-    def wait(self, after: int, timeout: float) -> TerminalPage:
+    def wait(self, after: int, timeout: float, *, stop: threading.Event | None = None) -> TerminalPage:
+        """Wait for output after ``after``, the end of the shell, or ``timeout``.
+
+        Returns the current page within ``_STOP_CHECK_SECONDS`` of ``stop`` being set.
+        """
         deadline = time.monotonic() + timeout
         with self._condition:
             while self._next_seq <= after and self._status == TerminalStatus.running:
+                if stop is not None and stop.is_set():
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                self._condition.wait(remaining)
+                self._condition.wait(min(remaining, _STOP_CHECK_SECONDS))
             return self._page_locked(after)
 
     def _page_locked(self, after: int) -> TerminalPage:

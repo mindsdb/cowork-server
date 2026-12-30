@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.docs.hub import DOC_PUBLISHED
+from cowork.docs.theme import BUILTIN_THEMES
 from cowork.services.projects import GENERAL_PROJECT_ID
 
 
@@ -225,6 +226,8 @@ def test_a_doc_is_shared_as_its_rendered_page(client, doc):
     """doc.html is kept beside the doc, and the card's publish state is the page's."""
     from pathlib import Path
 
+    from cowork.docs.service import refresh_page
+
     card = client.get(_url(doc)).json()["card"]
     page = Path(card["htmlPath"])
     assert page.name == "doc.html" and page.is_file()
@@ -233,6 +236,8 @@ def test_a_doc_is_shared_as_its_rendered_page(client, doc):
     assert card["format"] == "doc" and card["publishedUrl"] == ""
     lead = doc["doc"]["tabs"][0]["blocks"][0]
     client.post(_url(doc, "/ops"), json={"ops": [{"op": "update", "id": lead["id"], "set": {"text": "Five engineers."}}]})
+    # The page follows once the edits pause; whoever publishes it renders it first.
+    refresh_page(page.parent)
     assert "Five engineers." in page.read_text()
 
 
@@ -266,38 +271,54 @@ def _wait_for(pred, timeout=3.0):
 def test_a_shared_doc_republishes_itself_after_edits_settle(client, doc, monkeypatch):
     """Like a shared Google Doc: the link shows the latest, with no Update step."""
     import json
+    import threading
     from pathlib import Path
+    from unittest.mock import Mock
 
-    from cowork.docs import republish
+    from cowork.docs import debounce, republish
+
+    # Hold real timers until the edits finish. Starting them with zero delay
+    # preserves cancellation and the debouncer's timer-thread identity check.
+    timers = []
+
+    class DeferredTimer(threading.Timer):
+        def start(self):
+            timers.append(self)
+
+    def settle():
+        for timer in timers:
+            timer.interval = 0
+            threading.Thread.start(timer)
+            timer.join()
+        timers.clear()
+
+    monkeypatch.setattr(debounce, "threading", Mock(wraps=threading, Timer=DeferredTimer))
 
     calls = []
     monkeypatch.setattr(republish, "update_artifact", lambda path, *, scope: calls.append(path) or {})
     monkeypatch.setattr(republish, "desktop_publish_credential", lambda: ("key", "https://publish.test"))
-    monkeypatch.setattr(republish._republishes, "delay", 0.2)
 
     page = Path(client.get(_url(doc)).json()["card"]["htmlPath"])
     lead = doc["doc"]["tabs"][0]["blocks"][0]
     edit = lambda text: client.post(_url(doc, "/ops"), json={"ops": [  # noqa: E731
         {"op": "update", "id": lead["id"], "set": {"text": text}}]})
 
-    # Other tests' docs may still be waiting in the shared debouncer: watch this page's key.
-    waiting = lambda: str(page) in republish.pending()  # noqa: E731
-    edit("Not shared yet.")
-    assert not _wait_for(lambda: calls, timeout=0.4)
-    assert _wait_for(lambda: not waiting())
+    assert edit("Not shared yet.").status_code == 200
+    settle()
+    assert str(page) not in calls
 
     (page.parent / ".published.json").write_text(json.dumps(
         {"doc.html": {"url": "https://view.example/abc", "report_id": "abc", "published": True}}))
-    for text in ("One", "Two", "Three"):  # a burst of typing is one republish
+    for text in ("One", "Two", "Three"):
         assert edit(text).status_code == 200
-    assert _wait_for(lambda: calls)
-    assert _wait_for(lambda: not waiting())
-    assert calls == [str(page)]
+    settle()
+    assert calls.count(str(page)) == 1
 
     (page.parent / ".published.json").write_text(json.dumps(
         {"doc.html": {"url": "https://view.example/abc", "report_id": "abc", "published": False}}))
-    edit("Stopped sharing.")
-    assert not _wait_for(lambda: len(calls) > 1, timeout=0.5)
+    assert edit("Stopped sharing.").status_code == 200
+    settle()
+    assert calls.count(str(page)) == 1
 
 
 def test_a_republish_waiting_when_sharing_stops_does_not_put_the_page_back(tmp_path, monkeypatch):
@@ -365,6 +386,7 @@ def test_a_doc_created_over_http_is_its_creators(monkeypatch, tmp_path, inline_u
     monkeypatch.setattr(docs, "_project_plan", lambda session, **kw: None)
     monkeypatch.setattr(docs, "readable_sources", lambda plan: [source])
     monkeypatch.setattr(docs, "record_artifact_owner", lambda *a, **kw: order.append(("owner", a, kw)))
+    monkeypatch.setattr(docs, "record_new_doc", lambda **kw: order.append(("listed", kw["project_id"], kw["slug"])))
     monkeypatch.setattr(docs, "_card", lambda *a: None)
     # The page is asked for after the owner is recorded: the publish resolves the owner to key it.
     monkeypatch.setattr(docs.republish, "schedule",
@@ -373,6 +395,7 @@ def test_a_doc_created_over_http_is_its_creators(monkeypatch, tmp_path, inline_u
     made = asyncio.run(docs.create_blank_doc(docs._CreateBody(projectId=uuid4(), title="Plan"), scope))
     assert order == [
         ("owner", ("unit", "p-1", made["slug"], "alice"), {"action": "create"}),
+        ("listed", "p-1", made["slug"]),
         ("schedule", "p-1", made["artifactId"]),
     ]
 
@@ -387,7 +410,7 @@ def test_a_reviewer_reads_the_doc_without_the_owners_card(monkeypatch, tmp_path,
     from cowork.services.artifact_metadata import ArtifactMetadata
 
     folder = create_doc(tmp_path, title="Plan", markdown="Hi.").folder
-    reviewer = {"role": "reviewer", "canPreview": True, "canComment": True, "canEdit": False,
+    reviewer = {"role": "commenter", "canPreview": True, "canComment": True, "canEdit": False,
                 "canAddressWithAgent": False, "canResolveComments": False, "ownerUnknown": False}
 
     async def narrowed(scope, capabilities):
@@ -402,7 +425,7 @@ def test_a_reviewer_reads_the_doc_without_the_owners_card(monkeypatch, tmp_path,
     monkeypatch.setattr(docs, "_card", lambda *a: pytest.fail("a reviewer was handed the owner's card"))
     got = asyncio.run(docs.get_doc("local", "0" * 32, SimpleNamespace(org_mode=False)))
     assert got["card"] is None
-    assert got["capabilities"] == {**reviewer, "exportFormats": ["docx", "md", "html"]}
+    assert got["capabilities"] == {**reviewer, "exportFormats": ["docx", "md", "html"], "themes": True}
 
 
 def test_only_the_owner_writes_to_a_doc(monkeypatch, tmp_path, inline_units):
@@ -444,8 +467,7 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.docs import store
     from cowork.docs.hub import doc_topic
-    from cowork.docs.ops import apply_ops
-    from cowork.docs.service import announce, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc, ops_change
 
     monkeypatch.setattr(docs, "_POLL_S", 0.02)
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
@@ -463,10 +485,10 @@ def test_a_doc_stream_sends_announced_writes_and_ones_only_the_file_shows(monkey
         stream = docs._sse(Open(), doc_topic(made.folder), initial=made.folder, scope=LOCAL_SCOPE).body_iterator
         frames = [frame(await anext(stream))]
         doc, result = apply(made.folder, [{"op": "edit_text", "find": "Hi", "replace": "Hello"}], by="user")
-        announce(made.artifact_id, doc, result, folder=made.folder, by="user", client_id="tab-1")
+        announce_doc(made.folder, doc, by="user", client_id="tab-1", touched=result["touched"])
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
-        store.mutate_doc(made.folder, lambda d: apply_ops(d, [{"op": "update", "id": lead, "set": {"text": "Remote."}}],
-                                                          by="agent"), by="agent")
+        store.mutate_doc(made.folder, ops_change([{"op": "update", "id": lead, "set": {"text": "Remote."}}], by="agent"),
+                         by="agent")
         frames.append(frame(await asyncio.wait_for(anext(stream), 2)))
         await stream.aclose()
         return frames
@@ -488,7 +510,7 @@ def test_a_doc_whose_files_claim_another_docs_id_never_reaches_that_docs_editor(
     from cowork.api.v1.endpoints import docs
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.docs.hub import doc_topic
-    from cowork.docs.service import announce, apply, create_doc
+    from cowork.docs.service import announce_doc, apply, create_doc
     from cowork.docs.store import DOC_FILENAME
 
     monkeypatch.setattr(docs, "_POLL_S", 0.02)
@@ -506,7 +528,7 @@ def test_a_doc_whose_files_claim_another_docs_id_never_reaches_that_docs_editor(
         stream = docs._sse(Open(), doc_topic(victim.folder), initial=victim.folder, scope=LOCAL_SCOPE).body_iterator
         await anext(stream)  # doc.ready
         doc, result = apply(forger.folder, [{"op": "edit_text", "find": "Hi", "replace": "Injected"}], by="user")
-        announce(doc["id"], doc, result, folder=forger.folder, by="user")
+        announce_doc(forger.folder, doc, by="user", touched=result["touched"])
         try:
             frame = await asyncio.wait_for(anext(stream), 0.3)
         except asyncio.TimeoutError:
@@ -926,6 +948,32 @@ def test_a_nudge_for_the_write_on_disk_sends_the_doc_with_the_writers_client_id(
     assert f["doc"]["tabs"][0]["blocks"][0]["text"] == "Agent."
 
 
+def test_a_nudge_names_the_agents_blocks_when_a_person_wrote_last_in_its_batch(tmp_path):
+    import asyncio
+
+    from cowork.api.v1.endpoints import docs
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.docs.hub import NUDGE
+    from cowork.docs.service import create_doc, ops_change
+    from cowork.docs.store import Write, mutate_batch
+
+    made = create_doc(tmp_path, title="Plan", markdown="One.\n\nTwo.", by="user")
+    first, second = (b["id"] for b in made.doc["tabs"][0]["blocks"])
+    mutate_batch(made.folder, [Write(ops_change([{"op": "update", "id": i, "set": {"text": by}}], by=by), by)
+                               for i, by in ((first, "agent"), (second, "user"))])
+    wrote = {"by": "agent", "touched": {made.doc["tabs"][0]["id"]: [first]}}
+
+    def frame(event):
+        sent, *_marks = asyncio.run(docs._nudged(made.folder, event, last_rev=0, last_mtime=0, pending_rev=-1,
+                                                 scope=LOCAL_SCOPE))
+        return _sse_frame(sent)[1]
+
+    told = frame({"type": NUDGE, "rev": 3, "wrote": wrote})
+    assert (told["by"], told["touched"]) == ("agent", wrote["touched"])
+    # An older replica doesn't say: the file's last write is shown.
+    assert frame({"type": NUDGE, "rev": 3})["by"] == "user"
+
+
 def test_two_nudges_after_both_writes_send_one_frame_without_the_first_writers_client_id(monkeypatch, tmp_path):
     """The client's own write N went through another replica, then the agent wrote
     N+1. The nudge for N already reads N+1 and sends nothing (with the client's
@@ -1013,7 +1061,7 @@ def test_a_read_older_than_the_nudge_keeps_both_marks(monkeypatch, tmp_path):
     from cowork.docs.service import create_doc
 
     made = create_doc(tmp_path, title="Plan", markdown="Hi.", by="user")
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 999)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 999)
     nudge = {"type": NUDGE, "rev": made.doc["rev"] + 1, "clientId": "tab-1"}
     result = asyncio.run(docs._nudged(made.folder, nudge, last_rev=0, last_mtime=7, pending_rev=-1,
                                       scope=LOCAL_SCOPE))
@@ -1044,7 +1092,7 @@ def test_after_a_lagging_read_the_mtime_poll_still_sends_the_write(monkeypatch, 
         stale, seen["stale"] = seen["stale"], None
         return stale if stale is not None else load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: seen["mtime"])
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: seen["mtime"])
     monkeypatch.setattr(docs, "load_doc", lagging_load)
 
     async def scenario():
@@ -1087,7 +1135,7 @@ def test_a_lagging_read_is_read_again_even_when_the_mtime_never_moves(monkeypatc
         doc, stale["doc"] = stale["doc"], None
         return doc if doc is not None else load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 1)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 1)
     monkeypatch.setattr(docs, "load_doc", lagging_load)
 
     async def scenario():
@@ -1125,7 +1173,7 @@ def test_an_event_without_a_doc_leaves_the_mtime_poll_to_send_a_write_nobody_ann
     topic = doc_topic(made.folder)
     lead = made.doc["tabs"][0]["blocks"][0]["id"]
     seen = {"mtime": 1}
-    monkeypatch.setattr(docs, "_mtime", lambda folder: seen["mtime"])
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: seen["mtime"])
 
     async def scenario():
         stream = docs._sse(_Open(), topic, initial=made.folder, scope=LOCAL_SCOPE).body_iterator
@@ -1165,7 +1213,7 @@ def test_a_nudged_rev_the_file_never_reaches_stops_the_rereads_after_a_few_polls
         loads.append(1)
         return load_doc(folder)
 
-    monkeypatch.setattr(docs, "_mtime", lambda folder: 1)
+    monkeypatch.setattr(docs, "doc_mtime", lambda folder: 1)
     monkeypatch.setattr(docs, "load_doc", counting_load)
 
     async def scenario():
@@ -1291,3 +1339,298 @@ def test_a_queued_nudge_past_the_poll_deadline_keeps_its_client_id(monkeypatch, 
     (_n1, f1), (n2, f2) = asyncio.run(scenario())
     assert f1.get("clientId") == "tab-1"
     assert n2 == "doc.updated" and f2["rev"] == 3 and f2.get("clientId") == "tab-2"
+
+
+def test_clipboard_writes_the_blocks_as_sent_in_markdown_and_clean_html(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    sent = [
+        # An edge block cut to the selected words keeps its type.
+        {"id": "b_h", "type": "heading", "level": 2, "text": "plan"},
+        {"id": "b_1", "type": "bullet", "text": "One **bold**"},
+        {"id": "b_2", "type": "task", "text": "Two", "done": True},
+        table,
+    ]
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": sent})
+    assert res.status_code == 200, res.text
+    got = res.json()
+    assert got["markdown"] == ("## plan\n\n- One **bold**\n- [x] Two\n\n"
+                               "| Role | Status |\n| --- | --- |\n| Backend | Open |\n| Design | Hired |")
+    assert got["html"].startswith("<h2>plan</h2>\n<ul><li>One <strong>bold</strong></li><li>☑ Two</li></ul>")
+    assert "<table><thead>" in got["html"]
+    # No editor classes and no page ids for the comment layer.
+    assert "doc-" not in got["html"] and "id=" not in got["html"]
+
+
+def test_clipboard_reads_text_the_editor_has_not_saved_yet(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    lead = {**tab["blocks"][0], "text": "We hire 6 engineers"}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [lead]})
+    assert res.json() == {"markdown": "We hire 6 engineers", "html": "<p>We hire 6 engineers</p>"}
+
+
+def test_clipboard_draws_a_chart_from_a_source_table_left_out_of_the_copy(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": table["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart]})
+    assert res.status_code == 200, res.text
+    got = res.json()
+    assert "<th>Backend</th>" in got["html"] and "<th>Design</th>" in got["html"]
+    # The Markdown holds the data too, not a table id that means nothing outside the doc.
+    assert '"x": ["Backend", "Design"]' in got["markdown"] and "source" not in got["markdown"]
+
+
+def test_clipboard_drops_the_source_of_a_chart_whose_table_is_gone(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": "b_gone", "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart]})
+    assert res.status_code == 200, res.text
+    assert "b_gone" not in res.json()["markdown"] and "Roles" in res.json()["html"]
+
+
+def _no_doc():
+    raise AssertionError("the doc was read")
+
+
+def test_clipboard_reads_the_doc_only_for_a_chart_drawn_from_a_table():
+    from cowork.docs.export import clipboard
+
+    assert clipboard("t_1", [{"id": "b_1", "type": "paragraph", "text": "Hi"}], _no_doc) == ("Hi", "<p>Hi</p>")
+
+
+def test_clipboard_starts_a_list_cut_mid_way_at_its_first_level():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "bullet", "indent": 2, "text": "deep"},
+            {"id": "b_2", "type": "bullet", "indent": 3, "text": "deeper"},
+            {"id": "b_3", "type": "bullet", "indent": 0, "text": "top"}]
+    markdown, html = clipboard("t_1", sent, _no_doc)
+    assert markdown == "- deep\n  - deeper\n- top"
+    assert html.count("<ul>") == html.count("</ul>") == 2 and html.count("<li>") == html.count("</li>") == 3
+
+
+def test_clipboard_keeps_web_images_and_gives_the_words_of_one_beside_the_doc():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "image", "src": "https://example.org/a.png", "alt": "web"},
+            {"id": "b_2", "type": "image", "src": "images/b.png", "alt": "local"}]
+    _markdown, html = clipboard("t_1", sent, _no_doc)
+    assert "<img src='https://example.org/a.png'" in html
+    assert "images/b.png" not in html and "<em>local</em>" in html
+
+
+def test_clipboard_leaves_out_an_agent_placeholder():
+    from cowork.docs.export import clipboard
+
+    sent = [{"id": "b_1", "type": "paragraph", "text": "Hi"}, {"id": "b_2", "type": "pending", "intent": "a table"}]
+    assert clipboard("t_1", sent, _no_doc) == ("Hi", "<p>Hi</p>")
+
+
+def test_clipboard_reads_a_chart_table_from_the_version_shown(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": tab["blocks"][1]["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart], "rev": 999})
+    assert res.status_code in (404, 422) and "version" in res.text
+
+
+def test_clipboard_draws_a_chart_from_the_version_named(client, doc, monkeypatch):
+    from cowork.api.v1.endpoints import docs
+
+    tab = doc["doc"]["tabs"][0]
+    table = tab["blocks"][1]
+    old = {**doc["doc"], "tabs": [{**tab, "blocks": [{**table, "rows": table["rows"][:1]}]}]}
+    asked = []
+    monkeypatch.setattr(docs, "read_version", lambda _folder, rev: asked.append(rev) or old)
+    chart = {"id": "b_c", "type": "chart", "chart": "bar", "title": "Roles",
+             "source": {"table": table["id"], "x": "Role", "y": ["Status"]}}
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": [chart], "rev": 1})
+    assert res.status_code == 200, res.text
+    assert asked == [1]
+    assert "<th>Backend</th>" in res.json()["html"] and "Design" not in res.json()["html"]
+
+
+def test_a_reviewer_copies_the_doc_but_not_an_earlier_version(monkeypatch, tmp_path, inline_units):
+    """A version can hold what was later taken out, so only the owner names one."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import docs
+    from cowork.docs.service import create_doc
+
+    made = create_doc(tmp_path, title="Plan", markdown="Hi.")
+    tab = made.doc["tabs"][0]
+
+    async def reviewed(*_a):
+        return SimpleNamespace(), made.folder, {}, False
+
+    monkeypatch.setattr(docs, "review_artifact_for_request", reviewed)
+    monkeypatch.setattr(docs, "read_version", lambda *_a: pytest.fail("a version was read"))
+    scope = SimpleNamespace(org_mode=False)
+    body = docs._ClipboardBody(tab=tab["id"], blocks=tab["blocks"])
+    got = asyncio.run(docs.doc_clipboard("local", "0" * 32, body, scope))
+    assert got == {"markdown": "Hi.", "html": "<p>Hi.</p>"}
+    with pytest.raises(HTTPException) as err:
+        asyncio.run(docs.doc_clipboard("local", "0" * 32, body.model_copy(update={"rev": 1}), scope))
+    assert err.value.status_code == 403
+
+
+@pytest.mark.parametrize("blocks", [
+    [{"type": "explode"}],
+    [{"type": "table", "columns": 5}],
+    ["text"],
+])
+def test_clipboard_refuses_a_malformed_block_with_a_422(client, doc, blocks):
+    tab = doc["doc"]["tabs"][0]
+    res = client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": blocks})
+    assert res.status_code == 422, res.text
+
+
+def test_clipboard_needs_a_block(client, doc):
+    tab = doc["doc"]["tabs"][0]
+    assert client.post(_url(doc, "/clipboard"), json={"tab": tab["id"], "blocks": []}).status_code == 422
+
+
+# ---------------------------------------------------------------- appearance
+
+_, _, DARK = BUILTIN_THEMES
+
+
+def test_the_read_says_this_server_takes_themes(client, doc):
+    assert client.get(_url(doc)).json()["capabilities"]["themes"] is True
+
+
+def test_set_theme_is_saved_drawn_on_the_page_and_undone(client, doc):
+    res = client.post(_url(doc, "/ops"), json={"ops": [{"op": "set_theme", "theme": {**DARK, "text": "#E6E6E6"}}]})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["doc"]["theme"] == DARK and body["rev"] == 2
+    assert body["undo"] == [{"op": "set_theme", "theme": None}]
+    assert client.get(_url(doc)).json()["doc"]["theme"] == DARK
+    page = client.get(_url(doc, "/export?format=html")).text
+    assert "@media screen{:root{color-scheme:dark;" in page
+
+    back = client.post(_url(doc, "/ops"), json={"ops": body["undo"]}).json()
+    assert "theme" not in back["doc"]
+    assert back["undo"] == [{"op": "set_theme", "theme": DARK}]
+
+
+def test_an_invalid_theme_is_a_422_and_changes_nothing(client, doc):
+    res = client.post(_url(doc, "/ops"), json={"ops": [{"op": "set_theme", "theme": {**DARK, "background": None}}]})
+    assert res.status_code == 422
+    assert res.json()["detail"]["code"] == "bad_op"
+    got = client.get(_url(doc)).json()["doc"]
+    assert "theme" not in got and got["rev"] == 1
+
+
+# ---------------------------------------------------------------- edits sent at the same moment
+
+
+def _doc_folder(client, doc):
+    from pathlib import Path
+
+    return Path(client.get(_url(doc)).json()["card"]["htmlPath"]).parent
+
+
+def test_two_windows_editing_at_once_each_get_the_doc_with_both_edits(client, doc):
+    """One batch: each answer is the doc after it, and an edit someone changed after comes without its undo."""
+    import asyncio
+    import threading
+
+    import httpx
+
+    from cowork.docs import writer
+    from cowork.docs.store import doc_lock
+
+    lead = doc["doc"]["tabs"][0]["blocks"][0]["id"]
+    folder = _doc_folder(client, doc)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with doc_lock(folder):
+            held.set()
+            release.wait(5)
+
+    async def both():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://testserver") as http:
+            async def send(name, ops):
+                return await http.post(_url(doc, "/ops"), json={"clientId": name, "ops": ops})
+
+            # The first edit waits for the lock in a batch of its own; the two after it gather into one.
+            first = asyncio.create_task(send("tab-0", [{"op": "rename_doc", "title": "Plan B"}]))
+            queued = lambda: sum(len(w._queue) for w in writer._writers.get(asyncio.get_running_loop(), {}).values())  # noqa: E731
+            while queued() < 1:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            pair = [asyncio.create_task(send(f"tab-{n}", [{"op": "update", "id": lead, "set": {"text": f"From {n}."}}]))
+                    for n in (1, 2)]
+            while queued() < 3:
+                await asyncio.sleep(0.01)
+            release.set()
+            await first
+            return [r.json() for r in await asyncio.gather(*pair)]
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    held.wait(5)
+    try:
+        one, two = sorted(asyncio.run(asyncio.wait_for(both(), 10)), key=lambda a: a["rev"])
+    finally:
+        release.set()
+        holder.join()
+    assert (one["rev"], two["rev"]) == (3, 4)
+    assert one["doc"] == two["doc"] and one["doc"]["rev"] == 4
+    assert one["doc"]["tabs"][0]["blocks"][0]["text"] in ("From 1.", "From 2.")
+    assert "undo" not in one and "undo" in two
+
+
+def test_a_doc_opened_with_an_old_page_gets_a_new_one(client, doc, monkeypatch):
+    from pathlib import Path
+
+    from cowork.api.v1.endpoints import docs
+
+    asked = []
+    monkeypatch.setattr(docs, "page_behind", lambda folder, *, scope: asked.append(folder))
+    card = client.get(_url(doc)).json()["card"]
+    assert asked == []
+    Path(card["htmlPath"]).unlink()
+    client.get(_url(doc))
+    assert len(asked) == 1
+
+
+def test_the_api_never_sends_who_sent_which_edit(client, doc, monkeypatch):
+    from cowork.api.v1.endpoints import docs
+    from cowork.docs import applied, service
+    from cowork.docs.store import load_doc, mutate_doc
+
+    folder = _doc_folder(client, doc)
+    sent = []
+    monkeypatch.setattr(service.hub, "publish", lambda topic, event, **kw: sent.append(event))
+
+    def note(current, trail):
+        new = {**current, "rev": current["rev"] + 1}
+        applied.record(new, "ann", "tab-1", seq=1, rev=new["rev"])
+        return new, None
+
+    mutate_doc(folder, note, by="user")
+    lead = doc["doc"]["tabs"][0]["blocks"][0]["id"]
+    edited = client.post(_url(doc, "/ops"), json={"ops": [{"op": "update", "id": lead, "set": {"text": "x"}}]})
+    # The agent's edit keeps the doc before it as version 3.
+    mutate_doc(folder, service.ops_change([{"op": "update", "id": lead, "set": {"text": "y"}}], by="agent"),
+               by="agent", turn="t1")
+    restored = client.post(_url(doc, "/history/3/restore"))
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["doc"]["tabs"][0]["blocks"][0]["text"] == "x"
+    # Still known after the restore, so an old edit sent again is still passed over.
+    now = load_doc(folder)
+    assert applied.last(now, "ann", "tab-1") == (1, 2)
+    read, version = client.get(_url(doc)), client.get(_url(doc, "/history/3"))
+    assert version.status_code == 200
+    for text in (edited.text, restored.text, read.text, version.text, docs._updated_frame(now), str(sent)):
+        assert "tab-1" not in text and "applied" not in text
+    assert [e["type"] for e in sent] == ["doc.updated", "doc.updated"]

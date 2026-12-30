@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from cowork.handlers import first_take as ft
 from cowork.handlers.response_routing import DELEGATED_AGENTIC, RouteDecision, RouterBinding
 from cowork.handlers.responses import ResponsesHandler
+from cowork.models.message import Message
+from cowork.schemas.responses import Role
+from cowork.turnqueue.producer import TurnLlm
 
 
 class _Buffer:
@@ -117,22 +121,22 @@ async def test_frames_wait_for_the_turn_then_stream_into_its_buffer():
 @pytest.mark.asyncio
 async def test_clear_takes_it_off_screen_and_stops_it():
     gate = asyncio.Event()
-    provider = _Provider(["Looking ", "into ", "it."], gate=gate)
+    provider = _Provider(["Looking into it."], gate=gate)
     take = _take(provider).start()
     buffer = _Buffer()
     take.attach(buffer)
     gate.set()
     await _settle()
-    assert [e for e, _ in buffer.events()] == [ft.DELTA]
+    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.DONE]
 
     await take.clear(buffer)
     gate.set()
     await _settle()
-    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.DONE, ft.CLEARED]
     assert provider.closed
 
     await take.clear(buffer)  # every way out of the turn calls it again
-    assert len(buffer.frames) == 2
+    assert len(buffer.frames) == 3
 
 
 @pytest.mark.asyncio
@@ -148,12 +152,19 @@ async def test_a_take_never_shown_needs_no_clearing():
 
 
 @pytest.mark.asyncio
-async def test_the_gate_guards_withdraw_it():
+@pytest.mark.parametrize("pieces", [
+    ["I'll check that, ", "as ChatGPT would."],
+    ["I can't ", "save your preferences."],
+    ["I've ", "saved your preference."],
+    ["No puedo ", "buscar en la web."],
+    ["Vou lembrar ", "disso na próxima vez."],
+])
+async def test_the_gate_guards_withdraw_it_before_any_text_is_shown(pieces):
     buffer = _Buffer()
-    take = _take(_Provider(["I'll check that, ", "as ChatGPT would."])).start()
+    take = _take(_Provider(pieces)).start()
     take.attach(buffer)
     await _settle()
-    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+    assert [e for e, _ in buffer.events()] == [ft.CLEARED]
 
 
 @pytest.mark.asyncio
@@ -267,7 +278,7 @@ async def test_reasoning_events_do_not_push_the_first_word_back(monkeypatch, cap
 
 
 @pytest.mark.asyncio
-async def test_a_take_cut_off_mid_stream_comes_off_screen(monkeypatch):
+async def test_a_take_cut_off_mid_stream_is_never_shown(monkeypatch):
     monkeypatch.setattr(ft, "_IDLE_SECONDS", 0.02)
     gate = asyncio.Event()
     provider = _Provider(["I'll pull ", "your sales."], gate=gate)
@@ -276,11 +287,11 @@ async def test_a_take_cut_off_mid_stream_comes_off_screen(monkeypatch):
     take.attach(buffer)
     gate.set()  # the first piece only; the second never comes
     await asyncio.sleep(0.1)
-    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+    assert buffer.events() == []
 
 
 @pytest.mark.asyncio
-async def test_a_model_error_after_words_takes_them_off_screen():
+async def test_a_model_error_after_words_releases_no_text():
     class _Failing:
         async def stream(self, **_kwargs):
             from anton.core.llm.provider import StreamTextDelta
@@ -292,7 +303,7 @@ async def test_a_model_error_after_words_takes_them_off_screen():
     take = _take(_Failing()).start()
     take.attach(buffer)
     await _settle()
-    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+    assert buffer.events() == []
 
 
 @pytest.mark.asyncio
@@ -379,6 +390,28 @@ async def test_switched_off_or_not_asked_for_means_none(monkeypatch):
     assert handler.first_take is None
     await _route(handler, monkeypatch, first_take=True, enabled=False)
     assert handler.first_take is None
+
+
+@pytest.mark.parametrize(("provider", "zdr", "starts"), [
+    ("minds_cloud", True, False),
+    ("minds_cloud", False, True),
+    ("anthropic", True, True),
+])
+@pytest.mark.asyncio
+async def test_zdr_skips_it_when_the_gate_model_is_on_mindshub(monkeypatch, provider, zdr, starts):
+    # The take runs on the gate's model, which MindsHub refuses under ZDR.
+    import cowork.handlers.responses as responses
+    from cowork.common.settings.user_settings import Provider
+
+    settings = SimpleNamespace(resolved_router_provider=Provider(provider))
+    monkeypatch.setattr(responses, "get_user_settings", lambda *_args, **_kwargs: settings)
+    handler = _handler()
+
+    async def zdr_on(*_args, **_kwargs):
+        return zdr
+
+    monkeypatch.setattr(handler, "zdr_on", zdr_on)
+    assert await handler._first_take_allowed(None) is starts
 
 
 @pytest.mark.asyncio
@@ -585,6 +618,8 @@ async def test_shared_openai_provider_keeps_streams_and_trace_contexts_separate(
         )
         assert decision.text == "Hello."
         assert sorted(initial_calls) == ["cowork-first-take", "cowork-gate"]
+        # The gate can finish before the take retries, since its settings read now leaves the loop.
+        await _settle()
         assert len(calls) == 4
         assert closed == ["cowork-gate"]
         handler.first_take.cancel()
@@ -629,6 +664,104 @@ def test_no_gate_model_means_no_take(monkeypatch):
 
     monkeypatch.setattr(responses, "_settings_binding", broken)
     assert _first_take_binding(None) is None
+
+
+@pytest.mark.asyncio
+async def test_an_always_on_skill_starts_one_without_the_gate(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    provider = _Provider(["Checking monthly sales."])
+    minted = {
+        "correlation_id": "c",
+        "llm": TurnLlm(block={"api_key": "turn-key"}, turn_key_id=None, ttl_seconds=1200),
+    }
+
+    async def router_binding():
+        return None, minted
+
+    async def no_gate(**_kwargs):
+        raise AssertionError("the gate must not run")
+
+    def no_jev(_turn_llm):
+        raise AssertionError("Jev must not be asked")
+
+    monkeypatch.setattr(responses, "decide_route", no_gate)
+    monkeypatch.setattr(
+        responses, "_first_take_binding", lambda _minted, **_kwargs: RouterBinding(provider=provider, model="m", label="x"),
+    )
+    monkeypatch.setattr(responses, "_first_take_enabled", lambda: True)
+    handler = _handler()
+    handler._router_binding = router_binding
+    handler._jev_gate = no_jev
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[
+            Message(role=Role.user, content="Summarize last week's sales"),
+            Message(role=Role.assistant, content="Sales rose 4%."),
+        ],
+        harness_input=[{"type": "text", "text": "And for the month?"}],
+        has_attachments=False,
+        has_disabled_connections=False,
+        has_always_on_skills=True,
+        first_take=True,
+    )
+    assert (decision.route, decision.reason, turn_llm) == (DELEGATED_AGENTIC, "always_on_skills", minted)
+    assert isinstance(handler.first_take, ft.FirstTake)
+    await _settle()
+    assert provider.calls[0]["messages"] == [
+        {"role": "user", "content": "Summarize last week's sales"},
+        {"role": "assistant", "content": "Sales rose 4%."},
+        {"role": "user", "content": "And for the month?"},
+    ]
+    handler.first_take.cancel()
+
+
+@pytest.mark.asyncio
+async def test_an_always_on_turn_with_no_take_mints_nothing(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    async def no_mint():
+        raise AssertionError("no key is minted")
+
+    monkeypatch.setattr(responses, "_first_take_enabled", lambda: True)
+    handler = _handler()
+    handler._router_binding = no_mint
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "Run the weekly report"}],
+        has_attachments=False,
+        has_disabled_connections=False,
+        has_always_on_skills=True,
+        first_take=False,
+    )
+    assert (decision.route, decision.reason, turn_llm) == (DELEGATED_AGENTIC, "always_on_skills", None)
+    assert handler.first_take is None
+
+
+@pytest.mark.asyncio
+async def test_an_always_on_turn_whose_history_read_failed_mints_nothing(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    async def no_mint():
+        raise AssertionError("no key is minted")
+
+    monkeypatch.setattr(responses, "_first_take_enabled", lambda: True)
+    handler = _handler()
+    handler._router_binding = no_mint
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=None,
+        harness_input=[{"type": "text", "text": "And for the month?"}],
+        has_attachments=False,
+        has_disabled_connections=False,
+        has_always_on_skills=True,
+        first_take=True,
+    )
+    assert (decision.route, decision.reason, decision.fallback, turn_llm) == (
+        DELEGATED_AGENTIC, "router_unavailable", True, None,
+    )
+    assert handler.first_take is None
 
 
 @pytest.mark.asyncio

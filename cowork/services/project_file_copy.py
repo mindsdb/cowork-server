@@ -222,6 +222,9 @@ class ProjectFilesRefusal(StrEnum):
     #: folder may still hold copies the project no longer backs.
     NOT_EMPTIED = "not_emptied"
     LOCK_UNAVAILABLE = "lock_unavailable"
+    UNCLAIMED = "unclaimed"
+    WORKSPACE_CHANGED = "workspace_changed"
+    INSTRUCTIONS = "instructions"
 
 
 #: The message of a turn's ``project_files_staged`` log line, by its outcome
@@ -247,6 +250,9 @@ _REFUSAL_MESSAGES: dict[ProjectFilesRefusal, str] = {
     ProjectFilesRefusal.NOT_A_PROJECT: "its project's path names no project folder",
     ProjectFilesRefusal.NOT_EMPTIED: "the copy could not finish and its folder could not be emptied",
     ProjectFilesRefusal.LOCK_UNAVAILABLE: "the copy could not acquire its filesystem lock",
+    ProjectFilesRefusal.UNCLAIMED: "a reserved name already belongs to the conversation",
+    ProjectFilesRefusal.WORKSPACE_CHANGED: "the workspace changed while preparing the turn",
+    ProjectFilesRefusal.INSTRUCTIONS: "the project instructions could not be refreshed",
 }
 
 
@@ -288,11 +294,70 @@ class ProjectFilesRefused(RuntimeError):
         self.refusal = refusal
 
 
-class _Copied(NamedTuple):
-    staged: StagedCopy
-    #: The copy holds the bytes the server wrote and nothing changed it while
-    #: they were read back, so the record may trust it on a later turn.
-    verified: bool
+class _UnverifiedCopy(OSError):
+    """The copy changed while the server was writing or checking it."""
+
+
+class _UnclaimedCopy(ValueError):
+    """A reserved name was already occupied before this workspace's first copy."""
+
+
+class _CopyOwners(BaseModel):
+    """A conversation can move between projects. Remember which of its
+    workspaces we initialized, separately from the best-effort copy cache.
+    The project and workspace inodes survive project renames on the shared
+    filesystem. Device numbers can differ between replicas."""
+
+    workspaces: dict[str, int] = {}
+
+
+def _copy_owners(record: Path) -> _CopyOwners:
+    try:
+        return _CopyOwners.model_validate_json(record.with_suffix(".owners").read_bytes())
+    except FileNotFoundError:
+        return _CopyOwners()
+    except ValidationError:
+        raise _UnclaimedCopy from None
+
+
+def _claim_copy_names(record: Path, project: PinnedDir, conversation: PinnedDir) -> None:
+    """Reserve both names under the copy lock, before making either folder.
+    Only staging may claim them, and only when neither already exists.
+    A missing cache, an interrupted copy or a changed project path never
+    gives cleanup permission to remove an older conversation's work."""
+    owners = _copy_owners(record)
+    key = str(os.fstat(_descriptor(project)).st_ino)
+    inode = os.fstat(_descriptor(conversation)).st_ino
+    if owners.workspaces.get(key) == inode:
+        return
+    for name in (PROJECT_FILES_DIRNAME, REMOVED_DIRNAME):
+        try:
+            dir_lstat(conversation, name)
+        except FileNotFoundError:
+            continue
+        raise _UnclaimedCopy
+    owners.workspaces[key] = inode
+    marker = record.with_suffix(".owners")
+    with pinned_dir(marker.parent, nofollow_base=True) as root:
+        dir_atomic_write(root, marker.name, content=owners.model_dump_json().encode())
+
+
+def open_copy_workspace(
+    record: Path, project: PinnedDir, conversations: PinnedDir, name: str,
+) -> PinnedDir | None:
+    """For cleanup under the copy lock. Verify ownership before restoring
+    permissions, and recheck the opened handle before changing any files."""
+    expected = _copy_owners(record).workspaces.get(str(os.fstat(_descriptor(project)).st_ino))
+    if expected is None or dir_lstat(conversations, name).st_ino != expected:
+        return None
+    workspace = _open_workspace_folder(conversations, name)
+    try:
+        if os.fstat(_descriptor(workspace)).st_ino != expected:
+            raise OSError(errno.EAGAIN, "workspace changed while opening the copy")
+    except BaseException:
+        workspace.close()
+        raise
+    return workspace
 
 
 def copy_records_root(scope: TenantScope) -> Path:
@@ -340,10 +405,21 @@ def copy_record_lock(record_path: Path, *, deadline: float) -> Iterator[None]:
         os.close(fd)
 
 
+@dataclass
+class CopyComparison:
+    """Progress comparing a replacement whose cache is missing, across purge batches."""
+
+    source: FileIdentity | None = None
+    mirror: FileIdentity | None = None
+    offset: int = 0
+
+
 def copy_matches_current_file(
     record_path: Path, parts: tuple[str, ...], *, project: PinnedDir, target: PinnedDir,
-) -> bool:
-    """Whether the mirror holds the current same-name file. Caller holds the copy lock."""
+    comparison: CopyComparison, deadline: float,
+) -> bool | None:
+    """Whether the mirror holds the current same-name file. None resumes
+    a byte comparison in the next batch. Caller holds the copy lock."""
     with ExitStack() as opened:
         parent = project
         try:
@@ -359,36 +435,47 @@ def copy_matches_current_file(
             entry = _read_copy_record(record_path).files.get("/".join(parts))
             if entry is not None and entry.staged == FileIdentity.of(mirror):
                 return entry.source == FileIdentity.of(source)
-            # The stage may have run out of readback time or failed to save its record.
+            # Staging may have failed to save its record.
             # Only a same-size replacement without a conclusive record needs a byte comparison.
             if source.st_size > ProjectFileCopyLimits.from_settings().max_file_bytes:
                 return False
-            source_digest = _digest_at(parent, name, source)
-            return source_digest is not None and source_digest == _digest_at(target, name, mirror)
+            if (comparison.source, comparison.mirror) != (FileIdentity.of(source), FileIdentity.of(mirror)):
+                comparison.source, comparison.mirror = FileIdentity.of(source), FileIdentity.of(mirror)
+                comparison.offset = 0
+            src = dir_open(parent, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            opened.callback(os.close, src)
+            dst = dir_open(target, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            opened.callback(os.close, dst)
+            for fd, expected in ((src, comparison.source), (dst, comparison.mirror)):
+                if FileIdentity.of(os.fstat(fd)) != expected:
+                    raise OSError(errno.EAGAIN, "file changed before comparing its copy")
+            matches = True
+            while comparison.offset < source.st_size:
+                size = min(_COPY_CHUNK_BYTES, source.st_size - comparison.offset)
+                chunk = os.pread(src, size, comparison.offset)
+                other = os.pread(dst, size, comparison.offset)
+                if len(chunk) != size or len(other) != size:
+                    raise OSError(errno.EAGAIN, "short read while comparing a copy")
+                if chunk != other:
+                    matches = False
+                    break
+                comparison.offset += size
+                if comparison.offset < source.st_size and time.monotonic() >= deadline:
+                    return None
+            for directory, expected in ((parent, comparison.source), (target, comparison.mirror)):
+                if FileIdentity.of(dir_lstat(directory, name)) != expected:
+                    raise OSError(errno.EAGAIN, "file changed while comparing its copy")
+            return matches
         except OSError as error:
             if error.errno in ABSENT_ERRNOS:
                 return False
             raise
 
 
-def _digest_at(folder: PinnedDir, name: str, expected: os.stat_result) -> bytes | None:
-    """Digest a bounded regular file while its identity at this name stays the same."""
-    identity = FileIdentity.of(expected)
-    fd = dir_open(folder, name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-    try:
-        if FileIdentity.of(os.fstat(fd)) != identity:
-            return None
-        digest = hashlib.sha256()
-        for chunk in read_bounded(fd, expected.st_size, _COPY_CHUNK_BYTES):
-            digest.update(chunk)
-        return digest.digest() if FileIdentity.of(dir_lstat(folder, name)) == identity else None
-    finally:
-        os.close(fd)
-
-
 def remove_copy_record(path: Path) -> None:
-    """Remove a deleted conversation's CopyRecord. Best-effort, logged."""
+    """Remove a deleted conversation's copy metadata. Best-effort, logged."""
     try:
+        path.with_suffix(".owners").unlink(missing_ok=True)
         path.unlink(missing_ok=True)
     except OSError:
         logger.warning(
@@ -414,7 +501,9 @@ def remove_deleted_conversations_copy(
     remove_conversation_workspace_dir(project_path, conversation_id)
 
 
-def remove_project_files_copy(project_path: str | Path, conversation_id: str | UUID) -> bool:
+def remove_project_files_copy(
+    project_path: str | Path, conversation_id: str | UUID, *, scope: TenantScope,
+) -> bool:
     """Remove a conversation's copy of a project's files from that project's
     folder, for a conversation that moved to another project, and say whether
     it found the conversation's folder there and removed the copy. Its next
@@ -438,12 +527,16 @@ def remove_project_files_copy(project_path: str | Path, conversation_id: str | U
         return False
     try:
         with ExitStack() as stack:
+            record = copy_record_path(scope, conv_seg)
+            stack.enter_context(copy_record_lock(record, deadline=time.monotonic() + _REMOVAL_SECONDS))
             parent = stack.enter_context(pinned_dir(project.parent, nofollow_base=True))
             source = open_pinned_child(parent, project.name)
             stack.callback(source.close)
             conversations = open_pinned_child(source, CONVERSATIONS_DIRNAME)
             stack.callback(conversations.close)
-            conversation = _open_workspace_folder(conversations, conv_seg)
+            conversation = open_copy_workspace(record, source, conversations, conv_seg)
+            if conversation is None:
+                return False
             stack.callback(conversation.close)
             folders = _CopyFolders(conversation)
             stack.callback(folders.close)
@@ -554,6 +647,12 @@ def stage_project_files(
             return _refused(ProjectFilesRefusal.LOCK_UNAVAILABLE, elapsed_ms())
         try:
             staged = _stage_project_files(project, conv_seg, record_path=record_path, limits=limits, deadline=deadline)
+        except _UnclaimedCopy:
+            logger.warning(
+                "Left a conversation's pre-existing project files untouched",
+                extra={"event": "project_files_unclaimed", **log_context(conversation_id=conv_seg)},
+            )
+            return _refused(ProjectFilesRefusal.UNCLAIMED, elapsed_ms())
         except _ConversationGone:
             # Emptying the copy here would recreate the deleted conversation's folder.
             logger.warning(
@@ -567,7 +666,7 @@ def stage_project_files(
                 exc_info=True,
                 extra={"event": "project_files_copy_failed", **log_context(conversation_id=conv_seg)},
             )
-            if _empty_project_files_copy(project, conv_seg):
+            if _empty_project_files_copy(project, conv_seg, record_path):
                 return _nothing_staged(ProjectFilesOutcome.FAILED, elapsed_ms())
             return _refused(ProjectFilesRefusal.NOT_EMPTIED, elapsed_ms())
     return staged._replace(elapsed_ms=elapsed_ms())
@@ -577,7 +676,7 @@ def _stage_project_files(
     project: Path, conv_seg: str, *, record_path: Path, limits: ProjectFileCopyLimits, deadline: float,
 ) -> ProjectFilesStaged:
     record = _read_copy_record(record_path)
-    with _opened_copy_folders(project, conv_seg) as place:
+    with _opened_copy_folders(project, conv_seg, record_path) as place:
         if place is None:
             # No project folder, so no conversation folder inside it either.
             return _nothing_staged(ProjectFilesOutcome.STAGED)
@@ -904,7 +1003,7 @@ def _empty_what_was_made(folders: _CopyFolders, conv_seg: str) -> None:
 
 
 @contextmanager
-def _opened_copy_folders(project: Path, conv_seg: str) -> Iterator[_CopyPlace | None]:
+def _opened_copy_folders(project: Path, conv_seg: str, record_path: Path) -> Iterator[_CopyPlace | None]:
     """The project folder and the conversation's copy folders (_CopyFolders),
     the project-files folder made when missing; None when there is no project
     folder. The conversations folder is the server's: the pod mounts its
@@ -926,6 +1025,7 @@ def _opened_copy_folders(project: Path, conv_seg: str) -> Iterator[_CopyPlace | 
         _make_dir(conversations, conv_seg)
         conversation = _open_workspace_folder(conversations, conv_seg)
         stack.callback(conversation.close)
+        _claim_copy_names(record_path, source, conversation)
         folders = _CopyFolders(conversation)
         stack.callback(folders.close)
         yield _CopyPlace(source, folders, conversations, conv_seg)
@@ -1001,27 +1101,36 @@ class _Copy:
             return self._leave_out(found, size, NotCopiedReason.OUT_OF_TIME)
         target = folders.folder(found.parts[:-1])
         if previous is not None and _unchanged(previous, source=found.info, target=target, name=found.name):
-            self._keep(found, previous, record=True)
+            self._keep(found, previous)
             return None
         if time.monotonic() >= self.deadline:
             return self._leave_out(found, size, NotCopiedReason.OUT_OF_TIME)
-        outcome = _copy_file(
-            found, target, folders=folders.folders,
-            max_file_bytes=self.limits.max_file_bytes,
-            room=self.limits.max_total_bytes - self.total,
-            deadline=self.deadline,
-        )
+        for attempt in range(2):
+            try:
+                outcome = _copy_file(
+                    found, target, folders=folders.folders,
+                    max_file_bytes=self.limits.max_file_bytes,
+                    room=self.limits.max_total_bytes - self.total,
+                    deadline=self.deadline,
+                )
+                break
+            except _UnverifiedCopy:
+                if attempt:
+                    # The wire format has no verification-failed reason.
+                    # Clear the copy and report copy_failed to the agent.
+                    raise
+                if time.monotonic() >= self.deadline:
+                    return self._leave_out(found, size, NotCopiedReason.OUT_OF_TIME)
         if isinstance(outcome, NotCopiedReason):
             return self._leave_out(found, size, outcome)
         if outcome is not None:
-            self._keep(found, outcome.staged, record=outcome.verified)
+            self._keep(found, outcome)
             self.copied += 1
-            self.copied_bytes += outcome.staged.staged.size
+            self.copied_bytes += outcome.staged.size
         return None
 
-    def _keep(self, found: OrdinaryFile, staged: StagedCopy, *, record: bool) -> None:
-        if record:
-            self.new_record.files["/".join(found.parts)] = staged
+    def _keep(self, found: OrdinaryFile, staged: StagedCopy) -> None:
+        self.new_record.files["/".join(found.parts)] = staged
         self.kept.append(found.parts)
         self.total += staged.staged.size
 
@@ -1049,7 +1158,7 @@ def _unchanged(previous: StagedCopy, *, source: os.stat_result, target: PinnedDi
 def _copy_file(
     found: OrdinaryFile, target: PinnedDir, *, folders: _CopyFolders, max_file_bytes: int, room: int,
     deadline: float,
-) -> _Copied | NotCopiedReason | None:
+) -> StagedCopy | NotCopiedReason | None:
     """Copy one project file into ``target`` under its own name. None when the
     file went away, changed size or stopped being an ordinary file since the
     walk saw it (its copy is then pruned); a reason when it no longer fits, or
@@ -1070,6 +1179,7 @@ def _copy_file(
             return NotCopiedReason.OVER_TOTAL_BYTES
         dst = _open_copy_target(target, found.name, folders=folders)
         out_of_time = False
+        staged = None
         try:
             digest = hashlib.sha256()
             written = 0
@@ -1084,8 +1194,9 @@ def _copy_file(
                 if written != source.st_size:
                     return None
                 os.fsync(dst)
-                checked = _read_back(dst, size=written, digest=digest.digest(), deadline=deadline)
-                staged = checked if checked is not None else os.fstat(dst)
+                staged = _read_back(dst, size=written, digest=digest.digest(), deadline=deadline)
+                if time.monotonic() >= deadline:
+                    out_of_time = True
         finally:
             os.close(dst)
         if out_of_time:
@@ -1098,10 +1209,12 @@ def _copy_file(
             return None
         if FileIdentity.of(current) != FileIdentity.of(source):
             return None
-        return _Copied(
-            StagedCopy(source=FileIdentity.of(source), staged=FileIdentity.of(staged)),
-            verified=checked is not None,
-        )
+        if staged is None:
+            raise _UnverifiedCopy
+        verified = StagedCopy(source=FileIdentity.of(source), staged=FileIdentity.of(staged))
+        if not _unchanged(verified, source=current, target=target, name=found.name):
+            raise _UnverifiedCopy
+        return verified
     finally:
         os.close(src)
 
@@ -1111,8 +1224,7 @@ def _read_back(fd: int, *, size: int, digest: bytes, deadline: float) -> os.stat
     nothing changed it while they were read back; None otherwise, or when the
     budget runs out first. The pod can write the copy while the server copies
     it, and a stat taken after such a write would record the pod's bytes as
-    the server's: a copy that is not verified here is kept for this turn but
-    left out of the record, so the next turn copies it again."""
+    the server's. Only a verified copy can be kept for this turn."""
     before = os.fstat(fd)
     if before.st_size != size:
         return None
@@ -1280,7 +1392,7 @@ def _open_or_make_dir(parent: PinnedDir, name: str) -> PinnedDir:
 _EMPTY_ATTEMPTS = 3
 
 
-def _empty_project_files_copy(project: Path, conv_seg: str) -> bool:
+def _empty_project_files_copy(project: Path, conv_seg: str, record_path: Path) -> bool:
     """Remove everything in the conversation's project-files folder, making
     the folder when missing, and write a list there that says the copy failed
     (NotCopiedFiles.copy_failed), so the agent tells the user rather than
@@ -1292,7 +1404,7 @@ def _empty_project_files_copy(project: Path, conv_seg: str) -> bool:
     never matches it."""
     for attempt in range(1, _EMPTY_ATTEMPTS + 1):
         try:
-            _empty_project_files_copy_once(project, conv_seg)
+            _empty_project_files_copy_once(project, conv_seg, record_path)
         except PermissionError:
             if attempt < _EMPTY_ATTEMPTS:
                 logger.warning(
@@ -1318,9 +1430,9 @@ def _empty_project_files_copy(project: Path, conv_seg: str) -> bool:
     return False
 
 
-def _empty_project_files_copy_once(project: Path, conv_seg: str) -> None:
+def _empty_project_files_copy_once(project: Path, conv_seg: str, record_path: Path) -> None:
     """One try of _empty_project_files_copy, which raises when it fails."""
-    with _opened_copy_folders(project, conv_seg) as place:
+    with _opened_copy_folders(project, conv_seg, record_path) as place:
         if place is None:
             return
         try:

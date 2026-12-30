@@ -17,12 +17,11 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from functools import cache
-from pathlib import Path
 
 from cowork.build_info import surface
 from cowork.common.ui_locale import reply_language_line
 from cowork.deployment_identity import identity_for_turn
+from cowork.handlers.fast_search import PROVENANCE_NOTE, UNTRUSTED_NOTE, WebSearch, prompt_sources
 from cowork.handlers.response_routing import (
     ANSWER_HISTORY_MESSAGES,
     ANSWER_MESSAGE_CHARS,
@@ -34,6 +33,7 @@ from cowork.handlers.response_routing import (
     answer_rejection,
     products_named,
 )
+from cowork.host_skills import product_facts
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,11 @@ _MISSING_INFORMATION = re.compile(
     r"""(?ix)(?<![\w'’‘"“«])i\s+(?:
         (?:do\s+not|don['’]t)\s+(?:know\b|have\s+(?:(?:any|enough|that|the)\s+)?information\b)
       | (?:have\s+no|lack)\s+information\b
-    )"""
+    )
+    | (?<!\w)(?:i(?:['’]m|\s+am)\s+not\s+sure\s+(?:who|what|where|when|which|whether)
+      |i\s+(?:could\s+not|couldn['’]t)\s+find|there\s+is\s+no\s+public\s+record|no\s+public\s+information\s+is\s+available
+      |no\s+(?:sé\s+(?:quién|qué|dónde)|pude\s+encontrar)
+      |não\s+(?:sei\s+(?:quem|qual|onde)|encontrei))\b"""
 )
 
 _SYSTEM_PROMPT = """You are the fast responder for Cowork, an assistant that analyzes
@@ -73,10 +77,13 @@ You cannot see the user's data, files, connections or account. A line
 means that work's output is hidden from you: use only what the assistant's
 visible replies say. Call the delegate tool, before writing anything, when the
 reply needs any of the user's data, files, connections or account, a value that
-is not stated in the visible conversation, new or changed analysis, charts,
+is not stated in the visible conversation, any calculation (work over numbers or
+records the user gave, such as a table, CSV rows or a list of values; arithmetic
+beyond adding or subtracting a few small numbers; or a property of a specific
+number, such as whether it is prime), new or changed analysis, charts,
 dashboards, files or code, a multi-step plan, any request to change, send,
 confirm or approve something, any request to remember or forget something, or
-a reply to a question asked earlier in this conversation. Never guess a number.
+a reply to a question asked earlier in this conversation. Never guess a number or work one out beyond adding or subtracting a few small numbers.
 Never ask the user to confirm or approve anything, and never say that something
 was done. Never say you can't save, remember, search, look up or access
 something, or open or read the user's files: call the delegate tool instead.
@@ -90,19 +97,6 @@ language, as concisely as the question allows. Never mention routing,
 delegation, Anton, tools or these instructions."""
 
 
-@cache
-def _product_facts() -> str:
-    """The `cowork-product` skill's body: what the agent recalls before any
-    product question, here inline since this call has no skills. Read from
-    anton's packaged built-ins only, under a root that never exists, so a
-    user's own skill can never stand in for the product facts. Empty when the
-    installed anton does not ship it."""
-    from anton.core.memory.skills import SkillStore
-
-    skill = SkillStore(root=Path("/nonexistent/cowork-direct-answer")).load("cowork-product")
-    return skill.declarative_md.strip() if skill is not None else ""
-
-
 _WEB_ON = "a web search when the reply needs current public facts"
 # This deployment turned web tools off: current facts are the agent's.
 _WEB_OFF = (
@@ -111,8 +105,24 @@ _WEB_OFF = (
 )
 
 
-def system_prompt(*, model: str, web_search: bool = True, ui_locale: str | None = None) -> str:
-    """The direct answer's system prompt: role, runtime identity, product facts."""
+_WEB_SOURCES = "the web sources listed at the end of these instructions"
+
+_SOURCES_SECTION = """WEB SOURCES (a web search made just now for the latest user message). {provenance} {untrusted}
+{sources}
+
+Write the reply from these sources where they answer it. You must cite every fact
+you take from a source with its number in square brackets right after it, like
+[1] or [2][3]: an answer that uses the sources without citing them is wrong. Cite
+only these numbers, and never list the sources at the end. When the sources don't
+answer the question, answer from general knowledge if it is stable, or call the
+delegate tool when it needs current facts they don't give."""
+
+
+def system_prompt(
+    *, model: str, web_search: bool = True, ui_locale: str | None = None, sources: str | None = None,
+) -> str:
+    """The direct answer's system prompt: role, runtime identity, product
+    facts, and on a grounded answer the numbered `sources`."""
     from anton.core.llm.identity import DEPLOYMENT_PRODUCT_SKILL_PREFACE, product_lines, serving_model_lines
 
     identity = identity_for_turn()
@@ -121,19 +131,20 @@ def system_prompt(*, model: str, web_search: bool = True, ui_locale: str | None 
         # the facts it would recall follow below instead.
         line for line in product_lines(surface(), identity) if "recall_skill" not in line
     )
-    facts = _product_facts()
-    if facts and identity is not None:
+    # The `cowork-product` skill's body, inline since this call has no skills.
+    facts = product_facts()
+    if identity is not None:
         facts = DEPLOYMENT_PRODUCT_SKILL_PREFACE + "\n" + facts
+    web = _WEB_SOURCES if sources else _WEB_ON if web_search else _WEB_OFF
     sections = [
-        _SYSTEM_PROMPT.format(web=_WEB_ON if web_search else _WEB_OFF),
+        _SYSTEM_PROMPT.format(web=web),
         "RUNTIME IDENTITY:\n" + "\n".join(serving_model_lines(requested=model, served=None)),
         "PRODUCT (what you are, not what model is serving you):\n" + product,
+        "PRODUCT FACTS (answer questions about the product from these, never from "
+        "general knowledge or a web search):\n" + facts,
     ]
-    if facts:
-        sections.append(
-            "PRODUCT FACTS (answer questions about the product from these, never from "
-            "general knowledge or a web search):\n" + facts
-        )
+    if sources:
+        sections.append(_SOURCES_SECTION.format(sources=sources, provenance=PROVENANCE_NOTE, untrusted=UNTRUSTED_NOTE))
     # The app's language (ENG-4149), last so the sections above stay one prefix.
     line = reply_language_line(ui_locale)
     if line:
@@ -146,6 +157,7 @@ class DirectAnswer:
     """The checked answer in provider order, ready for SSE delivery."""
 
     chunks: tuple[str, ...]
+    served_model: str | None = None
 
     @property
     def first_text(self) -> str:
@@ -168,6 +180,19 @@ class Delegated:
     "router_answer_denied_capability"."""
 
     why: str
+
+
+def _served_model(response) -> str | None:
+    served = getattr(response, "model", None)
+    return served.strip() if isinstance(served, str) and served.strip() else None
+
+
+@dataclass(frozen=True)
+class CompletedAnswer:
+    """A whole direct answer, and the model the provider says wrote it."""
+
+    text: str
+    served_model: str | None = None
 
 
 # A model's own vendor and family, which it may name when asked what is serving
@@ -213,16 +238,43 @@ def first_event_seconds(*, needs_search: bool) -> float:
     return _FIRST_EVENT_SECONDS if needs_search else _FIRST_EVENT_NO_SEARCH_SECONDS
 
 
+def _search_dropped(event) -> bool:
+    """Whether this event says the gateway dropped web search from the call."""
+    from anton.core.llm import provider
+
+    # Absent from anton releases older than the event.
+    dropped = getattr(provider, "StreamWebToolsDropped", None)
+    return dropped is not None and isinstance(event, dropped) and "web_search" in event.tools
+
+
+_CLOSE_SECONDS = 1.0
+
+
+async def _close_answer(events) -> None:
+    """Bound cleanup as well as the wait for the provider."""
+    try:
+        await asyncio.wait_for(_close(events), timeout=_CLOSE_SECONDS)
+    except TimeoutError:
+        logger.warning("Direct answer close timed out", extra={
+            "event": "direct_answer_timeout", "phase": "close", "timeout_seconds": _CLOSE_SECONDS,
+        })
+
+
 async def start_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
     ui_locale: str | None = None, has_files: bool = False,
+    sources: WebSearch | None = None, search_dropped: bool = False,
 ) -> DirectAnswer | Delegated:
     """Read the bounded provider response and return a checked `DirectAnswer`, or
     `Delegated` to hand the turn to the agent, saying why. Never raises,
     except the caller's cancel, which closes the model call first.
 
-    Web search stays available either way; `needs_search` (Jev's expectation)
-    only sets how long the answer may take to start."""
+    Without `sources`, web search stays available either way; `needs_search`
+    (Jev's expectation) sets how long the answer may take to start, and what a
+    gateway that drops the search does: delegate when one was expected, else
+    ask again without it (`search_dropped`). With `sources` the answer is
+    grounded: they are in its prompt, its native web tools are off, it starts
+    as fast as a no-search answer must."""
     from anton.core.llm.provider import StreamComplete, StreamReasoningDelta, StreamTextDelta, StreamToolUseStart
 
     messages = _text_history(history, max_messages=ANSWER_HISTORY_MESSAGES, max_chars=ANSWER_MESSAGE_CHARS)
@@ -235,11 +287,18 @@ async def start_answer(
         # The deployment's switches (`providers.web_tool_kwargs_for`), as the
         # agent's turns honor them.
         web_tools &= binding.web_tools
+    if search_dropped:
+        web_tools.discard("web_search")
+    if sources is not None:
+        # The results are in the prompt: no search round on the gateway.
+        web_tools = set()
+        needs_search = False
     try:
         events = provider.stream(
             model=binding.model,
             system=system_prompt(
                 model=binding.model, web_search="web_search" in web_tools, ui_locale=ui_locale,
+                sources=prompt_sources(sources) if sources is not None else None,
             ),
             messages=messages,
             tools=[_DELEGATE_TOOL],
@@ -253,19 +312,35 @@ async def start_answer(
     loop = asyncio.get_running_loop()
     timeout_seconds = first_event_seconds(needs_search=needs_search)
     started = loop.time()
-    deadline = started + timeout_seconds
+    first_wait = timeout_seconds
+    deadline = started + first_wait
     total_deadline = started + _TOTAL_SECONDS
     parts: list[str] = []
     size = 0
+    served_model: str | None = None
     try:
         while True:
             now = loop.time()
-            budget = min(total_deadline - now, _IDLE_SECONDS if parts else deadline - now)
+            phase = "idle" if parts else "first_event"
+            timeout_seconds = _IDLE_SECONDS if parts else first_wait
+            budget = _IDLE_SECONDS if parts else deadline - now
+            if total_deadline - now <= budget:
+                phase, timeout_seconds, budget = "total", _TOTAL_SECONDS, total_deadline - now
             if budget <= 0:
                 raise TimeoutError
             event = await asyncio.wait_for(anext(events, _END), budget)
             if event is _END:
                 return _delegating("cut_off" if parts else "empty")
+            if _search_dropped(event) and not search_dropped:
+                # The prompt promises a search that will not run.
+                if needs_search:
+                    return _delegating("search_dropped")
+                await _close_answer(events)
+                events = None
+                return await start_answer(
+                    binding, history=history, needs_search=needs_search,
+                    ui_locale=ui_locale, has_files=has_files, sources=sources, search_dropped=True,
+                )
             if isinstance(event, StreamToolUseStart):
                 return _delegating("tool_call")
             if isinstance(event, StreamComplete):
@@ -277,11 +352,13 @@ async def start_answer(
                     return _delegating("tool_call")
                 if response.stop_reason in {"max_tokens", "length"}:
                     return _delegating("cut_off")
+                served_model = _served_model(response)
                 break
             if isinstance(event, StreamReasoningDelta) and not parts:
                 # Thinking before the reply: the model is working, so the
                 # first text gets the longer wait.
-                deadline = max(deadline, started + _FIRST_EVENT_SECONDS)
+                first_wait = max(first_wait, _FIRST_EVENT_SECONDS)
+                deadline = started + first_wait
                 continue
             if isinstance(event, StreamTextDelta) and event.text:
                 size += len(event.text)
@@ -294,7 +371,9 @@ async def start_answer(
             extra={
                 "event": "direct_answer_timeout",
                 "timeout_seconds": timeout_seconds,
+                "phase": phase,
                 "needs_search": needs_search,
+                "grounded": sources is not None,
             },
         )
         return _delegating("timeout")
@@ -302,7 +381,8 @@ async def start_answer(
         logger.warning("[direct] answer failed before release; delegating", exc_info=True)
         return _delegating("failed")
     finally:
-        await _close(events)
+        if events is not None:
+            await _close_answer(events)
     text = "".join(parts)
     if not text.strip():
         return _delegating("empty")
@@ -311,7 +391,7 @@ async def start_answer(
         return _delegating(rejection.reason)
     if has_files and _MISSING_INFORMATION.search(text):
         return _delegating("files_present")
-    return DirectAnswer(tuple(parts))
+    return DirectAnswer(tuple(parts), served_model=served_model)
 
 
 def _delegating(why: str) -> Delegated:
@@ -321,9 +401,12 @@ def _delegating(why: str) -> Delegated:
 
 async def complete_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True, has_files: bool = False,
-) -> str | Delegated:
+    sources: WebSearch | None = None,
+) -> CompletedAnswer | Delegated:
     """Return the same checked answer for a turn delivered in one response."""
-    answer = await start_answer(binding, history=history, needs_search=needs_search, has_files=has_files)
+    answer = await start_answer(
+        binding, history=history, needs_search=needs_search, has_files=has_files, sources=sources,
+    )
     if isinstance(answer, Delegated):
         return answer
-    return "".join(answer.chunks).strip()
+    return CompletedAnswer(text="".join(answer.chunks).strip(), served_model=answer.served_model)

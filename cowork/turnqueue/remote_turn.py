@@ -14,6 +14,7 @@ from cowork.handlers.responses import (
     ResponsesHandler,
     _RemoteArtifactsDir,
     _RemoteTurnInputs,
+    StagedWorkspace,
     remote_turn_skills,
     save_turn_compaction,
     save_turn_memory,
@@ -67,6 +68,7 @@ async def remote_turn_events(
     turn_id: int = 0,
     correlation_id: str | None = None,
     memory_off: bool = False,
+    staged_workspace: StagedWorkspace | None = None,
 ):
     """Yields the same stream format_responses_stream renders for local turns.
     Mutates turn_rows in place; raises RemoteTurnFailed on a worker failure.
@@ -113,6 +115,8 @@ async def remote_turn_events(
     # a web turn; the seed history below is scrubbed against them.
     await register_vault_secrets(scope)
     inputs = await run_db(partial(_read_channel_turn_inputs, conv_id=conv_id), scope=scope)
+    if staged_workspace is not None:
+        staged_workspace.check(conv_id, inputs.workspace)
     # A channel turn has no member behind it: the fail-closed set, the skills
     # shared with everyone, and never a fallback to a mounted skills tree
     # (remote_turn_skills). It seeds the built-in skills and reads each
@@ -289,6 +293,11 @@ async def remote_turn_events(
             only_touched=pod_touched is not None,
         ):
             yield ArtifactCreated(card)
+        from cowork.services.artifact_rename import sync_turn_link_titles
+
+        await sync_turn_link_titles(
+            artifacts.base, scope, project_id=artifacts.project_id, tracked=pod_touched,
+        )
         # Last, once the cards are out: the rows only spare the next turn end
         # a folder check, so a full pool delays nothing the person waits for.
         await forget_checked_repairs(

@@ -33,7 +33,7 @@ class _StubHarness:
         self.calls.append(kwargs)
         return None
 
-    async def formatter(self, stream, model, event_sink):
+    async def formatter(self, stream, model, event_sink, **_kwargs):
         event_sink(
             "response.output_text.delta",
             {"type": "response.output_text.delta", "delta": "ok"},
@@ -333,17 +333,18 @@ def test_a_desktop_comparison_keeps_one_manifest_and_the_history_list_does_not_l
         session.close()
 
 
-def test_copy_skips_member_workspaces_only_on_a_hosted_deployment(tmp_path):
+@pytest.mark.parametrize("folder", ["conversations", "Conversations"])
+def test_copy_skips_member_workspaces_only_on_a_hosted_deployment(tmp_path, folder):
     from cowork.services.comparisons import copy_project_files
 
     src = tmp_path / "src"
-    (src / "conversations" / "someone-else").mkdir(parents=True)
-    (src / "conversations" / "someone-else" / "private.txt").write_text("private")
+    (src / folder / "someone-else").mkdir(parents=True)
+    (src / folder / "someone-else" / "private.txt").write_text("private")
     for org_mode, expected in ((True, False), (False, True)):
         dest = tmp_path / f"dest-{org_mode}"
         dest.mkdir()
         copy_project_files(src, dest, org_mode=org_mode)
-        assert (dest / "conversations" / "someone-else" / "private.txt").exists() is expected
+        assert (dest / folder / "someone-else" / "private.txt").exists() is expected
 
 
 def test_copy_does_not_descend_through_a_linked_directory(tmp_path):
@@ -2127,12 +2128,14 @@ def test_one_persons_comparisons_are_not_anothers(
     """A comparison is one person's task, its title their first prompt: the
     person who made it lists, reads, judges and deletes it, and nobody else
     sees or changes it, even where the sandbox projects are shared."""
-    from sqlalchemy import delete
+    from sqlalchemy import delete, or_
+    from sqlmodel import select
 
     from cowork.common.settings.app_settings import get_app_settings
     from cowork.models.comparison import Comparison, ComparisonVerdict
     from cowork.server import create_app
     from tests._live_apps import A, B, BEARER_TOKEN, PARTITION_A, PARTITION_B
+    from tests.support.db_rows import delete_conversations, delete_projects
 
     monkeypatch.setenv("COWORK_SHARED_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("COWORK_HOME", str(tmp_path / "home"))
@@ -2169,10 +2172,16 @@ def test_one_persons_comparisons_are_not_anothers(
     finally:
         partitions = [PARTITION_A, PARTITION_B]
         with get_open_session() as db:
-            for model in (ComparisonVerdict, ComparisonSide, Comparison, Conversation, Project):
+            for model in (ComparisonVerdict, ComparisonSide, Comparison):
                 db.exec(delete(model).where(model.org_id.in_(partitions)))
+            delete_conversations(
+                db, conversation_ids=db.exec(select(Conversation.id).where(Conversation.org_id.in_(partitions))).all()
+            )
             # Shared sandbox projects carry no partition.
-            db.exec(delete(Project).where(Project.name.startswith(COMPARISON_SANDBOX_PREFIX)))
+            doomed = select(Project.id).where(
+                or_(Project.org_id.in_(partitions), Project.name.startswith(COMPARISON_SANDBOX_PREFIX))
+            )
+            delete_projects(db, project_ids=db.exec(doomed).all())
             db.commit()
         get_app_settings.cache_clear()
 

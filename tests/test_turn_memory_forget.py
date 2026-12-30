@@ -207,6 +207,42 @@ def test_a_lesson_is_removed(org_engine):
     assert "the sales table is in EUR" in lessons
 
 
+@pytest.mark.parametrize("failure", ["read", "decode", "changed"])
+def test_forget_requires_the_same_readable_profile_under_the_writer_lock(org_engine, monkeypatch, failure):
+    scope = _scope(ALICE)
+    apply_turn_memory(scope, None, [
+        {"text": "Name: Zoran", "kind": "profile", "scope": "global"},
+        {"text": "Role: analyst", "kind": "profile", "scope": "global"},
+    ])
+    store = memory_mod.GlobalMemoryStore(scope=scope)
+    path = store.root / "profile.md"
+    before = path.read_bytes()
+    read = type(store).read_checked
+    calls = 0
+
+    def fail_second(self, slot):
+        nonlocal calls
+        if slot == memory_mod.MemorySlot.PROFILE:
+            calls += 1
+            if calls == 2:
+                if failure == "read":
+                    raise OSError("store unavailable")
+                if failure == "decode":
+                    raise UnicodeDecodeError("utf-8", b"\\xff", 0, 1, "invalid")
+                return True, "concurrent change"
+        return read(self, slot)
+
+    monkeypatch.setattr(type(store), "read_checked", fail_second)
+    request = [{"text": "Name: Zoran", "scope": "global"}]
+    if failure == "changed":
+        assert apply_turn_forget(scope, None, request) == 0
+    else:
+        with pytest.raises((OSError, UnicodeDecodeError)):
+            apply_turn_forget(scope, None, request)
+    assert calls == 2
+    assert path.read_bytes() == before
+
+
 def test_a_profile_fact_is_removed(org_engine):
     alice = _scope(ALICE)
     apply_turn_memory(alice, None, [

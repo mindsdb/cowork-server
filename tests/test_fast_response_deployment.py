@@ -12,12 +12,14 @@ from cowork.deployment_identity import identity_for_turn
 from cowork.handlers import first_take, response_routing, responses
 from cowork.schemas.responses import ResponsesRequest
 from cowork.server import create_app
+from cowork.services.mindshub_teams import ZdrState
 from _self_hosted import enable_self_hosted
 
 
 PRODUCT = "Acme & Co's $workbench"
-# Pin the unbranded provider requests, including the rules for memory and open documents.
-DEFAULT_GATE_SHA256 = "9b5bf369c3c14ab10200c720bcb8a5f6723c6c16bb87971aea9dc8dd7792cb35"
+# Exact unbranded prompts the providers receive; a deliberate prompt edit updates
+# its hash here. These assertions exercise provider requests, not just the constants.
+DEFAULT_GATE_SHA256 = "37acab0635c53a47d6333e1979b39e0b40efa828f36a9f682dd4440338091b61"
 DEFAULT_TAKE_SHA256 = "423cf10dd88589f84adadb158b7851a89cfd32da4bad967c473062f07a51427a"
 
 
@@ -31,6 +33,11 @@ def isolated_identity(monkeypatch):
 
 
 def _initialize(monkeypatch, tmp_path, *, branded: bool, name: str = PRODUCT):
+    # A non-ZDR org: self-hosted gates on Jev via MindsHub, where unknown ZDR skips the gate and take.
+    async def zdr_off(**kwargs):
+        return ZdrState.OFF
+
+    monkeypatch.setattr(responses.mindshub_zdr, "zdr_state", zdr_off)
     if branded:
         pack = tmp_path / "pack.json"
         pack.write_text(json.dumps({"name": name}), encoding="utf-8")

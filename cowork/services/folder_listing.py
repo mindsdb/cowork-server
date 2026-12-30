@@ -33,7 +33,11 @@ class WalkBudget:
 
 
 def iter_folder_files(
-    base: Path, budget: WalkBudget, *, skip_hidden: bool = False, skip_directory: Callable[[Path], bool] | None = None,
+    base: Path,
+    budget: WalkBudget,
+    *,
+    skip_hidden: bool = False,
+    skip_dir: Callable[[Path], bool] | None = None,
 ) -> Iterator[Path]:
     """Candidate files under `base`, breadth-first, bounded by entries seen.
 
@@ -50,6 +54,9 @@ def iter_folder_files(
     With `skip_hidden`, entries whose name starts with a dot are neither
     yielded, descended into nor counted, so a large `.git` cannot spend the
     budget before the user's own files are reached.
+
+    A directory for which `skip_dir` returns True is not descended into, so
+    nothing beneath it is yielded or spends the budget.
 
     Sets `budget.exhausted` when it stops at `MAX_EXAMINED_ENTRIES`.
     """
@@ -72,7 +79,7 @@ def iter_folder_files(
                     if entry.is_dir():
                         continue
                 elif entry.is_dir():
-                    if skip_directory is None or not skip_directory(entry):
+                    if skip_dir is None or not skip_dir(entry):
                         queue.append(entry)
                     continue
             except OSError:

@@ -22,10 +22,9 @@ class ProjectRepository(BaseSQLModel, table=True):
         sa.UniqueConstraint("project_id", "location_key", name="uq_project_repositories_location"),
     )
 
-    # The project delete is an ORM delete, and the desktop's SQLite runs with
-    # foreign keys off, so Project.repositories' cascade is what removes these
-    # rows there. ON DELETE CASCADE covers a delete that bypasses the ORM on
-    # Postgres.
+    # The project delete is an ORM delete, so Project.repositories' cascade
+    # removes these rows in its flush. ON DELETE CASCADE covers a delete that
+    # bypasses the ORM.
     project_id: UUID = Field(
         sa_column=sa.Column(
             sa.Uuid(),

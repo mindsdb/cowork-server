@@ -79,6 +79,13 @@ class TestSpec:
             mcp.auth_url, mcp.token_url, mcp.redirect_host, mcp.redirect_port, mcp.service_id
         )
 
+    def test_desktop_sign_in_goes_through_the_https_relay(self):
+        # A distributed Slack app accepts only HTTPS redirect URLs.
+        methods = {m.id: m for m in ConnectorSpecRegistry().get_connector("slack").form.methods}
+        for method in ("browser_oauth_builtin", "mcp"):
+            oauth = methods[method].oauth
+            assert (oauth.redirect_relay_path, oauth.redirect_port) == ("/v1/oauth/slack/desktop-callback", 47297)
+
     def test_it_comes_first_for_clients_that_take_the_first_sign_in(self):
         methods = ConnectorSpecRegistry().get_connector("slack").form.methods
         assert [m.id for m in methods if m.id in ("browser_oauth_builtin", "mcp")][0] == "browser_oauth_builtin"
