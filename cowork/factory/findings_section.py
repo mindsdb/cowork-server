@@ -240,23 +240,32 @@ def read_needs_your_word(markdown: str, *, shared: bool = False) -> list[NeedsYo
     return items
 
 
+def _holds(text: str, part: str) -> bool:
+    """Whether the lines of ``part``, less the blank ones it starts with, stand in ``text`` one after another."""
+    block = _LEADING_BLANK_LINES.sub("", part)
+    return not block or f"\n{block}\n" in f"\n{text}\n"
+
+
 def merged_questions(texts: Sequence[str]) -> str:
     """What several ``## Needs your word`` sections hold, as one section's text, with their entries in order. An entry
-    an earlier section has stays once, with the lines that only a later copy has under it, such as its answer."""
+    an earlier section has stays once. The lines a later copy has under it, such as its answer or a code block, go below
+    the earlier copy's as one block, unless one copy's lines hold the other's whole."""
     if len(texts) == 1:
         return texts[0]
-    entries: list[list[str]] = []
+    # Each entry's text by its first line.
+    entries: dict[str, str] = {}
     for text in texts:
         lines = page_lines(_appended_text(markdown=text).rstrip())
         starts = [index for index, line in _visible_lines(lines=lines) if _LIST_ENTRY.match(line)]
         for start, end in zip([0, *starts], [*starts, len(lines)]):
-            entry = page_lines("\n".join(lines[start:end]).rstrip())
-            earlier = next((held for held in entries if held[0].strip() == entry[0].strip()), None)
-            if earlier is not None:
-                earlier.extend(line for line in entry if line not in earlier)
-            elif any(entry):
-                entries.append(entry)
-    return "\n\n".join("\n".join(entry) for entry in entries)
+            entry = "\n".join(lines[start:end]).rstrip()
+            first, _, below = entry.partition("\n")
+            earlier = entries.get(first.strip())
+            if earlier is None or _holds(below, earlier.partition("\n")[2]):
+                entries[first.strip()] = entry
+            elif not _holds(earlier, below):
+                entries[first.strip()] = f"{earlier}\n\n{_LEADING_BLANK_LINES.sub('', below)}"
+    return "\n\n".join(entry for entry in entries.values() if entry)
 
 
 def answer_line(text: str) -> str:

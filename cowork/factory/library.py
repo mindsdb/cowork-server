@@ -2374,10 +2374,34 @@ def _added_below(*, kept: str, sent: str) -> str | None:
     return sent[len(kept):] if sent.startswith(kept + "\n") else None
 
 
+def _require_questions_read(*, page: str, head: str, sent: Sequence[str]) -> None:
+    """Refuse a save that turns the Findings page ``head`` into ``page`` unless Cowork reads there every question and
+    every answer that it read in ``head`` and that it reads in ``sent``, the save's ``## Needs your word`` sections. A
+    question that ``head`` holds and Cowork didn't read there, such as one in a second section, may stay unread."""
+    def read(markdown: str) -> dict[tuple[str, str], bool]:
+        return {(item.key, item.text): item.answered for item in read_needs_your_word(markdown, shared=True)}
+
+    kept = read(page)
+    before = read(head)
+    unread = {
+        question for name, text in sections(markdown=head) if name == SECTION_HEADING
+        for question in read(f"{SECTION_HEADING}\n\n{section_body(text)}") if question not in before
+    }
+    for asked in (before, *(read(f"{SECTION_HEADING}\n\n{text}") for text in sent)):
+        for question, answered in asked.items():
+            still_read = question in kept and (kept[question] or not answered)
+            if not still_read and question not in unread:
+                key, text = question
+                raise LibraryError("invalid_argument", action=(
+                    f'With this save, Cowork couldn\'t read "- [{key}] {text}" or its answer under {SECTION_HEADING}.'
+                    " Give each question a key of its own, and close every code block above it."
+                ))
+
+
 def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Sequence[str], same_writer: bool) -> str:
     """The Findings page ``head`` with the changes an agent's save of ``markdown`` may make: to the section of its own
     ``stage``, one of the work item's ``stages``, and to the user's questions, which stay in one section
-    (``merged_questions``).
+    (``merged_questions``). A save that would leave one of them unread is refused (``_require_questions_read``).
 
     The page is built from ``head``, so its title, its order and every section the save leaves out stay. A save that
     changes the section of another stage or of a session, the earlier description or the text above the first section
@@ -2477,11 +2501,12 @@ def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Se
             raise LibraryError("invalid_argument", action="Read the full findings page and edit only your contribution.")
     if report:
         own_text = f"{_appended_text(markdown=own_text)}\n\n{report}" if own_text else report
-    if not own_text or own_text == current:
-        return body
-    written = dated_decisions(own_text)
-    recorded = [entry for entry in dated_decisions(current) if entry not in written]
-    return with_section(body, title=stage, text=with_decisions(own_text, entries=recorded), stages=stages)
+    if own_text and own_text != current:
+        written = dated_decisions(own_text)
+        recorded = [entry for entry in dated_decisions(current) if entry not in written]
+        body = with_section(body, title=stage, text=with_decisions(own_text, entries=recorded), stages=stages)
+    _require_questions_read(page=body, head=head, sent=questions)
+    return body
 
 
 def _changed_section(*, name: str, original: str, proposed: str, stage: str) -> str:

@@ -7,6 +7,7 @@ import pytest
 from sqlmodel import select
 
 from cowork.factory import library
+from cowork.factory.findings_section import read_needs_your_word
 from cowork.factory.findings_document import findings_page_id
 from cowork.factory.library_contracts import PageActor
 from cowork.factory.models import FactoryFindingsHandoff, FactoryWorkItemRow, LibraryPageRow, PageVersionRow
@@ -638,6 +639,46 @@ def test_two_needs_your_word_sections_cannot_drop_an_entry_or_an_answer(shared_b
         save("# T\n\n" + "\n\n".join(f"## Needs your word\n\n{part}" for part in sent), before.version)
     assert refused.value.details == {"action": "Keep the existing entries under ## Needs your word."}
     assert read() == before
+
+
+def test_a_repeated_question_with_a_code_block_costs_no_question_below_it(shared_build):
+    _, read, edit, save = shared_build
+    edit("# T\n\n## Needs your word\n\n- [q1] Which database?\n- [q2] Which port?\n\n## Change log\n")
+    save(f"{read().body_markdown}\n## Needs your word\n\n- [q1] Which database?\n\n  ```\n  port: 80\n  ```\n\n- [q3] Which host?\n",
+         read().version)
+    assert [item.key for item in read_needs_your_word(read().body_markdown)] == ["q1", "q2", "q3"]
+
+
+def test_a_new_question_under_a_key_the_page_has_is_refused_with_the_key(shared_build):
+    """Cowork reads a key's first question alone, so the second one would never reach the user."""
+    _, read, edit, save = shared_build
+    edit("# T\n\n## Needs your word\n\n- [q1] Which database?\n\n## Change log\n")
+    before = read()
+    with pytest.raises(library.LibraryError, match="invalid_argument") as refused:
+        save(f"{before.body_markdown}\n## Needs your word\n\n- [q1] Which host?\n", before.version)
+    assert refused.value.details == {"action": (
+        'With this save, Cowork couldn\'t read "- [q1] Which host?" or its answer under ## Needs your word. Give each'
+        " question a key of its own, and close every code block above it.")}
+    assert read() == before
+
+
+@pytest.mark.parametrize("sent", [[], [ANSWERED]], ids=["the page's", "the save's"])
+def test_a_page_that_would_hide_an_answer_is_refused(sent):
+    asked = "## Needs your word\n\n{}\n"
+    hidden = asked.format(ANSWERED.replace("\n", "\n  ```\n", 1))
+    head = asked.format(ANSWERED if not sent else ANSWERED.splitlines()[0])
+    library._require_questions_read(page=asked.format(ANSWERED), head=head, sent=sent)
+    with pytest.raises(library.LibraryError, match="invalid_argument"):
+        library._require_questions_read(page=hidden, head=head, sent=sent)
+
+
+def test_a_page_whose_second_section_repeats_a_key_still_takes_saves(shared_build):
+    """The user wrote it so, and Cowork reads the key's first question alone, before the save as after it."""
+    _, read, edit, save = shared_build
+    edit("# T\n\n## Needs your word\n\n- [q1] Which database?\n\n## Needs your word\n\n- [q1] Which host?\n\n## Change log\n")
+    save(f"{read().body_markdown}\n## Build\n\nPassed.\n", read().version)
+    text = read().body_markdown
+    assert "- [q1] Which database?\n\n- [q1] Which host?" in text and "## Build\n\nPassed." in text
 
 
 def test_a_section_the_user_added_can_be_answered_in_place(shared_build):

@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from cowork.factory.findings_section import answer_line, page_lines, read_needs_your_word, with_answer
+from cowork.factory.findings_section import (
+    answer_line, merged_questions, page_lines, read_needs_your_word, with_answer,
+)
 
 PAGES_DIR = Path(__file__).parent / "fixtures" / "findings_pages"
 HEADER = re.compile(r"<!-- findings-fixture open: (?P<open>[^·]*?) · closed: (?P<closed>.*?) -->")
@@ -106,6 +108,31 @@ def test_a_fence_closes_only_with_its_own_character_at_least_as_long():
 
 def test_a_fence_that_never_closes_hides_everything_below_it():
     assert keys(section("- [q1] Before?", "~~~", "- [q2] After?", "  **Answer (user):** Hidden.")) == (["q1"], [])
+
+
+def test_a_repeated_question_takes_the_later_copys_text_as_one_block():
+    code = "  ```yaml\n  port: 80\n  ```"
+    merged = merged_questions(["- [q1] Which database?\n\n- [q2] Which port?", f"- [q1] Which database?\n\n{code}\n\n- [q3] Which host?"])
+    assert merged == f"- [q1] Which database?\n\n{code}\n\n- [q2] Which port?\n\n- [q3] Which host?"
+    assert keys(f"## Needs your word\n\n{merged}") == (["q1", "q2", "q3"], [])
+
+
+@pytest.mark.parametrize(("earlier", "later", "under"), [
+    ("  One.\n\n  Two.", "  Three.\n\n  Two.", "  One.\n\n  Two.\n\n  Three.\n\n  Two."),
+    ("  One.\n\n  Two.", "  One.\n\n  Two.", "  One.\n\n  Two."), ("  One.\n\n  Two.", "  Two.", "  One.\n\n  Two."),
+    ("  One.", "\n  One.", "\n  One."), ("  One.\n\n  Two.", "\n  Two.", "  One.\n\n  Two."),
+    ("  One.", "  One.\n  **Answer (user):** Yes.", "  One.\n  **Answer (user):** Yes."),
+    ("  One.", "  **Answer (user):** Yes.", "  One.\n\n  **Answer (user):** Yes."),
+    ("  **Answer (user):** Yes.", "", "  **Answer (user):** Yes."), ("", "  **Answer (user):** Yes.", "  **Answer (user):** Yes."),
+    ("  Port 8.", "  Port 80.", "  Port 8.\n\n  Port 80."),
+    ("  ```\n  a\n  ```", "  ```\n  b\n  ```", "  ```\n  a\n  ```\n\n  ```\n  b\n  ```"),
+], ids=["paragraphs", "the same", "a part of it", "below a blank line", "a part below a blank line", "with the answer",
+        "the answer alone", "an answer that a copy lacks", "a copy with the answer", "a line that begins another",
+        "two code blocks"])
+def test_a_repeated_questions_text_is_kept_once_and_whole(earlier, later, under):
+    question = "- [q1] Which database?"
+    copies = ["\n".join(part for part in (question, text) if part) for text in (earlier, later)]
+    assert merged_questions(copies) == f"{question}\n{under}"
 
 
 def test_crlf_pages_read_and_keep_their_line_endings():
