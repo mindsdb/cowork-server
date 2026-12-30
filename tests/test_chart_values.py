@@ -686,3 +686,21 @@ def test_the_ingress_body_limit_is_the_servers_largest_body_cap():
         match = re.fullmatch(r"(\d+)m", size)
         assert match, (path.name, size)
         assert int(match.group(1)) * 1024 * 1024 == largest, path.name
+
+
+SPECULATIVE_SEARCH_FLAG = "COWORK_TURN_SPECULATIVE_SEARCH_ENABLED"
+
+
+def test_speculative_search_is_off_in_the_code_and_on_only_in_dev_and_pr_environments(base, monkeypatch):
+    """ENG-6076: a search started beside Jev sends every short message to the
+    search provider, so staging and prod keep it off until its owner signs
+    off; dev and PR environments (the base alone) measure it."""
+    monkeypatch.delenv(SPECULATIVE_SEARCH_FLAG, raising=False)
+    assert TurnQueueSettings().speculative_search_enabled is False
+    assert _deployment(BASE)["speculativeSearchEnabled"] == "true"
+    assert _entry(base, SPECULATIVE_SEARCH_FLAG).value == "{{ $.Values.speculativeSearchEnabled }}"
+    for env_values in ENVIRONMENTS:
+        environment = env_values.stem.removeprefix("values-")
+        expected = "false" if environment in {"staging", "prod"} else None
+        assert _deployment(env_values).get("speculativeSearchEnabled") == expected, environment
+        assert not [e for e in _env(env_values) if e.name == SPECULATIVE_SEARCH_FLAG]

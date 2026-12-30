@@ -146,7 +146,7 @@ def test_an_invalid_stored_theme_is_dropped_and_the_doc_still_opens(caplog):
 
 def test_a_theme_survives_load_write_load(tmp_path):
     folder = create_doc(tmp_path, title="Plan", markdown="Lead.", by="user").folder
-    mutate_doc(folder, lambda doc: ({**doc, "theme": DARK}, None), by="user")
+    mutate_doc(folder, lambda doc, trail: ({**doc, "theme": DARK}, None), by="user")
     assert load_doc(folder)["theme"] == DARK
     lead = load_doc(folder)["tabs"][0]["blocks"][0]
     apply(folder, [{"op": "update", "id": lead["id"], "set": {"text": "Edited."}}], by="user")
