@@ -356,9 +356,23 @@ def _draft_stream(
         media_type=media_type,
         status_code=status_code,
         headers={**_DRAFT_RESPONSE_HEADERS, **(extra_headers or {})},
-        # The file's own first bytes, whatever the range: pread moves no offset.
-        head=partial(os.pread, fd, MEDIA_HEAD_BYTES, 0),
+        head=partial(_read_head, fd, MEDIA_HEAD_BYTES),
     )
+
+
+def _read_head(fd: int, size: int) -> bytes:
+    """The file's own first *size* bytes, whatever range is served, leaving the
+    descriptor's offset where it was. ``os.pread`` where there is one (not on
+    Windows); else a seek there and back, which runs before the body's first
+    read (PinnedStreamingResponse)."""
+    if hasattr(os, "pread"):
+        return os.pread(fd, size, 0)
+    at = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        return os.read(fd, size)
+    finally:
+        os.lseek(fd, at, os.SEEK_SET)
 
 
 def _read_from(fd: int, offset: int, size: int):

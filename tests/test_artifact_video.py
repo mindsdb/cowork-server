@@ -750,3 +750,21 @@ def test_a_draft_named_mp4_that_isnt_one_is_checked_as_before(app_client, served
 def test_a_track_is_read_as_the_client_reads_it(track, expected):
     sidecar = artifact_video.parse_sidecar(json.dumps({**SIDECAR, "audio": {"music": track}}).encode())
     assert sidecar.audio.music == expected
+
+
+@pytest.mark.parametrize("has_pread", [True, False])
+def test_the_head_is_read_without_moving_the_offset(tmp_path, monkeypatch, has_pread):
+    """Windows has no os.pread: the head is read by a seek there and back."""
+    import os
+
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(VIDEO)
+    if not has_pread:
+        monkeypatch.delattr(os, "pread", raising=False)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.lseek(fd, 100, os.SEEK_SET)
+        assert workspace_ep._read_head(fd, 12) == VIDEO[:12]
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 100
+    finally:
+        os.close(fd)
