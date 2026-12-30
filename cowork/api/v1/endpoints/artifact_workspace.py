@@ -37,6 +37,7 @@ from cowork.api.v1.artifact_scope import (
     ResolvedArtifact,
     review_artifact_and_read,
     review_artifact_for_request,
+    shared_with_caller,
 )
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.app_settings import default_draft_env_label, get_app_settings
@@ -1242,14 +1243,19 @@ async def artifact_review_entry(
         artifact_id,
         read=lambda found: _current_revision(found.folder, found.metadata, artifact_id),
     )
+    capabilities = await run_db(
+        lambda unit: artifact_capabilities(
+            unit, artifact.source, artifact.folder.name, display=artifact.metadata.display
+        ),
+        scope=scope,
+    )
+    if scope.org_mode and not capabilities["canEdit"]:
+        # MindsHub takes a comment only from people the artifact's rule names.
+        shared = await shared_with_caller(scope, artifact, artifact_id=artifact_id)
+        capabilities = {**capabilities, "canComment": shared}
     capabilities = await _current_capabilities(
         scope,
-        await run_db(
-            lambda unit: artifact_capabilities(
-                unit, artifact.source, artifact.folder.name, display=artifact.metadata.display
-            ),
-            scope=scope,
-        ),
+        capabilities,
         source_path=(current_revision or {}).get("path"),
         org_bearer=caller_bearer(request),
     )
@@ -2313,10 +2319,10 @@ async def enable_artifact_comments(
 ) -> CommentsAccessResponse:
     """Turn on draft comments for the artifact's owner.
 
-    Owner-only. In org mode this provisions same-org draft review without
-    broadening source-edit access: it mints an auth rule and reopens a private
-    conversation workspace to the organization, which is the owner's call to
-    make. A reviewer's client calls the `review` GET above instead.
+    Owner-only. In org mode this mints the owner's own draft comment rule and
+    marks a private conversation workspace as reviewable. Neither shares the
+    artifact: a co-member still needs its own sharing to include them. A
+    reviewer's client calls the `review` GET above instead.
 
     Local tenancy provisions nothing. Its comment routes keep the threads in the
     artifact's own folder (`LocalArtifactComments`), which finds the artifact
@@ -2335,8 +2341,7 @@ async def enable_artifact_comments(
     source, folder, metadata, capabilities = await _owner_workspace(
         scope, project_ref, artifact_id
     )
-    # In org mode this opens the draft to the organization, and nothing leaves
-    # a model comparison until the user continues with a side.
+    # Nothing leaves a model comparison until the user continues with a side.
     if path_in_comparison_sandbox(folder):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import httpx
 from pydantic import BaseModel, Field
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from _project_sharing import share_with_org
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -124,6 +125,13 @@ class AuthIssuer:
         role = self.rules.get(body["artifact_id"], {}).get("principal_roles", {}).get(f"user:{body['viewer_sub']}")
         return httpx.Response(200, json={"allowed": role is not None, "role": role})
 
+    def _check_batch(self, body):
+        """The artifacts whose rule names the person."""
+        return httpx.Response(200, json={"allowed": [
+            key for key in body["artifact_ids"]
+            if body["viewer_sub"] in self.rules.get(key, {}).get("allowed_user_ids", [])
+        ]})
+
     def handle(self, request):
         body = json.loads(request.content)
         path = request.url.path
@@ -133,6 +141,8 @@ class AuthIssuer:
             return httpx.Response(503)
         if path.endswith("/check/"):
             return self._check(body)
+        if path.endswith("/check-batch/"):
+            return self._check_batch(body)
         owner = (body["owner_keycloak_id"], body["organization_id"])
         if path.endswith("/allocate/"):
             assert set(body) == {
@@ -831,7 +841,7 @@ def test_publish_artifact_requires_project_id_in_org_mode(scope, project_root_ar
         )
 
 
-pytestmark = pytest.mark.usefixtures("granted_product_permissions")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "granted_product_permissions")
 
 
 def test_org_publish_reports_the_lambda_echo_when_it_differs(

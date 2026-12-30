@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from sqlmodel import Session
 from starlette.testclient import TestClient
@@ -44,7 +45,7 @@ from test_artifacts_api_tenancy import session  # noqa: F401  (fixture)
 
 # Every project row a test makes goes with the test, so its artifact's
 # location row cannot answer another module's lookup of the same id.
-pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "cleanup_tmp_projects")
 
 IDENTITY = {"X-User-Id": USER, "X-Organization-Id": ORG}
 DASHED_ARTIFACT = str(UUID(ARTIFACT))
