@@ -187,6 +187,7 @@ def _anton():
         sound_effects_model: str | None = None
         voiceover_model: str | None = None
         voiceover_voice: str | None = None
+        voiceover_voice_name: str | None = None
 
     return AntonWithAudio()
 
@@ -195,8 +196,9 @@ def test_anton_gets_the_audio_models_and_the_voice():
     from cowork.harnesses.anton_harness.harness import _overlay_user_settings
 
     a = _anton()
-    applied = _overlay_user_settings(a, _with_audio(voiceover_voice_id=VOICE))
-    assert {"music_model", "sound_effects_model", "voiceover_model", "voiceover_voice"} <= set(applied)
+    applied = _overlay_user_settings(a, _with_audio(voiceover_voice_id=VOICE, voiceover_voice_name="Ava"))
+    assert {"music_model", "sound_effects_model", "voiceover_model", "voiceover_voice", "voiceover_voice_name"} <= set(applied)
+    assert a.voiceover_voice_name == "Ava"
     assert (a.music_model, a.sound_effects_model, a.voiceover_model, a.voiceover_voice) == (TUNE, BANG, SAY, VOICE)
 
 
@@ -252,7 +254,7 @@ def inference(monkeypatch):
     fake = _Inference()
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: fake.handler(request)))
     monkeypatch.setattr(audio, "get_proxy_client", lambda: client)
-    monkeypatch.setattr(audio, "_upstream", lambda request: ("https://hub.example/v1", "mdb_person"))
+    monkeypatch.setattr("cowork.api.v1.inference_upstream.upstream", lambda request: ("https://hub.example/v1", "mdb_person"))
     monkeypatch.setattr(ag, "_voices", {})
     monkeypatch.setattr(ag, "_samples", {})
     monkeypatch.setattr(ag, "_local_previews", None)
@@ -261,11 +263,10 @@ def inference(monkeypatch):
 
 @pytest.fixture
 def audio_settings(monkeypatch):
-    from cowork.api.v1.endpoints import audio
     from cowork.services import mindshub_zdr
 
     holder = SimpleNamespace(settings=_with_audio(voiceover_voice_id=VOICE, voiceover_voice_name="Ava"), zdr=ZdrState.OFF)
-    monkeypatch.setattr(audio, "_settings", awaitable(lambda scope: holder.settings))
+    monkeypatch.setattr("cowork.api.v1.inference_upstream.load_settings", awaitable(lambda scope: holder.settings))
     monkeypatch.setattr(mindshub_zdr, "zdr_state_for", awaitable(lambda **_k: holder.zdr))
     return holder
 

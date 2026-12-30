@@ -37,7 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from cowork.api.v1.endpoints.videos import _headers, _settings, _unreachable, _upstream, _upstream_error
+from cowork.api.v1 import inference_upstream
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.http_client import get_proxy_client
 from cowork.common.settings.app_settings import VOICEOVER_ROLE
@@ -67,7 +67,7 @@ def _refused(exc: ag.AudioRequestRefused) -> HTTPException:
 
 async def _usable(request: Request, scope: TenantScope):
     """The caller's settings when audio can be generated now, else a 403 saying why."""
-    settings = await _settings(scope)
+    settings = await inference_upstream.load_settings(scope)
     reason = await ag.audio_reason(settings, scope=scope, org_bearer=caller_bearer(request))
     if reason is not None:
         raise HTTPException(
@@ -113,16 +113,16 @@ def _media_type(response: httpx.Response) -> str:
 
 
 async def _voice_list(request: Request) -> tuple[list[dict], dict[str, str]]:
-    base, credential = _upstream(request)
+    base, credential = inference_upstream.upstream(request)
     cached = ag.cached_voices(base)
     if cached is not None:
         return cached
     try:
-        response = await get_proxy_client().get(f"{base}/audio/voices", headers=_headers(credential), timeout=30.0)
+        response = await get_proxy_client().get(f"{base}/audio/voices", headers=inference_upstream.headers(credential), timeout=30.0)
     except httpx.RequestError as exc:
-        raise _unreachable(exc) from exc
+        raise inference_upstream.unreachable(exc) from exc
     if response.status_code >= 400:
-        raise _upstream_error(response)
+        raise inference_upstream.upstream_error(response, refused="audio_refused", refused_message="Inference refused the request.")
     try:
         payload = response.json()
     except ValueError as exc:
@@ -134,7 +134,7 @@ async def _voice_list(request: Request) -> tuple[list[dict], dict[str, str]]:
 
 @router.get("/availability")
 async def audio_availability(request: Request, scope: TenantScope = Depends(get_tenant_scope)):
-    settings = await _settings(scope)
+    settings = await inference_upstream.load_settings(scope)
     return await ag.audio_availability(settings, scope=scope, org_bearer=caller_bearer(request))
 
 
@@ -173,17 +173,17 @@ async def preview_voice(
             detail={"code": "rate_limited", "message": "Too many previews. Try again in a minute."},
             headers={"Retry-After": str(ag.PREVIEW_WINDOW_S)},
         )
-    base, credential = _upstream(request)
+    base, credential = inference_upstream.upstream(request)
     payload = {"model": model, "input": text, "voice": voice_id, "response_format": "mp3"}
     try:
         clip = await _fetch_clip(
-            "POST", f"{base}/audio/speech", headers={**_headers(credential), "Accept": "audio/mpeg"},
+            "POST", f"{base}/audio/speech", headers={**inference_upstream.headers(credential), "Accept": "audio/mpeg"},
             content=json.dumps(payload), timeout=60.0,
         )
     except httpx.RequestError as exc:
-        raise _unreachable(exc) from exc
+        raise inference_upstream.unreachable(exc) from exc
     if clip.status_code >= 400:
-        raise _upstream_error(clip.response)
+        raise inference_upstream.upstream_error(clip.response, refused="audio_refused", refused_message="Inference refused the request.")
     if clip.media_type not in _AUDIO_TYPES or not clip.data:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Inference sent no audio.")
     return Response(content=clip.data, media_type=clip.media_type, headers=_CLIP_HEADERS)

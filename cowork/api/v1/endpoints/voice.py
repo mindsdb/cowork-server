@@ -50,6 +50,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from cowork.api.v1 import inference_upstream
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.db.scoped import TenantScope, get_tenant_scope
@@ -209,11 +210,10 @@ def _round_headers(model: str, ms: int, route: str = voice_operator.LLM_ROUTE) -
 async def _live_voice(request: Request, scope: TenantScope):
     """The caller's settings and the ``live_voice`` model while MindsHub audio
     is available, ZDR already read as off; else None (ENG-6109)."""
-    from cowork.api.v1.endpoints.videos import _settings
     from cowork.common.settings.app_settings import LIVE_VOICE_ROLE
 
     try:
-        settings = await _settings(scope)
+        settings = await inference_upstream.load_settings(scope)
         # The music switch, MindsHub, member restrictions and ZDR-blocked
         # models, as every audio role (UserSettings.audio_model_for).
         if (model := settings.audio_model_for(LIVE_VOICE_ROLE)) is None:
@@ -228,6 +228,9 @@ async def _elevenlabs_voices(request: Request, scope: TenantScope) -> dict:
     """Status's ElevenLabs group, or nothing: a failed voice list never fails status."""
     from cowork.api.v1.endpoints.audio import _voice_list
 
+    # No relay without this server's WebSocket, so no ElevenLabs voice to pick.
+    if not websocket_available():
+        return {}
     live = await _live_voice(request, scope)
     if live is None:
         return {}
@@ -269,14 +272,17 @@ async def voice_session(
         context = voice.voice_context(tz_name=body.timezone, memory=memory, computer=computer_on)
     # Spoken by ElevenLabs only while MindsHub audio is available; else the
     # call goes on in GPT-Live's voice, as an app that sends no voice id gets.
-    live = await _live_voice(request, scope) if body.mode == "call" and body.elevenlabs_voice else None
+    # Text only needs the relay to speak it, so never without this server's
+    # WebSocket: a text-only session with no relay would be a silent call.
+    relayed = body.mode == "call" and body.elevenlabs_voice and websocket_available()
+    live = await _live_voice(request, scope) if relayed else None
     try:
         created = await voice.start_session(
             mindshub_credential(request), body.sdp, body.voice, context, body.mode, text_only=live is not None,
         )
     except voice.VoiceError as exc:
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
-    if live is not None and websocket_available():
+    if live is not None:
         settings, model = live
         remembered = settings.voiceover_voice or {}
         created["relay"] = {
@@ -309,8 +315,6 @@ async def voice_relay_ticket(
     The checks a call's relay needs are made here, with HTTP's auth: ZDR off,
     MindsHub audio available with a ``live_voice`` model, and the person's
     own inference credential, which the ticket carries sealed."""
-    from cowork.api.v1.endpoints.videos import _upstream
-
     if not websocket_available():
         raise HTTPException(status_code=404, detail="Not Found")
     if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
@@ -318,7 +322,7 @@ async def voice_relay_ticket(
     live = await _live_voice(request, scope)
     if live is None:
         raise HTTPException(status_code=403, detail={"code": "relay_unavailable", "message": voice_relay.UNAVAILABLE})
-    base, credential = _upstream(request)
+    base, credential = inference_upstream.upstream(request)
     try:
         ticket = await voice_relay.mint(
             base=base, credential=credential, voice=body.voice, model=live[1],

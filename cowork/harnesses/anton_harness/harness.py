@@ -249,6 +249,7 @@ def _overlay_user_settings(anton_settings, user, *, zdr: ZdrState = ZdrState.OFF
     if audio_models:
         values.extend((f"{role}_model", model) for role, model in audio_models.items())
         values.append(("voiceover_voice", getattr(user, "voiceover_voice_id", None) or None))
+        values.append(("voiceover_voice_name", getattr(user, "voiceover_voice_name", None) or None))
     for attr, db_val in values:
         if db_val is None:
             continue

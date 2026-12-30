@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import subprocess
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import httpx
@@ -481,6 +482,18 @@ def test_reference_limits():
     vg.check_references([vg.Reference("video", "data:", 15.0), vg.Reference("video", "data:", 15.0)])
 
 
+
+def test_the_input_total_counts_the_previous_video_as_inference_does():
+    clip = vg.Reference("video", "data:", 20.0)
+    previous = vg.Reference("video", "data:", 10.04)
+    # 30.04 s: inside inference's 0.05 s slack.
+    vg.check_references([clip], previous=previous)
+    with pytest.raises(vg.VideoRequestRefused, match="previous video included"):
+        vg.check_references([clip], previous=vg.Reference("video", "data:", 10.2))
+    with pytest.raises(vg.VideoRequestRefused):
+        vg.check_references([], previous=vg.Reference("video", "data:", 31.0))
+
+
 def test_the_create_body_names_each_role():
     refs = [vg.Reference("image", "data:image/png;base64,AA"), vg.Reference("video", "data:video/mp4;base64,BB", 5)]
     body = vg.create_body(model=REEL, prompt="a cat", profile=_minds().video_profile(), references=refs,
@@ -648,17 +661,16 @@ def inference(monkeypatch):
     # Looked up per request, so a test can swap the handler (_answering).
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: fake.handler(request)))
     monkeypatch.setattr(videos, "get_proxy_client", lambda: client)
-    monkeypatch.setattr(videos, "_upstream", lambda request: ("https://hub.example/v1", "mdb_person"))
+    monkeypatch.setattr("cowork.api.v1.inference_upstream.upstream", lambda request: ("https://hub.example/v1", "mdb_person"))
     return fake
 
 
 @pytest.fixture
 def video_settings(monkeypatch):
-    from cowork.api.v1.endpoints import videos
     from cowork.services import mindshub_zdr
 
     holder = SimpleNamespace(settings=_with_video(), zdr=ZdrState.OFF)
-    monkeypatch.setattr(videos, "_settings", awaitable(lambda scope: holder.settings))
+    monkeypatch.setattr("cowork.api.v1.inference_upstream.load_settings", awaitable(lambda scope: holder.settings))
     monkeypatch.setattr(mindshub_zdr, "zdr_state_for", awaitable(lambda **_k: holder.zdr))
     return holder
 
@@ -1111,8 +1123,8 @@ def test_the_clip_key_is_minted_once_and_reused(monkeypatch):
     from cowork.turnqueue import auth_keys
 
     mints = []
-    monkeypatch.setattr(videos, "_clip_keys", {})
-    monkeypatch.setattr(videos, "_clip_key_locks", {})
+    monkeypatch.setattr(videos, "_clip_keys", OrderedDict())
+    monkeypatch.setattr(videos, "_clip_key_locks", OrderedDict())
     monkeypatch.setattr(auth_keys, "mint_turn_key", awaitable(lambda **kw: mints.append(kw) or f"key{len(mints)}"))
 
     async def twice():
@@ -1120,6 +1132,24 @@ def test_the_clip_key_is_minted_once_and_reused(monkeypatch):
 
     assert asyncio.run(twice()) == ["key1", "key1"]
     assert len(mints) == 1 and mints[0]["ttl_seconds"] >= 600
+
+
+def test_the_clip_key_cache_keeps_the_most_recent_people_only(monkeypatch):
+    from cowork.api.v1.endpoints import videos
+    from cowork.turnqueue import auth_keys
+
+    monkeypatch.setattr(videos, "_clip_keys", OrderedDict())
+    monkeypatch.setattr(videos, "_clip_key_locks", OrderedDict())
+    monkeypatch.setattr(videos, "_MAX_CLIP_KEYS", 3)
+    monkeypatch.setattr(auth_keys, "mint_turn_key", awaitable(lambda **kw: f"key-{kw['user_id']}"))
+
+    async def play(*users):
+        for user in users:
+            await videos._clip_key(org_id=ORG_ID, user_id=user, workspace_id=None)
+
+    asyncio.run(play("a", "b", "c", "a", "d"))
+    assert [k[1] for k in videos._clip_keys] == ["c", "a", "d"]
+    assert len(videos._clip_key_locks) <= 3
 
 
 # ── The cross-repo review (M1-M7) ────────────────────────────────────

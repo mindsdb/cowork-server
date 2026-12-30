@@ -347,6 +347,8 @@ def _draft_stream(
 
     *offset* starts the read further in, for a byte range (``_video_range``).
     """
+    from cowork.api.v1.pinned_response import MEDIA_HEAD_BYTES
+
     return PinnedStreamingResponse(
         _read_from(fd, offset, size),
         resources=resources,
@@ -354,6 +356,8 @@ def _draft_stream(
         media_type=media_type,
         status_code=status_code,
         headers={**_DRAFT_RESPONSE_HEADERS, **(extra_headers or {})},
+        # The file's own first bytes, whatever the range: pread moves no offset.
+        head=partial(os.pread, fd, MEDIA_HEAD_BYTES, 0),
     )
 
 

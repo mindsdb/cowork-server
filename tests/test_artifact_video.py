@@ -27,7 +27,8 @@ from draft_host_support import make_artifact, reviewed_and_read
 
 ARTIFACT_HEX = "0123456789abcdef0123456789abcdef"
 # Bytes 0..255 repeated: any slice of it says where it came from.
-VIDEO = bytes(range(256)) * 4
+# An MP4 box header first, as a real file has: the content-safety exemption reads it.
+VIDEO = (b"\x00\x00\x00\x18ftypmp42" + bytes(range(256)) * 4)[:1024]
 SIDECAR = {
     "version": 1,
     "duration": 30.0,
@@ -568,15 +569,24 @@ def test_a_whole_video_goes_out_while_content_safety_checks_are_required(app_cli
     assert app_client.get(f"{url}/promo.video.json").status_code == 503
 
 
-@pytest.mark.parametrize("media_type,headers,allowed", [
-    ("video/mp4", {"X-Content-Type-Options": "nosniff"}, True),
-    ("video/webm", {"X-Content-Type-Options": "nosniff"}, True),
-    ("video/mp4", {}, False),
-    ("application/json", {"X-Content-Type-Options": "nosniff"}, False),
-    ("text/plain", {"X-Content-Type-Options": "nosniff"}, False),
+MP4_HEAD = b"\x00\x00\x00\x18ftypisom"
+WEBM_HEAD = b"\x1a\x45\xdf\xa3" + b"\x00" * 8
+NOSNIFF = {"X-Content-Type-Options": "nosniff"}
+
+
+@pytest.mark.parametrize("media_type,headers,head,allowed", [
+    ("video/mp4", NOSNIFF, MP4_HEAD, True),
+    ("video/webm", NOSNIFF, WEBM_HEAD, True),
+    ("video/mp4", {}, MP4_HEAD, False),
+    ("application/json", NOSNIFF, MP4_HEAD, False),
+    ("text/plain", NOSNIFF, MP4_HEAD, False),
+    # The extension alone isn't enough: a page or a script named .mp4 is checked.
+    ("video/mp4", NOSNIFF, b"<html><body>", False),
+    ("video/webm", NOSNIFF, MP4_HEAD, False),
+    ("video/mp4", NOSNIFF, None, False),
 ])
 @pytest.mark.parametrize("status_code", [200, 206])
-async def test_only_a_nosniff_video_skips_the_safety_check(monkeypatch, media_type, headers, allowed, status_code):
+async def test_only_a_nosniff_video_skips_the_safety_check(monkeypatch, media_type, headers, head, allowed, status_code):
     from contextlib import ExitStack
 
     from cowork.api.v1.pinned_response import PinnedStreamingResponse
@@ -585,6 +595,7 @@ async def test_only_a_nosniff_video_skips_the_safety_check(monkeypatch, media_ty
     response = PinnedStreamingResponse(
         iter([b"0123456789"]), resources=ExitStack(), scope=LOCAL_SCOPE,
         media_type=media_type, status_code=status_code, headers=headers,
+        head=None if head is None else (lambda: head),
     )
     sent = []
 
@@ -676,8 +687,13 @@ def served_folder(served, tmp_path):
     return folder
 
 
-@pytest.mark.parametrize("media_type", ["audio/mpeg", "audio/wav", "audio/mp4"])
-async def test_a_nosniff_sound_stem_skips_the_safety_check(monkeypatch, media_type):
+@pytest.mark.parametrize("media_type,head", [
+    ("audio/mpeg", b"ID3\x04\x00" + b"\x00" * 7),
+    ("audio/mpeg", b"\xff\xfb\x90\x64" + b"\x00" * 8),
+    ("audio/wav", b"RIFF\x24\x08\x00\x00WAVE"),
+    ("audio/mp4", b"\x00\x00\x00\x20ftypM4A "),
+])
+async def test_a_nosniff_sound_stem_skips_the_safety_check(monkeypatch, media_type, head):
     from contextlib import ExitStack
 
     from cowork.api.v1.pinned_response import PinnedStreamingResponse
@@ -686,6 +702,7 @@ async def test_a_nosniff_sound_stem_skips_the_safety_check(monkeypatch, media_ty
     response = PinnedStreamingResponse(
         iter([b"0123456789"]), resources=ExitStack(), scope=LOCAL_SCOPE,
         media_type=media_type, status_code=206, headers={"X-Content-Type-Options": "nosniff"},
+        head=lambda: head,
     )
     sent = []
 
@@ -697,3 +714,39 @@ async def test_a_nosniff_sound_stem_skips_the_safety_check(monkeypatch, media_ty
 
     await response({"type": "http", "method": "GET", "headers": []}, receive, send)
     assert sent[0]["status"] == 206
+
+
+@pytest.mark.parametrize("media_type,head", [
+    ("audio/mpeg", b"<script>x</s"), ("audio/wav", b"RIFF\x00\x00\x00\x00AVI "), ("audio/mp4", b"PK\x03\x04" + b"\x00" * 8),
+])
+def test_a_stem_that_isnt_its_container_is_not_exempt(media_type, head):
+    from cowork.api.v1.pinned_response import media_head_matches
+
+    assert media_head_matches(media_type, head) is False
+
+
+def test_a_draft_named_mp4_that_isnt_one_is_checked_as_before(app_client, served, tmp_path, monkeypatch):
+    monkeypatch.setenv("COWORK_CONTENT_SAFETY_REQUIRED", "true")
+    folder = served_folder(served, tmp_path)
+    (folder / "promo.mp4").write_bytes(b"<html><script>alert(1)</script></html>")
+    url = f"/api/v1/artifacts/drafts/local/{ARTIFACT_HEX}/promo.mp4"
+    assert app_client.get(url).status_code == 503
+    assert app_client.get(url, headers={"Range": "bytes=0-9"}).status_code == 503
+
+
+@pytest.mark.parametrize(("track", "expected"), [
+    ({"file": "promo.music.mp3", "volume": 0.25}, artifact_video.AudioTrack("promo.music.mp3", True, 0.25)),
+    # The client's range: clamped to 0..1, 1 when missing.
+    ({"file": "promo.music.mp3", "volume": 7}, artifact_video.AudioTrack("promo.music.mp3", True, 1.0)),
+    ({"file": "promo.music.mp3", "volume": -1}, artifact_video.AudioTrack("promo.music.mp3", True, 0.0)),
+    ({"file": "promo.music.wav", "on": False}, artifact_video.AudioTrack("promo.music.wav", False, 1.0)),
+    # No stem file beside the video: no track, as the client reads it.
+    ({"volume": 0.5}, None),
+    ({"file": "../elsewhere.mp3"}, None),
+    ({"file": "sub/dir.mp3"}, None),
+    ({"file": ".hidden.mp3"}, None),
+    ({"file": "promo.music.ogg"}, None),
+])
+def test_a_track_is_read_as_the_client_reads_it(track, expected):
+    sidecar = artifact_video.parse_sidecar(json.dumps({**SIDECAR, "audio": {"music": track}}).encode())
+    assert sidecar.audio.music == expected

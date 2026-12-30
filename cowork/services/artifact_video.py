@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import NamedTuple
@@ -313,16 +314,25 @@ def parse_sidecar(data: bytes) -> Sidecar:
     )
 
 
+#: A stem beside the video: a plain file name, as the client's videoSidecar.js reads it.
+_STEM_FILE = re.compile(r"(?!\.)[^\\/:]{1,200}\.(?:mp3|wav|m4a)", re.IGNORECASE)
+
+
+def _stem_file(value: object) -> str | None:
+    name = _optional_text(value)
+    if name is None or not _STEM_FILE.fullmatch(name) or ".." in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return None
+    return name
+
+
 def _audio_track(raw: object) -> AudioTrack | None:
-    if not isinstance(raw, dict):
+    """A track as the client reads it: none without a stem file beside the
+    video, and a volume from 0 to 1 (clamped; 1 when missing)."""
+    if not isinstance(raw, dict) or (file := _stem_file(raw.get("file"))) is None:
         return None
     volume = raw.get("volume")
-    return AudioTrack(
-        file=_optional_text(raw.get("file")),
-        on=raw.get("on") is not False,
-        volume=float(volume) if isinstance(volume, (int, float)) and not isinstance(volume, bool)
-        and math.isfinite(volume) and 0 <= volume <= 10 else None,
-    )
+    numeric = isinstance(volume, (int, float)) and not isinstance(volume, bool) and math.isfinite(volume)
+    return AudioTrack(file=file, on=raw.get("on") is not False, volume=min(1.0, max(0.0, float(volume))) if numeric else 1.0)
 
 
 def _voice_lines(raw_lines: object) -> tuple[VoiceLine, ...]:

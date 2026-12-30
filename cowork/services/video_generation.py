@@ -66,6 +66,8 @@ MAX_REFERENCE_BYTES = {"image": 10 * 1024 * 1024, "video": 50 * 1024 * 1024, "au
 MAX_REQUEST_REFERENCE_BYTES = 45 * 1024 * 1024
 #: Reference videos together run at most this long, each at least the minimum.
 MAX_REFERENCE_VIDEO_TOTAL_S = 30.0
+#: Inference's slack on that total (its references._SECONDS_TOLERANCE).
+REFERENCE_SECONDS_TOLERANCE = 0.05
 MIN_REFERENCE_VIDEO_S = 4.0
 #: The fps inference wants reference videos at, and generated clips come at.
 VIDEO_FPS = 24
@@ -240,10 +242,12 @@ def check_references(references: list[Reference], *, previous: Reference | None 
     for role, most in MAX_REFERENCES.items():
         if sum(1 for ref in references if ref.role == role) > most:
             raise VideoRequestRefused(f"At most {most} {role} references.")
-    total = sum(ref.seconds or 0 for ref in references if ref.role == "video")
-    if total > MAX_REFERENCE_VIDEO_TOTAL_S:
+    # As inference totals it: every input video, previous_video included, with its tolerance.
+    total = sum(ref.seconds or 0 for ref in references if ref.role == "video") + ((previous.seconds or 0) if previous else 0)
+    if total > MAX_REFERENCE_VIDEO_TOTAL_S + REFERENCE_SECONDS_TOLERANCE:
         raise VideoRequestRefused(
-            f"Reference videos can run at most {MAX_REFERENCE_VIDEO_TOTAL_S:g} seconds together."
+            f"The input videos total {total:.1f}s, the previous video included; at most "
+            f"{MAX_REFERENCE_VIDEO_TOTAL_S:g}s may be sent."
         )
 
 

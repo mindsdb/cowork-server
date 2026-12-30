@@ -524,7 +524,6 @@ def elevenlabs(monkeypatch):
     from types import SimpleNamespace
 
     from cowork.api.v1.endpoints import audio as audio_ep
-    from cowork.api.v1.endpoints import videos
     from cowork.common.settings.app_settings import LIVE_VOICE_ROLE
 
     state = SimpleNamespace(model=LIVE, voices_fail=False, remembered={"id": SPEAKER, "name": "Ava"}, asked_list=0)
@@ -548,7 +547,7 @@ def elevenlabs(monkeypatch):
             raise HTTPException(status_code=502, detail="down")
         return [{"id": SPEAKER, "name": "Ava", "labels": {"accent": "american"}, "hasSample": True}], {}
 
-    monkeypatch.setattr(videos, "_settings", settings)
+    monkeypatch.setattr("cowork.api.v1.inference_upstream.load_settings", settings)
     monkeypatch.setattr(audio_ep, "_voice_list", voice_list)
     return state
 
@@ -647,11 +646,10 @@ def relay(monkeypatch, elevenlabs):
     """The relay's store fresh, inference's base and credential, and a stand-in upstream socket."""
     from types import SimpleNamespace
 
-    from cowork.api.v1.endpoints import videos
     from cowork.services import voice_relay
 
     voice_relay.reset_store_for_tests()
-    monkeypatch.setattr(videos, "_upstream", lambda request: ("https://hub.example/v1", "mdb_person"))
+    monkeypatch.setattr("cowork.api.v1.inference_upstream.upstream", lambda request: ("https://hub.example/v1", "mdb_person"))
     state = SimpleNamespace(connected=[], upstream=None, fail=False)
 
     class Upstream:
@@ -865,3 +863,20 @@ def test_inference_s_own_close_reaches_the_app_unchanged(relay):
         with pytest.raises(WebSocketDisconnect) as closed:
             ws.receive_text()
     assert (closed.value.code, closed.value.reason) == (4402, "insufficient_balance")
+
+
+async def test_without_the_websocket_a_call_never_goes_text_only_and_status_offers_no_elevenlabs(
+    inference, elevenlabs, monkeypatch,
+):
+    """A text-only session with no relay to speak it would be a silent call."""
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    monkeypatch.setattr(endpoint, "websocket_available", lambda: False)
+    _text_only_answer(inference)
+    started = await _call("POST", "/session", json={"sdp": "offer", "elevenlabsVoice": SPEAKER})
+    assert "output_modalities" not in json.loads(inference.seen[-1].content)["session"]
+    assert "relay" not in started.json()
+    inference.answer = httpx.Response(400, json={})
+    status = (await _call("GET", "/status")).json()
+    assert status["available"] is True and status["elevenlabsVoices"] == []
+    assert elevenlabs.asked_list == 0
