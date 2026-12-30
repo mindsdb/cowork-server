@@ -97,6 +97,8 @@ from anton.publisher import PUBLISH_JOB_BUDGET_S, PublishJobFailed, PublishJobTi
 from anton.publish_access import access_from_owner_side
 from anton.publish_access import resolve_access as _resolve_access
 from anton.publish_access import resolve_publish_target as _anton_resolve_publish_target
+from cowork.docs.model import DocError
+from cowork.docs.service import refresh_page
 from cowork.docs.store import DOC_HTML, is_doc_folder, is_doc_primary
 from cowork.schemas.export_child import PublishFileRequest, PublishMarkdownRequest
 from cowork.services.artifact_metadata import WIDGET_PUBLISH_REFUSAL, is_widget
@@ -903,6 +905,10 @@ def desktop_publish_credential() -> tuple[str, str]:
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before publishing")
     return api_key, publish_url
+
+
+class DocBeingSaved(PublisherUnavailable):
+    """A doc's writers kept its lock too long to render the page this would send."""
 
 
 class PublishContext(NamedTuple):
@@ -2209,6 +2215,17 @@ def publish_artifact(
         raise ValueError(
             "Only web pages, Markdown, PDF, Word, Excel, PowerPoint, CSV and text artifact content can be published"
         )
+    if published_key == DOC_HTML and is_doc_folder(published_dir):
+        # A doc's page follows its edits a moment later (cowork.docs.writer): send the latest.
+        try:
+            refresh_page(published_dir)
+        except DocError as exc:
+            if exc.code == "busy" and not owner_save:
+                raise DocBeingSaved("This doc is being saved; try again in a moment.") from exc
+            # A doc that no longer loads is shared as its last page, and so is a busy one
+            # its owner saves the access of: that must not wait, it may be closing the link.
+            logger.warning("could not refresh a doc's page before publishing it (%s)", exc.code,
+                           extra={"artifact_slug": published_dir.name})
     from cowork.services.artifact_rename import artifact_root
 
     # The page can sit in a subfolder; its metadata, its revisions and the
@@ -2703,10 +2720,8 @@ def _is_bundle_refusal(exc: BaseException) -> bool:
     """anton's refusal of a page whose bundle breaks a limit or rule
     (``PublishBundleError``): its text is written for the person and names
     no local path, so it is shown as is."""
-    try:
-        from anton.publisher import PublishBundleError
-    except ImportError:
-        return False
+    from anton.publisher import PublishBundleError
+
     return isinstance(exc, PublishBundleError)
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -366,9 +367,9 @@ async def test_turn_gate_lets_the_own_model_fall_back_off_mindshub(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("org_mode", "bearer", "turn_llm", "expected"), [
     # The web asks as the caller.
-    (True, "caller-jwt", {"llm": {"api_key": "turn"}}, "caller-jwt"),
+    (True, "caller-jwt", _gate_minted("https://minds.example/v1"), "caller-jwt"),
     # A turn with no caller present (a scheduled run) asks on its minted key.
-    (True, "", {"llm": {"api_key": "turn"}}, "turn"),
+    (True, "", _gate_minted("https://minds.example/v1"), "turn"),
     # The desktop asks on its MindsHub key; the loopback bearer is never sent.
     (False, "loopback-token", None, "stored"),
 ])
@@ -382,6 +383,52 @@ async def test_zdr_on_asks_with_the_callers_credential(monkeypatch, org_mode, be
 
     assert await handler.zdr_on(turn_llm) is False
     assert asked == [expected]
+
+
+def _background_turn(monkeypatch, *, zdr: bool):
+    """A hosted turn with no caller token, such as a scheduled run, and the bearers ZDR was read with."""
+    from cowork.db.scoped import TenantScope
+
+    handler = _gate(monkeypatch, _settings())
+    handler.harness_name = "anton"
+    handler.scope = TenantScope(org_mode=True, org_id="o")
+    handler.mindshub_bearer = ""
+    return handler, _zdr(monkeypatch, zdr)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("zdr", "reason"), [(False, "jev_direct"), (True, "zdr_on")])
+async def test_a_background_turn_is_routed_on_the_key_the_gate_minted(monkeypatch, zdr, reason):
+    handler, asked = _background_turn(monkeypatch, zdr=zdr)
+    minted = _gate_minted("https://minds.example/v1")
+
+    async def router_binding():
+        return None, minted
+
+    async def decide(**_kwargs):
+        return jev_route.JevRoute(direct=True, p_direct=0.9)
+
+    handler._router_binding = router_binding
+    monkeypatch.setattr(jev_route, "decide", decide)
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False,
+    )
+
+    assert (decision.reason, decision.fallback) == (reason, False)
+    # The turn reuses the key: a failed gate would have revoked it.
+    assert turn_llm is minted
+    assert asked == ["turn"]
+
+
+@pytest.mark.asyncio
+async def test_a_background_turns_quiet_zdr_read_uses_the_minted_key(monkeypatch):
+    handler, asked = _background_turn(monkeypatch, zdr=True)
+
+    assert await handler._zdr_state_quietly(_gate_minted("https://minds.example/v1")) is ZdrState.ON
+    assert asked == ["turn"]
 
 
 def _turn_gate(jev, may_fall_back=None):
@@ -640,6 +687,52 @@ async def test_start_answer_waits_less_when_jev_expects_no_web_search(monkeypatc
     searching = _Provider([_text("Sunny, 21C."), _complete()], delay=0.05)
     answer = await direct_answer.start_answer(_binding(searching), history=_RECALL, needs_search=True)
     assert answer.first_text == "Sunny, 21C."
+
+
+@dataclass
+class _WebToolsDropped:
+    tools: frozenset[str]
+
+
+@pytest.fixture
+def web_tools_dropped(monkeypatch):
+    """Anton's event for web tools the gateway dropped, which the locked anton may predate."""
+    from anton.core.llm import provider
+
+    monkeypatch.setattr(provider, "StreamWebToolsDropped", _WebToolsDropped, raising=False)
+    return lambda *tools: _WebToolsDropped(tools=frozenset(tools))
+
+
+@pytest.mark.asyncio
+async def test_start_answer_delegates_when_the_search_it_needs_was_dropped(web_tools_dropped):
+    provider = _Provider([web_tools_dropped("web_search"), _text("From memory."), _complete()])
+
+    assert await direct_answer.start_answer(_binding(provider), history=_RECALL, needs_search=True) is None
+    assert provider.closed and len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_start_answer_asks_again_without_a_dropped_search_it_does_not_need(web_tools_dropped):
+    """The second prompt no longer promises a search, so current facts delegate."""
+    provider = _Provider([web_tools_dropped("web_search", "web_fetch"), _text("$4.81M."), _complete()])
+
+    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL, needs_search=False)
+
+    assert answer.first_text == "$4.81M."
+    first, second = provider.calls
+    assert first["native_web_tools"] == {"web_search", "web_fetch"}
+    assert second["native_web_tools"] == {"web_fetch"}
+    assert direct_answer._WEB_ON in first["system"]
+    assert direct_answer._WEB_OFF in second["system"]
+
+
+@pytest.mark.asyncio
+async def test_start_answer_ignores_a_dropped_fetch_alone(web_tools_dropped):
+    provider = _Provider([web_tools_dropped("web_fetch"), _text("$4.81M."), _complete()])
+
+    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL)
+
+    assert answer.first_text == "$4.81M." and len(provider.calls) == 1
 
 
 def test_first_event_budget_is_shorter_without_a_search():

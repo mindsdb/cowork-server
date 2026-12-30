@@ -14,8 +14,7 @@ import httpx
 import pytest
 
 from cowork.server import create_app
-from cowork.services import tool_router
-from cowork.services import voice_computer as vc
+from cowork.services import tool_router, voice_computer as vc
 
 FIXTURES = Path(__file__).resolve().parents[1] / "evals/voice_agent/datasets/v2"
 API_SHA = "4ac58e0e873400ff166efb5e57c79d8e8901ab7c20d5d2651a8a7ec23a009216"
@@ -782,3 +781,16 @@ async def test_the_loop_needs_no_setting_only_the_desktop_computer_control_and_n
     get_app_settings.cache_clear()
 
 
+@pytest.mark.parametrize("path", ["v2/route", "v2/resolve", "v2/turn", "v2/think", "v2/next", "consult",
+                                  "consult/outcome", "extract"])
+async def test_an_earlier_apps_voice_routes_answer_410_with_a_sentence_to_say(loop_env, path):
+    got = await _post(path, {"say": "x"})
+    assert got.status_code == 410 and got.json()["detail"] == {
+        "code": "gone", "message": "Computer control in calls needs a Cowork app update."}
+
+
+async def test_decide_answers_410_for_an_earlier_app():
+    transport = httpx.ASGITransport(app=create_app())
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        got = await client.post("/api/v1/decide", headers={"X-MindsHub-Authorization": "Bearer t"}, json={})
+    assert got.status_code == 410 and got.json()["detail"]["code"] == "gone"

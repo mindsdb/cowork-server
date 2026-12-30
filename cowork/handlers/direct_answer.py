@@ -277,19 +277,30 @@ def _log_late(event: str, why: str | None) -> None:
     logger.warning("Direct answer ended after its opening was shown", extra={"event": event, "why": why})
 
 
+def _search_dropped(event) -> bool:
+    """Whether this event says the gateway dropped web search from the call."""
+    from anton.core.llm import provider
+
+    # Absent from anton releases older than the event.
+    dropped = getattr(provider, "StreamWebToolsDropped", None)
+    return dropped is not None and isinstance(event, dropped) and "web_search" in event.tools
+
+
 async def start_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
-    ui_locale: str | None = None, sources: WebSearch | None = None,
+    ui_locale: str | None = None, sources: WebSearch | None = None, search_dropped: bool = False,
 ) -> DirectAnswer | None:
     """Start the direct answer: a `DirectAnswer` once it begins with text, or
     None to delegate. Never raises, except the caller's cancel, which closes
     the model call first.
 
     Without `sources`, web search stays available either way; `needs_search`
-    (Jev's expectation) only sets how long the answer may take to start.
-    With them the answer is grounded: they are in its prompt, its native web
-    tools are off, it starts as fast as a no-search answer must, and, as a
-    conversation's first answer, its opening hold is `_GROUNDED_HOLD_CHARS`."""
+    (Jev's expectation) sets how long the answer may take to start, and what a
+    gateway that drops the search does: delegate when one was expected, else
+    ask again without it (`search_dropped`). With `sources` the answer is
+    grounded: they are in its prompt, its native web tools are off, it starts
+    as fast as a no-search answer must, and, as a conversation's first answer,
+    its opening hold is `_GROUNDED_HOLD_CHARS`."""
     from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
 
     from anton.core.llm.provider import StreamReasoningDelta
@@ -304,6 +315,8 @@ async def start_answer(
         # The deployment's switches (`providers.web_tool_kwargs_for`), as the
         # agent's turns honor them.
         web_tools &= binding.web_tools
+    if search_dropped:
+        web_tools.discard("web_search")
     if sources is not None:
         # The results are in the prompt: no search round on the gateway.
         web_tools = set()
@@ -349,6 +362,15 @@ async def start_answer(
             if event is _END:
                 complete = True
                 break
+            if _search_dropped(event) and not search_dropped:
+                # The prompt promises a search that will not run.
+                if needs_search:
+                    return await _delegated(events, "search_dropped")
+                await _close(events)
+                return await start_answer(
+                    binding, history=history, needs_search=needs_search,
+                    ui_locale=ui_locale, sources=sources, search_dropped=True,
+                )
             if isinstance(event, StreamToolUseStart):
                 return await _delegated(events, "tool_call")
             if isinstance(event, StreamComplete):

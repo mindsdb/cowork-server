@@ -1190,7 +1190,7 @@ def _copy_children(
     with dir_scandir(src) as scan:
         names = sorted(entry.name for entry in scan)
     for name in names:
-        if top_level and org_mode and name == "conversations":
+        if top_level and org_mode and name.casefold() == "conversations":
             continue
         if top_level and parts != "all" and (name == ".anton") != (parts == "agent"):
             continue

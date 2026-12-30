@@ -59,7 +59,7 @@ def doc_key(artifact_id: str) -> str:
 
 # Retries that spend no attempt. store_busy still logs at WARNING: a file
 # store that stays saturated would otherwise loop here unseen.
-_BUSY = frozenset({"lock_busy", "store_busy"})
+_BUSY = frozenset({"lock_busy", "store_busy", "doc_busy"})
 
 
 def _attempts(value: str | None) -> int:
