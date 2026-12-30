@@ -17,9 +17,13 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import random
 import re
 import secrets
 import string
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 from typing import Any
 
@@ -82,8 +86,22 @@ class DocError(Exception):
         return {"code": self.code, "message": self.message, **self.detail}
 
 
+_ids_from: ContextVar[random.Random | None] = ContextVar("doc_ids_from", default=None)
+
+
 def new_id(prefix: str) -> str:
-    return prefix + "".join(secrets.choice(_ALPHABET) for _ in range(8))
+    choice = (_ids_from.get() or secrets).choice
+    return prefix + "".join(choice(_ALPHABET) for _ in range(8))
+
+
+@contextmanager
+def same_ids(seed: str) -> Iterator[None]:
+    """New ids made inside are the same each time for the same ``seed``."""
+    token = _ids_from.set(random.Random(seed))
+    try:
+        yield
+    finally:
+        _ids_from.reset(token)
 
 
 # ---------------------------------------------------------------- statuses

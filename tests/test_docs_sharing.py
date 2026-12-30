@@ -367,7 +367,7 @@ def test_importing_the_republish_module_leaves_the_org_queue_unloaded():
     import subprocess
     import sys
 
-    org_only = ("cowork.docs.publish_queue", "cowork.turnqueue.redis_client",
+    org_only = ("cowork.docs.publish_queue", "cowork.docs.redis_changelog", "cowork.turnqueue.redis_client",
                 "cowork.services.live_publish", "cowork.services.artifact_autopublish")
     code = ("import sys, cowork.docs.republish; "
             f"print(sorted(m for m in {org_only!r} if m in sys.modules))")

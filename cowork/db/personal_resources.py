@@ -165,4 +165,7 @@ STORE_RESOURCE: dict[str, PersonalResource | None] = {
     # candidate credentials never reach another person's cells. The operator
     # view keeps the base store.
     "sandbox": None,
+    # Lessons the browser agent keeps per site (cowork.services.browser):
+    # always one person's, even where memory is shared across the org.
+    "site_lessons": None,
 }

@@ -371,6 +371,15 @@ and `kubectl set env` lasts only until the next deploy.
 no-principal path and leaves the boundary refusing anyway, so it is never the
 right lever here.
 
+`deployment.speculativeSearchEnabled`, rendered as
+`COWORK_TURN_SPECULATIVE_SEARCH_ENABLED`, starts a turn's web search at the same
+time as Jev's route decision (ENG-6076), so every short message reaches the
+search provider before Jev says whether it needs the web. It is `"true"` in the
+base, so dev and PR environments measure it, and `"false"` in
+`values-staging.yaml` and `values-prod.yaml` until its owner signs off on that
+privacy and billing trade. The code default is off. The search made after Jev
+says the web is needed (`COWORK_TURN_FAST_SEARCH_ENABLED`) is on everywhere.
+
 `COWORK_ARTIFACT_WEBSITES` offers "Public website" in the Share panel of org
 mode. `values-dev.yaml` and `values-staging.yaml` set it to `"on"`;
 `values-prod.yaml` leaves the code default `off` until mindshub_services serves
@@ -390,6 +399,12 @@ scratchpad-controller relays them too: otherwise the agent is told to call doc
 tools its pod does not have. It also needs `COWORK_ASK_USER_ENABLED` on (the
 default), because doc tools answer the pod over the stdin only an interactive
 turn keeps open.
+
+`COWORK_DOC_COEDIT` lets several people edit one doc at once: the server keeps
+an hour of applied edits per doc in Redis and carries a late edit over them.
+Every environment keeps the code default `false`. Turn it on only once every
+replica runs a server with this setting: one without it writes no log, so the
+editors read the doc again after each of its edits. No text is lost either way.
 
 Deploy this server only with the capability-aware Cowork client image. An older
 client does not send the expected-organization header and receives 426. The

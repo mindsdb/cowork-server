@@ -318,9 +318,6 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/runtime-credential/computer", ("DELETE",)): (
         "drop the Mac's computer bridge the desktop app registered, so the widget's turns lose the computer tool"
     ),
-    ("/api/v1/voice/consult/outcome", ("POST",)): (
-        "turn a voice fix into a lesson in the person's memory, which later voice prompts read"
-    ),
     ("/api/v1/ws/tickets", ("POST",)): (
         "mint the single-use ticket that opens the realtime WebSocket as this window's user"
     ),
@@ -455,6 +452,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         PUBLISH_IN_THE_PERSONS_NAME
     ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/ops", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/docs/{project_ref}/{artifact_id}/live", ("POST",)): (
+        "a token that edits a doc over the realtime connection, as its ops route does"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/history/{rev}/restore", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     # Anton: the person's own doc themes, which the agent is never given (set_theme is the person's alone).
     ("/api/v1/doc-themes/", ("POST",)): "save a doc theme in the person's list, which only the person's editor writes",
@@ -698,6 +698,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/settings/validate", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-providers", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-decision-model", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/settings/test-web-search", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/validate-provider", ("POST",)): CHANGES_NOTHING,
     # Skills: sharing needs a signed-in person. The rest ask for the proof.
     ("/api/v1/skills/{skill_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,
@@ -722,12 +723,15 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Voice.
     ("/api/v1/voice/session", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/operate", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/extract", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/v2/{job}", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/v2/plan", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/v2/confirm", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/next", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
+    # Earlier apps' voice computer control: a fixed 410.
+    ("/api/v1/voice/consult", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/consult/outcome", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/extract", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/v2/{job}", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/decide", ("POST",)): CHANGES_NOTHING,
 }
 
 
@@ -847,8 +851,9 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     217: the realtime WebSocket's ticket route.
     218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit.
     220: the two routes that hand out preview-listener links.
-    221: Windows sandbox setup for a new task, which shows an administrator prompt."""
-    assert len(proof_routes) <= 221, (
+    221: Windows sandbox setup for a new task, which shows an administrator prompt.
+    222: the token that opens a doc for editing on the realtime connection."""
+    assert len(proof_routes) <= 222, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

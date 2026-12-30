@@ -31,8 +31,6 @@ from cowork.services import tool_router
 logger = logging.getLogger(__name__)
 
 CONTRACT = "computer-api.1"
-
-
 MAX_GOAL = 2_000
 MAX_CORRECTIONS = 10
 MAX_HISTORY = 30
@@ -48,8 +46,6 @@ LABEL = 80
 MAX_TEXT = 2_000
 DECIDE_TIMEOUT_S = 6.0
 PLAN_TIMEOUT_S = 12.0
-
-
 #: One /voice/next round, all of it: every model call after the first gets what is left (round_deadline, left).
 ROUND_DEADLINE_S = 15.0
 _round_ends: contextvars.ContextVar[float | None] = contextvars.ContextVar("voice_round_ends", default=None)
@@ -69,8 +65,6 @@ def left(timeout: float) -> float:
     """*timeout*, cut to what is left of the round's deadline (a sliver once it has passed, so the call times out)."""
     ends = _round_ends.get()
     return timeout if ends is None else max(0.01, min(timeout, ends - time.monotonic()))
-
-
 MAX_TOKENS = 800
 #: A decisions-model pick below this is the planning model's to make.
 DECIDE_MIN_P = 0.4

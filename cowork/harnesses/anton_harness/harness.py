@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import UUID
 
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -38,9 +38,9 @@ from cowork.common.settings.user_settings import (
 )
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
-from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, scoped_user_storage_root, tenant_scope_required
 from cowork.db.units import run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
-from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
+from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, question_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
 from cowork.harnesses.memory.policy import memory_policy, memory_reads_off
@@ -102,27 +102,6 @@ _MESSAGE_TIME_CONTEXT = (
     "to the user's timezone before reasoning about local dates or scheduling. "
     "Never attach a local UTC offset to the unchanged UTC clock reading."
 )
-
-
-def _anton_mcp_wiring():
-    """anton's MCP wiring module, or ``None`` when the installed anton predates it.
-
-    Every anton this server can start with has the ``anton.core.mcp`` package
-    (the MCP client, ENG-1816): it predates the
-    ``anton.core.artifacts.internal_files`` constants the server imports at
-    startup. So the ``None`` branch serves only an anton too old to start this
-    server. Same shape as ``services/providers.py``'s ``router_provider`` gate:
-    a missing capability degrades the feature instead of raising.
-    """
-    try:
-        from anton.core.mcp import wiring
-    except ImportError:
-        logger.info(
-            "Installed anton has no anton.core.mcp — MCP-based connectors are "
-            "inactive for this build; every other connector is unaffected."
-        )
-        return None
-    return wiring
 
 
 #: Skills this harness ships for its own tools, read-only: the first of
@@ -349,6 +328,59 @@ def _apply_user_credentials(anton_settings, user) -> None:
     router_model = getattr(user, "router_model", None)
     if router_model is not None and hasattr(anton_settings, "router_model"):
         anton_settings.router_model = router_model
+
+    _apply_web_search_provider(anton_settings, user)
+
+
+def _apply_web_search_provider(anton_settings, user) -> None:
+    """The organization's own web search (``web_search_provider``, ENG-6076)
+    onto anton's fallback ``web_search`` tool settings, which anton uses only
+    when the turn's model has no native web search. Applied only when a
+    provider and its key are both set: otherwise anton's settings are left
+    exactly as they were. A search endpoint that can't be used
+    (`_search_endpoint_refusal`) leaves them as they were too, with a warning."""
+    from pydantic import SecretStr
+
+    from cowork.common.settings.user_settings import WebSearchProvider
+
+    provider = getattr(user, "web_search_provider", None)
+    key = getattr(user, "web_search_api_key", None)
+    key = key.get_secret_value() if isinstance(key, SecretStr) else (key or "")
+    if provider not in (WebSearchProvider.EXA, WebSearchProvider.BRAVE) or not key:
+        return
+    base_url = (getattr(user, "web_search_base_url", "") or "").strip() if provider is WebSearchProvider.EXA else ""
+    refusal = _search_endpoint_refusal(base_url, anton_settings) if base_url else None
+    if refusal is not None:
+        # The key was saved for that endpoint: it never goes to another one.
+        logger.warning(
+            "The organization's web search endpoint can't be used; the turn has no web search provider",
+            extra={"event": "web_search_provider_skipped", "reason": refusal},
+        )
+        return
+    anton_settings.external_search_provider = provider.value
+    if provider is WebSearchProvider.EXA:
+        anton_settings.exa_api_key = key
+        if base_url:
+            anton_settings.exa_base_url = base_url
+    else:
+        anton_settings.brave_api_key = key
+
+
+def _search_endpoint_refusal(base_url: str, anton_settings) -> str | None:
+    """Why the organization's search endpoint can't go to this turn's anton,
+    or None. The installed anton must take one (``exa_base_url``). On a
+    server with organization tenancy it never does: anton's own client isn't
+    pinned to a vetted address, so a name that resolves elsewhere later
+    (DNS rebinding) would reach an internal address. The server's own early
+    search keeps using it, through the pinned egress (`fast_search`). A
+    desktop's own machine may name any address."""
+    from cowork.handlers.jev_route import _hosted
+
+    if "exa_base_url" not in type(anton_settings).model_fields:
+        return "anton_without_exa_base_url"
+    if _hosted():
+        return "org_tenancy"
+    return None
 
 
 def anton_settings_for_user(user):
@@ -1496,7 +1528,7 @@ class AntonHarness:
                         extra=log_context(conversation_id=conv_id),
                     )
             try:
-                summaries = _turn_revision_summaries(session, turn_seed_len, prompt_text(input))
+                summaries = _turn_revision_summaries(session, turn_seed_len, question_text(input))
                 # It waits on each touched artifact's lock and parses its
                 # journal, so it runs off the event loop the server shares.
                 changes = await run_efs(
@@ -1569,7 +1601,7 @@ class AntonHarness:
             compacted = False  # set if anton compacts or hard-truncates history mid-turn
             addon_channel = addons.open(
                 str(conv_id), session,
-                task=prompt_text(input),
+                task=question_text(input),
                 progress=partial(_turn_progress, session=session, seed_len=seed_len),
             )
             # Forward trace annotations only if the installed anton's
@@ -1584,7 +1616,7 @@ class AntonHarness:
             if "trace_metadata" in _turn_params:
                 turn_kwargs["trace_metadata"] = trace_metadata
             yield TurnContext(
-                question=prompt_text(input),
+                question=question_text(input),
                 files=AgentFiles.on_this_server(
                     project_path,
                     project_id=conv_project_id,
@@ -2217,6 +2249,8 @@ class AntonHarness:
             user, channel_context=channel_context,
             conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
+        turn_lessons = _site_lessons_config(user, turn_browser, write=not comparison_side)
+        lessons_kwargs = supported_kwargs(ChatSessionConfig, site_lessons=turn_lessons) if turn_lessons is not None else {}
         # The desktop app's computer bridge, for a turn the floating widget
         # sent with `computer: true` (ENG-5748): anton registers its
         # `computer` tool only then. Dropped, with its prompt note, by an
@@ -2357,19 +2391,14 @@ class AntonHarness:
         # vars already are. discover_mcp_tools_async itself skips every
         # connection whose `_method` isn't "mcp" — safe to pass the full,
         # unfiltered connection list for every other connector.
-        #
-        # Capability-gated on the installed anton, the same way
-        # services/providers.py gates ENG-648's router kwargs. Every anton
-        # this server can start with ships the MCP client (ENG-1816): it
-        # predates the anton.core.artifacts.internal_files constants the
-        # server imports at startup. So the gate serves only an anton too old
-        # to start this server.
+
         # This turn's connections, listed once for MCP discovery and the usage notes.
         vault_connections = data_vault.list_connections() if data_vault is not None else []
         mcp_tool_defs: list = []
         mcp_sessions: list = []
-        mcp_wiring = _anton_mcp_wiring() if data_vault is not None else None
-        if mcp_wiring is not None:
+        if data_vault is not None:
+            from anton.core.mcp import wiring as mcp_wiring
+
             mcp_tool_defs, mcp_sessions = await mcp_wiring.discover_mcp_tools_async(
                 data_vault, vault_connections
             )
@@ -2688,6 +2717,8 @@ class AntonHarness:
                 # Read above, with the prompt line it brings. Passed directly:
                 # every anton the floor admits has the field.
                 browser=turn_browser,
+                # The person's site lessons, read above; {} without them.
+                **lessons_kwargs,
                 # The Mac's computer bridge (ENG-5748), read above with the
                 # prompt note it brings; {} for most turns.
                 **computer_kwargs,
@@ -2716,12 +2747,7 @@ class AntonHarness:
                     *schedule_tools,
                     *mcp_tool_defs,
                 ],
-                # Same gate as the discovery call above, not a second one:
-                # `ChatSessionConfig.mcp_sessions` and `anton.core.mcp` ship
-                # together (anton#478), so an anton without the wiring module
-                # also rejects this kwarg — passing it there is a TypeError
-                # that takes down every turn.
-                **({"mcp_sessions": mcp_sessions} if mcp_wiring is not None else {}),
+                mcp_sessions=mcp_sessions,
                 # Passed directly, never through supported_kwargs: create_app
                 # refuses the sandbox on an anton without the field, and a
                 # dropped policy would run every cell unlocked.
@@ -2759,8 +2785,6 @@ class AntonHarness:
             # every MCP transport this turn opened (found in review: the
             # original narrower try/except here missed _seed_history() raising
             # before build_chat_session is ever called).
-            # A non-empty mcp_sessions implies mcp_wiring resolved above, so
-            # no second import and no second capability check is needed here.
             if mcp_sessions:
                 await mcp_wiring.close_mcp_sessions(mcp_sessions)
             raise
@@ -2843,6 +2867,23 @@ async def _desktop_tool_offered(
 
     reason, _zdr = await computer_reason(user, read_zdr=read_zdr, agent=False)
     return reason is None
+
+
+def _site_lessons_config(user, turn_browser, *, write: bool) -> Any | None:
+    """anton's site lessons for a turn with the desktop app's browser and
+    ``learn_from_sites`` on, in the person's own folder. A model-comparison
+    side reads them but never writes, as it does memory. None otherwise, and
+    on an anton without them."""
+    from cowork.services.browser import site_lessons_config_class
+
+    if turn_browser is None or not user.learn_from_sites:
+        return None
+    config_class = site_lessons_config_class()
+    if config_class is None:
+        return None
+    base = Path(get_app_settings().site_lessons_dir).expanduser()
+    folder = scoped_user_storage_root(base, current_settings_scope(), store="site_lessons")
+    return config_class(dir=folder, write=write)
 
 
 async def _browser_config(
