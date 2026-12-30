@@ -2229,3 +2229,37 @@ def test_a_whole_video_change_goes_to_the_agent_unscoped(client, fake_anton, vid
 
 
 ARTIFACT_ID = "0123456789abcdef0123456789abcdef"
+
+
+def _with_audio(folder, audio):
+    sidecar = json.loads((folder / "promo.video.json").read_text())
+    (folder / "promo.video.json").write_text(json.dumps({**sidecar, "audio": audio}))
+
+
+def test_a_track_anchor_names_the_track_and_whole_means_the_whole_video(client, fake_anton, video_artifact):
+    _with_audio(video_artifact, {"music": {"file": "promo.music.mp3"}, "voiceover": {"file": "promo.voice.mp3"}})
+
+    whole = post(client, ARTIFACT_ID, message="Calmer", anchor={"kind": "time", "start": 0, "track": "music"})
+    ranged = post(
+        client, ARTIFACT_ID, message="Slower", anchor={"kind": "time", "start": 12.4, "end": 20, "track": "voice"},
+    )
+
+    assert whole.status_code == 200, whole.text
+    scope = events_of(whole.text)[-1][1]["scope"]
+    assert scope["line"] == "Music, whole video" and scope["scenes"] == []
+    assert scope["message"] == "Music, whole video\nCalmer"
+    assert events_of(ranged.text)[-1][1]["scope"]["line"] == "Voice-over, 0:12–0:20 (scene: Features)"
+
+
+def test_a_track_the_sidecar_does_not_list_is_a_422(client, fake_anton, video_artifact):
+    _with_audio(video_artifact, {"music": {"file": "promo.music.mp3"}})
+    response = post(client, ARTIFACT_ID, message="x", anchor={"kind": "time", "start": 1, "track": "voice"})
+    assert response.status_code == 422 and "voice-over" in response.json()["detail"]
+    # An older sidecar names no tracks, so says nothing either way.
+    _with_audio(video_artifact, None)
+    assert post(client, ARTIFACT_ID, message="x", anchor={"kind": "time", "start": 1, "track": "sfx"}).status_code == 200
+
+
+def test_an_unknown_track_is_a_422(client, fake_anton, video_artifact):
+    response = post(client, ARTIFACT_ID, message="x", anchor={"kind": "time", "start": 1, "track": "drums"})
+    assert response.status_code == 422

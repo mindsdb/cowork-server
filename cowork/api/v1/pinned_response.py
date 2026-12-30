@@ -12,8 +12,8 @@ from cowork.db.units import run_efs, run_efs_cleanup
 
 
 #: The media types that go out, whole or as byte ranges, while content safety checks are
-#: required (``PinnedStreamingResponse._nosniff_video``).
-VIDEO_RANGE_TYPES = frozenset({"video/mp4", "video/webm"})
+#: required (``PinnedStreamingResponse._nosniff_media``).
+RANGE_MEDIA_TYPES = frozenset({"video/mp4", "video/webm", "audio/mpeg", "audio/wav", "audio/mp4"})
 
 
 class PinnedStreamingResponse(StreamingResponse):
@@ -35,15 +35,15 @@ class PinnedStreamingResponse(StreamingResponse):
         while (chunk := await run_efs(partial(next, chunks, None), scope=self._tenant_scope, deadline=False)) is not None:
             yield chunk
 
-    def _nosniff_video(self) -> bool:
-        """A video served with ``nosniff``, whole or a byte range: the browser
+    def _nosniff_media(self) -> bool:
+        """A video or sound stem served with ``nosniff``, whole or a byte range: the browser
         plays it as that media type and never as a document or script, and
         the whole-file check (text/plain only) could never pass one anyway, so
         it goes out, and a player may seek in it, while content safety checks
         are required."""
         return (
             self.status_code in (200, 206)
-            and (self.media_type or "").split(";", 1)[0].strip().lower() in VIDEO_RANGE_TYPES
+            and (self.media_type or "").split(";", 1)[0].strip().lower() in RANGE_MEDIA_TYPES
             and self.headers.get("x-content-type-options", "").lower() == "nosniff"
         )
 
@@ -51,7 +51,7 @@ class PinnedStreamingResponse(StreamingResponse):
         try:
             from fastapi import HTTPException
             from cowork.services.content_safety import ContentSafetySettings, MAX_FILE_BYTES, check_file_bytes
-            if ContentSafetySettings().required and not self._nosniff_video():
+            if ContentSafetySettings().required and not self._nosniff_media():
                 if self.status_code == 206:
                     raise HTTPException(503, 'Partial file safety checks are not available yet.')
                 parts, size = [], 0

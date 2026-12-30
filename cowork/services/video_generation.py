@@ -142,17 +142,23 @@ async def video_reason(settings, *, scope, org_bearer: str = "", zdr_state=None)
     """Why video can't be generated for this caller now, or None. An
     unreadable zero data retention answer counts as on, as for voice.
     ``zdr_state``: the answer the caller read already, else it is read here."""
-    from cowork.services.mindshub_zdr import ZdrState, zdr_state_for
-
     reason = settings_reason(settings)
     if reason is not None:
         return reason
+    return await zdr_reason(settings, scope=scope, org_bearer=org_bearer, zdr_state=zdr_state)
+
+
+async def zdr_reason(settings, *, scope, org_bearer: str = "", zdr_state=None) -> str | None:
+    """``zdr_restricted`` or ``zdr_unknown`` unless zero data retention is
+    read as off, which video and audio models (ENG-6108) both need."""
+    from cowork.services.mindshub_zdr import ZdrState, zdr_state_for
+
     state = zdr_state
     if state is None:
         try:
             state = await zdr_state_for(scope=scope, settings=settings, org_bearer=org_bearer, runs_on_mindshub=True)
         except Exception:
-            logger.warning("video: couldn't read zero data retention, so video is off", exc_info=True)
+            logger.warning("couldn't read zero data retention, so video and audio are off", exc_info=True)
             state = ZdrState.UNKNOWN
     if state is ZdrState.ON:
         return "zdr_restricted"

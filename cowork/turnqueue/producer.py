@@ -323,7 +323,8 @@ def turn_zdr_blocked(user_settings, org_id: str | None = None) -> frozenset[str]
 
 def _video_zdr_on(org_id: str | None) -> bool:
     """Whether the org's last zero data retention answer, read recently in
-    this process, is on. Only then does a turn go without a video model: an
+    this process, is on. Only then does a turn go without a video model (or
+    the audio models, ENG-6108): an
     unknown answer still hands it over, since inference refuses a ZDR org's
     clip itself, and the turn's settings already drop a ZDR-blocked model."""
     from cowork.services.mindshub_teams import recent_org_zdr_state
@@ -1829,6 +1830,12 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     video_model = getattr(user_settings, "video_model_for_agent", None)
     if video_model and "video_model" not in llm_block and not _video_zdr_on(org_id):
         llm_block = {**llm_block, "video_model": video_model, "video_profile": user_settings.video_profile()}
+    # The audio models and the remembered voice (ENG-6108), the same way.
+    audio_models = getattr(user_settings, "audio_models_for_agent", None)
+    if audio_models and "audio_models" not in llm_block and not _video_zdr_on(org_id):
+        llm_block = {**llm_block, "audio_models": dict(audio_models)}
+        if user_settings.voiceover_voice is not None:
+            llm_block["voiceover_voice"] = user_settings.voiceover_voice
 
     # anton fetches connector tokens with the connector key when the turn has
     # an MCP connection, else with the turn key llm_block already carries. The

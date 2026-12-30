@@ -36,7 +36,9 @@ IMAGE_MODEL_ENV_NAMES = ("ANTON_IMAGE_MODEL", "ANTON_SCRATCHPAD_IMAGE_MODEL")
 # The video model and profile (ENG-6075) reach the pad the same way:
 # UserSettings.video_agent_env names the variables (ANTON_VIDEO_MODEL,
 # ANTON_SCRATCHPAD_VIDEO_MODEL, ANTON_VIDEO_DURATION, _RATIO, _RESOLUTION and
-# _MODERATION).
+# _MODERATION). The audio models and the remembered voice (ENG-6108) too:
+# UserSettings.audio_agent_env (ANTON_AUDIO_MUSIC_MODEL, _SFX_MODEL,
+# _VOICEOVER_MODEL, ANTON_VOICEOVER_VOICE and ANTON_VOICEOVER_VOICE_NAME).
 
 
 # Keyed by resolved workspace, then by pad name. An artifact's slug names its
@@ -141,15 +143,19 @@ def _resolve_coding(
 
 
 def _resolve_video_env(settings=None) -> dict[str, str]:
-    """The variables a pad's video helper reads its model and profile from;
-    empty where there is no video model (UserSettings.video_agent_env). Under
-    zero data retention MindsHub lists the video models as blocked, so none
-    resolves."""
+    """The variables a pad's video and audio helpers read their models,
+    profile and voice from; empty where there is none
+    (UserSettings.video_agent_env, audio_agent_env). Under zero data retention
+    MindsHub lists those models as blocked, so none resolves."""
     from cowork.common.settings.user_settings import get_user_settings
 
     us = settings if settings is not None else get_user_settings()
-    video_env = getattr(us, "video_agent_env", None)
-    return dict(video_env()) if callable(video_env) else {}
+    env: dict[str, str] = {}
+    for name in ("video_agent_env", "audio_agent_env"):
+        agent_env = getattr(us, name, None)
+        if callable(agent_env):
+            env.update(agent_env())
+    return env
 
 
 def _resolve_image_model(settings=None) -> str:

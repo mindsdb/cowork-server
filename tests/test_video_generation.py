@@ -202,10 +202,10 @@ def test_a_listing_built_without_video_fields_still_builds():
 def test_a_video_pick_is_checked_against_the_video_models():
     listing = MindsModelListing(["sonnet"], {}, {"sonnet": True}, {}, {}, {}, {}, {}, {}, {},
                                 video_models={REEL: True})
-    assert providers._video_model_rejection(REEL, listing) is None
-    assert "not a video model" in providers._video_model_rejection("sonnet", listing)
+    assert providers._generating_model_rejection(REEL, listing, "video") is None
+    assert "not a video model" in providers._generating_model_rejection("sonnet", listing, "video")
     unknown = listing._replace(video_models={}, videos_known=False)
-    assert providers._video_model_rejection("anything", unknown) is None
+    assert providers._generating_model_rejection("anything", unknown, "video") is None
 
 
 @pytest.fixture()

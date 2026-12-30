@@ -243,6 +243,12 @@ def _overlay_user_settings(anton_settings, user, *, zdr: ZdrState = ZdrState.OFF
             (attr, getattr(user, attr, None))
             for attr in ("video_duration", "video_ratio", "video_resolution", "video_moderation")
         )
+    # The audio models and the remembered voice (ENG-6108), the same way:
+    # none while zero data retention is on or unknown.
+    audio_models = getattr(user, "audio_models_for_agent", None) if zdr is ZdrState.OFF else None
+    if audio_models:
+        values.extend((f"{role}_model", model) for role, model in audio_models.items())
+        values.append(("voiceover_voice", getattr(user, "voiceover_voice_id", None) or None))
     for attr, db_val in values:
         if db_val is None:
             continue

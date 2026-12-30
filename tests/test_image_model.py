@@ -263,7 +263,7 @@ def test_mindshub_image_models_are_asked_for_by_kind(monkeypatch):
         "": (200, [{"id": "sonnet", "kind": "chat"}]),
         "?kind=image": (200, [{"id": FLARE, "kind": "image", "enabled": True}, {"id": "stray", "kind": "chat"}]),
     })
-    assert sorted(asked) == ["", "?kind=image", "?kind=router", "?kind=video"]
+    assert sorted(asked) == ["", "?kind=audio", "?kind=image", "?kind=router", "?kind=video"]
     assert listing.ids == ["sonnet"]
     assert listing.image_models == {FLARE: True}
 

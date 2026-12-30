@@ -393,12 +393,12 @@ def _video_range(http_range: str, if_range: str, size: int) -> tuple[int, int] |
 
 
 def _video_accepts_ranges(media_type: str) -> bool:
-    """Ranges for a video served as video/mp4 or video/webm, content safety
+    """Ranges for a video or a sound stem served as one of RANGE_MEDIA_TYPES, content safety
     or not: every draft response carries ``nosniff`` (_DRAFT_RESPONSE_HEADERS),
     which PinnedStreamingResponse lets a video's 206 through on."""
-    from cowork.api.v1.pinned_response import VIDEO_RANGE_TYPES
+    from cowork.api.v1.pinned_response import RANGE_MEDIA_TYPES
 
-    return media_type in VIDEO_RANGE_TYPES
+    return media_type in RANGE_MEDIA_TYPES
 
 
 def _draft_selectors(project_ref: str, artifact_id: str) -> tuple[str, str]:
@@ -524,7 +524,7 @@ def _draft_file_response(
     # while COWORK_MULTI_FILE_ARTIFACTS is on (ENG-5509).
     if bundled and artifact_bundle.draft_path_refused(artifact.metadata, rel_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact file not found")
-    media_type = artifact_video.video_media_type(parts[-1]) or (
+    media_type = artifact_video.streamed_media_type(parts[-1]) or (
         artifact_bundle.media_type_for(parts[-1])
         if bundled
         else mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
@@ -559,7 +559,7 @@ def _draft_file_response(
             # A file that isn't a page, opened on its own (an SVG, a script),
             # runs nothing on this origin (ENG-5509).
             extra["Content-Security-Policy"] = "sandbox"
-        if artifact_video.is_video(parts[-1]) and _video_accepts_ranges(media_type):
+        if artifact_video.is_streamed_media(parts[-1]) and _video_accepts_ranges(media_type):
             size = file_stat.st_size
             extra["Accept-Ranges"] = "bytes"
             byte_range = _video_range(http_range, if_range, size)

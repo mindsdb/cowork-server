@@ -617,3 +617,83 @@ def test_a_range_request_without_the_bearer_is_refused(desktop, served, monkeypa
         assert response.content != VIDEO[:10]
     # The lookup that authorizes a reader never ran.
     assert served == []
+
+
+# ── sound tracks (ENG-6108) ──────────────────────────────────────────────
+
+
+def test_the_sidecars_audio_is_read_and_unknown_fields_ignored():
+    sidecar = artifact_video.parse_sidecar(json.dumps({**SIDECAR, "audio": {
+        "music": {"file": "promo.music.mp3", "source": "generated", "prompt": "upbeat", "on": True, "volume": 0.6},
+        "voiceover": {
+            "file": "promo.voice.mp3", "voice": {"id": "voice-a1", "name": "Ava"}, "speed": 1.0, "on": False,
+            "lines": [
+                {"start": 4, "end": 7.5, "text": "Meet  Acme.", "file": "line-1.mp3"},
+                {"start": 9, "end": 8, "text": "backwards"}, {"start": 1, "text": "no end"}, "junk",
+            ],
+        },
+        "sfx": "not a track",
+        "future": {"x": 1},
+    }}).encode())
+
+    audio = sidecar.audio
+    assert audio.music == artifact_video.AudioTrack("promo.music.mp3", True, 0.6)
+    assert audio.voiceover.track.on is False
+    assert (audio.voiceover.voice_id, audio.voiceover.voice_name) == ("voice-a1", "Ava")
+    assert audio.voiceover.lines == (artifact_video.VoiceLine(4.0, 7.5, "Meet Acme.", "line-1.mp3"),)
+    assert audio.sfx is None and audio.has("music") and audio.has("voice") and not audio.has("sfx")
+    assert artifact_video.parse_sidecar(json.dumps(SIDECAR).encode()).audio.listed is False
+
+
+@pytest.mark.parametrize(("anchor", "line"), [
+    (TimeAnchor(12, 20, track="voice"), "Voice-over, 0:12–0:20 (scenes: Features, Pricing)"),
+    (TimeAnchor(0, track="music"), "Music, whole video"),
+    (TimeAnchor(3, 5, "9:16", "sfx"), "Sound effects, 0:03–0:05 in the 9:16 version (scenes: Acme intro, Features)"),
+])
+def test_a_track_scope_line(anchor, line):
+    scenes = artifact_video.parse_sidecar_scenes(json.dumps(SIDECAR).encode())
+    assert artifact_video.scope_line(anchor, scenes) == line
+
+
+def test_a_track_anchor_round_trips_and_a_bad_track_is_refused():
+    anchor = artifact_video.time_anchor_from_mapping({"kind": "time", "start": 12, "end": 20, "track": "voice"})
+    assert anchor.as_json() == {"kind": "time", "start": 12.0, "end": 20.0, "track": "voice"}
+    with pytest.raises(TimeAnchorRefused):
+        artifact_video.time_anchor_from_mapping({"kind": "time", "start": 1, "track": "voiceover"})
+
+
+async def test_a_sound_stem_streams_with_ranges(desktop, served, tmp_path):
+    folder = served_folder(served, tmp_path)
+    (folder / "promo.voice.mp3").write_bytes(VIDEO)
+    response = await _get("promo.voice.mp3", "bytes=0-9")
+    assert response.status_code == 206 and response.headers["content-type"] == "audio/mpeg"
+    assert await served_body(response) == VIDEO[:10]
+
+
+def served_folder(served, tmp_path):
+    """The artifact folder the ``served`` fixture made."""
+    (folder,) = {p.parent for p in tmp_path.rglob("promo.mp4")}
+    return folder
+
+
+@pytest.mark.parametrize("media_type", ["audio/mpeg", "audio/wav", "audio/mp4"])
+async def test_a_nosniff_sound_stem_skips_the_safety_check(monkeypatch, media_type):
+    from contextlib import ExitStack
+
+    from cowork.api.v1.pinned_response import PinnedStreamingResponse
+
+    monkeypatch.setenv("COWORK_CONTENT_SAFETY_REQUIRED", "true")
+    response = PinnedStreamingResponse(
+        iter([b"0123456789"]), resources=ExitStack(), scope=LOCAL_SCOPE,
+        media_type=media_type, status_code=206, headers={"X-Content-Type-Options": "nosniff"},
+    )
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    await response({"type": "http", "method": "GET", "headers": []}, receive, send)
+    assert sent[0]["status"] == 206

@@ -242,8 +242,8 @@ async def _quick_edit_scope(
 ) -> QuickEditScope | None:
     """The request's scope, with the scenes named from the video's sidecar
     when the artifact's primary is a video that has one, and the anchor's
-    ``variant`` checked against the sidecar's variants when it lists any
-    (422 for one it doesn't). The scope line is bounded on its own, so the
+    ``variant`` and ``track`` checked against the sidecar's variants and
+    sound tracks when it lists any (422 for one it doesn't). The scope line is bounded on its own, so the
     message keeps its whole cap and nothing is cut."""
     if body.anchor is None:
         return None
@@ -254,6 +254,7 @@ async def _quick_edit_scope(
         sidecar = await run_efs(partial(artifact_video.read_sidecar, source, folder, video), scope=scope)
     try:
         variant = artifact_video.match_variant(anchor, sidecar.variants)
+        artifact_video.check_track(anchor, sidecar.audio)
     except artifact_video.TimeAnchorRefused as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     covered = artifact_video.scenes_at(anchor, sidecar.scenes)

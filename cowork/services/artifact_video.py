@@ -5,15 +5,18 @@ A time anchor is the comment ``selector`` JSON the text and doc anchors also
 use, kept as a string: ``{"kind":"time","start":12.4,"end":15.0}``. ``end``
 is left out for a single moment; ``start >= 0`` and ``end > start``. An
 optional ``variant`` names the version on screen (a sidecar variant's
-``name``, ``aspect`` or ``file``, e.g. ``"9:16"``). Other fields ride along
+``name``, ``aspect`` or ``file``, e.g. ``"9:16"``), and an optional
+``track`` (``"music"``, ``"voice"`` or ``"sfx"``, ENG-6108) one of its sound
+tracks; a track anchor without ``end`` means the whole track. Other fields ride along
 untouched. A selector that is not a JSON object whose
 ``kind`` is ``"time"`` (a CSS path, a text or doc anchor) is not one, and is
 left alone.
 
-Anton writes ``<name>.video.json`` next to ``<name>.mp4``. Only its scenes and
-variants are read here, to name the scenes a time range covers and check the
-version an anchor names; the reader is size-capped, skips a malformed scene
-or variant and ignores every field it does not know.
+Anton writes ``<name>.video.json`` next to ``<name>.mp4``. Only its scenes,
+variants and sound tracks (``audio``) are read here, to name the scenes a
+time range covers and check the version and track an anchor names; the
+reader is size-capped, skips a malformed entry and ignores every field it
+does not know.
 """
 from __future__ import annotations
 
@@ -30,6 +33,13 @@ VIDEO_MEDIA_TYPES = {
     ".m4v": "video/mp4",
     ".webm": "video/webm",
 }
+#: A video's sound stems (ENG-6108), streamed the same way.
+AUDIO_MEDIA_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+}
+STREAMED_MEDIA_TYPES = {**VIDEO_MEDIA_TYPES, **AUDIO_MEDIA_TYPES}
 #: The sidecar's name is the video's stem plus this.
 SIDECAR_SUFFIX = ".video.json"
 
@@ -46,6 +56,10 @@ MAX_SCOPE_SCENES = 3
 MAX_VARIANTS = 50
 #: A variant id an anchor carries, and each field of a sidecar variant.
 MAX_VARIANT_CHARS = 64
+#: A sound track an anchor names -> the sidecar's ``audio`` key and how the scope line names it.
+TRACKS = {"music": ("music", "Music"), "voice": ("voiceover", "Voice-over"), "sfx": ("sfx", "Sound effects")}
+MAX_VOICE_LINES = 500
+MAX_VOICE_LINE_TEXT = 500
 #: The longest scope line: the time, the version and three scene labels fit
 #: well inside it, and the line is clipped to it whatever they are, so a
 #: scoped message is never more than the message's cap plus this.
@@ -60,6 +74,7 @@ class TimeAnchor(NamedTuple):
     start: float
     end: float | None = None
     variant: str | None = None
+    track: str | None = None
 
     def as_json(self) -> dict:
         anchor: dict = {"kind": TIME_ANCHOR_KIND, "start": self.start}
@@ -67,7 +82,14 @@ class TimeAnchor(NamedTuple):
             anchor["end"] = self.end
         if self.variant is not None:
             anchor["variant"] = self.variant
+        if self.track is not None:
+            anchor["track"] = self.track
         return anchor
+
+    @property
+    def whole_track(self) -> bool:
+        """A track anchor with no end: the whole track."""
+        return self.track is not None and self.end is None
 
 
 class Scene(NamedTuple):
@@ -97,6 +119,42 @@ class Variant(NamedTuple):
         return self.aspect or self.name
 
 
+class AudioTrack(NamedTuple):
+    """One of the video's sound tracks, as the sidecar's ``audio`` lists it."""
+
+    file: str | None = None
+    on: bool = True
+    volume: float | None = None
+
+
+class VoiceLine(NamedTuple):
+    start: float
+    end: float
+    text: str
+    file: str | None = None
+
+
+class Voiceover(NamedTuple):
+    track: AudioTrack
+    voice_id: str | None = None
+    voice_name: str | None = None
+    lines: tuple[VoiceLine, ...] = ()
+
+
+class SidecarAudio(NamedTuple):
+    music: AudioTrack | None = None
+    voiceover: Voiceover | None = None
+    sfx: AudioTrack | None = None
+
+    def has(self, track: str) -> bool:
+        """Whether the sidecar lists the anchor *track* (``music``, ``voice``, ``sfx``)."""
+        return getattr(self, TRACKS[track][0]) is not None
+
+    @property
+    def listed(self) -> bool:
+        return any(getattr(self, key) is not None for key, _ in TRACKS.values())
+
+
 class Sidecar(NamedTuple):
     scenes: list[Scene]
     variants: list[Variant]
@@ -105,6 +163,7 @@ class Sidecar(NamedTuple):
     width: int | None = None
     height: int | None = None
     duration: float | None = None
+    audio: SidecarAudio = SidecarAudio()
 
 
 EMPTY_SIDECAR = Sidecar([], [])
@@ -117,6 +176,16 @@ def is_video(rel_path: str | None) -> bool:
 
 def video_media_type(rel_path: str) -> str | None:
     return VIDEO_MEDIA_TYPES.get(PurePosixPath(rel_path).suffix.lower())
+
+
+def is_streamed_media(rel_path: str | None) -> bool:
+    """Whether *rel_path* names a video or a sound stem the artifact routes
+    stream with range requests."""
+    return PurePosixPath(rel_path or "").suffix.lower() in STREAMED_MEDIA_TYPES
+
+
+def streamed_media_type(rel_path: str) -> str | None:
+    return STREAMED_MEDIA_TYPES.get(PurePosixPath(rel_path).suffix.lower())
 
 
 def _seconds(value: object, field: str) -> float:
@@ -142,20 +211,29 @@ def _variant_id(value: object) -> str | None:
     return value.strip()
 
 
+def _track(value: object) -> str | None:
+    if value is None:
+        return None
+    if value not in TRACKS:
+        raise TimeAnchorRefused(f"Time anchor 'track' must be one of {', '.join(TRACKS)}")
+    return value  # type: ignore[return-value]
+
+
 def time_anchor_from_mapping(value: Mapping) -> TimeAnchor:
     """The anchor in an object whose ``kind`` is ``"time"``; raises
-    TimeAnchorRefused for a bad ``start``, ``end`` or ``variant``."""
+    TimeAnchorRefused for a bad ``start``, ``end``, ``variant`` or ``track``."""
     if value.get("kind") != TIME_ANCHOR_KIND:
         raise TimeAnchorRefused("Only time anchors are supported here")
     start = _seconds(value.get("start"), "start")
     variant = _variant_id(value.get("variant"))
+    track = _track(value.get("track"))
     end = value.get("end")
     if end is None:
-        return TimeAnchor(start, None, variant)
+        return TimeAnchor(start, None, variant, track)
     end_seconds = _seconds(end, "end")
     if end_seconds <= start:
         raise TimeAnchorRefused("Time anchor 'end' must be after 'start'")
-    return TimeAnchor(start, end_seconds, variant)
+    return TimeAnchor(start, end_seconds, variant, track)
 
 
 def parse_time_anchor(selector: object) -> TimeAnchor | None:
@@ -231,7 +309,55 @@ def parse_sidecar(data: bytes) -> Sidecar:
         _parse_scenes(value.get("scenes")), _parse_variants(value.get("variants")),
         fps=_positive(value.get("fps")), width=_pixels(size.get("width")), height=_pixels(size.get("height")),
         duration=_positive(value.get("duration")),
+        audio=_parse_audio(value.get("audio")),
     )
+
+
+def _audio_track(raw: object) -> AudioTrack | None:
+    if not isinstance(raw, dict):
+        return None
+    volume = raw.get("volume")
+    return AudioTrack(
+        file=_optional_text(raw.get("file")),
+        on=raw.get("on") is not False,
+        volume=float(volume) if isinstance(volume, (int, float)) and not isinstance(volume, bool)
+        and math.isfinite(volume) and 0 <= volume <= 10 else None,
+    )
+
+
+def _voice_lines(raw_lines: object) -> tuple[VoiceLine, ...]:
+    if not isinstance(raw_lines, list):
+        return ()
+    lines: list[VoiceLine] = []
+    for raw in raw_lines[:MAX_VOICE_LINES]:
+        if not isinstance(raw, dict) or not isinstance(raw.get("text"), str):
+            continue
+        try:
+            start = _seconds(raw.get("start"), "start")
+            end = _seconds(raw.get("end"), "end")
+        except TimeAnchorRefused:
+            continue
+        if end > start:
+            lines.append(VoiceLine(start, end, _flat(raw["text"], MAX_VOICE_LINE_TEXT), _optional_text(raw.get("file"))))
+    return tuple(sorted(lines))
+
+
+def _parse_audio(raw: object) -> SidecarAudio:
+    """The sidecar's ``audio``: ``music``, ``voiceover {voice, lines[]}`` and
+    ``sfx``, each with ``file``, ``on`` and ``volume``; a malformed track is
+    left out and unknown fields are ignored."""
+    if not isinstance(raw, dict):
+        return SidecarAudio()
+    voiceover = None
+    track = _audio_track(raw.get("voiceover"))
+    if track is not None:
+        voice = raw["voiceover"].get("voice")
+        voice = voice if isinstance(voice, dict) else {}
+        voiceover = Voiceover(
+            track, _optional_text(voice.get("id")), _optional_text(voice.get("name")),
+            _voice_lines(raw["voiceover"].get("lines")),
+        )
+    return SidecarAudio(_audio_track(raw.get("music")), voiceover, _audio_track(raw.get("sfx")))
 
 
 def _positive(value: object) -> float | None:
@@ -280,7 +406,9 @@ def _parse_scenes(raw_scenes: object) -> list[Scene]:
 
 
 def scenes_at(anchor: TimeAnchor, scenes: list[Scene]) -> list[Scene]:
-    """The scenes a moment falls in, or a range overlaps."""
+    """The scenes a moment falls in, or a range overlaps; none for a whole track."""
+    if anchor.whole_track:
+        return []
     if anchor.end is None:
         return [s for s in scenes if s.start <= anchor.start < s.end]
     return [s for s in scenes if s.start < anchor.end and anchor.start < s.end]
@@ -300,6 +428,15 @@ def match_variant(anchor: TimeAnchor, variants: list[Variant]) -> Variant | None
     raise TimeAnchorRefused(f"Time anchor 'variant' {anchor.variant!r} is not a version of this video ({known})")
 
 
+def check_track(anchor: TimeAnchor, audio: SidecarAudio) -> None:
+    """Raises TimeAnchorRefused when the anchor names a track the sidecar's
+    ``audio`` does not list, as long as it lists any (an older sidecar names
+    no tracks, so says nothing either way)."""
+    if anchor.track is None or not audio.listed or audio.has(anchor.track):
+        return
+    raise TimeAnchorRefused(f"This video has no {TRACKS[anchor.track][1].lower()} track")
+
+
 def scope_line(anchor: TimeAnchor, scenes: list[Scene] | None = None, variant: Variant | None = None) -> str:
     """``At 0:12–0:15 in the 9:16 version (scene: Features)``: where a change
     or comment is, in words. One line, at most MAX_SCOPE_LINE characters:
@@ -307,7 +444,12 @@ def scope_line(anchor: TimeAnchor, scenes: list[Scene] | None = None, variant: V
     label, else the anchor's own ``variant``."""
     start = format_time(anchor.start)
     end = format_time(anchor.end) if anchor.end is not None else start
-    line = f"At {start}" if end == start else f"At {start}–{end}"
+    if anchor.track is not None:
+        # "Voice-over, 0:12–0:20" or "Music, whole video" (ENG-6108).
+        when = "whole video" if anchor.whole_track else (start if end == start else f"{start}–{end}")
+        line = f"{TRACKS[anchor.track][1]}, {when}"
+    else:
+        line = f"At {start}" if end == start else f"At {start}–{end}"
     version = variant.label if variant is not None else anchor.variant
     if version:
         line += f" in the {_flat(version, MAX_VARIANT_CHARS)} version"
