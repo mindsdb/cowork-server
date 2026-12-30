@@ -325,9 +325,12 @@ def asks_user_question(text: str) -> str | None:
 
 # Told to both direct-answer prompts on a scheduled run.
 UNATTENDED_NOTE = (
-    "This is a scheduled run: nobody is there to reply. Never ask the user anything or offer a "
-    "follow-up. When something you need is missing, or you would decline the request, call the delegate tool."
+    "This is a scheduled run: nobody is there to reply. Never ask the user for anything or offer a "
+    "follow-up. When something you need is missing, or you would decline any part of the request, call the "
+    "delegate tool. Only when your reply fully completes the task, end it with <task-complete> on its own "
+    "last line. A reply without that line is thrown away."
 )
+_TASK_COMPLETE_RE = re.compile(r"([`*]{0,3})<task-complete ?/?>\1\Z", re.IGNORECASE)
 # Asking without a question mark, or declining. Wide on purpose: a wrong match
 # only sends the task to the agent, which records how such a run ended.
 _TASK_LEFT_OPEN_RE = re.compile(
@@ -349,6 +352,23 @@ def leaves_task_open(text: str) -> str | None:
     prose = _NOT_PROSE_RE.sub(" ", text or "")
     match = _QUESTION_RE.search(prose) or _TASK_LEFT_OPEN_RE.search(prose)
     return match.group(0) if match else None
+
+
+def finished_answer(text: str) -> str | None:
+    """A scheduled run's answer without its completion mark, or None to delegate:
+    unmarked, empty, marked twice, or marked though it asks for something or
+    declines."""
+    text = text.strip()
+    mark = _TASK_COMPLETE_RE.search(text)
+    answer = text[:mark.start()].strip() if mark else ""
+    if not answer or "task-complete" in answer.lower():
+        return None
+    return answer if leaves_task_open(answer) is None else None
+
+
+# Stop reasons that leave a reply unfinished: the token limit, or the
+# provider's own filter or refusal, which can follow part of an answer.
+CUT_OFF_REASONS = frozenset({"max_tokens", "length", "content_filter", "refusal"})
 
 
 class _RejectedAnswer(Exception):
@@ -577,7 +597,7 @@ def answer_rejection(
 
     The gate also delegates a long answer that asks the user a question
     (`asks_user_question`); the direct answer does not, see `_gate`. On a
-    scheduled run both delegate any that asks or declines (`leaves_task_open`).
+    scheduled run both need an answer marked complete (`finished_answer`).
     """
     if names_gate_tool(answer) is not None:
         return _RejectedAnswer("router_answer_named_gate_tool", "gate tool")
@@ -607,7 +627,7 @@ async def _gate(
     carry its own reason instead of reporting that the model declined, which it
     did not. An answer naming the gate's own tool, or a long one asking the
     user a question, raises it the same way; when ``unattended``, so does one
-    of any length that asks for anything or declines.
+    `finished_answer` turns down.
 
     Streaming is what makes the budget meetable: the delegate decision is the
     first event, so the ~100% delegate path pays only
@@ -664,7 +684,7 @@ async def _gate(
                 # outcome this gate must never produce.
                 response = event.response
                 if (getattr(response, "tool_calls", None)
-                        or response.stop_reason in {"max_tokens", "length"}):
+                        or response.stop_reason in CUT_OFF_REASONS):
                     return None
                 break
             if isinstance(event, StreamTextDelta):
@@ -677,15 +697,19 @@ async def _gate(
     answer = text.strip()
     if not answer:
         return None
+    if unattended:
+        finished = finished_answer(answer)
+        if finished is None:
+            logger.info("[gate] discarding a direct answer; delegating", extra={"reason": "router_answer_left_task_open"})
+            raise _RejectedAnswer("router_answer_left_task_open", "unfinished")
+        answer = finished
     rejection = answer_rejection(answer)
     # The question check is the gate's own, not in `answer_rejection`: the
     # direct answer on the user's own model checks a 300-character opening,
     # and a question there can be fine.
-    open_check = leaves_task_open if unattended else asks_user_question
-    question = open_check(answer) if rejection is None else None
+    question = asks_user_question(answer) if rejection is None else None
     if question is not None:
-        reason = "router_answer_left_task_open" if unattended else "router_answer_asked_question"
-        rejection = _RejectedAnswer(reason, question)
+        rejection = _RejectedAnswer("router_answer_asked_question", question)
     if rejection is not None:
         logger.info("[gate] discarding a direct answer; delegating", extra={"reason": rejection.reason})
         raise rejection
@@ -984,7 +1008,7 @@ async def decide_route(
     jev: Callable[[list[dict]], Awaitable[JevRoute]] | None = None,
     jev_may_fall_back: Callable[[], Awaitable[bool]] | None = None,
     ui_locale: str | None = None,
-    typed_text: str | None = None,
+    scheduled_prompt: str | None = None,
     unattended: bool = False,
 ) -> RouteDecision:
     """Choose a direct answer or safe delegation.
@@ -1006,12 +1030,12 @@ async def decide_route(
     direct but expects a web search, it goes to the agent, which reads the
     files first: the web would answer a question the files may hold.
 
-    `typed_text` is the latest message without the notes the server puts ahead
-    of it, whose own words ("scheduled run") are not a request. None reads the
-    history's latest message.
+    `scheduled_prompt` is a scheduled run's own prompt, read for a change
+    request in place of the history's latest message: that one starts with the
+    server's clock note, whose words ("scheduled run") are not a request.
 
-    `unattended` says nobody is there to reply (a scheduled run), so an answer
-    that asks anything or declines goes to the agent.
+    `unattended` says nobody is there to reply (a scheduled run), so only an
+    answer marked complete is used (`finished_answer`).
 
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
@@ -1045,7 +1069,7 @@ async def decide_route(
     if after_router_answer:
         return RouteDecision(route=DELEGATED_AGENTIC, reason="follow_up_to_router_answer")
 
-    request_text = _latest_text(history, "user") if typed_text is None else typed_text
+    request_text = _latest_text(history, "user") if scheduled_prompt is None else scheduled_prompt
     if names_change_or_approval(request_text) is not None:
         return RouteDecision(route=DELEGATED_AGENTIC, reason="write_or_approval_request")
 

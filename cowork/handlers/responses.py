@@ -1265,6 +1265,9 @@ class ResponsesHandler:
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
                     is_computer=request.computer,
+                    scheduled_prompt=(
+                        request.input if self.schedule_id is not None and isinstance(request.input, str) else None
+                    ),
                 )
                 self.turn_zdr = await self._zdr_state_quietly(turn_llm)
             except BaseException:
@@ -1813,6 +1816,7 @@ class ResponsesHandler:
         has_doc: bool = False,
         doc_open: bool = False,
         is_computer: bool = False,
+        scheduled_prompt: str | None = None,
     ) -> tuple[RouteDecision, dict | None]:
         """Run Cowork's narrow pre-Anton gate with only safe text context.
 
@@ -1947,7 +1951,7 @@ class ResponsesHandler:
                             jev=None if doc_open else jev,
                             jev_may_fall_back=jev_may_fall_back,
                             ui_locale=self.ui_locale,
-                            typed_text=_typed_text(harness_input),
+                            scheduled_prompt=scheduled_prompt,
                             unattended=self.schedule_id is not None,
                         )
                     gate_ms = round((time.monotonic() - gate_started) * 1000)

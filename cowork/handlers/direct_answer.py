@@ -30,6 +30,7 @@ from cowork.deployment_identity import identity_for_turn
 from cowork.handlers.response_routing import (
     ANSWER_HISTORY_MESSAGES,
     ANSWER_MESSAGE_CHARS,
+    CUT_OFF_REASONS,
     _DELEGATE_TOOL,
     _END,
     UNATTENDED_NOTE,
@@ -37,7 +38,7 @@ from cowork.handlers.response_routing import (
     _close,
     _text_history,
     answer_rejection,
-    leaves_task_open,
+    finished_answer,
     products_named,
 )
 from cowork.host_skills import product_facts
@@ -167,7 +168,7 @@ class DirectAnswer:
                     self.served_model = _served_model(response)
                     if getattr(response, "tool_calls", None):
                         self.ended_early = "tool_call"
-                    elif response.stop_reason in {"max_tokens", "length"}:
+                    elif response.stop_reason in CUT_OFF_REASONS:
                         self.ended_early = "cut_off"
                     return
                 if isinstance(event, StreamToolUseStart):
@@ -348,7 +349,7 @@ async def start_answer(
                 response = event.response
                 if getattr(response, "tool_calls", None):
                     return await _delegated(events, "tool_call")
-                if response.stop_reason in {"max_tokens", "length"}:
+                if response.stop_reason in CUT_OFF_REASONS:
                     return await _delegated(events, "cut_off")
                 served_model = _served_model(response)
                 complete = True
@@ -410,8 +411,8 @@ async def complete_answer(
     ui_locale: str | None = None, unattended: bool = False,
 ) -> CompletedAnswer | None:
     """The whole direct answer, for a turn that does not stream or a scheduled
-    run (`unattended`, which also delegates an answer that asks for
-    anything or declines), or None to delegate. Nothing is shown or saved before it
+    run (`unattended`, which also delegates an answer not marked
+    complete, see `finished_answer`), or None to delegate. Nothing is shown or saved before it
     returns, so everything the streamed answer can only log after its opening
     delegates here instead: a failure part way, a late tool call or cut-off,
     and a rejected answer, checked whole."""
@@ -434,9 +435,12 @@ async def complete_answer(
     text = "".join(parts).strip()
     if not text:
         return None
+    if unattended:
+        finished = finished_answer(text)
+        if finished is None:
+            return _delegating("left_task_open")
+        text = finished
     rejection = answer_rejection(text, allowed_products=allowed_products(model=binding.model, history=history))
     if rejection is not None:
         return _delegating(rejection.reason)
-    if unattended and leaves_task_open(text) is not None:
-        return _delegating("left_task_open")
     return CompletedAnswer(text=text, served_model=answer.served_model)

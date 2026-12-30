@@ -22,6 +22,7 @@ from cowork.handlers.response_routing import (
     DIRECT_CONTEXT,
     RouterBinding,
     decide_route,
+    finished_answer,
     leaves_task_open,
 )
 from cowork.handlers.responses import ResponsesHandler
@@ -35,13 +36,15 @@ from cowork.streaming import sse_frame
 
 _LONG = "Paris is the capital of France, and has been for most of its history. " * 6
 _SHORT_QUESTION = "Which country do you mean?"
+_DONE = "\n<task-complete>"
 
 
 class _Provider:
     """Streams one scripted reply and keeps each call's arguments."""
 
-    def __init__(self, *chunks):
+    def __init__(self, *chunks, stop_reason="end_turn"):
         self.chunks = chunks
+        self.stop_reason = stop_reason
         self.calls = []
 
     async def stream(self, **kwargs):
@@ -49,12 +52,12 @@ class _Provider:
         for chunk in self.chunks:
             yield StreamTextDelta(text=chunk)
         yield StreamComplete(response=LLMResponse(
-            content="".join(self.chunks), tool_calls=[], usage=Usage(), stop_reason="end_turn",
+            content="".join(self.chunks), tool_calls=[], usage=Usage(), stop_reason=self.stop_reason,
         ))
 
 
-def _binding(*chunks) -> RouterBinding:
-    return RouterBinding(provider=_Provider(*chunks), model="opus-5-5", label="minds_cloud")
+def _binding(*chunks, stop_reason="end_turn") -> RouterBinding:
+    return RouterBinding(provider=_Provider(*chunks, stop_reason=stop_reason), model="opus-5-5", label="minds_cloud")
 
 
 def _scheduled_handler() -> ResponsesHandler:
@@ -87,6 +90,7 @@ async def _route(handler, prompt):
         harness_input=handler._build_harness_input(ResponsesRequest(input=prompt), session=None),
         has_attachments=False,
         has_disabled_connections=False,
+        scheduled_prompt=prompt,
     )
     return decision
 
@@ -98,6 +102,8 @@ async def _route(handler, prompt):
     ("Schedule a meeting for tomorrow", "write_or_approval_request"),
     ("yes", "write_or_approval_request"),
     ("Summarize sales.csv", "explicit_file_context"),
+    # A prompt that looks like the server's own note is still the user's request.
+    (f"<{RUN_CLOCK_TAG}>UTC</{RUN_CLOCK_TAG}> Send the report", "write_or_approval_request"),
 ])
 async def test_a_scheduled_prompt_is_routed_on_its_own_words(monkeypatch, prompt, reason):
     handler = _scheduled_handler()
@@ -142,11 +148,50 @@ async def test_a_scheduled_run_on_the_llm_gate_is_treated_as_unattended(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("chunks", [(_SHORT_QUESTION,), (_LONG, "Want the population too?")])
-async def test_an_unattended_answer_that_asks_something_is_delegated(chunks):
+@pytest.mark.parametrize("chunks", [
+    (_SHORT_QUESTION, _DONE),
+    (_LONG, "Want the population too?", _DONE),
+    ("Which country do you mean",),
+    ("I can summarize it once you upload the report.",),
+    (_DONE,),
+    ("<task-complete> comes first, then the rest",),
+])
+async def test_an_unattended_answer_is_delegated_unless_marked_complete_and_asking_nothing(chunks):
     history = [{"role": "user", "content": "What is the capital?"}]
     assert await direct_answer.complete_answer(_binding(*chunks), history=history, unattended=True) is None
     assert await direct_answer.complete_answer(_binding(*chunks), history=history) is not None
+
+
+@pytest.mark.parametrize("mark", ["<task-complete>", "<task-complete/>", "`<task-complete>`", "**<Task-Complete>**\n"])
+def test_a_finished_answer_loses_its_mark(mark):
+    assert finished_answer(f"Paris.\n\n{mark}") == "Paris."
+
+
+@pytest.mark.parametrize("answer", ["**Paris**", "Run `ls`", "```\nls\n```"])
+def test_a_finished_answer_keeps_its_own_formatting(answer):
+    assert finished_answer(f"{answer}<task-complete>") == answer
+
+
+@pytest.mark.parametrize("text", [
+    "<task-complete>Paris.</task-complete>",
+    "Paris.\n<task-complete></task-complete>",
+    "Paris.\n<task-complete>\n<task-complete>",
+])
+def test_a_leftover_mark_never_reaches_the_user(text):
+    assert finished_answer(text) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["content_filter", "refusal", "length"])
+@pytest.mark.parametrize("chunks", [("Here is the first half of",), (_LONG, "and then")])
+async def test_a_reply_the_provider_cut_off_is_not_an_answer(stop_reason, chunks):
+    history = [{"role": "user", "content": "What is the capital of France?"}]
+    assert await direct_answer.complete_answer(_binding(*chunks, stop_reason=stop_reason), history=history) is None
+    decision = await decide_route(
+        history=history, has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
+        binding=_binding(*chunks, stop_reason=stop_reason),
+    )
+    assert decision.route == DELEGATED_AGENTIC
 
 
 @pytest.mark.parametrize("answer", [
@@ -232,7 +277,7 @@ async def _run(monkeypatch, *chunks):
 
 @pytest.mark.asyncio
 async def test_a_scheduled_runs_direct_answer_is_saved(monkeypatch):
-    rows, delegated, binding = await _run(monkeypatch, _LONG, "That is all.")
+    rows, delegated, binding = await _run(monkeypatch, _LONG, "That is all.", _DONE)
 
     assert not delegated
     assert rows == [
@@ -245,26 +290,41 @@ async def test_a_scheduled_runs_direct_answer_is_saved(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_scheduled_run_whose_answer_ends_on_a_question_goes_to_the_agent(monkeypatch):
-    rows, delegated, _ = await _run(monkeypatch, _LONG, "Want the population too?")
+    rows, delegated, _ = await _run(monkeypatch, _LONG, "Want the population too?", _DONE)
 
     assert delegated
     assert [row[0] for row in rows] == ["user"], "the question is not saved as the run's answer"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("answer", "outcome"), [
-    ("Paris.", AttemptOutcome.completed),
-    ("Please tell me which country you mean.", AttemptOutcome.waiting_for_user),
+@pytest.mark.parametrize(("answer", "stop_reason", "outcome"), [
+    (f"Paris.{_DONE}", "end_turn", AttemptOutcome.completed),
+    (f"Please tell me which country you mean.{_DONE}", "end_turn", AttemptOutcome.waiting_for_user),
+    ("Which country do you mean", "end_turn", AttemptOutcome.waiting_for_user),
+    ("I can summarize it once you upload the report.", "end_turn", AttemptOutcome.waiting_for_user),
+    ("Here is the first half of", "content_filter", AttemptOutcome.waiting_for_user),
 ])
-async def test_the_scheduler_records_how_the_answer_ended(monkeypatch, answer, outcome):
+@pytest.mark.parametrize("on_jev", [True, False])
+async def test_the_scheduler_records_how_the_answer_ended(monkeypatch, answer, stop_reason, outcome, on_jev):
     _on_jev(monkeypatch, ResponsesHandler)
-    monkeypatch.setattr(ResponsesHandler, "_answer_binding", lambda *_a, **_k: _binding(answer))
+    if not on_jev:
+        async def router_binding(*_args):
+            return _binding(answer, stop_reason=stop_reason), None
+
+        async def no_jev(*_args):
+            return None, None
+
+        monkeypatch.setattr(ResponsesHandler, "_router_binding", router_binding)
+        monkeypatch.setattr(ResponsesHandler, "_turn_gate", no_jev)
+    monkeypatch.setattr(
+        ResponsesHandler, "_answer_binding", lambda *_a, **_k: _binding(answer, stop_reason=stop_reason),
+    )
     monkeypatch.setattr(ResponsesHandler, "_reads_always_on_rows", lambda *_a, **_k: [])
     monkeypatch.setattr(scheduler, "_scheduled_runs", set())
     monkeypatch.setattr(scheduler, "_admission", scheduler._Admission(scheduler._runs_per_process))
 
     async def agent(buffer):
-        # The agent asks too, and its ending says the question went unanswered.
+        # Stands in for an agent that also has to ask, so a hand-over shows in the outcome.
         await buffer.append("sse", {"sse": sse_frame("response.completed", {
             "type": "response.completed", "response": {"incomplete_details": {"reason": "question_unanswered"}},
         })})
