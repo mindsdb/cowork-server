@@ -680,8 +680,9 @@ def _restore_after_refused_save(
     Any other ending leaves it narrowed, and so does any refusal from a
     publisher that isn't MindsHub's (is_mindshub_publish_url), whose order
     of writes this can't know. A restore that fails leaves it narrowed too,
-    which only refuses wider re-publishes, and is logged: the save answers
-    with the upload's refusal either way."""
+    which refuses wider re-publishes and can hide the artifact from
+    colleagues, and is logged: the save answers with the upload's refusal
+    either way."""
     if (
         narrowing is None
         or scope is None

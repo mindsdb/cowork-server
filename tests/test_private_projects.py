@@ -1356,7 +1356,13 @@ def test_the_project_owner_gives_someone_elses_artifact_back(client, org):
     assert not (Path(created["path"]) / ".anton" / "artifacts" / "bobs-chart").exists()
 
 
-def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted_product_permissions):
+@pytest.mark.parametrize(
+    ("mode", "owner_only", "hidden"),
+    [("restricted", True, True), ("password", False, True), ("public", False, False)],
+)
+def test_owner_only_artifacts_are_hidden_from_other_members(
+    client, org, granted_product_permissions, mode, owner_only, hidden
+):
     from cowork.models.artifact_identity import ArtifactIdentity
     from cowork.models.artifact_owner_choice import ArtifactOwnerChoice
 
@@ -1383,8 +1389,8 @@ def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted
             canonical_artifact_id=f"artifact/{artifact_id}",
         ))
         raw.add(ArtifactOwnerChoice(
-            org_id=UUID(org), artifact_key=f"artifact/{artifact_id}", access_mode="restricted",
-            published=True, owner_user_id=UUID(ALICE), owner_only=True,
+            org_id=UUID(org), artifact_key=f"artifact/{artifact_id}", access_mode=mode,
+            published=True, owner_user_id=UUID(ALICE), owner_only=owner_only,
         ))
         raw.commit()
 
@@ -1393,8 +1399,14 @@ def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted
         assert res.status_code == 200, res.text
         return {card["slug"] for card in res.json()}
 
+    def reviewed(user):
+        path = f"/api/v1/artifacts/workspace/{pid}/{artifact_id}/review"
+        return client.get(path, headers=_h(org, user)).status_code
+
     assert "secret" in listed(ALICE)
-    assert "secret" not in listed(BOB)
+    assert ("secret" not in listed(BOB)) is hidden
+    assert reviewed(ALICE) == 200
+    assert reviewed(BOB) == (404 if hidden else 200)
 
 
 def test_the_project_owner_deletes_someone_elses_artifact(client, org, monkeypatch, granted_product_permissions):

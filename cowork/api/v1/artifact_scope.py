@@ -556,8 +556,8 @@ def _visible_lookup(
     session: ScopedSession, *, project_ref: str, artifact_id: str, hide_owner_only: bool
 ) -> _Lookup:
     """_lookup_for_request, refused as not found when the artifact's owner
-    kept it to themselves ("Only me") and the caller is someone else
-    (ENG-4943), in the same database unit."""
+    kept it "Only me" or behind a password and the caller is someone else
+    (owner_only_hidden), in the same database unit."""
     lookup = _lookup_for_request(session, project_ref=project_ref, artifact_id=artifact_id)
     if hide_owner_only:
         from cowork.services.artifact_owner_choice import owner_only_hidden
@@ -579,7 +579,7 @@ async def _review(
     review_artifact_and_read: the location row's folder when the row answers
     the request, else a scan of the project's roots, whose folders are then
     recorded unless they leave the row as it is. ``hide_owner_only`` off
-    finds an artifact its owner kept to themselves too, for the project
+    finds an artifact its owner hides from others too, for the project
     owner's removal of it."""
     artifact_id = _canonical_or_400(artifact_id)
     lookup = await run_db(
