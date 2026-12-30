@@ -37,7 +37,7 @@ _CHECKBOX = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[([ xX])\](?:[ \t]+(.
 
 #: What an agent may write otherwise than the page does when it names a criterion (``_loose``): the bullet and the
 #: checkbox it copies, the shape of its quotes and dashes, and the marks around a word.
-_COPIED_CHECKBOX = re.compile(r"(?:(?:[-*+]|\d{1,9}[.)])\s+)?(?:\[[ xX]\](?:\s+|$))?")
+_COPIED_CHECKBOX = re.compile(r"(?:(?:[-*+]|\d{1,9}[.)])\s+)?(\[[ xX]\](?:\s+|$))?")
 _STRAIGHT = str.maketrans(dict.fromkeys("‘’‚‛′", "'") | dict.fromkeys("“”„‟″", '"') | dict.fromkeys("‐‑‒–—―−", "-"))
 _STYLE_MARKS = re.compile(r"[*_~`]")
 _DASHES = re.compile(r"-+")
@@ -65,8 +65,8 @@ class AcceptanceCheck(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     criterion: str = Field(min_length=1, description=(
-        "The criterion's text as the User story has it, or its start when no other criterion starts that way. Cowork"
-        " drops a bullet or a checkbox you copy with it."
+        "The criterion's text as the User story has it, or its start, with no full stop at its end, when no other"
+        " criterion starts that way. Cowork drops a bullet or a checkbox you copy with it."
     ))
     met: bool = Field(description="true ticks the criterion's checkbox, and false clears it.")
 
@@ -438,17 +438,23 @@ def _loose(text: str) -> str:
 
 def _matching(*, criteria: Sequence[_Criterion], text: str) -> list[_Criterion]:
     """The criteria ``text`` may name: by its whole text, or by a beginning no other criterion has, as the page writes
-    them, and else the same way without the differences ``_loose`` drops. Text that ends in dots is a beginning."""
+    them, and else the same way without the differences ``_loose`` drops. There, text that ends in dots is a beginning,
+    and any other that ends in a full stop or starts with a copied checkbox is a whole text, so a criterion that the
+    user made longer since is no match."""
     same = [criterion for criterion in criteria if criterion.text == text]
     begins = [criterion for criterion in criteria if text and criterion.text.startswith(text)]
     if same or len(begins) == 1:
         return same or begins
     start = _CUT_SHORT.sub("", text)
     loose = _loose(start)
-    same = [criterion for criterion in criteria if loose and _loose(criterion.text) == loose]
-    if same and start == text:
-        return same
-    return [criterion for criterion in criteria if loose and _loose(criterion.text).startswith(loose)]
+    if not loose:
+        return []
+    if start == text:
+        same = [criterion for criterion in criteria if _loose(criterion.text) == loose]
+        copied = _COPIED_CHECKBOX.match(text)
+        if same or copied and copied[1] or _STYLE_MARKS.sub("", text).endswith("."):
+            return same
+    return [criterion for criterion in criteria if _loose(criterion.text).startswith(loose)]
 
 
 def _named(*, criteria: Sequence[_Criterion], check: AcceptanceCheck) -> _Criterion:

@@ -262,6 +262,19 @@ def test_a_criterion_whose_marks_differ_is_never_guessed():
         assert str(refusal(page, checks=[check(sent)])) == "criterion_not_found"
 
 
+@pytest.mark.parametrize("sent", [
+    "It shows the error.", "it shows the ERROR.", "**It shows the error.**", "- [ ] It shows the error", "[x] It shows the error.",
+])
+def test_a_whole_sentence_never_names_the_criterion_the_user_made_stricter(sent):
+    page = "## Acceptance criteria\n\n- [ ] It retries.\n- [ ] It shows the error in the window and in the log.\n"
+    refused = refusal(page, checks=[check(sent)])
+    assert str(refused) == "criterion_not_found"
+    assert '"It shows the error in the window and in the log."' in refused.hint
+    # Cut short, or with neither mark, it is a beginning.
+    for start in ("It shows the error...", "- [ ] It shows the error…", "it shows the error", "- It shows the error"):
+        assert after_update(page, checks=[check(start)]) == page.replace("[ ] It shows", "[x] It shows")
+
+
 def test_a_refused_check_says_that_state_was_not_saved_either():
     for page, checks in ((STORY, [check("It sings.")]), (STORY, [check("It")]), ("# Plan\n", [check("It sings.")])):
         assert refusal(page, checks=checks).hint.endswith("Nothing changed.")
