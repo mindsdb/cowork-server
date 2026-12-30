@@ -42,8 +42,11 @@ class MindsHubWorkspace(BaseModel):
 
     ``role`` is the caller's own strongest standing on this workspace, which MindsHub
     derives per row. Unvalidated against a fixed set on purpose: MindsHub owns the
-    vocabulary (``manager`` / ``member`` today), and a value this repo does not
-    recognize should render as itself rather than fail the whole listing.
+    vocabulary (``manager`` / ``member`` / ``viewer`` today), and a value this repo does
+    not recognize should render as itself rather than fail the whole listing.
+
+    ``can_use`` is False on a workspace the caller may only view: no keys, no turns.
+    None (an older MindsHub that does not send it) counts as usable.
     """
 
     id: str
@@ -52,6 +55,7 @@ class MindsHubWorkspace(BaseModel):
     is_default: bool = False
     archived_at: Optional[str] = None
     role: str = ""
+    can_use: Optional[bool] = None
 
 
 class MindsHubWorkspaceListing(BaseModel):
@@ -149,12 +153,23 @@ def resolve_active(
     """
     if stored_id:
         for workspace in workspaces:
-            if workspace.id == stored_id:
+            # A pick the caller may now only view falls through, as MindsHub's own session pick does.
+            if workspace.id == stored_id and workspace.can_use is not False:
                 return workspace
     for workspace in workspaces:
         if workspace.is_default:
             return workspace
-    return workspaces[0] if workspaces else None
+    # Never land on a view-only row when a usable one exists.
+    usable = [workspace for workspace in workspaces if workspace.can_use is not False]
+    return (usable or workspaces)[0] if workspaces else None
+
+
+def clear_pick_if_still(settings, workspace_id: str) -> bool:
+    """Clear the stored pick only while it still names ``workspace_id``; a newer pick survives."""
+    if settings.load().hub_workspace_id != workspace_id:
+        return False
+    settings.upsert_setting("hub_workspace_id", "")
+    return True
 
 
 def forget_stale_mindshub_workspace(*, org_id: str, user_id: str, workspace_id: str) -> None:
@@ -177,9 +192,7 @@ def forget_stale_mindshub_workspace(*, org_id: str, user_id: str, workspace_id: 
     session = None
     try:
         session = get_open_session()
-        settings = SettingService(session, scope)
-        if settings.load().hub_workspace_id == workspace_id:
-            settings.upsert_setting("hub_workspace_id", "")
+        clear_pick_if_still(SettingService(session, scope), workspace_id)
     except Exception:
         logger.warning(
             "could not clear stale hub workspace pick for org %s user %s",
@@ -197,13 +210,14 @@ def selectable(
 
     Archiving stamps a date and changes nothing else, so MindsHub keeps returning an
     archived workspace in every listing and the filtering is the client's to do.
+    A workspace the caller may only view is left off too: no turn can run there.
     The active one stays on the list either way, so the row under the check can
     never vanish from beneath it. Matches the console's rule.
     """
     return [
         workspace
         for workspace in workspaces
-        if not workspace.archived_at or workspace.id == active_id
+        if workspace.id == active_id or (not workspace.archived_at and workspace.can_use is not False)
     ]
 
 

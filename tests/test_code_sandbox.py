@@ -960,7 +960,7 @@ async def test_a_turn_leaves_a_linked_folder_out_of_its_grants(
         rows = [harness._AttachedFile(path=str(link / "sales.csv"), filename="sales.csv")]
     link.symlink_to(alices_memory, target_is_directory=True)
 
-    async def attachments(conversation, *, scope):
+    async def attachments(conversation, *, scope, project_path=None):
         return rows
 
     monkeypatch.setattr(harness, "_read_attachments", attachments)
@@ -1313,7 +1313,7 @@ async def test_a_persons_turn_grants_its_skills_and_attachments(personal_deploym
     attachment.parent.mkdir(parents=True)
     attachment.write_text("a,b\n", encoding="utf-8")
 
-    async def attachments(conversation, *, scope):
+    async def attachments(conversation, *, scope, project_path=None):
         return [harness._AttachedFile(path=str(attachment), filename="sales.csv")]
 
     own_skill = _project(tmp_path, "alice-skills", "own")
@@ -1616,7 +1616,7 @@ def _run_probe_handler(monkeypatch, *, scope: TenantScope) -> list[dict]:
     monkeypatch.setattr(
         probe_handler, "_read_probe_settings", lambda _session: SimpleNamespace(resolved_planning_provider=None),
     )
-    monkeypatch.setattr("cowork.services.providers.web_tool_kwargs_for", lambda _provider: {})
+    monkeypatch.setattr("cowork.services.providers.web_tool_kwargs_for", lambda _provider, **_: {})
     store = SubmissionStore()
     monkeypatch.setattr(probe_handler, "store", store)
     submission_id = store.stage(
@@ -1736,7 +1736,7 @@ async def test_a_sandboxed_backend_preview_mints_no_token(landlock_alone, monkey
     from cowork.services import artifacts
 
     folder = _backend_artifact(tmp_path, port=26866)
-    monkeypatch.setattr(artifacts, "_artifact_root_for", lambda path, *, scope: folder)
+    monkeypatch.setattr(artifacts, "_artifact_root_for", lambda path, *, scope, container=None: folder)
     monkeypatch.setattr(artifacts, "_PREVIEW_MOUNTS", {})
     monkeypatch.setattr(artifacts, "_ensure_backend_running", _never)
 

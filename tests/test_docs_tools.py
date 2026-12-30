@@ -120,14 +120,14 @@ def test_the_edit_report_names_words_the_person_typed_after_the_agent_read_the_d
     _call(defs, session, "create_doc", title="Plan", markdown="Ship the beta.")
     full = _text(_call(defs, session, "read_doc", doc="Plan"))
     para = re.search(r"\[(b_[a-z0-9]{8})\] paragraph", full).group(1)
-    real_apply = service.apply
+    real_submit = doc_tools.submit
 
-    def person_types_first(folder, ops, **kw):
+    async def person_types_first(folder, edit):
         service.apply(folder, [{"op": "update", "id": para, "set": {"text": "Ship the beta. Call legal first."}}],
                       by="user")
-        return real_apply(folder, ops, **kw)
+        return await real_submit(folder, edit)
 
-    monkeypatch.setattr(doc_tools, "apply", person_types_first)
+    monkeypatch.setattr(doc_tools, "submit", person_types_first)
     out = _text(_call(defs, session, "edit_doc", doc="Plan", ops=[
         {"op": "replace", "target": para, "markdown": "Ship the beta on Monday."}]))
     assert "Words this edit took out: “Call legal first.”" in out
@@ -158,6 +158,23 @@ def test_an_edit_that_rewrites_a_block_names_the_words_it_took_out(tools):
         {"op": "replace", "target": para, "markdown": "Mitigation owner: Priya. Owners meet on Fridays at ten."},
     ]))
     assert "took out" not in out
+
+
+def test_an_edit_that_takes_a_charts_table_says_the_chart_kept_its_numbers(tools):
+    defs, session, _ = tools
+    _call(defs, session, "create_doc", title="Costs", markdown=(
+        "| Vendor | Price |\n| --- | ---: |\n| Acme | 10 |\n\n"
+        '```chart\n{"type":"bar","title":"Cost","source":{"table":"previous","x":"Vendor","y":["Price"]}}\n```'))
+    full = _text(_call(defs, session, "read_doc", doc="Costs"))
+    table = re.search(r"\[(b_[a-z0-9]{8})\] table", full).group(1)
+    chart = re.search(r"\[(b_[a-z0-9]{8})\] chart", full).group(1)
+    out = _text(_call(defs, session, "edit_doc", doc="Costs", ops=[
+        {"op": "delete", "target": table}, {"op": "update", "id": chart, "set": {"chart": "line"}}]))
+    assert f"now keeping a copy of the last numbers: “Cost” [{chart}]" in out
+    # Said once, by the edit that did it.
+    out = _text(_call(defs, session, "edit_doc", doc="Costs", ops=[
+        {"op": "insert", "position": "start", "markdown": "| Vendor | Cost |\n| --- | ---: |\n| Acme | 12 |"}]))
+    assert "keeping a copy" not in out
 
 
 def test_an_edit_that_leaves_text_twice_says_so(tools):

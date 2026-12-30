@@ -83,6 +83,31 @@ class TestInferenceCredential:
         assert runtime_credential.get_minds_credential() is None
         assert inference_api_key_str(settings, Provider.MINDS_CLOUD) == expected
 
+    @pytest.mark.parametrize("stored, expected", [(None, ""), ("mdb_stored", "mdb_stored")])
+    def test_a_sign_in_and_out_during_a_turn_never_bills_the_login_token(self, stored, expected):
+        from pydantic import SecretStr
+
+        from cowork.common.settings.user_settings import (
+            Provider,
+            UserSettings,
+            get_user_settings,
+            inference_api_key_str,
+            use_turn_settings,
+        )
+        from cowork.db.scoped import LOCAL_SCOPE
+
+        # The turn loads signed out; the sign-in and sign-out both land while it runs.
+        turn = UserSettings(minds_api_key=SecretStr(stored) if stored else None)
+        with use_turn_settings(LOCAL_SCOPE, turn):
+            runtime_credential.hand_over("jwt", ORG_A)
+            settings = get_user_settings(LOCAL_SCOPE)
+            # Only the copy is marked, never the turn's shared snapshot.
+            assert (settings._runtime_minds_credential, turn._runtime_minds_credential) == (True, False)
+            runtime_credential.clear_minds_credential()
+
+            assert inference_api_key_str(settings, Provider.MINDS_CLOUD) == expected
+            assert inference_api_key_str(get_user_settings(LOCAL_SCOPE), Provider.MINDS_CLOUD) == expected
+
     def test_a_stored_key_with_no_desktop_login_still_bills(self):
         from pydantic import SecretStr
 
@@ -143,6 +168,27 @@ class TestRefresh:
         inference_key.refresh_inference_key("jwt", ORG_A)
 
         http.post.assert_not_called()
+
+    def test_a_forced_refresh_replaces_even_a_fresh_key(self, http):
+        # A view-only refusal means the held key's workspace no longer serves turns.
+        runtime_credential.set_inference_key(_key(minutes_left=50))
+
+        inference_key.refresh_inference_key("jwt", ORG_A, force=True)
+
+        assert runtime_credential.get_inference_key().value == "mdb_new"
+
+    def test_a_view_only_refusal_remints_off_the_callers_thread(self, http):
+        with patch.object(inference_key, "threading") as threads:
+            inference_key.remint_after_view_only()
+        kwargs = threads.Thread.call_args.kwargs
+        assert kwargs["target"] is inference_key.refresh_inference_key
+        assert kwargs["args"] == ("jwt", ORG_A)
+        assert kwargs["kwargs"] == {"force": True}
+
+    def test_a_view_only_refusal_without_a_hand_over_mints_nothing(self):
+        with patch.object(inference_key, "threading") as threads:
+            inference_key.remint_after_view_only()
+        threads.Thread.assert_not_called()
 
     def test_an_ageing_key_is_replaced_but_not_revoked(self, http):
         runtime_credential.set_inference_key(_key(minutes_left=40))
@@ -380,6 +426,53 @@ class TestRoute:
         refresh.assert_called_once_with("jwt", ORG_A)
         assert runtime_credential.get_organization() == ORG_A
 
+    def test_a_read_during_sign_in_never_gets_the_login_token(self, client, monkeypatch):
+        seen = []
+        reader = threading.Thread(target=lambda: seen.append(runtime_credential.get_inference_credential()))
+        pin = runtime_credential.set_organization
+
+        def read_before_the_pin(organization_id):
+            # Another thread bills between the token landing and its organization.
+            reader.start()
+            reader.join(0.2)
+            pin(organization_id)
+
+        monkeypatch.setattr(runtime_credential, "set_organization", read_before_the_pin)
+        with patch("cowork.api.v1.endpoints.runtime_credential.refresh_inference_key"):
+            client.put("/api/v1/runtime-credential/minds", json={"value": "jwt", "organization_id": ORG_A})
+        reader.join(5)
+
+        assert seen == [None]
+
+    def test_a_sign_out_waits_for_a_hand_over_in_progress(self):
+        # Interleaved, it could clear the token before the hand-over and the organization after it.
+        runtime_credential.hand_over("jwt", ORG_A)
+        sign_out = threading.Thread(target=runtime_credential.clear_minds_credential)
+        with runtime_credential._pair_lock:
+            sign_out.start()
+            sign_out.join(0.2)
+            held = (runtime_credential.get_minds_credential(), runtime_credential.get_organization())
+        sign_out.join(5)
+
+        assert held == ("jwt", ORG_A)
+        assert runtime_credential.get_hand_over() == (None, None)
+
+    def test_the_organization_read_waits_for_the_pin(self, monkeypatch):
+        seen = []
+        reader = threading.Thread(target=lambda: seen.append(runtime_credential.get_hand_over()))
+        pin = runtime_credential.set_organization
+
+        def read_before_the_pin(organization_id):
+            reader.start()
+            reader.join(0.2)
+            pin(organization_id)
+
+        monkeypatch.setattr(runtime_credential, "set_organization", read_before_the_pin)
+        runtime_credential.hand_over("jwt", ORG_A)
+        reader.join(5)
+
+        assert seen == [("jwt", ORG_A)]
+
     def test_a_token_without_an_org_keeps_the_pin(self, client):
         runtime_credential.set_organization(ORG_A)
         with patch(
@@ -603,9 +696,13 @@ class TestTimeBudget:
     def test_a_mint_that_lands_after_the_budget_is_revoked(self, http, monkeypatch):
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.1)
         landed = MagicMock(is_success=True)
-        http.post.side_effect = lambda *a, **k: time.sleep(0.3) or landed
+        # Held until the caller has given up, so the mint lands late however
+        # slowly the runner schedules either thread.
+        released = threading.Event()
+        http.post.side_effect = lambda *a, **k: released.wait(5) and landed
 
         inference_key.refresh_inference_key("jwt", ORG_A)
+        released.set()
         instance_id = http.post.call_args.kwargs["json"]["instance_id"]
         deadline = time.monotonic() + 2
         while not http.delete.called and time.monotonic() < deadline:
@@ -621,9 +718,11 @@ class TestTimeBudget:
         monkeypatch.setattr(inference_key, "_MINT_BUDGET_S", 0.1)
         landed = MagicMock(is_success=False, is_server_error=status >= 500, status_code=status)
         posted = threading.Event()
-        http.post.side_effect = lambda *a, **k: time.sleep(0.3) or posted.set() or landed
+        released = threading.Event()
+        http.post.side_effect = lambda *a, **k: released.wait(5) and (posted.set() or landed)
 
         inference_key.refresh_inference_key("jwt", ORG_A)
+        released.set()
         instance_id = http.post.call_args.kwargs["json"]["instance_id"]
         assert posted.wait(2)
         deadline = time.monotonic() + (2 if revoked else 0.3)

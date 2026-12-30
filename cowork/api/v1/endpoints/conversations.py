@@ -28,7 +28,12 @@ from cowork.services.conversation_folders import (
     folder_refusal,
 )
 from cowork.services.conversations import ConversationService, InvalidPaginationParams
-from cowork.services.project_access import visible_project_or_none
+from cowork.services.project_access import (
+    VIEWER_RUN_REFUSAL,
+    ProjectRoleRefused,
+    require_project_editor,
+    visible_project_or_none,
+)
 from cowork.services.task_objects import TaskObjectService
 
 # AuthenticatedInOrgMode, declared explicitly: ScopedSessionDep already fails
@@ -109,7 +114,12 @@ def _list_conversations(
     )
 
 
-@router.post("/", status_code=status.HTTP_201_CREATED, response_model=ConversationListItem)
+@router.post(
+    "/",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ConversationListItem,
+    dependencies=[Depends(require(WindowProof))],
+)
 async def create_conversation(body: ConversationCreateRequest, scope: TenantScopeDep):
     unit = run_db if body.project_id is not None else run_efs_unit
     return await unit(partial(_create_conversation, body=body), scope=scope)
@@ -133,6 +143,9 @@ def _create_conversation(scoped: ScopedSession, *, body: ConversationCreateReque
     except ValueError as e:
         # e.g. a project_id that isn't visible in this scope
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        # A viewer of the project: tasks there are its owner's and editors'.
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     return _serialize_conversation(conversation)
 
 
@@ -149,7 +162,7 @@ def get_conversation(conversation_id: UUID, scoped: ScopedSessionDep):
     )
 
 
-@router.patch("/{conversation_id}", response_model=ConversationListItem)
+@router.patch("/{conversation_id}", response_model=ConversationListItem, dependencies=[Depends(require(WindowProof))])
 async def update_conversation(conversation_id: UUID, body: ConversationUpdateRequest, scope: TenantScopeDep):
     # A project named by name may be the general one, provisioned on first use.
     unit = run_efs_unit if body.project_id is None and body.project else run_db
@@ -176,9 +189,15 @@ def _update_conversation(
         )
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
 
-@router.post("/{conversation_id}/move", response_model=ConversationListItem)
+@router.post(
+    "/{conversation_id}/move",
+    response_model=ConversationListItem,
+    dependencies=[Depends(require(WindowProof))],
+)
 async def move_conversation(conversation_id: UUID, body: ConversationMoveRequest, scope: TenantScopeDep):
     """Move a task to another project. With `move_objects` (default), the
     artifacts the task created are relocated into the destination project;
@@ -207,6 +226,12 @@ def _move_conversation(
         dest = svc.project_by_name(body.project)
     if dest is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Destination project not found")
+    # Before anything is relocated into it: a viewer of the destination
+    # brings no task or file into it (ENG-5283).
+    try:
+        require_project_editor(scoped, dest.id, refusal=VIEWER_RUN_REFUSAL)
+    except ProjectRoleRefused as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
 
     source = conversation.project
     if body.move_objects and source is not None and dest.id != source.id:
@@ -246,7 +271,7 @@ def get_messages(
     return page.model_dump(by_alias=True)
 
 
-@router.delete("/{conversation_id}")
+@router.delete("/{conversation_id}", dependencies=[Depends(require(WindowProof))])
 async def delete_conversation(conversation_id: UUID, scope: TenantScopeDep):
     found = await run_efs_unit(
         lambda session: ConversationService(session).delete_conversation(conversation_id), scope=scope
@@ -256,7 +281,7 @@ async def delete_conversation(conversation_id: UUID, scope: TenantScopeDep):
     return {"ok": True}
 
 
-@router.delete("/{conversation_id}/turns/{message_id}")
+@router.delete("/{conversation_id}/turns/{message_id}", dependencies=[Depends(require(WindowProof))])
 async def delete_conversation_turn(conversation_id: UUID, message_id: UUID, scope: TenantScopeDep):
     """Delete a turn (user+assistant exchange) and everything after it.
 
@@ -342,7 +367,7 @@ def add_conversation_folder(
 @router.delete(
     "/{conversation_id}/folders/{folder_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=_FOLDER_ROUTE_GUARDS,
+    dependencies=[*_FOLDER_ROUTE_GUARDS, Depends(require(WindowProof))],
 )
 def remove_conversation_folder(conversation_id: UUID, folder_id: UUID, scoped: ScopedSessionDep):
     """Detach one working folder from the chat. Nothing on disk changes."""

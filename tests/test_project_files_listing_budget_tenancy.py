@@ -115,11 +115,17 @@ def test_a_peers_private_workspace_does_not_spend_the_peers_listing(
     assert not [p for p in paths if p.startswith("conversations/")]
 
 
-def test_the_owner_still_sees_their_own_workspace(client, tree):
+def test_the_owner_does_not_see_their_workspace_as_project_files(client, tree, monkeypatch):
+    """A workspace is its conversation's files, not the project's, so even
+    its owner's listing leaves it out, and it does not truncate that listing."""
+    monkeypatch.setattr(listing, "MAX_LISTED_FILES", CAP)
     owner_headers = {"X-User-Id": OWNER, "X-Organization-Id": ORG}
 
     res = client.get(f"/api/v1/projects/{PROJECT}/files", headers=owner_headers)
 
     assert res.status_code == 200, res.text
-    paths = {f["path"] for f in res.json()["files"]}
-    assert [p for p in paths if p.startswith("conversations/")]
+    body = res.json()
+    paths = {f["path"] for f in body["files"]}
+    assert "docs/2026/09/shared.txt" in paths
+    assert not [p for p in paths if p.startswith("conversations/")]
+    assert "truncated" not in body

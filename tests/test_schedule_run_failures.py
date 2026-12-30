@@ -17,10 +17,13 @@ import pytest
 
 from cowork import scheduler
 from cowork.common.datetime_utils import ensure_utc
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession
 from cowork.db.session import get_open_session
 from cowork.models.schedule import Schedule, ScheduleRun
-from cowork.schemas.schedules import AttemptOutcome, RunStatus
+from cowork.harnesses.anton_harness.schedule_tools import _summary
+from cowork.schedule_lifecycle import ACCOUNT_MISSING, ScheduleConflict, ScheduleState
+from cowork.schemas.schedules import AttemptOutcome, RunStatus, ScheduleResponse
 from cowork.services.projects import GENERAL_PROJECT_ID
 from cowork.services.schedules import MAX_FAILED_SLOTS, ScheduleRunService, ScheduleService
 from cowork.streaming.buffer import FileStreamBuffer
@@ -392,3 +395,52 @@ def test_last_run_and_trigger_are_described_in_openapi():
     schemas = create_app().openapi()["components"]["schemas"]
     assert "ScheduleRunResponse" in str(schemas["ScheduleResponse"]["properties"]["lastRun"])
     assert schemas["RunTrigger"]["enum"] == ["trial", "manual", "cron"]
+
+
+# --- A task whose account is missing -----------------------------------------
+
+
+@pytest.mark.parametrize("cadence", ["daily", "once"])
+async def test_a_task_with_no_owner_shows_it_cannot_run_and_offers_no_resume(
+    personal_deployment, turns, monkeypatch, cadence,
+):
+    # Made before this deployment recorded owners: its row names none, so
+    # nothing can run it as its owner. Only the operator view, which audit
+    # mode serves to a request naming no person, lists it.
+    monkeypatch.setenv("COWORK_IDENTITY_ENFORCE", "audit")
+    get_app_settings.cache_clear()
+    schedule_id = _make_schedule(cadence=cadence)
+    try:
+        (slot,) = _poll(schedule_id)
+        await _run(slot)
+
+        assert turns.requests == []
+        (run,) = _runs(schedule_id)
+        assert run.status == RunStatus.failed
+        assert run.outcome == AttemptOutcome.failed_before_execution
+        assert run.error == ACCOUNT_MISSING
+        assert _poll(schedule_id) == [], "the next poll must not fire it again"
+
+        session, scoped = _scoped()
+        try:
+            row = ScheduleService(scoped).get_schedule(schedule_id)
+            shown = ScheduleResponse.model_validate(row)
+            assert (shown.state, shown.actions) == (ScheduleState.disabled, [])
+            assert (_summary(row)["state"], _summary(row)["actions"]) == ("disabled", [])
+            assert "orgId" not in shown.model_dump(by_alias=True)
+            with pytest.raises(ScheduleConflict, match=ACCOUNT_MISSING):
+                ScheduleService(scoped).resume_schedule(schedule_id)
+        finally:
+            session.close()
+
+        headers = {"Authorization": "Bearer personal-deployment-test-token"}
+        async with _client() as client:
+            page = (await client.get(f"/api/v1/schedules/{schedule_id}", headers=headers)).json()
+            (listed,) = (await client.get(f"/api/v1/schedules/{schedule_id}/runs", headers=headers)).json()["runs"]
+            refused = await client.post(f"/api/v1/schedules/{schedule_id}/run-now", headers=headers)
+        assert (page["state"], page["actions"], page["lastError"]) == ("disabled", [], ACCOUNT_MISSING)
+        assert (listed["status"], listed["error"]) == ("failed", ACCOUNT_MISSING)
+        assert (refused.status_code, refused.json()["detail"]) == (409, ACCOUNT_MISSING)
+        assert len(_runs(schedule_id)) == 1
+    finally:
+        _delete_schedule(schedule_id)

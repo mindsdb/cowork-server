@@ -68,6 +68,33 @@ def test_codex_retry_budget_is_bounded_on_the_mindshub_provider() -> None:
     assert (codex_config.REQUEST_MAX_RETRIES + 1) * (codex_config.STREAM_MAX_RETRIES + 1) <= 6
 
 
+def test_codex_sends_no_analytics_feedback_or_telemetry() -> None:
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(model="gpt", permission_mode=PermissionMode.supervised),
+        Path("/tmp/workspace"),
+        "http://127.0.0.1:1/api/v1/coding/inference",
+    )
+
+    for override in (
+        "analytics.enabled=false",
+        "feedback.enabled=false",
+        'otel.exporter="none"',
+        'otel.trace_exporter="none"',
+        'otel.metrics_exporter="none"',
+    ):
+        assert override in launch.config_overrides
+
+
+def test_the_child_env_blanks_an_inherited_codex_login() -> None:
+    environment = codex_config.client_environment(
+        Path("/tmp/codex-home"), (("CODEX_API_KEY", "project-key"), ("CODEX_ACCESS_TOKEN", "token")),
+        inference_api_key="session-inference-token",
+    )
+
+    assert environment["CODEX_API_KEY"] == ""
+    assert environment["CODEX_ACCESS_TOKEN"] == ""
+
+
 def _launch(permission_mode: PermissionMode, *, writes_allowed: bool, task_mode: str = "build"):
     return codex_config.prepare_launch(
         EngineSessionConfig(
@@ -123,7 +150,7 @@ def test_plan_mode_stays_read_only_without_approvals_when_writes_are_held() -> N
 @pytest.mark.parametrize("permission_mode", list(PermissionMode))
 def test_commands_the_engine_runs_get_a_blank_inference_key(permission_mode: PermissionMode) -> None:
     """The app-server reads its inference credential from its own environment
-    and every command it starts inherits that environment. Codex 0.147 drops
+    and every command it starts inherits that environment. Codex drops
     no *KEY* variable by default, so the launch blanks this one for commands:
     its shell_environment_policy `set` runs after inheritance and excludes.
     Checked against the bundled app-server: with this override a command/exec
@@ -189,3 +216,32 @@ def test_the_integration_mcp_server_gets_no_env_table_when_nothing_was_set(monke
     parsed = tomllib.loads("\n".join(_integration_launch().config_overrides))
 
     assert "env" not in parsed["mcp_servers"]["mindshub_code"]
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_windows_local_profile_is_offline_and_protects_metadata(tmp_path, allowed):
+    (tmp_path / ".git").mkdir()
+    launch = codex_config.prepare_launch(
+        EngineSessionConfig(model="fable", permission_mode=PermissionMode.workspace,
+                            windows_local=True, writes_allowed=allowed),
+        tmp_path, "http://127.0.0.1:26866/api/v1/coding/inference",
+    )
+    parsed = tomllib.loads("\n".join(launch.config_overrides))
+    assert parsed["windows"]["sandbox"] == "elevated"
+    profile = parsed["permissions"][parsed["default_permissions"]]
+    assert profile["network"] == {"enabled": False}
+    assert profile["filesystem"] == {
+        ":minimal": "read", ":workspace_roots": "write" if allowed else "read",
+        str(tmp_path / ".git"): "read",
+    }
+    assert launch.sandbox_policy is None
+    assert "sandbox" not in launch.thread_params
+
+
+@pytest.mark.parametrize("control", [
+    {"permission_mode": PermissionMode.full_access}, {"network_access": True}, {"additional_dirs": ("extra",)},
+])
+def test_windows_local_cannot_expand_access(tmp_path, control):
+    config = {"model": "fable", "permission_mode": PermissionMode.supervised, "windows_local": True}
+    with pytest.raises(ValueError, match="Windows Local"):
+        codex_config.prepare_launch(EngineSessionConfig(**(config | control)), tmp_path, "http://localhost")

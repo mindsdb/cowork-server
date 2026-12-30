@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
 
-from cowork.common.settings.user_settings import Provider
+from cowork.common.settings.user_settings import Provider, WebSearchProvider
 from cowork.handlers import direct_answer, jev_route
 from cowork.handlers.response_routing import (
     DELEGATED_AGENTIC,
@@ -23,6 +24,7 @@ from cowork.handlers.response_routing import (
     decide_route,
 )
 from cowork.handlers.responses import ResponsesHandler
+from cowork.services.mindshub_teams import ZdrState
 from cowork.streaming.registry import TurnLifecycle
 from cowork.turnqueue.producer import TurnLlm
 
@@ -45,7 +47,6 @@ def _route_kwargs(history, **overrides):
         "history": history,
         "has_non_text_input": False,
         "has_attachments": False,
-        "has_disabled_connections": False,
         **overrides,
     }
 
@@ -135,6 +136,34 @@ async def test_a_refused_or_failed_jev_falls_back_to_the_llm_gate(monkeypatch, e
 
 
 @pytest.mark.asyncio
+async def test_a_failed_jev_skips_the_llm_gate_when_it_may_not_fall_back():
+    """Under ZDR the LLM gate's MindsHub model is refused: the turn goes to the agent."""
+    decision = await decide_route(**_route_kwargs(
+        _GREETING, jev=_jev(jev_route.JevRoute(error="http_500")),
+        binding_factory=lambda: pytest.fail("LLM gate asked"),
+        jev_may_fall_back=_says(False),
+    ))
+
+    assert (decision.route, decision.reason, decision.fallback) == (DELEGATED_AGENTIC, "jev_http_500", True)
+
+
+@pytest.mark.asyncio
+async def test_a_decided_jev_never_asks_whether_it_may_fall_back():
+    decision = await decide_route(**_route_kwargs(
+        _GREETING, jev=_jev(jev_route.JevRoute(direct=True, p_direct=0.9)),
+        jev_may_fall_back=lambda: pytest.fail("asked whether it may fall back"),
+    ))
+
+    assert decision.reason == "jev_direct"
+
+
+def _says(value):
+    async def answer():
+        return value
+    return answer
+
+
+@pytest.mark.asyncio
 async def test_the_llm_gate_fallback_keeps_the_prior_tools_rule():
     """The LLM gate was measured with the structural rule, so its fallback
     keeps it: a follow-up to tool work runs the agent."""
@@ -180,18 +209,22 @@ async def test_the_llm_gate_keeps_the_prior_tools_rule():
 # ── ResponsesHandler._jev_gate ─────────────────────────────────────────────
 
 
-def _settings(*, planning=Provider.MINDS_CLOUD, enabled=True, model="opus-5-5", own=None):
+def _settings(*, planning=Provider.MINDS_CLOUD, enabled=True, model="opus-5-5", own=None, router=None):
     from pydantic import SecretStr
 
     own = own or {}
     return SimpleNamespace(
         resolved_planning_provider=planning,
+        resolved_router_provider=router or planning,
         jev_decisions_enabled=enabled,
         minds_url="https://api.mindshub.ai",
         resolved_planning_model=model,
         decision_model_url=own.get("url", ""),
         decision_model_api_key=SecretStr(own["key"]) if own.get("key") else None,
         decision_model=own.get("model", "jev"),
+        # Where searches run when unset: MindsHub on MindsHub, else none.
+        resolved_web_search_provider=WebSearchProvider.MINDSHUB if planning is Provider.MINDS_CLOUD else WebSearchProvider.NONE,
+        web_search_api_key=None, web_search_base_url="",
     )
 
 
@@ -252,13 +285,190 @@ async def test_jev_gate_asks_on_the_turns_key(monkeypatch, turn_llm, stored_key,
     assert (seen["model"], seen["timeout_seconds"], seen["min_p_direct"]) == ("jev", 3.0, 0.5)
 
 
+# ── ResponsesHandler._turn_gate (ZDR) ──────────────────────────────────────
+
+_OWN = {"url": "https://own.example/decide", "key": "own-key"}
+
+
+def _zdr(monkeypatch, on: bool) -> list[str]:
+    """ZDR's answer for every caller; returns the bearers it was asked with."""
+    import cowork.handlers.responses as responses
+
+    asked = []
+
+    async def zdr_state(*, bearer_token, org_id, user_id):
+        asked.append(bearer_token)
+        return ZdrState.ON if on else ZdrState.OFF
+
+    monkeypatch.setattr(responses.mindshub_zdr, "zdr_state", zdr_state)
+    return asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("on", "gated"), [(True, False), (False, True)])
+async def test_turn_gate_skips_jev_under_zdr(monkeypatch, on, gated):
+    handler = _gate(monkeypatch, _settings(), stored_key="k")
+    asked = _zdr(monkeypatch, on)
+
+    jev, may_fall_back = await handler._turn_gate(None)
+
+    assert callable(jev) is gated
+    assert (jev == "zdr_on") is on
+    assert may_fall_back is None
+    assert asked == ["k"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [_settings(planning=Provider.ANTHROPIC), _settings(enabled=False)])
+async def test_turn_gate_reads_no_zdr_for_the_llm_gate_or_jev_off(monkeypatch, settings):
+    handler = _gate(monkeypatch, settings, stored_key="k")
+    asked = _zdr(monkeypatch, True)
+
+    jev, _may_fall_back = await handler._turn_gate(None)
+
+    assert jev in (None, "off")
+    assert asked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("on", "expected"), [(True, "zdr_on"), (False, None)])
+async def test_turn_gate_skips_the_llm_gate_on_mindshub_under_zdr(monkeypatch, on, expected):
+    # Turns answer elsewhere but the LLM gate's model is on MindsHub, which ZDR refuses.
+    handler = _gate(monkeypatch, _settings(planning=Provider.ANTHROPIC, router=Provider.MINDS_CLOUD), stored_key="k")
+    asked = _zdr(monkeypatch, on)
+
+    jev, may_fall_back = await handler._turn_gate(None)
+
+    assert (jev, may_fall_back) == (expected, None)
+    assert asked == ["k"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on", [True, False])
+async def test_turn_gate_keeps_the_orgs_own_model_but_not_the_llm_fallback_under_zdr(monkeypatch, on):
+    handler = _gate(monkeypatch, _settings(own=_OWN), stored_key="k")
+    asked = _zdr(monkeypatch, on)
+
+    jev, may_fall_back = await handler._turn_gate(None)
+
+    assert callable(jev)
+    # Read only when the decision fails, so a working own model costs no auth call.
+    assert asked == []
+    assert await may_fall_back() is not on
+
+
+@pytest.mark.asyncio
+async def test_turn_gate_lets_the_own_model_fall_back_off_mindshub(monkeypatch):
+    handler = _gate(monkeypatch, _settings(own=_OWN, router=Provider.ANTHROPIC), stored_key="k")
+    _zdr(monkeypatch, True)
+
+    jev, may_fall_back = await handler._turn_gate(None)
+
+    assert callable(jev) and may_fall_back is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("org_mode", "bearer", "turn_llm", "expected"), [
+    # The web asks as the caller.
+    (True, "caller-jwt", _gate_minted("https://minds.example/v1"), "caller-jwt"),
+    # A turn with no caller present (a scheduled run) asks on its minted key.
+    (True, "", _gate_minted("https://minds.example/v1"), "turn"),
+    # The desktop asks on its MindsHub key; the loopback bearer is never sent.
+    (False, "loopback-token", None, "stored"),
+])
+async def test_zdr_on_asks_with_the_callers_credential(monkeypatch, org_mode, bearer, turn_llm, expected):
+    from cowork.db.scoped import TenantScope
+
+    handler = _gate(monkeypatch, _settings(), stored_key="stored")
+    handler.scope = TenantScope(org_mode=org_mode, org_id="o" if org_mode else None)
+    handler.mindshub_bearer = bearer
+    asked = _zdr(monkeypatch, False)
+
+    assert await handler.zdr_on(turn_llm) is False
+    assert asked == [expected]
+
+
+def _background_turn(monkeypatch, *, zdr: bool):
+    """A hosted turn with no caller token, such as a scheduled run, and the bearers ZDR was read with."""
+    from cowork.db.scoped import TenantScope
+
+    handler = _gate(monkeypatch, _settings())
+    handler.harness_name = "anton"
+    handler.scope = TenantScope(org_mode=True, org_id="o")
+    handler.mindshub_bearer = ""
+    return handler, _zdr(monkeypatch, zdr)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("zdr", "reason"), [(False, "jev_direct"), (True, "zdr_on")])
+async def test_a_background_turn_is_routed_on_the_key_the_gate_minted(monkeypatch, zdr, reason):
+    handler, asked = _background_turn(monkeypatch, zdr=zdr)
+    minted = _gate_minted("https://minds.example/v1")
+
+    async def router_binding():
+        return None, minted
+
+    async def decide(**_kwargs):
+        return jev_route.JevRoute(direct=True, p_direct=0.9)
+
+    handler._router_binding = router_binding
+    monkeypatch.setattr(jev_route, "decide", decide)
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False,
+    )
+
+    assert (decision.reason, decision.fallback) == (reason, False)
+    # The turn reuses the key: a failed gate would have revoked it.
+    assert turn_llm is minted
+    assert asked == ["turn"]
+
+
+@pytest.mark.asyncio
+async def test_a_background_turns_quiet_zdr_read_uses_the_minted_key(monkeypatch):
+    handler, asked = _background_turn(monkeypatch, zdr=True)
+
+    assert await handler._zdr_state_quietly(_gate_minted("https://minds.example/v1")) is ZdrState.ON
+    assert asked == ["turn"]
+
+
+def _turn_gate(jev, may_fall_back=None):
+    async def turn_gate(_turn_llm):
+        return jev, may_fall_back
+    return turn_gate
+
+
+@pytest.mark.asyncio
+async def test_route_request_under_zdr_runs_the_agent_without_a_gate(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    handler._turn_gate = _turn_gate("zdr_on")
+
+    async def no_gate(**_kwargs):
+        pytest.fail("the gate must not run under ZDR")
+
+    monkeypatch.setattr(responses, "decide_route", no_gate)
+    decision, _turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False,
+    )
+
+    assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "zdr_on")
+
+
 @pytest.mark.asyncio
 async def test_route_request_with_jev_off_runs_the_agent_without_a_gate(monkeypatch):
     import cowork.handlers.responses as responses
 
     handler = ResponsesHandler()
     handler.harness_name = "anton"
-    handler._jev_gate = lambda _turn_llm: "off"
+    handler._turn_gate = _turn_gate("off")
 
     async def no_gate(**_kwargs):
         pytest.fail("the gate must not run when Jev is off")
@@ -269,7 +479,6 @@ async def test_route_request_with_jev_off_runs_the_agent_without_a_gate(monkeypa
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "jev_disabled")
@@ -282,7 +491,8 @@ async def test_route_request_hands_the_jev_gate_to_decide_route(monkeypatch):
     handler = ResponsesHandler()
     handler.harness_name = "anton"
     ask = _jev(jev_route.JevRoute(direct=True, p_direct=0.9))
-    handler._jev_gate = lambda _turn_llm: ask
+    may_fall_back = _says(False)
+    handler._turn_gate = _turn_gate(ask, may_fall_back)
     seen = {}
 
     async def fake_decide_route(**kwargs):
@@ -295,11 +505,51 @@ async def test_route_request_hands_the_jev_gate_to_decide_route(monkeypatch):
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert seen["jev"] is ask
+    assert seen["jev_may_fall_back"] is may_fall_back
     assert decision.reason == "jev_direct"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("may_fall_back", [False, True])
+async def test_a_doc_open_turn_skips_the_llm_gate_when_it_may_not_fall_back(monkeypatch, may_fall_back):
+    """A doc-open turn goes to the LLM gate instead of the org's own model; under ZDR
+    that gate's MindsHub model is refused, so the agent decides."""
+    import cowork.handlers.responses as responses
+
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    asked = []
+
+    async def fall_back():
+        asked.append(True)
+        return may_fall_back
+
+    handler._turn_gate = _turn_gate(_jev(jev_route.JevRoute(direct=True, p_direct=0.9)), fall_back)
+    seen = {}
+
+    async def fake_decide_route(**kwargs):
+        seen.update(kwargs)
+        return RouteDecision(route=DIRECT_CONTEXT, reason="llm_direct")
+
+    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
+    decision, _turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False,
+        doc_open=True,
+    )
+
+    assert asked == [True]
+    if may_fall_back:
+        assert seen["jev"] is None
+        assert decision.reason == "llm_direct"
+    else:
+        assert seen == {}
+        assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "zdr_on")
 
 
 # ── direct_answer ──────────────────────────────────────────────────────────
@@ -340,10 +590,12 @@ def _text(text):
     return StreamTextDelta(text=text)
 
 
-def _complete(tool_calls=(), stop_reason="end_turn"):
+def _complete(tool_calls=(), stop_reason="end_turn", model=None):
     from anton.core.llm.provider import StreamComplete
 
-    return StreamComplete(response=SimpleNamespace(content="", tool_calls=list(tool_calls), stop_reason=stop_reason))
+    return StreamComplete(response=SimpleNamespace(
+        content="", tool_calls=list(tool_calls), stop_reason=stop_reason, model=model,
+    ))
 
 
 def _tool_start():
@@ -440,6 +692,52 @@ async def test_start_answer_waits_less_when_jev_expects_no_web_search(monkeypatc
     assert answer.first_text == "Sunny, 21C."
 
 
+@dataclass
+class _WebToolsDropped:
+    tools: frozenset[str]
+
+
+@pytest.fixture
+def web_tools_dropped(monkeypatch):
+    """Anton's event for web tools the gateway dropped, which the locked anton may predate."""
+    from anton.core.llm import provider
+
+    monkeypatch.setattr(provider, "StreamWebToolsDropped", _WebToolsDropped, raising=False)
+    return lambda *tools: _WebToolsDropped(tools=frozenset(tools))
+
+
+@pytest.mark.asyncio
+async def test_start_answer_delegates_when_the_search_it_needs_was_dropped(web_tools_dropped):
+    provider = _Provider([web_tools_dropped("web_search"), _text("From memory."), _complete()])
+
+    assert await direct_answer.start_answer(_binding(provider), history=_RECALL, needs_search=True) is None
+    assert provider.closed and len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_start_answer_asks_again_without_a_dropped_search_it_does_not_need(web_tools_dropped):
+    """The second prompt no longer promises a search, so current facts delegate."""
+    provider = _Provider([web_tools_dropped("web_search", "web_fetch"), _text("$4.81M."), _complete()])
+
+    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL, needs_search=False)
+
+    assert answer.first_text == "$4.81M."
+    first, second = provider.calls
+    assert first["native_web_tools"] == {"web_search", "web_fetch"}
+    assert second["native_web_tools"] == {"web_fetch"}
+    assert direct_answer._WEB_ON in first["system"]
+    assert direct_answer._WEB_OFF in second["system"]
+
+
+@pytest.mark.asyncio
+async def test_start_answer_ignores_a_dropped_fetch_alone(web_tools_dropped):
+    provider = _Provider([web_tools_dropped("web_fetch"), _text("$4.81M."), _complete()])
+
+    answer = await direct_answer.start_answer(_binding(provider), history=_RECALL)
+
+    assert answer.first_text == "$4.81M." and len(provider.calls) == 1
+
+
 def test_first_event_budget_is_shorter_without_a_search():
     assert direct_answer.first_event_seconds(needs_search=False) < direct_answer.first_event_seconds(needs_search=True)
 
@@ -464,8 +762,8 @@ async def test_the_answer_sees_more_history_than_the_gate():
 @pytest.mark.asyncio
 async def test_complete_answer_joins_the_text_or_delegates():
     assert await direct_answer.complete_answer(
-        _binding(_Provider([_text("Hi "), _text("there."), _complete()])), history=_RECALL,
-    ) == "Hi there."
+        _binding(_Provider([_text("Hi "), _text("there."), _complete(model="claude-opus-5-5")])), history=_RECALL,
+    ) == direct_answer.CompletedAnswer(text="Hi there.", served_model="claude-opus-5-5")
     # A failure part way, with nothing saved yet, still delegates.
     assert await direct_answer.complete_answer(
         _binding(_Provider([_text("Hi "), _text("there.")], raise_after=1)), history=_RECALL,
@@ -498,6 +796,68 @@ def test_answer_binding_uses_the_composer_pick_on_the_minted_key(monkeypatch):
     assert binding.reasoning_effort == "high"
     assert isinstance(binding.provider, OpenAIProvider)
     assert binding.provider.native_web_tools() == {"web_search", "web_fetch"}
+
+
+@pytest.mark.parametrize(("pick", "answering", "saved_model", "expected"), [
+    (None, None, "sonnet-5-5", "low"),
+    ("sonnet-5-5", "sonnet-5-5", "sonnet-5-5", "low"),
+    (None, "opus-5-5", "sonnet-5-5", None),
+])
+def test_answer_binding_on_the_minted_key_takes_the_saved_planning_effort(
+    monkeypatch, pick, answering, saved_model, expected,
+):
+    """As a web turn does: the saved effort applies only while the saved
+    planning model is the one answering."""
+    settings = _settings(model=answering or saved_model)
+    settings.planning_model = saved_model
+    settings.planning_reasoning_effort = "low"
+    handler = _gate(monkeypatch, settings)
+    binding = handler._answer_binding(
+        model=pick, turn_llm=_gate_minted("https://minds.example/v1"),
+    )
+
+    assert binding.reasoning_effort == expected
+
+
+def test_answer_binding_keeps_the_composer_pick_over_the_saved_effort(monkeypatch):
+    settings = _settings(model="sonnet-5-5")
+    settings.planning_model = "sonnet-5-5"
+    settings.planning_reasoning_effort = "low"
+    handler = _gate(monkeypatch, settings)
+    binding = handler._answer_binding(
+        model=None, reasoning_effort="high", turn_llm=_gate_minted("https://minds.example/v1"),
+    )
+
+    assert binding.reasoning_effort == "high"
+
+
+@pytest.mark.parametrize(("pick", "saved", "expected"), [
+    ("max", "low", "low"),
+    ("max", None, None),
+    ("high", "low", "high"),
+])
+def test_answer_binding_on_the_minted_key_checks_the_pick_before_the_saved_effort(
+    monkeypatch, pick, saved, expected,
+):
+    """The order a web turn uses: a pick the model offers, else the saved
+    effort it offers, else its default. A stale Max doesn't skip past Low."""
+    import cowork.turnqueue.producer as prod
+    from cowork.db.scoped import TenantScope
+
+    monkeypatch.setattr(
+        prod, "advertised_levels", lambda model, _catalog: ["low", "high"] if model == "sonnet-5-5" else None,
+    )
+    monkeypatch.setattr(prod, "cached_org_model_catalog", lambda **_kw: object())
+    settings = _settings(model="sonnet-5-5")
+    settings.planning_model = "sonnet-5-5"
+    settings.planning_reasoning_effort = saved
+    handler = _gate(monkeypatch, settings)
+    handler.scope = TenantScope(org_mode=True, org_id="o1", user_id="u1")
+    binding = handler._answer_binding(
+        model=None, reasoning_effort=pick, turn_llm=_gate_minted("https://minds.example/v1"),
+    )
+
+    assert binding.reasoning_effort == expected
 
 
 def test_answer_binding_falls_back_to_the_planning_model_on_stored_settings(monkeypatch):
@@ -585,7 +945,7 @@ async def _answer_events(conversation_id):
     return await run_db(read, scope=LOCAL_SCOPE)
 
 
-async def _answer(chunks, *, raise_after=None, delay=0.0):
+async def _answer(chunks, *, raise_after=None, delay=0.0, served=None):
     async def events():
         for i, chunk in enumerate(chunks):
             if delay:
@@ -593,7 +953,7 @@ async def _answer(chunks, *, raise_after=None, delay=0.0):
             if raise_after is not None and i == raise_after:
                 raise RuntimeError("stream broke")
             yield _text(chunk)
-        yield _complete()
+        yield _complete(model=served)
 
     stream = events()
     first = await anext(stream)
@@ -602,13 +962,13 @@ async def _answer(chunks, *, raise_after=None, delay=0.0):
 
 async def _produce(
     monkeypatch, conversation_id, answer, *, delegate=None, lifecycle=None, started=None, first_take=None,
-    gate_key=None,
+    gate_key=None, model="opus-5-5",
 ):
     from cowork.streaming.registry import TurnLifecycle
 
     lifecycle = lifecycle or TurnLifecycle()
 
-    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None):
+    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None, sources=None):
         if started is not None:
             # An answer that has not started yet: wait to be stopped.
             started.set()
@@ -625,7 +985,7 @@ async def _produce(
         original_content="what were those headline numbers again?",
         question="what were those headline numbers again?",
         route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.99),
-        binding=_binding(_Provider()),
+        binding=_binding(_Provider(), model=model),
         history=_RECALL,
         trace_metadata={},
         buffer=buffer,
@@ -667,6 +1027,27 @@ async def test_produce_answer_streams_then_saves_the_turn(monkeypatch):
         ("assistant", "Revenue was $4.81M, up 14.2%.", False, "cowork-direct"),
     ]
     assert created["user_message_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_direct_answer_on_a_router_names_the_model_that_wrote_it(monkeypatch):
+    """ENG-5543: Auto's direct answers get the same label as its agent turns."""
+    conversation_id = await _conversation()
+    answer = await _answer(["Paris."], served="claude-sonnet-5-5")
+    handler, buffer, coro = await _produce(monkeypatch, conversation_id, answer, model="auto")
+    async def routers():
+        return frozenset({"auto"})
+
+    handler._router_ids = routers
+
+    await coro
+
+    names = _events(buffer)
+    assert names.index("response.served_models") < names.index("response.completed")
+    served = _payload(buffer.frames[names.index("response.served_models")])
+    assert (served["model"], served["served"], served["also"]) == ("auto", "claude-sonnet-5-5", [])
+    saved = [event["type"] for event in await _answer_events(conversation_id)]
+    assert "response.served_models" in saved, "saved, so a reload keeps the label"
 
 
 @pytest.mark.asyncio
@@ -816,6 +1197,54 @@ def test_jev_opt_out_turns_off_antons_completion_check(enabled, verifier_jev):
     assert ("verifier_jev" in applied) is (not enabled)
 
 
+def test_zdr_turns_off_antons_completion_check_whatever_the_switch():
+    # Under ZDR MindsHub refuses Jev, so an org that left the switch on still sends it nothing.
+    from anton.config.settings import AntonSettings
+
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.harnesses.anton_harness.harness import _overlay_user_settings
+
+    anton = AntonSettings(_env_file=None)
+    applied = _overlay_user_settings(anton, UserSettings.model_validate({"jev_decisions_enabled": True}), zdr=ZdrState.UNKNOWN)
+
+    assert anton.verifier_jev == "off"
+    assert "verifier_jev" in applied
+
+
+@pytest.mark.asyncio
+async def test_an_in_process_turn_asks_zdr_with_the_stored_key(monkeypatch):
+    from cowork.harnesses.anton_harness import harness
+    from cowork.services import mindshub_zdr
+
+    asked = {}
+
+    async def zdr_state_for(**kwargs):
+        asked.update(kwargs)
+        return ZdrState.ON
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+    user = object()
+
+    assert await harness._turn_zdr_state(user) is ZdrState.ON
+    assert asked["settings"] is user
+    assert "org_bearer" not in asked and "turn_key" not in asked
+
+
+@pytest.mark.asyncio
+async def test_an_in_process_turns_failed_zdr_read_is_unknown(monkeypatch):
+    # Unknown, not on: the browser still treats it as on, web search doesn't.
+    from cowork.harnesses.anton_harness import harness
+    from cowork.services import mindshub_zdr
+
+    async def zdr_state_for(**kwargs):
+        raise RuntimeError("auth down")
+
+    monkeypatch.setattr(mindshub_zdr, "zdr_state_for", zdr_state_for)
+
+    assert await harness._turn_zdr_state(object()) is ZdrState.UNKNOWN
+    assert await harness._turn_zdr_on(object()) is True
+
+
 @pytest.mark.parametrize(("enabled", "classify_jev"), [(False, "off"), (True, "on")])
 def test_jev_classify_opt_out_reaches_anton(enabled, classify_jev):
     """A settings object with the field stands in for an anton that has it;
@@ -831,6 +1260,55 @@ def test_jev_classify_opt_out_reaches_anton(enabled, classify_jev):
     assert anton.classify_jev == classify_jev
     assert ("classify_jev" in applied) is (not enabled)
     assert anton.verifier_jev == "on"
+
+
+def test_zdr_turns_off_classify_whatever_the_switch():
+    from types import SimpleNamespace
+
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.harnesses.anton_harness.harness import _overlay_user_settings
+
+    anton = SimpleNamespace(classify_jev="on", verifier_jev="on")
+    applied = _overlay_user_settings(anton, UserSettings.model_validate({"jev_classify_enabled": True}), zdr=ZdrState.UNKNOWN)
+
+    assert anton.classify_jev == "off"
+    assert "classify_jev" in applied
+
+
+@pytest.mark.parametrize(("zdr", "coding", "web_search"), [
+    (ZdrState.ON, "minds_cloud", "off"),
+    (ZdrState.OFF, "minds_cloud", "on"),
+    # A failed read keeps web search: only a known ZDR turns it off.
+    (ZdrState.UNKNOWN, "minds_cloud", "on"),
+    # BYOK coding: MindsHub's ZDR doesn't drop that provider's web search.
+    (ZdrState.ON, "anthropic", "on"),
+])
+def test_zdr_turns_off_the_scratchpads_web_search(zdr, coding, web_search):
+    from types import SimpleNamespace
+
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.harnesses.anton_harness.harness import _overlay_user_settings
+
+    anton = SimpleNamespace(scratchpad_web_search="on", classify_jev="on", verifier_jev="on")
+    user = UserSettings.model_validate({"coding_provider": coding, "minds_cloud_api_key": "k"})
+    applied = _overlay_user_settings(anton, user, zdr=zdr)
+
+    assert anton.scratchpad_web_search == web_search
+    assert ("scratchpad_web_search" in applied) is (web_search == "off")
+
+
+def test_an_anton_without_the_web_search_switch_is_left_alone():
+    from types import SimpleNamespace
+
+    from cowork.common.settings.user_settings import UserSettings
+    from cowork.harnesses.anton_harness.harness import _overlay_user_settings
+
+    anton = SimpleNamespace(classify_jev="on", verifier_jev="on")
+    user = UserSettings.model_validate({"coding_provider": "minds_cloud", "minds_cloud_api_key": "k"})
+    applied = _overlay_user_settings(anton, user, zdr=ZdrState.ON)
+
+    assert not hasattr(anton, "scratchpad_web_search")
+    assert "scratchpad_web_search" not in applied
 
 
 def test_an_anton_without_classify_is_left_alone():
@@ -1034,7 +1512,12 @@ async def test_produce_answer_leaves_a_stop_after_delegation_to_the_agent(monkey
     ([{"role": "user", "content": "Create two records and confirm on a card first"}], False,
      "write_or_approval_request"),
     ([{"role": "user", "content": "yes"}], False, "write_or_approval_request"),
-    (_GREETING, True, "follow_up_to_router_answer"),
+    # A direct answer that offered an action, and a short reply to one that asked.
+    ([{"role": "user", "content": "how should I show revenue?"},
+      {"role": "assistant", "content": "A bar chart. Want me to build one from your data?"},
+      {"role": "user", "content": "go for it, thanks"}], True, "follow_up_to_router_answer"),
+    ([{"role": "user", "content": "hola"}, {"role": "assistant", "content": "¿Procedo? Responde sí o no"},
+      {"role": "user", "content": "sí"}], True, "follow_up_to_router_answer"),
 ])
 async def test_write_approval_and_direct_follow_ups_reach_the_agent_before_jev(history, after_router_answer, reason):
     """ENG-3896's checks hold with Jev too: only the agent shows the real
@@ -1047,6 +1530,49 @@ async def test_write_approval_and_direct_follow_ups_reach_the_agent_before_jev(h
 
     assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, reason)
     assert seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", [
+    [{"role": "user", "content": "when was the airplane invented"},
+     {"role": "assistant", "content": "The Wright brothers flew first on December 17, 1903."},
+     {"role": "user", "content": "and who flew first in Europe?"}],
+    # A greeting's "How can I help?" asks nothing a real question answers.
+    [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello! How can I help you today?"},
+     {"role": "user", "content": "What is the capital of Spain?"}],
+])
+async def test_jev_routes_a_follow_up_to_a_direct_answer_again(history):
+    """ENG-6076: a conversation that started direct can stay direct."""
+    seen = []
+    decision = await decide_route(**_route_kwargs(
+        history, after_router_answer=True, jev=_jev(jev_route.JevRoute(direct=True, p_direct=0.9), seen),
+    ))
+
+    assert (decision.route, decision.reason) == (DIRECT_CONTEXT, "jev_direct")
+    assert len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_without_jev_every_follow_up_to_a_direct_answer_still_goes_to_the_agent():
+    """The LLM gate decides and answers in one call, so its rule stays."""
+    decision = await decide_route(**_route_kwargs(
+        [{"role": "user", "content": "when was the airplane invented"},
+         {"role": "assistant", "content": "On December 17, 1903."},
+         {"role": "user", "content": "and who flew first in Europe?"}],
+        after_router_answer=True,
+    ))
+
+    assert (decision.route, decision.reason) == (DELEGATED_AGENTIC, "follow_up_to_router_answer")
+
+
+def test_jev_reads_the_context_note_beside_the_conversation():
+    state = jev_route.route_state([{"role": "user", "content": "hi"}], "Files in the current project: a.csv")
+
+    assert state == {
+        "latest_user_message": "hi", "earlier_conversation": [], "context": "Files in the current project: a.csv",
+    }
+    assert "context" not in jev_route.route_state([{"role": "user", "content": "hi"}])
+    assert "'context'" in jev_route.ROUTE_QUESTION["instructions"]
 
 
 @pytest.mark.asyncio
@@ -1212,6 +1738,16 @@ def test_the_direct_answer_honors_the_servers_web_tool_switches(monkeypatch, env
         monkeypatch.setenv(name, value)
 
     assert _allowed_web_tools(Provider.MINDS_CLOUD) == allowed
+
+
+def test_the_direct_answer_on_mindshub_has_no_web_tools_under_zdr(monkeypatch):
+    from cowork.handlers.responses import _allowed_web_tools
+
+    for name in ("ANTON_WEB_SEARCH_ENABLED", "ANTON_WEB_FETCH_ENABLED", "ANTON_INTERNET_RESEARCH_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert _allowed_web_tools(Provider.MINDS_CLOUD, zdr_on=True) == frozenset()
+    assert _allowed_web_tools(Provider.ANTHROPIC, zdr_on=True) == {"web_search", "web_fetch"}
 
 
 @pytest.mark.asyncio
@@ -1388,6 +1924,63 @@ async def test_complete_answer_delegates_what_a_streamed_answer_could_only_log(m
     assert await direct_answer.complete_answer(_binding(provider), history=_RECALL) is None
 
 
+@pytest.mark.asyncio
+async def test_the_remote_turns_zdr_read_never_fails_the_turn(monkeypatch):
+    # No credential: left to the producer. A failing read: None, not an exception.
+    from cowork.db.scoped import TenantScope
+
+    handler = ResponsesHandler()
+    handler.scope = TenantScope(org_mode=True, org_id="o", user_id="u")
+    handler.mindshub_bearer = ""
+    assert await handler._zdr_state_quietly(None) is None
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("auth down")
+
+    monkeypatch.setattr(handler, "zdr_state", broken)
+    handler.mindshub_bearer = "jwt"
+    assert await handler._zdr_state_quietly(None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("on", "tools"), [(True, frozenset()), (False, {"web_search", "web_fetch"})])
+async def test_a_desktop_direct_answer_reads_zdr_with_the_stored_key(monkeypatch, on, tools):
+    # The desktop has no caller bearer or minted key, so it asks on its stored MindsHub key.
+    from cowork.db.scoped import LOCAL_SCOPE
+    from cowork.handlers.responses import _allowed_web_tools
+
+    handler = _gate(monkeypatch, _settings(), stored_key="stored")
+    handler.scope = LOCAL_SCOPE
+    asked = _zdr(monkeypatch, on)
+
+    state = await handler._direct_answer_zdr()
+
+    assert asked == ["stored"]
+    assert _allowed_web_tools(Provider.MINDS_CLOUD, zdr_on=state is ZdrState.ON) == tools
+
+
+@pytest.mark.asyncio
+async def test_a_direct_answer_off_mindshub_reads_no_zdr(monkeypatch):
+    from cowork.db.scoped import LOCAL_SCOPE
+
+    handler = _gate(monkeypatch, _settings(planning=Provider.ANTHROPIC), stored_key="stored")
+    handler.scope = LOCAL_SCOPE
+    asked = _zdr(monkeypatch, True)
+
+    assert await handler._direct_answer_zdr() is None
+    assert asked == []
+
+
+@pytest.mark.asyncio
+async def test_a_direct_answer_reuses_the_turns_zdr_read(monkeypatch):
+    handler = _gate(monkeypatch, _settings(), stored_key="stored")
+    handler.turn_zdr = ZdrState.OFF
+    asked = _zdr(monkeypatch, True)
+
+    assert await handler._direct_answer_zdr() is ZdrState.OFF
+    assert asked == []
+
+
 def _pin_desktop(monkeypatch, *, token="session-jwt", key="mdb_turn_a"):
     """A desktop that sent its mounted organization and holds a turn key for it."""
     from datetime import datetime, timedelta, timezone
@@ -1422,3 +2015,21 @@ async def test_a_pinned_desktops_jev_gate_bills_its_turn_key(monkeypatch):
     seen = await _asked(monkeypatch, ResponsesHandler())
 
     assert seen["target"].api_key == "mdb_turn_a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "reply", "reason"), [
+    ("Paris. Let me know if you'd like me to build a chart of it.", "sure, go ahead please", "follow_up_to_router_answer"),
+    ("Claro. Si quieres, preparo un resumen.", "sí, hazlo", "follow_up_to_router_answer"),
+    ("Gern. Soll ich eine Tabelle erstellen.", "ja bitte", "follow_up_to_router_answer"),
+    # A real question after the offer is Jev's to route.
+    ("Paris. Let me know if you'd like more.", "and what is the capital of Spain then, by the way?", "jev_direct"),
+])
+async def test_a_short_reply_to_an_offer_without_a_question_mark_goes_to_the_agent(answer, reply, reason):
+    decision = await decide_route(**_route_kwargs(
+        [{"role": "user", "content": "capital of France"}, {"role": "assistant", "content": answer},
+         {"role": "user", "content": reply}],
+        after_router_answer=True, jev=_jev(jev_route.JevRoute(direct=True, p_direct=0.9)),
+    ))
+
+    assert decision.reason == reason

@@ -40,6 +40,12 @@ _REFUSAL_REASONS = frozenset(
         "draft_token_env",
         "draft_token_expired",
         "draft_token_identity",
+        # The preview listener (cowork/preview_host/app.py).
+        "preview_no_fetch_metadata",
+        "preview_token_malformed",
+        "preview_token_signature",
+        "preview_token_purpose",
+        "preview_host_mismatch",
     }
 )
 

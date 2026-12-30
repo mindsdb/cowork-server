@@ -70,8 +70,7 @@ logger = setup_logging()
 # Declared per route, not on the router: options_handler below has to be
 # genuinely open, and a route-level dependency is ADDED to its router's rather
 # than substituted for it — a router-level AuthenticatedInOrgMode would still
-# run on the preflight and 401 it, because TrustedHeaderMiddleware builds no
-# Principal for an OPTIONS request. Every route that carries
+# run on a bare OPTIONS that reaches this route and 401 it. Every route that carries
 # AuthenticatedInOrgMode below already fails closed on its own too
 # (_require_streaming_scope in this module raises MissingTenantScopeError ->
 # 401 exactly like ScopedSession, and POST / scopes its own sessions
@@ -385,7 +384,7 @@ class CancelRequest(BaseModel):
     reason: str | None = None
 
 
-@router.post("/cancel", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post("/cancel", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def cancel_response(req: CancelRequest, scope: TenantScopeDep):
     """Halt the in-flight producer (Stop button), optionally matching one run.
 
@@ -642,7 +641,7 @@ class AddonRequest(BaseModel):
 
 
 @router.post("/addon", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
-async def add_to_running_turn(req: AddonRequest, scope: TenantScopeDep):
+async def add_to_running_turn(req: AddonRequest, scope: TenantScopeDep, request: Request):
     """A message sent while the conversation's turn runs: add it to that turn
     or tell the app to queue it as the next one (ENG-4194).
 
@@ -737,10 +736,11 @@ async def add_to_running_turn(req: AddonRequest, scope: TenantScopeDep):
             local_key=local_key,
             deadline=deadline,
             queue_settings=settings,
+            org_bearer=caller_bearer(request),
         )
     return await route_addon(
         channel=channel, text=text, force=req.force, scope=scope, local_key=local_key, deadline=deadline,
-        queue_settings=settings,
+        queue_settings=settings, org_bearer=caller_bearer(request),
     )
 
 
@@ -766,7 +766,7 @@ _REMOTE_WITHDRAW_RESPONSES: dict[RemoteWithdrawResult, tuple[int, dict]] = {
 }
 
 
-@router.post("/addon/withdraw", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+@router.post("/addon/withdraw", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
 async def withdraw_addon(req: AddonWithdrawRequest, scope: TenantScopeDep):
     """Take an added message back before the model reads it ("Move to
     queue"). 409 once the model has it; 404 for no turn the caller may touch,

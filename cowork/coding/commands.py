@@ -141,6 +141,7 @@ class CodingCommandHandler:
             runtime = self._runtimes.open_locked(session, credentials)
             if intent.name == "compact":
                 runtime.compact()
+                self._runtimes.mark_compacting(session_id)
                 self._emit(
                     session_id,
                     CodingEvent(

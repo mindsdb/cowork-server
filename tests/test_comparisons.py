@@ -33,7 +33,7 @@ class _StubHarness:
         self.calls.append(kwargs)
         return None
 
-    async def formatter(self, stream, model, event_sink):
+    async def formatter(self, stream, model, event_sink, **_kwargs):
         event_sink(
             "response.output_text.delta",
             {"type": "response.output_text.delta", "delta": "ok"},
@@ -333,17 +333,18 @@ def test_a_desktop_comparison_keeps_one_manifest_and_the_history_list_does_not_l
         session.close()
 
 
-def test_copy_skips_member_workspaces_only_on_a_hosted_deployment(tmp_path):
+@pytest.mark.parametrize("folder", ["conversations", "Conversations"])
+def test_copy_skips_member_workspaces_only_on_a_hosted_deployment(tmp_path, folder):
     from cowork.services.comparisons import copy_project_files
 
     src = tmp_path / "src"
-    (src / "conversations" / "someone-else").mkdir(parents=True)
-    (src / "conversations" / "someone-else" / "private.txt").write_text("private")
+    (src / folder / "someone-else").mkdir(parents=True)
+    (src / folder / "someone-else" / "private.txt").write_text("private")
     for org_mode, expected in ((True, False), (False, True)):
         dest = tmp_path / f"dest-{org_mode}"
         dest.mkdir()
         copy_project_files(src, dest, org_mode=org_mode)
-        assert (dest / "conversations" / "someone-else" / "private.txt").exists() is expected
+        assert (dest / folder / "someone-else" / "private.txt").exists() is expected
 
 
 def test_copy_does_not_descend_through_a_linked_directory(tmp_path):
@@ -578,6 +579,59 @@ def test_an_artifact_that_cannot_be_moved_keeps_the_sandbox_and_a_retry_moves_it
     assert (Path(target["path"]) / ".anton" / "artifacts" / "report" / "index.html").is_file()
     assert _project(a["projectId"]) is None
     assert client.get(f"/api/v1/comparisons/{body['id']}").json()["sides"][0]["carryIncomplete"] is False
+
+
+@pytest.mark.parametrize("replacement", ["file", "link", "blocked-root"])
+def test_an_indexed_refusal_keeps_the_row_and_sandbox_until_retry(client, tmp_path, replacement):
+    from cowork.models.task_object import TaskObject
+    from cowork.services.task_objects import TaskObjectService
+
+    body = _create(client).json()
+    side = body["sides"][0]
+    conversation_id = UUID(side["conversationId"])
+    project_id = UUID(side["projectId"])
+    sandbox = Path(_project(project_id).path)
+    folder = _make_artifact(sandbox, "report", str(conversation_id))
+    target = _real_project(client, "retry-index")
+    url = f"/api/v1/comparisons/{body['id']}/sides/a/continue"
+
+    with get_open_session() as raw:
+        session = ScopedSession(raw, LOCAL_SCOPE)
+        TaskObjectService(session).index_artifact(conversation_id, project_id, "report")
+
+    def indexed_project():
+        with get_open_session() as raw:
+            session = ScopedSession(raw, LOCAL_SCOPE)
+            row = session.exec(session.select(TaskObject).where(TaskObject.conversation_id == conversation_id)).one()
+            return row.project_id
+
+    displaced = folder.parent if replacement == "blocked-root" else folder
+    saved = tmp_path / "saved"
+    displaced.rename(saved)
+    if replacement == "link":
+        displaced.symlink_to(saved, target_is_directory=True)
+    else:
+        displaced.write_text("blocked")
+
+    first = client.post(url, json={"projectId": target["id"]})
+    assert first.status_code == 200, first.text
+    assert first.json()["carriedAll"] is False
+    assert _project(project_id) is not None
+    assert indexed_project() == project_id
+
+    displaced.unlink()
+    saved.rename(displaced)
+    # An unindexed link beside it must not block cleanup on retry.
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (folder.parent / "unrelated").symlink_to(unrelated, target_is_directory=True)
+    again = client.post(url, json={"projectId": target["id"]})
+    assert again.status_code == 200, again.text
+    assert again.json()["carriedAll"] is True
+    assert indexed_project() == UUID(target["id"])
+    assert _project(project_id) is None
+    assert (Path(target["path"]) / ".anton" / "artifacts" / "report" / "index.html").is_file()
+    assert unrelated.is_dir()
 
 
 def _hosted_continue_with_artifact(hosted, tmp_path, *, indexed: bool):
@@ -1121,6 +1175,94 @@ def test_a_hosted_workspace_already_in_the_project_is_merged_without_overwriting
         assert _carry_side_work(side, sandbox=sandbox, destination=destination, folder_name="x", org_mode=True) is True
     assert (target / "notes.md").read_text() == "written in the project"
     assert (target / "out" / "chart.png").read_bytes() == b"side"
+
+
+@pytest.mark.parametrize("operation", ["_copy_file", "dir_lstat", "dir_link"])
+def test_a_failed_workspace_merge_does_not_win_over_a_source_edit_on_retry(hosted, monkeypatch, operation):
+    import errno
+
+    from cowork.services import comparisons
+    from cowork.services.conversations import ConversationService
+    from cowork.services.project_give_back import give_back_conversation
+
+    projects = ProjectService(hosted.session)
+    source = projects.create_project("team")
+    dest = projects.create_project("personal-team")
+    task = ConversationService(hosted.session).create_conversation(topic="report", project_id=source.id)
+    workspace = Path(source.path) / "conversations" / str(task.id)
+    target = Path(dest.path) / "conversations" / str(task.id)
+    (workspace / "out").mkdir(parents=True)
+    target.mkdir(parents=True)
+    (workspace / "keep.md").write_text("source")
+    (target / "keep.md").write_text("recipient")
+    first = workspace / "out" / "a.csv"
+    first.write_text("before")
+    (workspace / "out" / "b.csv").write_text("second")
+    actual = getattr(comparisons, operation)
+
+    def fail_second(*args, **kwargs):
+        if "b.csv" in args:
+            if operation != "dir_lstat":
+                assert (target / "out" / "a.csv").read_text() == "before"
+            raise OSError(errno.EIO, "file store unavailable")
+        return actual(*args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(comparisons, operation, fail_second)
+        with pytest.raises(OSError, match="file store unavailable"):
+            give_back_conversation(projects, task, source, dest)
+
+    assert task.project_id == source.id
+    assert not (target / "out").exists()
+    assert (target / "keep.md").read_text() == "recipient"
+    first.write_text("edited")
+    give_back_conversation(projects, task, source, dest)
+    assert task.project_id == dest.id
+    assert projects.delete_project(source.id)
+    assert not workspace.exists()
+    assert (target / "out" / "a.csv").read_text() == "edited"
+    assert (target / "out" / "b.csv").read_text() == "second"
+    assert (target / "keep.md").read_text() == "recipient"
+
+
+def test_a_failed_workspace_merge_leaves_a_recipient_edit_in_place(tmp_path, monkeypatch):
+    from cowork.services import comparisons
+
+    sandbox, destination = tmp_path / "sandbox", tmp_path / "project"
+    workspace = sandbox / "conversations" / "task"
+    target = destination / "conversations" / "task"
+    workspace.mkdir(parents=True)
+    target.mkdir(parents=True)
+    (workspace / "a").write_text("first")
+    (workspace / "b").write_text("second")
+    actual = comparisons._copy_file
+
+    def edit_then_fail(src, dst, name, *args, **kwargs):
+        if name == "b":
+            (target / "a").write_text("saved by recipient")
+            raise OSError("copy failed")
+        return actual(src, dst, name, *args, **kwargs)
+
+    monkeypatch.setattr(comparisons, "_copy_file", edit_then_fail)
+    assert not comparisons._carry_hosted_workspace("task", sandbox=sandbox, destination=destination)
+    assert (target / "a").read_text() == "saved by recipient"
+    assert (workspace / "a").read_text() == "first"
+
+
+def test_a_missing_destination_during_workspace_rename_keeps_the_sandbox(tmp_path, monkeypatch):
+    from cowork.services import comparisons
+
+    sandbox, destination = tmp_path / "sandbox", tmp_path / "project"
+    workspace = sandbox / "conversations" / "task"
+    workspace.mkdir(parents=True)
+    destination.mkdir()
+
+    def destination_gone(*args):
+        raise FileNotFoundError("destination gone")
+
+    monkeypatch.setattr(comparisons, "dir_rename", destination_gone)
+    assert not comparisons._carry_hosted_workspace("task", sandbox=sandbox, destination=destination)
+    assert workspace.is_dir()
 
 
 def test_a_hosted_merge_brings_the_sides_agent_state_but_not_its_scratchpad_environments(tmp_path):

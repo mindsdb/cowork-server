@@ -11,12 +11,18 @@ from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from uuid import UUID
 
+from anton.core.artifacts import staging_contract as sc
+
 from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import safe_join
 from cowork.common.settings.app_settings import TurnQueueSettings
 from cowork.db.scoped import ScopedSession, TenantScope
 from cowork.db.units import run_db
-from cowork.services.artifact_roots import _ARTIFACTS_SUBPATH, CONVERSATIONS_DIRNAME
+from cowork.services.artifact_roots import (
+    _ARTIFACTS_SUBPATH,
+    CONVERSATIONS_DIRNAME,
+    is_artifact_housekeeping,
+)
 from cowork.services.files import FileService, attachment_purpose
 
 logger = get_logger(__name__)
@@ -163,8 +169,9 @@ class AgentFiles:
         project path.
 
         None when it names no file now, a place outside those folders that is
-        no attachment, or a file a link leads out to. A failed lookup other
-        than a missing file is logged.
+        no attachment, a file a link leads out to, or, for a pod, an
+        artifact's housekeeping, which the project files routes refuse. A
+        failed lookup other than a missing file is logged.
         """
         if not literal:
             return None
@@ -214,6 +221,34 @@ class AgentFiles:
             return None
         return (*place.folder.parts, *place.parts)
 
+    def adopted_path(self, literal: str) -> str | None:
+        """For a path into the conversation's artifact staging folder, where a
+        pod writes a new artifact as ``<slug>/<rest>`` until the server adopts
+        it, the project path it has after the adoption:
+        ``.anton/artifacts/<slug>/<rest>``. None for any other path, and for a
+        turn this server runs."""
+        parts = self.pod_project_parts(literal)
+        inner = None if parts is None else self._staged_place(parts)
+        return None if inner is None else _PROJECT_ARTIFACTS_FOLDER.joinpath(*inner).as_posix()
+
+    def in_staging(self, project_path: str) -> bool:
+        """Whether a project path lies in the conversation's staging folder."""
+        prefix = self._staging_prefix()
+        return PurePosixPath(project_path).parts[:len(prefix)] == prefix
+
+    def _staging_prefix(self) -> tuple[str, ...]:
+        return (*self.pod_folder.parts, *PurePosixPath(sc.STAGING_RELPATH).parts)
+
+    def _staged_place(self, parts: tuple[str, ...]) -> tuple[str, ...] | None:
+        prefix = self._staging_prefix()
+        if parts[:len(prefix)] != prefix:
+            return None
+        inner = parts[len(prefix):]
+        # A dot name at the top is the staging folder's own, such as its lock.
+        if len(inner) < 2 or inner[0].startswith("."):
+            return None
+        return inner
+
     def _named_file(self, literal: str) -> NamedFile | None:
         """named_file, letting a failed lookup raise."""
         root = Path(os.path.realpath(self.project_root))
@@ -253,7 +288,12 @@ class AgentFiles:
             path = _posix_path_in(target, root=working_dir)
             if path is None:
                 return None
-            named = NamedFile(path=(folder / path).as_posix())
+            in_project = folder / path
+            # Pods run the organization's turns, where the web UI gets a 404
+            # for these.
+            if self.pod_working_dirs and is_artifact_housekeeping(in_project.parts):
+                return None
+            named = NamedFile(path=in_project.as_posix())
         return named if stat.S_ISREG(os.stat(target).st_mode) else None
 
     def _place_in_pod(self, literal: str) -> _PodPlace | None:

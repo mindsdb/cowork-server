@@ -38,6 +38,9 @@ PROJECT_MEMORY = "project_memory"
 PROJECT_INSTRUCTIONS = "project_instructions"
 SKILL_PROJECT_REFERENCES = "skill_project_references"
 ARTIFACT = "artifact"
+# The audit action of a change to who a skill, a project or an artifact is
+# shared with, or with which roles.
+SHARE_ACTION = "share"
 CLAIM_TTL = timedelta(minutes=5)
 RESOURCE_LOCK_TIMEOUT_SECONDS = 10.0
 ADVISORY_LOCK_RETRY_SECONDS = 0.05
@@ -392,6 +395,28 @@ class SharedResourceAccess:
                 return self.is_admin
             return current_viewer(self.session.scope).owns(audience)
         return self.can_change(creator_id or project.created_by)
+
+    def can_edit_project_instructions(self, project, *, audience=None) -> bool:
+        """Whether the caller may change ``project``'s instructions. In
+        MindsHub mode its owner or an editor (ENG-5283,
+        cowork.services.project_access.edits_project), for the request's own
+        person only, except on the org's General, where an org admin alone
+        may (project_access.instructions_take_an_admin). Elsewhere its
+        creator or an org admin, as can_change. ``audience`` is the
+        project's, when the caller already read it."""
+        from cowork.services.project_access import (
+            edits_project,
+            instructions_take_an_admin,
+            visibility_applies,
+        )
+
+        if visibility_applies(self.session.scope):
+            if not self._principal_matches_scope():
+                return False
+            if instructions_take_an_admin(project):
+                return self.is_admin
+            return edits_project(self.session, project, audience=audience)
+        return self.can_change(project.created_by)
 
     def require_change_project(self, project, *, detail: str, creator_id: str | None = None) -> None:
         if not self.can_change_project(project, creator_id=creator_id):
@@ -1039,6 +1064,15 @@ class SharedResourceAccess:
         )
         self.session.commit()
         return row
+
+    def stage_event(self, kind: str, key: str, *, action: str) -> None:
+        """Stage one audit event (SharedResourceMutation) as the caller, in
+        the caller's transaction, without touching the resource's
+        attribution: for a change that isn't to its content, such as who an
+        artifact or a project is shared with. MindsHub mode only; the caller
+        commits."""
+        if self.org_mode:
+            self._append_event(kind, key, action)
 
     def stage_update(
         self,

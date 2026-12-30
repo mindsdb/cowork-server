@@ -4,11 +4,22 @@ This is the CI walker the permission front door was built for (see
 require()'s docstring in cowork/api/v1/permissions.py) — create_app() runs
 the same checks at boot and refuses to start on either failure.
 """
+from types import SimpleNamespace
+
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI
+from fastapi.routing import APIRoute, APIWebSocketRoute
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, OpenByDesign, require
-from cowork.api.v1.route_walker import contradictory_routes, route_key, undeclared_routes
+from cowork.api.v1 import route_walker
+from cowork.api.v1.route_walker import (
+    checked_routes,
+    contradictory_routes,
+    declared_permissions,
+    route_key,
+    undeclared_routes,
+)
+from cowork import server as cowork_server
 from cowork.server import create_app
 
 
@@ -114,6 +125,25 @@ def test_the_gap_message_names_a_websocket_route_instead_of_raising():
     assert "WEBSOCKET" in rendered
 
 
+def test_create_app_names_an_undeclared_websocket_route_inside_a_router(monkeypatch):
+    """The ticket's partial-fix trap: websocket routes take a different path through the walk."""
+    router = APIRouter()
+
+    @router.websocket("/smuggled-ws")
+    async def _smuggled_ws(websocket):
+        await websocket.accept()
+
+    real_install = cowork_server._install_channels
+
+    def _install_with_smuggled_route(app, paths):
+        real_install(app, paths)
+        app.include_router(router, prefix="/api/v1/smuggled")
+
+    monkeypatch.setattr(cowork_server, "_install_channels", _install_with_smuggled_route)
+    with pytest.raises(RuntimeError, match=r"no declared Permission.*\['WEBSOCKET'\] /api/v1/smuggled/smuggled-ws"):
+        create_app()
+
+
 def test_create_app_refuses_to_boot_on_a_gap(monkeypatch):
     """AC2 is a boot property, not just a CI one. Prove the raise fires."""
     from cowork.api.v1 import route_walker
@@ -130,3 +160,93 @@ def test_create_app_refuses_to_boot_on_a_gap(monkeypatch):
     with pytest.raises(RuntimeError, match="no declared Permission"):
         create_app()
     assert route_walker.undeclared_routes  # the real one is untouched
+
+
+# ENG-3364: from FastAPI 0.137, app.routes holds one entry per included router,
+# so these go through routers the way the real app does.
+
+
+def _nested_app(*, inner_deps=(), include_deps=(), route_deps=()):
+    """/outer/inner/http and /outer/inner/ws, two routers deep."""
+    inner = APIRouter(dependencies=list(inner_deps))
+
+    @inner.get("/http", dependencies=list(route_deps))
+    def _http():
+        return {"ok": True}
+
+    @inner.websocket("/ws", dependencies=list(route_deps))
+    async def _ws(websocket):
+        await websocket.accept()
+
+    outer = APIRouter()
+    outer.include_router(inner, prefix="/inner", dependencies=list(include_deps))
+    app = FastAPI()
+    app.include_router(outer, prefix="/outer")
+    return app
+
+
+_HTTP = ("/outer/inner/http", ("GET",))
+_WS = ("/outer/inner/ws", ("WEBSOCKET",))
+
+
+def test_checked_routes_sees_routes_inside_nested_routers():
+    assert {route_key(route) for route in checked_routes(_nested_app())} == {_HTTP, _WS}
+
+
+def test_undeclared_routes_flags_routes_inside_nested_routers():
+    assert {route_key(route) for route in undeclared_routes(_nested_app())} == {_HTTP, _WS}
+
+
+@pytest.mark.parametrize("where", ["inner_deps", "include_deps", "route_deps"])
+def test_a_permission_declared_anywhere_in_the_router_chain_counts(where):
+    app = _nested_app(**{where: [Depends(require(OpenByDesign))]})
+
+    assert undeclared_routes(app) == []
+    assert {
+        route_key(route): declared_permissions(route) for route in checked_routes(app)
+    } == {_HTTP: [OpenByDesign], _WS: [OpenByDesign]}
+
+
+def test_contradictory_routes_flags_a_contradiction_split_across_routers():
+    app = _nested_app(
+        include_deps=[Depends(require(AuthenticatedInOrgMode))],
+        route_deps=[Depends(require(OpenByDesign))],
+    )
+
+    assert {route_key(route) for route in contradictory_routes(app)} == {_HTTP, _WS}
+
+
+def test_the_real_app_walk_reaches_routes_behind_routers():
+    keys = {route_key(route) for route in checked_routes(create_app())}
+
+    assert ("/api/v1/health/", ("GET",)) in keys
+
+
+@pytest.mark.parametrize(
+    "route", [APIWebSocketRoute("/ws", lambda websocket: None), APIRoute("/http", lambda: None)], ids=["ws", "http"]
+)
+def test_a_route_whose_dependencies_cannot_be_read_fails_the_walk(monkeypatch, route):
+    """If FastAPI moves a route's dependencies again, the walk must not skip it."""
+    context = SimpleNamespace(original_route=route, dependant=None)
+    monkeypatch.setattr(route_walker, "_iter_route_contexts", lambda routes: [context])
+
+    with pytest.raises(RuntimeError, match="cannot read the dependencies"):
+        checked_routes(FastAPI())
+
+
+def test_a_nested_router_without_the_public_expansion_fails_the_walk(monkeypatch):
+    """FastAPI 0.137.0-0.137.1 nest routers but can't expand them publicly."""
+    monkeypatch.setattr(route_walker, "_iter_route_contexts", None)
+    app = FastAPI()
+    app.router.routes.append(SimpleNamespace(effective_route_contexts=lambda: []))
+
+    with pytest.raises(RuntimeError, match="cannot read the dependencies"):
+        checked_routes(app)
+
+
+def test_create_app_refuses_to_boot_when_the_walk_finds_no_routes(monkeypatch):
+    """An empty walk passes every other check, which is how ENG-3364 hid."""
+    monkeypatch.setattr("cowork.server.checked_routes", lambda app: [])
+
+    with pytest.raises(RuntimeError, match="found no routes"):
+        create_app()

@@ -20,8 +20,6 @@ async def test_an_unreadable_vault_falls_back_to_shape_scrubbing(monkeypatch, ca
         raise MissingTenantScopeError("no org in scope")
 
     monkeypatch.setattr(vault_secrets_mod, "vault_for_scope", missing_scope)
-    # The migration tests' fileConfig disables every logger created before it.
-    monkeypatch.setattr(vault_secrets_mod.logger, "disabled", False)
 
     with caplog.at_level(logging.WARNING, logger=vault_secrets_mod.__name__):
         await register_vault_secrets(None)

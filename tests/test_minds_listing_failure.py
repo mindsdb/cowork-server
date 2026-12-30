@@ -222,6 +222,22 @@ def test_a_failed_listing_lists_the_stored_models_with_their_locks(
     assert warning.host == _org_catalog_host()
 
 
+def test_a_failed_listing_keeps_the_zdr_reason_for_a_stored_zdr_block(session, monkeypatch, org_deployment):
+    # `opus` is stored locked and ZDR-blocked; `sonnet` is restricted and ZDR-blocked, and the rule wins.
+    _store_last_good_listing(session=session, scope=MEMBER)
+    _store(
+        session=session, scope=MEMBER,
+        minds_model_restricted=json.dumps(["sonnet"]),
+        minds_model_zdr_blocked=json.dumps(["opus", "sonnet"]),
+    )
+    _gateway(monkeypatch=monkeypatch, **FAILURES["server_error"][0])
+
+    payload = _open_member_picker()
+
+    assert payload["mindsCatalog"] == "stored"
+    assert payload["modelDisabledReasons"] == {"sonnet": "model_restricted", "opus": "zdr_restricted"}
+
+
 def test_a_failed_listing_with_nothing_stored_lists_nothing(session, monkeypatch, org_deployment):
     _gateway(monkeypatch=monkeypatch, status_code=503)
 

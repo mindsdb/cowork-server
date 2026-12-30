@@ -236,7 +236,7 @@ async def test_a_download_waits_for_a_slot_once_its_headers_are_sent(org_deploym
     response declared, so a busy file store makes the rest of the download
     wait instead. Before them, it answers 503 (the test above)."""
     monkeypatch.setattr(db_session.settings.database, "pool_timeout", 1)
-    content = bytes(range(256)) * (3 * FileResponse.chunk_size // 256) + b"tail!"
+    content = b"0123456789abcdef" * (3 * FileResponse.chunk_size // 16) + b"tail!"
     app = create_app()
     async with _client(app) as client:
         url = await _DOWNLOADS[stored](client, content)

@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import Request
 from fastapi.responses import HTMLResponse
 
-from cowork.services.comments_layer import ACTIVATION_PARAM
+from cowork.services.comments_layer import layer_version
 from cowork.services.preview_html import prepare_preview_html
 
 NO_CACHE_HEADERS = {"Cache-Control": "no-cache, must-revalidate"}
@@ -25,13 +25,13 @@ NO_CACHE_HEADERS = {"Cache-Control": "no-cache, must-revalidate"}
 HTML_SANDBOX_CSP = "sandbox allow-scripts allow-popups allow-forms allow-modals"
 
 
-def wants_comment_layer(request: Request) -> bool:
-    """Whether this top-level HTML request opted into review markers.
+def comment_layer_version(request: Request) -> int | None:
+    """Which review-marker layer this top-level HTML request asked for, if any.
 
     Callers only reach here after already establishing the response is
     text/html, so that check is not repeated.
     """
-    return ACTIVATION_PARAM in request.query_params
+    return layer_version(request.query_params)
 
 
 # Mirrors the string forms Pydantic's bool coercion accepts for a `Query()`
@@ -71,13 +71,13 @@ def artifact_response_headers(media_type: str) -> dict[str, str]:
     return NO_CACHE_HEADERS
 
 
-def html_preview_response(target: Path, *, comments: bool) -> HTMLResponse | None:
+def html_preview_response(target: Path, *, comment_layer: int | None) -> HTMLResponse | None:
     """Return the prepared HTML, or ``None`` when the file is not UTF-8 text."""
     try:
         html = target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     return HTMLResponse(
-        prepare_preview_html(html, comments=comments),
+        prepare_preview_html(html, comment_layer=comment_layer),
         headers=artifact_response_headers("text/html"),
     )

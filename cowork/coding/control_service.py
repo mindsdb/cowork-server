@@ -8,7 +8,8 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -570,6 +571,16 @@ class ControlPlaneService:
             transition_run(run, _SESSION_STATUS[session.status], error=session.last_error)
 
         return self.store.update_run(session.run_id, reconcile)
+
+    @contextmanager
+    def leases_held(self) -> Iterator[None]:
+        """Keep runtimes from leasing while a new run's session is still being written.
+
+        A run is leasable the moment it is stored, but a lease reads the
+        task's session, which the caller saves afterwards.
+        """
+        with self._lock:
+            yield
 
     def acquire_lease(self, computer_id: str) -> tuple[TaskRun, str] | None:
         with self._lock:

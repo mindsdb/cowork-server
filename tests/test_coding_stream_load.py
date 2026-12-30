@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import json
 import pathlib
-import socket
 import statistics
 import threading
 import time
@@ -28,13 +27,12 @@ from pathlib import Path
 
 import httpx
 import pytest
-import uvicorn
 
 import cowork.api.v1.endpoints.coding as coding_endpoints
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, WorkspaceKind
 from cowork.coding.service import CodingService
 from cowork.coding.store import MAX_EVENTS, CodingStore
-from cowork.server import create_app
+from tests.support.coding.http import serve_coding_app
 from tests.support.coding.service_fakes import FakeEngine, service_with
 
 #: The default executor's size on a four-core machine.
@@ -104,24 +102,8 @@ async def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
     service = service_with(tmp_path, FakeEngine())
     monkeypatch.setattr(coding_endpoints, "_service", lambda: service)
 
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(
-        create_app(), host="127.0.0.1", port=port, lifespan="off",
-        log_config=None, access_log=False, timeout_graceful_shutdown=1,
-    ))
-    serve = asyncio.create_task(server.serve(sockets=[sock]))
-    try:
-        async with asyncio.timeout(10):
-            while not (server.started or serve.done()):
-                await asyncio.sleep(0.01)
-        assert not serve.done(), "test HTTP server failed to start"
+    async with serve_coding_app() as port:
         yield _Server(port=port, service=service)
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(serve, timeout=10)
-        sock.close()
 
 
 async def _read(*, client: httpx.AsyncClient, stream: _Stream, after: int, opened: contextlib.AsyncExitStack) -> None:

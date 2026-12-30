@@ -55,21 +55,16 @@ OWNER = "11111111-1111-4111-8111-111111111111"
 @pytest.fixture(autouse=True)
 def no_sweep_running():
     """This test's own sweep task, whatever an earlier test left, this
-    replica's self-heal requests and sweep retries, empty, and the module's
-    logger on for caplog: the migration tests' alembic env disables every
-    logger that existed before it. Set by hand rather than through
-    monkeypatch, so a test's monkeypatch still restores the environment
-    before cleanup_tmp_projects reads the settings."""
-    disabled = sweep.logger.disabled
+    replica's self-heal requests and sweep retries, empty. Set by hand rather
+    than through monkeypatch, so a test's monkeypatch still restores the
+    environment before cleanup_tmp_projects reads the settings."""
     requests = (ap._self_heals_requested, ap._self_heal_publishes_requested)
     retries = (sweep._retries, sweep._last_pass_at)
     sweep._sweep_task = None
-    sweep.logger.disabled = False
     ap._self_heals_requested, ap._self_heal_publishes_requested = set(), set()
     sweep._retries, sweep._last_pass_at = set(), None
     yield
     sweep._sweep_task = None
-    sweep.logger.disabled = disabled
     ap._self_heals_requested, ap._self_heal_publishes_requested = requests
     sweep._retries, sweep._last_pass_at = retries
 

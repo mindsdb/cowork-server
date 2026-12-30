@@ -121,6 +121,7 @@ _ALLOWED_UNSCOPED_ROOT_READS: dict[str, str] = {
     "harnesses/memory/store.py": "base memory root; scoped_user_storage_root wraps it in MemoryStore",
     "db/alembic/versions/93375a6617f4_init.py": "initial migration over the unkeyed root",
     "dev_setup.py": "desktop boot over the unkeyed project root (LOCAL_SCOPE)",
+    "services/voice_computer.py": "the voice loop's round log in the install's logs folder, beside cowork-server.log",
     "migrations.py": ".env->DB migration over the unkeyed root",
     "managed.py": "the operator's managed vault is deployment-wide, read unscoped by design",
     "ops/connections.py": "operator command over the managed vault",

@@ -407,7 +407,7 @@ def test_the_shim_carries_no_document_tags():
 def test_the_comment_layer_lands_after_the_shim_on_a_page_without_a_closing_body():
     from cowork.services.preview_html import prepare_preview_html
 
-    out = prepare_preview_html("<html><head></head><body><p>text</p>", comments=True)
+    out = prepare_preview_html("<html><head></head><body><p>text</p>", comment_layer=1)
     assert out.index("</script>") < out.index("anton-comments")
 
 
@@ -532,6 +532,9 @@ class El {
 }
 const all = (root) => [root].concat(...root.children.map(all));
 const html = new El('html');
+html.style.setProperty = (name, value) => { html.style[name] = String(value); };
+html.style.removeProperty = (name) => { delete html.style[name]; };
+const hostVars = () => Object.fromEntries(Object.entries(html.style).filter(([k]) => k.startsWith('--host-')));
 const body = html.add(new El('body'));
 const fakeDocument = {
   body, documentElement: html,
@@ -591,6 +594,7 @@ advance(20000);
 process.stdout.write(JSON.stringify({
   posted, reloads: reloads.length,
   theme: { dataset: html.dataset.theme || null, colorScheme: html.style.colorScheme || null },
+  hostVars: hostVars(),
 }));
 """
 
@@ -931,6 +935,86 @@ def test_a_theme_that_came_early_is_set_again_once_the_page_has_loaded():
         "fire('load', {});"
     )
     assert out == {"dataset": "dark", "colorScheme": "dark"}
+
+
+def _run_host_vars(scenario: str) -> dict:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = _VIEW_HARNESS.replace("__SHIM__", _node_shim()).replace("__SCENARIO__", _THEME + scenario)
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(done.stdout)["hostVars"]
+
+
+_HOST_VARS = {
+    "bg": "#ffffff", "surface": "#f4f4f5", "text": "#111111", "muted": "rgb(0 0 0 / 55%)",
+    "border": "#e4e4e7", "accent": "#d43f1e", "radius": "8px", "font": "'Inter', system-ui, sans-serif",
+}
+
+
+def _vars(values: dict, mode: str = "light") -> str:
+    data = {"source": "anton-preview-parent", "type": "theme", "mode": mode, "vars": values}
+    return f"theme('{mode}', {{ data: {json.dumps(data)} }});"
+
+
+def test_a_themes_vars_land_on_the_root_as_host_variables():
+    assert _run_host_vars(_vars(_HOST_VARS)) == {f"--host-{k}": v for k, v in _HOST_VARS.items()}
+
+
+def test_host_variables_follow_every_theme_message():
+    out = _run_host_vars(_vars(_HOST_VARS) + _vars({"bg": "#111111", "accent": "#ff5500"}, "dark"))
+    # A key the later message leaves out is removed.
+    assert out == {"--host-bg": "#111111", "--host-accent": "#ff5500"}
+    # A theme without vars keeps the last ones.
+    assert _run_host_vars(_vars({"accent": "#d43f1e"}) + "theme('dark');") == {"--host-accent": "#d43f1e"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "red; background: url(https://evil.example/x)",
+        "red}body{display:none",
+        "url(https://evil.example/x)",
+        "URL (x)",
+        "image-set('x.png' 1x)",
+        "expression(alert(1))",
+        "@import 'x'",
+        "</style><script>",
+        "a\\62 c",
+        "red\nx",
+        "x" * 301,
+        3,
+        None,
+        {"toString": "red"},
+    ],
+)
+def test_a_value_that_isnt_a_plain_css_value_is_dropped(value):
+    out = _run_host_vars(_vars({"accent": value, "bg": "#ffffff"}))
+    assert out == {"--host-bg": "#ffffff"}
+
+
+def test_only_the_known_keys_are_taken():
+    out = _run_host_vars(_vars({"accent": "#d43f1e", "evil": "red", "__proto__": "red", "constructor": "red"}))
+    assert out == {"--host-accent": "#d43f1e"}
+
+
+def test_host_variables_come_from_the_parent_only_with_its_tag():
+    data = {"source": "anton-preview-parent", "type": "theme", "mode": "dark", "vars": {"accent": "#d43f1e"}}
+    out = _run_host_vars(
+        f"theme('dark', {{ data: {json.dumps(data)}, source: {{}} }});\n"
+        f"theme('dark', {{ data: {json.dumps(data)}, isTrusted: false }});\n"
+        f"theme('dark', {{ data: {json.dumps({**data, 'source': 'anton-preview'})} }});\n"
+        f"theme('dark', {{ data: {json.dumps({**data, 'mode': 'sepia'})} }});"
+    )
+    assert out == {}
+
+
+def test_host_variables_that_came_early_are_set_again_once_the_page_has_loaded():
+    out = _run_host_vars(
+        "fakeDocument.documentElement = null;" + _vars({"accent": "#d43f1e"}) + "fakeDocument.documentElement = html;\n"
+        "fire('doc:DOMContentLoaded', {});"
+    )
+    assert out == {"--host-accent": "#d43f1e"}
 
 
 def test_a_theme_does_not_take_the_restore():
@@ -1422,3 +1506,154 @@ def test_the_snapshot_does_not_take_the_state_or_the_restore():
     )
     assert out["probes"] == [[], None]
     assert out["states"] == []
+
+
+# A slide deck's Export > PDF: the parent posts `print` on the restore's
+# channel, and the page opens the print dialog on itself.
+_PRINT = """
+fakeWindow.print = () => posted.push({ printed: true });
+const print = (more = {}) => fire('message', Object.assign({
+  isTrusted: true, source: fakeWindow.parent,
+  data: { source: 'anton-preview-parent', type: 'print' },
+}, more));
+"""
+
+
+def _prints(scenario: str) -> int:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = _VIEW_HARNESS.replace("__SHIM__", _node_shim()).replace(
+        "__SCENARIO__", _PRINT + scenario
+    )
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+    return sum(1 for message in json.loads(done.stdout)["posted"] if message.get("printed"))
+
+
+def test_the_parent_can_ask_the_page_to_print():
+    assert _prints("print();") == 1
+
+
+def test_print_is_taken_from_the_parent_only_with_its_tag():
+    assert _prints(
+        "print({ source: {} });\n"
+        "print({ isTrusted: false });\n"
+        "print({ data: { source: 'anton-preview', type: 'print' } });\n"
+        "print({ data: { type: 'print' } });\n"
+        "print({ data: 'print' });"
+    ) == 0
+
+
+# The controls' tokens and the base sheet (owner's request: previews on the theme's background, controls in the app's
+# style). A stand-in head, createElement and getComputedStyle; a page's own text color and background are set per test.
+_STYLED = r"""
+const head = html.add(new El('head'));
+head.insertBefore = (child, before) => { child.parentElement = head; head.children.unshift(child); };
+fakeDocument.head = head;
+fakeDocument.createElement = (tag) => Object.defineProperty(new El(tag), 'textContent', { value: '', writable: true });
+const page = { color: null, bg: null };
+html.style.removeProperty = (name) => { delete html.style[name]; if (name === 'color-scheme') delete html.style.colorScheme; };
+El.prototype.removeChild = function (child) { this.children = this.children.filter((c) => c !== child); };
+Object.defineProperty(El.prototype, 'parentNode', { get() { return this.parentElement; } });
+fakeDocument.getElementById = (id) => all(html).find((e) => e.id === id) || null;
+// The page's own sheets, as the shim reads them (never by flipping data-theme: a flip is counted).
+const sheets = [];
+fakeDocument.styleSheets = sheets;
+const sheet = (...rules) => sheets.push({ ownerNode: null, cssRules: rules });
+body.matches = (sel) => sel === 'body'; html.matches = (sel) => sel === 'html' || sel === ':root';
+let flips = 0, lastTheme;
+Object.defineProperty(html.dataset, 'theme', { get() { return lastTheme; }, set(v) { if (lastTheme && v !== lastTheme) flips++; lastTheme = v; }, configurable: true });
+fakeWindow.getComputedStyle = (el) => ({
+  color: 'rgb(0, 0, 0)',
+  backgroundColor: el === html ? (html.style['background-color'] ? 'rgb(1, 2, 3)' : 'rgba(0, 0, 0, 0)') : (page.bg || 'rgba(0, 0, 0, 0)'),
+});
+const styled = () => process.stderr.write(JSON.stringify({
+  sheets: head.children.filter((c) => c.id === 'anton-host-base').length,
+  first: head.children[0] && head.children[0].id, css: (head.children[0] || {}).textContent || '',
+  bg: html.style['background-color'] || null, scheme: html.style.colorScheme || null, vars: hostVars(), flips,
+}));
+"""
+
+_CONTROL_VARS = {"accentSolid": "#d43f1e", "accentInk": "#ffffff", "control": "#26262b", "borderStrong": "#3f3f46",
+                 "ring": "rgb(212 63 30 / 40%)", "hover": "#2f2f35", "track": "#1f1f23", "selected": "#3a3a40"}
+
+
+def _run_styled(scenario: str) -> dict:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = _VIEW_HARNESS.replace("__SHIM__", _node_shim()).replace("__SCENARIO__", _THEME + _STYLED + scenario + "\nstyled();")
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(done.stderr)
+
+
+@pytest.mark.parametrize("mode", ["light", "dark"])
+def test_the_controls_tokens_and_one_base_sheet_land_first_under_either_theme(mode):
+    out = _run_styled(_vars({**_HOST_VARS, **_CONTROL_VARS}, mode) + _vars({**_HOST_VARS, **_CONTROL_VARS}, mode))
+    assert out["vars"]["--host-accent-solid"] == "#d43f1e" and out["vars"]["--host-border-strong"] == "#3f3f46"
+    assert {f"--host-{k}" for k in ("accent-ink", "control", "ring", "hover", "track", "selected")} <= set(out["vars"])
+    assert out["sheets"] == 1 and out["first"] == "anton-host-base"  # once, before any style of the page's own
+    assert out["scheme"] == mode and out["bg"] == (
+        "var(--host-surface, var(--host-bg, Canvas))" if mode == "dark" else "var(--host-bg, Canvas)")
+
+
+def test_a_custom_skins_tokens_follow_it_and_unsafe_ones_are_dropped():
+    skin = {**_CONTROL_VARS, "accentSolid": "#7c3aed", "ring": "url(https://evil.example/x)"}
+    out = _run_styled(_vars(_CONTROL_VARS, "dark") + _vars(skin, "dark"))
+    assert out["vars"]["--host-accent-solid"] == "#7c3aed" and "--host-ring" not in out["vars"]
+
+
+def test_every_base_rule_yields_to_the_pages_own_styles():
+    css = _run_styled(_vars(_CONTROL_VARS, "dark"))["css"]
+    rules = [r.strip() for r in css.split("}") if r.strip()]
+    assert rules and all(r.startswith(":where(") for r in rules)  # zero specificity: any page selector wins
+    for token in ("--host-accent-solid", "--host-control", "--host-border-strong", "--host-ring", "--host-hover",
+                  "--host-track", "--host-selected", "accent-color", "[role=tab]", "[aria-pressed=true]", ":focus-visible"):
+        assert token in css, token
+
+
+def test_the_background_and_scheme_only_where_the_page_leaves_them_to_the_theme():
+    # The page paints its own background: the root's stays its own.
+    out = _run_styled("page.bg = 'rgb(250, 250, 250)';" + _vars(_CONTROL_VARS, "dark"))
+    assert out["bg"] is None and out["scheme"] == "dark"
+    # Its own dark text with no background: neither the dark scheme, the dark background nor the base sheet (it stays
+    # readable, its controls its own), even after a theme that did add them.
+    own = "sheet({ cssText: 'body { color: #222 }', selectorText: 'body', style: { color: '#222' } });"
+    out = _run_styled(own + _vars(_CONTROL_VARS, "dark"))
+    assert out["scheme"] is None and out["bg"] is None and out["sheets"] == 0
+    # An inline color on the body is its own too, and a sheet added later is read again (a theme's sheet goes away).
+    out = _run_styled(_vars(_CONTROL_VARS, "dark") + own + _vars(_CONTROL_VARS, "dark"))
+    assert out["scheme"] is None and out["bg"] is None and out["sheets"] == 0
+    out = _run_styled("body.style.color = '#222';" + _vars(_CONTROL_VARS, "dark"))
+    assert out["scheme"] is None and out["sheets"] == 0
+
+
+def test_a_page_styled_from_data_theme_as_the_skill_says_takes_the_theme_without_a_flip():
+    themed = ("sheet({ cssText: 'body { color: var(--fg) }', selectorText: 'body', style: { color: 'var(--fg)' } },"
+              " { cssText: ':root[data-theme=\"dark\"] { --fg: #eee }', selectorText: ':root[data-theme=\"dark\"]', style: {} });")
+    out = _run_styled(themed + _vars(_CONTROL_VARS, "dark") + _vars(_CONTROL_VARS, "dark"))
+    assert out["scheme"] == "dark" and out["bg"] == "var(--host-surface, var(--host-bg, Canvas))" and out["sheets"] == 1
+    assert out["flips"] == 0  # the page's data-theme is never flipped to test it
+    media = "sheet({ cssText: '@media (prefers-color-scheme: dark) { body { color: #eee } }', cssRules: [] });"
+    assert _run_styled(media + _vars(_CONTROL_VARS, "light"))["scheme"] == "light"
+
+
+@pytest.mark.parametrize("mode", ["light", "dark"])
+def test_a_host_that_sends_only_the_first_variables_gets_them_as_before(mode):
+    # A web or older host's theme (no controls' tokens): its variables and scheme only, no base sheet, no background,
+    # even on a page with its own text color.
+    out = _run_styled(_vars(_HOST_VARS, mode))
+    assert out["sheets"] == 0 and out["bg"] is None and out["scheme"] == mode
+    assert out["vars"] == {f"--host-{k}": v for k, v in _HOST_VARS.items()}
+    own = "sheet({ cssText: 'body { color: #222 }', selectorText: 'body', style: { color: '#222' } });"
+    assert _run_styled(own + _vars(_HOST_VARS, mode))["scheme"] == mode
+    # A host that adds the tokens later gets the controls' look; one that drops them goes back.
+    out = _run_styled(_vars(_HOST_VARS, mode) + _vars({**_HOST_VARS, **_CONTROL_VARS}, mode) + _vars(_HOST_VARS, mode))
+    assert out["sheets"] == 0 and out["bg"] is None
+
+
+def test_a_pressed_toggle_shows_the_accent_in_either_theme():
+    css = _run_styled(_vars(_CONTROL_VARS, "light"))["css"]
+    pressed = css[css.index(":where([aria-pressed=true])"):]
+    pressed = pressed[:pressed.index("}")]
+    assert "--host-accent" in pressed and "border-color" in pressed

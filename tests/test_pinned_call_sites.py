@@ -7,6 +7,7 @@ from pydantic import SecretStr
 
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.user_settings import Provider, UserSettings
+from cowork.db.scoped import LOCAL_SCOPE
 
 
 @pytest.fixture
@@ -38,7 +39,20 @@ def _settings():
 def test_code_mode_engines_get_the_turn_key(pinned):
     from cowork.api.v1.endpoints import coding
 
-    assert coding._credentials(_settings()).minds_api_key == "mdb_turn_a"
+    assert coding._credentials(_settings(), LOCAL_SCOPE).minds_api_key == "mdb_turn_a"
+
+
+def test_code_mode_credentials_name_the_callers_org_and_user(pinned, monkeypatch):
+    # Org tenancy names the scope's org; a desktop names its mounted org, or none.
+    from cowork.api.v1.endpoints import coding
+    from cowork.db.scoped import TenantScope
+
+    credentials = coding._credentials(_settings(), TenantScope(org_mode=True, org_id="org-b", user_id="user-b"))
+    assert (credentials.org_id, credentials.user_id) == ("org-b", "user-b")
+    local = coding._credentials(_settings(), LOCAL_SCOPE)
+    assert (local.org_id, local.user_id) == ("org-a", "")
+    monkeypatch.setattr(runtime_credential, "_organization_id", None)
+    assert coding._credentials(_settings(), LOCAL_SCOPE).org_id == ""
 
 
 def test_code_mode_model_levels_are_listed_with_the_turn_key(pinned, monkeypatch):

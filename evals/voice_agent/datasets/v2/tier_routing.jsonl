@@ -1,0 +1,28 @@
+{"id": "tier_01", "say": "what does this email say", "route": "question", "given": {"stage": {"app": "Mail", "window": "Mail", "elements": []}}, "want": "think"}
+{"id": "tier_02", "say": "summarize this page for me", "route": "question", "given": {"stage": {"app": "Google Chrome", "window": "Google Chrome", "elements": []}}, "want": "think"}
+{"id": "tier_03", "say": "explain what's on my screen", "route": "question", "given": {"stage": {"app": "Xcode", "window": "Xcode", "elements": []}}, "want": "think"}
+{"id": "tier_04", "say": "what should I be worried about in this channel", "route": "question", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "think"}
+{"id": "tier_05", "say": "is this invoice paid", "route": "question", "given": {"stage": {"app": "Preview", "window": "Preview", "elements": []}}, "want": "think"}
+{"id": "tier_06", "say": "can you tell me what this chart shows", "route": "question", "given": {"stage": {"app": "Numbers", "window": "Numbers", "elements": []}}, "want": "think"}
+{"id": "tier_07", "say": "read me this message", "route": "question", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "think"}
+{"id": "tier_08", "say": "translate this paragraph into Spanish", "route": "question", "given": {"stage": {"app": "Google Chrome", "window": "Google Chrome", "elements": []}}, "want": "think"}
+{"id": "tier_09", "say": "which of these flights is cheapest", "route": "question", "given": {"stage": {"app": "Google Chrome", "window": "Google Chrome", "elements": []}}, "want": "think"}
+{"id": "tier_10", "say": "what's in my inbox", "route": "question", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "agent"}
+{"id": "tier_11", "say": "check my calendar for tomorrow", "route": "goal", "given": {"stage": {"app": "Finder", "window": "Finder", "elements": []}}, "want": "agent"}
+{"id": "tier_12", "say": "summarize my unread emails", "route": "goal", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "agent"}
+{"id": "tier_13", "say": "find the open deals in hubspot", "route": "goal", "given": {"stage": {"app": "Google Chrome", "window": "Google Chrome", "elements": []}}, "want": "agent"}
+{"id": "tier_14", "say": "search the web for the latest pricing", "route": "goal", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "agent"}
+{"id": "tier_15", "say": "make a widget that shows these numbers", "route": "goal", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "agent"}
+{"id": "tier_16", "say": "Can you create me a widget that shows this information graphically", "route": "goal", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "agent"}
+{"id": "tier_17", "say": "plot it", "route": "goal", "given": {"stage": {"app": "Numbers", "window": "Numbers", "elements": []}}, "want": "agent"}
+{"id": "tier_18", "say": "make a chart of the weekly signups", "route": "goal", "given": {"stage": {"app": "Google Chrome", "window": "Google Chrome", "elements": []}}, "want": "agent"}
+{"id": "tier_19", "say": "build me a dashboard for the sales pipeline", "route": "goal", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "agent"}
+{"id": "tier_20", "say": "write a script that renames these files", "route": "goal", "given": {"stage": {"app": "Finder", "window": "Finder", "elements": []}}, "want": "agent"}
+{"id": "tier_21", "say": "remind me tomorrow to call the bank", "route": "goal", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "agent"}
+{"id": "tier_22", "say": "go to the general channel", "route": "goal", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "act"}
+{"id": "tier_23", "say": "open Safari and go to the news site", "route": "goal", "given": {"stage": {"app": "Finder", "window": "Finder", "elements": []}}, "want": "act"}
+{"id": "tier_24", "say": "click the blue button", "route": "command", "given": {"stage": {"app": "Google Chrome", "window": "Google Chrome", "elements": []}}, "want": "act"}
+{"id": "tier_25", "say": "scroll down", "route": "command", "given": {"stage": {"app": "Google Chrome", "window": "Google Chrome", "elements": []}}, "want": "act"}
+{"id": "tier_26", "say": "switch to Slack", "route": "command", "given": {"stage": {"app": "Finder", "window": "Finder", "elements": []}}, "want": "act"}
+{"id": "tier_27", "say": "go to the acme daily stats channel and tell me what's concerning", "route": "goal", "given": {"stage": {"app": "Slack", "window": "Slack", "elements": []}}, "want": "act"}
+{"id": "tier_28", "say": "type hello in the search box", "route": "goal", "given": {"stage": {"app": "Google Chrome", "window": "Google Chrome", "elements": []}}, "want": "act"}

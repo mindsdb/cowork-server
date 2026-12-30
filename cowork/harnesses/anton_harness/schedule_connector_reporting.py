@@ -5,6 +5,18 @@ import json
 REPORT_BLOCKED_CONNECTOR = "report_blocked_connector"
 
 
+def connector_title(engine: str) -> str:
+    """The app's name, as Connected Apps titles its connections: the
+    connector's catalog label, else the engine id made readable. A
+    connection's own name is often a generated slug, so it is left out."""
+    from cowork.services.connectors.specs._registry import registry
+
+    label = (registry.get_connectors().get(engine) or {}).get("label")
+    if isinstance(label, str) and label.strip():
+        return label.strip()
+    return engine.replace("_", " ").title()
+
+
 def reported_connector(excluded: list[dict], arguments: object) -> str | None:
     """The excluded connector a report call names, as the run's record shows
     it. None when the call names anything the task does not exclude."""
@@ -15,7 +27,7 @@ def reported_connector(excluded: list[dict], arguments: object) -> str | None:
         return None
     if (engine, name) not in {(entry["engine"], entry["name"]) for entry in excluded}:
         return None
-    return f"{name} ({engine})"
+    return connector_title(engine)
 
 
 def build_blocked_connector_tool(excluded: list[dict]):

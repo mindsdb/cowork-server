@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import shutil
+import stat
 from collections.abc import Collection, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -14,11 +15,18 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from cowork.common.logger import log_context
+from cowork.common.paths import dir_lstat, dir_scandir, pinned_dir
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 from cowork.models.task_object import TaskObject
-from cowork.services.artifact_identity import ArtifactListing, ListedIds
+from cowork.services.artifact_identity import (
+    ArtifactListing,
+    ListedIds,
+    _opened_child_directory,
+    opened_artifact_root,
+    read_full_id,
+)
 from cowork.services.artifact_metadata import ArtifactMetadata, is_widget, shows_inline
 from cowork.services.artifact_move import (
     PinnedRoots,
@@ -52,21 +60,20 @@ def _folder_gone(roots: PinnedRoots, ref: str) -> bool:
     return is_child_name(ref) and is_absent(roots.source, ref)
 
 
-def _artifact_owner(folder: Path) -> str | None:
+def _artifact_owner(folder: Path | ArtifactMetadata) -> str | None:
     """The conversation id that first created this artifact, read from its
     metadata `provenance`. Derivation lives in `services.artifacts` — the same
     value ships to the client as the card's `originConversationId`, so the two
     must never disagree about which conversation owns an artifact."""
-    meta = folder / "metadata.json"
-    if not meta.is_file():
-        return None
-    try:
-        data = ArtifactMetadata.parse(meta.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
     from cowork.services.artifacts import origin_conversation_id
 
-    return origin_conversation_id(data) or None
+    if isinstance(folder, Path):
+        try:
+            with pinned_dir(folder, nofollow_base=True) as pinned:
+                _, folder = read_full_id(pinned)
+        except (OSError, ValueError):
+            return None
+    return origin_conversation_id(folder) or None
 
 
 class TaskObjectService:
@@ -117,30 +124,42 @@ class TaskObjectService:
         )
         self.session.commit()
 
-    def reconcile_conversation(self, conversation: Conversation, project: Project) -> list[TaskObject]:
-        """Scan the project's artifacts and index any folder this
-        conversation created (per on-disk provenance) that isn't already
-        tracked. Makes the table complete for artifacts produced by any
-        harness, or before this index existed. Returns the conversation's
-        artifact rows."""
-        base = _artifacts_base(project)
-        # Org mode (ENG-2961, D8): provenance is agent-writable on the shared
-        # project root, so it must not create index rows that a relocation would
-        # then act on. Rows there come only from the end of the creating turn.
-        if not self._org_mode and base.is_dir():
-            for folder in base.iterdir():
-                if not folder.is_dir():
-                    continue
-                if _artifact_owner(folder) == str(conversation.id):
-                    self.index_artifact(conversation.id, project.id, folder.name)
-        return list(
-            self.session.exec(
-                self.session.select(TaskObject).where(
-                    TaskObject.conversation_id == conversation.id,
-                    TaskObject.kind == KIND_ARTIFACT,
-                )
-            ).all()
-        )
+    def reconcile_conversation(
+        self, conversation: Conversation, source: Project, indexed: Collection[str]
+    ) -> dict[str, str]:
+        """Discover unindexed desktop artifacts without writing any rows.
+
+        Only the move can confirm the destination name. Recheck each discovered
+        id when the move opens its folder. Org mode never trusts provenance
+        on a shared root (ENG-2961, D8).
+        """
+        found: dict[str, str] = {}
+        if self._org_mode:
+            return found
+        from cowork.services.artifact_ownership import project_root_source
+
+        # Check for work before opening the destination, which would otherwise
+        # create an empty artifacts tree even when nothing belongs to this task.
+        try:
+            with opened_artifact_root(project_root_source(source)) as base, dir_scandir(base) as entries:
+                for entry in entries:
+                    if entry.name in indexed:
+                        continue
+                    try:
+                        with _opened_child_directory(base, entry.name) as folder:
+                            # The Windows fallback has no O_NOFOLLOW.
+                            if folder.fd is None and not stat.S_ISREG(dir_lstat(folder, "metadata.json").st_mode):
+                                continue
+                            artifact_id, metadata = read_full_id(folder)
+                    except (OSError, ValueError):
+                        continue
+                    if _artifact_owner(metadata) == str(conversation.id):
+                        found[entry.name] = artifact_id
+        except FileNotFoundError:
+            pass  # No artifacts root yet.
+        except (OSError, ValueError):
+            logger.warning("Could not scan the task's artifacts", exc_info=True)
+        return found
 
     # ── deleting ──────────────────────────────────────────────────────
 
@@ -213,7 +232,21 @@ class TaskObjectService:
         for the location checks of both projects, whose listings write the
         destination's rows and drop the source's.
         """
-        rows = self.reconcile_conversation(conversation, source)
+        # A refused folder can stay in an earlier project when its task moves
+        # on. Never retarget its row or move an unrelated namesake here.
+        rows = self.session.exec(
+            self.session.select(TaskObject).where(
+                TaskObject.conversation_id == conversation.id,
+                TaskObject.kind == KIND_ARTIFACT,
+                TaskObject.project_id == source.id,
+            )
+        ).all()
+        discovered = self.reconcile_conversation(conversation, source, {row.ref for row in rows})
+        # These candidates stay transient until the move succeeds.
+        rows.extend(
+            TaskObject(conversation_id=conversation.id, project_id=source.id, kind=KIND_ARTIFACT, ref=slug)
+            for slug in discovered
+        )
         if not rows:
             return 0
         src_base = _artifacts_base(source)
@@ -264,9 +297,10 @@ class TaskObjectService:
                     logger.warning("Could not look for artifact %r to move it", row.ref, exc_info=True)
                     continue
                 if gone:
-                    # Folder gone (deleted/already moved) — just retarget the row.
-                    row.project_id = dest.id
-                    self.session.add(row)
+                    # A deleted folder only retargets a pre-existing row.
+                    if row.ref not in discovered:
+                        row.project_id = dest.id
+                        self.session.add(row)
                     continue
                 if org_mode:
                     # D8: a task carries only what its creator owns. Anything else
@@ -281,7 +315,7 @@ class TaskObjectService:
                         continue
                 try:
                     dest_slug = self._move_artifact_folder(
-                        roots, source, dest, row.ref, suffix_id=conversation.id
+                        roots, source, dest, row.ref, suffix_id=conversation.id, expected_id=discovered.get(row.ref)
                     )
                 except (OSError, ValueError):
                     logger.warning("Could not move artifact %r to project %r", row.ref, dest.name, exc_info=True)
@@ -580,7 +614,7 @@ def record_new_artifacts(
     `listed_ids` is what reading the id of every folder of the project
     found, when the diff listed them all (ArtifactChanges.listed_ids); in
     org mode each folder whose id's row names another folder of the project
-    marks the id conflicted, except when the listing read the row's folder
+    is logged as a duplicate, except when the listing read the row's folder
     and found it gone or holding another id (a rename): that row is stale,
     and the id's next lookup moves it (record_listed_folders). That check
     runs last, and when it fails it raises ListedLocationsUnchecked, once
@@ -690,7 +724,7 @@ def record_new_artifacts(
 
         # A turn creates its folders in the project's shared root and sees
         # only those, so it writes no location row; a folder whose id has a
-        # row naming another folder of the project marks the id conflicted.
+        # row naming another folder of the project is logged as a duplicate.
         for slug in slugs:
             if slug not in artifact_ids:
                 continue
@@ -709,9 +743,9 @@ def record_new_artifacts(
         from cowork.services.artifact_locations import record_listed_folders
 
         # The diff listed the whole folder, so a copy no turn end claims,
-        # such as one a shell `cp -r` makes, is among these folders. Nothing
-        # else checks them unless the caller asks for the project's
-        # self-heal, so a failed check reaches it.
+        # such as one a shell `cp -r` makes, is among these folders and is
+        # logged as a duplicate. The check writes no row; a failed one asks
+        # for the project's self-heal, which lists the folders again.
         try:
             record_listed_folders(session, project_id=UUID(str(project_id)), listing=listed_ids)
         except Exception as exc:
@@ -753,7 +787,7 @@ class ArtifactChanges:
     # listed the whole folder because the turn named none (a pod that sends
     # no list): the id each folder holds, the folders it could not stat or
     # read, and whether it could not list the folder at all. Recording the
-    # turn then marks an id conflicted for a copy no turn end claims
+    # turn then logs a copy no turn end claims as a duplicate
     # (record_new_artifacts), and a folder it could not read asks for the
     # project's location check (request_self_heal_for_unread_folders). Empty
     # when the diff opened only named folders.

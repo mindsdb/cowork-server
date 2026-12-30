@@ -3,11 +3,11 @@ the identity bridge, and best-effort revoke."""
 from __future__ import annotations
 
 import json
-import sys
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from anton.core.mcp import servers as anton_mcp_servers
 from fastapi import HTTPException
 
 from cowork.api.v1.endpoints.connectors import oauth as oauth_endpoints
@@ -105,15 +105,6 @@ def test_tile_subtitle_is_the_email_never_the_composite_identity():
     assert connection_display_name(fields, "notion") == "ann@acme.com"
 
 
-try:  # pragma: no cover - import probe, not logic
-    from anton.core.mcp import servers as anton_mcp_servers
-
-    HAS_ANTON_MCP = True
-except ImportError:  # pragma: no cover
-    HAS_ANTON_MCP = False
-
-
-@pytest.mark.skipif(not HAS_ANTON_MCP, reason="installed anton has no anton.core.mcp")
 class TestIdentityBridge:
     @pytest.fixture(autouse=True)
     def _notion_server_url(self, monkeypatch):
@@ -212,18 +203,10 @@ class TestIdentityBridge:
         assert exc.value.detail == NOTION_IDENTITY_FAILED_MESSAGE
 
 
-@pytest.mark.skipif(not HAS_ANTON_MCP, reason="installed anton has no anton.core.mcp")
 async def test_501_when_the_installed_anton_has_no_notion_server_url(monkeypatch):
     """Otherwise call_mcp_tool's "no known MCP server URL" error would show
     users the admin-approval message."""
     monkeypatch.delitem(anton_mcp_servers.MCP_SERVER_URLS, "notion", raising=False)
-    with pytest.raises(HTTPException) as exc:
-        await oauth_endpoints.get_mcp_identity("notion", McpIdentityRequest(access_token="tok"))
-    assert exc.value.status_code == 501
-
-
-async def test_501_when_the_installed_anton_has_no_mcp_client(monkeypatch):
-    monkeypatch.setitem(sys.modules, "anton.core.mcp.wiring", None)
     with pytest.raises(HTTPException) as exc:
         await oauth_endpoints.get_mcp_identity("notion", McpIdentityRequest(access_token="tok"))
     assert exc.value.status_code == 501

@@ -17,6 +17,7 @@ import pytest
 
 from tests.support.coding.service_fakes import FakeEngine, FakeSession, repository
 
+from cowork.coding.approvals import MCP_ELICITATION_METHOD, PERMISSIONS_METHOD
 from cowork.coding.contracts import PermissionMode, utc_now
 from cowork.coding.control_models import (
     CodeTask,
@@ -36,6 +37,7 @@ from cowork.coding.runtime_protocol import (
 )
 from cowork.coding import runtime_worker
 from cowork.coding.runtime_worker import (
+    CLOUD_QUESTION_ANSWER,
     CodeOnlyRuntime,
     RemoteRuntimeClient,
     RuntimeIdentity,
@@ -936,7 +938,7 @@ def test_code_only_runtime_routes_steering_and_cancellation_without_losing_claim
         kind == "event" and (payload.get("event") or {}).get("title") == "Task status"
         for kind, payload in client.events
     )
-    assert ("turn_completed", {"status": "cancelled"}) in client.events
+    assert ("turn_completed", {"status": "cancelled", "outcome": "cancelled"}) in client.events
     status_payload = next(payload for kind, payload in client.events if kind == "event" and (payload.get("event") or {}).get("title") == "Task status")
     assert status_payload["event"]["data"]["command"] == "status"
 
@@ -1000,7 +1002,7 @@ def test_command_router_reports_a_failing_handler_and_still_acts_on_cancel(tmp_p
     assert engine.cancels == ["turn-1"]
     assert client.results[steer.id] == (None, "adapter rejected steer")
     assert client.results[cancel.id] == (None, None)
-    assert ("turn_completed", {"status": "cancelled"}) in client.events
+    assert ("turn_completed", {"status": "cancelled", "outcome": "cancelled"}) in client.events
 
 
 def test_release_claimed_during_a_turn_is_acknowledged_after_the_turn(tmp_path: Path) -> None:
@@ -1047,7 +1049,24 @@ def test_stale_turn_commands_between_turns_are_rejected_not_applied_to_the_next_
     assert client.calls.index(f"ack:{stale_cancel.id}") < client.calls.index("event:status:running")
     assert engine.cancels == []
     assert engine.steers == []
-    assert ("turn_completed", {"status": "completed"}) in client.events
+    assert ("turn_completed", {"status": "completed", "outcome": "completed"}) in client.events
+
+
+def test_a_failed_turn_reports_its_outcome_beside_the_status_older_servers_read(tmp_path: Path) -> None:
+    lease, start = _remote_lease(tmp_path, "failed-turn")
+    client = FakeRuntimeClient(lease, start)
+    engine = FakeEngine()
+    engine.turn_failure_message = "Model refused the request"
+    registry = CodingEngineRegistry()
+    registry.register(engine)
+
+    assert CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+
+    assert ("turn_completed", {
+        "status": "completed",
+        "outcome": "failed",
+        "error": "Model refused the request",
+    }) in client.events
 
 
 def test_unknown_and_orphaned_commands_are_acknowledged_with_an_error(tmp_path: Path) -> None:
@@ -1189,9 +1208,9 @@ def test_turn_completes_even_when_a_command_handler_hangs(tmp_path: Path, monkey
     engine.release_events.set()
 
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and ("turn_completed", {"status": "completed"}) not in client.events:
+    while time.monotonic() < deadline and ("turn_completed", {"status": "completed", "outcome": "completed"}) not in client.events:
         time.sleep(0.01)
-    assert ("turn_completed", {"status": "completed"}) in client.events
+    assert ("turn_completed", {"status": "completed", "outcome": "completed"}) in client.events
     assert steer.id not in client.acknowledged
 
     release_steer.set()
@@ -1236,7 +1255,7 @@ def test_router_emits_no_turn_checkpoint_after_the_turn_completed(tmp_path: Path
     engine.release_events.set()
 
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and ("turn_completed", {"status": "completed"}) not in client.events:
+    while time.monotonic() < deadline and ("turn_completed", {"status": "completed", "outcome": "completed"}) not in client.events:
         time.sleep(0.01)
     release_steer.set()
     worker.join(timeout=5)
@@ -1246,7 +1265,7 @@ def test_router_emits_no_turn_checkpoint_after_the_turn_completed(tmp_path: Path
         time.sleep(0.01)
     assert steer.id in client.acknowledged
 
-    completed_at = client.events.index(("turn_completed", {"status": "completed"}))
+    completed_at = client.events.index(("turn_completed", {"status": "completed", "outcome": "completed"}))
     assert ("checkpoint", {"activeTurn": "turn-1"}) not in client.events[completed_at:]
 
 
@@ -1287,6 +1306,50 @@ def test_worker_returns_the_engine_decision_for_a_remote_approval(tmp_path: Path
     assert client.acknowledged == ["reply"]
 
 
+def test_a_cloud_task_tells_the_agent_nobody_can_answer_its_question(tmp_path: Path) -> None:
+    lease, start = _lease_only("question")
+    runtime = CodeOnlyRuntime(tmp_path, FakeRuntimeClient(lease, start))
+
+    reply = runtime._approval(lease, "item/tool/requestUserInput", {"questions": [{"id": "layout", "question": "Which?"}]})
+
+    assert reply == {"answers": {"layout": {"answers": [CLOUD_QUESTION_ANSWER]}}}
+
+
+TOOL_ASK = {"message": "Run issue_create?", "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_title": "Create issue"}}
+NETWORK_ASK = {"reason": "Fetch the package index", "permissions": {"network": {"enabled": True}}}
+
+
+@pytest.mark.parametrize(("method", "params", "replies"), [
+    (MCP_ELICITATION_METHOD, TOOL_ASK, {"approve_once": {"action": "accept"}, "deny": {"action": "decline"}}),
+    (PERMISSIONS_METHOD, NETWORK_ASK, {"approve_once": {"permissions": NETWORK_ASK["permissions"]}, "deny": {"permissions": {}}}),
+])
+def test_worker_answers_a_tool_or_sandbox_ask_in_the_shape_codex_reads(tmp_path: Path, method, params, replies) -> None:
+    for answer, expected in replies.items():
+        lease, start = _lease_only(f"shaped-{answer}")
+        client = FakeRuntimeClient(lease, start)
+        runtime = CodeOnlyRuntime(tmp_path / answer, client)
+        emit = client.event
+
+        def answer_card(lease: RuntimeLease, kind: str, payload: dict, answer: str = answer, runtime=runtime, emit=emit) -> None:
+            emit(lease, kind, payload)
+            if kind == "approval":
+                reply = RuntimeCommand(
+                    id="reply", run_id=lease.run.id, epoch=lease.run.epoch, kind="approve",
+                    payload={"approvalId": payload["approvalId"], "decision": answer},
+                )
+                runtime._route_command(lease, Mock(), Mock(), "turn-1", threading.Event(), reply)
+
+        client.event = answer_card
+        assert runtime._approval(lease, method, params) == expected
+    # An MCP server's own form is no tool approval, so it gets no card.
+    lease, start = _lease_only("form")
+    client = FakeRuntimeClient(lease, start)
+    assert CodeOnlyRuntime(tmp_path / "form", client)._approval(lease, MCP_ELICITATION_METHOD, {"message": "Name?"}) == {
+        "action": "decline",
+    }
+    assert client.events == []
+
+
 def test_read_only_remote_task_declines_without_a_card(tmp_path: Path) -> None:
     lease, start = _remote_lease(tmp_path, "read-only")
     lease.execution.permission_mode = PermissionMode.read_only
@@ -1324,3 +1387,222 @@ def test_a_failed_remote_turn_reports_its_classified_failure_to_the_control_plan
     assert payload["message"] == "This model needs credits. Add credits or choose another model."
     assert payload["detail"] == engine.events_error_message
     assert payload["model"] == "fake-model"
+
+
+def _turn(run: TaskRun, name: str, *, drop_web_search: bool = False, command: str = "") -> RuntimeCommand:
+    return RuntimeCommand(
+        id=f"command-{name}",
+        run_id=run.id,
+        epoch=run.epoch,
+        kind="start",
+        payload={"prompt": name, "command": command},
+        drop_web_search=drop_web_search,
+    )
+
+
+class RecordingEngine(FakeEngine):
+    """Records how many prompts had run each time the agent opened."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.prompts_at_open: list[int] = []
+        self.on_open = lambda: None
+
+    def open_session(self, *, existing_session_id: str | None, **kwargs):
+        self.prompts_at_open.append(len(self.prompts))
+        self.on_open()
+        return super().open_session(existing_session_id=existing_session_id, **kwargs)
+
+
+def _run_turns(
+    tmp_path: Path,
+    web_search: bool,
+    turns: list[tuple[str, bool, str]],
+    engine: FakeEngine | None = None,
+) -> tuple[FakeEngine, FakeRuntimeClient]:
+    lease, _ = _remote_lease(tmp_path, "zdr")
+    lease.execution.web_search = web_search
+    first, *rest = [_turn(lease.run, name, drop_web_search=drop, command=command) for name, drop, command in turns]
+    client = FakeRuntimeClient(lease, first)
+    # Claimed together; the worker runs them in order and queues the release after them.
+    client._commands.extend(rest)
+    engine = engine or RecordingEngine()
+    if isinstance(engine, RecordingEngine):
+        engine.on_open = lambda: client.calls.append("open")
+    registry = CodingEngineRegistry()
+    registry.register(engine)
+    assert CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+    return engine, client
+
+
+def test_a_turn_after_zdr_came_on_reopens_the_agent_without_web_search_on_its_thread(tmp_path: Path) -> None:
+    engine, client = _run_turns(tmp_path, True, [("first", False, ""), ("second", True, ""), ("third", True, "")])
+
+    assert engine.prompts == ["first", "second", "third"]
+    # One reopen, resuming the same thread; the later turn doesn't restart again.
+    assert [config.web_search for config in engine.configs] == [True, False]
+    assert engine.existing_ids == [None, "engine-session-1"]
+    assert client.acknowledged == ["command-first", "command-second", "command-third", "command-release"]
+    # The reopen reports the run as running once, before the agent reopens.
+    statuses = [payload.get("status") for kind, payload in client.events if kind == "status"]
+    assert statuses.count("running") == 3
+    second_open = [index for index, call in enumerate(client.calls) if call == "open"][1]
+    assert client.calls[second_open - 1] == "event:status:running"
+
+
+def test_a_run_without_web_search_keeps_its_agent_when_zdr_comes_on(tmp_path: Path) -> None:
+    engine, _ = _run_turns(tmp_path, False, [("first", False, ""), ("second", True, "")])
+
+    assert [config.web_search for config in engine.configs] == [False]
+
+
+def test_the_turn_after_a_compaction_keeps_the_agent_and_the_next_one_drops_web_search(tmp_path: Path) -> None:
+    turns = [("compact", False, "compact"), ("status", True, "status"), ("second", True, ""), ("third", True, "")]
+    engine, _ = _run_turns(tmp_path, True, turns)
+
+    assert engine.compactions == 1
+    # A /status starts no turn, so the turn after it still keeps the agent; the one after reopens it.
+    assert [config.web_search for config in engine.configs] == [True, False]
+    assert engine.prompts_at_open == [0, 1]
+
+
+def test_a_running_terminal_keeps_the_agent_and_a_later_turn_drops_web_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal_running = iter([True, True, False])
+    monkeypatch.setattr(
+        runtime_worker.RuntimeWorkspaceOperations, "has_running_terminal", lambda _self: next(terminal_running),
+    )
+    turns = [("first", False, ""), ("second", True, ""), ("third", True, ""), ("fourth", True, "")]
+    engine, client = _run_turns(tmp_path, True, turns)
+
+    assert [config.web_search for config in engine.configs] == [True, False]
+    assert engine.prompts_at_open == [0, 3]
+    # Postponed twice, said once.
+    notices = [
+        payload for kind, payload in client.events
+        if kind == "event" and payload["event"]["title"] == "Web search stays on for now"
+    ]
+    assert len(notices) == 1
+    assert notices[0]["event"]["text"] == (
+        "Zero data retention is on, so web search turns off once the task's terminal stops. "
+        "Until then, MindsHub drops any searches."
+    )
+
+
+def test_a_lease_failure_during_a_reopen_is_not_reported_as_a_failed_reopen(tmp_path: Path) -> None:
+    lease, _ = _remote_lease(tmp_path, "zdr")
+    lease.execution.web_search = True
+    first, second = _turn(lease.run, "first"), _turn(lease.run, "second", drop_web_search=True)
+    client = FakeRuntimeClient(lease, first)
+    client._commands.append(second)
+    event = client.event
+
+    def lease_lost_on_reopen(lease_, kind, payload=None):
+        if kind == "status" and (payload or {}).get("status") == "running" and first.id in client.acknowledged:
+            raise RuntimeClientError("Runtime lease expired", 409)
+        event(lease_, kind, payload)
+
+    client.event = lease_lost_on_reopen
+    registry = CodingEngineRegistry()
+    registry.register(RecordingEngine())
+
+    with pytest.raises(RuntimeClientError, match="lease expired"):
+        CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+
+    assert second.id not in client.results
+
+
+def test_a_redelivered_turn_keeps_a_zdr_drop_from_either_claim(tmp_path: Path) -> None:
+    lease, start = _remote_lease(tmp_path, "redelivered")
+    client = FakeRuntimeClient(lease, start)
+    client._commands = []
+    runtime = CodeOnlyRuntime(tmp_path / "runtime", client, CodingEngineRegistry())
+    held = start.model_copy(update={"delivery_count": 1})
+    redelivered = start.model_copy(update={"delivery_count": 2, "drop_web_search": True})
+
+    # Held back during a long turn, then claimed again with the later ZDR read.
+    runtime._defer_command(held)
+    client._commands = [redelivered]
+    [taken] = runtime._take_commands(lease)
+    assert (taken.delivery_count, taken.drop_web_search) == (2, True)
+
+    # A newer copy without the drop doesn't clear it.
+    runtime._defer_command(redelivered)
+    runtime._defer_command(held.model_copy(update={"delivery_count": 3}))
+    [pending] = runtime._pending_commands
+    assert (pending.delivery_count, pending.drop_web_search) == (3, True)
+
+
+class ResumeFailingEngine(RecordingEngine):
+    def __init__(self, *, fresh_fails: bool = False) -> None:
+        super().__init__()
+        self.fresh_fails = fresh_fails
+
+    def open_session(self, *, existing_session_id: str | None, **kwargs):
+        if self.configs and (existing_session_id or self.fresh_fails):
+            self.existing_ids.append(existing_session_id)
+            raise RuntimeError("no rollout found for thread")
+        return super().open_session(existing_session_id=existing_session_id, **kwargs)
+
+
+def test_a_reopen_before_any_turn_starts_a_fresh_thread_when_its_thread_cannot_resume(tmp_path: Path) -> None:
+    engine = ResumeFailingEngine()
+    _run_turns(tmp_path, True, [("status", False, "status"), ("first", True, "")], engine)
+
+    assert engine.existing_ids == [None, "engine-session-1", None]
+    assert [config.web_search for config in engine.configs] == [True, False]
+    assert engine.prompts == ["first"]
+
+
+@pytest.mark.parametrize(("turns", "fresh_fails"), [
+    # A turn already ran, so a fresh thread would drop its history.
+    ([("first", False, ""), ("second", True, "")], False),
+    # No turn ran, but the fresh thread fails to open too.
+    ([("status", False, "status"), ("first", True, "")], True),
+])
+def test_a_failed_reopen_fails_the_run_instead_of_using_a_closed_agent(
+    tmp_path: Path, turns: list[tuple[str, bool, str]], fresh_fails: bool,
+) -> None:
+    lease, _ = _remote_lease(tmp_path, "zdr")
+    lease.execution.web_search = True
+    first, second = [_turn(lease.run, name, drop_web_search=drop, command=command) for name, drop, command in turns]
+    client = FakeRuntimeClient(lease, first)
+    client._commands.append(second)
+    engine = ResumeFailingEngine(fresh_fails=fresh_fails)
+    registry = CodingEngineRegistry()
+    registry.register(engine)
+
+    with pytest.raises(RuntimeError, match="without web search"):
+        CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+
+    assert second.payload["prompt"] not in engine.prompts
+    assert client.results[second.id][1].startswith("Could not reopen the agent without web search")
+    assert [kind for kind, _ in client.events][-1] == "error"
+
+
+def test_runtime_commands_parse_across_worker_and_control_plane_versions() -> None:
+    # An older control plane sends no flag; an older worker ignores fields it doesn't know.
+    base = {"id": "command-start", "run_id": "run", "epoch": 1, "kind": "start"}
+    assert RuntimeCommand.model_validate(base).drop_web_search is False
+    assert RuntimeCommand.model_validate({**base, "a_later_field": True}).id == "command-start"
+
+
+def test_failed_codex_turn_preserves_reason_from_terminal_event_alone(tmp_path: Path, monkeypatch) -> None:
+    from cowork.coding.engines.codex_events import map_codex_notification
+
+    def fail(self, turn_id):
+        yield map_codex_notification("turn/completed", {
+            "turn": {"id": turn_id, "status": "failed", "error": {"message": "Quota depleted"}},
+        })
+
+    monkeypatch.setattr(FakeSession, "events", fail)
+    lease, start = _remote_lease(tmp_path, "failed-terminal")
+    client = FakeRuntimeClient(lease, start)
+    registry = CodingEngineRegistry()
+    registry.register(FakeEngine())
+
+    assert CodeOnlyRuntime(tmp_path / "runtime", client, registry).run_once()
+    assert ("turn_completed", {
+        "status": "completed", "outcome": "failed", "error": "Quota depleted",
+    }) in client.events

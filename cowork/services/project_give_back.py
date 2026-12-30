@@ -130,7 +130,7 @@ def _move_legacy_workspace(
     from cowork.common.paths import opened_subdir_nofollow
     from cowork.services.artifact_move import FolderMoveRefused, is_absent, links_refused, move_pinned_folder
     from cowork.services.artifact_roots import CONVERSATIONS_DIRNAME
-    from cowork.services.comparisons import _carry_hosted_workspace
+    from cowork.services.comparisons import _merge_hosted_workspace
 
     name = str(conversation_id)
     with ExitStack() as stack:
@@ -149,8 +149,10 @@ def _move_legacy_workspace(
             )
         if is_absent(dst, name):
             move_pinned_folder(source=src, name=name, dest=dst, names=[name], across_volumes=across_volumes)
-        elif not _carry_hosted_workspace(name, sandbox=Path(source.path), destination=Path(dest.path)):
-            raise FolderMoveRefused(f"workspace {name!r} could not all join the one already there")
+        else:
+            with links_refused("a conversation workspace"):
+                if not _merge_hosted_workspace(src, dst, name):
+                    raise FolderMoveRefused(f"workspace {name!r} could not all join the one already there")
     from cowork.services.published_page_ownership import rekey_published_page_paths
 
     rekey_published_page_paths(
@@ -167,6 +169,7 @@ def give_back_conversation(
     follow its folders mid-run. Its legacy workspace moves first: when that
     move raises, nothing of the conversation has moved, and it stays in
     ``source`` with its workspace."""
+    from cowork.services.comparisons import hold_carried_workspace
     from cowork.services.conversations import _discard_conversation_streams
     from cowork.services.task_objects import TaskObjectService
 
@@ -178,6 +181,7 @@ def give_back_conversation(
     conversation.project_id = dest.id
     service.session.add(conversation)
     service.session.commit()
+    hold_carried_workspace(service.session, dest, conversation.id)
     return moved
 
 
@@ -219,6 +223,12 @@ def _others_artifacts(service: ProjectService, project: Project, actor_id: str) 
 
     source = project_root_source(project)
     listing = artifact_folders_below(base=source.base)
+    # A missing root is fine. An incomplete inventory could leave a member's
+    # work behind for the project's recursive delete.
+    if listing.base_error is not None:
+        raise listing.base_error
+    if listing.unreadable:
+        raise OSError("Could not check every artifact in the project")
     slugs = sorted(listing.found)
     if not slugs:
         return {}

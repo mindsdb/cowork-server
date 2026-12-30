@@ -504,27 +504,76 @@ class TestStepsFromTheTurnsToolRows:
         assert figures["250"]["sources"] == [{"tool_use_id": "toolu_rows", "page": None}]
         assert figures["7"]["origin"] == "none"
 
-    @pytest.mark.parametrize(("logs", "lint"), [
-        ("", ""),
-        ("HTTP Request: GET /stock 200 OK", ""),
-        ("", "\n\n[artifact lint]\nsales-report/index.html, line 42: unclosed <div>"),
-    ], ids=["alone", "before-logs", "before-lint"])
-    async def test_a_replayed_cells_truncation_note_is_not_what_it_printed(self, logs: str, lint: str):
-        """format_cell_result cuts printed output past 10,000 characters and
-        notes how long it was."""
-        stdout = "P100,S1,250\n" + "x" * 10_100
+    @pytest.mark.parametrize("notes", [
+        (
+            "\n...\nAttention! The output has been truncated because it reached the 10,000-character limit. The first "
+            "6,000 characters are shown above this message, and the last 4,000 characters are below it. 4,867 characters "
+            "between them have been omitted. The full output is saved and available in the variable `last_output`: search "
+            "it or print a slice, e.g. print(last_output[5984:10867])\n...\n",
+            "\n\nAttention! The output was truncated because it reached the 10,000-character limit. Only the first 6,000 "
+            "characters and the last 4,000 characters are shown. 4,867 characters between them have been omitted. The full "
+            "output is saved and available in the variable `last_output`: search it or print a slice, e.g. "
+            "print(last_output[5984:10867])\n",
+        ),
+        (
+            "\n\n... (truncated, 14867 chars total) Printed output is cut to 10,000 characters: read text files with "
+            "read_text_file (end_line=-1 returns a whole file), or print only the part you need.\n"
+            "The last 4,000 characters of the output follow.\n",
+            "",
+        ),
+        ("", "\n\n... (truncated, 14867 chars total)"),
+    ], ids=["two-notes", "older-note-before-the-kept-end", "older-note-at-the-end"])
+    @pytest.mark.parametrize(("replayed", "logs"), [
+        (True, ""), (True, "HTTP Request: GET /stock 200 OK"), (False, ""),
+    ], ids=["replayed", "replayed-before-logs", "live"])
+    async def test_numbers_in_truncation_notes_are_not_what_a_cell_printed(
+        self, notes: tuple[str, str], replayed: bool, logs: str,
+    ):
+        middle, end = notes
         code = "print(dump)"
-        result = format_cell_result(Cell(code=code, stdout=stdout, stderr="", error=None, logs=logs)) + lint
-
-        events = await _run_turn(
-            TurnContext(question="What is at S1?"),
-            StreamTextDelta(text=f"S1 holds 250 units; the dump ran {len(stdout)} characters."),
-            TurnHistory(_tool_rows("toolu_rows", "scratchpad", {"action": "exec", "name": "main", "code": code}, result)),
+        cell = Cell(code=code, stdout=f"P100,S1,250\nP2{middle}00,S1,310\n{end}", stderr="", error=None, logs=logs)
+        answer = StreamTextDelta(text="S1 holds 250 and 310 units of 4,000; 4,867 or 14867 are elsewhere, P200 too.")
+        steps = (
+            [answer, TurnHistory(_cell_rows("toolu_rows", code=code, stdout=cell.stdout, logs=logs))]
+            if replayed else
+            [*_tool_call("toolu_rows", "scratchpad", {"action": "exec", "name": "main", "code": code}),
+             StreamToolResult(id="toolu_rows", name="scratchpad", action="exec", content=json.dumps(asdict(cell))), answer]
         )
 
-        figures = _by_text(_figures(events))
-        assert figures["250"]["origin"] == "step"
-        assert figures[str(len(stdout))]["origin"] == "none"
+        figures = _by_text(_figures(await _run_turn(TurnContext(question="What is at S1?"), *steps)))
+
+        assert figures["250"]["origin"] == figures["310"]["origin"] == "step"
+        assert all(figures[text]["origin"] == "none" for text in ("4,000", "4,867", "14867"))
+
+    async def test_a_figure_read_from_the_saved_output_names_the_query(self):
+        """anton keeps the output it cut in last_output, so a slice of it
+        holds the data of the cell that was cut."""
+        note = (
+            "\n...\nAttention! The output has been truncated because it reached the 10,000-character limit. Only the "
+            "first 10,000 characters are shown above this message. 4,867 characters after them have been omitted. "
+            "The full output is saved and available in the variable `last_output` until other output is cut: search "
+            "it or print a slice, e.g. print(last_output[10000:14867])\n"
+        )
+        cells = {
+            "toolu_query": ("rows = query_minds_data('SELECT site, units FROM stock')", ""),
+            "toolu_print": ("print(rows)", f"S1,250{note}"),
+            "toolu_slice": ("print(last_output[10000:14867])", "S9,310\n"),
+        }
+        steps = []
+        for tool_use_id, (code, stdout) in cells.items():
+            cell = Cell(code=code, stdout=stdout, stderr="", error=None)
+            steps += [
+                *_tool_call(tool_use_id, "scratchpad", {"action": "exec", "name": "main", "code": code}),
+                StreamToolResult(id=tool_use_id, name="scratchpad", action="exec", content=json.dumps(asdict(cell))),
+            ]
+
+        figures = _by_text(_figures(await _run_turn(
+            TurnContext(question="What is at S9?"), *steps, StreamTextDelta(text="S9 holds 310 units."),
+        )))
+
+        assert [source["tool_use_id"] for source in figures["310"]["sources"]] == [
+            "toolu_slice", "toolu_query", "toolu_print",
+        ]
 
     async def test_a_web_call_anton_refused_is_not_a_step(self):
         """anton answers a call whose arguments it could not read with an
@@ -1491,3 +1540,64 @@ class TestTheFigureSourcesEventIsUnchanged:
         frames = await _every_input_shape(compacted=True) + await _every_input_shape(compacted=False)
 
         assert frames == _EVERY_INPUT_SHAPE_FRAMES.read_text()
+
+
+def _cell_that_shows(*texts: str, stdout: str = "", pod: bool = False) -> list:
+    """A cell that printed `stdout` and showed the user `texts` with
+    print_to_user(), as anton streams it in process or as a pod sends it."""
+    code = "print_to_user(report)"
+    cell = json.dumps({"code": code, "stdout": stdout, "stderr": "", "error": None, "description": "Build report"})
+    results = [("scratchpad", "exec", cell), *(("print_to_user", "message", text) for text in texts)]
+    events = [
+        StreamToolUseStart(id="toolu_show", name="scratchpad"),
+        StreamToolUseDelta(id="toolu_show", json_delta=json.dumps({"action": "exec", "code": code})),
+        StreamToolUseEnd(id="toolu_show"),
+    ]
+    for name, action, content in results:
+        if pod:
+            events += step_stream_events(
+                {"step": "tool_result", "name": name, "action": action, "content": content, "id": "toolu_show"}
+            )
+        else:
+            events.append(StreamToolResult(name=name, action=action, content=content, id="toolu_show"))
+    return events
+
+
+class TestTextACellShowedTheUser:
+    """print_to_user() sends its text as a message, not in the cell's stdout."""
+
+    @pytest.mark.parametrize("pod", [False, True], ids=["in-process", "cloud-pod"])
+    async def test_a_figure_only_the_shown_text_holds_names_the_cell(self, pod: bool):
+        events = await _run(
+            *_cell_that_shows("| region | sales |\n| EU | 48,317 |", "| US | 1,250 |", stdout="done", pod=pod),
+            StreamTextDelta(text="The EU sold 48,317 and the US 1,250."),
+        )
+
+        figures = _by_text(_figures(events))
+        for text in ("48,317", "1,250"):
+            assert figures[text]["sources"] == [{"tool_use_id": "toolu_show", "page": None}]
+
+    async def test_the_note_on_a_cut_text_is_no_source(self):
+        events = await _run(
+            *_cell_that_shows("Showing the first 50,000 of 120,000 characters.\n\n```text\nrow 317\n```"),
+            StreamTextDelta(text="The log has 120,000 rows; row 317 failed."),
+        )
+
+        figures = _by_text(_figures(events))
+        assert figures["120,000"]["origin"] == "none"
+        assert figures["317"]["origin"] == "step"
+
+    async def test_a_replayed_cells_shown_part_is_not_what_it_printed(self):
+        result = (
+            "[output]\nP100,S1,250\n\n[shown to user]\n102 lines, 4,308 characters. The user sees this text above "
+            "your reply, so don't repeat it. It starts with:\nrow 317"
+        )
+        events = await _run_turn(
+            TurnContext(question="What is at S1?"),
+            StreamTextDelta(text="S1 holds 250 units; the text has 4,308 characters."),
+            TurnHistory(_tool_rows("toolu_rows", "scratchpad", {"action": "exec", "name": "main", "code": "x"}, result)),
+        )
+
+        figures = _by_text(_figures(events))
+        assert figures["250"]["sources"] == [{"tool_use_id": "toolu_rows", "page": None}]
+        assert figures["4,308"]["origin"] == "none"

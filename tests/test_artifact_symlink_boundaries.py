@@ -1,6 +1,7 @@
 """Artifact discovery and identity never cross writable directory links."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -317,6 +318,29 @@ async def test_pinned_delete_unpublishes_before_removing_the_folder(tmp_path, mo
     assert not folder.exists()
 
 
+async def test_pinned_delete_finishes_when_a_file_appears_in_the_folder_meanwhile(tmp_path, monkeypatch):
+    """A doc's page is rendered on its own schedule, a delete under way or not."""
+    project = tmp_path / "project"
+    folder = project / ".anton" / "artifacts" / "draft"
+    _write_metadata(folder)
+    real, runs = artifacts.dir_rmtree, []
+
+    def raced(root, name):
+        runs.append(name)
+        if len(runs) == 1:
+            (folder / "metadata.json").unlink()
+            (folder / "doc.html").write_text("late", encoding="utf-8")
+            raise OSError(errno.ENOTEMPTY, "Directory not empty")
+        real(root, name)
+
+    monkeypatch.setattr(artifacts, "dir_rmtree", raced)
+    await artifacts.delete_artifact_from_source(
+        source=_source(project), folder_name="draft", expected_artifact_id=FULL_ID,
+        api_key="key", publish_url="https://publish.example", scope=LOCAL_SCOPE,
+    )
+    assert runs == ["draft", "draft"] and not folder.exists()
+
+
 async def test_pinned_delete_keeps_the_folder_when_unpublish_fails(tmp_path, monkeypatch):
     project = tmp_path / "project"
     folder = project / ".anton" / "artifacts" / "draft"
@@ -433,3 +457,140 @@ def test_the_lists_sort_read_never_follows_a_link_in_place_of_a_folder(tmp_path,
         (real / "metadata.json").symlink_to(outside / "metadata.json")
         assert stat.S_ISREG(paths.dir_child_stat(root, "real", "metadata.json").st_mode)
         assert stat.S_ISLNK(paths.dir_child_stat(root, "real", "metadata.json", follow_symlinks=False).st_mode)
+
+
+def _record(folder: Path, report_id: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "index.html").write_text("<html></html>", encoding="utf-8")
+    record = folder / ".published.json"
+    record.write_text(json.dumps({"index.html": {"report_id": report_id, "published": True}}), encoding="utf-8")
+    return record
+
+
+def _is_live(record: Path) -> bool:
+    return json.loads(record.read_text(encoding="utf-8"))["index.html"]["published"]
+
+
+def _pinned_call(call, project: Path, **kwargs):
+    return call(
+        source=_source(project), folder_name="draft",
+        api_key="key", publish_url="https://publish.example", scope=LOCAL_SCOPE, **kwargs,
+    )
+
+
+async def test_pinned_delete_takes_down_the_pages_in_subfolders(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    folder = project / ".anton" / "artifacts" / "draft"
+    _write_metadata(folder)
+    _record(folder, "root-id")
+    _record(folder / "dist", "dist-id")
+    _record(folder / "old" / "site", "old-id")
+    _record(folder / "zz-copy-of-dist", "dist-id")
+    revoked = []
+    monkeypatch.setattr(artifacts, "_unpublish_identifier", lambda identifier, _entry, **_kw: revoked.append(identifier))
+
+    await _pinned_call(artifacts.delete_artifact_from_source, project, expected_artifact_id=FULL_ID)
+
+    assert sorted(revoked) == ["dist-id", "old-id", "root-id"]
+    assert not folder.exists()
+
+
+async def test_take_down_records_each_page_beside_it(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    folder = project / ".anton" / "artifacts" / "draft"
+    _write_metadata(folder)
+    first, second = _record(folder / "a", "a-id"), _record(folder / "b", "b-id")
+
+    def unpublish(identifier, _entry, **_kwargs):
+        if identifier == "b-id":
+            raise RuntimeError("remote unavailable")
+
+    monkeypatch.setattr(artifacts, "_unpublish_identifier", unpublish)
+    with pytest.raises(RuntimeError, match="remote unavailable"):
+        await _pinned_call(artifacts.take_down_artifact_pages, project)
+
+    assert not _is_live(first)
+    assert _is_live(second)
+    assert artifacts.has_live_pages(folder)
+
+    monkeypatch.setattr(artifacts, "_unpublish_identifier", lambda *_args, **_kwargs: None)
+    await _pinned_call(artifacts.take_down_artifact_pages, project)
+
+    assert not artifacts.has_live_pages(folder)
+    assert folder.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directory-link threat is POSIX org storage")
+async def test_delete_does_not_follow_a_linked_subfolder_to_a_record(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    folder = project / ".anton" / "artifacts" / "draft"
+    _write_metadata(folder)
+    outside = _record(tmp_path / "outside", "outside-id")
+    (folder / "dist").symlink_to(outside.parent, target_is_directory=True)
+    revoked = []
+    monkeypatch.setattr(artifacts, "_unpublish_identifier", lambda identifier, _entry, **_kw: revoked.append(identifier))
+
+    assert not artifacts.has_live_pages(folder)
+    await _pinned_call(artifacts.delete_artifact_from_source, project, expected_artifact_id=FULL_ID)
+
+    assert revoked == []
+    assert _is_live(outside)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directory-link threat is POSIX org storage")
+async def test_a_subfolder_swapped_for_a_link_is_not_written_through(tmp_path, monkeypatch):
+    """The page came down; recording it must not reach the link's target."""
+    project = tmp_path / "project"
+    folder = project / ".anton" / "artifacts" / "draft"
+    _write_metadata(folder)
+    _record(folder / "dist", "dist-id")
+    outside = _record(tmp_path / "outside", "outside-id")
+
+    def swap(*_args, **_kwargs):
+        (folder / "dist").rename(tmp_path / "parked")
+        (folder / "dist").symlink_to(outside.parent, target_is_directory=True)
+
+    monkeypatch.setattr(artifacts, "_unpublish_identifier", swap)
+    await _pinned_call(artifacts.take_down_artifact_pages, project)
+
+    assert _is_live(outside)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_a_fifo_in_place_of_a_record_does_not_hang_the_read(tmp_path):
+    (tmp_path / "dist").mkdir()
+    os.mkfifo(tmp_path / "dist" / ".published.json")
+    assert not artifacts.has_live_pages(tmp_path)
+
+
+def test_an_unreadable_listing_is_not_read_as_no_live_page(tmp_path, monkeypatch):
+    """Read as "nothing published", it would let the delete leave a page up."""
+    _record(tmp_path / "dist", "dist-id")
+
+    def failing_walk(*_args, onerror=None, **_kwargs):
+        onerror(OSError(errno.EIO, "I/O error"))
+        return iter(())
+
+    monkeypatch.setattr(os, "walk", failing_walk)
+    monkeypatch.setattr(os, "fwalk", failing_walk, raising=False)
+    with pytest.raises(OSError, match="I/O error"):
+        artifacts.has_live_pages(tmp_path)
+
+
+async def test_nested_pages_come_down_without_directory_descriptors(tmp_path, monkeypatch):
+    """Windows has no descriptor-relative opens: the walk goes by path there."""
+    from cowork.common import paths
+
+    monkeypatch.setattr(paths, "_IS_WINDOWS", True)
+    project = tmp_path / "project"
+    folder = project / ".anton" / "artifacts" / "draft"
+    _write_metadata(folder)
+    record = _record(folder / "old" / "site", "old-id")
+    revoked = []
+    monkeypatch.setattr(artifacts, "_unpublish_identifier", lambda identifier, _entry, **_kw: revoked.append(identifier))
+
+    assert artifacts.has_live_pages(folder)
+    await _pinned_call(artifacts.take_down_artifact_pages, project)
+
+    assert revoked == ["old-id"]
+    assert not _is_live(record)

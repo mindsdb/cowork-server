@@ -17,19 +17,23 @@ from cowork.db.scoped import ScopedSession, TenantScope
 from cowork.models.skill_user_setting import LOCAL_PERSON_ID, SkillUserSetting
 
 
-def off_switch_user_id(scope: TenantScope | None) -> UUID | None:
-    """The person whose off switches ``scope`` reads and writes: its person,
-    else the desktop's one person (LOCAL_PERSON_ID) where skills are not
-    partitioned, else None (a partitioned scope with nobody in it has no
-    switches of its own). A person id that isn't a UUID is a ValueError: the
-    identity middleware parses every one it forwards."""
+def personal_owner_id(scope: TenantScope | None, resource: PersonalResource) -> UUID | None:
+    """The person whose own rows of ``resource`` ``scope`` reads and writes:
+    its person, else the desktop's one person (LOCAL_PERSON_ID) where
+    ``resource`` is not partitioned, else None (a partitioned scope with nobody
+    in it has no rows of its own). A person id that isn't a UUID is a
+    ValueError: the identity middleware parses every one it forwards."""
     if scope is None:
         return LOCAL_PERSON_ID
     if scope.user_id:
         return UUID(scope.user_id)
-    if scope.partitioned_for(PersonalResource.SKILLS):
+    if scope.partitioned_for(resource):
         return None
     return LOCAL_PERSON_ID
+
+
+def off_switch_user_id(scope: TenantScope | None) -> UUID | None:
+    return personal_owner_id(scope, PersonalResource.SKILLS)
 
 
 def _mine(session: ScopedSession, user_id: UUID):
