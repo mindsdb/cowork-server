@@ -2,7 +2,8 @@
 artifact whose primary is an MP4, beside a web copy, a poster and the
 video's sidecar. The turn end adopts it into the project's shared root,
 records it and cards it before the stream's last frame, so the artifacts
-list the client loads on `response.completed` already holds it."""
+list the client loads on `response.completed`, the project's or the unscoped
+one, already holds it."""
 from __future__ import annotations
 
 import json
@@ -100,10 +101,15 @@ async def test_a_staged_promo_video_is_listed_before_the_turn_completes(
 
     monkeypatch.setattr(responses_mod, "stream_remote_replies", replies)
 
-    def listed() -> list[str]:
-        response = client.get(f"/api/v1/artifacts/?project_id={project_id}", headers=_headers(org, ALICE))
-        assert response.status_code == 200, response.text
-        return [card["slug"] for card in response.json()]
+    def listed() -> dict[str, list[str]]:
+        """The project's list and the unscoped one, which a chat whose task
+        has no resolved project loads."""
+        lists = {}
+        for name, url in (("project", f"/api/v1/artifacts/?project_id={project_id}"), ("all", "/api/v1/artifacts/")):
+            response = client.get(url, headers=_headers(org, ALICE))
+            assert response.status_code == 200, response.text
+            lists[name] = [card["slug"] for card in response.json()]
+        return lists
 
     buffer = _ListingBuffer(listed)
     await handler._produce_remote(
@@ -116,7 +122,7 @@ async def test_a_staged_promo_video_is_listed_before_the_turn_completes(
     assert created and SLUG in created[0]
     completed_at = next(i for i, frame in enumerate(buffer.frames) if '"response.completed"' in frame)
     assert buffer.frames.index(created[0]) < completed_at
-    assert buffer.listed_at_completion == [SLUG]
+    assert buffer.listed_at_completion == {"project": [SLUG], "all": [SLUG]}
     # Every file came across; the turn end's revision store sits beside them.
     adopted = {p.name for p in (base / SLUG).iterdir() if not p.name.startswith(".")}
     assert adopted == {*FILES, "metadata.json"}
