@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import UUID
 
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -41,7 +41,7 @@ from cowork.common.settings.user_settings import (
 )
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
-from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, scoped_user_storage_root, tenant_scope_required
 from cowork.db.units import DatabaseBusy, run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
 from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, question_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
@@ -2498,6 +2498,8 @@ class AntonHarness:
             else _factory_file_access_rules(folders=factory_workspace.folders, folder_paths=folder_paths,
                                             sandboxed=sandboxed, read_folders=factory_workspace.read_folders)
         )
+        turn_lessons = _site_lessons_config(user, turn_browser, write=not comparison_side)
+        lessons_kwargs = supported_kwargs(ChatSessionConfig, site_lessons=turn_lessons) if turn_lessons is not None else {}
         # The desktop app's computer bridge, for a turn the floating widget
         # sent with `computer: true` (ENG-5748): anton registers its
         # `computer` tool only then. Dropped, with its prompt note, by an
@@ -3030,6 +3032,8 @@ class AntonHarness:
                 # Read above, with the prompt line it brings. Passed directly:
                 # every anton the floor admits has the field.
                 browser=turn_browser,
+                # The person's site lessons, read above; {} without them.
+                **lessons_kwargs,
                 # The Mac's computer bridge (ENG-5748), read above with the
                 # prompt note it brings; {} for most turns.
                 **computer_kwargs,
@@ -3179,6 +3183,23 @@ async def _desktop_tool_offered(
 
     reason, _zdr = await computer_reason(user, read_zdr=read_zdr, agent=False)
     return reason is None
+
+
+def _site_lessons_config(user, turn_browser, *, write: bool) -> Any | None:
+    """anton's site lessons for a turn with the desktop app's browser and
+    ``learn_from_sites`` on, in the person's own folder. A model-comparison
+    side reads them but never writes, as it does memory. None otherwise, and
+    on an anton without them."""
+    from cowork.services.browser import site_lessons_config_class
+
+    if turn_browser is None or not user.learn_from_sites:
+        return None
+    config_class = site_lessons_config_class()
+    if config_class is None:
+        return None
+    base = Path(get_app_settings().site_lessons_dir).expanduser()
+    folder = scoped_user_storage_root(base, current_settings_scope(), store="site_lessons")
+    return config_class(dir=folder, write=write)
 
 
 async def _browser_config(

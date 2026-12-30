@@ -214,7 +214,7 @@ def _one_line(text: str) -> str:
     one entry per line with an HTML-comment metadata tail. Spaces and tabs inside
     a line are the user's formatting and are preserved.
 
-    Mirrors Hippocampus._entry_text deliberately: this must hold whichever anton
+    Mirrors anton's hippocampus.entry_text deliberately: this must hold whichever anton
     version is pinned, since the wire data is untrusted and the pin can lag.
     """
     text = text.replace("<!--", "<!-").replace("-->", "->")
