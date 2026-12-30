@@ -7,7 +7,8 @@ Emits typed events:
     response.output_text.delta  (assistant text deltas)
     response.answer_reset       (drop the answer so far; the next delta replaces it)
     response.answer_restore     (a hand-back gives back the answer a reset dropped)
-    response.browser_session_opened (the agent opened the person's browser session; carries its id only)
+    response.browser_session_opened (the agent opened the person's browser session; carries its id only,
+                                     and show: true when the agent asks the app to open the browser pane)
     response.memory_read        (whether the turn read learned memory, and how many entries)
     response.figure_sources     (each figure in the answer and the steps it came from)
     response.completed          (final response object)
@@ -66,13 +67,15 @@ logger = logging.getLogger(__name__)
 
 class BrowserSessionOpened(BaseModel):
     """The ``response.browser_session_opened`` event's body: the session id
-    only, never a viewer link (a stored event opens nothing)."""
+    and the show flag, never a viewer link (a stored event opens nothing)."""
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["response.browser_session_opened"] = "response.browser_session_opened"
     sequence_number: int
     session_id: str
+    #: True when the agent asks the app to open the browser pane; left out otherwise.
+    show: bool | None = None
 
 
 @dataclass
@@ -1392,7 +1395,8 @@ async def format_responses_stream(
             seq += 1
             yield _event("response.browser_session_opened", BrowserSessionOpened(
                 sequence_number=seq, session_id=event.session_id,
-            ).model_dump())
+                show=True if getattr(event, "show", False) is True else None,
+            ).model_dump(exclude_none=True))
 
         elif isinstance(event, ArtifactCreated):
             seq += 1

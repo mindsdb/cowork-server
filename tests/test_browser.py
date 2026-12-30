@@ -1462,6 +1462,61 @@ def test_formatter_persists_only_the_session_id():
     assert "et=" not in opened[0] and "view_url" not in opened[0]
 
 
+@pytest.fixture
+def browser_session_with_show(monkeypatch):
+    """anton's session event as it is with the show flag, whichever anton is
+    installed: these tests then pass before and after the anton bump."""
+    from dataclasses import dataclass
+
+    import anton.core.llm.provider as provider
+
+    @dataclass
+    class BrowserSessionWithShow:
+        session_id: str
+        show: bool = False
+
+    monkeypatch.setattr(provider, "StreamBrowserSession", BrowserSessionWithShow)
+    return BrowserSessionWithShow
+
+
+def test_the_formatter_emits_show_only_for_a_show_event(browser_session_with_show):
+    chunks = _events([browser_session_with_show(session_id="t-abc", show=True)])
+    opened = [c for c in chunks if c.startswith("event: response.browser_session_opened")]
+    data = json.loads(opened[0].split("data: ", 1)[1])
+    assert set(data) == {"type", "sequence_number", "session_id", "show", "at_ms"}
+    assert data["show"] is True
+
+
+def test_a_pod_browser_step_keeps_show_only_when_it_is_true(browser_session_with_show):
+    from cowork.turnqueue.producer import step_stream_events
+
+    sid = "t-0123456789abcdef01234567"
+    assert step_stream_events({"step": "browser", "session_id": sid, "show": True}) == [
+        browser_session_with_show(session_id=sid, show=True)
+    ]
+    for value in (False, None, "true", 1):
+        assert step_stream_events({"step": "browser", "session_id": sid, "show": value}) == [
+            browser_session_with_show(session_id=sid)
+        ], value
+
+
+def test_a_pod_browser_step_with_show_works_with_an_anton_without_it(monkeypatch):
+    """The server can run an anton released before the show flag."""
+    from dataclasses import dataclass
+
+    import anton.core.llm.provider as provider
+
+    from cowork.turnqueue.producer import step_stream_events
+
+    @dataclass
+    class OlderBrowserSession:
+        session_id: str
+
+    monkeypatch.setattr(provider, "StreamBrowserSession", OlderBrowserSession)
+    sid = "t-0123456789abcdef01234567"
+    assert step_stream_events({"step": "browser", "session_id": sid, "show": True}) == [OlderBrowserSession(session_id=sid)]
+
+
 def test_a_pod_browser_step_carries_only_the_session_id():
     from anton.core.llm.provider import StreamBrowserSession
 
