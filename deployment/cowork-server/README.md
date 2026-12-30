@@ -209,7 +209,7 @@ To prove the policy after a rollout, run the forged-header curl from a pod in an
 
 ## Realtime WebSocket
 
-`deployment.websocketEnabled` switches the realtime WebSocket on. When it is `"true"`, the chart sets `COWORK_WS_ENABLED` in the pod and renders `templates/ingress-websocket.yaml`, a third Ingress that routes only `/api/v1/ws` to the pod. The base `values.yaml` turns it on. `values-prod.yaml` keeps it `"false"` until the path is verified on staging.
+`deployment.websocketEnabled` switches the realtime WebSocket on. When it is `"true"`, the chart sets `COWORK_WS_ENABLED` in the pod and renders `templates/ingress-websocket.yaml`, a third Ingress that routes only `/api/v1/ws` to the pod. The base `values.yaml` turns it on for every environment.
 
 That Ingress has no `auth-url`, because a browser cannot send `Authorization` on a WebSocket handshake. The single-use ticket in the query string is the credential, and the pod checks it before anything else. The identity headers on this path are never read, and the client controls them.
 
