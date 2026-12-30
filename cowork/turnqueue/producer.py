@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 from redis.exceptions import RedisError
 
-from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, surface
+from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, supported_kwargs, surface
 from cowork.handlers.turn_errors import (
     BALANCE_USE_CODES,
     BUDGET_EXCEEDED_CODE,
@@ -319,6 +319,18 @@ def turn_zdr_blocked(user_settings, org_id: str | None = None) -> frozenset[str]
     if org_id and recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S) is ZdrState.ON:
         blocked = blocked | {MINDS_FREE_MODEL}
     return blocked
+
+
+def _video_zdr_on(org_id: str | None) -> bool:
+    """Whether the org's last zero data retention answer, read recently in
+    this process, is on. Only then does a turn go without a video model (or
+    the audio models, ENG-6108): an
+    unknown answer still hands it over, since inference refuses a ZDR org's
+    clip itself, and the turn's settings already drop a ZDR-blocked model."""
+    from cowork.services.mindshub_teams import recent_org_zdr_state
+    from cowork.services.mindshub_zdr import LAST_ZDR_ANSWER_MAX_AGE_S
+
+    return bool(org_id) and recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S) is ZdrState.ON
 
 
 def turn_coding_model(
@@ -1386,15 +1398,16 @@ def step_stream_events(data: dict) -> list:
     if step == "compacted":
         return [StreamContextCompacted(message=data.get("message") or "")]
     if step == "browser":
-        # The agent opened the person's browser session. Its id only: any
-        # other field the line carries, a viewer link included, is dropped,
-        # so nothing that opens the browser is ever stored with the turn.
+        # The agent opened the person's browser session. Its id and the show
+        # flag only: any other field the line carries, a viewer link included,
+        # is dropped, so nothing that opens the browser is ever stored with the turn.
         from cowork.services.browser_contract import SESSION_ID
 
         session_id = data.get("session_id")
         if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
             return []
-        return [StreamBrowserSession(session_id=session_id)]
+        show = supported_kwargs(StreamBrowserSession, show=True) if data.get("show") is True else {}
+        return [StreamBrowserSession(session_id=session_id, **show)]
     if step == "round_end":
         # Only stop_reason and tool_calls truthiness drive the formatter's
         # round-break decision; a placeholder call carries the truthiness.
@@ -1870,6 +1883,17 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     image_model = getattr(user_settings, "image_model_for_agent", None)
     if image_model and "image_model" not in llm_block:
         llm_block = {**llm_block, "image_model": image_model}
+    # The video model (ENG-6075), unless zero data retention
+    # is known on: video models are not covered by it (_video_zdr_on).
+    video_model = getattr(user_settings, "video_model_for_agent", None)
+    if video_model and "video_model" not in llm_block and not _video_zdr_on(org_id):
+        llm_block = {**llm_block, "video_model": video_model}
+    # The audio models and the remembered voice (ENG-6108), the same way.
+    audio_models = getattr(user_settings, "audio_models_for_agent", None)
+    if audio_models and "audio_models" not in llm_block and not _video_zdr_on(org_id):
+        llm_block = {**llm_block, "audio_models": dict(audio_models)}
+        if user_settings.voiceover_voice is not None:
+            llm_block["voiceover_voice"] = user_settings.voiceover_voice
 
     # anton fetches connector tokens with the connector key when the turn has
     # an MCP connection, else with the turn key llm_block already carries. The

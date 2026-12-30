@@ -12,6 +12,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -384,3 +385,6 @@ def test_an_upload_cap_needs_the_upload_route_whole():
 
 def test_the_skill_cap_takes_every_zip_within_the_expansion_bound():
     assert body_limits.SKILL_UPLOAD_MAX_BYTES > SkillService._ZIP_MAX_UNCOMPRESSED
+
+
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org")

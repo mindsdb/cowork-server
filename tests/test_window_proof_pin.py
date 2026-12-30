@@ -537,6 +537,22 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/pins/{item_id}/visit", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/pins/{item_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/docs/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    # A generated clip bills the person per second, and keeping one writes an artifact (ENG-6075).
+    ("/api/v1/videos/", ("POST",)): (
+        "start a video clip in the person's name, billed to them per generated second"
+    ),
+    ("/api/v1/videos/{video_id}/artifact", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/videos/{video_id}/media-link", ("POST",)): (
+        "hand out a link that plays the person's clip to whoever holds it, as a draft link does"
+    ),
+    # A relay ticket opens a socket that speaks in the person's name, billed per character (ENG-6109).
+    ("/api/v1/voice/relay/tickets", ("POST",)): (
+        "open the speech relay in the person's name, billed to them per character spoken"
+    ),
+    # A spoken preview bills the person per character (ENG-6108).
+    ("/api/v1/audio/voices/{voice_id}/preview", ("POST",)): (
+        "speak a line in the person's name, billed to them per character"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
@@ -852,8 +868,12 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit.
     220: the two routes that hand out preview-listener links.
     221: Windows sandbox setup for a new task, which shows an administrator prompt.
-    222: the token that opens a doc for editing on the realtime connection."""
-    assert len(proof_routes) <= 222, (
+    222: the token that opens a doc for editing on the realtime connection.
+    224: starting a generated video clip, billed per second, and keeping one as an artifact (ENG-6075).
+    225: the link that plays a generated clip in a <video> (ENG-6075).
+    226: the voice picker's spoken preview, billed per character (ENG-6108).
+    227: the ticket that opens a call's speech relay, billed per character (ENG-6109)."""
+    assert len(proof_routes) <= 227, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

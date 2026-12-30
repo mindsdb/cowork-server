@@ -28,6 +28,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from sqlalchemy import event
 from sqlmodel import Session, select
 
@@ -57,7 +58,7 @@ from test_org_list_scaling import (  # noqa: F401  (fixtures)
 from tests._artifact_rows import held_roots_of, no_self_heals_left  # noqa: F401  (no_self_heals_left is a fixture)
 from tests._logging_assertions import assert_log_fields
 
-pytestmark = pytest.mark.usefixtures("granted_product_permissions")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "granted_product_permissions")
 
 NOT_FOUND = {"detail": "File not found"}
 METADATA = '{"slug": "%s", "name": "%s", "type": "html-app"}'

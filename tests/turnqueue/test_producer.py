@@ -3917,3 +3917,35 @@ def test_a_connection_block_counts_its_connections():
     assert prod._connection_count({"connections": [{}, {}]}) == 2
     for empty in (None, {}, {"connections": None}, {"connections": "x"}, []):
         assert prod._connection_count(empty) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zdr,carried", [("off", True), ("unknown", True), ("on", False)])
+async def test_the_audio_models_and_voice_reach_the_pod_unless_zdr_is_known_on(monkeypatch, zdr, carried):
+    """ENG-6108: anton reads `llm["audio_models"]` and `llm["voiceover_voice"]` on a cloud turn."""
+    from cowork.common.settings import user_settings
+    from cowork.services import mindshub_teams
+    from cowork.services.mindshub_zdr import ZdrState
+
+    fake = FakeRedis(replies=[("scratchpad:reply:conv-1", _reply("turn_completed", {}))])
+    monkeypatch.setattr(prod, "get_redis", lambda: fake)
+    monkeypatch.setattr(prod, "_new_correlation_id", lambda: "r")
+    mint = AsyncMock(return_value="mdb_turnkey")
+    monkeypatch.setattr(prod, "mint_turn_key", mint)
+    monkeypatch.setattr(prod, "mint_turn_key_details", turn_key_details_from(mint))
+    models = {"music": "tune-1", "sound_effects": "bang-1", "voiceover": "say-1"}
+    monkeypatch.setattr(user_settings.UserSettings, "audio_models_for_agent", property(lambda self: models))
+    monkeypatch.setattr(
+        user_settings.UserSettings, "voiceover_voice", property(lambda self: {"id": "voiceA", "name": "Ava"}),
+    )
+    state = {"off": ZdrState.OFF, "unknown": ZdrState.UNKNOWN, "on": ZdrState.ON}[zdr]
+    monkeypatch.setattr(mindshub_teams, "recent_org_zdr_state", lambda org_id, max_age_s: state)
+
+    await asyncio.wait_for(_drain(prod.stream_remote_replies(
+        conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="mindshub_air",
+    )), timeout=5)
+
+    llm = json.loads(fake.added[0][1]["payload"])["params"]["llm"]
+    assert ("audio_models" in llm) is carried
+    if carried:
+        assert llm["audio_models"] == models and llm["voiceover_voice"] == {"id": "voiceA", "name": "Ava"}
