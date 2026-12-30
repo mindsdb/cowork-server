@@ -19,7 +19,7 @@ from sqlmodel import select
 from cowork.coding.git_transport import split_git_command
 from cowork.coding.project_models import RepositoryResource
 from cowork.coding.workspace import GitRunner, WorkspaceError
-from cowork.factory import work_item_cleanup as cleanup, worktrees
+from cowork.factory import checkout_threads, work_item_cleanup as cleanup, worktrees
 from cowork.factory.branch_ownership import branch_generation
 from cowork.factory.models import FactoryBranchWorktree, FactoryWorkItemRepositoryRow, FactoryWorktree
 from cowork.factory.work_item_branch import checkout_identity
@@ -35,7 +35,7 @@ from tests.test_coding_check_sandbox import pretend_windows
 def no_ls_remote_retry_pause(monkeypatch):
     """A remote that refuses to list its branches is asked again at once, so the tests of an unreachable remote don't
     wait out the pause. The tests of the second ask set the pause back."""
-    monkeypatch.setattr(cleanup, "_LS_REMOTE_RETRY_PAUSE", 0)
+    monkeypatch.setattr(checkout_threads, "REMOTE_RETRY_PAUSE", 0)
 
 
 @pytest.fixture
@@ -1116,7 +1116,7 @@ def test_the_close_checks_each_repository_at_once_and_answers_what_a_serial_chec
         _, folder = make_folder(args, repo)
         (folder / f"{name}.txt").write_text("an uncommitted file\n")
     with monkeypatch.context() as one_at_a_time:
-        one_at_a_time.setattr(cleanup, "MAX_PROJECT_RESOURCES", 1)
+        one_at_a_time.setattr(checkout_threads, "MAX_PROJECT_RESOURCES", 1)
         serial = cleanup.inspect_item(**args)
     overlap = Overlap(monkeypatch)
     parallel = cleanup.inspect_item(**args)
@@ -1181,7 +1181,7 @@ def test_a_stop_in_one_repository_starts_no_further_location_anywhere(tmp_path):
             return True
         return False
 
-    answers = cleanup._by_checkout([first, second, third], work, stop=stop)
+    answers = checkout_threads.by_checkout([first, second, third], work, stop=stop)
     assert answers == ["changed", "retired", None]
     assert third.key not in ran
 
@@ -1204,7 +1204,7 @@ def test_a_failure_in_one_repository_starts_no_further_location_and_raises(tmp_p
         return "retired"
 
     with pytest.raises(OSError, match="the disk went away"):
-        cleanup._by_checkout([first, second, third], work)
+        checkout_threads.by_checkout([first, second, third], work)
     assert third.key not in ran
 
 
@@ -1305,7 +1305,7 @@ def test_a_remote_that_refuses_its_branches_once_is_asked_again(make_item, monke
         return run_git(cwd, *argv, **kwargs)
 
     monkeypatch.setattr(cleanup, "_git", flaky)
-    monkeypatch.setattr(cleanup, "_LS_REMOTE_RETRY_PAUSE", 0.5)
+    monkeypatch.setattr(checkout_threads, "REMOTE_RETRY_PAUSE", 0.5)
     inventory = cleanup.inspect_item(**args)
     assert not inventory.unavailable
     if failure == "once":
@@ -1322,34 +1322,35 @@ def test_a_remote_that_refuses_its_branches_once_is_asked_again(make_item, monke
 
 def test_the_pool_runs_every_checkout_at_once_up_to_the_most_repositories_a_project_holds(tmp_path, monkeypatch):
     sizes = []
-    pool = cleanup.ThreadPoolExecutor
+    pool = checkout_threads.ThreadPoolExecutor
 
     class Sized(pool):
         def __init__(self, max_workers=None, *args, **kwargs):
             sizes.append(max_workers)
             super().__init__(max_workers, *args, **kwargs)
 
-    monkeypatch.setattr(cleanup, "ThreadPoolExecutor", Sized)
+    monkeypatch.setattr(checkout_threads, "ThreadPoolExecutor", Sized)
     many = [_location(f"repo-{n}", tmp_path / f"repo-{n}") for n in range(20)]
-    assert cleanup._by_checkout(many, lambda location: location.key) == [location.key for location in many]
+    assert checkout_threads.by_checkout(many, lambda location: location.key) == [location.key for location in many]
     # Two branches of one checkout share its thread.
     shared = [*many[:3], _location("repo-0", tmp_path / "repo-0", "factory-test-a")]
-    assert cleanup._by_checkout(shared, lambda location: location.key) == [location.key for location in shared]
-    monkeypatch.setattr(cleanup, "MAX_PROJECT_RESOURCES", 4)
-    cleanup._by_checkout(many, lambda location: location.key)
-    assert sizes == [20, 3, 4]
+    assert checkout_threads.by_checkout(shared, lambda location: location.key) == [location.key for location in shared]
+    checkout_threads.by_checkout(many, lambda location: location.key, at_once=8)
+    monkeypatch.setattr(checkout_threads, "MAX_PROJECT_RESOURCES", 4)
+    checkout_threads.by_checkout(many, lambda location: location.key)
+    assert sizes == [20, 3, 8, 4]
 
 
 def test_two_repositories_at_one_checkout_path_share_its_thread(tmp_path, monkeypatch):
     sizes = []
-    pool = cleanup.ThreadPoolExecutor
+    pool = checkout_threads.ThreadPoolExecutor
 
     class Sized(pool):
         def __init__(self, max_workers=None, *args, **kwargs):
             sizes.append(max_workers)
             super().__init__(max_workers, *args, **kwargs)
 
-    monkeypatch.setattr(cleanup, "ThreadPoolExecutor", Sized)
+    monkeypatch.setattr(checkout_threads, "ThreadPoolExecutor", Sized)
     checkout = tmp_path / "api"
     checkout.mkdir()
     first, mirror = _location("api", checkout), _location("api-mirror", checkout)
@@ -1363,7 +1364,7 @@ def test_two_repositories_at_one_checkout_path_share_its_thread(tmp_path, monkey
             seen.append(first_returned.is_set())
         return location.key
 
-    assert cleanup._by_checkout([first, mirror], work) == [first.key, mirror.key]
+    assert checkout_threads.by_checkout([first, mirror], work) == [first.key, mirror.key]
     # Both repositories run Git on the one checkout, so the mirror's turn starts only once the first one's returned.
     assert sizes == [1] and seen == [True]
 
@@ -1377,9 +1378,9 @@ def test_a_location_whose_checkout_path_does_not_resolve_takes_its_repositorys_t
 
     checkout = tmp_path / "api"
     checkout.mkdir()
-    assert cleanup._checkout_key(location=_location("api", Unresolvable(checkout))) == "api"
-    assert cleanup._checkout_key(location=_location("api", None)) == "api"
-    assert cleanup._checkout_key(location=_location("api", checkout)) == str(checkout.resolve())
+    assert checkout_threads.checkout_key(location=_location("api", Unresolvable(checkout))) == "api"
+    assert checkout_threads.checkout_key(location=_location("api", None)) == "api"
+    assert checkout_threads.checkout_key(location=_location("api", checkout)) == str(checkout.resolve())
 
 
 def test_every_failed_checkout_is_logged_and_the_first_one_raises(tmp_path, caplog):
@@ -1391,9 +1392,9 @@ def test_every_failed_checkout_is_logged_and_the_first_one_raises(tmp_path, capl
         both.wait()
         raise OSError(f"{location.repository.resource_id} went away")
 
-    with caplog.at_level(logging.ERROR, logger=cleanup.__name__), pytest.raises(OSError, match="api went away"):
-        cleanup._by_checkout(locations, work)
-    logged = [record for record in caplog.records if record.name == cleanup.__name__]
+    with caplog.at_level(logging.ERROR, logger=checkout_threads.__name__), pytest.raises(OSError, match="api went away"):
+        checkout_threads.by_checkout(locations, work)
+    logged = [record for record in caplog.records if record.name == checkout_threads.__name__]
     assert sorted(str(record.exc_info[1]) for record in logged) == ["api went away", "web went away"]
 
 
@@ -1407,7 +1408,7 @@ def test_a_bulk_close_checks_every_items_checkouts_in_one_pool(make_item, monkey
     for args in (first, second):
         running(args["db_uri"], args["work_item_id"])
     pools = []
-    pool = cleanup.ThreadPoolExecutor
+    pool = checkout_threads.ThreadPoolExecutor
 
     class Counted(pool):
         def __init__(self, *args, **kwargs):
@@ -1422,7 +1423,7 @@ def test_a_bulk_close_checks_every_items_checkouts_in_one_pool(make_item, monkey
         together.wait()
         return snapshot(location)
 
-    monkeypatch.setattr(cleanup, "ThreadPoolExecutor", Counted)
+    monkeypatch.setattr(checkout_threads, "ThreadPoolExecutor", Counted)
     monkeypatch.setattr(cleanup, "_snapshot", at_once)
     closed = transition(db_uri=first["db_uri"], owner="owner", ids=[first["work_item_id"], second["work_item_id"]],
                         action="done", choice=Confirmation())

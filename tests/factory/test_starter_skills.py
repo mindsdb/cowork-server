@@ -397,8 +397,8 @@ def test_start_work_opens_one_durable_sign_off_and_cowork_saves_the_draft_when_i
              "reuse its ref and url", "never request a second ticket", "existing linear issue",
              "send back attempt", "ended before the person answered its draft", "earlier draft", "any note",
              "sent_back_draft", "work_item_get", "revise that draft", "resume_card_write", "manual and auto",
-             'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
-             "saves the draft as the work item's user story when they sign off", "send back",
+             'step_done(agent_step="sign_off", summary=<draft>)', "repositories to add any the plan needs", "omit next",
+             "end your turn", "saves the draft as the work item's user story when they sign off", "send back",
              "after the sign-off continuation", "linear_issue_create", "short title", "signed_draft", "parent",
              "part_label", "cowork takes the description from the user story", "user can edit both",
              "separate create the ticket card", "records the source and offers the next agent")

@@ -185,13 +185,12 @@ def _apply_pick(
     """Make ``picked`` the work item's or the to-do's repositories, and say what became of them. A pick doesn't apply to
     Fix my PR, which works in its PR's repository. It applies only while the person hasn't changed the list: the list
     still holds every repository a new work item takes, or the coordinator's previous pick. It applies only until a
-    launch prepares the work item's folders or its branch exists (``work_items.RepositoriesFixed``), as the person's
-    own change does."""
+    Start makes the work item's branch or a launch prepares its folders (``work_items.RepositoriesFixed``): once the
+    branch exists in a repository, only the person takes one off."""
     if row.work_kind == PR_FIX:
         return _AppliedPick("fixed", False)
-    current = [repo.resource_id for repo in get_work_item_in_transaction(
-        session=session, owner_user_id=owner, work_item_id=row.id,
-    ).repositories]
+    held = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.id).repositories
+    current = [repo.resource_id for repo in held]
     if current == picked:
         return _AppliedPick("applied", False)
     untouched = [resource.id for resource in branchable_repositories(session=session, project_id=row.project_id)]
@@ -200,6 +199,8 @@ def _apply_pick(
                     extra={"work_item_id": row.id})
         return _AppliedPick("user_changed", False)
     try:
+        if any(repo.branch_created_at for repo in held):
+            raise RepositoriesFixed
         patch_work_item_in_transaction(
             session=session, owner_user_id=owner, work_item_id=row.id,
             patch=WorkItemPatch(repositories=[RepositorySelection(resource_id=resource_id) for resource_id in picked]),

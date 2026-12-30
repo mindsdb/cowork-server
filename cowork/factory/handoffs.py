@@ -58,9 +58,11 @@ from cowork.factory.user_story import (
 )
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent,
-    RepositorySelection, WorkItem, WorkItemPatch, WorkKind, short_work_item_id,
+    RepositorySelection, WorkItem, WorkItemPatch, WorkKind, makes_branch, short_work_item_id,
 )
-from cowork.factory.work_item_repositories import UnknownRepositoryName, resources_by_name
+from cowork.factory.work_item_repositories import (
+    UnknownRepositoryName, WorkItemRepositoryError, repository_choices, resources_by_name,
+)
 from cowork.factory.work_items import (
     RepositoriesFixed, WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, patch_work_item_in_transaction,
     report_agent_step, set_agent_kind_pick,
@@ -162,6 +164,13 @@ def stage_names(item: WorkItem | FactoryWorkItemRow) -> dict[FlowAgent, str]:
     stages of the item's flow in order, then the agents outside its flow."""
     flow = flow_agents(item.work_kind)
     return {agent: FLOW_AGENT_LABELS[agent] for agent in (*flow, *(agent for agent in FLOW_AGENT_LABELS if agent not in flow))}
+
+
+def may_make_branch(work_kind: WorkKind | None) -> bool:
+    """Whether an agent of the kind's flow makes the work item's branch, or could once Start work picks a kind."""
+    return work_kind is None or any(
+        makes_branch(flow_agent=agent, work_kind=work_kind) for agent in flow_agents(work_kind)
+    )
 
 
 def first_writer(work_kind: WorkKind | None) -> FlowAgent:
@@ -1455,7 +1464,8 @@ def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) ->
 def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput) -> WorkItem:
     """Add the repositories Start work's plan names, sent with its sign-off, to the work item's, after its own, and
     return the work item as the rest of the call reads it. Names the work item already has change nothing. The list
-    is fixed once the work item's branch exists, as for the person's own change (``work_items.RepositoriesFixed``)."""
+    is fixed once the work item's branch exists, as for the person's own change (``work_items.RepositoriesFixed``).
+    A repository no work item can take, such as one with no default branch, is refused with the reason."""
     if args.repositories is None:
         return item
     if args.agent_step != "sign_off" or args.summary is None or item.flow_step != "start_work":
@@ -1485,6 +1495,35 @@ def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput)
             "The work item's repositories are fixed now. Sign off without repositories, and ask for another"
             " repository with repository_add when an agent needs it."
         )) from None
+    except WorkItemRepositoryError as error:
+        raise _unusable_repository(str(error)) from None
+
+
+def _unusable_repository(*problems: str) -> HandoffError:
+    """The refusal of a sign-off that waits for the person to fix a repository no work item can take."""
+    return HandoffError("invalid_argument", hint=(
+        f"{'. '.join(problems)}. Tell the person to fix it in Project settings, then sign off again."
+    ))
+
+
+def _require_repository(*, session: Session, item: WorkItem) -> None:
+    """Refuse a sign-off, which is Start work's, while the work item has no repository, the next agent makes its
+    branch and the Project has several repositories, so that agent's Start doesn't stop for one
+    (``work_item_repositories.repositories_to_pick_from``). The hint lists the ones a sign-off can name, as owner/name
+    since two can share a name, or, when no work item can take any of them, what the person must fix."""
+    if item.repositories:
+        return
+    following = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
+    if following is None or not makes_branch(flow_agent=following, work_kind=item.work_kind):
+        return
+    choices = repository_choices(session=session, project_id=item.project_id)
+    if choices.usable:
+        raise HandoffError("invalid_argument", hint=(
+            f"This work item has no repository yet, and {FLOW_AGENT_LABELS[following]} needs one for its branch. Send"
+            f" repositories with your sign-off, one or more of: {', '.join(entry.repo for entry in choices.usable)}."
+        ))
+    if choices.problems:
+        raise _unusable_repository(*choices.problems)
 
 
 def _refuse_owed_stop(
@@ -1551,6 +1590,7 @@ def _submit(
             ).limit(1)).first()
             if previous:
                 return {"gate_ask_id": previous.ask_id}, None
+        _require_repository(session=session, item=item)
         if (existing and existing.handoff["kind"] == "next" and not existing.handoff.get("redo_of")
                 and (existing.state == "open" or (item.flow_step == "start_work" and existing.launch_session_id is None
                                                    and not approved_start_draft(session=session, item=item, subject_session_id=session_id)))):

@@ -4,11 +4,14 @@ The branch is made in each of the work item's repositories, in the user's own
 checkout, with ``git branch --no-track``: no checkout, so HEAD, the working
 files and ``git status`` stay as they were. It starts at the base branch's
 commit on the repository's remote, after a fetch of that one branch, or at the
-local base branch when the repository has no remote. Every base is fetched
-before the first branch is made, so a base that can't be fetched leaves no
-branch anywhere. The only ref this module deletes is one the same call made,
-when the record of it fails, and only while it still points where the call
-left it. Nothing here renames or force-creates a ref.
+local base branch when the repository has no remote. The repositories are
+checked at once, and then their bases are fetched at once, one thread per
+checkout (``checkout_threads``) and at most eight at a time. Every base is
+fetched before the first branch is made, so a base that can't be fetched
+leaves no branch anywhere, and the refusal names each repository that failed.
+The only ref this module deletes is one the same call made, when the record of
+it fails, and only while it still points where the call left it. Nothing here
+renames or force-creates a ref.
 
 Before that, and again right before it, the name is checked free in each
 repository: on the remote with ``git ls-remote``, among the local branches
@@ -26,38 +29,46 @@ local branch checked out in any folder, the user's own checkout included, or one
 with commits the PR lacks, keeps Review from starting, and Cowork changes
 nothing: it never switches the user's checkout or drops a commit.
 
-A work item with no repository and no branch takes the Project's repositories
-as they are now, as creating it would have copied them, so a repository added
-to the Project after the work item still counts. The branch's record writes
-them into the work item.
+A work item with no repository takes the only one its Project has that a
+branch can go in, as it is now, so one added to the Project after the work item
+still counts. The branch's record writes it into the work item. In a Project
+with several, the user picks first: the check and the creation refuse such a
+work item before any Git runs.
 
 Git runs in the environment desktop main sends, without the variables that
 point Git at another repository, whether desktop main or the sidecar's own
-environment sets them, with prompts off and a timeout. Desktop main calls the
+environment sets them, with prompts off and a timeout. Its words are shown
+with any credential of the remote's URL and ``sshpass``'s password removed. Desktop main calls the
 branch route before it records the go, so the first session record carries
-the branch.
+the branch. The window reads where a creation stands, repository by
+repository, from its run (``branch_runs``).
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
+from urllib.parse import unquote
 from uuid import uuid4
 
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
 from cowork.coding.project_models import RepositoryResource
-from cowork.coding.workspace import GitRunner, WorkspaceError
+from cowork.coding.redaction import REDACTED, sanitize
+from cowork.coding.workspace import GitRunner, WorkspaceError, git_timed_out
 from cowork.factory import worktrees
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import Proposal, ask_from_row
 from cowork.factory.branch_ownership import branch_generation
 from cowork.factory.branch_names import is_usable_branch_name, proposed_name
+from cowork.factory.branch_runs import ReportPhase, branch_run, no_run
+from cowork.factory.checkout_threads import ask_remote, by_checkout, checkout_key
 from cowork.factory.git_worktree_list import checked_out_branches
 from cowork.factory.handoff_answers import HandoffStart, branch_start
 from cowork.factory.library import publish_auto_log
@@ -71,12 +82,15 @@ from cowork.factory.work_item_contracts import (
 )
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_item_repositories import (
+    NoRepositorySelected,
     WorkItemProjectNotFound,
     WorkItemRepositoryError,
-    resolve_work_item_repositories,
+    only_repository,
 )
 from cowork.factory.work_items import WorkItemNotFound, get_work_item, proposal_matches_checkouts, record_branch, retired_branch_tips
-from cowork.factory.worktrees import checkout_problem, git_failure, project_repositories, without_cowork_variables
+from cowork.factory.worktrees import (
+    GIT_FAILURE_MAX_CHARS, checkout_problem, git_words, project_repositories, without_cowork_variables,
+)
 from cowork.factory.write_path import read_transaction
 
 logger = logging.getLogger(__name__)
@@ -86,6 +100,9 @@ GIT_TIMEOUT_SECONDS = 20
 #: How long the fetch of one base branch may run: it moves objects, and a
 #: checkout whose copy of the base is weeks old can need many of them.
 FETCH_TIMEOUT_SECONDS = 120
+#: How many checkouts the check, and then the fetch, asks at once, since one host that all the remotes share can
+#: refuse more connections than that.
+CHECKOUTS_AT_ONCE = 8
 #: The variables that point Git at another repository, index or object store
 #: than the checkout it runs in: what ``git rev-parse --local-env-vars``
 #: prints, plus ``GIT_NAMESPACE``. ``GIT_CONFIG_PARAMETERS`` and
@@ -95,6 +112,16 @@ REPOSITORY_VARIABLES = frozenset({
     "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_NO_REPLACE_OBJECTS", "GIT_OBJECT_DIRECTORY",
     "GIT_PREFIX", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_WORK_TREE",
 })
+#: Cowork's words for a Git command that ran past its timeout: one that waits on the remote, and any other.
+REMOTE_TIMED_OUT = "The remote did not answer in time"
+GIT_TIMED_OUT = "Git did not finish in time"
+#: The user info an http or https URL holds before its host, which can be a bare access token. ``sanitize`` removes a
+#: password and keeps the user name.
+_URL_USER = re.compile(r"""(https?://)[^\s/\\?#'"`<>@]+@""", re.IGNORECASE)
+#: The password ``sshpass`` takes on its command line, which a shell repeats when it can't run ``GIT_SSH_COMMAND``.
+_SSHPASS_PASSWORD = re.compile(r"""(\bsshpass\s+-p\s*)(?:'[^']*'|"[^"]*"|\S+)""")
+#: The settings that hold a URL Git may go to, in a value or, for ``insteadOf``, in the name.
+_URL_SETTINGS = r"^(remote\..*\.url|url\..*\.insteadof)$"
 #: Cowork's words, in a 503, when Git made the branch, the record of it
 #: failed, and Cowork removed what this call made.
 NOT_RECORDED = "Cowork made the branch but could not record it, so it removed it again"
@@ -130,7 +157,9 @@ class RepositoryCreated(BaseModel):
 
 #: ``no_remote_repository`` when the Project has checkouts but none with a remote, which a work item
 #: with no repository runs in as plain folders. A branch needs a remote repository.
-NoRepositoryReason = Literal["no_repository", "no_remote_repository"]
+#: ``no_repository_selected`` when the Project has several repositories a branch can go in, so the user picks.
+#: Mirrored in cowork's src/shared/factory-branch.ts.
+NoRepositoryReason = Literal["no_repository", "no_remote_repository", "no_repository_selected"]
 
 
 class BranchCheck(BaseModel):
@@ -153,19 +182,12 @@ class InvalidBranchName(ValueError):
 
 
 class NoRepository(Exception):
-    """An agent that writes code, on a work item with no repository, in a Project with none it can branch in."""
+    """An agent that writes code, on a work item with no repository, in a Project with none it can branch in, or
+    with several."""
 
     def __init__(self, reason: NoRepositoryReason):
         super().__init__(reason)
         self.reason = reason
-
-
-def _no_repository_reason(*, db_uri: str, item: WorkItem) -> NoRepositoryReason:
-    if item.repositories:
-        return "no_repository"
-    with read_transaction(db_uri=db_uri) as session:
-        project = worktrees._project(session, project_id=item.project_id)
-        return "no_remote_repository" if project.listed_folders() and not project.remote_repositories() else "no_repository"
 
 
 #: Mirrored in cowork's src/shared/factory-branch.ts.
@@ -189,20 +211,40 @@ class AskChanged(Exception):
     """The ask the start answers is no next-agent ask for this work item and agent, or it closed."""
 
 
-class GitFailed(Exception):
-    """Git could not reach a remote, fetch the base, or make the branch."""
+class GitFailure(BaseModel):
+    """What Git, or Cowork for it, says of one repository where the branch step failed."""
 
-    def __init__(self, *, resource_id: str, repo: str, git: str) -> None:
-        super().__init__(git)
-        self.resource_id = resource_id
-        self.repo = repo
-        self.git = git
+    resource_id: str
+    repo: str
+    git: str
+
+
+class GitFailed(Exception):
+    """Git could not reach a remote, fetch a base, or make the branch, in each repository of ``failures``: at least
+    one, in the work item's order."""
+
+    def __init__(self, failures: list[GitFailure]) -> None:
+        super().__init__("; ".join(failure.git for failure in failures))
+        self.failures = failures
+
+
+def _failure(repository: WorkItemRepository, words: str) -> GitFailure:
+    return GitFailure(resource_id=repository.resource_id, repo=repository.repo, git=words)
 
 
 class _Checkout(NamedTuple):
     repository: WorkItemRepository
-    path: Path
+    source: Path
     base_remote: str | None = None
+
+
+class _RetiredBranch(NamedTuple):
+    """Where a repository's retired branch stood, from its row, so the branch can go on from there."""
+
+    checkout_receipt: str | None
+    tip: str | None
+    remote_identity: str | None
+    remote_tip: str | None
 
 
 class _Checked(NamedTuple):
@@ -220,6 +262,27 @@ class GitAnswer(NamedTuple):
     error: str
 
 
+def _url_passwords(url: str) -> set[str]:
+    """What ``url`` says of its password: ``user:password`` and the password, each as written and decoded. A password
+    with a raw slash in it reaches past the first one, where the host's name ends in any other URL."""
+    _, _, rest = url.partition("://")
+    host = rest.partition("/")[0]
+    _, colon, port = host.partition(":")
+    login = (host if "@" in host or not colon or port.isdecimal() else rest).rpartition("@")[0]
+    password = login.partition(":")[2]
+    return {form for text in (login, password) if password for form in (text, unquote(text))}
+
+
+def _shown(words: str, *, urls: Iterable[str] = ()) -> str:
+    """Git's words with any credential of the remote's URL removed, and capped only then: a cut inside a URL would
+    leave the start of its credential with nothing to tell it by. ``urls`` are the checkout's own, since ssh repeats
+    ``user:password`` with no URL around it, and Git repeats a URL it can't read as it stands."""
+    for password in sorted({text for url in urls for text in _url_passwords(url)}, key=len, reverse=True):
+        words = words.replace(password, REDACTED)
+    words = _SSHPASS_PASSWORD.sub(rf"\g<1>{REDACTED}", words)
+    return _URL_USER.sub(rf"\g<1>{REDACTED}@", str(sanitize(words)))[:GIT_FAILURE_MAX_CHARS]
+
+
 class _Git:
     """Git in one checkout, with the caller's environment, no prompt and a timeout."""
 
@@ -230,13 +293,27 @@ class _Git:
         self._runner = GitRunner()
 
     def run(self, *args: str, timeout: int = GIT_TIMEOUT_SECONDS) -> GitAnswer:
+        asks_remote = args[0] in ("ls-remote", "fetch")
         # An empty input closes Git's stdin, so nothing waits on it. Without the
         # repository variables, the checkout Git runs in is the repository it works on.
-        result = self._runner.run(
-            self.checkout.path, *args, check=False, input_text="", environment=self.environment,
-            timeout=timeout, unset=REPOSITORY_VARIABLES,
-        )
-        return GitAnswer(result.returncode, result.stdout, git_failure(result) if result.returncode != 0 else "")
+        try:
+            result = self._runner.run(
+                self.checkout.source, *args, check=False, input_text="", environment=self.environment,
+                timeout=timeout, unset=REPOSITORY_VARIABLES,
+            )
+        except WorkspaceError as error:
+            if not git_timed_out(error=error):
+                raise
+            # The runner's own words show the command line. The cause stays, so the error still reads as a timeout.
+            raise WorkspaceError(REMOTE_TIMED_OUT if asks_remote else GIT_TIMED_OUT) from error.__cause__
+        if result.returncode == 0:
+            return GitAnswer(0, result.stdout, "")
+        return GitAnswer(result.returncode, result.stdout, _shown(git_words(result), urls=self._urls() if asks_remote else ()))
+
+    def _urls(self) -> list[str]:
+        """Each URL the checkout's settings hold."""
+        settings = self.run("config", "--get-regexp", _URL_SETTINGS).output
+        return [word for word in settings.split() if "://" in word]
 
     def lines(self, *args: str) -> list[str]:
         answer = self.run(*args)
@@ -321,14 +398,35 @@ def _taken_locally(git: _Git, *, name: str, branches: list[str]) -> str | None:
     return None
 
 
+def _ls_remote(git: _Git, *args: str) -> GitAnswer:
+    """``git ls-remote``, asked once more when the remote refuses it (``ask_remote``). Status 2 is Git's answer for
+    ``--exit-code`` and no such branch."""
+    def ask() -> GitAnswer:
+        answer = git.run("ls-remote", *args)
+        if answer.status not in (0, 2):
+            raise WorkspaceError(answer.error)
+        return answer
+
+    return ask_remote(ask)
+
+
+def _fetch(git: _Git, *, remote: str, refspec: str) -> None:
+    """``git fetch`` of ``refspec`` alone, asked once more when the remote refuses it (``ask_remote``). Raises
+    ``WorkspaceError`` with Git's words."""
+    def ask() -> None:
+        answer = git.run("fetch", "--no-tags", remote, refspec, timeout=FETCH_TIMEOUT_SECONDS)
+        if answer.status != 0:
+            raise WorkspaceError(answer.error)
+
+    ask_remote(ask)
+
+
 def _taken_on_remote(git: _Git, *, remote: str, name: str, retired_tip: str | None = None) -> str | None:
     """Git's words when the remote holds the name or a branch that blocks it."""
     patterns = [f"refs/heads/{name}", f"refs/heads/{name}/*", *(f"refs/heads/{path}" for path in _leading_paths(name))]
-    answer = git.run("ls-remote", "--exit-code", "--heads", remote, *patterns)
+    answer = _ls_remote(git, "--exit-code", "--heads", remote, *patterns)
     if answer.status == 2:
         return None
-    if answer.status != 0:
-        raise WorkspaceError(answer.error)
     refs = []
     for line in answer.output.splitlines():
         oid, _, ref = line.partition("\t")
@@ -359,21 +457,12 @@ def _check_one(git: _Git, *, name: str, own: bool, retired_tip: str | None = Non
 
 def _fetch_base(git: _Git) -> str:
     """Fetch the base branch alone, and answer the ref a new branch starts at."""
-    repository = git.checkout.repository
-    try:
-        remote = git.remote()
-        start = _start_point(git, remote=remote)
-        if remote is not None:
-            # A full refspec updates the remote-tracking ref even where the clone's own refspec leaves
-            # the base out, as a single-branch clone's does, and never takes a tag of the same name.
-            answer = git.run(
-                "fetch", "--no-tags", remote, f"+refs/heads/{repository.base_branch}:{start}",
-                timeout=FETCH_TIMEOUT_SECONDS,
-            )
-            if answer.status != 0:
-                raise WorkspaceError(answer.error)
-    except WorkspaceError as error:
-        raise GitFailed(resource_id=repository.resource_id, repo=repository.repo, git=str(error)) from error
+    remote = git.remote()
+    start = _start_point(git, remote=remote)
+    if remote is not None:
+        # A full refspec updates the remote-tracking ref even where the clone's own refspec leaves
+        # the base out, as a single-branch clone's does, and never takes a tag of the same name.
+        _fetch(git, remote=remote, refspec=f"+refs/heads/{git.checkout.repository.base_branch}:{start}")
     return start
 
 
@@ -392,15 +481,13 @@ def _make_one(git: _Git, *, name: str, start: str) -> _Made:
         generation = branch_generation(Path(common), name, creation_message=message)
         return _Made(git, oid, generation, checkout_identity(Path(common)))
     except WorkspaceError as error:
-        raise GitFailed(resource_id=repository.resource_id, repo=repository.repo, git=str(error)) from error
+        raise GitFailed([_failure(repository, str(error))]) from error
 
 
 def _remote_head(git: _Git, *, remote: str, name: str) -> str:
     """Fetch the PR's head branch alone into its remote-tracking ref, and answer that ref."""
     tracking = f"refs/remotes/{remote}/{name}"
-    answer = git.run("fetch", "--no-tags", remote, f"+refs/heads/{name}:{tracking}", timeout=FETCH_TIMEOUT_SECONDS)
-    if answer.status != 0:
-        raise WorkspaceError(answer.error)
+    _fetch(git, remote=remote, refspec=f"+refs/heads/{name}:{tracking}")
     return tracking
 
 
@@ -440,41 +527,36 @@ def _check_adopt(git: _Git, *, name: str) -> RepositoryCheck:
 
 def _pr_head(git: _Git, *, name: str) -> str:
     """Fix my PR: fetch the PR's head branch ``name`` and answer its commit, where its branch starts."""
-    try:
-        remote = git.remote()
-        if remote is None:
-            raise WorkspaceError("This checkout has no remote to fetch the PR's branch from")
-        head, = git.lines("rev-parse", "--verify", "--end-of-options", _remote_head(git, remote=remote, name=name))
-        return head
-    except WorkspaceError as error:
-        repository = git.checkout.repository
-        raise GitFailed(resource_id=repository.resource_id, repo=repository.repo, git=str(error)) from error
+    remote = git.remote()
+    if remote is None:
+        raise WorkspaceError("This checkout has no remote to fetch the PR's branch from")
+    head, = git.lines("rev-parse", "--verify", "--end-of-options", _remote_head(git, remote=remote, name=name))
+    return head
 
 
 def _fast_forward(git: _Git, *, name: str, head: str) -> None:
     """Fix my PR: move the user's branch ``name`` along the PR to ``head``, only while it still points where it was
-    read, so a commit made meanwhile stays."""
-    repository = git.checkout.repository
-    try:
-        local, = git.lines("rev-parse", "--verify", "--end-of-options", f"refs/heads/{name}")
-        if git.run("merge-base", "--is-ancestor", local, head).status != 0:
-            raise WorkspaceError(f"'{name}' has commits that the PR's head doesn't")
-        answer = git.run("update-ref", f"refs/heads/{name}", head, local)
-        if answer.status != 0:
-            raise WorkspaceError(answer.error)
-    except WorkspaceError as error:
-        raise GitFailed(resource_id=repository.resource_id, repo=repository.repo, git=str(error)) from error
+    read, so a commit made meanwhile stays. Raises ``WorkspaceError`` with Git's words."""
+    local, = git.lines("rev-parse", "--verify", "--end-of-options", f"refs/heads/{name}")
+    if git.run("merge-base", "--is-ancestor", local, head).status != 0:
+        raise WorkspaceError(f"'{name}' has commits that the PR's head doesn't")
+    answer = git.run("update-ref", f"refs/heads/{name}", head, local)
+    if answer.status != 0:
+        raise WorkspaceError(answer.error)
 
 
 def _restart_point(git: _Git, branch: str, retired_tip: str | None, remote_tip: str | None) -> str:
+    """Where the branch starts: at a retired branch's tip while the checkout or the remote still has it, else at the
+    base branch as fetched. A remote that doesn't answer for the retired branch fails the start, since the base
+    would leave that branch's commits out."""
     if retired_tip and git.run("cat-file", "-e", f"{retired_tip}^{{commit}}").status == 0:
         return retired_tip
     if remote_tip and (remote := git.remote()):
         ref = f"refs/heads/{branch}"
-        if git.run("ls-remote", "--heads", remote, ref).output.strip() == f"{remote_tip}\t{ref}":
-            if git.run("fetch", "--no-tags", remote, ref, timeout=FETCH_TIMEOUT_SECONDS).status == 0:
-                if git.run("cat-file", "-e", f"{remote_tip}^{{commit}}").status == 0:
-                    return remote_tip
+        if _ls_remote(git, "--heads", remote, ref).output.strip() == f"{remote_tip}\t{ref}":
+            _fetch(git, remote=remote, refspec=ref)
+            if git.run("cat-file", "-e", f"{remote_tip}^{{commit}}").status == 0:
+                return remote_tip
     return _fetch_base(git)
 
 
@@ -505,21 +587,26 @@ def branch_name_for(*, item: WorkItem, requested: str | None, prefix: str | None
 
 
 def branch_repositories(*, db_uri: str, item: WorkItem) -> tuple[list[WorkItemRepository], bool]:
-    """The repositories the branch goes in, and whether they come from the
-    Project rather than the work item: a work item with none takes the
-    Project's current repositories, as creating it would have copied them."""
+    """The repositories the branch goes in, and whether they come from the Project rather than the work item: a work
+    item with none takes the Project's only one (``only_repository``). Raises ``NoRepository`` when there is none to
+    take or the user has several to pick from."""
     if item.repositories:
         return item.repositories, False
     with read_transaction(db_uri=db_uri) as session:
         try:
-            repositories = resolve_work_item_repositories(session=session, project_id=item.project_id, selection=None)
+            repositories = only_repository(session=session, project_id=item.project_id)
         except WorkItemProjectNotFound as error:
             raise WorkItemNotFound from error
+        except NoRepositorySelected:
+            raise NoRepository("no_repository_selected") from None
         except WorkItemRepositoryError as error:
             # Creating a work item refuses such a Project too; the user fixes the repository there.
             logger.warning("A Project repository can't take a work item's branch", extra={"error": str(error)})
-            return [], False
-    return repositories, bool(repositories)
+            raise NoRepository("no_repository") from error
+        if not repositories:
+            project = worktrees._project(session, project_id=item.project_id)
+            raise NoRepository("no_remote_repository" if project.listed_folders() else "no_repository")
+    return repositories, True
 
 
 def _checkouts(*, db_uri: str, item: WorkItem, repositories: list[WorkItemRepository]) -> list[_Checked]:
@@ -538,7 +625,7 @@ def _checkouts(*, db_uri: str, item: WorkItem, repositories: list[WorkItemReposi
                 resource_id=repository.resource_id, repo=repository.repo, state="missing", git=problem,
             ), None))
         else:
-            checkout = _Checkout(repository=repository, path=Path(resource.local_path or "").expanduser(),
+            checkout = _Checkout(repository=repository, source=Path(resource.local_path or "").expanduser(),
                                  base_remote=resource.remote_for_branch(repository.base_branch))
             found.append(_Checked(_unchecked(repository), checkout))
     return found
@@ -548,43 +635,70 @@ def _unchecked(repository: WorkItemRepository) -> RepositoryCheck:
     return RepositoryCheck(resource_id=repository.resource_id, repo=repository.repo, state="free")
 
 
+def _check_checkout(
+    *, checkout: _Checkout, item: WorkItem, name: str, environment: dict[str, str], retired: _RetiredBranch | None,
+) -> _Checked:
+    """The free-name check's answer for one repository's checkout. It runs Git only, so a pool's thread can run it."""
+    git = _Git(checkout=checkout, environment=environment)
+    if item.work_kind == PR_FIX:
+        # Fix my PR's branch is the PR's head, so a retired branch restarts there, not at its old tip.
+        return _Checked(_check_adopt(git, name=name), checkout)
+    resume_tip = remote_tip = None
+    if retired is not None:
+        try:
+            common, = git.lines("rev-parse", "--path-format=absolute", "--git-common-dir")
+            if retired.checkout_receipt == checkout_identity(Path(common)):
+                resume_tip = retired.tip
+                if retired.remote_identity and (remote := git.remote()):
+                    url = git.run("remote", "get-url", "--", remote)
+                    if url.status == 0 and hashlib.sha256(url.output.encode()).hexdigest() == retired.remote_identity:
+                        remote_tip = retired.remote_tip
+        except (WorkspaceError, OSError, ValueError) as error:
+            return _Checked(_unchecked(checkout.repository).model_copy(update={
+                "state": "unreachable", "git": str(error),
+            }), None)
+    return _Checked(_check_one(git, name=name, own=name == item.branch and retired is None, retired_tip=remote_tip),
+                    checkout, resume_tip, remote_tip)
+
+
 def _check_all(
     *, db_uri: str, item: WorkItem, repositories: list[WorkItemRepository], name: str, environment: dict[str, str],
+    report: ReportPhase = no_run,
 ) -> list[_Checked]:
-    """Each repository in work item order: its own branch, or the free-name check's answer.
+    """Each repository in work item order: its own branch, or the free-name check's answer. The checks run at once,
+    one thread per checkout, up to ``CHECKOUTS_AT_ONCE``.
 
     A repository that holds the work item's own branch, unrecorded, answers ``own``."""
     with read_transaction(db_uri=db_uri) as session:
-        retired = {r.resource_id: (r.branch_checkout, r.retired_tip, r.retired_remote, r.retired_remote_tip) for r in session.exec(
-            select(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == item.id)
-        ) if r.branch_retired_at}
+        retired = {
+            row.resource_id: _RetiredBranch(row.branch_checkout, row.retired_tip, row.retired_remote, row.retired_remote_tip)
+            for row in session.exec(
+                select(FactoryWorkItemRepositoryRow).where(FactoryWorkItemRepositoryRow.work_item_id == item.id)
+            ) if row.branch_retired_at
+        }
     pending = [repo for repo in repositories if repo.branch_created_at is None or repo.resource_id in retired]
-    answers: dict[str, _Checked] = {}
-    for checked in _checkouts(db_uri=db_uri, item=item, repositories=pending):
-        if checked.checkout is not None:
-            git = _Git(checkout=checked.checkout, environment=environment)
-            if item.work_kind == PR_FIX:
-                # Fix my PR's branch is the PR's head, so a retired branch restarts there, not at its old tip.
-                answers[checked.check.resource_id] = _Checked(_check_adopt(git, name=name), checked.checkout)
-                continue
-            resume_tip = remote_tip = None
-            if receipt := retired.get(checked.check.resource_id):
-                try:
-                    common, = git.lines("rev-parse", "--path-format=absolute", "--git-common-dir")
-                    if receipt[0] == checkout_identity(Path(common)):
-                        resume_tip = receipt[1]
-                        if receipt[2] and (remote := git.remote()):
-                            url = git.run("remote", "get-url", "--", remote)
-                            if url.status == 0 and hashlib.sha256(url.output.encode()).hexdigest() == receipt[2]:
-                                remote_tip = receipt[3]
-                except (WorkspaceError, OSError, ValueError) as error:
-                    answers[checked.check.resource_id] = _Checked(checked.check.model_copy(update={
-                        "state": "unreachable", "git": str(error),
-                    }), None)
-                    continue
-            checked = _Checked(_check_one(git, name=name, own=name == item.branch and checked.check.resource_id not in retired,
-                                         retired_tip=remote_tip), checked.checkout, resume_tip, remote_tip)
-        answers[checked.check.resource_id] = checked
+    answers = {
+        checked.check.resource_id: checked for checked in _checkouts(db_uri=db_uri, item=item, repositories=pending)
+    }
+    for repository in repositories:
+        if repository.resource_id not in answers:
+            report(repository.resource_id, "done")
+        elif answers[repository.resource_id].checkout is None:
+            report(repository.resource_id, "failed")
+
+    def check(checkout: _Checkout) -> _Checked:
+        resource_id = checkout.repository.resource_id
+        report(resource_id, "checking")
+        checked = _check_checkout(checkout=checkout, item=item, name=name, environment=environment,
+                                  retired=retired.get(resource_id))
+        report(resource_id, "failed" if checked.check.state in BLOCKING | {"unreachable"} else "waiting")
+        return checked
+
+    checkouts = [checked.checkout for checked in answers.values() if checked.checkout is not None]
+    answers.update({
+        checked.check.resource_id: checked
+        for checked in by_checkout(checkouts, check, at_once=CHECKOUTS_AT_ONCE) if checked is not None
+    })
     return [
         answers.get(repository.resource_id) or _Checked(RepositoryCheck(
             resource_id=repository.resource_id, repo=repository.repo, state="own",
@@ -600,10 +714,10 @@ def check_branch(
     own = name == item.branch
     if not makes_branch(flow_agent=flow_agent, work_kind=item.work_kind):
         return BranchCheck(name=name, own=own, refusal=None, startable=True, repositories=[])
-    repositories, _ = branch_repositories(db_uri=db_uri, item=item)
-    if not repositories:
-        return BranchCheck(name=name, own=own, refusal=_no_repository_reason(db_uri=db_uri, item=item), startable=False,
-                           repositories=[])
+    try:
+        repositories, _ = branch_repositories(db_uri=db_uri, item=item)
+    except NoRepository as refusal:
+        return BranchCheck(name=name, own=own, refusal=refusal.reason, startable=False, repositories=[])
     checks = [checked.check for checked in _check_all(
         db_uri=db_uri, item=item, repositories=repositories, name=name, environment=environment,
     )]
@@ -667,7 +781,8 @@ def create_branch(
     """Make the work item's branch in each repository that doesn't have it yet, and record it.
 
     A work item that already has its branch ignores ``name``. Every base is
-    fetched first, so a fetch that fails makes nothing. One change records the
+    fetched first, so a fetch that fails makes nothing, and ``GitFailed`` names
+    each repository whose fetch failed. One change records the
     branch and each repository made in this call, after the last one or at the
     first creation failure, so a retry makes only the ones still
     missing. A repository that already holds the branch unrecorded is recorded
@@ -676,7 +791,9 @@ def create_branch(
     propose this agent for this work item. For a hand-off, the supplied click
     is validated before Git. The branch, proposal snapshot and approval are
     then written in one transaction. A partial creation records its completed
-    repositories and leaves that opening available for retry.
+    repositories and leaves that opening available for retry. The window reads
+    the creation's run (``branch_runs.branch_run``) once its ask, repositories
+    and name are accepted; a creation refused for one of them starts none.
     """
     from cowork.factory.branch_worktrees import branch_operation_lock
 
@@ -690,8 +807,6 @@ def create_branch(
                               approval=approval, resume_opened_seq=resume_opened_seq):
             raise AskChanged
         repositories, from_project = branch_repositories(db_uri=db_uri, item=item)
-        if not repositories:
-            raise NoRepository(_no_repository_reason(db_uri=db_uri, item=item))
         branch = branch_name_for(item=item, requested=name, prefix=prefix)
         def approve(session: Session, updated: WorkItem, complete: bool) -> None:
             row = session.get(AskRow, ask_id)
@@ -700,9 +815,10 @@ def create_branch(
             branch_start(session=session, row=row, item=updated, flow_agent=flow_agent, answer=approval,
                          recorded=True, complete=complete)
 
-        result = create_repository_branches(db_uri=db_uri, item=item, branch=branch, repositories=repositories,
-                                            environment=environment, from_project=from_project,
-                                            after_record=approve if approval is not None else None)
+        with branch_run(work_item_id=item.id, ask_id=ask_id, repositories=repositories) as report:
+            result = create_repository_branches(db_uri=db_uri, item=item, branch=branch, repositories=repositories,
+                                                environment=environment, from_project=from_project,
+                                                after_record=approve if approval is not None else None, report=report)
     if approval is not None and approval.by_auto:
         publish_auto_log(db_uri=db_uri, owner_user_id=owner_user_id, work_item_id=work_item_id)
     return result
@@ -710,43 +826,72 @@ def create_branch(
 
 def create_repository_branches(*, db_uri: str, item: WorkItem, branch: str, repositories: list[WorkItemRepository],
                                environment: dict[str, str], from_project: bool = False,
-                               after_record: Callable[[Session, WorkItem, bool], None] | None = None) -> BranchResult:
-    """Create or restore the selected repositories while their branch operation is locked."""
-    checked = _check_all(db_uri=db_uri, item=item, repositories=repositories, name=branch, environment=environment)
+                               after_record: Callable[[Session, WorkItem, bool], None] | None = None,
+                               report: ReportPhase = no_run) -> BranchResult:
+    """Create or restore the selected repositories while their branch operation is locked, and ``report`` each one's
+    phase as it goes."""
+    checked = _check_all(db_uri=db_uri, item=item, repositories=repositories, name=branch, environment=environment,
+                         report=report)
     checks = [entry.check for entry in checked]
     if any(check.state in BLOCKING for check in checks):
         raise BranchBlocked(checks)
-    unreachable = next((check for check in checks if check.state == "unreachable"), None)
-    if unreachable is not None:
-        raise GitFailed(resource_id=unreachable.resource_id, repo=unreachable.repo, git=unreachable.git or "")
+    unreachable = [
+        GitFailure(resource_id=check.resource_id, repo=check.repo, git=check.git or "")
+        for check in checks if check.state == "unreachable"
+    ]
+    if unreachable:
+        raise GitFailed(unreachable)
     created: dict[str, datetime] = {
         entry.check.resource_id: datetime.now(UTC) for entry in checked
         if entry.check.state == "own" and entry.checkout is not None
     }
     pr_fix = item.work_kind == PR_FIX
     to_make = [
-        (_Git(checkout=entry.checkout, environment=environment), entry.check.state) for entry in checked
+        (entry.checkout, entry.check.state) for entry in checked
         if entry.check.state in (("free", "behind") if pr_fix else ("free",)) and entry.checkout is not None
     ]
     resume_tips = {e.check.resource_id: (e.resume_tip, e.remote_tip) for e in checked}
-    # Fix my PR's branch starts at the PR's head, which its own fetch brings, not at the base.
-    starts = [
-        _pr_head(git, name=branch) if pr_fix else _restart_point(git, branch, *resume_tips[git.checkout.repository.resource_id])
-        for git, _ in to_make
-    ]
+
+    def fetch(checkout: _Checkout) -> str | GitFailure:
+        """The ref or commit the branch starts at, or why Git couldn't bring it here."""
+        resource_id = checkout.repository.resource_id
+        report(resource_id, "fetching")
+        git = _Git(checkout=checkout, environment=environment)
+        try:
+            # Fix my PR's branch starts at the PR's head, which its own fetch brings, not at the base.
+            start = _pr_head(git, name=branch) if pr_fix else _restart_point(git, branch, *resume_tips[resource_id])
+        except WorkspaceError as error:
+            report(resource_id, "failed")
+            return _failure(checkout.repository, str(error))
+        report(resource_id, "waiting")
+        return start
+
+    fetched = by_checkout([checkout for checkout, _ in to_make], fetch, at_once=CHECKOUTS_AT_ONCE)
+    if failures := [answer for answer in fetched if isinstance(answer, GitFailure)]:
+        raise GitFailed(failures)
+    starts = [answer for answer in fetched if isinstance(answer, str)]
     made: list[_Made] = []
+    #: The checkouts this call made the branch in. Another repository on one of them has the branch too, when it fits
+    #: that repository's base.
+    made_in: set[str] = set()
     failure: GitFailed | None = None
-    for (git, state), start in zip(to_make, starts, strict=True):
+    for (checkout, state), start in zip(to_make, starts, strict=True):
+        resource_id = checkout.repository.resource_id
+        report(resource_id, "making")
+        git = _Git(checkout=checkout, environment=environment)
         try:
             if state == "behind":
                 # A fast-forward only moved the user's branch along the PR, so a failed record keeps it.
                 _fast_forward(git, name=branch, head=start)
-            else:
+            elif (place := checkout_key(location=checkout)) not in made_in or not _left_here(
+                git, name=branch, remote=git.remote(),
+            ):
                 made.append(_make_one(git, name=branch, start=start))
-        except GitFailed as error:
-            failure = error
+                made_in.add(place)
+        except (GitFailed, WorkspaceError) as error:
+            failure = error if isinstance(error, GitFailed) else GitFailed([_failure(checkout.repository, str(error))])
             break
-        created[git.checkout.repository.resource_id] = datetime.now(UTC)
+        created[resource_id] = datetime.now(UTC)
     if created or (after_record is not None and failure is None):
         try:
             receipts = {entry.git.checkout.repository.resource_id: entry.checkout_receipt for entry in made}
@@ -764,9 +909,9 @@ def create_repository_branches(*, db_uri: str, item: WorkItem, branch: str, repo
             first = kept[0].git.checkout.repository if kept else next(
                 repository for repository in repositories if repository.resource_id in created
             )
-            raise GitFailed(
-                resource_id=first.resource_id, repo=first.repo, git=NOT_RECORDED_KEPT if kept else NOT_RECORDED,
-            ) from error
+            raise GitFailed([_failure(first, NOT_RECORDED_KEPT if kept else NOT_RECORDED)]) from error
+        for resource_id in created:
+            report(resource_id, "done")
     if failure is not None:
         raise failure
     return BranchResult(branch=branch, repositories=[
