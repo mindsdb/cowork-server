@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import inspect
 import json
-from dataclasses import dataclass, field
-
 import pytest
 
 from anton.core.llm.provider import StreamTextDelta
@@ -17,21 +15,12 @@ from cowork.harnesses.anton_harness.web_sources import TurnSources, WebSourcesSt
 from cowork.turnqueue.producer import step_stream_events
 
 
-@dataclass(frozen=True)
-class FakeStreamWebSources:
-    """The shape anton's StreamWebSources has (contract 5a)."""
-
-    tool_use_id: str | None
-    query: str | None
-    sources: list = field(default_factory=list)
-    cited_urls: list = field(default_factory=list)
-
-
 @pytest.fixture
-def anton_event(monkeypatch):
-    """Stands in for an anton that has the event."""
-    monkeypatch.setattr(web_sources, "WEB_SOURCE_EVENTS", (WebSourcesStep, FakeStreamWebSources))
-    return FakeStreamWebSources
+def anton_event():
+    """anton's own event (anton-agent 2.26.12.30.1rc1 and later)."""
+    from anton.core.llm.provider import StreamWebSources
+
+    return StreamWebSources
 
 
 @pytest.fixture(autouse=True)
@@ -155,10 +144,15 @@ async def test_a_client_that_does_not_show_sources_gets_no_update(anton_event):
     assert sent == [] and saved == []
 
 
+def test_the_defensive_import_resolves_antons_event():
+    from anton.core.llm.provider import StreamWebSources
+
+    assert web_sources._AntonWebSources is StreamWebSources
+    assert StreamWebSources in web_sources.WEB_SOURCE_EVENTS
+
+
 @pytest.mark.asyncio
-async def test_without_the_event_in_anton_nothing_changes():
-    """The pinned anton has no StreamWebSources: the placeholder matches no event."""
-    assert web_sources._AntonWebSources not in (StreamTextDelta,)
+async def test_a_turn_without_searches_sends_no_update():
     sent, _ = await _updates(StreamTextDelta(text="Hi."), sources=TurnSources())
 
     assert sent == []
