@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 
 from cowork.docs.diagram import (
+    CLASSDEF_TYPES,
+    COLOR_NAMES,
     CONFIG,
     DIAGRAM_JS,
     FRAME_HTML,
@@ -28,13 +30,13 @@ from cowork.docs.export import _document, clipboard, export_bytes
 from cowork.docs.markdown import parse_markdown
 from cowork.docs.model import SCHEMA, normalize_doc
 from cowork.docs.prompt import DOC_PROMPT, DOC_SKILL_MD
-from cowork.docs.render import PAGE_CSS, doc_html
+from cowork.docs.render import PAGE_CSS, PAGE_PALETTES, doc_html
 from cowork.services.preview_shim import js_string
 
 # Shared with cowork (components/markdown/drawMermaid.js); see its README. The
 # same digest is pinned in cowork's components/markdown/drawMermaid.test.js.
 _CONTRACT_BYTES = (Path(__file__).parent / "fixtures" / "docs_diagram" / "contract.json").read_bytes()
-_CONTRACT_SHA256 = "94e899e431a72bca69e70a86cb6662a0947781aef5c590a0225b874d2436d992"
+_CONTRACT_SHA256 = "cf7ddc201c460c02fa430a65fbf7f6095b30201927f70e19a064ccc71d2a64d3"
 _CONTRACT = json.loads(_CONTRACT_BYTES)
 
 SOURCE = "flowchart LR\n  A[Start] --> B[End]"
@@ -156,6 +158,75 @@ def test_the_frame_answers_its_parent_only(tmp_path):
     ]
 
 
+# The same frame, asked to draw one source with the light colour names; it answers
+# with the source Mermaid would get.
+_NAMES_HARNESS = r"""
+const [asked, names] = JSON.parse(process.argv[1]);
+const handlers = [], head = { appendChild: (s) => eval(s.textContent) };
+const document = { head, createElement: () => ({}) }, window = globalThis;
+const parent = { postMessage: (m) => console.log(JSON.stringify(m.svg)) };
+function addEventListener(type, f) { handlers.push(f); }
+const send = (data) => handlers.forEach((f) => f({ source: parent, data }));
+__FRAME__
+let ready = false;
+globalThis.stub = { initialize: () => { ready = true; }, render: async (id, s) => ({ svg: s }),
+  detectType: () => { if (!ready || !asked.type) throw new Error('unknown'); return asked.type; } };
+send({ code: 'window.mermaid = globalThis.stub', config: { maxTextSize: 20000 }, names });
+send({ id: 1, source: asked.source });
+"""
+
+
+def _drawn_source(source: str, type_: str | None) -> str:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    done = subprocess.run([node, "-e", _NAMES_HARNESS.replace("__FRAME__", _frame_script()),
+                           json.dumps([{"source": source, "type": type_}, _CONTRACT["tones"]["light"]])],
+                          capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(done.stdout)
+
+
+@pytest.mark.parametrize("case", _CONTRACT["name_cases"], ids=lambda c: c["why"])
+def test_a_colour_name_becomes_a_class_unless_the_source_defines_it(case):
+    source = case["source"].ljust(case.get("fill_to", 0), "x")
+    lines = "".join(f"\nclassDef {n} fill:{fill},stroke:{ink},color:{ink}"
+                    for n, (fill, ink) in _CONTRACT["tones"]["light"].items() if n in case["added"])
+    assert _drawn_source(source, case["type"]) == source + lines
+
+
+def test_a_source_of_no_known_type_is_drawn_as_it_is():
+    assert _drawn_source("A:::green", None) == "A:::green"
+
+
+# The page's own half: `look()` under node, where a token computes to `rgb()` and a
+# mix to `color(srgb …)`, as in a browser.
+_LOOK_HARNESS = r"""
+const probe = { style: {}, remove() {} }, root = {};
+const document = { documentElement: root, createElement: () => probe, body: { appendChild: (el) => el },
+  querySelectorAll: () => [] };
+const matchMedia = () => ({ matches: false }), addEventListener = () => {};
+const getComputedStyle = (el) => el === root ? { colorScheme: 'light' }
+  : { color: el.style.color.startsWith('color-mix(') ? 'color(srgb 0.2 0.4 0.6)' : 'rgb(1, 2, 255)' };
+"""
+
+
+def test_the_page_resolves_every_colour_before_mermaid_gets_it():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    script = DIAGRAM_JS.removeprefix("<script>").removesuffix("</script>")
+    script = script.replace("async function draw(){", "console.log(JSON.stringify(look()));async function draw(){", 1)
+    done = subprocess.run([node, "-e", _LOOK_HARNESS + script], capture_output=True, text=True, timeout=30, check=True)
+    seen = json.loads(done.stdout)
+    assert seen["names"] == {name: ["#0102ff", "#0102ff"] for name in COLOR_NAMES}
+    variables = seen["config"]["themeVariables"]
+    assert variables["pie1"] == "rgb(51, 102, 153)"
+    assert variables["pieSectionTextColor"] == variables["xyChart"]["titleColor"] == "rgb(1, 2, 255)"
+    assert variables["pieOpacity"] == "1"
+    # Mermaid splits this one at commas.
+    assert variables["xyChart"]["plotColorPalette"] == ", ".join(["#0102ff"] * 8)
+
+
 def test_the_page_script_parses(tmp_path):
     node = shutil.which("node")
     if not node:
@@ -195,6 +266,26 @@ def test_the_agent_is_told_about_diagrams():
     assert '`state "In review" as R`' in DOC_SKILL_MD
 
 
+def test_the_agent_is_told_how_to_colour_a_diagram():
+    (section,) = re.findall(r"(?ms)^  - Colours\b.*?(?=^- )", DOC_SKILL_MD)
+    assert all(f"`{name}`" in section for name in COLOR_NAMES)
+    # Anywhere else a name or a `style` line is a parse error, and the agent can't see it.
+    assert "only in flowchart, state, class, ER, requirement and block diagrams" in section
+    for form in ("`A[Paid]:::green`", "`ORDER:::green ||--o{ ITEM : has`", "`requirement r1:::green {`",
+                 "`class A:::green`", "`class A green`", "`class sg green`"):
+        assert form in section
+    # Unquoted, a hex colour is a YAML comment.
+    assert 'pie1: "#2F6BFF"' in section and not re.search(r"pie1: #", section)
+    # These change the fill alone, and the text on it stops being readable.
+    assert not any(key in section for key in ("mainBkg", "nodeBorder", "stateBkg"))
+    for form in ("`classDef default fill:#0B3D91,stroke:#0B3D91,color:#FFFFFF`", "`class Draft,Done own`",
+                 "`actorTextColor`", "`noteTextColor`", "`rowOdd`"):
+        assert form in section
+    # Each of a gantt's text keys colours the names on two kinds of bars.
+    assert "`taskTextColor` for the names on `taskBkgColor` and `critBkgColor`" in section
+    assert "`taskTextDarkColor` for those on `activeTaskBkgColor` and `doneTaskBkgColor`" in section
+
+
 def test_the_fixture_is_the_copy_cowork_pins():
     assert hashlib.sha256(_CONTRACT_BYTES).hexdigest() == _CONTRACT_SHA256
 
@@ -203,6 +294,14 @@ def test_the_version_settings_and_colours_are_the_contracts():
     assert MERMAID_URL == f"https://cdn.jsdelivr.net/npm/mermaid@{_CONTRACT['mermaid_version']}/dist/mermaid.min.js"
     assert CONFIG == _CONTRACT["config"]
     assert THEME_TOKENS == _CONTRACT["theme_variables"]
+    assert CLASSDEF_TYPES == _CONTRACT["classdef_types"]
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_palette_is_the_contracts(scheme):
+    page = PAGE_PALETTES[scheme]
+    assert [page[f"--series-{i}"] for i in range(1, 9)] == _CONTRACT["series"][scheme]
+    assert {name: [page[t] for t in tokens] for name, tokens in COLOR_NAMES.items()} == _CONTRACT["tones"][scheme]
 
 
 def test_the_frame_takes_no_room_and_never_prints():
@@ -284,7 +383,7 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
         top: () => String(top.location.href),
         cookie: () => document.cookie,
         storage: () => localStorage.length,
-        fetch: () => fetch('https://cdn.jsdelivr.net/npm/mermaid@11.17.2/package.json'),
+        fetch: () => fetch('__MERMAID_URL__'),
         image: () => new Promise((ok, no) => {
           const i = new Image(); i.onload = ok; i.onerror = no; i.src = 'https://doc.test/x.png';
         }),
@@ -315,7 +414,7 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
   }
   console.log(JSON.stringify(out));
 })();
-"""
+""".replace("__MERMAID_URL__", MERMAID_URL)
 # A published host's policy (mindshub_services, artifact_gateway/zone_headers.py):
 # the frame lives inside its sandbox.
 _PUBLISHED_CSP = (
@@ -324,20 +423,180 @@ _PUBLISHED_CSP = (
 )
 
 
-def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
-    """Opt-in: set COWORK_TEST_PLAYWRIGHT to a playwright-core package with Chromium
+def _in_browsers(tmp_path, check: str, diagrams: list) -> dict[str, dict]:
+    """What `check` answers for a page of these diagrams, by browser.
+
+    Opt-in: set COWORK_TEST_PLAYWRIGHT to a playwright-core package with Chromium
     and Firefox installed (cowork's node_modules has one). Needs jsDelivr."""
     module = os.environ.get("COWORK_TEST_PLAYWRIGHT")
     node = shutil.which("node")
     if not module or not node:
         pytest.skip("COWORK_TEST_PLAYWRIGHT is not set")
     page = tmp_path / "doc.html"
-    page.write_text(doc_html(_doc([_diagram(_ADVISORY_POC, id_="b_poc"), _diagram(id_="b_flow")])))
-    done = subprocess.run([node, "-e", _BROWSER_CHECK, str(page), _PUBLISHED_CSP], capture_output=True, text=True, timeout=180,
+    page.write_text(doc_html(_doc(diagrams)))
+    done = subprocess.run([node, "-e", check, str(page), _PUBLISHED_CSP], capture_output=True, text=True, timeout=180,
                           check=True, env={**os.environ, "NODE_PATH": str(Path(module).parent)})
-    for browser, seen in json.loads(done.stdout).items():
+    return json.loads(done.stdout)
+
+
+def test_a_hostile_diagram_runs_nothing_in_the_page(tmp_path):
+    diagrams = [_diagram(_ADVISORY_POC, id_="b_poc"), _diagram(id_="b_flow")]
+    for browser, seen in _in_browsers(tmp_path, _BROWSER_CHECK, diagrams).items():
         assert set(seen["attempts"].values()) == {"blocked"}, (browser, seen["attempts"])
         # Both drew: the payload went through Mermaid, not around it.
         assert seen["drawn"] == [True, True], browser
         assert not seen["forged"], browser
         assert seen["dark"] and seen["backgrounds"] == [True, True], (browser, seen)
+
+
+# Sources drawn in one page, in light and then in dark; the check answers with
+# each picture's SVG and every request that left the page. Where the style sheet
+# has a say too, the SVG is also opened on its own and asked what its parts show,
+# and so is the mind map, for how far each label is from the middle of its shape.
+_PICTURE_CHECK = r"""
+const fs = require('fs');
+const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
+const [page_file, csp] = process.argv.slice(1);
+const SHOWN = {
+  all_sequence: ['rect.actor-top', 'text.actor tspan', 'rect.note', 'text.noteText'],
+  all_gantt: ['rect.task0, rect.crit0', 'text.taskText:not(.activeText0, .doneText0)',
+    'rect.active0, rect.done0', 'text.activeText0, text.doneText0'],
+  all_er: ['.row-rect-odd path, .row-rect-even path', '.attribute-name text'],
+};
+(async () => {
+  const out = {};
+  for (const name of ['chromium', 'firefox']) {
+    const browser = await pw[name].launch();
+    const page = await browser.newPage();
+    const outside = [];
+    await page.route('https://outside.test/**', (r) => { outside.push(r.request().url()); return r.abort(); });
+    await page.route('https://doc.test/**', (r) => r.fulfill({
+      headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp }, body: fs.readFileSync(page_file) }));
+    out[name] = { outside, shown: { light: {}, dark: {} }, offsets: {} };
+    const alone = await browser.newPage();
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.goto('https://doc.test/doc.html');
+      await page.waitForFunction(() => document.querySelectorAll('figure.diagram img').length > 0
+        && !document.querySelector('iframe.diagram-frame'), null, { timeout: 30000 });
+      out[name][scheme] = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll('figure.diagram')].map((f) => {
+        const img = f.querySelector('img');
+        return [f.id.slice(4), img && decodeURIComponent(img.src.slice(img.src.indexOf(',') + 1))];
+      })));
+      for (const [id, parts] of Object.entries(SHOWN)) {
+        await alone.setContent(out[name][scheme][`b_${id}`] || '');
+        out[name].shown[scheme][id] = await alone.evaluate((all) => all.map((part) => (
+          [...new Set([...document.querySelectorAll(part)].map((el) => getComputedStyle(el).fill))].filter((fill) => fill !== 'none').join())), parts);
+      }
+      await alone.setContent(out[name][scheme].b_mindmap || '');
+      out[name].offsets[scheme] = await alone.evaluate(() => {
+        const middle = (part) => { const box = part.getBoundingClientRect(); return box.x + box.width / 2; };
+        return Object.fromEntries([...document.querySelectorAll('.mindmap-node')].map((node) => {
+          const label = node.querySelector('text');
+          return [label.textContent.trim(), Math.abs(middle(label) - middle(node.querySelector('.label-container, .node-bkg')))];
+        }));
+      });
+    }
+    await browser.close();
+  }
+  console.log(JSON.stringify(out));
+})();
+"""
+# One source for each form the skill teaches.
+_NAMED = {
+    "flow": "flowchart LR\n  A[Paid]:::green --> B[Ship]",
+    "subgraph": "flowchart LR\n  subgraph sg[Team]\n    A --> B\n  end\n  class sg green",
+    "er": "erDiagram\n  ORDER:::green ||--o{ ITEM : has",
+    "requirement": "requirementDiagram\n  requirement r1:::green {\n    id: 1\n    text: Fast\n  }",
+    "class": "classDiagram\n  class A:::green\n  A <|-- B",
+    "state": 'stateDiagram-v2\n  state "In review" as A\n  [*] --> A\n  class A green',
+    "block": "block-beta\n  A B\n  class A green",
+}
+_PIE = 'pie showData\n  "Tea" : 40\n  "Coffee" : 35\n  "Water" : 25'
+
+
+def _front_matter(variables: str, body: str) -> str:
+    return f"---\nconfig:\n  themeVariables:\n    {variables}\n---\n{body}"
+
+
+# The skill's forms for every box at once. No diagram has these colours of its own.
+_FILL, _INK = "#0B3D91", "#FFEEDD"
+_NOTE_FILL, _NOTE_INK = "#4A1D6B", "#DDFFEE"
+_DEFAULT = f"\n  classDef default fill:{_FILL},stroke:{_FILL},color:{_INK}"
+_OWN = f"\n  classDef own fill:{_FILL},stroke:{_FILL},color:{_INK}"
+_EVERY_BOX = {
+    "all_flow": "flowchart LR\n  A[Paid] --> B[Ship]" + _DEFAULT,
+    "all_class": "classDiagram\n  class A\n  A <|-- B" + _DEFAULT,
+    # Every other row of an entity takes its fill from `rowOdd`, not from the class.
+    "all_er": _front_matter(f'rowOdd: "{_FILL}"',
+                            "erDiagram\n  ORDER {\n    int id\n    string status\n  }" + _DEFAULT),
+    "all_requirement": "requirementDiagram\n  requirement r1 {\n    id: 1\n    text: Fast\n  }" + _DEFAULT,
+    # A block diagram ignores `classDef default`.
+    "all_block": "block-beta\n  A B" + _OWN + "\n  class A,B own",
+    "all_state": "stateDiagram-v2\n  Draft --> Done" + _OWN + "\n  class Draft,Done own",
+    "all_sequence": _front_matter(
+        f'actorBkg: "{_FILL}"\n    actorBorder: "{_FILL}"\n    actorTextColor: "{_INK}"\n'
+        f'    noteBkgColor: "{_NOTE_FILL}"\n    noteTextColor: "{_NOTE_INK}"',
+        "sequenceDiagram\n  A->>B: Hello\n  Note over A,B: Later"),
+    "all_gantt": _front_matter(
+        "\n    ".join(f'{key}: "{colour}"' for key, colour in {
+            "taskBkgColor": _FILL, "critBkgColor": _FILL, "taskTextColor": _INK,
+            "activeTaskBkgColor": _NOTE_FILL, "doneTaskBkgColor": _NOTE_FILL, "taskTextDarkColor": _NOTE_INK,
+        }.items()),
+        "gantt\n  dateFormat YYYY-MM-DD\n  Plain :a, 2026-01-01, 9d\n  Active :active, b, after a, 9d\n"
+        "  Done :done, c, after b, 9d\n  Crit :crit, d, after c, 9d"),
+}
+_DRAWN = {
+    **_NAMED,
+    **_EVERY_BOX,
+    "pie": _PIE,
+    "pie_own": _front_matter('pie1: "#2F6BFF"\n    pie2: "#FF8A3D"', _PIE),
+    "xychart_own": _front_matter('xyChart:\n      plotColorPalette: "#2F6BFF, #FF8A3D"',
+                                 "xychart-beta\n  x-axis [a, b]\n  bar [3, 5]\n  line [2, 4]"),
+    "mindmap_own": _front_matter('git0: "#2F6BFF"\n    cScale1: "#FF8A3D"', "mindmap\n  root((Plan))\n    A\n    B"),
+    "exact": "flowchart LR\n  A:::red --> B\n  style A fill:#BFE8CC,stroke:#1C6236,color:#0F3A1F",
+    "own_class": "flowchart LR\n  A:::green --> B\n  classDef green fill:#2F6BFF",
+    # Mermaid's filter lets an address through below the top level.
+    "address": _front_matter('xyChart:\n      backgroundColor: "url(https://outside.test/a)"',
+                             "xychart-beta\n  x-axis [a]\n  bar [3]"),
+    # Mermaid would loop up to this number: a frozen tab.
+    "runaway": _front_matter("THEME_COLOR_LIMIT: 1000000", "gitGraph\n  commit"),
+    "mindmap": "mindmap\n  root((Product launch))\n    [Square]\n    (Rounded)\n    {{Hexagon}}\n    Plain",
+    # Mermaid carries this layout engine itself: the frame can load nothing.
+    "elk": "---\nconfig:\n  layout: elk\n---\nflowchart LR\n  A --> B",
+}
+
+
+def _rgb(colour: str) -> str:
+    return f"rgb({', '.join(str(byte) for byte in bytes.fromhex(colour[1:]))})"
+
+
+def test_diagrams_are_drawn_in_light_and_dark(tmp_path):
+    diagrams = [_diagram(source, id_=f"b_{name}") for name, source in _DRAWN.items()]
+    for browser, seen in _in_browsers(tmp_path, _PICTURE_CHECK, diagrams).items():
+        assert seen["outside"] == [], browser
+        for scheme in ("light", "dark"):
+            drawn = {name.removeprefix("b_"): (svg or "").lower() for name, svg in seen[scheme].items()}
+            assert all(drawn.values()), (browser, scheme, [n for n, svg in drawn.items() if not svg])
+            fill, ink = _CONTRACT["tones"][scheme]["green"]
+            for name in _NAMED:
+                assert fill in drawn[name] and ink in drawn[name], (browser, scheme, name)
+            slices = re.findall(r'<path[^>]*?fill="([^"]+)"[^>]*?class="piecircle"', drawn["pie"])
+            assert len(set(slices)) == 3, (browser, scheme, slices)
+            for name in ("pie_own", "xychart_own", "mindmap_own"):
+                assert "#2f6bff" in drawn[name] and "#ff8a3d" in drawn[name], (browser, scheme, name)
+            for name in _EVERY_BOX.keys() - seen["shown"][scheme].keys():
+                # A style sheet can name a colour that no element takes.
+                elements = re.sub(r"(?s)<style.*?</style>", "", drawn[name])
+                missing = [c for c in (_FILL, _INK) if c.lower() not in elements]
+                assert not missing, (browser, scheme, name, missing)
+            four = [_rgb(c) for c in (_FILL, _INK, _NOTE_FILL, _NOTE_INK)]
+            assert seen["shown"][scheme] == {"all_sequence": four, "all_gantt": four, "all_er": four[:2]}, (browser, scheme)
+            assert "#bfe8cc" in drawn["exact"], (browser, scheme)
+            assert "#2f6bff" in drawn["own_class"] and fill not in drawn["own_class"], (browser, scheme)
+            assert len(drawn["runaway"]) < 100_000, (browser, scheme)
+            # The address got into the drawing, so nothing fetching it means something.
+            assert "outside.test" in drawn["address"], (browser, scheme)
+            offsets = seen["offsets"][scheme]
+            assert offsets.keys() == {"Product launch", "Square", "Rounded", "Hexagon", "Plain"}, (browser, scheme)
+            assert all(offset < 2 for offset in offsets.values()), (browser, scheme, offsets)
