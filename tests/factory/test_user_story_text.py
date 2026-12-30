@@ -261,16 +261,81 @@ def test_a_block_that_no_line_of_coworks_closes_is_refused(text):
     assert refused.value.agent_text().startswith(LEFT_OPEN)
 
 
-def test_a_text_that_would_hide_a_heading_outside_it_is_refused():
-    # An HTML block runs to the next blank line, and this page has none between State and the next heading.
-    assert refusal("## State\nOld.\n## Links\n", state="<div>\nDone.").agent_text().startswith(LEFT_OPEN)
+def test_a_text_that_would_change_a_heading_outside_it_is_refused_and_names_it():
+    # An HTML block runs to the next blank line, so one stands between State and what follows it.
+    assert with_update(markdown="## State\nOld.\n## Links\n", state="<div>\nDone.", checks=[]) == (
+        "## State\n<div>\nDone.\n\n## Links\n")
+    # A list takes in an indented heading below it.
+    refused = refusal("## State\n\nOld.\n\n  ## Links\n", state="- Done.")
+    assert refused.agent_text() == (
+        'invalid_argument: The text would change the heading "## Links", which stands outside it on the page. Start and'
+        " end the text with a line of plain text, or put it in the Findings.")
     # At the top of a page, a line of dashes opens front matter, which runs to the page's next such line.
     page = "## State\n\nOld.\n\n---\n\n## Links\n"
     with pytest.raises(StoryUpdateRefused) as refused:
         with_text_before_state(markdown=page, text="---\nThe user adds this.")
-    assert refused.value.agent_text().startswith(LEFT_OPEN)
+    assert refused.value.agent_text().startswith('invalid_argument: The text would change the heading "## State"')
     # A block the page itself leaves open would hold the State section Cowork adds below it.
     assert refusal("# Plan\n\n<pre>\nSix steps.\n", state="Done.").agent_text().startswith(LEFT_OPEN)
+
+
+@pytest.mark.parametrize("level", ["#", "##", "###"])
+def test_a_section_is_found_at_each_level_and_ends_at_the_next_heading_of_its_own_level(level):
+    page = f"{level} Acceptance criteria\n\n- [ ] It retries.\n\n#### Later\n\n- [ ] It logs.\n\n{level} State\n\nOld.\n\n"
+    page += f"#### Then\n\nMore of it.\n\n{level} Links\n\nA link.\n"
+    updated = with_update(markdown=page, state="Done.", checks=[check("It retries."), check("It logs.")])
+    assert updated == page.replace("[ ]", "[x]").replace("Old.\n\n#### Then\n\nMore of it.", "Done.")
+    assert with_text_before_state(markdown=page, text="A line.") == page.replace(f"{level} State", f"A line.\n\n{level} State")
+
+
+def test_smaller_headings_are_part_of_their_section():
+    page = ("## Acceptance criteria\n\n### Must\n\n- [ ] It retries.\n\n### Should\n\n- [ ] It logs.\n\n"
+            "## State\n\n### Now\n\nOld.\n\n### Next\n\nMore of it.\n\n## Links\n")
+    updated = with_update(markdown=page, state="Done.", checks=[check("It logs.")])
+    assert updated == page.replace("[ ] It logs", "[x] It logs").replace("### Now\n\nOld.\n\n### Next\n\nMore of it.", "Done.")
+
+
+def test_a_smaller_state_heading_ends_at_every_larger_one_and_takes_none():
+    page = "## Notes\n\n### State\n\nOld.\n\n## Links\n\nA link.\n"
+    assert with_update(markdown=page, state="Done.\n\n#### Next", checks=[]) == page.replace("Old.", "Done.\n\n#### Next")
+    refused = refusal(page, state="Done.\n\n### Next")
+    assert refused.hint == "State holds a level 1 to 3 heading. Send the section's text without one."
+    assert "level 1 or 2 heading" in refusal(STORY, state="## Next").hint
+    # A section below State stays, though State's own heading is larger.
+    larger = "# State\n\nOld.\n\n## Links\n\nA link.\n"
+    assert with_update(markdown=larger, state="Done.", checks=[]) == larger.replace("Old.", "Done.")
+    # A level 2 heading is the section, whatever a smaller one of that name above it holds.
+    both = "## Design\n\n### State\n\nIt keeps the cursor.\n\n## State\n\nOld.\n"
+    assert with_update(markdown=both, state="Done.", checks=[]) == both.replace("Old.", "Done.")
+
+
+@pytest.mark.parametrize("opened", ["```sh\npytest -q", "~~~\nok", "<!-- later", "<pre>\nok", "Ran:\n\n```"])
+@pytest.mark.parametrize("below", ["## Links\n\nA link.\n", "# Links\n", "My links\n---\n", ">>> The plan\n\nSix steps.\n"])
+def test_a_block_that_the_pages_state_leaves_open_costs_nothing_below_it(opened, below):
+    page = f"# Plan\n\n## State\n\n{opened}\n\n{below}"
+    assert with_update(markdown=page, state="Done.", checks=[]) == f"# Plan\n\n## State\n\nDone.\n\n{below}"
+    typed = users_state_lines([SIGNED, StoryVersion(markdown=page, by_user=True, signed=False)])
+    updated = with_update(markdown=page, state="Done.", checks=[], user_lines=typed)
+    assert updated.endswith(f"\n\n{below}")
+    assert with_update(markdown=updated, state="Shipped.", checks=[]) == f"# Plan\n\n## State\n\nShipped.\n\n{below}"
+
+
+def test_a_small_heading_ends_an_open_block_too():
+    page = "## State\n\n```sh\npytest -q\n\n### Links\n\n## More\n"
+    assert with_update(markdown=page, state="Done.", checks=[]) == "## State\n\nDone.\n\n### Links\n\n## More\n"
+
+
+def test_a_list_nested_deeper_than_the_parser_reads_costs_nothing_below_it():
+    deep = "- " * 30 + "mine"
+    page = f"## State\n\n{deep}\n\n## Links\n"
+    assert with_update(markdown=page, state="Done.", checks=[]) == "## State\n\nDone.\n\n## Links\n"
+    assert kept_user_text(markdown=page, state="Done.", user_lines={deep}) == deep
+    assert refusal(page, state=deep).agent_text().startswith(LEFT_OPEN)
+
+
+def test_a_block_that_the_pages_state_leaves_open_ends_with_the_page_when_no_section_follows():
+    page = "## State\n\n```sh\npytest -q\n\n#!/bin/sh\n"
+    assert with_update(markdown=page, state="Done.", checks=[]) == "## State\n\nDone.\n"
 
 
 def test_a_checkbox_below_a_fence_in_a_list_is_found_and_one_in_the_fence_is_not():
@@ -289,7 +354,7 @@ def test_state_drops_hidden_characters_and_refuses_text_that_holds_nothing_else(
     ("# Plan\r\n\r\nText.\r\n", "# Plan\r\n\r\nText.\r\n\r\n"), ("", ""),
     ("# Plan\n\n```\ncode\n", "# Plan\n\n```\ncode\n```\n\n"), ("# Plan\r\n\r\n```\r\ncode", "# Plan\r\n\r\n```\r\ncode\r\n```\r\n\r\n"),
     ("---\nrun: |\n  ```\n---\n\nText.\n", "---\nrun: |\n  ```\n---\n\nText.\n\n"), ("- ```\n  code\n  ```\n", "- ```\n  code\n  ```\n\n"),
-    ("# Plan\n\n### State\n\nOld.\n", "# Plan\n\n### State\n\nOld.\n\n"),
+    ("# Plan\n\n#### State\n\nOld.\n", "# Plan\n\n#### State\n\nOld.\n\n"),
 ])
 def test_a_plan_with_no_state_section_gets_one_at_its_end(page, joined):
     newline = "\r\n" if "\r\n" in page else "\n"
@@ -300,6 +365,7 @@ def test_a_plan_with_no_state_section_gets_one_at_its_end(page, joined):
 
 @pytest.mark.parametrize(("page", "updated"), [
     ("## State", "## State\n\nDone.\n"), ("## State\n", "## State\n\nDone.\n"), ("## State\nOld.", "## State\nDone."),
+    ("## State\n\nOld.\n## Links\n", "## State\n\nDone.\n\n## Links\n"), ("## State\nOld.\n>>> Plan\n", "## State\nDone.\n\n>>> Plan\n"),
     ("## State\n\n## Links\n", "## State\n\nDone.\n\n## Links\n"), ("## State\n## Links\n", "## State\n\nDone.\n\n## Links\n"),
     ("## **State** ##\n\nOld.\n", "## **State** ##\n\nDone.\n"), ("State\n---\n\nOld.\n", "State\n---\n\nDone.\n"),
     ("---\ntitle: State\n---\n\n## State\n\nOld.\n", "---\ntitle: State\n---\n\n## State\n\nDone.\n"),

@@ -1,6 +1,6 @@
 """What agents change in a work item's User story, as text alone: the body of ``## State``, each checkbox under
 ``## Acceptance criteria``, and the text the coordinator adds before ``## State``. The text the user typed under
-``## State`` stays there.
+``## State`` stays there. A heading of level 1 to 3 starts either section.
 
 Each function takes the page's Markdown and returns it with only that part changed, byte for byte. Who may call, the
 page and its versions belong to ``mcp_tools`` and ``library``."""
@@ -94,10 +94,10 @@ def _page_blocks(lines: list[str]) -> list[Token]:
 
 
 def _headings(*, tokens: list[Token], nested: bool = False) -> Iterator[_Heading]:
-    """Each level 1 and 2 heading, marked with ``#`` or with an underline. One inside a list or a quote starts no
+    """Each level 1 to 3 heading, marked with ``#`` or with an underline. One inside a list or a quote starts no
     section, so only ``nested`` includes it."""
     for token, inline in zip(tokens, tokens[1:]):
-        if token.type == "heading_open" and token.tag in ("h1", "h2") and (nested or token.level == 0):
+        if token.type == "heading_open" and token.tag in ("h1", "h2", "h3") and (nested or token.level == 0):
             assert token.map is not None
             yield _Heading(line=token.map[0], after=token.map[1], level=int(token.tag[1]),
                            label=" ".join(_label(inline.content).split()).casefold().removesuffix(":").rstrip())
@@ -119,21 +119,29 @@ def _shown_lines(*, lines: list[str], tokens: list[Token], start: int = 0) -> It
             yield index, lines[index]
 
 
-def _section(
-    *, lines: list[str], tokens: list[Token], label: str, ends_at_fold: bool = False,
-) -> tuple[_Heading, int] | None:
-    """The first level 2 heading ``label`` and the line its section ends before: the next level 1 or 2 heading, with
-    ``ends_at_fold`` also the next fold, or the page's end. None when the page has no such heading."""
-    headings = list(_headings(tokens=tokens))
-    for number, heading in enumerate(headings, start=1):
-        if (heading.level, heading.label) != (2, label):
-            continue
-        end = headings[number].line if number < len(headings) else len(lines)
-        if ends_at_fold:
-            end = next((index for index, line in _shown_lines(lines=lines, tokens=tokens, start=heading.after)
-                        if index < end and _FOLD.match(line)), end)
-        return heading, end
-    return None
+def _named_headings(*, tokens: list[Token], label: str) -> list[_Heading]:
+    """Each heading that reads ``label``, a level 2 one first, since the plan writes its sections at that level."""
+    return sorted((heading for heading in _headings(tokens=tokens) if heading.label == label),
+                  key=lambda heading: heading.level != 2)
+
+
+def _end(
+    *, lines: list[str], tokens: list[Token], start: int, level: int, at_fold: bool = False,
+) -> int:
+    """The line that the text from ``start`` on ends before: the next heading of ``level`` or a higher one, with
+    ``at_fold`` also the next fold, or the page's end."""
+    end = next((heading.line for heading in _headings(tokens=tokens) if heading.line >= start and heading.level <= level),
+               len(lines))
+    if at_fold:
+        end = next((index for index, line in _shown_lines(lines=lines, tokens=tokens, start=start)
+                    if index < end and _FOLD.match(line)), end)
+    return end
+
+
+def _ends_state(heading: _Heading) -> int:
+    """The smallest heading that ends the State section of ``heading``: one of its own level, or a level 2 one, so the
+    page's other sections stay out of a State section with a level 1 heading."""
+    return max(heading.level, 2)
 
 
 def _newline(markdown: str) -> str:
@@ -148,48 +156,53 @@ def _hides_what_follows() -> StoryUpdateRefused:
 
 
 def _open_block(text: str) -> Token | None:
-    """The block that would take in a heading below ``text``, or None when the heading would show. A block inside a
-    list item or a quote ends with it, so it is never one."""
-    last = _BLOCKS.parse("\n".join([*page_lines(text), "", "# Below"]))[-1]
-    return None if last.type == "heading_close" else last
+    """The block that would take in a heading below ``text``, or None when the heading would show: a code fence, an
+    HTML block, or a list nested deeper than the parser reads. A block inside a list item or a quote ends with it, so
+    it is never one."""
+    lines = [*page_lines(text), "", "# Below"]
+    last = [token for token in _BLOCKS.parse("\n".join(lines)) if token.level == 0 and token.map is not None][-1]
+    return None if last.type == "heading_open" else last
 
 
 def _with_blocks_closed(text: str, *, newline: str = "\n", every: bool = False) -> str:
     """``text`` with the code fence or the comment it leaves open closed by a line of its own: the fence's marker or
-    ``-->``. Text that leaves any other block open, such as ``<pre>``, is refused, or closed too with ``every``."""
+    ``-->``. Text that leaves any other block open, such as ``<pre>``, is refused. With ``every``, each HTML block is
+    closed, and nothing is refused."""
     block = _open_block(text)
     if block is None:
         return text
     if block.type == "fence":
         end = block.markup
-    elif every or _is_comment(block):
+    elif block.type == "html_block" and (every or _is_comment(block)):
         end = next(opened.expand(end) for opens, end in _HTML_ENDS if (opened := opens.match(block.content.lstrip())))
+    elif every:
+        return text
     else:
         raise _hides_what_follows()
     return text + ("" if text.endswith(("\n", "\r")) else newline) + end
 
 
-def _require_sections_kept(
-    *, lines: list[str], tokens: list[Token], changed: str, start: int, end: int,
-) -> None:
+def _require_sections_kept(*, lines: list[str], changed: str, start: int, end: int) -> None:
     """Refuse ``changed``, a page of ``lines`` with other text in place of those from ``start`` up to ``end``, unless
-    each level 1 and 2 heading outside them is still one. The text around them is the page's own, so each heading then
-    has the same text under it too."""
+    each heading outside them reads as it does with no text there. The text around them is the page's own, so each
+    heading then has the same text under it too."""
     after = page_lines(changed)
     moved = len(after) - len(lines)
-    kept = [
-        heading if heading.line < start else heading._replace(line=heading.line + moved, after=heading.after + moved)
-        for heading in _headings(tokens=tokens) if not start <= heading.line < end
-    ]
-    if kept != [heading for heading in _headings(tokens=_page_blocks(after))
-                if not start <= heading.line < end + moved]:
-        raise _hides_what_follows()
+    around = _headings(tokens=_page_blocks([*lines[:start], *[""] * (end - start), *lines[end:]]))
+    kept = {heading if heading.line < start else heading._replace(line=heading.line + moved, after=heading.after + moved)
+            for heading in around}
+    found = {heading for heading in _headings(tokens=_page_blocks(after)) if not start <= heading.line < end + moved}
+    if kept != found:
+        raise StoryUpdateRefused("invalid_argument", hint=(
+            f'The text would change the heading "{after[min(kept ^ found).line].strip()}", which stands outside it on'
+            " the page. Start and end the text with a line of plain text, or put it in the Findings."
+        ))
 
 
-def _state_text(*, state: str) -> str:
+def _state_text(*, state: str, level: int = 2) -> str:
     """``state`` as the section holds it: no hidden characters, no blank lines around it, and a code fence or a
-    comment it leaves open closed (``_with_blocks_closed``). A heading or a fold in it would end the section, so it is
-    refused."""
+    comment it leaves open closed (``_with_blocks_closed``). A heading of ``level`` or a higher one, or a fold, would
+    end the section, so it is refused."""
     text = _with_blocks_closed(_LEADING_BLANK_LINES.sub("", strip_hidden_characters(text=state).rstrip()))
     if not text:
         raise StoryUpdateRefused("invalid_argument", hint=(
@@ -197,9 +210,9 @@ def _state_text(*, state: str) -> str:
         ))
     lines = text.split("\n")
     tokens = _BLOCKS.parse(text)
-    if next(_headings(tokens=tokens, nested=True), None) is not None:
+    if any(heading.level <= level for heading in _headings(tokens=tokens, nested=True)):
         raise StoryUpdateRefused("invalid_argument", hint=(
-            "State holds a level 1 or 2 heading. Send the section's text without one."
+            f"State holds a level 1 {'or' if level == 2 else 'to'} {level} heading. Send the section's text without one."
         ))
     if any(_FOLD.match(line) for _, line in _shown_lines(lines=lines, tokens=tokens)):
         raise StoryUpdateRefused("invalid_argument", hint=(
@@ -209,7 +222,20 @@ def _state_text(*, state: str) -> str:
 
 
 def _state_section(*, lines: list[str], tokens: list[Token]) -> tuple[_Heading, int] | None:
-    return _section(lines=lines, tokens=tokens, label=_STATE, ends_at_fold=True)
+    """The page's State heading and the line its section ends before, or None when the page has none. A code block or
+    an HTML block that the section leaves open reaches past the sections below it, so inside one the section ends at the
+    first line that would read as a heading or a fold with no block open."""
+    heading = next(iter(_named_headings(tokens=tokens, label=_STATE)), None)
+    if heading is None:
+        return None
+    end = _end(lines=lines, tokens=tokens, start=heading.after, level=_ends_state(heading), at_fold=True)
+    block = _open_block("\n".join(lines[heading.after:end]))
+    if block is not None:
+        assert block.map is not None
+        inside = heading.after + block.map[0] + 1
+        below = lines[inside:end]
+        end = inside + _end(lines=below, tokens=_BLOCKS.parse("\n".join(below)), start=0, level=3, at_fold=True)
+    return heading, end
 
 
 def _state_lines(markdown: str) -> set[str]:
@@ -275,7 +301,7 @@ def kept_user_text(*, markdown: str, state: str | None, user_lines: Collection[s
     heading, end = found
     wanted = set(user_lines)
     if state is not None:
-        wanted -= {line.strip() for line in _state_text(state=state).split("\n")}
+        wanted -= {line.strip() for line in _state_text(state=state, level=_ends_state(heading)).split("\n")}
     kept: list[str] = []
     last = 0
     for part in _parts(tokens=tokens, start=heading.after, end=end):
@@ -295,18 +321,18 @@ def kept_user_text(*, markdown: str, state: str | None, user_lines: Collection[s
 
 def _with_state(*, markdown: str, state: str, user_lines: Collection[str]) -> str:
     newline = _newline(markdown)
-    kept = kept_user_text(markdown=markdown, state=state, user_lines=user_lines)
-    text = "\n\n".join([_state_text(state=state), *([kept] if kept else [])]).replace("\n", newline)
     parts = _LINE_BREAK.split(markdown)
     lines = parts[::2]
-    tokens = _page_blocks(lines)
-    found = _state_section(lines=lines, tokens=tokens)
+    found = _state_section(lines=lines, tokens=_page_blocks(lines))
     if found is None:
+        text = _state_text(state=state).replace("\n", newline)
         start = 2 * front_matter_end(lines=lines)
         body = "".join(parts[:start]) + _with_blocks_closed("".join(parts[start:]), newline=newline)
         gap = _line_ends_before_an_append(head=body).replace("\n", newline) if body else ""
         return f"{body}{gap}{STATE_HEADING}{newline * 2}{text}{newline}"
     heading, end = found
+    kept = kept_user_text(markdown=markdown, state=state, user_lines=user_lines)
+    text = _state_text(state=state, level=_ends_state(heading)) + (f"\n\n{kept}" if kept else "")
     # The captured line breaks occupy the odd indexes, so a line starts at twice its index.
     before, after = "".join(parts[:2 * heading.after]), "".join(parts[2 * end:])
     section = "".join(parts[2 * heading.after:2 * end])
@@ -315,9 +341,11 @@ def _with_state(*, markdown: str, state: str, user_lines: Collection[str]) -> st
         above, below = blanks.group() if blanks else "", section[len(section.rstrip()):]
     else:
         above = newline if before.endswith(("\r", "\n")) else newline * 2
-        below = newline * 2 if after else newline
-    updated = before + above + text + below + after
-    _require_sections_kept(lines=lines, tokens=tokens, changed=updated, start=heading.after, end=end)
+        below = "" if after else newline
+    if after and len(_LINE_BREAK.findall(below)) < 2:
+        below = newline * 2
+    updated = before + above + text.replace("\n", newline) + below + after
+    _require_sections_kept(lines=lines, changed=updated, start=heading.after, end=end)
     return updated
 
 
@@ -329,10 +357,10 @@ def _plain(text: str) -> str:
 def _criteria(*, lines: list[str]) -> list[_Criterion]:
     """Each checkbox of the ``## Acceptance criteria`` section, with its text over all its lines."""
     tokens = _page_blocks(lines)
-    found = _section(lines=lines, tokens=tokens, label=_CRITERIA)
-    if found is None:
+    heading = next(iter(_named_headings(tokens=tokens, label=_CRITERIA)), None)
+    if heading is None:
         return []
-    heading, end = found
+    end = _end(lines=lines, tokens=tokens, start=heading.after, level=heading.level)
     criteria: list[_Criterion] = []
     previous = -2
     open_item = False
@@ -418,15 +446,14 @@ def with_text_before_state(*, markdown: str, text: str) -> str:
     added = _with_blocks_closed(_LEADING_BLANK_LINES.sub("", text))
     parts = _LINE_BREAK.split(markdown)
     lines = parts[::2]
-    tokens = _page_blocks(lines)
-    found = _section(lines=lines, tokens=tokens, label=_STATE)
-    end = len(lines) if found is None else found[0].line
+    state = next(iter(_named_headings(tokens=_page_blocks(lines), label=_STATE)), None)
+    end = len(lines) if state is None else state.line
     before, after = "".join(parts[:2 * end]), "".join(parts[2 * end:])
     if before:
         added = before + _line_ends_before_an_append(head=before) + added
     if after:
         added += _line_ends_before_an_append(head=added) + after
     # Text added below a line end starts on the page's last line, which is empty.
-    start = end - 1 if found is None and not lines[-1] else end
-    _require_sections_kept(lines=lines, tokens=tokens, changed=added, start=start, end=end)
+    start = end - 1 if state is None and not lines[-1] else end
+    _require_sections_kept(lines=lines, changed=added, start=start, end=end)
     return added

@@ -374,9 +374,9 @@ STATE_MAX_CHARS = 2_000
 
 class UserStoryUpdateInput(ToolInput):
     state: str | None = Field(default=None, description=(
-        "Your whole text of the State section, in Markdown without a level 1 or 2 heading: in a few lines, where the"
-        f" work stands, its PRs and what is still open. At most {STATE_MAX_CHARS:,} characters. Leave it out to keep"
-        " the section as it is."
+        "Your whole text of the State section, in Markdown without its heading or a level 1 or 2 heading: in a few"
+        f" lines, where the work stands, its PRs and what is still open. At most {STATE_MAX_CHARS:,} characters. Leave"
+        " it out to keep the section as it is."
     ))
     checks: list[AcceptanceCheck] = Field(default=[], max_length=200, description=(
         "The acceptance criteria whose checkboxes you tick or clear."
