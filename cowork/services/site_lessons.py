@@ -273,9 +273,8 @@ def _read_call(call: dict, steps: TurnSteps) -> None:
     inputs = call.get("inputs")
     if isinstance(inputs, dict):
         steps.typed.extend(str(v) for v in inputs.values() if v is not None)
-    for url in dict.fromkeys((call.get("url"), step.get("url"))):
-        if isinstance(url, str) and url.strip():
-            steps.opened.append(url.strip())
+    urls = [url.strip() for url in (call.get("url"), step.get("url")) if isinstance(url, str) and url.strip()]
+    steps.opened.extend(dict.fromkeys(urls))
 
 
 def _result_text(content: object) -> str:

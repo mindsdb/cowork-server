@@ -5501,10 +5501,10 @@ async def _inline_efs(fn, *, scope, **kwargs):
 
 
 async def _site_lessons_turn(
-    monkeypatch, *, block, terminal=("turn_completed", {}), schedule_id=None, learn_from_sites=True,
+    monkeypatch, *, block, terminal=("turn_completed", {}), schedule_id=None, learn_from_sites=True, saved=None,
 ):
     """Run a remote turn whose pod sends lessons back; return what was asked and stored."""
-    saved = {}
+    saved = {} if saved is None else saved
     handler = _remote_handler(monkeypatch, saved)
     handler._remote_memory = lambda session, conv_id: None
     handler.schedule_id = schedule_id
@@ -5557,6 +5557,18 @@ async def test_lessons_are_not_stored_with_the_setting_off_or_on_a_comparison_si
 async def test_the_setting_off_sends_no_field_and_makes_no_folder(monkeypatch):
     requested, stored = await _site_lessons_turn(monkeypatch, block={"write": True}, learn_from_sites=False)
     assert requested is None and stored == []
+
+
+@pytest.mark.asyncio
+async def test_a_lessons_check_that_raises_never_fails_the_turn(monkeypatch):
+    def broken(rows):
+        raise ImportError("cannot import name '_NOTE_PREFIXES'")
+
+    monkeypatch.setattr(responses_mod, "turn_steps", broken)
+    saved = {}
+    _, stored = await _site_lessons_turn(monkeypatch, block={"write": True}, saved=saved)
+    assert stored == []
+    assert saved.get("assistant") == "Done."
 
 
 @pytest.mark.asyncio

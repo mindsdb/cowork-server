@@ -207,7 +207,6 @@ from cowork.services.mindshub_teams import ZdrState
 from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.site_lessons import (
     store_turn_site_lessons,
-    TurnSteps,
     turn_site_lessons_block,
     turn_steps,
     turn_user_texts,
@@ -4970,9 +4969,8 @@ class ResponsesHandler:
 
             if completed_cleanly and site_lessons is not None and site_lessons["write"] and sent_lessons is not None:
                 await save_turn_site_lessons(
-                    conv_id=conv_id, entries=sent_lessons,
-                    user_texts=turn_user_texts(seed.history, pod_input), steps=turn_steps(pod_rows),
-                    scope=scope, request_id=corr,
+                    conv_id=conv_id, entries=sent_lessons, history=seed.history, input_text=pod_input,
+                    pod_rows=pod_rows, scope=scope, request_id=corr,
                 )
             # The reply stream ended without a raise. Every other exit records
             # the artifacts in end_turn, with no publish and no cards, matching
@@ -6123,14 +6121,18 @@ async def save_turn_site_lessons(
     *,
     conv_id: UUID,
     entries: object,
-    user_texts: list[str],
-    steps: TurnSteps,
+    history: list,
+    input_text: str,
+    pod_rows: object,
     scope: TenantScope,
     request_id: str | None,
 ) -> None:
     """Check and store what a completed remote turn's pod sent back as site
-    lessons, in a unit on the file store's threads. Never fails the turn."""
+    lessons, in a unit on the file store's threads. Never fails the turn:
+    the pod's rows and anton's names it reads them with fail here too."""
     try:
+        user_texts = turn_user_texts(history, input_text)
+        steps = turn_steps(pod_rows)
         stored = await run_efs_unit(
             partial(store_turn_site_lessons, conv_id=conv_id, entries=entries, user_texts=user_texts, steps=steps),
             scope=scope,

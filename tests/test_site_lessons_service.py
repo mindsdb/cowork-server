@@ -238,6 +238,10 @@ def test_turn_steps_come_from_the_browser_calls_and_their_pages():
     assert steps.opened == ["https://fly.example/?from=BER"]
     assert steps.visited == ["https://fly.example/BER-PAR/2027-03-12", "https://fly.example/seat"]
     assert service.turn_steps(None) == service.TurnSteps()
+    odd = [{"role": "assistant", "content": [
+        {"type": "tool_use", "id": "x", "name": "browser", "input": {"action": "open", "url": ["a"], "step": {"url": {"b": 1}}}},
+    ]}]
+    assert service.turn_steps(odd).opened == []
 
 
 def test_a_new_line_with_a_code_from_a_page_address_is_dropped(tmp_path):
