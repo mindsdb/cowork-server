@@ -466,7 +466,12 @@ def _copy_file(
 ) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW
     with os.fdopen(dir_open(src, child, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK), "rb") as reader:
-        _check_entry(child, info, os.fstat(reader.fileno()))
+        # On Windows a path and its open handle can report different timestamps.
+        # Match their identity, then compare each snapshot with its own API.
+        opened = os.fstat(reader.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened) or info.st_size != opened.st_size:
+            raise FolderMoveRefused(f"{child!r} changed before the copy")
+        _check_entry(child, info, dir_lstat(src, child))
         with os.fdopen(dir_open(dst, child, flags, stat.S_IMODE(info.st_mode)), "wb") as writer:
             try:
                 shutil.copyfileobj(reader, writer)
@@ -476,6 +481,7 @@ def _copy_file(
             finally:
                 # Record a partial file too, so rollback can safely remove it.
                 copied[child] = _Entry(os.fstat(writer.fileno()))
+        _check_entry(child, opened, os.fstat(reader.fileno()))
     # Windows updates the modification time when the last writer closes.
     closed = dir_lstat(dst, child)
     if not os.path.samestat(copied[child].info, closed) or closed.st_size != info.st_size:
