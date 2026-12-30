@@ -218,13 +218,15 @@ def test_typed_values_come_from_the_browser_calls_in_the_history_rows():
             {"type": "text", "text": "Typing"},
             {"type": "tool_use", "name": "browser", "input": {"action": "act", "step": {"action": "type", "text": "Ann Lee"}}},
             {"type": "tool_use", "name": "browser", "input": {"action": "act", "step": {"action": "select", "value": ["2", "3"]}}},
-            {"type": "tool_use", "name": "browser", "input": {"action": "run", "inputs": {"city": "Porto"}}},
+            {"type": "tool_use", "name": "browser", "input": {"action": "run", "inputs": {"city": "Porto", "n": 4}}},
+            {"type": "tool_use", "name": "browser", "input": {"action": "type", "element": 3, "text": "Bob Ray"}},
+            {"type": "tool_use", "name": "browser", "input": {"action": "type", "step": {"element": 3, "text": "Cy Doe"}}},
             {"type": "tool_use", "name": "scratchpad", "input": {"step": {"action": "type", "text": "not a browser"}}},
         ]},
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
         "not a row",
     ]
-    assert [v for v in service.typed_values(rows) if v] == ["Ann Lee", "2, 3", "Porto"]
+    assert [v for v in service.typed_values(rows) if v] == ["Ann Lee", "2, 3", "Porto", "4", "Bob Ray", "Cy Doe"]
     assert service.typed_values(None) == []
 
 
@@ -247,3 +249,8 @@ def test_a_compacted_summary_counts_only_its_goal_as_the_users_words(tmp_path):
     assert apply_turn_site_lessons(tmp_path, [entry], texts) == 1
     stored = parse(site, (tmp_path / f"{site}.md").read_text(encoding="utf-8"))
     assert [p.text for p in stored.pitfalls] == [pitfall]
+
+
+def test_no_file_is_made_for_a_site_with_nothing_kept(tmp_path):
+    assert _apply(tmp_path, _file(pitfalls=["Sign in as ann@example.com first"])) == 0
+    assert list(tmp_path.glob("*.md")) == []

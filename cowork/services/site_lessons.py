@@ -174,7 +174,8 @@ def apply_turn_site_lessons(
             _dropped("entry", "conflict")
             continue
         text = _checked_text(site, entry["text"], current, values, words)
-        if text == current:
+        # As the desktop writer does: no file for a site with nothing kept.
+        if text == current or (current is None and text == render(SiteLessons(site=site))):
             continue
         folder.mkdir(parents=True, exist_ok=True)
         if storage.save(site, text, expected=current):
@@ -210,7 +211,8 @@ def turn_user_texts(history: list, input_text: str) -> list[str]:
 
 def typed_values(rows: object) -> list[str]:
     """What the turn's browser calls typed, picked or gave a run, from the
-    tool_use blocks of the pod's ``turn_history`` rows."""
+    tool_use blocks of the pod's ``turn_history`` rows. Steps a run took
+    itself are not in the rows: only its inputs are."""
     values: list[str] = []
     for row in rows if isinstance(rows, list) else []:
         content = row.get("content") if isinstance(row, dict) and row.get("role") == "assistant" else None
@@ -220,13 +222,21 @@ def typed_values(rows: object) -> list[str]:
             call = block.get("input")
             if not isinstance(call, dict):
                 continue
-            step = call.get("step")
-            if isinstance(step, dict):
-                values.append(_step_value(step))
+            values.append(_step_value(_call_step(call)))
             inputs = call.get("inputs")
             if isinstance(inputs, dict):
-                values += [v for v in inputs.values() if isinstance(v, str)]
+                values += [str(v) for v in inputs.values() if v is not None]
     return values
+
+
+def _call_step(call: dict) -> dict:
+    """The step a browser call takes: ``act`` with its ``step``, or a step
+    action with its fields at the top level or in ``step``, as anton reads it."""
+    nested = call.get("step") if isinstance(call.get("step"), dict) else {}
+    if call.get("action") == "act":
+        return nested
+    fields = {key: value for key, value in call.items() if key not in ("action", "step")}
+    return {**fields, **nested, "action": call.get("action")}
 
 
 def _step_value(step: dict) -> str:
