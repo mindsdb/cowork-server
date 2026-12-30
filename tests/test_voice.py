@@ -784,7 +784,7 @@ def test_a_frame_outside_the_protocol_closes_the_relay(relay, frame, code):
         assert ws.receive_json()["code"] == code
         with pytest.raises(WebSocketDisconnect) as closed:
             ws.receive_text()
-    assert closed.value.code == 1008
+    assert closed.value.code == 4400
     assert relay.upstream.sent == []
 
 
@@ -815,7 +815,11 @@ def test_an_idle_relay_closes(relay, monkeypatch):
     client = _relay_client()
     ticket = _relay_ticket(client).json()["ticket"]
     with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
-        assert ws.receive_json()["code"] == "relay_idle"
+        assert ws.receive_json()["code"] == "idle_timeout"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_text()
+    # The one close the app should answer by quietly reconnecting.
+    assert closed.value.code == 1000
 
 
 @pytest.mark.parametrize("why", ["zdr", "no_model", "no_websocket"])
@@ -848,8 +852,9 @@ def test_inference_refusing_the_handshake_closes_with_its_code(relay, status):
     relay.fail = status
     client = _relay_client()
     ticket = _relay_ticket(client).json()["ticket"]
-    with pytest.raises(WebSocketDisconnect) as closed:
-        with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+        assert ws.receive_json()["code"] == f"upstream_{status}"
+        with pytest.raises(WebSocketDisconnect) as closed:
             ws.receive_text()
     assert closed.value.code == 4000 + status
 
@@ -880,3 +885,42 @@ async def test_without_the_websocket_a_call_never_goes_text_only_and_status_offe
     status = (await _call("GET", "/status")).json()
     assert status["available"] is True and status["elevenlabsVoices"] == []
     assert elevenlabs.asked_list == 0
+
+
+def _close_of(client, ticket, *frames):
+    """The error frame (or None) and close code the app gets."""
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+        for frame in frames:
+            ws.send_text(json.dumps(frame))
+        error = None
+        while True:
+            try:
+                message = ws.receive_json()
+            except WebSocketDisconnect as closed:
+                return error, closed.code
+            if message.get("type") == "error":
+                error = message["code"]
+
+
+def test_no_real_failure_closes_with_a_bare_1000(relay, monkeypatch):
+    """The app reads a clean 1000 as idle and reconnects quietly, so each
+    failure must say itself: an error frame and a 4xxx or 1011 close."""
+    from cowork.services import voice_relay
+
+    client = _relay_client()
+    seen = {}
+    relay.fail = True
+    seen["unreachable"] = _close_of(client, _relay_ticket(client).json()["ticket"])
+    relay.fail = 402
+    seen["refused"] = _close_of(client, _relay_ticket(client).json()["ticket"])
+    relay.fail = False
+    seen["bad_frame"] = _close_of(client, _relay_ticket(client).json()["ticket"], {"type": "nope"})
+    monkeypatch.setattr(voice_relay, "MAX_RELAY_S", 0.0)
+    seen["too_long"] = _close_of(client, _relay_ticket(client).json()["ticket"])
+    for why, (error, code) in seen.items():
+        assert code != 1000 and (code >= 4000 or code == 1011), (why, code)
+        assert error is not None, why
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect("/api/v1/voice/relay?ticket=spent.key", headers=RELAY_ORIGIN) as ws:
+            ws.receive_text()
+    assert closed.value.code == 4403

@@ -23,7 +23,12 @@ text frame with a ``type``:
   ``error {code, message}``.
 
 Inference closes with 4000 + an HTTP status (4401, 4402, 4403, 4429, …), at
-connect or later; that code and reason reach the app unchanged. Inference
+connect or later; that code and reason reach the app unchanged. The app reads
+a bare 1000 as idle and reconnects quietly, so this side never closes a real
+failure that way: a refused frame is 4400, the whole-relay limit 4408, an
+unreachable or dropped inference 1011, each after an ``error`` frame; a
+refused ticket is 4403 (1011 if the ticket store can't answer). Only idleness
+(``error {code: "idle_timeout"}``) and inference's own clean close are 1000. Inference
 enforces its own idle (60 s) and length (1 h) limits; this side's are a little
 longer, so inference's close is the one the app normally sees.
 
@@ -202,6 +207,7 @@ async def pipe(websocket, claims: RelayClaims, credential: str, *, connect=None)
         status = _refused_status(exc)
         if status is not None:
             # Inference refused the handshake (401, 402, 403, 429…): its code, as it would close.
+            await websocket.send_text(error_frame(f"upstream_{status}", UNAVAILABLE))
             await websocket.close(code=4000 + status, reason=f"upstream_{status}")
             return
         await websocket.send_text(error_frame("relay_unavailable", UNAVAILABLE))
@@ -271,12 +277,18 @@ async def pipe(websocket, claims: RelayClaims, credential: str, *, connect=None)
             except Exception:
                 pass
     try:
+        # The app reads a bare 1000 as idle and reconnects quietly, so every
+        # real failure closes with 4000 + an HTTP status or 1011, after an error frame.
         if refusal := outcome.get("refused"):
             await websocket.send_text(error_frame(refusal, "The relay refused a frame."))
-            await websocket.close(code=1008)
+            await websocket.close(code=4400, reason=refusal)
+        elif outcome.get("limit") == "idle":
+            # Truly idle: the one close the app should answer by reconnecting.
+            await websocket.send_text(error_frame("idle_timeout", "The voice relay was idle."))
+            await websocket.close(code=1000, reason="idle_timeout")
         elif limit := outcome.get("limit"):
-            await websocket.send_text(error_frame(f"relay_{limit}", "The voice relay closed."))
-            await websocket.close(code=1000)
+            await websocket.send_text(error_frame(f"relay_{limit}", "The voice relay reached its time limit."))
+            await websocket.close(code=4408, reason=f"relay_{limit}")
         elif upstream_code := outcome.get("upstream_code"):
             # Inference's own close (4000 + an HTTP status): forwarded as it came.
             await websocket.close(code=upstream_code[0], reason=upstream_code[1])
