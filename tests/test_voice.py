@@ -587,8 +587,7 @@ async def test_status_lists_only_gpt_live_voices_otherwise(inference, elevenlabs
         assert elevenlabs.asked_list == 0
 
 
-async def test_an_elevenlabs_call_asks_for_text_only_and_says_where_to_speak(inference, elevenlabs):
-    _text_only_answer(inference)
+async def test_an_elevenlabs_call_asks_for_text_only_and_says_where_to_relay(inference, elevenlabs):
     started = await _call("POST", "/session", json={"sdp": "offer", "voice": "cedar", "elevenlabsVoice": SPEAKER})
 
     assert started.status_code == 200, started.text
@@ -596,13 +595,20 @@ async def test_an_elevenlabs_call_asks_for_text_only_and_says_where_to_speak(inf
     assert session["output_modalities"] == ["text"]
     # GPT-Live's voice stays, for an inference that drops the field.
     assert session["audio"] == {"output": {"voice": "cedar"}}
+    # Today's inference drops the field, so GPT-Live still speaks: the app mutes it.
     assert started.json()["relay"] == {
-        "url": "wss://api-pr-cowork-1.dev.mindshub.ai/v1/audio/speech/stream",
-        "voice": SPEAKER, "voiceName": "Ava", "model": LIVE,
+        "url": "/api/v1/voice/relay", "ticketUrl": "/api/v1/voice/relay/tickets",
+        "voice": SPEAKER, "voiceName": "Ava", "model": LIVE, "textOnly": False,
     }
+    _text_only_answer(inference)
+    again = await _call("POST", "/session", json={"sdp": "offer", "elevenlabsVoice": SPEAKER})
+    assert again.json()["relay"]["textOnly"] is True
 
 
-async def test_an_inference_that_drops_text_only_gets_a_gpt_live_call_with_no_relay(inference, elevenlabs):
+async def test_no_relay_where_this_server_serves_no_websocket(inference, elevenlabs, monkeypatch):
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    monkeypatch.setattr(endpoint, "websocket_available", lambda: False)
     started = await _call("POST", "/session", json={"sdp": "offer", "elevenlabsVoice": SPEAKER})
     assert started.status_code == 200 and "relay" not in started.json()
 
@@ -632,6 +638,196 @@ async def test_a_malformed_elevenlabs_voice_is_refused(inference, elevenlabs, ba
     assert response.status_code == 422 and inference.seen == []
 
 
-def test_the_relay_url_follows_the_inference_scheme(monkeypatch):
-    monkeypatch.setattr(voice, "minds_chat_base_url", lambda origin: "http://localhost:8000/v1")
-    assert voice.speech_stream_url() == "ws://localhost:8000/v1/audio/speech/stream"
+# ── The speech relay (ENG-6109): this server pipes the app to inference ────
+
+
+@pytest.fixture
+def relay(monkeypatch, elevenlabs):
+    """The relay's store fresh, inference's base and credential, and a stand-in upstream socket."""
+    from types import SimpleNamespace
+
+    from cowork.api.v1.endpoints import videos
+    from cowork.services import voice_relay
+
+    voice_relay.reset_store_for_tests()
+    monkeypatch.setattr(videos, "_upstream", lambda request: ("https://hub.example/v1", "mdb_person"))
+    state = SimpleNamespace(connected=[], upstream=None, fail=False)
+
+    class Upstream:
+        def __init__(self):
+            self.sent = []
+            self.replies: asyncio.Queue = asyncio.Queue()
+            self.closed = False
+
+        async def send(self, text):
+            self.sent.append(text)
+            frame = json.loads(text)
+            if frame["type"] == "text":
+                await self.replies.put(json.dumps({"type": "audio", "utterance": frame["utterance"], "audio": "AAAA"}))
+            if frame["type"] == "flush":
+                await self.replies.put(json.dumps({"type": "done", "utterance": frame["utterance"]}))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            reply = await self.replies.get()
+            if reply is None:
+                raise ConnectionError("upstream dropped")
+            return reply
+
+        async def close(self):
+            self.closed = True
+
+    async def connect(url, credential):
+        state.connected.append((url, credential))
+        if state.fail:
+            raise OSError("no route")
+        state.upstream = Upstream()
+        return state.upstream
+
+    real_pipe = voice_relay.pipe
+    monkeypatch.setattr(voice_relay, "pipe", lambda ws, claims, cred: real_pipe(ws, claims, cred, connect=connect))
+    yield state
+    voice_relay.reset_store_for_tests()
+
+
+import asyncio  # noqa: E402
+
+from fastapi.testclient import TestClient  # noqa: E402
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
+
+RELAY_ORIGIN = {"origin": "http://testserver"}
+
+
+def _relay_client() -> TestClient:
+    return TestClient(create_app(), headers={"X-MindsHub-Authorization": BEARER})
+
+
+def _relay_ticket(client: TestClient, voice_id: str = SPEAKER):
+    return client.post("/api/v1/voice/relay/tickets", json={"voice": voice_id})
+
+
+def test_a_relay_speaks_as_the_person_and_pipes_both_ways(relay):
+    client = _relay_client()
+    minted = _relay_ticket(client)
+    assert minted.status_code == 200, minted.text
+    assert minted.headers["cache-control"] == "no-store" and minted.json()["expires_in"] == 60
+    ticket = minted.json()["ticket"]
+
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+        ws.send_text(json.dumps({"type": "start", "voice": SPEAKER, "model": LIVE, "output_format": "pcm_24000"}))
+        ws.send_text(json.dumps({"type": "text", "utterance": "u1", "text": "Hello there"}))
+        assert ws.receive_json() == {"type": "audio", "utterance": "u1", "audio": "AAAA"}
+        ws.send_text(json.dumps({"type": "flush", "utterance": "u1"}))
+        assert ws.receive_json() == {"type": "done", "utterance": "u1"}
+
+    # The person's own credential, server-side, on inference's speech stream.
+    assert relay.connected == [("wss://hub.example/v1/audio/speech/stream", "mdb_person")]
+    assert [json.loads(f)["type"] for f in relay.upstream.sent] == ["start", "text", "flush"]
+    assert relay.upstream.closed
+    # The credential never reaches the browser.
+    assert "mdb_person" not in minted.text
+
+
+def test_a_ticket_opens_one_relay_only(relay):
+    client = _relay_client()
+    ticket = _relay_ticket(client).json()["ticket"]
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN):
+        pass
+    for bad in (ticket, "", "nope", ticket.rsplit(".", 1)[0] + ".AAAA"):
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(f"/api/v1/voice/relay?ticket={bad}", headers=RELAY_ORIGIN) as ws:
+                ws.receive_text()
+        assert closed.value.code == 4403
+
+
+def test_a_tampered_seal_key_opens_nothing(relay):
+    client = _relay_client()
+    stored, key = _relay_ticket(client).json()["ticket"].rsplit(".", 1)
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect(f"/api/v1/voice/relay?ticket={stored}.{key[::-1]}", headers=RELAY_ORIGIN) as ws:
+            ws.receive_text()
+    assert closed.value.code == 4403 and relay.connected == []
+
+
+def test_a_foreign_origin_is_refused(relay):
+    client = _relay_client()
+    ticket = _relay_ticket(client).json()["ticket"]
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers={"origin": "https://evil.example"}) as ws:
+            ws.receive_text()
+    assert closed.value.code == 4403 and relay.connected == []
+
+
+@pytest.mark.parametrize(("frame", "code"), [
+    ({"type": "start", "voice": "otherVoice", "model": LIVE}, "voice_not_allowed"),
+    ({"type": "start", "voice": SPEAKER, "model": "pricier-model"}, "model_not_allowed"),
+    ({"type": "speak_anything"}, "bad_frame"),
+    ({"type": "text", "utterance": "u", "text": "x" * 20_000}, "frame_too_large"),
+])
+def test_a_frame_outside_the_protocol_closes_the_relay(relay, frame, code):
+    client = _relay_client()
+    ticket = _relay_ticket(client).json()["ticket"]
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+        ws.send_text(json.dumps(frame))
+        assert ws.receive_json()["code"] == code
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_text()
+    assert closed.value.code == 1008
+    assert relay.upstream.sent == []
+
+
+def test_an_unreachable_inference_is_a_clean_error(relay):
+    relay.fail = True
+    client = _relay_client()
+    ticket = _relay_ticket(client).json()["ticket"]
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+        assert ws.receive_json() == {"type": "error", "code": "relay_unavailable", "message": "The voice relay isn't available right now."}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_text()
+    assert closed.value.code == 1011
+
+
+def test_an_upstream_that_drops_mid_call_is_a_clean_error(relay):
+    client = _relay_client()
+    ticket = _relay_ticket(client).json()["ticket"]
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+        ws.send_text(json.dumps({"type": "start", "voice": SPEAKER}))
+        relay.upstream.replies.put_nowait(None)
+        assert ws.receive_json()["code"] == "relay_unavailable"
+
+
+def test_an_idle_relay_closes(relay, monkeypatch):
+    from cowork.services import voice_relay
+
+    monkeypatch.setattr(voice_relay, "IDLE_S", 0.0)
+    client = _relay_client()
+    ticket = _relay_ticket(client).json()["ticket"]
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+        assert ws.receive_json()["code"] == "relay_idle"
+
+
+@pytest.mark.parametrize("why", ["zdr", "no_model", "no_websocket"])
+def test_a_ticket_needs_zdr_off_audio_and_the_websocket(relay, elevenlabs, zdr, monkeypatch, why):
+    import cowork.api.v1.endpoints.voice as endpoint
+
+    if why == "zdr":
+        zdr.on = True
+    elif why == "no_model":
+        elevenlabs.model = None
+    else:
+        monkeypatch.setattr(endpoint, "websocket_available", lambda: False)
+    response = _relay_ticket(_relay_client())
+    assert response.status_code == {"zdr": 403, "no_model": 403, "no_websocket": 404}[why]
+
+
+def test_a_malformed_voice_gets_no_ticket(relay):
+    assert _relay_ticket(_relay_client(), "../x").status_code == 422
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "DELETE"])
+def test_no_http_route_answers_on_the_relay_path(method):
+    """The cloud Ingress for /api/v1/voice/relay has no auth-url, as the realtime socket's hasn't."""
+    response = _relay_client().request(method, "/api/v1/voice/relay")
+    assert response.status_code in (404, 405)

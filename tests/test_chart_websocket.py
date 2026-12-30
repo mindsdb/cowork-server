@@ -66,3 +66,20 @@ def test_the_anchored_path_keeps_the_ticket_route_behind_auth():
     assert location.match("/api/v1/ws")
     for path in ("/api/v1/ws/tickets", "/api/v1/ws/", "/api/v1/ws-tickets", "/api/v1/wsx"):
         assert not location.match(path), path
+
+
+RELAY_TEMPLATE = CHART / "templates" / "ingress-voice-relay.yaml"
+
+
+def test_the_voice_relay_ingress_reaches_the_relay_path_only():
+    """ENG-6109: the same rules as the realtime socket's Ingress, for /api/v1/voice/relay."""
+    text = RELAY_TEMPLATE.read_text()
+    assert "- path: /api/v1/voice/relay$" in text
+    assert "nginx.ingress.kubernetes.io/rewrite-target: /api/v1/voice/relay\n" in text
+    assert 'nginx.ingress.kubernetes.io/enable-access-log: "false"' in text
+    assert "nginx.ingress.kubernetes.io/auth-" not in text and "snippet:" not in text
+    assert "{{- if and (eq (toString $d.websocketEnabled) \"true\")" in text
+    location = re.compile("^" + "/api/v1/voice/relay$", re.IGNORECASE)
+    assert location.match("/api/v1/voice/relay")
+    for path in ("/api/v1/voice/relay/tickets", "/api/v1/voice/relay/", "/api/v1/voice/relayx"):
+        assert not location.match(path), path

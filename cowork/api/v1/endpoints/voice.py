@@ -3,6 +3,8 @@
 GET  /voice/status   whether this deployment's MindsHub Inference serves live voice
 POST /voice/session  the browser's SDP offer in, GPT-Live's answer out (cowork.services.voice); mode "dictation" for the composer mic, "computer" for the widget's push-to-talk;
                      ``elevenlabsVoice`` for a call GPT-Live hears and ElevenLabs speaks (ENG-6109)
+POST /voice/relay/tickets  a single-use ticket for the speech relay below (WindowProof)
+WS   /voice/relay    the speech relay: frames piped to inference's speech stream as the person (cowork.services.voice_relay)
 POST /voice/operate  a request from the call in, the app actions to take out (cowork.services.voice_operator),
                      with the round's route, model and time in X-Operator-Route / -Model / -Ms
 POST /voice/next     on the desktop, the voice loop's one next computer-api.1 call (cowork.services.voice_computer)
@@ -22,11 +24,12 @@ failure is 424.
 
 ElevenLabs voices (ENG-6109): status lists them as ``elevenlabsVoices`` while
 MindsHub audio is available (the music switch, ZDR off, a ``live_voice``
-model). A call started with ``elevenlabsVoice`` asks GPT-Live for text only and,
-when its answer says so, carries ``relay: {url, voice, voiceName, model}``: the
-app streams GPT-Live's text to inference's speech relay at ``url`` and plays
-what comes back. Without ``relay`` (audio unavailable, or an inference that
-doesn't take text-only sessions) the call speaks in GPT-Live's voice as before.
+model). A call started with ``elevenlabsVoice`` asks GPT-Live for text only and
+carries ``relay: {url, ticketUrl, voice, voiceName, model, textOnly}``: the app
+mints a ticket at ``ticketUrl``, opens ``url?ticket=…`` on this server, streams
+GPT-Live's text (``textOnly``) or its transcript with its own audio muted
+(otherwise) and plays what comes back. Without ``relay`` (audio unavailable, or
+the WebSocket off on this server) the call speaks in GPT-Live's voice as before.
 
 Under zero data retention voice is off: its models (GPT-Live, the operator's)
 aren't ZDR, so status answers unavailable and session and operate answer 403
@@ -43,7 +46,8 @@ import logging
 from functools import partial
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
@@ -52,7 +56,10 @@ from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.harnesses.memory.policy import memory_reads_off
 from cowork.principal import caller_bearer, hub_credential_for, mindshub_credential
-from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_computer, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools, voice_v2
+from cowork.realtime.availability import websocket_available
+from cowork.realtime.origins import origin_allowed
+from cowork.realtime.tickets import TicketStoreUnavailable
+from cowork.services import computer_platform, tool_router, voice, voice_apps, voice_relay, voice_computer, voice_consult, voice_memory, voice_operator, voice_screen, voice_tools, voice_v2
 from cowork.services.memory import build_turn_memory
 from cowork.services.mindshub_zdr import ZdrState, zdr_state
 
@@ -269,16 +276,98 @@ async def voice_session(
         )
     except voice.VoiceError as exc:
         raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": exc.message}) from exc
-    if live is not None and voice.speaks_text_only(created):
+    if live is not None and websocket_available():
         settings, model = live
         remembered = settings.voiceover_voice or {}
         created["relay"] = {
-            "url": voice.speech_stream_url(),
+            "url": RELAY_PATH,
+            "ticketUrl": f"{RELAY_PATH}/tickets",
             "voice": body.elevenlabs_voice,
             "voiceName": remembered.get("name") if remembered.get("id") == body.elevenlabs_voice else None,
             "model": model,
+            # False: GPT-Live still speaks, so the app mutes its audio and
+            # relays its transcript (session.output_transcript.delta).
+            "textOnly": voice.speaks_text_only(created),
         }
     return created
+
+
+RELAY_PATH = "/api/v1/voice/relay"
+
+
+class RelayTicketRequest(BaseModel):
+    voice: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+@router.post("/relay/tickets", dependencies=[Depends(require(AuthenticatedInOrgMode)), Depends(require(WindowProof))])
+async def voice_relay_ticket(
+    body: RelayTicketRequest, request: Request, scope: TenantScope = Depends(get_tenant_scope),
+) -> JSONResponse:
+    """A single-use ticket that opens the speech relay for one ElevenLabs
+    voice: ``{ticket, expires_in}``, as ``POST /api/v1/ws/tickets`` answers.
+    The checks a call's relay needs are made here, with HTTP's auth: ZDR off,
+    MindsHub audio available with a ``live_voice`` model, and the person's
+    own inference credential, which the ticket carries sealed."""
+    from cowork.api.v1.endpoints.videos import _upstream
+
+    if not websocket_available():
+        raise HTTPException(status_code=404, detail="Not Found")
+    if (zdr := await _zdr_state(request, scope)) is not ZdrState.OFF:
+        raise _refuse_under_zdr(zdr)
+    live = await _live_voice(request, scope)
+    if live is None:
+        raise HTTPException(status_code=403, detail={"code": "relay_unavailable", "message": voice_relay.UNAVAILABLE})
+    base, credential = _upstream(request)
+    try:
+        ticket = await voice_relay.mint(
+            base=base, credential=credential, voice=body.voice, model=live[1],
+            user_id=scope.user_id, org_id=scope.org_id,
+        )
+    except TicketStoreUnavailable:
+        raise HTTPException(status_code=503, detail="ticket_store_unavailable") from None
+    return JSONResponse(
+        {"ticket": ticket, "expires_in": voice_relay.TICKET_TTL_S}, headers={"Cache-Control": "no-store"},
+    )
+
+
+class VoiceRelayTicket:
+    """A single-use ticket from ``POST /api/v1/voice/relay/tickets``, on the
+    speech relay. Like ``WebSocketTicket``: the connection is accepted first,
+    so a refusal closes with 4403 the app can read, and the ticket is the only
+    identity. Returns the claims and the person's credential."""
+
+    async def check(self, websocket: WebSocket, ticket: str | None = Query(None)):
+        await websocket.accept()
+        if not websocket_available():
+            raise _refuse_relay("websocket_off")
+        if not origin_allowed(websocket.headers.get("origin"), websocket.headers.get("host")):
+            raise _refuse_relay("origin_not_allowed")
+        if not ticket:
+            raise _refuse_relay("ticket_missing")
+        try:
+            redeemed = await voice_relay.redeem(ticket)
+        except TicketStoreUnavailable:
+            raise WebSocketException(code=1011, reason="ticket_store_unavailable") from None
+        if redeemed is None:
+            raise _refuse_relay("ticket_unknown")
+        return redeemed
+
+
+def _refuse_relay(reason: str) -> WebSocketException:
+    logger.warning("voice relay connection refused", extra={"event": "ws_refused", "reason": reason})
+    return WebSocketException(code=4403, reason=reason)
+
+
+# Included by create_app beside api_router, as the realtime socket's router is:
+# api_router's bind_project_viewer takes a Request, which a WebSocket route cannot give.
+relay_ws_router = APIRouter()
+
+
+@relay_ws_router.websocket(RELAY_PATH)
+async def voice_relay_socket(websocket: WebSocket, redeemed=Depends(require(VoiceRelayTicket))) -> None:
+    # VoiceRelayTicket has already accepted the connection.
+    claims, credential = redeemed
+    await voice_relay.pipe(websocket, claims, credential)
 
 
 async def _call_memory(scope: TenantScope) -> dict[str, str]:

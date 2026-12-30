@@ -446,6 +446,9 @@ class MindsModelListing(NamedTuple):
     # kept like ``video_models``, with its own optional fetch.
     audio_models: Mapping[str, bool] = MappingProxyType({})
     audios_known: bool = True
+    # Which audio roles each audio model serves (ENG-6108): its row's `roles`,
+    # plus any it is the default for, so Settings can list the music models alone.
+    audio_roles: Mapping[str, tuple[str, ...]] = MappingProxyType({})
 
 
 def _empty_listing() -> MindsModelListing:
@@ -933,6 +936,7 @@ async def fetch_minds_models(
     image_models: dict[str, bool] = {}
     video_models: dict[str, bool] = {}
     audio_models: dict[str, bool] = {}
+    audio_roles: dict[str, tuple[str, ...]] = {}
     decision_models: dict[str, bool] = {}
     covered_by_tier: dict[str, str] = {}
     router_models: list[str] = []
@@ -992,6 +996,10 @@ async def fetch_minds_models(
             video_models[model_id] = bool(row.get("enabled")) if "enabled" in row else True
         elif is_audio:
             audio_models[model_id] = bool(row.get("enabled")) if "enabled" in row else True
+            claimed = [*(row.get("roles") or ()), *(row.get("default_for") or ())]
+            audio_roles[model_id] = tuple(dict.fromkeys(
+                role for role in claimed if isinstance(role, str) and role in _KIND_ROLES[_AUDIO_KIND]
+            ))
         else:
             ids.append(model_id)
             if "enabled" in row:
@@ -1075,6 +1083,7 @@ async def fetch_minds_models(
         videos_known=video_fetch is None or video_rows is not None or bool(video_models),
         audio_models=audio_models,
         audios_known=audio_fetch is None or audio_rows is not None or bool(audio_models),
+        audio_roles=audio_roles,
     )
     if mindshub and not has_chat:
         # A readable MindsHub answer with no chat model (`{"data": []}`, or only

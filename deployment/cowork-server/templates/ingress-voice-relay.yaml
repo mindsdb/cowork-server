@@ -1,0 +1,47 @@
+{{- /*
+The voice relay WebSocket, /api/v1/voice/relay (ENG-6109): the speech relay a
+call spoken by ElevenLabs plays through, piped by cowork-server to inference.
+A fourth Ingress beside ingress-websocket.yaml, for the same reasons and with
+the same rules: no auth-url (a browser cannot send Authorization on a
+handshake; the single-use ticket from POST /api/v1/voice/relay/tickets, which
+stays behind auth-url, is the credential), an anchored path, rewrite-target so
+a path that normalizes onto this one cannot reach another route, and no access
+log (the ticket is in the query string). It renders with the realtime socket's
+switch. The app must never serve HTTP at /api/v1/voice/relay:
+tests/test_voice.py::test_no_http_route_answers_on_the_relay_path.
+*/ -}}
+{{- $d := .Values.deployment -}}
+{{- if and (eq (toString $d.websocketEnabled) "true") $d.ingress.enabled $d.ingress.hosts }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $d.name }}-voice-relay
+  labels:
+    app: {{ $d.name }}
+  annotations:
+    {{- if not $d.ingress.ingressClassName }}
+    kubernetes.io/ingress.class: {{ $d.ingress.nginx_class | default "infrastructure" | quote }}
+    {{- end }}
+    nginx.ingress.kubernetes.io/use-regex: "true"
+    nginx.ingress.kubernetes.io/rewrite-target: /api/v1/voice/relay
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/enable-access-log: "false"
+spec:
+  {{- with $d.ingress.ingressClassName }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  rules:
+  {{- range $d.ingress.hosts }}
+    - host: {{ tpl (required "deployment.ingress.hosts[].host must be set for the voice relay Ingress" .host) $ | quote }}
+      http:
+        paths:
+          - path: /api/v1/voice/relay$
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: {{ $d.name }}
+                port:
+                  number: {{ ($d.service).port | default 80 }}
+  {{- end }}
+{{- end }}

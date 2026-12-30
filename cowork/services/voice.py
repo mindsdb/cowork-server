@@ -200,15 +200,6 @@ def live_sessions_url() -> str:
     return f"{minds_chat_base_url(caller_inference_origin())}/live/sessions"
 
 
-def speech_stream_url() -> str:
-    """Inference's streaming speech relay (ENG-6109), which a call spoken by
-    ElevenLabs sends GPT-Live's text to and plays the audio of."""
-    base = minds_chat_base_url(caller_inference_origin())
-    scheme, sep, rest = base.partition("://")
-    ws = {"https": "wss", "http": "ws"}.get(scheme.lower(), scheme) if sep else base
-    return f"{ws}{sep}{rest}/audio/speech/stream" if sep else f"{base}/audio/speech/stream"
-
-
 def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=httpx.Timeout(_TIMEOUT_S))
 
@@ -298,9 +289,10 @@ TEXT_ONLY = {"output_modalities": ["text"]}
 
 
 def speaks_text_only(created: Any) -> bool:
-    """Whether GPT-Live's answer says the session sends text only. An inference
-    that drops the field answers a spoken session, and the call then speaks in
-    GPT-Live's own voice: never both."""
+    """Whether GPT-Live's answer says the session sends text only. Neither
+    inference (which drops fields it doesn't know) nor OpenAI's Live reference
+    has the field yet, so today this is False and the app mutes GPT-Live's
+    audio and relays its transcript instead (``relay.textOnly``)."""
     session = created.get("session") if isinstance(created, dict) else None
     return isinstance(session, dict) and session.get("output_modalities") == ["text"]
 

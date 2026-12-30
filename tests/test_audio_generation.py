@@ -395,3 +395,16 @@ def test_an_audio_row_may_claim_the_calls_live_voice_and_anton_never_gets_it(mon
     assert settings.audio_model_for("live_voice") == "flash-1"
     assert "live_voice" not in settings.audio_models_for_agent
     assert "flash-1" not in settings.audio_agent_env().values()
+
+
+def test_each_audio_model_s_roles_are_kept_for_the_music_list(monkeypatch):
+    listing, _ = _fetch(monkeypatch, {"": CHAT, "?kind=audio": (200, [
+        {"id": TUNE, "kind": "audio", "default_for": ["music"]},
+        {"id": TUNE_2, "kind": "audio", "roles": ["music"]},
+        {"id": SAY, "kind": "audio", "roles": ["voiceover", "planning"], "default_for": ["live_voice"]},
+        {"id": BANG, "kind": "audio"},
+    ])})
+    assert dict(listing.audio_roles) == {
+        TUNE: ("music",), TUNE_2: ("music",), SAY: ("voiceover", "live_voice"), BANG: (),
+    }
+    assert [m for m in listing.audio_models if "music" in listing.audio_roles[m]] == [TUNE, TUNE_2]

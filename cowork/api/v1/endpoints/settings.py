@@ -1012,6 +1012,8 @@ async def recommended_models(
     # `audioModels` (ENG-6108): MindsHub's audio models (`kind: "audio"`:
     # music, sound effects, voice-over), kept like `videoModels`.
     audio_models: list[str] = []
+    # `musicModels`: the audio models that make music, for the music picker.
+    music_models: list[str] = []
 
     # `decisionModels` is MindsHub's decisions models (`kind: "decision"`: Jev,
     # and Liquid's d1 models once the catalog publishes them), in its order: the
@@ -1146,6 +1148,7 @@ async def recommended_models(
         model_enabled.update(listing.audio_models)
         minds_ids.update(listing.audio_models)
         audio_models = list(listing.audio_models)
+        music_models = [m for m in audio_models if "music" in listing.audio_roles.get(m, ())]
         model_enabled.update(listing.decision_models)
         minds_ids.update(listing.decision_models)
         decision_models = list(listing.decision_models)
@@ -1205,6 +1208,8 @@ async def recommended_models(
         if not audio_models and (not live or not listing.audios_known):
             stored_audio = s._minds_audio_enabled_map()
             audio_models = list(stored_audio)
+            # The stored map keeps no roles: the music default and the pick are what's known.
+            music_models = [m for m in dict.fromkeys((s._audio_model_default("music"), s.music_model)) if m in stored_audio]
             model_enabled.update(stored_audio)
             minds_ids.update(stored_audio)
 
@@ -1357,6 +1362,7 @@ async def recommended_models(
         image_models = []
         video_models = []
         audio_models = []
+        music_models = []
     from cowork.services.audio_generation import audio_availability
     from cowork.services.video_generation import video_availability
 
@@ -1386,6 +1392,7 @@ async def recommended_models(
         # {"available", "reason", "model", "profile", "choices"}.
         "video": video,
         "audioModels": audio_models,
+        "musicModels": music_models,
         **({"musicModelDefault": default} if audio_models and (default := gate_settings._audio_model_default("music")) else {}),
         # Whether music, sound effects and voice-overs can be generated now
         # and, when not, why (ENG-6108): {"available", "reason", "message"?,
