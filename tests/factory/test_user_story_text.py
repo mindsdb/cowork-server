@@ -244,6 +244,20 @@ def test_a_check_matches_the_whole_text_first_and_else_one_beginning():
     assert str(refusal(page, checks=[check("  ")])) == "criterion_not_found"
 
 
+def test_a_criterion_ticked_by_its_beginning_comes_back_whole():
+    page = "## Acceptance criteria\n\n- [ ] It retries **three** times.\n- [x] It shows the error. It names the file.\n"
+
+    def in_full(*checks):
+        return with_update(markdown=page, state=None, checks=checks, agent=()).ticked_in_full
+
+    whole = "It shows the error. It names the file."
+    assert in_full(check("It shows the error"), check("It retries")) == (whole, "It retries **three** times.")
+    assert in_full(check("It shows"), check("It shows the error...")) == (whole,)
+    # Named by its whole text, marks aside, or cleared, it says nothing the agent didn't send.
+    assert in_full(check(whole), check("- [ ] it retries three times")) == ()
+    assert in_full(check("It shows", met=False)) == ()
+
+
 def test_criteria_that_read_the_same_are_never_guessed():
     page = "## Acceptance criteria\n\n- [ ] It works\n- [ ] It works\n"
     refused = refusal(page, checks=[check("It works")])

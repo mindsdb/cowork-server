@@ -23,6 +23,8 @@ class StoryUpdate(NamedTuple):
     agent_state_lines: int | None = None
     #: The user's own text under State, which stays there, or None when there is none.
     kept_user_text: str | None = None
+    #: The whole text of each criterion that the change ticks and that the agent named by a beginning alone.
+    ticked_in_full: tuple[str, ...] = ()
 
 
 class AgentStateVersion(NamedTuple):

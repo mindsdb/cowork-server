@@ -53,9 +53,10 @@ NOT_THE_STAGES_AGENT = (
 )
 
 
-def saved_as(version, *, kept=None):
-    """What the tool answers for a save as ``version``, with the user's own text it kept under State."""
-    return {"version": version, "kept_user_text": kept}
+def saved_as(version, *, kept=None, ticked=None):
+    """What the tool answers for a save as ``version``, with the user's own text it kept under State and the whole text
+    of each criterion it ticked by a beginning."""
+    return {"version": version, "kept_user_text": kept, **({"ticked_in_full": ticked} if ticked else {})}
 
 
 def outside_edit(factory_home, item, markdown):
@@ -113,7 +114,7 @@ async def test_each_stages_current_agent_keeps_state_and_the_checkboxes(signed_s
     again = await mcp.library_call(client, agent, TOOL, state="The retry is written.", checks=[
         {"criterion": "It retries", "met": True},
     ])
-    assert again == saved_as(3)
+    assert again == saved_as(3, ticked=["It retries three times."])
     assert len(versions(factory_home, item.notes_page_id)) == 3
 
 
@@ -539,6 +540,21 @@ async def test_the_users_indented_code_never_joins_the_agents_list(signed_story,
         assert note_text(factory_home, item.notes_page_id) == f"{EMPTY_STATE}\n{state}\n\n```\nmake sync\n```\n"
 
 
+async def test_a_criterion_the_user_added_to_after_the_agent_read_it_comes_back_whole(signed_story, factory_home):
+    """The agent ticks it by the beginning it read, and only the answer shows it the words it never saw."""
+    item, scope, _, client = await signed_story()
+    builder = started(scope, "builder")
+    longer = PLAN.replace("It shows the error.", "It shows the error. It names the file.")
+    window_save(scope, item, base=2, markdown=longer)
+    assert await mcp.library_call(client, builder, TOOL, checks=[
+        {"criterion": "It retries three times.", "met": True}, {"criterion": "It shows the", "met": True},
+    ]) == saved_as(4, ticked=["It shows the error. It names the file."])
+    assert await mcp.library_call(client, builder, TOOL, checks=[
+        {"criterion": "It shows the error. It names the file.", "met": False},
+    ]) == saved_as(5)
+    assert note_text(factory_home, item.notes_page_id) == longer.replace("[ ] It retries", "[x] It retries")
+
+
 async def test_kept_text_that_someone_else_may_have_written_is_marked_as_reference_data(
     signed_story, factory_home, tmp_path,
 ):
@@ -551,9 +567,12 @@ async def test_kept_text_that_someone_else_may_have_written_is_marked_as_referen
     builder = started(scope, "builder")
     assert await mcp.library_call(client, builder, TOOL, state="Built.") == {
         **mcp_tools.UNTRUSTED_REFERENCE, **saved_as(4, kept=NOTE)}
+    # A criterion's words come from the same page.
+    assert await mcp.library_call(client, builder, TOOL, checks=[{"criterion": "It retries", "met": True}]) == {
+        **mcp_tools.UNTRUSTED_REFERENCE, **saved_as(5, kept=NOTE, ticked=["It retries three times."])}
     # The user's own save takes the text as theirs.
-    window_save(scope, item, base=4, markdown=f"{PLAN.replace('Nothing started.', 'Built.')}\n{NOTE} Yes.\n")
-    assert await mcp.library_call(client, builder, TOOL, state="Merged.") == saved_as(6, kept=f"{NOTE} Yes.")
+    window_save(scope, item, base=5, markdown=f"{PLAN.replace('Nothing started.', 'Built.')}\n{NOTE} Yes.\n")
+    assert await mcp.library_call(client, builder, TOOL, state="Merged.") == saved_as(7, kept=f"{NOTE} Yes.")
 
 
 async def test_a_signed_plan_with_no_state_section_gets_one_at_its_end(signed_story, factory_home):

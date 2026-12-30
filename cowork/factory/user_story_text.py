@@ -504,7 +504,9 @@ def _named(*, criteria: Sequence[_Criterion], check: AcceptanceCheck) -> _Criter
     return matches[0]
 
 
-def _with_checks(*, markdown: str, checks: Sequence[AcceptanceCheck]) -> str:
+def _with_checks(*, markdown: str, checks: Sequence[AcceptanceCheck]) -> tuple[str, tuple[str, ...]]:
+    """``markdown`` with each of ``checks`` set, and the whole text of each criterion it ticks by a beginning alone,
+    since the user may have made that criterion longer after the agent read it."""
     parts = _LINE_BREAK.split(markdown)
     lines = parts[::2]
     criteria = _criteria(lines=lines)
@@ -514,17 +516,20 @@ def _with_checks(*, markdown: str, checks: Sequence[AcceptanceCheck]) -> str:
             " your section of the Findings. Nothing changed."
         ))
     met: dict[_Criterion, bool] = {}
+    in_full: dict[str, None] = {}
     for check in checks:
         criterion = _named(criteria=criteria, check=check)
         if met.setdefault(criterion, check.met) != check.met:
             raise StoryUpdateRefused("invalid_argument", hint=(
                 f'Two checks disagree on "{criterion.text[:_CHOICE_MAX_CHARS]}". Send it once. Nothing changed.'
             ))
+        if check.met and _loose(_plain(check.criterion)) != _loose(criterion.text):
+            in_full[criterion.text] = None
     for criterion, is_met in met.items():
         line = lines[criterion.line]
         if (line[criterion.column] != " ") != is_met:
             parts[2 * criterion.line] = line[:criterion.column] + ("x" if is_met else " ") + line[criterion.column + 1:]
-    return "".join(parts)
+    return "".join(parts), tuple(in_full)
 
 
 def with_update(
@@ -536,14 +541,15 @@ def with_update(
     ``agent`` holds the lines of the agent's own text in the version that has it (``agent_state_version``). Those that
     still stand in the section, in that order, go, and every other line there is the user's. It stays one blank line
     below ``state``, also when ``state`` holds the same line."""
+    in_full: tuple[str, ...] = ()
     if checks:
         try:
-            markdown = _with_checks(markdown=markdown, checks=checks)
+            markdown, in_full = _with_checks(markdown=markdown, checks=checks)
         except StoryUpdateRefused as refused:
             if state is None:
                 raise
             raise StoryUpdateRefused(str(refused), hint=f"{refused.hint} State wasn't saved either.") from None
-    return _with_state(markdown=markdown, state=state, agent=agent)
+    return _with_state(markdown=markdown, state=state, agent=agent)._replace(ticked_in_full=in_full)
 
 
 def _checkbox_items(text: str) -> list[str] | None:

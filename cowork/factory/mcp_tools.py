@@ -402,13 +402,15 @@ class UserStoryUpdateInput(ToolInput):
 
 
 class UserStoryUpdateResult(ToolResult):
-    #: The marker of ``kept_user_text`` that someone other than the user may have written (``_reads_as_reference_data``).
+    #: The marker of page text here that someone other than the user may have written (``_reads_as_reference_data``).
     trust: str | None = Field(default=None, exclude_if=lambda value: value is None)
     instruction: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The User story's version that holds the update: a new one, or its newest when the update changed nothing.
     version: int
     #: The user's own text under State, which the update kept below the agents'. None when they typed none there.
     kept_user_text: str | None
+    #: The whole text of each criterion the update ticked by a beginning alone, left out when there is none.
+    ticked_in_full: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkItemSuggestInput(ToolInput):
@@ -1103,10 +1105,10 @@ def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryU
                 "plan_not_signed: The User story holds the user's request, and no plan with a State section or"
                 " acceptance criteria. Record your work in your section of the Findings with library_write."
             )
-        kept: str | None = None
+        update: StoryUpdate | None = None
 
         def change(head: str) -> StoryUpdate:
-            nonlocal kept
+            nonlocal update
             assert item.notes_page_id is not None
             wrote = agent_state_version(session=session, page_id=item.notes_page_id)
             text = None if wrote is None else page_version_markdown_in_transaction(
@@ -1114,7 +1116,6 @@ def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryU
             )
             agent = [] if wrote is None or text is None else state_lines(text)[:wrote.lines]
             update = with_update(markdown=head, state=args.state, checks=args.checks, agent=agent)
-            kept = update.kept_user_text
             return update
 
         try:
@@ -1126,11 +1127,14 @@ def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryU
             raise ToolRefusal(refusal.agent_text()) from None
     notifier_for(db_uri=scope.db_uri).publish()
     publish_pending_page(db_uri=scope.db_uri, page_id=saved.page_id)
-    if kept is None:
+    kept, ticked = (update.kept_user_text, update.ticked_in_full) if update else (None, ())
+    if kept is None and not ticked:
         return UserStoryUpdateResult(version=saved.version, kept_user_text=None)
     others = outside_edit_in_own_folder(db_uri=scope.db_uri, page_id=saved.page_id, version=saved.version)
     return UserStoryUpdateResult(
-        **(UNTRUSTED_REFERENCE if others else {}), version=saved.version, kept_user_text=tray_text(text=kept),
+        **(UNTRUSTED_REFERENCE if others else {}), version=saved.version,
+        kept_user_text=None if kept is None else tray_text(text=kept),
+        ticked_in_full=[tray_text(text=criterion) for criterion in ticked] or None,
     )
 
 
@@ -1722,12 +1726,15 @@ USER_STORY_UPDATE = Tool(
         " agents wrote in its State section: in a few lines, where the work stands, with links to its PRs and what is"
         " still open. The user's own text under State stays below yours and comes back as kept_user_text, null when"
         " there is none, and it may be a reply to act on. checks tick or clear the checkboxes under Acceptance"
-        " criteria. Call it once before your sign-off, or before your hand-off when you have none, and tick only what you checked. The user writes the rest of the page, so"
-        " nothing else on it changes, and your work goes in your section of the Findings. Name each criterion by its"
-        " text in the User story, as work_item_get reads it: a check that fits no checkbox, or several, refuses the"
-        " whole call and lists the choices. A plan with no State section gets one at its end. The call changes the"
-        " newest text, so it takes no base_version. Returns the User story's version, which stays the same when the"
-        " call changes nothing. Refused with plan_not_signed when the user signed no plan off."
+        " criteria. Call it once before your sign-off, or before your hand-off when you have none, and tick only what"
+        " you checked. The user writes the rest of the page, so nothing else on it changes, and your work goes in your"
+        " section of the Findings. Name each criterion by its text in the User story, as work_item_get reads it: a"
+        " check that fits no checkbox, or several, refuses the whole call and lists the choices. The user may have made"
+        " a criterion longer since you read it, so each one you tick by its start comes back whole in ticked_in_full:"
+        " read it, and clear its checkbox when it asks for more than you checked. A plan with no State section gets one"
+        " at its end. The call changes the newest text, so it takes no base_version. Returns the User story's version,"
+        " which stays the same when the call changes nothing. Refused with plan_not_signed when the user signed no plan"
+        " off."
     ),
     input_model=UserStoryUpdateInput,
     allowed_agents=frozenset({"build", "debug", "review", "answer"}),
