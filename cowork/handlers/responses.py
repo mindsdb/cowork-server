@@ -1313,6 +1313,7 @@ class ResponsesHandler:
                     harness_input=start.harness_input,
                     gate_rows=start.gate_rows,
                     has_attachments=bool(request.attachment_ids),
+                    has_disabled_connections=bool(disabled),
                     has_always_on_skills=start.always_on_skills,
                     project_path=start.project_path,
                     attached_files=start.attached_files,
@@ -1740,6 +1741,9 @@ class ResponsesHandler:
         gate_eligible = ineligible_reason(
             has_non_text_input=has_non_text_input,
             has_attachments=bool(request.attachment_ids),
+            # As _route_request: only where no decision model decides the turn.
+            has_disabled_connections=bool(request.disabled_connections)
+            and jev_route.gate_mode(settings) not in ("jev", "own"),
             is_comparison_side=comparison_pin is not None,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
@@ -1939,6 +1943,7 @@ class ResponsesHandler:
         harness_input: list[dict],
         gate_rows: list[Message] | None,
         has_attachments: bool,
+        has_disabled_connections: bool = False,
         has_always_on_skills: bool = False,
         project_path: str | None = None,
         attached_files: tuple[str, ...] | None = (),
@@ -1985,6 +1990,9 @@ class ResponsesHandler:
         reason = ineligible_reason(
             has_non_text_input=has_non_text_input,
             has_attachments=has_attachments,
+            # Turned-off connections send the turn to the agent where no
+            # decision model decides it, as they always have there.
+            has_disabled_connections=has_disabled_connections and not await self._decision_model_may_decide(),
             is_comparison_side=is_comparison_side,
             is_pinned_schedule=is_pinned_schedule,
             has_doc=has_doc,
@@ -2100,6 +2108,7 @@ class ResponsesHandler:
                             history=history,
                             has_non_text_input=has_non_text_input,
                             has_attachments=has_attachments,
+                            has_disabled_connections=has_disabled_connections,
                             after_router_answer=_last_answer_harness(gate_rows) == DIRECT_HARNESS,
                             binding=binding,
                             binding_factory=binding_for_turn,
@@ -2549,14 +2558,14 @@ class ResponsesHandler:
 
     def _search_offered(self) -> bool:
         """Whether this turn's search is one Cowork offers: MindsHub's (the
-        turn answers on MindsHub, every remote turn does) or the organization's
-        own provider (``web_search_provider`` with its key). A turn on someone's
-        own model keys with neither shows no sources: it runs exactly as before
-        these existed. False when the settings can't be read."""
-        from cowork.common.settings.user_settings import WebSearchProvider
+        turn answers on MindsHub) or, on an in-process turn, the organization's
+        own provider (``web_search_provider`` with its key; a cloud pod never
+        gets it, `search_provider_offered`). A turn on someone's own model keys
+        with neither shows no sources, a remote one included: it runs exactly
+        as before these existed. Read from the turn's settings snapshot; False
+        when it can't be read."""
+        from cowork.common.settings.user_settings import WebSearchProvider, search_provider_offered
 
-        if TurnQueueSettings().is_remote:
-            return True
         try:
             settings = get_user_settings(self.scope)
         except Exception:
@@ -2564,7 +2573,11 @@ class ResponsesHandler:
         if settings.resolved_planning_provider is Provider.MINDS_CLOUD:
             return True
         provider = getattr(settings, "web_search_provider", WebSearchProvider.NONE)
-        return provider is not WebSearchProvider.NONE and getattr(settings, "web_search_api_key", None) is not None
+        return (
+            search_provider_offered()
+            and provider is not WebSearchProvider.NONE
+            and getattr(settings, "web_search_api_key", None) is not None
+        )
 
     def _formatter_sources(self, web: fast_search.WebHandoff | None) -> dict:
         """The formatter's ``web_sources`` keyword for an agent turn whose

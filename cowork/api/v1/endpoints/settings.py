@@ -298,18 +298,40 @@ async def _reject_router_for_code(scope: TenantScope, updates: dict[str, Any]) -
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
+_SEARCH_NOT_OFFERED = "Your own web search provider isn't available on this deployment."
+_SEARCH_URL_UNSUPPORTED = (
+    "A custom web search endpoint needs a newer agent than this server runs. Leave the endpoint "
+    "blank to use the provider's own."
+)
+
+
+def _web_search_url_refusal(url: str) -> str | None:
+    """Why a ``web_search_base_url`` can't be used, or None. Blank is fine:
+    the provider's own. Otherwise an http(s) address with a host and no user
+    name, as for the decision model's endpoint, on an anton that takes one."""
+    if not url.strip():
+        return None
+    if not is_web_address(url=url.strip()):
+        return "The web search endpoint must be a full web address, starting with https://, with no user name in it."
+    from cowork.common.settings.user_settings import search_base_url_supported
+
+    return None if search_base_url_supported() else _SEARCH_URL_UNSUPPORTED
+
+
 def _reject_web_search_url_without_host(*, updates: dict[str, Any]) -> None:
-    """400 on saving a ``web_search_base_url`` that isn't an http(s) URL with
-    a host and no user name, as for the decision model's endpoint. Blank
-    clears it."""
-    raw = (updates or {}).get("web_search_base_url")
-    if not isinstance(raw, str) or not raw.strip():
-        return
-    if not is_web_address(url=raw.strip()):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The web search endpoint must be a full web address, starting with https://, with no user name in it.",
-        )
+    """400 on saving the organization's own web search where this deployment
+    doesn't offer it (turns on cloud pods), and on a ``web_search_base_url``
+    that can't be used (`_web_search_url_refusal`). Clearing is always fine."""
+    from cowork.common.settings.user_settings import WEB_SEARCH_SETTINGS, search_provider_offered
+
+    updates = updates or {}
+    setting = any(updates.get(key) not in (None, "", "***", "none") for key in WEB_SEARCH_SETTINGS)
+    if setting and not search_provider_offered():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_SEARCH_NOT_OFFERED)
+    raw = updates.get("web_search_base_url")
+    refusal = _web_search_url_refusal(raw) if isinstance(raw, str) else None
+    if refusal is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refusal)
 
 
 def _reject_decision_model_url_without_host(*, updates: dict[str, Any]) -> None:
@@ -898,16 +920,20 @@ async def check_web_search_provider(body: _TestWebSearchBody, scope: ScopeDep, p
     200 either way: ``{"ok", "error", "ms"}``, ``error`` a short message that
     never carries the key."""
     _require_org_admin_for(["web_search_provider"], scope, principal)
+    from cowork.common.settings.user_settings import search_provider_offered
     from cowork.services.web_search_check import WEB_SEARCH_PROVIDERS, check_web_search
 
+    if not search_provider_offered():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_SEARCH_NOT_OFFERED)
     stored = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
     provider = (body.provider or "").strip() or stored.web_search_provider.value
     if provider not in WEB_SEARCH_PROVIDERS:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose Exa or Brave to test.")
     stored_url = (stored.web_search_base_url or "").strip()
     url = stored_url if body.base_url is None else body.base_url.strip()
-    if url and not is_web_address(url=url):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That isn't a web address.")
+    refusal = _web_search_url_refusal(url)
+    if refusal is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refusal)
     key = (body.api_key or "").strip()
     if not key or key == "***":
         if url != stored_url or provider != stored.web_search_provider.value:

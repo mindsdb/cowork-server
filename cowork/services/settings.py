@@ -13,11 +13,13 @@ from cowork.common.event_clock import approvals_off_ms
 from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.user_settings import (
     BUDGET_SETTING_KEYS,
+    WEB_SEARCH_SETTINGS,
     is_chosen_budget,
     default_turn_limits,
     reject_unknown_harness,
     UserSettings,
     invalidate_user_settings_cache,
+    search_provider_offered,
     setting_is_operator_pinned,
     setting_is_org_scoped,
 )
@@ -306,6 +308,7 @@ class SettingService:
             value=value,
             options=UserSettings.field_options(key),
             default=str(getattr(default_turn_limits(), key)) if key in BUDGET_SETTING_KEYS else None,
+            available=search_provider_offered() if key in WEB_SEARCH_SETTINGS else None,
         )
 
     def load(self) -> UserSettings:
@@ -404,11 +407,35 @@ class SettingService:
         if writes.get("browser_approve_steps") == "False":
             self._write_row("browser_approve_steps_off_at", str(approvals_off_ms()))
 
+    def _search_key_redirected(self, writes: dict[str, str]) -> bool:
+        """Whether ``writes`` (stored strings) change the web search provider
+        or its endpoint without a key of their own: the stored key must not go
+        to a provider or an address it wasn't saved for, so it is cleared."""
+        targets = [k for k in ("web_search_provider", "web_search_base_url") if k in writes]
+        if not targets or "web_search_api_key" in writes:
+            return False
+        current = self.load()
+        for key in targets:
+            old = getattr(current, key)
+            old = old.value if isinstance(old, Enum) else str(old or "")
+            if writes[key].strip() != old.strip():
+                return True
+        return False
+
+    def _clear_search_key(self) -> None:
+        """Stage the removal of the stored web search key (see `_search_key_redirected`)."""
+        row = self._own_row("web_search_api_key")
+        if row is not None:
+            self.session.delete(row)
+
     def upsert_setting(self, key: str, value: str) -> SettingResponse:
         self._require_writable()
         store_val, validated = self._encode_for_store(key, value)
         self._require_write_target(key)
+        redirected = self._search_key_redirected({key: store_val})
         try:
+            if redirected:
+                self._clear_search_key()
             self._write_row(key, store_val)
             self._opt_in_with_budgets({key: store_val})
             self._stamp_approvals_off(writes={key: store_val})
@@ -442,7 +469,10 @@ class SettingService:
         self._require_writable()
         for key in encoded:
             self._require_write_target(key)
+        redirected = self._search_key_redirected(encoded)
         try:
+            if redirected:
+                self._clear_search_key()
             for key, store_val in encoded.items():
                 self._write_row(key, store_val)
             self._opt_in_with_budgets(encoded)

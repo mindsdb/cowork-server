@@ -979,6 +979,7 @@ def ineligible_reason(
     *,
     has_non_text_input: bool,
     has_attachments: bool,
+    has_disabled_connections: bool = False,
     is_comparison_side: bool = False,
     is_pinned_schedule: bool = False,
     has_doc: bool = False,
@@ -1000,10 +1001,13 @@ def ineligible_reason(
     Only the agent has the `computer` tool, so a direct answer could only
     say it can't act.
 
-    Connections the person turned off for the conversation
-    (``disabled_connections``, which the app sends on every request) are not
-    a reason: they only take tools away from the agent, and the direct path
-    uses none. What is connected reaches Jev as names (`context_note`).
+    `has_disabled_connections`: the person turned connections off for the
+    conversation (``disabled_connections``) and no decision model decides
+    the turn (the LLM gate, own keys without MindsHub): such turns go to the
+    agent, as they always have there. Where a decision model decides, the
+    callers pass False: turned-off connections only take tools away from the
+    agent, the direct path uses none, and what is connected reaches the
+    decision model as names (`context_note`).
     """
     if is_comparison_side:
         return "comparison_side"
@@ -1013,6 +1017,8 @@ def ineligible_reason(
         return "non_text_input"
     if has_attachments:
         return "attachments_present"
+    if has_disabled_connections:
+        return "connection_context_present"
     if has_doc:
         return "doc_context_present"
     if is_computer:
@@ -1076,6 +1082,7 @@ async def decide_route(
     history: list[dict],
     has_non_text_input: bool,
     has_attachments: bool,
+    has_disabled_connections: bool = False,
     after_router_answer: bool = False,
     binding: RouterBinding | None = None,
     binding_factory: Callable[[], RouterBinding | None] | None = None,
@@ -1116,7 +1123,12 @@ async def decide_route(
     propagates, and the request is refused rather than delegated into the same
     wait.
     """
-    reason = ineligible_reason(has_non_text_input=has_non_text_input, has_attachments=has_attachments)
+    reason = ineligible_reason(
+        has_non_text_input=has_non_text_input,
+        has_attachments=has_attachments,
+        # Only without a decision model: Jev reads the connections as names.
+        has_disabled_connections=has_disabled_connections and jev is None,
+    )
     if reason:
         return RouteDecision(route=DELEGATED_AGENTIC, reason=reason)
 

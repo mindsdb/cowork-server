@@ -23,13 +23,9 @@ _TIMEOUT_SECONDS = 10.0
 _QUERY = "weather"
 
 
-def _hosted() -> bool:
-    from cowork.common.settings.app_settings import get_app_settings
-
-    return get_app_settings().tenancy_mode == "org"
-
-
 def _client() -> httpx.AsyncClient:
+    from cowork.handlers.jev_route import _hosted
+
     if _hosted():
         from cowork.services.connectors.egress import PublicAddressTransport
 

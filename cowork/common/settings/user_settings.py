@@ -42,6 +42,30 @@ class WebSearchProvider(str, Enum):
     BRAVE = "brave"
 
 
+#: The settings of the organization's own web search (`WebSearchProvider`).
+WEB_SEARCH_SETTINGS = ("web_search_provider", "web_search_base_url", "web_search_api_key")
+
+
+def search_provider_offered() -> bool:
+    """Whether this deployment offers the organization's own web search.
+    Not where turns run on cloud pods (COWORK_TURN_BACKEND=remote): a pod's
+    anton gets no search provider, so a saved one would do nothing there.
+    The settings list marks them ``available: false`` and refuses writes."""
+    from cowork.common.settings.app_settings import TurnQueueSettings
+
+    return not TurnQueueSettings().is_remote
+
+
+def search_base_url_supported() -> bool:
+    """Whether the installed anton takes a search endpoint of the
+    organization's own (``exa_base_url``); until it does, saving one is refused."""
+    try:
+        from anton.config.settings import AntonSettings
+    except ImportError:
+        return False
+    return "exa_base_url" in AntonSettings.model_fields
+
+
 class Provider(str, Enum):
     ANTHROPIC = "anthropic"
     OPENAI = "openai"

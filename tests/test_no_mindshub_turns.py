@@ -238,20 +238,99 @@ def test_with_no_search_provider_antons_settings_are_left_as_they_were(user):
     assert _anton_search_fields(anton) == before
 
 
-def test_exa_on_its_own_key_and_endpoint_reaches_anton():
+def _newer_anton():
+    """AntonSettings as an anton that takes ``exa_base_url`` has them (anton#1041)."""
+    from anton.config.settings import AntonSettings
+
+    if "exa_base_url" in AntonSettings.model_fields:
+        return AntonSettings()
+
+    class NewerAntonSettings(AntonSettings):
+        exa_base_url: str | None = None
+
+    return NewerAntonSettings()
+
+
+def _exa_user(base_url=""):
+    return _settings(
+        Provider.OPENAI_COMPATIBLE, web_search_provider=WebSearchProvider.EXA,
+        web_search_api_key=SecretStr("exa-key"), web_search_base_url=base_url,
+    )
+
+
+def test_exa_on_its_own_key_reaches_anton():
     from anton.config.settings import AntonSettings
 
     from cowork.harnesses.anton_harness.harness import _apply_web_search_provider
 
     anton = AntonSettings()
-    _apply_web_search_provider(anton, _settings(
-        Provider.OPENAI_COMPATIBLE, web_search_provider=WebSearchProvider.EXA,
-        web_search_api_key=SecretStr("exa-key"), web_search_base_url="https://search.example/exa",
-    ))
+    _apply_web_search_provider(anton, _exa_user())
 
     assert (anton.external_search_provider, anton.exa_api_key) == ("exa", "exa-key")
-    # Only on an anton with the field (anton's exa_base_url, a newer release).
-    assert getattr(anton, "exa_base_url", "https://search.example/exa") == "https://search.example/exa"
+
+
+def test_an_endpoint_reaches_an_anton_that_takes_one():
+    from cowork.harnesses.anton_harness.harness import _apply_web_search_provider
+
+    anton = _newer_anton()
+    _apply_web_search_provider(anton, _exa_user("http://localhost:8080"))
+
+    # A desktop's own machine may name any address.
+    assert (anton.external_search_provider, anton.exa_base_url) == ("exa", "http://localhost:8080")
+
+
+def test_an_endpoint_an_anton_cant_take_keeps_the_key_from_going_anywhere(monkeypatch):
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness.harness import _apply_web_search_provider
+
+    if "exa_base_url" in AntonSettings.model_fields:
+        pytest.skip("the pinned anton takes exa_base_url")
+    anton = AntonSettings()
+    before = _anton_search_fields(anton)
+
+    _apply_web_search_provider(anton, _exa_user("https://search.example"))
+
+    # Not silently sent to Exa's own endpoint instead.
+    assert _anton_search_fields(anton) == before
+
+
+@pytest.mark.parametrize(
+    ("url", "public"), [("http://search.example", True), ("https://search.internal", False)],
+)
+def test_on_a_hosted_server_an_endpoint_must_be_https_and_public(monkeypatch, url, public):
+    from cowork.harnesses.anton_harness import harness
+    from cowork.handlers import jev_route as route_module
+    from cowork.services.connectors import egress
+
+    monkeypatch.setattr(route_module, "_hosted", lambda: True)
+
+    def vetted(host, resolver):
+        if not public:
+            raise egress.EgressHostNotPublic(host)
+        return []
+
+    monkeypatch.setattr(egress, "vetted_public_addresses", vetted)
+    anton = _newer_anton()
+    before = _anton_search_fields(anton)
+
+    harness._apply_web_search_provider(anton, _exa_user(url))
+
+    assert _anton_search_fields(anton) == before
+
+
+def test_on_a_hosted_server_a_public_https_endpoint_is_passed(monkeypatch):
+    from cowork.harnesses.anton_harness import harness
+    from cowork.handlers import jev_route as route_module
+    from cowork.services.connectors import egress
+
+    monkeypatch.setattr(route_module, "_hosted", lambda: True)
+    monkeypatch.setattr(egress, "vetted_public_addresses", lambda host, resolver: ["203.0.113.7"])
+    anton = _newer_anton()
+
+    harness._apply_web_search_provider(anton, _exa_user("https://search.example"))
+
+    assert anton.exa_base_url == "https://search.example"
 
 
 def test_brave_on_its_own_key_reaches_anton():
@@ -296,10 +375,13 @@ async def test_the_settings_list_the_provider_and_never_return_the_key():
 
 
 @pytest.mark.parametrize("url", ["api.exa.ai", "ftp://x.example", "https://user:pw@x.example"])
-def test_a_search_endpoint_that_isnt_a_web_address_is_refused(url):
+def test_a_search_endpoint_that_isnt_a_web_address_is_refused(monkeypatch, url):
     from fastapi import HTTPException
 
     from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+    from cowork.common.settings import user_settings
+
+    monkeypatch.setattr(user_settings, "search_base_url_supported", lambda: True)
 
     with pytest.raises(HTTPException) as refused:
         _reject_web_search_url_without_host(updates={"web_search_base_url": url})
@@ -382,6 +464,9 @@ async def test_the_stored_key_only_goes_to_the_stored_endpoint(monkeypatch):
         sent.append(kwargs)
         return {"ok": True, "error": None, "ms": 1}
 
+    from cowork.common.settings import user_settings
+
+    monkeypatch.setattr(user_settings, "search_base_url_supported", lambda: True)
     monkeypatch.setattr(endpoint, "run_db", run_db)
     monkeypatch.setattr(endpoint, "_require_org_admin_for", lambda *a: None)
     monkeypatch.setattr(web_search_check, "check_web_search", check)
@@ -397,3 +482,232 @@ async def test_the_stored_key_only_goes_to_the_stored_endpoint(monkeypatch):
             endpoint._TestWebSearchBody(base_url="https://elsewhere.example", api_key="***"), scope=None, principal=None,
         )
     assert refused.value.status_code == 400 and len(sent) == 1
+
+
+
+def test_an_endpoint_is_refused_until_the_installed_anton_takes_one(monkeypatch):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+    from cowork.common.settings import user_settings
+
+    monkeypatch.setattr(user_settings, "search_base_url_supported", lambda: False)
+
+    with pytest.raises(HTTPException) as refused:
+        _reject_web_search_url_without_host(updates={"web_search_base_url": "https://search.example"})
+    assert refused.value.status_code == 400 and "newer agent" in refused.value.detail
+    # Blank still saves: the provider's own endpoint.
+    _reject_web_search_url_without_host(updates={"web_search_base_url": "", "web_search_provider": "exa"})
+
+
+@pytest.mark.asyncio
+async def test_the_check_refuses_an_endpoint_the_installed_anton_cant_take(monkeypatch):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import settings as endpoint
+    from cowork.common.settings import user_settings
+
+    async def run_db(fn, scope):
+        return _settings(Provider.ANTHROPIC)
+
+    monkeypatch.setattr(user_settings, "search_base_url_supported", lambda: False)
+    monkeypatch.setattr(endpoint, "run_db", run_db)
+    monkeypatch.setattr(endpoint, "_require_org_admin_for", lambda *a: None)
+
+    with pytest.raises(HTTPException) as refused:
+        await endpoint.check_web_search_provider(
+            endpoint._TestWebSearchBody(provider="exa", base_url="https://search.example", api_key="k"),
+            scope=None, principal=None,
+        )
+    assert refused.value.status_code == 400
+
+
+# ── hosted: cloud pods get no provider, so it isn't offered ────────────────
+
+
+@pytest.mark.asyncio
+async def test_where_turns_run_on_pods_the_provider_is_marked_unavailable_and_refused(monkeypatch):
+    from fastapi import HTTPException
+
+    from cowork.api.v1.endpoints import settings as endpoint
+    from cowork.api.v1.endpoints.settings import _reject_web_search_url_without_host
+    from cowork.db.scoped import LOCAL_SCOPE, unsafe_unscoped_session
+    from cowork.db.units import run_db
+    from cowork.services.settings import SettingService
+
+    monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+
+    def listed(session):
+        service = SettingService(unsafe_unscoped_session(session), session.scope)
+        return {s.key: s.available for s in service.list_settings()}
+
+    available = await run_db(listed, scope=LOCAL_SCOPE)
+    assert {k: available[k] for k in ("web_search_provider", "web_search_base_url", "web_search_api_key")} == {
+        "web_search_provider": False, "web_search_base_url": False, "web_search_api_key": False,
+    }
+    # Every other setting carries no flag.
+    assert available["first_take_enabled"] is None
+    with pytest.raises(HTTPException):
+        _reject_web_search_url_without_host(updates={"web_search_provider": "exa"})
+    _reject_web_search_url_without_host(updates={"web_search_provider": "none"})
+    monkeypatch.setattr(endpoint, "_require_org_admin_for", lambda *a: None)
+    with pytest.raises(HTTPException):
+        await endpoint.check_web_search_provider(endpoint._TestWebSearchBody(), scope=None, principal=None)
+
+
+@pytest.mark.parametrize("provider", [WebSearchProvider.NONE, WebSearchProvider.EXA])
+def test_a_remote_turn_on_own_keys_gets_no_agent_sources(monkeypatch, provider):
+    """A cloud pod on the organization's own Anthropic key: its native search
+    adds no new event, and a saved provider (which no pod gets) offers none."""
+    import cowork.handlers.responses as responses
+
+    monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+    monkeypatch.setattr(responses, "get_user_settings", lambda *_a, **_k: _settings(
+        Provider.ANTHROPIC, web_search_provider=provider, web_search_api_key=SecretStr("k"),
+    ))
+    handler = ResponsesHandler()
+    handler._shows_sources = True
+
+    assert handler._formatter_sources(None) == {}
+
+
+def test_a_remote_turn_on_mindshub_gets_agent_sources(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    monkeypatch.setenv("COWORK_TURN_BACKEND", "remote")
+    monkeypatch.setattr(responses, "get_user_settings", lambda *_a, **_k: _settings(Provider.MINDS_CLOUD))
+    handler = ResponsesHandler()
+    handler._shows_sources = True
+
+    assert "web_sources" in handler._formatter_sources(None)
+
+
+# ── a changed provider or endpoint never takes the stored key along ───────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("writes", "kept"),
+    [
+        ({"web_search_base_url": "https://other.example"}, False),
+        ({"web_search_provider": "brave"}, False),
+        ({"web_search_provider": "brave", "web_search_api_key": "***"}, False),
+        ({"web_search_provider": "brave", "web_search_api_key": "new-key"}, True),
+        # The same values: nothing changes.
+        ({"web_search_provider": "exa", "web_search_base_url": "https://api.exa.ai"}, True),
+    ],
+)
+async def test_changing_the_provider_or_endpoint_without_a_key_clears_the_stored_key(monkeypatch, writes, kept):
+    from cowork.common.settings import user_settings
+    from cowork.db.scoped import LOCAL_SCOPE, unsafe_unscoped_session
+    from cowork.db.units import run_db
+    from cowork.services.settings import SettingService
+
+    monkeypatch.setattr(user_settings, "search_base_url_supported", lambda: True)
+
+    def save(session):
+        service = SettingService(unsafe_unscoped_session(session), session.scope)
+        service.save_all({
+            "web_search_provider": "exa", "web_search_base_url": "https://api.exa.ai",
+            "web_search_api_key": "stored-key",
+        })
+        service.save_all(writes)
+        return service.load().web_search_api_key
+
+    key = await run_db(save, scope=LOCAL_SCOPE)
+
+    assert (key is not None) is kept
+
+
+@pytest.mark.asyncio
+async def test_a_single_setting_write_clears_the_key_the_same_way():
+    from cowork.db.scoped import LOCAL_SCOPE, unsafe_unscoped_session
+    from cowork.db.units import run_db
+    from cowork.services.settings import SettingService
+
+    def save(session):
+        service = SettingService(unsafe_unscoped_session(session), session.scope)
+        service.save_all({"web_search_provider": "exa", "web_search_api_key": "stored-key"})
+        service.upsert_setting("web_search_provider", "brave")
+        return service.load().web_search_api_key
+
+    assert await run_db(save, scope=LOCAL_SCOPE) is None
+
+
+# ── turned-off connections without a decision model: as before ────────────
+
+
+@pytest.mark.asyncio
+async def test_without_a_decision_model_turned_off_connections_send_the_turn_to_the_agent(
+    monkeypatch, no_mindshub_calls,
+):
+    import cowork.handlers.responses as responses
+
+    settings = _settings(Provider.ANTHROPIC)
+    monkeypatch.setattr(responses, "get_user_settings", lambda *_a, **_k: settings)
+    gate = _GateProvider()
+    monkeypatch.setattr(responses, "_settings_binding", lambda: RouterBinding(provider=gate, model="m", label="x"))
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+
+    decision, _ = await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False, has_disabled_connections=True,
+    )
+
+    assert decision.reason == "connection_context_present"
+    assert gate.calls == []
+
+
+@pytest.mark.asyncio
+async def test_with_jev_turned_off_connections_are_jevs_to_weigh(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    seen = {}
+
+    async def fake_decide_route(**kwargs):
+        seen.update(kwargs)
+        return routing.RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev")
+
+    async def jev_decides():
+        return True
+
+    async def no_binding():
+        return None, None
+
+    async def turn_gate(_turn_llm):
+        async def ask(_messages):
+            raise AssertionError("not reached: decide_route is faked")
+        return ask, None
+
+    handler = ResponsesHandler()
+    handler.harness_name = "anton"
+    handler._turn_gate = turn_gate
+    monkeypatch.setattr(handler, "_decision_model_may_decide", jev_decides)
+    monkeypatch.setattr(handler, "_router_binding", no_binding)
+    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
+
+    decision, _ = await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False, has_disabled_connections=True,
+    )
+
+    assert decision.reason == "jev_direct"
+    assert seen["has_disabled_connections"] is True  # applied by decide_route only without Jev
+
+
+@pytest.mark.asyncio
+async def test_decide_route_applies_the_connections_rule_only_without_jev():
+    async def jev(_messages):
+        return jev_route.JevRoute(direct=True, p_direct=0.9, needs_search=False)
+
+    history = [{"role": "user", "content": "hi"}]
+    with_jev = await routing.decide_route(
+        history=history, has_non_text_input=False, has_attachments=False, has_disabled_connections=True, jev=jev,
+    )
+    without = await routing.decide_route(
+        history=history, has_non_text_input=False, has_attachments=False, has_disabled_connections=True,
+    )
+
+    assert with_jev.reason == "jev_direct"
+    assert without.reason == "connection_context_present"

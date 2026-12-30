@@ -665,9 +665,15 @@ async def test_a_projects_files_reach_jev_as_names_instead_of_sending_the_turn_t
     async def turn_gate(_turn_llm):
         return ask, None
 
+    async def jev_decides():
+        return True
+
     handler._turn_gate = turn_gate
     handler._answer_binding = answer_binding
     monkeypatch.setattr(handler, "_router_binding", no_binding)
+    # Jev decides this organization's turns (the settings say so).
+    monkeypatch.setattr(handler, "_decision_model_may_decide", jev_decides)
+    monkeypatch.setattr(responses.jev_route, "gate_mode", lambda _settings: "jev")
     monkeypatch.setattr(routing, "_gate", no_gate)
 
     class StopBeforeAgent(Exception):

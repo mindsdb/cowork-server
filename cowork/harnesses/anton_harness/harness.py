@@ -337,7 +337,8 @@ def _apply_web_search_provider(anton_settings, user) -> None:
     onto anton's fallback ``web_search`` tool settings, which anton uses only
     when the turn's model has no native web search. Applied only when a
     provider and its key are both set: otherwise anton's settings are left
-    exactly as they were. ``exa_base_url`` only on an anton that has it."""
+    exactly as they were. A search endpoint that can't be used
+    (`_search_endpoint_refusal`) leaves them as they were too, with a warning."""
     from pydantic import SecretStr
 
     from cowork.common.settings.user_settings import WebSearchProvider
@@ -347,16 +348,50 @@ def _apply_web_search_provider(anton_settings, user) -> None:
     key = key.get_secret_value() if isinstance(key, SecretStr) else (key or "")
     if provider not in (WebSearchProvider.EXA, WebSearchProvider.BRAVE) or not key:
         return
-    if not hasattr(anton_settings, "external_search_provider"):
+    base_url = (getattr(user, "web_search_base_url", "") or "").strip() if provider is WebSearchProvider.EXA else ""
+    refusal = _search_endpoint_refusal(base_url, anton_settings) if base_url else None
+    if refusal is not None:
+        # The key was saved for that endpoint: it never goes to another one.
+        logger.warning(
+            "The organization's web search endpoint can't be used; the turn has no web search provider",
+            extra={"event": "web_search_provider_skipped", "reason": refusal},
+        )
         return
     anton_settings.external_search_provider = provider.value
     if provider is WebSearchProvider.EXA:
         anton_settings.exa_api_key = key
-        base_url = (getattr(user, "web_search_base_url", "") or "").strip()
-        if base_url and hasattr(anton_settings, "exa_base_url"):
+        if base_url:
             anton_settings.exa_base_url = base_url
     else:
         anton_settings.brave_api_key = key
+
+
+def _search_endpoint_refusal(base_url: str, anton_settings) -> str | None:
+    """Why the organization's search endpoint can't go to this turn's anton,
+    or None. The installed anton must take one (``exa_base_url``). On a
+    server with organization tenancy it must be https and resolve only to
+    public addresses, the vetting the settings check's requests get
+    (``egress.vetted_public_addresses``); a desktop's own machine may name
+    any address."""
+    import socket
+    from urllib.parse import urlsplit
+
+    from cowork.handlers.jev_route import _hosted
+
+    if "exa_base_url" not in type(anton_settings).model_fields:
+        return "anton_without_exa_base_url"
+    if not _hosted():
+        return None
+    parts = urlsplit(base_url)
+    if parts.scheme != "https" or not parts.hostname:
+        return "not_https"
+    from cowork.services.connectors.egress import EgressHostNotPublic, EgressHostUnresolved, vetted_public_addresses
+
+    try:
+        vetted_public_addresses(parts.hostname, socket.getaddrinfo)
+    except (EgressHostNotPublic, EgressHostUnresolved):
+        return "not_public"
+    return None
 
 
 def anton_settings_for_user(user):
