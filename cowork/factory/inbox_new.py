@@ -30,6 +30,7 @@ from cowork.factory.models import (
     MailMessage,
 )
 from cowork.factory.stage_steps import steps_for_session
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, FlowAgent, SubSessionLink
 
 logger = logging.getLogger(__name__)
@@ -178,8 +179,8 @@ def _holds_hand_off(*, session: Session, session_id: str | None) -> bool:
 
 
 def _waits_for_nothing(*, session: Session, session_id: str | None, work_item_id: str) -> bool:
-    """Whether the agent's wait holds up nothing: its work item has closed, or another launch now runs the work item's
-    flow, as Answer does once Plan has signed off. A Build part's own launch runs its part's step
+    """Whether the agent's wait holds up nothing: its work item has closed, it is a sub-session that sent its report, or
+    another launch now runs the work item's flow, as Answer does once Plan has signed off. A Build part's own launch runs its part's step
     (``handoffs.current_flow_session``)."""
     from cowork.factory.handoffs import current_flow_session
     from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -194,8 +195,10 @@ def _waits_for_nothing(*, session: Session, session_id: str | None, work_item_id
     if item.state in CLOSED_WORK_ITEM_STATES:
         return True
     if agent.projection["flow_agent"] == "sub_session":
-        # It runs beside the work item's flow, so its question waits on the person whichever agent runs the flow.
-        return False
+        # It runs beside the work item's flow, so it waits on the person whichever agent runs the flow, until its
+        # report arrived. The window then shows it as Done.
+        report = SessionProjection.model_validate(agent.projection).sub_session_report
+        return report is not None and report.arrived_at is not None
     current = current_flow_session(session=session, item=item, same_part_as=session_id)
     return current is not None and current != session_id
 

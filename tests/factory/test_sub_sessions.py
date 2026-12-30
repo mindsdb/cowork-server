@@ -437,12 +437,10 @@ async def test_end_names_the_uncommitted_files_it_would_lose_and_only_for_a_sub_
 
 async def test_its_wait_still_reaches_the_inbox_while_its_parent_runs_the_flow(build):
     session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
-    with read_transaction(db_uri=build.db_uri) as db:
-        assert not _waits_for_nothing(session=db, session_id=session_id, work_item_id=build.item_id)
+    assert not _idle_waits_for_nothing(build, session_id)
     with write_transaction(db_uri=build.db_uri) as db:
         db.get(FactoryWorkItemRow, build.item_id).state = "done"
-    with read_transaction(db_uri=build.db_uri) as db:
-        assert _waits_for_nothing(session=db, session_id=session_id, work_item_id=build.item_id)
+    assert _idle_waits_for_nothing(build, session_id)
 
 
 async def test_the_estimate_is_compared_without_its_time(build):
@@ -557,6 +555,11 @@ def _event(world, session_id: str, kind, data, *, source: str):
     ))
 
 
+def _idle_waits_for_nothing(world, session_id: str) -> bool:
+    with read_transaction(db_uri=world.db_uri) as db:
+        return _waits_for_nothing(session=db, session_id=session_id, work_item_id=world.item_id)
+
+
 async def _press(world, session_id: str, *, record_id: str | None = None, **fields):
     record_id = record_id or f"rec_{uuid4().hex}"
     return record_id, await world.client.put(FACTORY_SEND_RECORD_PATH.format(record_id=record_id), headers=TYPING, json={
@@ -606,9 +609,12 @@ async def test_report_to_its_parent_types_one_line_and_the_mail_it_sends_is_the_
     assert _projection(build, session_id).sub_session_report == asked
     _event(build, session_id, events.MailSent, events.MailSentData(mail_id="mail_1", to_session_id="another"), source="mcp")
     assert _projection(build, session_id).sub_session_report.arrived_at is None
+    assert not _idle_waits_for_nothing(build, session_id)
     _event(build, session_id, events.MailSent, events.MailSentData(mail_id="mail_2", to_session_id=build.session_id), source="mcp")
     reported = _projection(build, session_id).sub_session_report
     assert reported.arrived_at is not None and reported.mail_id == "mail_2"
+    # The window shows it as Done, so the Inbox doesn't say that it needs the person.
+    assert _idle_waits_for_nothing(build, session_id)
     await _press(build, session_id)
     again = _projection(build, session_id).sub_session_report
     assert (again.arrived_at, again.mail_id) == (None, None)
