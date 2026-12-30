@@ -323,6 +323,40 @@ def test_a_changed_tree_aborts_the_cross_volume_move_before_any_source_removal(t
         assert list(dest.iterdir()) == []
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_cross_volume_copy_compares_handle_timestamps_to_each_other(tmp_path, monkeypatch, changed):
+    from types import SimpleNamespace
+
+    source, dest = tmp_path / "src", tmp_path / "dst"
+    folder = _folder(source, "chart")
+    _cross_volumes(monkeypatch)
+    metadata = (folder / "metadata.json").stat()
+    real_fstat = os.fstat
+    reads = 0
+
+    def handle_stat(fd):
+        nonlocal reads
+        value = real_fstat(fd)
+        if not os.path.samestat(metadata, value):
+            return value
+        reads += 1
+        return SimpleNamespace(
+            st_dev=value.st_dev, st_ino=value.st_ino, st_mode=value.st_mode, st_size=value.st_size,
+            st_mtime_ns=value.st_mtime_ns, st_ctime_ns=value.st_ctime_ns + (reads if changed else 1),
+        )
+
+    monkeypatch.setattr(os, "fstat", handle_stat)
+    if changed:
+        with pytest.raises(FolderMoveRefused):
+            _move(source, "chart", dest, across_volumes=True)
+        assert (folder / "metadata.json").is_file()
+        assert list(dest.iterdir()) == []
+    else:
+        assert _move(source, "chart", dest, across_volumes=True) == "chart"
+        assert (dest / "chart" / "metadata.json").is_file()
+        assert not folder.exists()
+
+
 def test_a_cross_volume_write_error_rolls_back_the_partial_file(tmp_path, monkeypatch):
     source, dest = tmp_path / "src", tmp_path / "dst"
     folder = _folder(source, "chart")
