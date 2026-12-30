@@ -108,7 +108,7 @@ from cowork.turnqueue.redis_client import (
     get_redis,
 )
 from cowork.docs.prompt import CONTEXT_PREFIXES, DOC_OUTPUT_NOTE, doc_context_block
-from cowork.schedule_timing import RUN_CLOCK_TAG, run_clock_block
+from cowork.schedule_timing import run_clock_block
 from anton.core.artifacts.models import ARTIFACT_ID_SLUG_PREFIX_LEN
 from cowork.services.artifact_adopt import adopt_before_turn, adopt_staged_artifacts
 from cowork.services.artifact_writable import writable_artifacts_for_turn
@@ -239,9 +239,11 @@ _TURN_CONTEXT_PREFIXES = turn_context_prefixes()
 
 
 def _with_web_results(blocks: list[dict], web: fast_search.WebHandoff | None) -> list[dict]:
-    """The agent's input with the turn's search results ahead of what the
-    person typed, as a turn context block: never saved with the question."""
-    return blocks if web is None else [web.block(), *blocks]
+    """The agent's input with the turn's screened search results
+    (``web.agent_search``) ahead of what the person typed, as a turn context
+    block: never saved with the question."""
+    found = web.agent_search if web is not None else None
+    return blocks if found is None else [fast_search.agent_block(found), *blocks]
 
 
 def _own_search_target(settings) -> fast_search.SearchTarget | None:
@@ -264,11 +266,25 @@ def _web_lead_events(web: fast_search.WebHandoff | None) -> list[dict]:
     return [event] if event is not None else []
 
 
-def _web_rows(web: fast_search.WebHandoff | None, text: str, other_rows) -> list[dict]:
-    """The search's tool rows for a turn that saves an answer (text or tool
-    rows of its own), so a later turn sees what was found. None for a turn
-    that saves nothing else: the rows alone would save an empty answer."""
-    return web.rows() if web is not None and (text or other_rows) else []
+def _web_rows(found: fast_search.WebSearch | None, text: str, other_rows) -> list[dict]:
+    """The screened search's tool rows for a turn that saves an answer (text
+    or tool rows of its own), so a later turn sees what was found. None for a
+    turn that saves nothing else: the rows alone would save an empty answer.
+    Only screened results (`WebHandoff.screened`): later agent turns replay them."""
+    return fast_search.tool_rows(found) if found is not None and (text or other_rows) else []
+
+
+#: How long a turn waits for its search's screening (`WebHandoff.screened`)
+#: before the agent gets the results or the turn saves them. It started when
+#: the results landed, beside the route decision, so it is usually done.
+_SCREEN_WAIT_SECONDS = 0.8
+
+
+async def _for_agent(web: fast_search.WebHandoff | None) -> fast_search.WebHandoff | None:
+    """``web`` with the screened sources the agent may read (``agent_search``)."""
+    if web is None:
+        return None
+    return replace(web, agent_search=await web.screened(wait=_SCREEN_WAIT_SECONDS))
 
 
 def _typed_text(blocks: list[dict]) -> str:
@@ -1105,6 +1121,8 @@ class ResponsesHandler:
     # handle() by `_keep_search_for`. Same reason for the class defaults.
     pending_search: fast_search.PendingSearch | None = None
     _search_target: fast_search.SearchTarget | None = None
+    # Jev on MindsHub, which screens the results before an agent reads them.
+    _screen_with: jev_route.JevTarget | None = None
     _search_text: str = ""
     # The client shows web sources (client_features): the search fetches their
     # site icons, and the agent's own search results reach it (_formatter_sources).
@@ -1251,7 +1269,10 @@ class ResponsesHandler:
 
         try:
             start = await read_unit(
-                partial(self._read_turn_start, request=request, remote_docs=remote_docs),
+                partial(
+                    self._read_turn_start, request=request, has_disabled_connections=bool(disabled),
+                    remote_docs=remote_docs,
+                ),
                 scope=self.scope,
             )
         except ProjectRoleRefused as exc:
@@ -1496,8 +1517,10 @@ class ResponsesHandler:
                     zdr=self.turn_zdr,
                 )
 
-                def delegated(buffer: StreamBuffer, metadata: dict[str, str], web: fast_search.WebHandoff | None):
-                    return self._select_producer(
+                async def delegated(buffer: StreamBuffer, metadata: dict[str, str], web: fast_search.WebHandoff | None):
+                    # Only screened results reach the agent.
+                    web = await _for_agent(web)
+                    return await self._select_producer(
                         lifecycle=lifecycle,
                         conv_id=start.conversation_id,
                         harness_input=_with_web_results(start.harness_input, web),
@@ -1607,6 +1630,7 @@ class ResponsesHandler:
                 partial(_conversation_for_harness, conversation_id=start.conversation_id),
                 scope=self.scope,
             )
+            web = await _for_agent(web)
             with use_settings_scope(self.scope), use_live_app_launcher(self.principal):
                 stream = harness.stream_response(
                     conversation=conversation,
@@ -1627,7 +1651,8 @@ class ResponsesHandler:
                 )
 
     def _read_turn_start(
-        self, session: ScopedSession, *, request: ResponsesRequest, remote_docs: bool = False,
+        self, session: ScopedSession, *, request: ResponsesRequest, has_disabled_connections: bool,
+        remote_docs: bool = False,
     ) -> _TurnStart:
         """The request's database work, run as one unit: the turn's settings,
         its attachments, the conversation (read, adopted or created), the turn
@@ -1755,8 +1780,7 @@ class ResponsesHandler:
             has_non_text_input=has_non_text_input,
             has_attachments=bool(request.attachment_ids),
             # As _route_request: only where no decision model decides the turn.
-            has_disabled_connections=bool(request.disabled_connections)
-            and jev_route.gate_mode(settings) not in ("jev", "own"),
+            has_disabled_connections=has_disabled_connections and jev_route.gate_mode(settings) not in ("jev", "own"),
             is_comparison_side=comparison_pin is not None,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
@@ -2339,6 +2363,7 @@ class ResponsesHandler:
         queue_settings = TurnQueueSettings()
         mode = jev_route.gate_mode(settings)
         self._search_target = None
+        self._screen_with = None
         if mode == "llm":
             return None
         if mode == "off":
@@ -2357,6 +2382,8 @@ class ResponsesHandler:
                     return None
                 base_url = minds_chat_base_url(settings.minds_url)
             target = jev_route.JevTarget.mindshub(base_url, key)
+            # Jev on MindsHub screens the results before an agent reads them.
+            self._screen_with = target
             if settings.resolved_web_search_provider is WebSearchProvider.MINDSHUB:
                 # The turn answers on MindsHub: so does its search.
                 self._search_target = fast_search.SearchTarget(base_url=base_url, api_key=key)
@@ -2449,9 +2476,16 @@ class ResponsesHandler:
             return
         target, mode = self._search_target, fast_search.mode_for(query)
         timeout = queue_settings.fast_search_timeout_seconds
+        # Jev screens the results for instructions aimed at the agent as soon
+        # as they land; without Jev on MindsHub no agent reads them.
+        screen = partial(
+            fast_search.screen, target=self._screen_with, model=queue_settings.jev_route_model,
+            timeout_seconds=queue_settings.jev_route_timeout_seconds,
+        ) if self._screen_with is not None else None
         self.pending_search = fast_search.PendingSearch(
             lambda: fast_search.search(target, query=query, mode=mode, timeout_seconds=timeout),
             query=query, mode=mode, speculative=speculative, budget_seconds=timeout, icons=self._shows_sources,
+            screen=screen,
         )
 
     def _keep_search_for(self, decision: RouteDecision) -> dict:
@@ -2518,7 +2552,9 @@ class ResponsesHandler:
         if found is None:
             return None
         # The icons in by now; the sources never wait for the rest.
-        web = fast_search.WebHandoff(search=found, citations=citations, icons=pending.take_icons())
+        web = fast_search.WebHandoff(
+            search=found, citations=citations, icons=pending.take_icons(), screening=pending.screening(),
+        )
         event = web.event(route=route)
         if buffer is not None and event is not None:
             await buffer.append("sse", {"sse": sse_frame(fast_search.SOURCES_EVENT, event)})
@@ -2771,12 +2807,14 @@ class ResponsesHandler:
                     **sources.model_dump(mode="json"),
                 }]
             ), {"type": "response.completed"}]
+            # Only screened results are saved: later agent turns replay them.
+            screened = await web.screened(wait=_SCREEN_WAIT_SECONDS) if web is not None else None
 
             def save_turn(session: ScopedSession) -> UUID:
                 service = ConversationService(session)
                 user_message = service.save_user_message(conversation_id, original_content, **_origin_kw(self.origin))
                 assistant_message = service.save_assistant_turn(
-                    conversation_id, text, events, harness=DIRECT_HARNESS, tool_rows=_web_rows(web, text, ()),
+                    conversation_id, text, events, harness=DIRECT_HARNESS, tool_rows=_web_rows(screened, text, ()),
                 )
                 return _turn_anchor_id(user_message, assistant_message)
 
@@ -3057,7 +3095,16 @@ class ResponsesHandler:
         # Saved ahead of the answer's own events and rows, when the turn has a search.
         web_event = web.event(route="direct") if web is not None else None
         lead_events = [web_event] if web_event is not None else []
-        web_rows = tuple(web.rows()) if web is not None else ()
+        # The saved search's rows: only screened results (later agent turns
+        # replay them), read once the answer is written (`screened_rows`).
+        web_rows: tuple[dict, ...] | None = None
+
+        async def screened_rows() -> tuple[dict, ...]:
+            nonlocal web_rows
+            if web_rows is None:
+                found = await web.screened(wait=_SCREEN_WAIT_SECONDS) if web is not None else None
+                web_rows = tuple(fast_search.tool_rows(found)) if found is not None else ()
+            return web_rows
         stripper = (
             fast_search.CitationStripper(len(web.search.results)) if web is not None and not web.citations else None
         )
@@ -3119,7 +3166,7 @@ class ResponsesHandler:
                 text="".join(parts),
                 events=tuple(events),
                 # Only with an answer: the rows alone would save an empty one.
-                tool_rows=web_rows if parts else (),
+                tool_rows=await screened_rows() if parts else (),
                 harness=DIRECT_HARNESS,
             )
             try:
@@ -4238,7 +4285,7 @@ class ResponsesHandler:
                 )),
                 # The search's rows are whole pairs, so they are kept on any ending.
                 tool_rows=(
-                    *_web_rows(web, "".join(collected_text), turn_rows if clean else ()),
+                    *_web_rows(web.agent_search if web else None, "".join(collected_text), turn_rows if clean else ()),
                     *(tuple(turn_rows) if clean else ()),
                 ),
                 harness=harness_id,
@@ -5061,7 +5108,7 @@ class ResponsesHandler:
                 question_id=question_id,
                 text="".join(collected_text),
                 events=tuple(collected_events),
-                tool_rows=(*_web_rows(web, "".join(collected_text), turn_rows), *turn_rows),
+                tool_rows=(*_web_rows(web.agent_search if web else None, "".join(collected_text), turn_rows), *turn_rows),
                 harness=harness_id,
             )
             try:
@@ -5670,7 +5717,9 @@ class ResponsesHandler:
             )
             assistant_message = service.save_assistant_turn(
                 conversation_id, assistant_text, collected_events,
-                harness=harness_id, tool_rows=[*_web_rows(web, assistant_text, turn_rows), *turn_rows],
+                harness=harness_id, tool_rows=[
+                    *_web_rows(web.agent_search if web else None, assistant_text, turn_rows), *turn_rows,
+                ],
             )
             return _turn_anchor_id(user_message, assistant_message)
 

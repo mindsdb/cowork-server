@@ -54,14 +54,15 @@ WEB_SOURCE_EVENTS = (WebSourcesStep, _AntonWebSources)
 
 
 def _web_url(value: Any) -> str | None:
-    if not isinstance(value, str) or len(value) > _MAX_URL_CHARS:
-        return None
-    parts = urlsplit(value)
-    return value if parts.scheme in ("http", "https") and parts.hostname else None
+    from cowork.handlers.fast_search import _web_url as web_url
+
+    return web_url(value) if isinstance(value, str) and len(value) <= _MAX_URL_CHARS else None
 
 
 def _text(value: Any, limit: int) -> str:
-    return " ".join(value.split())[:limit] if isinstance(value, str) else ""
+    from cowork.handlers.fast_search import _clean
+
+    return _clean(value, limit)
 
 
 def clean_sources(raw: Any) -> tuple[dict, ...]:

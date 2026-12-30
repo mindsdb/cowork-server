@@ -1085,11 +1085,13 @@ class TurnQueueSettings(Settings):
     fast_search_enabled: bool = Field(
         default=True,
         description=(
-            "Search the web once on MindsHub ('/v1/search') for a turn Jev routes with a web search, "
-            "and write the direct answer from those results instead of the model's own web search "
-            "tool round; an agent turn gets them as context (cowork.handlers.fast_search). A kill "
-            "switch, on by default: an inference without the endpoint, any failure, or no results "
-            "in time leaves the turn as it was before. Off: no search is made."
+            "Search the web once for a turn a decision model routes with a web search, where the "
+            "organization's web_search_provider says (MindsHub's '/v1/search', or its own Exa or "
+            "Brave key), and write the direct answer from those results instead of the model's own "
+            "web search tool round; an agent turn gets the ones Jev screened as context "
+            "(cowork.handlers.fast_search). A kill switch, on by default: an inference without the "
+            "endpoint, any failure, or no results in time leaves the turn as it was before. Off: no "
+            "search is made."
         ),
     )  # COWORK_TURN_FAST_SEARCH_ENABLED
     speculative_search_enabled: bool = Field(

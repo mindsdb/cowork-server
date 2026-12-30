@@ -178,7 +178,7 @@ async def test_an_always_on_skill_is_read_on_the_file_store_threads_at_a_turns_s
     with blocking_guard.watching() as found:
         await handler._resolve_skill_viewer(scope)
         start = await run_db(
-            partial(handler._read_turn_start, request=request), scope=scope,
+            partial(handler._read_turn_start, request=request, has_disabled_connections=False), scope=scope,
         )
         assert start.always_on_unread
         start = await handler._settle_always_on(start, read_history=True)

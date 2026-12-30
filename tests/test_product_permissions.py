@@ -268,6 +268,7 @@ async def test_routing_gate_does_not_delegate_authorization_failures(
             harness_input=[{"type": "text", "text": "Run"}],
             gate_rows=[],
             has_attachments=False,
+            has_disabled_connections=False,
         )
     route.assert_not_called()
 

@@ -143,6 +143,7 @@ async def test_real_routing_starts_a_first_take_with_the_same_startup_identity(
         gate_rows=[],
         harness_input=[{"type": "text", "text": "How do I install this on another computer?"}],
         has_attachments=False,
+        has_disabled_connections=False,
         first_take=True,
     )
     assert decision.route == response_routing.DELEGATED_AGENTIC
@@ -172,7 +173,8 @@ async def test_configured_product_denials_delegate_and_withdraw_first_takes(monk
     answer = answer.format(name=name.lower())
     history = [{"role": "user", "content": "What is this product?"}]
     decision = await response_routing.decide_route(
-        history=history, has_non_text_input=False, has_attachments=False, binding=_binding(_Provider(answer)),
+        history=history, has_non_text_input=False, has_attachments=False,
+        has_disabled_connections=False, binding=_binding(_Provider(answer)),
     )
 
     take = first_take.FirstTake(_binding(_Provider(answer)), history)
@@ -212,7 +214,7 @@ async def test_a_configured_name_holding_a_foreign_product_is_still_ours(
     _initialize(monkeypatch, tmp_path, branded=True, name="Acme Copilot")
     decision = await response_routing.decide_route(
         history=[{"role": "user", "content": "Who are you?"}], has_non_text_input=False,
-        has_attachments=False, binding=_binding(_Provider(answer)),
+        has_attachments=False, has_disabled_connections=False, binding=_binding(_Provider(answer)),
     )
 
     assert (decision.route, decision.reason) == (route, reason)

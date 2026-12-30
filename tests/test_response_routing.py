@@ -10,7 +10,6 @@ from cowork.handlers.response_routing import (
     RouteDecision,
     RouterBinding,
     decide_route,
-    ineligible_reason,
 )
 from cowork.handlers.responses import ResponsesHandler
 from cowork.turnqueue.producer import TurnLlm
@@ -113,14 +112,15 @@ async def test_text_context_routes_direct_with_resolved_router(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("has_non_text_input", "has_attachments", "reason"),
+    ("has_non_text_input", "has_attachments", "has_disabled_connections", "reason"),
     [
-        (True, False, "non_text_input"),
-        (False, True, "attachments_present"),
+        (True, False, False, "non_text_input"),
+        (False, True, False, "attachments_present"),
+        (False, False, True, "connection_context_present"),
     ],
 )
 async def test_ineligible_request_shapes_delegate_without_router_call(
-    monkeypatch, has_non_text_input, has_attachments, reason
+    monkeypatch, has_non_text_input, has_attachments, has_disabled_connections, reason
 ):
     import cowork.handlers.response_routing as routing
 
@@ -130,16 +130,11 @@ async def test_ineligible_request_shapes_delegate_without_router_call(
         history=[{"role": "user", "content": "Hello"}],
         has_non_text_input=has_non_text_input,
         has_attachments=has_attachments,
+        has_disabled_connections=has_disabled_connections,
     )
 
     assert decision.route == DELEGATED_AGENTIC
     assert decision.reason == reason
-
-
-def test_connections_turned_off_for_the_conversation_no_longer_send_a_turn_to_the_agent():
-    """ENG-6076: the app sends its disabled connections on every request.
-    They only take tools away from the agent; the direct path uses none."""
-    assert ineligible_reason(has_non_text_input=False, has_attachments=False) is None
 
 
 @pytest.mark.asyncio
@@ -888,8 +883,8 @@ async def test_ineligible_route_skips_the_history_query(monkeypatch):
     start = await run_db(
         partial(
             handler._read_turn_start,
-            # An attachment: a shape the gate cannot route.
-            request=ResponsesRequest(input="Hello", attachment_ids=["not-a-file"]),
+            request=ResponsesRequest(input="Hello"),
+            has_disabled_connections=True,
         ),
         scope=LOCAL_SCOPE,
     )
@@ -993,6 +988,7 @@ async def test_turn_start_counts_every_stored_row(monkeypatch):
             partial(
                 handler._read_turn_start,
                 request=ResponsesRequest(input="Hello", conversation=str(conversation_id)),
+                has_disabled_connections=False,
             ),
             scope=LOCAL_SCOPE,
         )
@@ -2382,7 +2378,7 @@ async def test_a_preamble_before_a_tool_call_delegates_and_says_nothing(monkeypa
     monkeypatch.setattr(routing, "build_llm_client", lambda **kwargs: SimpleNamespace(router_provider=provider))
 
     decision = await decide_route(
-        history=HISTORY, has_non_text_input=False, has_attachments=False,
+        history=HISTORY, has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
     )
 
     assert len(PREAMBLE) > 120  # long enough that any commit-early rule would have fired
@@ -2420,7 +2416,7 @@ async def test_no_delegated_route_ever_carries_text(monkeypatch, events, first_d
     monkeypatch.setattr(routing, "build_llm_client", lambda **kwargs: SimpleNamespace(router_provider=provider))
 
     decision = await decide_route(
-        history=HISTORY, has_non_text_input=False, has_attachments=False,
+        history=HISTORY, has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
     )
 
     assert decision.route == DELEGATED_AGENTIC
@@ -2440,7 +2436,7 @@ async def test_a_direct_decision_carries_the_whole_answer(monkeypatch):
     monkeypatch.setattr(routing, "build_llm_client", lambda **kwargs: SimpleNamespace(router_provider=provider))
 
     decision = await decide_route(
-        history=HISTORY, has_non_text_input=False, has_attachments=False,
+        history=HISTORY, has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
     )
 
     assert decision.route == DIRECT_CONTEXT
@@ -3007,7 +3003,7 @@ def _no_gate(monkeypatch):
 
 async def _route(history):
     return await decide_route(history=history, has_non_text_input=False,
-                              has_attachments=False)
+                              has_attachments=False, has_disabled_connections=False)
 
 
 @pytest.mark.asyncio
@@ -3538,7 +3534,7 @@ async def test_a_turn_about_a_doc_goes_to_the_agent_not_the_gate(monkeypatch, re
     request = ResponsesRequest(input="Make this more concise.", **request_extra)
 
     start = await run_db(
-        partial(handler._read_turn_start, request=request),
+        partial(handler._read_turn_start, request=request, has_disabled_connections=False),
         scope=LOCAL_SCOPE,
     )
     decision, turn_llm = await handler._route_request(
