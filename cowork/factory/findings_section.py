@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from markdown_it import MarkdownIt
 
@@ -29,6 +30,8 @@ _SHARED_ITEM = re.compile(r"[-*+] \[(q[1-9][0-9]*)\] (.*)")
 _LIST_ENTRY = re.compile(r"[-*+][ \t]")
 #: A backtick fence's opening line holds no other backtick, as CommonMark has it, so ```code``` is inline code.
 _FENCE_OPEN = re.compile(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)")
+#: A list mark, with the spaces between it and its item's text.
+_LIST_MARK = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?=[^ ])| (?= )| ?$)")
 _LEVEL_1_OR_2_HEADING = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
 _COMMENT_OPEN = re.compile(r" {0,3}<!--")
 _COMMENT_CLOSE = "-->"
@@ -64,24 +67,56 @@ def _closes(line: str, marker: str) -> bool:
     return body == marker[0] * len(body)
 
 
-def unclosed_block_end(markdown: str) -> str | None:
-    """The line that closes the code fence or HTML comment ``markdown`` leaves open at its end, read line by line as
-    ``read_needs_your_word`` reads them: the fence's own marker, or ``-->``. None when each one it opens closes."""
-    fence: str | None = None
-    in_comment = False
+class _Place(NamedTuple):
+    """What is open where a read of the page has come to, line by line."""
+
+    #: The column where the text of each open list item starts, the outermost item first.
+    items: tuple[int, ...] = ()
+    #: What closes the open code fence or HTML comment, the fence's marker or ``-->``, or an empty text when none is.
+    marker: str = ""
+    #: The line that closes that block at the text's end, indented as the block's first line is, or None for a fence
+    #: right after a list mark, which ends with its item.
+    end: str | None = None
+
+
+def _read_line(line: str, *, place: _Place, in_items: bool = True) -> tuple[_Place, bool]:
+    """The place below ``line``, which stands at ``place``, and whether a code fence or a comment holds the line. As in
+    Markdown, a fence that opens in a list item ends with the item. Without ``in_items``, the read knows no list
+    items."""
+    if place.marker == _COMMENT_CLOSE:
+        return _Place(items=place.items) if _COMMENT_CLOSE in line else place, True
+    if not line.strip():
+        return place, bool(place.marker)
+    text = line.expandtabs(4)
+    indent = len(text) - len(text.lstrip(" "))
+    if place.items and place.items[-1] > indent:
+        place = _Place(items=tuple(column for column in place.items if column <= indent))
+    column = place.items[-1] if place.items else 0
+    if place.marker:
+        return _Place(items=place.items) if _closes(text[column:], place.marker) else place, True
+    marks: list[int] = []
+    while in_items and (mark := _LIST_MARK.match(text, column)) is not None:
+        column = mark.end()
+        marks.append(column)
+    items = (*place.items, *marks) if marks else place.items
+    if (marker := _fence_marker(text[column:])) is not None:
+        return _Place(items=items, marker=marker, end=None if marks else " " * indent + marker), True
+    if (comment := _COMMENT_OPEN.match(line)) is None:
+        return _Place(items=items) if marks else place, False
+    # A comment that closes on its own line hides only that line.
+    if _COMMENT_CLOSE in line[comment.end():]:
+        return _Place(items=items), True
+    return _Place(items=items, marker=_COMMENT_CLOSE, end=" " * indent + _COMMENT_CLOSE), True
+
+
+def unclosed_block_end(markdown: str, *, in_items: bool = True) -> str | None:
+    """The line to add below ``markdown`` to close the code fence or HTML comment it leaves open at its end, read line
+    by line as ``read_needs_your_word`` reads them. None when no block is open, and when the open one ends with its list
+    item anyway. Without ``in_items``, the read knows no list items."""
+    place = _Place()
     for line in page_lines(markdown):
-        if fence is not None:
-            if _closes(line, fence):
-                fence = None
-        elif in_comment:
-            in_comment = _COMMENT_CLOSE not in line
-        elif (marker := _fence_marker(line)) is not None:
-            fence = marker
-        elif (comment := _COMMENT_OPEN.match(line)) is not None:
-            in_comment = line.find(_COMMENT_CLOSE, comment.end()) < 0
-    if fence is not None:
-        return fence
-    return _COMMENT_CLOSE if in_comment else None
+        place, _ = _read_line(line, place=place, in_items=in_items)
+    return place.end
 
 
 #: The blank lines a text starts with, each with its line end. The first line that holds text keeps its indent.
@@ -89,10 +124,9 @@ _LEADING_BLANK_LINES = re.compile(r"\A(?:[ \t]*(?:\r\n|\r|\n))+")
 
 
 def _appended_text(*, markdown: str) -> str:
-    """``markdown`` as an append to a work item's note stores it: without the blank lines it starts with, and with
-    a code fence or an HTML comment it leaves open closed at its end, by a line of that fence's own marker or by
-    ``-->`` (``unclosed_block_end``). So a fence or a comment one append cut short never takes a later append, and
-    the note's other text is never touched."""
+    """``markdown`` as a section of the page holds it: without the blank lines it starts with, and with a code fence or
+    an HTML comment it leaves open closed at its end (``unclosed_block_end``). So a fence or a comment that one text cut
+    short never takes in the text below it, and the text itself stays as sent."""
     text = _LEADING_BLANK_LINES.sub("", markdown)
     end = unclosed_block_end(text)
     if end is None:
@@ -116,28 +150,11 @@ def _line_ends_before_an_append(*, head: str) -> str:
 
 def _visible_lines(*, lines: list[str], start: int = 0) -> Iterator[tuple[int, str]]:
     """Yield line indexes and text outside fenced examples and HTML comments."""
-    fence: str | None = None
-    in_comment = False
+    place = _Place()
     for index in range(start, len(lines)):
-        line = lines[index]
-        if fence is not None:
-            if _closes(line, fence):
-                fence = None
-            continue
-        if in_comment:
-            if _COMMENT_CLOSE in line:
-                in_comment = False
-            continue
-        marker = _fence_marker(line)
-        if marker is not None:
-            fence = marker
-            continue
-        comment = _COMMENT_OPEN.match(line)
-        if comment is not None:
-            # A comment that closes on its own line hides only that line.
-            in_comment = line.find(_COMMENT_CLOSE, comment.end()) < 0
-            continue
-        yield index, line
+        place, hidden = _read_line(lines[index], place=place)
+        if not hidden:
+            yield index, lines[index]
 
 
 _SETEXT = re.compile(r" {0,3}-+[ \t]*")

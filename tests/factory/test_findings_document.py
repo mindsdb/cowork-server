@@ -681,6 +681,18 @@ def test_a_page_whose_second_section_repeats_a_key_still_takes_saves(shared_buil
     assert "- [q1] Which database?\n\n- [q1] Which host?" in text and "## Build\n\nPassed." in text
 
 
+@pytest.mark.parametrize("example", ["- ```sh\n  pytest -q\n  ```", "1. ```\n   pytest\n   ```\n2. Passed", "- Ran:\n  ```sh\n  pytest"])
+def test_a_code_block_in_a_list_saves_as_sent_with_every_section_below_it(shared_build, example):
+    _, read, edit, save = shared_build
+    edit("# T\n\n## Plan\n\nSeen.\n\n## Review\n\nLooked.\n\n## Needs your word\n\n- [q1] Which port?\n\n## Change log\n")
+    closed = f"{example}\n  ```" if "Ran" in example else example
+    for state in (example, f"{closed}\n\nAgain."):
+        save(f"## Build\n\n{state}\n", read().version)
+        assert read().body_markdown == (
+            f"# T\n\n## Plan\n\nSeen.\n\n## Build\n\n{closed if state == example else state}\n\n## Review\n\nLooked.\n\n"
+            "## Needs your word\n\n- [q1] Which port?\n\n## Change log\n")
+
+
 def test_a_section_the_user_added_can_be_answered_in_place(shared_build):
     _, read, edit, save = shared_build
     edit("# T\n\n## Build\n\nPassed.\n\n## My notes\n\nWhy twice?\n\n## Change log\n")

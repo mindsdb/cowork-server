@@ -220,6 +220,17 @@ def test_a_quote_of_a_plan_the_user_story_never_held_stays(store):
     assert store.converted(item)
 
 
+def test_a_plan_with_code_on_a_bullets_line_is_found_as_the_earlier_build_added_it(store):
+    """That build read the fence that closes the code as one that opens, and added another one below the plan."""
+    plan = f"{PLAN}\n\n- ```sh\n  pytest -q\n  ```"
+    item = store.item(request="", plan=None, notes="")
+    store.edit(item.notes_page_id, f"{REQUEST}\n\n{plan}\n```\n\n{NOTES}")
+    store.sign(item, plan=plan, saves=False)
+    store.start()
+    assert store.head(item.notes_page_id) == plan
+    assert "It runs a minute late" in store.head(item.findings_page_id)
+
+
 def test_a_quote_the_user_edited_stays_as_they_left_it(store):
     item = store.item(request="", notes="")
     edited = findings_page(plan=QUOTE.replace("once a minute", "once an hour"))

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from cowork.factory.findings_section import (
-    answer_line, merged_questions, page_lines, read_needs_your_word, with_answer,
+    answer_line, merged_questions, page_lines, read_needs_your_word, sections, unclosed_block_end, with_answer,
 )
 
 PAGES_DIR = Path(__file__).parent / "fixtures" / "findings_pages"
@@ -108,6 +108,47 @@ def test_a_fence_closes_only_with_its_own_character_at_least_as_long():
 
 def test_a_fence_that_never_closes_hides_everything_below_it():
     assert keys(section("- [q1] Before?", "~~~", "- [q2] After?", "  **Answer (user):** Hidden.")) == (["q1"], [])
+
+
+@pytest.mark.parametrize("example", [
+    "- ```sh\n  {}\n  ```", "* ~~~\n  {}\n\n  {}\n  ~~~~", "1. ```\n   {}\n   ```", "10) ```\n    {}\n    ```",
+    "- One\n  - ```\n    {}\n    ```", "- One\n  - Two\n\n    ```\n    {}\n    ```", "- - ```\n    {}\n    ```",
+    "-\t```\n\t{}\n\t```", "- ````\n  ```\n  {}\n  ````",
+    "- ```sh\n  {}", "- ```sh\n  {}\n- Passed",
+], ids=["a bullet", "tildes", "a number", "a long number", "a nested item", "a nested item's later line", "two marks",
+        "a tab", "a longer fence", "never closed", "ended by the next item"])
+def test_a_fence_right_after_a_list_mark_ends_with_its_item_and_hides_nothing_below_it(example):
+    """Markdown opens a code block there, so the fence line that closes it opens none."""
+    hidden = example.replace("{}", "- [q7] Inside?")
+    text = section("- [q1] Before?", hidden, "- [q2] After?", "", "```", "- [q8] In a block of its own?", "```")
+    assert keys(text) == (["q1", "q2"], [])
+    page = f"## Build\n\n{example.replace('{}', '# A comment')}\n\n## Review\n\nPassed.\n"
+    assert [name for name, _ in sections(markdown=page)] == ["", "## Build", "## Review"]
+    assert unclosed_block_end(example) is None
+
+
+@pytest.mark.parametrize(("text", "end"), [
+    ("```sh\npytest", "```"), ("- Ran:\n  ```sh\n  pytest", "  ```"), ("- Ran:\n   ~~~~\n   pytest", "   ~~~~"),
+    ("<!-- later", "-->"), ("- Later:\n  <!-- this", "  -->"), ("- ```sh\n  pytest\n\n```\nnpm test", "```"), ("Done.", None),
+])
+def test_an_open_block_closes_at_the_indent_it_opens_at(text, end):
+    """A line at the margin would end the list item, and the fence with it, and then open a block of its own."""
+    assert unclosed_block_end(text) == end
+
+
+@pytest.mark.parametrize("item", ["- [q1] Before?", "- [q1] Before?\n  - One", "- [q1] Before?\n\n  Text.\n  1. One"])
+def test_a_fence_left_open_in_a_list_item_ends_with_the_item(item):
+    indent = " " * (len(item.splitlines()[-1]) - len(item.splitlines()[-1].lstrip()) + 2)
+    text = section(item, "", f"{indent}```sh", f"{indent}pytest", "", "- [q2] After?", "", "```", "- [q8] In a block of its own?", "```")
+    assert keys(text) == (["q1", "q2"], [])
+
+
+def test_a_two_megabyte_page_of_lists_reads_in_under_a_second():
+    for line in ("- " * 1_000 + "\n", "- " * 1_000_000, "- [q1] One?\n  - ```sh\n    x\n", "\t- a\n", "1. ```\n"):
+        text = f"{line * (2 * 1024 * 1024 // len(line))}\n{section('- [q1] Below?')}"
+        started = time.perf_counter()
+        assert keys(text) == (["q1"], [])
+        assert time.perf_counter() - started < 1.0
 
 
 def test_a_repeated_question_takes_the_later_copys_text_as_one_block():

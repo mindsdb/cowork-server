@@ -21,7 +21,7 @@ from cowork.factory import library
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.dialect import bound_db_uri
 from cowork.factory.findings_document import findings_page_id
-from cowork.factory.findings_section import _appended_text, sections
+from cowork.factory.findings_section import _LEADING_BLANK_LINES, _appended_text, sections, unclosed_block_end
 from cowork.factory.findings_stages import EARLIER_DESCRIPTION, demoted, section_text, with_section
 from cowork.factory.handoffs import stage_names
 from cowork.factory.library_contracts import PageActor
@@ -150,13 +150,21 @@ def _signed_version(*, session: Session, story: LibraryPageRow, signed: AskRow) 
     )).first()
 
 
+def _as_the_earlier_build_added_it(plan: str) -> str:
+    """The signed ``plan`` as the earlier build added it to the page: without the blank lines it starts with, and with
+    an open code fence or comment closed at the margin. That build read a fence right after a list mark as text."""
+    text = _LEADING_BLANK_LINES.sub("", plan)
+    end = unclosed_block_end(text, in_items=False)
+    return text if end is None else text + ("" if text.endswith(("\n", "\r")) else "\n") + end.strip()
+
+
 def _keep_the_plan_alone(*, session: Session, story: LibraryPageRow, signed: AskRow, at: datetime) -> _Earlier | None:
     """Save the signed plan as the User story's whole text, under its sign-off's id, which makes that version the
     signed one, and answer what stood around it.
 
     None, with nothing saved, for a page that doesn't hold the plan just as the earlier build added it, such as one
     the user edited, and for a plan whose sign-off saved it alone, where the user wrote the text around it since."""
-    draft = _appended_text(markdown=signed.summary)
+    draft = _as_the_earlier_build_added_it(signed.summary)
     if not draft.strip() or _signed_version(session=session, story=story, signed=signed) is not None:
         return None
     head = library._markdown(body=library._head_body(session=session, page=story))
@@ -201,7 +209,7 @@ def _with_plan_named(
     if version is not None:
         line = signed_version_line(version)
     else:
-        version = _version_that_holds(session=session, story=story, draft=_appended_text(markdown=signed.summary))
+        version = _version_that_holds(session=session, story=story, draft=_as_the_earlier_build_added_it(signed.summary))
         if version is None:
             return markdown
         # That version holds other text too.
