@@ -40,6 +40,8 @@ from cowork.coding.redaction import (
     sanitize_reporting_cuts,
     sanitize_with_remaining_budget,
 )
+from cowork.factory.access import readable_owner, session_owner
+from cowork.factory.caller import in_org_mode
 from cowork.factory.contract import SESSION_EVENT_KINDS
 from cowork.factory.dialect import on_postgresql
 from cowork.factory.environment import factory_desktop_owner
@@ -47,10 +49,11 @@ from cowork.factory.events import (
     ENVELOPE_FIELDS, NOT_BACK_REASON, PROCESS_EXIT_REASON, FactoryEvent, MailSent, Stopped, ToolUsed, TurnEnded,
     TurnStarted, UsageRequest, WorkItemChanged, WorkItemCreated,
 )
+from cowork.factory.hidden_prompts import hide_in_event
 from cowork.factory.inbox_new import mark_new
 from cowork.factory.input_contracts import MAX_INPUT_SPANS
 from cowork.factory.epoch import writable_stream
-from cowork.factory.models import STREAM_ROW_ID, FactoryEventRow, FactorySessionRow, FactoryStreamState
+from cowork.factory.models import STREAM_ROW_ID, FactoryEventRow, FactoryStreamState
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import update_session_records
 from cowork.factory.session_rows import project_session_event
@@ -131,7 +134,7 @@ class StreamPosition(NamedTuple):
 
 
 class UnknownSession(LookupError):
-    """The signed-in owner has no Agents row with the session's id."""
+    """The reader sees no Agents row with the session's id."""
 
 
 class EventCursor(NamedTuple):
@@ -620,7 +623,7 @@ class SessionEventsPage(BaseModel):
 
 
 def read_session_events(
-    *, db_uri: str, session_id: str, owner: str | None, after: int, limit: int,
+    *, db_uri: str, session_id: str, reader: str | None, after: int, limit: int,
 ) -> SessionEventsPage:
     """Up to ``limit`` of the session's events of ``SESSION_EVENT_KINDS``
     with ``seq`` above ``after``, in ``seq`` order, read with the stream's
@@ -633,11 +636,13 @@ def read_session_events(
     event past the ``as_of_seq`` it answers, even if the two reads ever stop
     sharing one snapshot.
 
-    With an ``owner``, the session must be one of the owner's Agents rows, or
-    it raises ``UnknownSession``, and only the owner's events count, so a
-    stray event of another account on the same session never shows. With no
-    owner, outside the Factory desktop, every event of the session counts, as
-    the stream sends every event in full there.
+    With a ``reader``, the session must be one of the Agents rows that person
+    may read, or it raises ``UnknownSession``: on the desktop their own, and in
+    org mode one of a project they see (``access.readable_owner``). Only the
+    events of the agent's author count, so a stray event of another account on
+    the same session never shows. With no reader, outside the Factory desktop,
+    every event of the session counts, as the stream sends every event in full
+    there.
     """
     with read_transaction(db_uri=db_uri) as session:
         position = read_stream_position(session=session)
@@ -645,29 +650,31 @@ def read_session_events(
             FactoryEventRow.session_id == session_id, col(FactoryEventRow.kind).in_(SESSION_EVENT_KINDS),
             FactoryEventRow.seq > after, FactoryEventRow.seq <= position.last_seq,
         )
-        if owner is not None:
-            agent = session.get(FactorySessionRow, session_id)
-            if agent is None or agent.user_id != owner:
+        if reader is not None:
+            agent = readable_owner(
+                session=session, owner=session_owner(session=session, session_id=session_id), reader=reader,
+            )
+            if agent is None:
                 raise UnknownSession(session_id)
-            query = query.where(FactoryEventRow.user_id == owner)
+            query = query.where(FactoryEventRow.user_id == agent.author)
         # One row past the page says whether another page follows.
         rows = session.exec(query.order_by(col(FactoryEventRow.seq)).limit(limit + 1)).all()
-    items = page_frames(rows=rows, limit=limit)
+    items = page_frames(rows=rows, limit=limit, reader=reader)
     return SessionEventsPage(
         items=items, as_of_seq=position.last_seq, epoch=position.epoch, more=len(rows) > len(items),
     )
 
 
-def page_frames(*, rows: Sequence[FactoryEventRow], limit: int) -> list[FactoryEventFrame]:
-    """The frame bodies of the first ``limit`` of ``rows``, in order, as one
-    page holds them: the page stops before the row whose body would take its
+def page_frames(*, rows: Sequence[FactoryEventRow], limit: int, reader: str | None) -> list[FactoryEventFrame]:
+    """The frame bodies of the first ``limit`` of ``rows`` for ``reader``
+    (``frame_body``), in order, as one page holds them: the page stops before the row whose body would take its
     items' JSON past ``SESSION_EVENTS_PAGE_BYTES``, and keeps at least one.
     A reader whose page holds fewer items than it read rows says that more
     follow."""
     items: list[FactoryEventFrame] = []
     size = 0
     for row in rows[:limit]:
-        item = frame_body(row=row)
+        item = frame_body(row=row, reader=reader)
         size += len(item.model_dump_json().encode())
         if items and size > SESSION_EVENTS_PAGE_BYTES:
             break
@@ -693,10 +700,15 @@ def parse_after(*, value: str) -> EventCursor | None:
     return parse_event_id(value=value)
 
 
-def frame_body(*, row: FactoryEventRow) -> FactoryEventFrame:
-    """The body a stream frame carries for the owner's own ``row``, which
+def frame_body(*, row: FactoryEventRow, reader: str | None = None) -> FactoryEventFrame:
+    """The body a stream frame carries for ``row``, which
     ``GET SESSION_EVENTS_PATH`` and ``GET WORK_ITEM_EVENTS_PATH`` answer as an
     item too.
+
+    A ``reader`` other than the row's own person gets it without the words
+    that person typed (``hidden_prompts.hide_in_event``). The desktop names no
+    reader, since it reads its one person's rows alone. In org mode a call
+    that names none raises, so no caller sends a prompt by leaving it out.
 
     ``partial_fields`` comes with every work item event, and with any other
     event whose row stores it, as a chat kind's row stored since its cut
@@ -707,7 +719,12 @@ def frame_body(*, row: FactoryEventRow) -> FactoryEventFrame:
     if row.kind in _WORK_ITEM_KINDS and partial_fields is None:
         # Earlier rows carry no record of what the preview omitted.
         partial_fields = list(row.data)
-    return FactoryEventFrame(**row.model_dump(exclude={"partial_fields"}), partial_fields=partial_fields)
+    if reader is None and in_org_mode():
+        raise ValueError("an event's body names its reader in org mode")
+    data = row.data
+    if reader is not None and reader != row.user_id:
+        data, partial_fields = hide_in_event(kind=row.kind, data=data, partial_fields=partial_fields)
+    return FactoryEventFrame(**row.model_dump(exclude={"data", "partial_fields"}), data=data, partial_fields=partial_fields)
 
 
 def sse_frame(*, row: FactoryEventRow, epoch: int, desktop_owner: str | None = None) -> str:

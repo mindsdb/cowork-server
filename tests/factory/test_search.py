@@ -552,8 +552,8 @@ def test_search_looks_up_item_labels_by_primary_key_and_avoids_per_item_subqueri
             queries.append((statement, parameters))
         event.listen(connection, "before_cursor_execute", capture)
         try:
-            _agents(session=db, owner="owner", needle="match")
-            _work_items(session=db, owner="owner", needle="match")
+            _agents(session=db, owner="owner", audience=None, needle="match")
+            _work_items(session=db, owner="owner", audience=None, needle="match")
         finally:
             event.remove(connection, "before_cursor_execute", capture)
         # The agent search first reads the owner's coordinators, to leave out a deleted project's.
@@ -621,7 +621,7 @@ def test_the_step_labels_take_one_read_for_every_hit_and_none_at_built_in_steps(
             connection = db.connection()
             event.listen(connection, "before_cursor_execute", count)
             try:
-                hits = _work_items(session=db, owner="owner", needle=needle)
+                hits = _work_items(session=db, owner="owner", audience=None, needle=needle)
             finally:
                 event.remove(connection, "before_cursor_execute", count)
         return len(hits), len(sent)

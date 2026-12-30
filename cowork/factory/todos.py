@@ -37,6 +37,7 @@ from cowork.factory.library_purge import PageFileKept, clear_own_marker, settle_
 from cowork.factory.models import (
     AgentsViewRow,
     AskRow,
+    FactoryEventRow,
     FactoryHostedTab,
     FactorySessionRecordRow,
     FactoryWorkItemCommentRow,
@@ -270,8 +271,9 @@ def _removable(*, session: Session, row: FactoryWorkItemRow) -> LibraryPageRow |
 
 
 def delete_todo(*, db_uri: str, owner: str, work_item_id: str) -> None:
-    """Delete a to-do that never started: its row and the rows that belong to it, its note page and any saved list
-    filter that names it. Then append ``work_item.deleted``; the to-do's earlier events stay.
+    """Delete a to-do that never started: its row and the rows that belong to it, its note page, its events and any
+    saved list filter that names it. Then append ``work_item.deleted``, the one event left of it, which holds none of
+    the person's words.
 
     In a project with its own Library folder, the note's file is in the folder the person picked, so a first write
     gives back a file an earlier delete of the note left aside, at the path its marker records, and records where
@@ -318,6 +320,10 @@ def delete_todo(*, db_uri: str, owner: str, work_item_id: str) -> None:
             session.flush()
             # The note's file goes last, after every refusal.
             delete_work_item_note_in_transaction(session=session, page=note, marked=marked)
+            # Its events hold its titles, and nothing could show them once the row that says whose they are is gone.
+            session.exec(delete(FactoryEventRow).where(
+                col(FactoryEventRow.user_id) == owner, col(FactoryEventRow.work_item_id) == work_item_id,
+            ))
             append_in_transaction(session=session, event=WorkItemDeleted(
                 user_id=owner, project_id=project_id, work_item_id=work_item_id,
                 data=WorkItemDeletedData(work_item_id=work_item_id),
