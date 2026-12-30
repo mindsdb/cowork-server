@@ -285,7 +285,8 @@ async def voice_session(
             "voice": body.elevenlabs_voice,
             "voiceName": remembered.get("name") if remembered.get("id") == body.elevenlabs_voice else None,
             "model": model,
-            # False: GPT-Live still speaks, so the app mutes its audio and
+            # False only from an inference that predates text-only sessions:
+            # GPT-Live then still speaks, so the app mutes its audio and
             # relays its transcript (session.output_transcript.delta).
             "textOnly": voice.speaks_text_only(created),
         }

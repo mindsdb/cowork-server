@@ -567,7 +567,8 @@ async def test_status_adds_the_elevenlabs_group_while_audio_is_available(inferen
 
     assert [v["name"] for v in status["voices"]] == list(voice.VOICE_STYLES)
     assert status["elevenlabsVoices"] == [
-        {"id": SPEAKER, "name": "Ava", "description": None, "labels": {"accent": "american"}, "hasSample": True},
+        {"id": SPEAKER, "name": "Ava", "description": None, "category": None, "labels": {"accent": "american"},
+         "hasSample": True},
     ]
     assert status["elevenlabsDefaultVoice"] == {"id": SPEAKER, "name": "Ava"}
 
@@ -658,6 +659,8 @@ def relay(monkeypatch, elevenlabs):
             self.sent = []
             self.replies: asyncio.Queue = asyncio.Queue()
             self.closed = False
+            self.close_code = None
+            self.close_reason = ""
 
         async def send(self, text):
             self.sent.append(text)
@@ -674,6 +677,9 @@ def relay(monkeypatch, elevenlabs):
             reply = await self.replies.get()
             if reply is None:
                 raise ConnectionError("upstream dropped")
+            if isinstance(reply, tuple):  # inference closes: (code, reason)
+                self.close_code, self.close_reason = reply
+                raise StopAsyncIteration
             return reply
 
         async def close(self):
@@ -681,8 +687,14 @@ def relay(monkeypatch, elevenlabs):
 
     async def connect(url, credential):
         state.connected.append((url, credential))
-        if state.fail:
+        if state.fail is True:
             raise OSError("no route")
+        if state.fail:
+            from websockets.datastructures import Headers
+            from websockets.exceptions import InvalidStatus
+            from websockets.http11 import Response
+
+            raise InvalidStatus(Response(state.fail, "refused", Headers()))
         state.upstream = Upstream()
         return state.upstream
 
@@ -831,3 +843,25 @@ def test_no_http_route_answers_on_the_relay_path(method):
     """The cloud Ingress for /api/v1/voice/relay has no auth-url, as the realtime socket's hasn't."""
     response = _relay_client().request(method, "/api/v1/voice/relay")
     assert response.status_code in (404, 405)
+
+
+@pytest.mark.parametrize("status", [401, 402, 403, 429])
+def test_inference_refusing_the_handshake_closes_with_its_code(relay, status):
+    relay.fail = status
+    client = _relay_client()
+    ticket = _relay_ticket(client).json()["ticket"]
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+            ws.receive_text()
+    assert closed.value.code == 4000 + status
+
+
+def test_inference_s_own_close_reaches_the_app_unchanged(relay):
+    client = _relay_client()
+    ticket = _relay_ticket(client).json()["ticket"]
+    with client.websocket_connect(f"/api/v1/voice/relay?ticket={ticket}", headers=RELAY_ORIGIN) as ws:
+        ws.send_text(json.dumps({"type": "start", "voice": SPEAKER}))
+        relay.upstream.replies.put_nowait((4402, "insufficient_balance"))
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_text()
+    assert (closed.value.code, closed.value.reason) == (4402, "insufficient_balance")

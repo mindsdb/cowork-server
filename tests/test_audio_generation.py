@@ -226,7 +226,7 @@ class _Inference:
         self.requests: list[httpx.Request] = []
         self.voices = {"voices": [
             {"voice_id": VOICE, "name": "Ava", "labels": {"accent": "american", "gender": "female"},
-             "description": "warm, confident", "preview_url": SAMPLE},
+             "description": "warm, confident", "category": "premade", "preview_url": SAMPLE},
             {"voice_id": "voiceNoSample", "name": "Bo", "preview_url": "https://evil.example/x.mp3"},
             {"voice_id": "bad id", "name": "Skipped"},
         ]}
@@ -292,7 +292,7 @@ def test_the_voice_list_hides_sample_urls_and_is_kept(client, audio_settings, in
     second = client.get("/api/v1/audio/voices").json()
 
     assert first == second == {"voices": [
-        {"id": VOICE, "name": "Ava", "description": "warm, confident",
+        {"id": VOICE, "name": "Ava", "description": "warm, confident", "category": "premade",
          "labels": {"accent": "american", "gender": "female"}, "hasSample": True},
         {"id": "voiceNoSample", "name": "Bo", "labels": {}, "hasSample": False},
     ], "voice": {"id": VOICE, "name": "Ava"}}

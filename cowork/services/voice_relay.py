@@ -22,6 +22,11 @@ text frame with a ``type``:
 * relay → app: ``audio {utterance, audio, alignment?}``, ``done {utterance}``,
   ``error {code, message}``.
 
+Inference closes with 4000 + an HTTP status (4401, 4402, 4403, 4429, …), at
+connect or later; that code and reason reach the app unchanged. Inference
+enforces its own idle (60 s) and length (1 h) limits; this side's are a little
+longer, so inference's close is the one the app normally sees.
+
 This side checks only what it must: the frame types, their size, and that
 ``start`` names the voice and model the ticket was minted for. Idle and
 whole-call limits close the pipe; an upstream that can't be reached or drops
@@ -51,9 +56,10 @@ MAX_CLIENT_FRAME_BYTES = 16 * 1024
 #: Inference's frames carry audio chunks, base64.
 MAX_UPSTREAM_FRAME_BYTES = 1024 * 1024
 #: Nothing either way for this long closes the relay; the app opens another.
-IDLE_S = 120.0
-#: No call's relay lasts longer.
-MAX_RELAY_S = 3600.0
+#: Past inference's 60 s, so its close normally comes first.
+IDLE_S = 75.0
+#: No call's relay lasts longer; past inference's hour.
+MAX_RELAY_S = 3660.0
 CONNECT_TIMEOUT_S = 10.0
 CLIENT_TYPES = frozenset({"start", "text", "flush", "cancel"})
 UNAVAILABLE = "The voice relay isn't available right now."
@@ -157,6 +163,13 @@ def check_client_frame(text: Any, claims: RelayClaims) -> str | None:
     return None
 
 
+def _refused_status(exc: BaseException) -> int | None:
+    """The HTTP status of a refused handshake (websockets' InvalidStatus), if any."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) and 400 <= status < 600 else None
+
+
 def error_frame(code: str, message: str) -> str:
     return json.dumps({"type": "error", "code": code, "message": message})
 
@@ -185,7 +198,12 @@ async def pipe(websocket, claims: RelayClaims, credential: str, *, connect=None)
 
     try:
         upstream = await (connect or _connect)(claims.url, credential)
-    except Exception:
+    except Exception as exc:
+        status = _refused_status(exc)
+        if status is not None:
+            # Inference refused the handshake (401, 402, 403, 429…): its code, as it would close.
+            await websocket.close(code=4000 + status, reason=f"upstream_{status}")
+            return
         await websocket.send_text(error_frame("relay_unavailable", UNAVAILABLE))
         await websocket.close(code=1011)
         return
@@ -215,9 +233,14 @@ async def pipe(websocket, claims: RelayClaims, credential: str, *, connect=None)
                 idle.touch()
                 await websocket.send_text(frame)
         except Exception:
+            pass
+        code = getattr(upstream, "close_code", None)
+        if isinstance(code, int) and 4000 <= code < 5000:
+            outcome["upstream_code"] = (code, str(getattr(upstream, "close_reason", "") or "")[:120])
+        elif code in (1000, 1001):
+            outcome["upstream_closed"] = True
+        else:
             outcome["dropped"] = True
-            return
-        outcome["upstream_closed"] = True
 
     async def watchdog() -> None:
         started = time.monotonic()
@@ -254,6 +277,9 @@ async def pipe(websocket, claims: RelayClaims, credential: str, *, connect=None)
         elif limit := outcome.get("limit"):
             await websocket.send_text(error_frame(f"relay_{limit}", "The voice relay closed."))
             await websocket.close(code=1000)
+        elif upstream_code := outcome.get("upstream_code"):
+            # Inference's own close (4000 + an HTTP status): forwarded as it came.
+            await websocket.close(code=upstream_code[0], reason=upstream_code[1])
         elif outcome.get("dropped"):
             await websocket.send_text(error_frame("relay_unavailable", UNAVAILABLE))
             await websocket.close(code=1011)

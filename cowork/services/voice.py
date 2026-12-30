@@ -164,6 +164,7 @@ class ElevenLabsVoice(CamelResponse):
     id: str
     name: str
     description: str | None = None
+    category: str | None = None
     labels: dict[str, str] = Field(default_factory=dict)
     has_sample: bool = False
 
@@ -289,10 +290,10 @@ TEXT_ONLY = {"output_modalities": ["text"]}
 
 
 def speaks_text_only(created: Any) -> bool:
-    """Whether GPT-Live's answer says the session sends text only. Neither
-    inference (which drops fields it doesn't know) nor OpenAI's Live reference
-    has the field yet, so today this is False and the app mutes GPT-Live's
-    audio and relays its transcript instead (``relay.textOnly``)."""
+    """Whether GPT-Live's answer says the session sends text only, as
+    inference echoes it in ``session.output_modalities``. An inference that
+    predates the field answers without it: the app then mutes GPT-Live's audio
+    and relays its transcript instead (``relay.textOnly`` false)."""
     session = created.get("session") if isinstance(created, dict) else None
     return isinstance(session, dict) and session.get("output_modalities") == ["text"]
 

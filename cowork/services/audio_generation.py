@@ -171,6 +171,7 @@ def parse_voices(payload: object) -> tuple[list[dict], dict[str, str]]:
             "id": voice_id,
             "name": name,
             **({"description": d} if (d := _text(row.get("description"), 300)) else {}),
+            **({"category": c} if (c := _text(row.get("category"), 40)) else {}),
             "labels": {k: v for k, v in ((str(k)[:40], _text(v, 60)) for k, v in list(labels.items())[:12]) if v},
         }
         sample = row.get("preview_url")
