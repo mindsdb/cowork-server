@@ -860,6 +860,11 @@ class OpenAsk(Ask):
     rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)
     opened_seq: int = 0
     project_id: str
+    #: In org mode, the person whose agent or window opened the ask; left out on the desktop.
+    author_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The ask is another person's, and the words that person typed were left out of it
+    #: (``hidden_prompts``). An ask that held none says nothing.
+    prompt_hidden: bool = Field(default=False, exclude_if=lambda value: not value)
     #: Who opened the ask: ``engine`` for a Codex engine's own approval or
     #: question, ``mcp`` for an agent's ``ask_user`` call, and so on.
     source: EventSource

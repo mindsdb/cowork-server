@@ -955,7 +955,7 @@ async def test_a_codex_writers_relaunch_names_the_folder_repository_add_gave_it_
         item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=work_item_id)
         target = repository_asks._check(session_id=session_id, scope=scope, item=item, repository="docs",
                                         reason="The docs site documents the retry setting.")
-        added = repository_asks._add(session_id=session_id, scope=scope, target=target)
+        added = repository_asks._add(session_id=session_id, scope=scope, target=target, ask_id="allowed")
         await exited(client=client, agent=Agent(session_id, seq, CONVERSATION), quitting=True, exit_code=None,
                      pid=CODEX_PID)
         restored = await relaunch(client=client, session_id=session_id, intent="restore", seq=seq)

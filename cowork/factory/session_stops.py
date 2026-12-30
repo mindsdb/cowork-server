@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from cowork.factory import session_wrap_up
-from cowork.factory.contract import COWORK_MCP_SERVER, StopHow, WrapUpCause
+from cowork.factory.contract import COWORK_TOOL_PREFIX, StopHow, WrapUpCause
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.linear_contracts import APPROVED_LINEAR_DECISIONS
 from cowork.factory.models import FactoryEventRow
@@ -93,14 +93,12 @@ _GAP_LINES = {"no_row": "stop_no_row", "dialog": "stop_dialog", "unconfirmed": "
 #: The decisions that let the asking agent's tool run, so a Stop now that waited on the ask waits for that tool too.
 #: A Linear card names what it approved as its decision, and its write to Linear is still under way.
 _ALLOWING_DECISIONS = frozenset({"allow", *ALLOWS}) | APPROVED_LINEAR_DECISIONS
-#: The prefix a Claude Code tab gives each Cowork MCP tool's name. A Codex engine's ``tool.used`` names the tool
-#: without it, so an ask's grant and the tool's use can spell the same tool two ways.
-_COWORK_TOOL_PREFIX = f"mcp__{COWORK_MCP_SERVER}__"
 
 
 def _same_tool(*, used: object, allowed: str) -> bool:
-    """Whether a ``tool.used`` event's tool name is the allowed tool's, with or without the Cowork MCP prefix."""
-    return isinstance(used, str) and used.removeprefix(_COWORK_TOOL_PREFIX) == allowed.removeprefix(_COWORK_TOOL_PREFIX)
+    """Whether a ``tool.used`` event's tool name is the allowed tool's. A Codex engine's event names a Cowork tool
+    without ``COWORK_TOOL_PREFIX``, so an ask's grant and the tool's use can spell the same tool two ways."""
+    return isinstance(used, str) and used.removeprefix(COWORK_TOOL_PREFIX) == allowed.removeprefix(COWORK_TOOL_PREFIX)
 
 
 def _phase(*, row: SessionProjection, attempt: StopAttempt, phase: StopPhase, event: FactoryEventRow) -> SessionProjection:
@@ -221,7 +219,8 @@ def _feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAt
     if attempt.how == "wrap_up":
         return session_wrap_up.feedback(row=row, event=event, attempt=attempt) if attempt == row.stop_attempt else row
     if event.kind == "stopped":
-        if attempt.phase not in _DELIVERED and row.state not in {"idle", "waiting_outside"}:
+        if (attempt.phase not in _DELIVERED and row.state not in {"idle", "waiting_outside"}
+                and event.data.get("no_process") is not True):
             return row
         if attempt.sent_at and event.at < attempt.sent_at:
             return row

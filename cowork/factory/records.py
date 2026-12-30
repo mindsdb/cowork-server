@@ -61,7 +61,8 @@ logger = logging.getLogger(__name__)
 #: version, with the old shape kept to read old rows.
 SCHEMA_VERSION = 1
 
-InterventionActor = Literal["user", "coordinator", "auto"]
+#: ``teammate``: someone else who may stop the person's agent did (``cowork.factory.cloud_stops``).
+InterventionActor = Literal["user", "coordinator", "auto", "teammate"]
 
 #: Which intervention an answered ask writes. A next-agent answer is a start,
 #: recorded in the next agent's ``launch``, or a Not now, which starts nothing,
@@ -581,9 +582,10 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
                     turn_index=event.data.turn_index,
                 )
         case "stopped" | "resumed":
+            by_teammate = event.kind == "stopped" and event.data.stopped_by is not None
             _add_intervention(
                 session=session, record=record, kind="resume" if event.kind == "resumed" else "stop",
-                actor="user", at=at, source=event.source,
+                actor="teammate" if by_teammate else "user", at=at, source=event.source,
                 turn_index=event.data.turn_index,
             )
         case "interrupted" | "failed":

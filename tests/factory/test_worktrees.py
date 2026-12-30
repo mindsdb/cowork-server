@@ -51,7 +51,7 @@ from cowork.factory.repository_import import add_repositories, preview_repositor
 from cowork.factory.repository_import_contract import RepositoryImportSelection
 from cowork.factory.session_end import end_session
 from cowork.factory.work_item_contracts import NO_CODE_AGENTS, RepositorySelection, WorkItemCreate
-from cowork.factory.work_item_branch import branch_repositories
+from cowork.factory.work_item_branch import NoRepository, branch_repositories
 from cowork.factory.work_items import WorkItemNotFound, create_work_item, get_work_item, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction
 from cowork.models.project import Project
@@ -2315,7 +2315,7 @@ def test_a_next_agents_repository_with_no_checkout_here_has_no_folder(api):
 
 
 def test_a_writer_on_a_work_item_with_no_repository_starts_where_its_branch_step_puts_it(api):
-    """Its branch step takes the Project's repositories with a remote, even one added after the hand-off."""
+    """Its branch step takes the Project's only repository with a remote, even one added after the hand-off."""
     work_item_id = api.work_item(kind="feature")
     assert _agent_folder(api, work_item_id, "build") is None
 
@@ -2326,6 +2326,45 @@ def test_a_writer_on_a_work_item_with_no_repository_starts_where_its_branch_step
         db_uri=api.db_uri, item=get_work_item(db_uri=api.db_uri, owner_user_id="owner", work_item_id=work_item_id),
     )
     assert [repository.resource_id for repository in repositories] == ["server"]
+
+
+def test_a_writer_on_a_work_item_with_no_repository_has_no_folder_in_a_project_with_several(api):
+    """Its Start refuses until the person picks, so no folder is named and Plan still has the folder rules it had."""
+    work_item_id = api.work_item(kind="feature")
+    api.repository("server")
+    api.repository("client")
+
+    assert _agent_folder(api, work_item_id, "build") is None
+    with pytest.raises(NoRepository, match="no_repository_selected"):
+        branch_repositories(
+            db_uri=api.db_uri, item=get_work_item(db_uri=api.db_uri, owner_user_id="owner", work_item_id=work_item_id),
+        )
+
+
+def test_a_writer_has_no_folder_where_the_projects_only_repository_has_no_default_branch(
+    api, add_work_item_project_resources, tmp_path,
+):
+    work_item_id = api.work_item(kind="feature")
+    add_work_item_project_resources(RepositoryResource(
+        id="server", name="server", source_url="https://github.com/example/server", local_path=str(tmp_path),
+    ))
+
+    assert _agent_folder(api, work_item_id, "build") is None
+
+
+@pytest.mark.parametrize("kind", ["feature", "docs", "general", None])
+def test_plan_with_no_repository_gets_a_private_folder_unless_its_kind_changes_code(api, kind):
+    work_item_id = api.work_item(kind=kind)
+    api.repository("server")
+    api.repository("client")
+
+    prepared = api.prepare(work_item_id)
+
+    if kind == "feature":
+        assert (prepared.status_code, prepared.json()["error"]) == (422, "no_repository_selected")
+    else:
+        [entry] = prepared.json()["worktrees"]
+        assert (entry["resource_id"], Path(entry["path"]).name) == (None, "private")
 
 
 def test_a_reader_uses_the_work_items_branch_only_where_the_branch_step_made_it():

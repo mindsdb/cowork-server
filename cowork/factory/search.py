@@ -1,4 +1,6 @@
-"""Find the signed-in desktop user's Factory records from Cowork's search box."""
+"""Find Factory records from Cowork's search box: the signed-in desktop user's own, and in org mode the ones of every
+project the caller sees. A message stays with the person whose agents exchanged it. No column a search reads holds the
+words someone typed to an agent, except a work item's title."""
 
 from typing import Annotated, Literal, get_args
 
@@ -10,8 +12,9 @@ from sqlmodel import Session
 
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.access import Audience, caller_audience, readable
 from cowork.factory.ask_records import NONBLOCKING_ASK_KINDS, AskKind, Harness
-from cowork.factory.cloud import FactoryCaller
+from cowork.factory.cloud import FactoryCaller, learn_callers_teams, run_factory_read
 from cowork.factory.contract import LaunchMode
 from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.findings_document import findings_page_id, latest_contributors
@@ -116,12 +119,12 @@ _RUNNING_STATES = tuple(state for state in get_args(SessionState) if state_group
 _NEEDS_YOU_STATES = tuple(state for state in get_args(SessionState) if state_group(state=state) == "needs_you")
 
 
-def _item_link(*, owner: str, project: ColumnElement, item_id: ColumnElement, include_membership: bool = False):
+def _item_link(*, author: ColumnElement, project: ColumnElement, item_id: ColumnElement, include_membership: bool = False):
     # The stored ID is the work item's primary key. An agent whose projection names no work item takes its
     # membership row's.
     if include_membership:
         item_id = case((item_id.is_(None), _members.c.work_item_id), else_=item_id)
-    return and_(_items.id == item_id, _items.owner_user_id == owner, _items.project_id == project)
+    return and_(_items.id == item_id, _items.owner_user_id == author, _items.project_id == project)
 
 
 def _id_match(*, item_id: ColumnElement, needle: str) -> ColumnElement[bool]:
@@ -136,9 +139,9 @@ def _id_match(*, item_id: ColumnElement, needle: str) -> ColumnElement[bool]:
     return item_id == needle
 
 
-def _declared_step_labels(*, session: Session, owner: str, hits: list[WorkItemHit]) -> dict[str, str]:
+def _declared_step_labels(*, session: Session, authors: dict[str, str], hits: list[WorkItemHit]) -> dict[str, str]:
     """The label of each hit's ``agent_step`` by the hit's id, from the steps that the launch of its current agent
-    pinned. One read covers every hit, and none runs while each hit is at one of Factory's own steps."""
+    pinned. ``authors`` holds each hit's author by the hit's id. One read covers every hit, and none runs while each hit is at one of Factory's own steps."""
     declared = {
         hit.id: hit for hit in hits if hit.flow_step is not None and hit.agent_step is not None
         and all(step.id != hit.agent_step for step in default_steps(hit.flow_step, hit.work_kind))
@@ -149,14 +152,14 @@ def _declared_step_labels(*, session: Session, owner: str, hits: list[WorkItemHi
     item_id = projection["work_item_id"].as_string()
     agents = session.execute(select(
         item_id.label("item_id"), _sessions.c.project_id, projection["flow_agent"].as_string().label("flow_agent"),
-        projection["stage_steps"].label("stage_steps"),
+        projection["stage_steps"].label("stage_steps"), _sessions.c.user_id,
     ).where(
-        _sessions.c.user_id == owner, item_id.in_(list(declared)),
+        _sessions.c.user_id.in_(sorted(set(authors.values()))), item_id.in_(list(declared)),
     ).order_by(json_seq(projection["launch_seq"]).nulls_first())).all()
     labels: dict[str, str] = {}
     for agent in agents:
         hit = declared[agent.item_id]
-        if (agent.project_id, agent.flow_agent) != (hit.project_id, hit.flow_step):
+        if (agent.project_id, agent.flow_agent, agent.user_id) != (hit.project_id, hit.flow_step, authors[hit.id]):
             continue
         # A start clears the work item's step, so the newest launch that declares it is the one that reported it.
         for step in map(StageStep.model_validate, agent.stage_steps or ()):
@@ -165,7 +168,9 @@ def _declared_step_labels(*, session: Session, owner: str, hits: list[WorkItemHi
     return labels
 
 
-def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHit]:
+def _work_items(*, session: Session, owner: str, audience: Audience | None, needle: str) -> list[WorkItemHit]:
+    """The work items whose title or ID matches. Another person's never needs ``owner``, and its snooze is that
+    person's own."""
     item = _items
     ask = AskRow.__table__
     agent = _sessions.c
@@ -188,14 +193,17 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
     agent_state = agent.projection["state"].as_string()
     active = select(
         agent.project_id, agent.projection["work_item_id"].as_string().label("projected_id"),
-        _members.c.work_item_id.label("joined_id"), agent_state.label("state"),
+        _members.c.work_item_id.label("joined_id"), agent_state.label("state"), agent.user_id,
         of_sub_session.label("sub_session"),
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id)).where(
         # The account filter is defense in depth: a launch already refuses another account's work item
-        # (launches.approved_launch). The side bar's snapshot (snapshot.read_factory_state) does not scope agents by account.
-        agent.user_id == owner, agent_state.in_(_RUNNING_STATES),
+        # (launches.approved_launch). The side bar's snapshot (snapshot.read_factory_state) scopes agents in org mode alone.
+        readable(audience=audience, reader=owner, author=agent.user_id, project_id=agent.project_id),
+        agent_state.in_(_RUNNING_STATES),
     ).cte("active_agents")
-    needs_you_agents = select(active).where(active.c.state.in_(_NEEDS_YOU_STATES), ~active.c.sub_session).cte("needs_you_agents")
+    needs_you_agents = select(active).where(
+        active.c.user_id == owner, active.c.state.in_(_NEEDS_YOU_STATES), ~active.c.sub_session,
+    ).cte("needs_you_agents")
 
     def has_agent(*, agents: CTE) -> ColumnElement[bool]:
         return or_(
@@ -210,24 +218,29 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
     needs_you = item.state.not_in(CLOSED_WORK_ITEM_STATES) & (blocking | has_agent(agents=needs_you_agents))
     exact_id = _id_match(item_id=item.id, needle=needle)
     query = select(
-        item.id, item.project_id, item.title, item.item_type, item.state, item.work_kind,
+        item.id, item.owner_user_id, item.project_id, item.title, item.item_type, item.state, item.work_kind,
         item.flow_step, item.agent_step, item.created_at, item.updated_at, item.snoozed_until,
         needs_you.label("needs_you"), has_agent(agents=active).label("running"),
-    ).where(item.owner_user_id == owner, or_(
+    ).where(readable(audience=audience, reader=owner, author=item.owner_user_id, project_id=item.project_id), or_(
         contains(session=session, field=item.title, needle=needle), exact_id,
     )).order_by(
         exact_id.desc(), item.updated_at.desc(), item.created_at.desc(), item.id.desc(),
     ).limit(_GROUP_LIMIT)
-    hits = [WorkItemHit.model_validate(row) for row in session.execute(query).mappings()]
+    rows = session.execute(query).mappings().all()
+    hits = [WorkItemHit.model_validate(row) for row in rows]
+    authors = {row["id"]: row["owner_user_id"] for row in rows}
     # An item between an answer and its next agent's launch or turn runs as the side bar shows it (buildEntries).
-    under_way = handoffs_under_way(session=session, owner_user_id=owner) if hits else set()
-    labels = _declared_step_labels(session=session, owner=owner, hits=hits)
+    under_way: set[str] = set()
+    for author in sorted(set(authors.values())):
+        under_way |= handoffs_under_way(session=session, owner_user_id=author)
+    labels = _declared_step_labels(session=session, authors=authors, hits=hits)
     return [hit.model_copy(update={
         "running": hit.running or hit.id in under_way, "agent_step_label": labels.get(hit.id),
+        "snoozed_until": hit.snoozed_until if authors[hit.id] == owner else None,
     }) for hit in hits]
 
 
-def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
+def _agents(*, session: Session, owner: str, audience: Audience | None, needle: str) -> list[AgentHit]:
     agent = _sessions.c
     projection = agent.projection
     name = projection["name"].as_string()
@@ -242,8 +255,11 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
         projection[("pick", "launch_mode")].as_string().label("launch_mode"),
         projection[("pick", "model")].as_string().label("model"), projection[("pick", "effort")].as_string().label("effort"),
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
-        owner=owner, project=agent.project_id, item_id=projection["work_item_id"].as_string(), include_membership=True,
-    ))).where(agent.user_id == owner, agent.session_id.not_in(hidden), or_(
+        author=agent.user_id, project=agent.project_id, item_id=projection["work_item_id"].as_string(),
+        include_membership=True,
+    ))).where(readable(
+        audience=audience, reader=owner, author=agent.user_id, project_id=agent.project_id,
+    ), agent.session_id.not_in(hidden), or_(
         contains(session=session, field=name, needle=needle),
         contains(session=session, field=_items.title, needle=needle),
         _id_match(item_id=_items.id, needle=needle),
@@ -251,8 +267,8 @@ def _agents(*, session: Session, owner: str, needle: str) -> list[AgentHit]:
     return [AgentHit(**row, group=state_group(state=row["state"])) for row in session.execute(query).mappings()]
 
 
-def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
-    """The owner's listed pages that match ``q`` by their title or the words of their current text
+def _pages(*, session: Session, owner: str, audience: Audience | None, q: str) -> list[PageHit]:
+    """The listed pages ``owner`` reads that match ``q`` by their title or the words of their current text
     (``page_text_matches``), newest first, with every image after every note, so images never take a note's place
     under the limit."""
     page = LibraryPageRow.__table__
@@ -268,9 +284,9 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
         page_writer_name().label("writer_name"), ((page.c.kind == "source") & user_authored).label("writer_is_user"),
         _items.title.label("work_item_title"), _items.line_key, _items.notes_page_id,
     ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
-        owner=owner, project=page.c.project_id, item_id=page.c.work_item_id,
+        author=page.c.owner_user_id, project=page.c.project_id, item_id=page.c.work_item_id,
     ))).where(
-        page.c.owner_user_id == owner, listed(), page.c.kind.not_in(("note", "resume")),
+        readable(audience=audience, reader=owner, author=page.c.owner_user_id, project_id=page.c.project_id), listed(), page.c.kind.not_in(("note", "resume")),
         page_text_matches(session=session, q=q),
     ).order_by(page.c.kind == IMAGE_KIND, page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
     rows = session.execute(query).mappings().all()
@@ -288,7 +304,8 @@ def _pages(*, session: Session, owner: str, q: str) -> list[PageHit]:
     return hits
 
 
-def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
+def _messages(*, session: Session, owner: str, audience: Audience | None, needle: str) -> list[MessageHit]:
+    """The messages between ``owner``'s own agents, in the projects ``owner`` still sees."""
     mail = MailMessage.__table__
     sender = _sessions.alias("sender")
     recipient = _sessions.alias("recipient")
@@ -309,9 +326,11 @@ def _messages(*, session: Session, owner: str, needle: str) -> list[MessageHit]:
     )).outerjoin(recipient, and_(
         recipient.c.session_id == mail.c.to_session, recipient.c.user_id == owner, recipient.c.project_id == mail.c.project_id,
     )).outerjoin(_members, _members.c.session_id == sender.c.session_id).outerjoin(FactoryWorkItemRow.__table__, _item_link(
-        owner=owner, project=mail.c.project_id, item_id=sender.c.projection["work_item_id"].as_string(), include_membership=True,
+        author=sender.c.user_id, project=mail.c.project_id, item_id=sender.c.projection["work_item_id"].as_string(), include_membership=True,
     ))).where(
-        mail.c.user_id == owner, contains(session=session, field=mail.c.subject, needle=needle),
+        mail.c.user_id == owner, readable(
+            audience=audience, reader=owner, author=mail.c.user_id, project_id=mail.c.project_id,
+        ), contains(session=session, field=mail.c.subject, needle=needle),
     ).order_by(mail.c.created_at.desc(), mail.c.id).limit(_GROUP_LIMIT)
     return [MessageHit.model_validate(row) for row in session.execute(query).mappings()]
 
@@ -320,17 +339,23 @@ router = APIRouter(dependencies=[Depends(require(FactoryCaller)), Depends(requir
 
 
 @router.get(FACTORY_SEARCH_PATH.removeprefix("/api/v1/search"), response_model=FactorySearchResponse)
-def search_factory(*, request: Request, q: str = "") -> FactorySearchResponse:
+async def search_factory(*, request: Request, q: str = "") -> FactorySearchResponse:
     owner = start_owner(request=request)
     if not q.strip():
         return FactorySearchResponse(results=[])
+    await learn_callers_teams()
+    return await run_factory_read(lambda: _search(owner=owner, q=q))
+
+
+def _search(*, owner: str, q: str) -> FactorySearchResponse:
     with read_transaction(db_uri=get_app_settings().database.uri) as session:
         needle = folded_needle(session=session, text=q.strip())
+        audience = caller_audience(session=session)
         results = [
-            *_work_items(session=session, owner=owner, needle=needle),
-            *_agents(session=session, owner=owner, needle=needle),
-            *_pages(session=session, owner=owner, q=q),
-            *_messages(session=session, owner=owner, needle=needle),
+            *_work_items(session=session, owner=owner, audience=audience, needle=needle),
+            *_agents(session=session, owner=owner, audience=audience, needle=needle),
+            *_pages(session=session, owner=owner, audience=audience, q=q),
+            *_messages(session=session, owner=owner, audience=audience, needle=needle),
         ]
         names = project_labels(session=session, project_ids={hit.project_id for hit in results if hit.project_id})
         for hit in results:

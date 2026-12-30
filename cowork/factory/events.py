@@ -824,8 +824,8 @@ class WorkItemDeletedData(EventData):
 
 
 class WorkItemDeleted(_Envelope):
-    """The person deleted a to-do that never started, which has no comments. Its row, the rows that belong to it
-    and its note are gone; its earlier events stay in the stream."""
+    """The person deleted a to-do that never started, which has no comments. Its row, the rows that belong to it,
+    its note and its earlier events are gone."""
 
     kind: Literal["work_item.deleted"] = "work_item.deleted"
     source: Literal["sidecar"] = "sidecar"
@@ -880,6 +880,9 @@ class StopRequestedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
     how: StopHow = "now"
     interrupt_pending: bool = False
+    #: The person who stopped another person's agent (``cowork.factory.cloud_stops``). The event's ``user_id`` stays the
+    #: agent's author. Left out for the author's own Stop, and for one Cowork makes, whose source is the sidecar.
+    stopped_by: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
 
 
 #: ``typed_not_sent`` is a Stop's wrap-up's alone: some of its text may sit in the agent's box without Enter.
@@ -921,6 +924,10 @@ class StoppedData(EventData):
     #: it as it stores the event, for a Claude Code coordinator whose process still runs
     #: (``session_rows.project_session_event``).
     ends_process: bool = False
+    #: No process runs the agent, so it stops with no key sent, whatever its state (``cowork.factory.cloud_stops``).
+    no_process: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: As on ``StopRequestedData``.
+    stopped_by: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
 
 
 class StopRequested(_Envelope):

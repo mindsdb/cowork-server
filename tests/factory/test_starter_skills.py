@@ -388,8 +388,8 @@ def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it
              "reuse its ref and url", "never request a second ticket", "existing linear issue",
              "send back attempt", "ended before the person answered its draft", "earlier draft", "any note",
              "sent_back_draft", "work_item_get", "revise that draft", "resume_card_write", "manual and auto",
-             'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
-             "adds the draft to the work item's description when they sign off", "send back",
+             'step_done(agent_step="sign_off", summary=<draft>)', "repositories to add any the plan needs", "omit next",
+             "end your turn", "adds the draft to the work item's description when they sign off", "send back",
              "after the sign-off continuation", "linear_issue_create", "the full signed draft", "parent", "part_label",
              "user can edit the copy", "separate create the ticket card", "records the source and offers the next agent")
     # The draft's decision is the sign-off, never a question. Only the comparison before the draft asks one.

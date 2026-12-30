@@ -43,7 +43,7 @@ NEW_ASK_KINDS: frozenset[AskKind] = frozenset({
 #: The event kinds the rule reads; each one's transition decides whether it marks.
 INBOX_NEW_KINDS = frozenset({
     "ask.opened", "session.trust_pending", "waiting.user", "report.written", "limit.resume_needed", "failed",
-    "interrupted", "pr.state", "ci.state", "part.state", "mail.wake_blocked", "tray_send.changed",
+    "interrupted", "pr.state", "ci.state", "part.state", "mail.wake_blocked", "tray_send.changed", "stopped",
 })
 
 #: Mirrored in cowork's src/shared/factory-contract.ts (``InboxNewLineCode``),
@@ -56,7 +56,7 @@ NewLineCode = Literal[
     "trust_pending", "setup_pending", "waiting", "report.findings", "report.plan", "report.answer",
     "pr.opened", "pr.merged", "pr.closed", "ci.failing", "ci.passing_again", "part.done", "part.failed",
     "failed", "interrupted", "resume_needed", "mail.stopped", "mail.loop_stopped", "mail.permission_class",
-    "notes_answered", "reminder_due",
+    "notes_answered", "reminder_due", "stopped_by",
 ]
 _NEW_LINE_CODES: frozenset[str] = frozenset(get_args(NewLineCode))
 
@@ -102,6 +102,8 @@ class NewLineParams(BaseModel):
         default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
         exclude_if=lambda value: value is None,
     )
+    #: With ``stopped_by``: the person who stopped the agent (``StoppedData.stopped_by``). Left out when None.
+    stopped_by: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
 
 
 class NewLine(BaseModel):
@@ -276,6 +278,13 @@ def _mail_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
     return NewLine(code=f"mail.{reason}", params=NewLineParams(agent=agent, count=count))  # type: ignore[arg-type]
 
 
+def _names_who_stopped(*, session: Session, user_id: str, work_item_id: str, agent: FlowAgent | None) -> bool:
+    """Whether the entry's unread line says who stopped ``agent``."""
+    state = session.get(FactoryInboxReadState, (user_id, work_item_id))
+    return (state is not None and state.marked_seq > state.last_read_seq and state.unread_reason == "stopped_by"
+            and (state.unread_params or {}).get("agent") == agent)
+
+
 def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> NewLine | None:
     """The New line a stored event sets on its work item's entry, or None when it marks nothing."""
     kind, data = row.kind, row.data
@@ -337,8 +346,16 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
             return None
         case "part.state" if data.get("state") in ("done", "failed"):
             return NewLine(code=f"part.{data['state']}", params=NewLineParams(part=data["label"]))  # type: ignore[arg-type]
+        case "stopped" if data.get("stopped_by") is not None:
+            return NewLine(code="stopped_by", params=NewLineParams(agent=agent, stopped_by=data["stopped_by"]))
         case "mail.wake_blocked":
-            return _mail_line(session=session, row=row)
+            line = _mail_line(session=session, row=row)
+            if line is not None and line.code == "mail.stopped" and _names_who_stopped(
+                session=session, user_id=row.user_id, work_item_id=work_item_id, agent=agent,
+            ):
+                # The entry already says why the agent holds its messages, and who to ask.
+                return None
+            return line
         case "tray_send.changed" if data.get("state") == "answered":
             return NewLine(code="notes_answered", params=NewLineParams(agent=agent))
     return None

@@ -18,9 +18,11 @@ from sqlmodel import select
 from cowork import capability_tokens
 from cowork.capability_tokens import SessionScope
 from cowork.coding.project_models import RepositoryResource
+from cowork.coding.workspace import GitRunner
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory import claude_agent_view, mcp_questions, repository_asks, worktrees
 from cowork.factory.ask_answers import AskError
+from cowork.factory.branch_runs import last_branch_run
 from cowork.factory.claude_agent_view import record_sidecar_restart
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.hooks import create_hook_app
@@ -29,8 +31,8 @@ from cowork.factory.models import (
     FactoryBranchLease, FactoryBranchWorktree, FactoryWorkItemRepositoryRow, FactoryWorkItemRow, FactoryWorktree,
 )
 from cowork.factory.snapshot import read_factory_state
-from cowork.factory.work_item_contracts import RepositorySelection, WorkItemCreate
-from cowork.factory.work_items import create_work_item, get_work_item
+from cowork.factory.work_item_contracts import RepositorySelection, WorkItemCreate, WorkItemPatch
+from cowork.factory.work_items import RepositoriesFixed, create_work_item, get_work_item, patch_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.draft_pr_world import (
     BRANCH, REPOS, START, answer, asks, launch, make_pr_fix, opened, token, tool_call,
@@ -335,6 +337,37 @@ async def test_a_writers_allow_once_makes_the_branch_in_the_added_repository_and
     assert {lease.ask_id for lease in leases} == {f"go-{WRITER}"}
     item = get_work_item(db_uri=world.db_uri, owner_user_id="owner", work_item_id=world.item_id)
     assert all(repo.branch_created_at is not None for repo in item.repositories)
+
+
+async def test_a_repository_stays_while_its_allow_once_makes_the_branch_there(writer_world, monkeypatch):
+    """The person's change in another window can't take it off before the branch is recorded."""
+    world = writer_world
+    mcp_token = start_writer(world)
+    run_git = GitRunner.run
+    runs = []
+
+    def watched(self, cwd, *args, **options):
+        if args[0] == "update-ref" and not runs:
+            runs.append(last_branch_run(work_item_id=world.item_id))
+            with pytest.raises(RepositoriesFixed):
+                patch_work_item(db_uri=world.db_uri, owner_user_id="owner", work_item_id=world.item_id, patch=(
+                    WorkItemPatch(repositories=[RepositorySelection(resource_id=name) for name in REPOS])
+                ))
+        return run_git(self, cwd, *args, **options)
+
+    monkeypatch.setattr(GitRunner, "run", watched)
+    call = asyncio.create_task(add(world, mcp_token, "gamma"))
+    row = await opened(world, call=call)
+    assert row is not None
+    await answer(world, row, ALLOW)
+
+    assert (await call).result()["added"] is True
+    assert repositories(world) == ["acme/alpha", "acme/beta", "acme/gamma"]
+    run, = runs
+    assert run is not None and run.running and run.ask_id == row.ask_id
+    assert [(entry.resource_id, entry.phase) for entry in run.repositories] == [("gamma", "making")]
+    ended = last_branch_run(work_item_id=world.item_id)
+    assert ended is not None and not ended.running and [entry.phase for entry in ended.repositories] == ["done"]
 
 
 async def test_a_closed_work_item_is_refused_and_opens_no_ask(world):

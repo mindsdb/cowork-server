@@ -3,7 +3,8 @@
 Builds the app as ``create_app()`` builds it and calls every Factory route (``_factory_routes``), with an empty body and
 a placeholder for each path parameter. The database's fence is taken as active here
 (tests/factory/test_factory_cloud_organizations.py proves it on PostgreSQL). No endpoint runs: a call the gate lets
-through answers 418.
+through answers 418. The gate looks up the record a route with the rule ``AuthorWrites`` names, and none is stored here
+(tests/factory/test_factory_cloud_audience.py stores some).
 """
 
 from __future__ import annotations
@@ -25,8 +26,10 @@ from cowork.common.settings.app_settings import AppSettings, get_app_settings
 from cowork.db.scoped import MissingTenantScopeError
 from cowork.factory import cloud
 from cowork.factory.caller import caller_scope
+from cowork.factory.access import AuthorWrites
 from cowork.factory.cloud import CLOUD_ROUTES, FactoryCaller
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.models import FACTORY_METADATA
 from cowork.factory.organization_schema import SHARED_TABLES
 from cowork.server import create_app
@@ -41,9 +44,24 @@ SETTING = "COWORK_FACTORY_CLOUD_ORG_IDS"
 #: Each Factory route org mode answers, with why it is safe for many organizations. A route's reads and writes of
 #: cowork's own tables, its files and its process-wide state are what a reviewer checks before a line is added here.
 OPEN = {
-    ("GET", "/api/v1/factory/state"): "reads the Factory's own tables, for the caller's work items",
+    ("GET", "/api/v1/factory/state"): "reads the Factory's own tables, for the projects the caller sees",
     ("POST", "/api/v1/factory/work-items/todos"): "checks the Project under the caller's scope; no file, no connector",
     ("DELETE", "/api/v1/factory/work-items/{work_item_id}"): "deletes only the caller's own to-do; no file",
+    ("PATCH", "/api/v1/factory/work-items/{work_item_id}"): "edits only the caller's own work item; no file",
+    ("GET", "/api/v1/factory/work-items/{work_item_id}/events"): "reads the store alone; no words typed by another person",
+    ("GET", "/api/v1/factory/sessions/{session_id}/events"): "reads the store alone; no words typed by another person",
+    ("GET", "/api/v1/search/factory"): "reads the store alone, for the projects the caller sees",
+    ("POST", "/api/v1/factory/sessions/{session_id}/stop"): "records a stop its write checks; no process to end",
+}
+#: The routes whose author org mode answers as an unknown path, and which tell a teammate whose record it is.
+NOT_SERVED = {
+    ("POST", "/api/v1/factory/asks/{ask_id}/answer"),
+    ("PUT", "/api/v1/factory/send-records/{record_id}"),
+}
+#: What an open route answers for a record that isn't there, before its endpoint runs.
+NO_RECORD = {
+    ("DELETE", "/api/v1/factory/work-items/{work_item_id}"): "work_item_not_found",
+    ("PATCH", "/api/v1/factory/work-items/{work_item_id}"): "work_item_not_found",
 }
 
 
@@ -105,16 +123,21 @@ def test_every_factory_route_declares_the_gate_before_any_other_check():
 def test_org_mode_opens_the_pinned_routes_and_no_other():
     _, calls = _app(stop=False)
 
-    assert CLOUD_ROUTES == set(OPEN)
-    assert CLOUD_ROUTES <= set(calls)
+    assert set(CLOUD_ROUTES) == set(OPEN) | NOT_SERVED
+    assert set(CLOUD_ROUTES) <= set(calls)
+    assert {call for call, rule in CLOUD_ROUTES.items() if isinstance(rule, AuthorWrites) and not rule.served} == NOT_SERVED
 
 
-def test_a_served_organization_reaches_the_open_routes_and_finds_nothing_at_the_others(org_mode):
+def test_a_served_organization_reaches_the_open_routes_and_finds_nothing_at_the_others(
+    org_mode, factory_home, factory_work_item_project,
+):
+    run_factory_migrations(db_uri=factory_home.db_uri)
     client, calls = _app()
     answers = _answers(client, calls, _headers(SERVED))
     unknown = client.get("/api/v1/no-such-route", headers=_headers(SERVED))
 
-    assert {call for call, (status, _) in answers.items() if status == REACHED} == set(OPEN)
+    assert {call for call, (status, _) in answers.items() if status == REACHED} == set(OPEN) - set(NO_RECORD)
+    assert {call: json.loads(answers[call][1])["detail"] for call in NO_RECORD} == NO_RECORD
     assert {answer for call, answer in answers.items() if call not in OPEN} == {(404, unknown.content)}
 
 
