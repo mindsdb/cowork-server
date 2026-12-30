@@ -26,6 +26,7 @@ from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
 from tests.factory import test_factory_mcp as mcp_fixture
+from tests.support.waits import HANG_SECONDS
 
 
 caller = mcp_fixture.caller
@@ -78,7 +79,7 @@ def rows(scope):
 
 
 async def wait_for_open(scope, *, count=1):
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(HANG_SECONDS):
         while True:
             opened = [row for row in await asyncio.to_thread(rows, scope) if row.state == "open"]
             if len(opened) == count:

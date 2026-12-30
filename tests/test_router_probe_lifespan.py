@@ -22,6 +22,7 @@ from cowork.services import router_probe
 from cowork.streaming import registry
 
 from _turn_hooks import isolated_hooks
+from tests.support.waits import HANG_SECONDS
 
 
 async def test_factory_desktop_read_is_ready_while_turns_wait_for_shared_imports(boot, monkeypatch, factory_store):
@@ -307,7 +308,9 @@ async def test_probe_starts_after_bootstrap_without_blocking_and_is_drained_at_s
 
     monkeypatch.setattr(app.state.channel_ingress, "stop_all", stop_ingress)
     probe_module.run_router_startup_probe.side_effect = waiting_probe
-    async with asyncio.timeout(2):
+    # The limit only catches a hang: startup also starts and awaits Factory's
+    # hook listener, which takes more than 2 s on a loaded runner.
+    async with asyncio.timeout(HANG_SECONDS):
         async with server.lifespan(app):
             task = app.state.router_startup_probe
             await started.wait()

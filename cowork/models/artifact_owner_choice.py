@@ -53,11 +53,10 @@ class ArtifactOwnerChoice(BaseSQLModel, table=True):
     access_mode: str = Field(max_length=16, description="The mode the owner chose")
     published: bool = Field(description="False when the owner's artifact is unpublished")
     owner_user_id: UUID = Field(description="User id of the owner who chose it")
-    # The owner kept the artifact to themselves ("Only me": restricted, naming
-    # nobody). Then other members of its project don't see it in the app
-    # either (ENG-4943, cowork.services.artifact_owner_choice.owner_only_keys).
+    # "Only me", or a password save narrowing to restricted, not yet confirmed.
+    # Hides the artifact from its project's other members (owner_only_hidden).
     owner_only: bool = Field(
         default=False,
         sa_column_kwargs={"server_default": sa.false()},
-        description="The owner chose Only me",
+        description="Only the owner sees it in the app",
     )
