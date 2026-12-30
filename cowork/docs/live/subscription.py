@@ -10,20 +10,25 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
+import uuid
 from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import scope_from_principal
 from cowork.db.units import FilesystemBusy, run_efs
 from cowork.docs.changelog import MAX_BATCH_BYTES, Batch, ChangeLog, State, get_changelog
 from cowork.docs.doc_diff import size
 from cowork.docs.model import DocError
 from cowork.docs.service import Changes, changes_since, last_seq, shown_to
+from cowork.principal import Principal
 from cowork.realtime.connection import Connection
 
+from .presence import Person
 from .tokens import LiveClaims
 from .watch import live_doc
 
@@ -45,12 +50,18 @@ class Subscription:
         self._connection = connection
         self._undo: dict[int, asyncio.Future[Any]] = {}  # by the number of an edit sent here and not shown yet
         self._wake = asyncio.Event()
+        self._behind = False  # there may be batches to send
         self._check_file = False
         self._published = False
+        self._people_changed = False
+        self._people: list[Person] = []  # as the editor was last told
+        self._person: Person = {"id": uuid.uuid4().hex, "userId": self.scope.user_id, "cursor": None, "locked": []}
+        if name := _name(connection.principal):
+            self._person["name"] = name
         self.client_id = client_id
-        self.renew(claims, state)
         self._doc = live_doc(self.folder)
         self._doc.add(self)
+        self.renew(claims, state)
         self._task = asyncio.get_running_loop().create_task(self._run(), name=f"doc-subscription:{self.folder.name}")
 
     # ------------------------------------------------------------ from the handler
@@ -59,12 +70,22 @@ class Subscription:
         """New rights, for another SUBSCRIPTION_S."""
         self.claims = claims
         self._expires_at = time.monotonic() + SUBSCRIPTION_S
+        self.show()
+        self._people_changed = True  # whoever was there before hears no news
         self.enter(state)
+
+    def show(self, **fields: Any) -> None:
+        """Tell the others in the doc of this editor, with ``fields`` of it new. A reader isn't shown."""
+        self._person = {**self._person, **fields}
+        if self.claims.can_edit:
+            self._doc.presence.put(self._person)
+        else:
+            self._doc.presence.drop(self._person["id"])
 
     def enter(self, state: State) -> None:
         """The editor has ``state`` and wants what came after it."""
         self._entering: State | None = state
-        self._wake.set()
+        self.wake()
 
     @property
     def expired(self) -> bool:
@@ -87,6 +108,10 @@ class Subscription:
 
     def stop(self) -> None:
         self._task.cancel()
+        self._leave()
+
+    def _leave(self) -> None:
+        self._doc.presence.drop(self._person["id"])
         self._doc.remove(self)
 
     # ------------------------------------------------------------ from the watch
@@ -94,10 +119,15 @@ class Subscription:
     def wake(self, *, check_file: bool = False) -> None:
         """There may be something new. ``check_file``: the file isn't what the log ends with."""
         self._check_file = self._check_file or check_file
+        self._behind = True
         self._wake.set()
 
     def published(self) -> None:
         self._published = True
+        self._wake.set()
+
+    def people_changed(self) -> None:
+        self._people_changed = True
         self._wake.set()
 
     # ------------------------------------------------------------ sending
@@ -109,10 +139,18 @@ class Subscription:
                 entering, self._entering = self._entering, None
                 if entering is not None:
                     await self._opened(entering)
-                await self._catch_up()
+                if self._behind:  # not when only a caret moved: it may take reading the log
+                    self._behind = False
+                    await self._catch_up()
                 if self._published:
                     self._published = False
                     await self._send("doc.published")
+                if self._people_changed:
+                    self._people_changed = False
+                    people = self._doc.presence.others(self.scope.user_id)
+                    if people != self._people:
+                        self._people = people
+                        await self._send("doc.presence", people=people)
                 try:
                     await asyncio.wait_for(self._wake.wait(), max(0.0, self._expires_at - time.monotonic()))
                 except asyncio.TimeoutError:
@@ -126,7 +164,7 @@ class Subscription:
             await self._closed("failed")
 
     async def _closed(self, reason: str) -> None:
-        self._doc.remove(self)
+        self._leave()
         await self._send("doc.closed", reason=reason)
 
     async def _send(self, kind: str, **fields: Any) -> None:
@@ -168,7 +206,7 @@ class Subscription:
                     batches = (await self._by_the_file(self.state)).batches
                 except FilesystemBusy:
                     self._check_file = True
-                    asyncio.get_running_loop().call_later(BUSY_RETRY_S, self._wake.set)
+                    asyncio.get_running_loop().call_later(BUSY_RETRY_S, self.wake)
                     return
             if batches is None:
                 self._lost("not_in_log")
@@ -203,6 +241,14 @@ class Subscription:
                 self._undo.pop(edit["seq"], None)
                 if undo is not None:
                     edit["undo"] = undo
+
+
+def _name(principal: Principal | None) -> str | None:
+    """A name made of the email, where no directory names people: ann.lee@acme.com is Ann Lee."""
+    if principal is None or get_app_settings().tenancy_mode == "org":
+        return None
+    words = re.split(r"[._-]+", principal.email.partition("@")[0].partition("+")[0])
+    return " ".join(w.capitalize() for w in words if w) or None
 
 
 def _end(batches: list[Batch]) -> State:
