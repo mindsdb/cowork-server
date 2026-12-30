@@ -193,8 +193,20 @@ def _result(*, title, url, snippet, text, published_date) -> SearchResult:
     )
 
 
+# The search provider's own site, which its index returns for a query about
+# anything at all ("weather in Philadelphia today"): never a source.
+_PROVIDER_HOSTS = ("exa.ai",)
+
+
+def _provider_page(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return any(host == h or host.endswith(f".{h}") for h in _PROVIDER_HOSTS)
+
+
 def _results(kind: SearchKind, body) -> list[SearchResult]:
-    """The usable results of one provider's answer, at most `_NUM_RESULTS`."""
+    """The usable results of one provider's answer, at most `_NUM_RESULTS`,
+    numbered later in this order: the search provider's own pages are left
+    out first (`_provider_page`)."""
     if not isinstance(body, dict):
         return []
     items = (body.get("web") or {}).get("results") if kind == "brave" else body.get("results")
@@ -203,7 +215,7 @@ def _results(kind: SearchKind, body) -> list[SearchResult]:
         if len(results) >= _NUM_RESULTS:
             break
         url = _web_url(item.get("url")) if isinstance(item, dict) else None
-        if url is None:
+        if url is None or _provider_page(url):
             continue
         if kind == "exa":
             highlights = item.get("highlights")

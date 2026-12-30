@@ -1576,3 +1576,31 @@ def test_which_answers_lose_their_bracket_numbers(grounded, citations, strips):
 
     assert _strips_citations(fast_search.WebHandoff(search=_found(), citations=citations), grounded=grounded) is strips
     assert _strips_citations(None, grounded=False) is False
+
+
+@pytest.mark.parametrize("kind", ["mindshub", "exa"])
+def test_the_search_providers_own_pages_are_never_sources(kind):
+    def item(url, title):
+        return {"url": url, "title": title, "snippet": "s", "highlights": ["s"]}
+
+    body = {"results": [
+        item("https://exa.ai/search?q=weather", "Exa"),
+        item("https://docs.exa.ai/reference", "Exa docs"),
+        item("https://weather.gov/phi", "Philadelphia forecast"),
+        item("https://notexa.ai/x", "Not Exa"),
+        item("https://exa.ai.evil.example/x", "Lookalike"),
+    ]}
+
+    found = fast_search._parse(body, query="weather in Philadelphia today", mode="fresh", elapsed_ms=1, kind=kind)
+
+    # Left out before numbering: the first real page is source 1.
+    assert [r.url for r in found.results] == [
+        "https://weather.gov/phi", "https://notexa.ai/x", "https://exa.ai.evil.example/x",
+    ]
+    assert fast_search.sources_event(found, route="direct")["sources"][0]["n"] == 1
+
+
+def test_a_search_that_only_finds_the_providers_pages_finds_nothing():
+    body = {"results": [{"url": "https://exa.ai/", "title": "Exa"}]}
+
+    assert fast_search._parse(body, query="q", mode="fast", elapsed_ms=1) is None
