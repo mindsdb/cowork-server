@@ -169,6 +169,9 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
     item = _items
     ask = AskRow.__table__
     agent = _sessions.c
+    flow_agent = agent.projection["flow_agent"].as_string()
+    # A sub-session runs beside the stages: its own row in the side bar carries its ask, and its work item stays put.
+    of_sub_session = func.coalesce(flow_agent, "") == "sub_session"
     # Inbox assigns an ask without an explicit item to its own agent's work item.
     ask_item_id = func.coalesce(ask.c.work_item_id, agent.projection["work_item_id"].as_string())
     waits = select(ask.c.project_id, ask_item_id).select_from(
@@ -177,7 +180,7 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
         ))
     ).where(
         ask.c.user_id == owner, ask.c.state == "open", ask_item_id.is_not(None),
-        ask.c.kind.in_(SEARCH_BLOCKING_ASK_KINDS),
+        ask.c.kind.in_(SEARCH_BLOCKING_ASK_KINDS), ~of_sub_session,
     )
     blocking = tuple_(item.project_id, item.id).in_(waits)
     # Build account-scoped lists of projected and joined items, then match each work
@@ -186,12 +189,13 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
     active = select(
         agent.project_id, agent.projection["work_item_id"].as_string().label("projected_id"),
         _members.c.work_item_id.label("joined_id"), agent_state.label("state"),
+        of_sub_session.label("sub_session"),
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id)).where(
         # The account filter is defense in depth: a launch already refuses another account's work item
         # (launches.approved_launch). The side bar's snapshot (snapshot.read_factory_state) does not scope agents by account.
         agent.user_id == owner, agent_state.in_(_RUNNING_STATES),
     ).cte("active_agents")
-    needs_you_agents = select(active).where(active.c.state.in_(_NEEDS_YOU_STATES)).cte("needs_you_agents")
+    needs_you_agents = select(active).where(active.c.state.in_(_NEEDS_YOU_STATES), ~active.c.sub_session).cte("needs_you_agents")
 
     def has_agent(*, agents: CTE) -> ColumnElement[bool]:
         return or_(
@@ -199,7 +203,8 @@ def _work_items(*, session: Session, owner: str, needle: str) -> list[WorkItemHi
             tuple_(item.project_id, item.id).in_(select(agents.c.project_id, agents.c.joined_id).where(agents.c.joined_id.is_not(None))),
         )
 
-    # An open item needs the user while it holds a blocking ask or an agent that waits on the user.
+    # An open item needs the user while it holds a blocking ask or an agent that waits on the user,
+    # other than a sub-session's.
     # cowork's src/renderer/cowork/factory/inbox/inboxModel.ts holds the side bar's copy of this rule in
     # buildEntries and workItemStanding: change both together.
     needs_you = item.state.not_in(CLOSED_WORK_ITEM_STATES) & (blocking | has_agent(agents=needs_you_agents))
