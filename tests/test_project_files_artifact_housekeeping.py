@@ -11,6 +11,7 @@ from pathlib import Path
 
 import anyio
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from sqlmodel import Session
 
 from cowork.api.v1.endpoints import project_files, projects
@@ -29,7 +30,7 @@ from test_org_list_scaling import (  # noqa: F401  (fixtures)
 from test_project_files_artifact_roots import _conversation, _project
 from tests.support.pinned_responses import served_body
 
-pytestmark = pytest.mark.usefixtures("granted_product_permissions")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "granted_product_permissions")
 
 SECRET = "the-link-password"
 ARTIFACTS = ".anton/artifacts"

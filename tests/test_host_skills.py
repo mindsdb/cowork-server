@@ -439,3 +439,54 @@ class TestDashboardSkill:
     def test_leaves_inline_pages_to_their_own_skill(self, dashboard):
         for word in ("widget", 'display="inline"', "window.anton", "setState"):
             assert word not in dashboard.declarative_md
+
+    @pytest.mark.parametrize("rules", [
+        pytest.param((
+            "REROUND DISCIPLINE", 'primary="index.html"', "never for comparison or change over time",
+            "A hand-built page gets the browser check too", "not checked in a browser",
+        ), id="hand-built page"),
+        pytest.param((
+            "quoted or in a template literal, except a data file from `https://cdn.jsdelivr.net/npm/<package>@<exact version>/...`",
+            "a request to any other host fails once the page is published",
+            "no external stylesheet", "No external images or map tiles", "No `eval`/`new Function` and no web workers",
+            "however large",
+        ), id="network"),
+        pytest.param((
+            "d3@7.9.0 with topojson-client@3.1.0 and world-atlas@2.0.2", "echarts.registerMap(name, geoJson)",
+            "globe.gl@2.34.2 with `polygonsData`", "with `d3.json(...)` (item 9).",
+            "loading `countries-110m.json` with `d3.json` (item 3)",
+            "authentic user-supplied GeoJSON", "explicitly requested schematics",
+            "Load the atlas in the page's JavaScript, not in Python or a scratchpad",
+            "During repairs, preserve the real geography",
+        ), id="maps"),
+        pytest.param((
+            "the web app preview shows only the page itself, so a separate file next to it",
+            "The web app preview runs the page in a sandboxed frame under a content security policy",
+            "Build to that policy so the page renders on every deployment",
+            "break that policy, so they do not render in the web app preview",
+            "The web app preview loads only the page itself, so a separate file does not show there",
+            "The web app preview loads only the page itself: a separate file does not reach it there",
+        ), id="web app preview"),
+        pytest.param((
+            "Put the helper alone in the page's first inline `<script>`",
+            "Write each view's setup as its own string, one `defineView(...)` call per view",
+            "for js in [js_helper, data_js, js_shared, *view_js, js_start]",
+            "Never join two views' code into one `<script>`",
+            "the `runView` calls for the views shown on load go inside `addEventListener('DOMContentLoaded', ...)`, "
+            "and the tab functions stay outside it",
+            'A `<script type="module">` runs after every classic script, so a view it registers exists only by then',
+            "Keep the functions the page's HTML calls, such as a tab's `showPage`, outside that listener",
+            "Give each view a title no other view on the page uses",
+            "Declare nothing else at a view script's top level: every function and constant the view uses goes inside its setup",
+            "`initChartsFor(name)` starts each view on that tab by its title with `runView(title, el)` (item 10)",
+        ), id="view scripts"),
+    ])
+    def test_keeps_the_rules_only_this_skill_states(self, dashboard, rules):
+        text = " ".join(dashboard.declarative_md.split())
+        assert [rule for rule in rules if rule not in text] == []
+
+    def test_does_not_say_every_preview_blocks_a_file_next_to_the_page(self, dashboard):
+        """The desktop preview loads one; only the web app's does not."""
+        for claim in ("never loads there", "never shows there", "never reaches it",
+                      "simply does not render", "do not render in the preview."):
+            assert claim not in dashboard.declarative_md

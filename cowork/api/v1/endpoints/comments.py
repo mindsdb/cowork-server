@@ -14,6 +14,7 @@ does.
 
 from __future__ import annotations
 
+import json
 from typing import Annotated
 from uuid import UUID
 
@@ -26,7 +27,11 @@ from cowork.services.artifact_identity import resolve_artifact_folder
 from cowork.services.artifact_roots import artifacts_sources_for_scan
 from cowork.services.comments_proxy import forward_comments_rest, forward_comments_stream
 from cowork.services.comments_scope import published_comments_route
-from cowork.services.local_artifact_comments import handle_local_comments, local_comments_stream
+from cowork.services.local_artifact_comments import (
+    check_time_anchor,
+    handle_local_comments,
+    local_comments_stream,
+)
 
 router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
 
@@ -142,7 +147,24 @@ async def _comments_rest(user_dir: str, report_id: str, subpath: str, request: R
         return await handle_local_comments(
             request, local_report_id, subpath, scope=scope
         )
+    await _refuse_a_bad_time_anchor(request, subpath)
     return await forward_comments_rest(request, route[0], route[1], subpath)
+
+
+async def _refuse_a_bad_time_anchor(request: Request, subpath: str) -> None:
+    """A new cloud thread's time anchor (ENG-6072) is checked here, as the
+    local journal checks it, so both answer a bad one with the same 422.
+    Anything else in the body, and a body that is not JSON, goes upstream
+    unchanged for the cloud service to judge. Starlette keeps the body it
+    read, so the proxy forwards these same bytes."""
+    if request.method != "POST" or [part for part in subpath.split("/") if part] != ["threads"]:
+        return
+    try:
+        body = json.loads(await request.body())
+    except ValueError:
+        return
+    if isinstance(body, dict):
+        check_time_anchor(body.get("selector"))
 
 
 @router.get("/{user_dir}/{report_id}/{subpath:path}")

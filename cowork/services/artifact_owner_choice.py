@@ -38,11 +38,12 @@ from enum import StrEnum
 from typing import NamedTuple
 from uuid import UUID
 
-import sqlalchemy as sa
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from cowork.db.scoped import ScopedSession, TenantScope
+from cowork.models.artifact_identity import ArtifactIdentity
+from cowork.models.artifact_location import ArtifactLocation
 from cowork.models.artifact_owner_choice import (
     ARTIFACT_KEY_MAX_CHARS,
     AccessMode,
@@ -50,6 +51,7 @@ from cowork.models.artifact_owner_choice import (
 )
 from cowork.services.artifact_access import ArtifactAccessUnavailable
 from cowork.services.artifact_authorization_identity import authorization_session
+from cowork.services.artifact_locations import Location
 from cowork.services.mindshub_client import canonical_uuid
 
 # How far each mode opens the link: a mode is wider than another when its
@@ -236,7 +238,7 @@ def record_owner_choice(
     key the column can't hold, as a legacy loose file's service-generated
     key may be: that artifact keeps no record. A failed write raises
     ArtifactAccessUnavailable. ``owner_only``, when given, records whether
-    the owner kept it to themselves (owner_only_hidden). ``replaces`` is an
+    the owner kept it to themselves (artifact_visibility). ``replaces`` is an
     older key of the same artifact: its row goes in the same transaction, so
     a narrower choice left there never outlives this one."""
     if not _keyable(key):
@@ -260,6 +262,32 @@ def record_owner_choice(
                 session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not record the sharing the artifact's owner chose") from exc
+
+
+def end_sharing_of_deleted(session: ScopedSession, *, artifact_id: str, location: Location) -> None:
+    """Record a deleted artifact as unpublished, so a copy of its folder that
+    kept its id isn't seen under the deleted one's sharing. Nothing when the
+    id's location row names another folder: then a copy was deleted. Commits."""
+    held_at = session.exec(
+        session.select(ArtifactLocation).where(ArtifactLocation.artifact_id == artifact_id)
+    ).first()
+    if held_at is not None and (held_at.project_id, held_at.conversation_id, held_at.slug) != tuple(location):
+        return
+    identity = session.exec(
+        session.select(ArtifactIdentity).where(ArtifactIdentity.local_artifact_id == artifact_id)
+    ).first()
+    if identity is None or not identity.canonical_artifact_id:
+        return
+    row = session.exec(
+        session.select(ArtifactOwnerChoice)
+        .where(ArtifactOwnerChoice.artifact_key == identity.canonical_artifact_id)
+        .with_for_update()
+    ).first()
+    if row is not None:
+        row.published = False
+        row.modified_at = datetime.now(UTC)
+        session.add(row)
+        session.commit()
 
 
 def _stage_removal(session: ScopedSession, *, key: str) -> None:
@@ -315,49 +343,3 @@ def _stage_choice(
     row.modified_at = stamp
     session.add(row)
     return stamp
-
-
-def owner_only_hidden(session: ScopedSession, local_ids: Iterable[str]) -> set[str]:
-    """Which of ``local_ids`` (artifact ids, as metadata.json and the cards
-    carry them) only their owner sees in the app, for anyone else in the
-    session's scope: those kept "Only me" (ENG-4943) or shared behind a
-    password, which opens the link alone (ENG-4337). Read through the artifact's identity alias,
-    which the server writes, and the owner's own record of their choice. MindsHub
-    mode only; empty elsewhere."""
-    from cowork.models.artifact_identity import ArtifactIdentity
-
-    scope = session.scope
-    if not scope.org_mode or not scope.user_id:
-        return set()
-    by_hex: dict[str, str] = {}
-    for raw in local_ids:
-        try:
-            by_hex[UUID(str(raw)).hex] = raw
-        except (ValueError, TypeError, AttributeError):
-            continue
-    if not by_hex:
-        return set()
-    identities = session.exec(
-        session.select(ArtifactIdentity).where(
-            ArtifactIdentity.local_artifact_id.in_(list(by_hex))  # type: ignore[attr-defined]
-        )
-    ).all()
-    local_by_key = {
-        row.canonical_artifact_id: row.local_artifact_id for row in identities if row.canonical_artifact_id
-    }
-    if not local_by_key:
-        return set()
-    me = canonical_uuid(scope.user_id)
-    hidden: set[str] = set()
-    for row in session.exec(
-        session.select(ArtifactOwnerChoice).where(
-            ArtifactOwnerChoice.artifact_key.in_(list(local_by_key)),  # type: ignore[attr-defined]
-            sa.or_(
-                ArtifactOwnerChoice.owner_only.is_(True),  # type: ignore[attr-defined]
-                ArtifactOwnerChoice.access_mode == AccessMode.PASSWORD.value,
-            ),
-        )
-    ).all():
-        if str(row.owner_user_id) != me:
-            hidden.add(by_hex[local_by_key[row.artifact_key]])
-    return hidden

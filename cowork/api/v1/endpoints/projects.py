@@ -1676,7 +1676,7 @@ async def remove_project_artifact(
     await run_db(partial(_require_project_owner, project_id=project_id), scope=scope)
     try:
         source, folder = await resolve_artifact_for_request(
-            scope, ref, project_id=project_id, hide_owner_only=False, for_return=body.action == "return"
+            scope, ref, project_id=project_id, hide_unshared=False, for_return=body.action == "return"
         )
     except OSError as error:
         if body.action != "return":
