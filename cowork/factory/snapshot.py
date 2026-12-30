@@ -16,6 +16,14 @@ later agent while no hand-off to that agent is open, since its card shows no
 permission line until that hand-off can take its Start. An open sign-off whose
 answer opens a next agent (``then.next_agent``) carries both for that next agent,
 since its picks menu shows the checks before that agent starts.
+
+In org mode a snapshot holds the caller's own records in the projects they see (``access.Audience``), and with
+``whose="everyone"`` everyone else's there too. Another person's record says how the work stands and nothing more. It
+leaves out the words that person typed (``hidden_prompts``), and each field a window acts on by itself or that holds
+that person's own choice: an ask's ``auto`` answer and a Send back's start, an agent's owed start line and restarts,
+and a work item's pending close, snooze, sign-offs and suggestion. The New marks, the costs and the lists of recent
+asks stay the caller's own. An ask's fields that say how this computer is set up are None there, since they read the
+server's own disk.
 """
 
 import logging
@@ -33,6 +41,7 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
 from cowork.factory import skill_stops
+from cowork.factory.access import Audience, Whose, caller_audience
 from cowork.factory.agent_costs import local_midnight, read_session_costs, read_today
 from cowork.factory.ask_answers import hook_plan
 from cowork.factory.auto_mode import auto_offer
@@ -59,6 +68,7 @@ from cowork.factory.handoffs import (
     done_stage_session,
     linear_ticket_pending, read_stage_sign_off, starts_on_their_way, stop_in_force, takes_linear_ticket,
 )
+from cowork.factory.hidden_prompts import hide_in_ask
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import personal_kind_behind_override
 from cowork.factory.models import (
@@ -73,16 +83,18 @@ from cowork.factory.schemas import (
     FACTORY_STATE_INCLUDES, INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, RECENT_CHANGE_CARDS_LIMIT, AnswerCursor,
     AnsweredAsk, AnswerHistory, AnswerHistoryQuery, ChangeCard, DeniedDraftPr, FactoryStartedRows, FactoryState,
     FactoryStateInclude, LatestPage,
-    SnapshotSessionRow, SnapshotWorkItem, StartSignOff,
+    SnapshotSessionRow, SnapshotWorkItem, StartSignOff, UnreadEntry,
 )
 from cowork.factory.session_launches import latest_page_ids_in_transaction, start_lines_owed_in_transaction
-from cowork.factory.session_rows import agents_row_name, read_deleted_projects_coordinators, read_session_rows
+from cowork.factory.session_rows import (
+    agents_row_name, read_deleted_projects_coordinators, read_session_authors, read_session_rows,
+)
 from cowork.factory.session_state import SessionProjection, SessionRow
 from cowork.factory.sign_off_line import lines_on_their_way
 from cowork.factory.suggested_picks import read_anton_on_mindshub
 from cowork.factory.user_story import signed_story_versions
 from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, PR_FIX, CloseHandoff, FlowAgent, WorkItem, WorkKind
-from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_owner_work_items
+from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_listed_work_items
 from cowork.factory.worktrees import AgentFolders
 from cowork.factory.write_path import read_transaction
 from cowork.harnesses.anton_harness.settings import anton_write_approval
@@ -476,10 +488,11 @@ def _kept_send_holds(*, session: Session, ask_ids: list[str]) -> dict[str, str]:
 
 def _open_asks(
     *, session: Session, now: datetime, owner: str | None = None, stopped_waiting: Callable[[str], bool] = lambda _: False,
-    work_item_id: str | None = None,
+    work_item_id: str | None = None, audience: Audience | None = None,
 ) -> list[OpenAsk]:
     """The open asks the Inbox lists, oldest first. ``work_item_id`` lists only that work item's: the query reads
-    them and the other open asks of their agents, which can hold them (``ask_holders``), and builds only the item's."""
+    them and the other open asks of their agents, which can hold them (``ask_holders``), and builds only the item's.
+    ``audience`` lists the ones its reader sees (the module's docstring)."""
     # Count received openings, including asks already closed. A producer's
     # own clock cannot make its stream of arrivals disappear from the fold.
     # A Codex engine's own approvals and questions follow the person's approval
@@ -516,6 +529,8 @@ def _open_asks(
         # A tray send's reopen go shows on that send's Sent row alone.
         NOT_IN_INBOX,
     )
+    if audience is not None:
+        listed = listed.where(audience.clause(author=col(AskRow.user_id), project_id=col(AskRow.project_id)))
     if work_item_id is not None:
         item_agents = select(AskRow.user_id, AskRow.project_id, AskRow.session_id).where(
             col(AskRow.state) == "open", col(AskRow.work_item_id) == work_item_id, col(AskRow.session_id).is_not(None),
@@ -536,6 +551,8 @@ def _open_asks(
         and handoff is not None and handoff.kind == "next"
     }
     settings = _AskSettings(session)
+    # The fields ``settings`` answers say how this computer is set up. In org mode they'd read the server's own disk.
+    on_this_computer = audience is None
     send_holds = _kept_send_holds(session=session, ask_ids=[
         row.ask_id for row, *_ in rows if row.kind == "kept_ask" and row.sent_at is not None
     ])
@@ -550,26 +567,28 @@ def _open_asks(
         queue_blocked_by = holders.get(row.ask_id)
         queue_blocked = queue_blocked_by is not None
         permission, agent_folder = None, None
-        if proposal is not None and _shows_permission_line(
+        if on_this_computer and proposal is not None and _shows_permission_line(
             row=row, proposal=proposal, handoff=handoff, open_handoffs=open_handoffs,
         ):
             permission = settings.permission(row=row, flow_agent=proposal.flow_agent)
             agent_folder = settings.agent_folder(row=row, flow_agent=proposal.flow_agent, part_label=proposal.part_label)
-        elif handoff is not None and handoff.then is not None and (next_agent := handoff.then.next_agent) is not None:
+        elif (on_this_computer and handoff is not None and handoff.then is not None
+              and (next_agent := handoff.then.next_agent) is not None):
             # An open sign-off (only a sign-off carries ``then``) reads for the agent its answer opens, whose
             # checks its picks menu shows. Its preview takes no part, so neither does the folder.
             permission = settings.permission(row=row, flow_agent=next_agent)
             agent_folder = settings.agent_folder(row=row, flow_agent=next_agent, part_label=None)
         # The broker takes only the head of the queue. Share the card's reads with Auto once the ask reaches it.
-        offer = None if queue_blocked else auto_offer(
+        offer = None if queue_blocked or not on_this_computer else auto_offer(
             session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
             write_approval=settings.anton_write_approval, anton_payer=settings.anton_on_mindshub,
         )
         kept = row.kept
         if kept is not None and row.ask_id in send_holds:
             kept = {**kept, "send_hold": send_holds[row.ask_id]}
-        result.append(OpenAsk(
+        ask = OpenAsk(
             **(row.model_dump() | {"proposal": proposal, "handoff": handoff, "kept": kept}),
+            author_id=None if audience is None else row.user_id,
             terminal_reason=terminal_reason(row=row), agent_name=name,
             coordinator_writing=(
                 row.kind == "coordinator_replace" and row.sent_at is not None and not reviewing_replacement(
@@ -582,13 +601,16 @@ def _open_asks(
             page_title=titles.get(row.page_id) if row.page_id is not None else None,
             permission=permission, agent_folder=agent_folder,
             claude_mindshub_skips_asks=(
-                settings.claude_skips_asks(project_id=row.project_id) if row.kind == "next_agent" else None
+                settings.claude_skips_asks(project_id=row.project_id)
+                if row.kind == "next_agent" and on_this_computer else None
             ),
-            anton_write_approval=settings.anton_write_approval() if row.kind == "next_agent" else None,
+            anton_write_approval=(
+                settings.anton_write_approval() if row.kind == "next_agent" and on_this_computer else None
+            ),
             # A setting the snapshot can't read shows the plan with no suggestion.
             plan_picks=(
                 plan_picks(session=session, row=row, suggest=settings.suggest_picks(session=session) is True)
-                if hook_plan(row=row) and "inbox" in row.answerable_in else None
+                if hook_plan(row=row) and "inbox" in row.answerable_in and on_this_computer else None
             ),
             auto=offer if isinstance(offer, AutoAnswer) else None,
             auto_start_hold=offer if isinstance(offer, str) else None,
@@ -596,12 +618,24 @@ def _open_asks(
                 isinstance(offer, str) and proposal is not None and proposal.work_kind is not None
                 and settings.personal_hold_row(row=row, kind=proposal.work_kind)
             ),
-        ))
+        )
+        result.append(ask if audience is None or row.user_id == audience.reader else _teammates_ask(ask))
     return result
 
 
-def _without_deleted_coordinators[A: OpenAsk](*, session: Session, projects: StoredProjects, asks: list[A]) -> list[A]:
-    """``asks`` without the ones a deleted project's coordinator asks. The project's other asks stay."""
+def _teammates_ask(ask: OpenAsk) -> OpenAsk:
+    """``ask`` as someone other than its author reads it. A Send back's ``sent_back`` starts the agent from the
+    window that reads it, so it stays with the author."""
+    handoff = None if ask.handoff is None else ask.handoff.model_copy(update={"sent_back": None, "sent_back_at": None})
+    return hide_in_ask(ask.model_copy(update={"handoff": handoff}))
+
+
+def _without_deleted_coordinators[A: OpenAsk](
+    *, session: Session, projects: StoredProjects, asks: list[A], lost: Collection[str] = (),
+) -> list[A]:
+    """``asks`` without the ones a deleted project's coordinator asks, or any in the ``lost`` projects. The deleted
+    project's other asks stay."""
+    asks = [ask for ask in asks if ask.project_id not in lost]
     gone = [ask for ask in asks if projects.deleted(ask.project_id)]
     if not gone:
         return asks
@@ -642,8 +676,8 @@ def of_work_item(*, work_item_id: str) -> ColumnElement[bool]:
     return or_(named_by_work_item(work_item_id=work_item_id), joined_member(work_item_id=work_item_id))
 
 
-def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
-    """Each work item's last seq that changes its Inbox entry, by the item's ID."""
+def _changed_by_events(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
+    """The seq of the last event that changes each of the owner's work items' Inbox entry, by the item's ID."""
     def changes(field: str) -> ColumnElement[bool]:
         return json_type_of(session, col(FactoryEventRow.data), field).is_not(None)
 
@@ -675,6 +709,12 @@ def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | N
         # it counts for the item its session joined.
         item_id = event_item_id if event_item_id is not None else member_item_id
         changed[item_id] = max(seq, changed.get(item_id, 0))
+    return changed
+
+
+def _changed_seqs(*, session: Session, owner_user_id: str, work_item_id: str | None = None) -> dict[str, int]:
+    """Each work item's last seq that changes its Inbox entry, by the item's ID."""
+    changed = _changed_by_events(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
     # A New mark orders its entry; an event the rule left unmarked moves nothing.
     for item_id, seq in marked_seqs(session=session, user_id=owner_user_id).items():
         if work_item_id is None or item_id == work_item_id:
@@ -734,17 +774,21 @@ def handoffs_under_way(*, session: Session, owner_user_id: str, starts: set[str]
 
 def _work_items(
     *, session: Session, owner_user_id: str | None, include: Collection[FactoryStateInclude], only: str | None = None,
+    lost: Collection[str] = (),
 ) -> list[SnapshotWorkItem]:
     """The owner's work items as the snapshot carries them. Without ``dropped`` in ``include`` it leaves out the
     dropped ones whose ``pending_close`` is null and none of whose agents still runs, and without ``repositories`` it
-    reads no repository and sends each item's ``repositories`` as None (``read_owner_work_items``). ``only`` reads the
-    one work item with that ID."""
+    reads no repository and sends each item's ``repositories`` as None (``read_listed_work_items``). ``only`` reads
+    the one work item with that ID, and ``lost`` names projects whose work items it leaves out."""
     if owner_user_id is None:
         return []
     changed = _changed_seqs(session=session, owner_user_id=owner_user_id, work_item_id=only)
-    items = read_owner_work_items(
-        session=session, owner_user_id=owner_user_id, with_repositories="repositories" in include,
-        with_dropped="dropped" in include, only=only,
+    belongs = col(FactoryWorkItemRow.owner_user_id) == owner_user_id
+    if lost:
+        belongs &= col(FactoryWorkItemRow.project_id).not_in(sorted(lost))
+    items = read_listed_work_items(
+        session=session, belongs=belongs, with_repositories="repositories" in include, with_dropped="dropped" in include,
+        only=only,
     )
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
     notes = coordinator_notes(session=session, work_item_ids=[item.id for item in items])
@@ -771,6 +815,34 @@ def _work_items(
             signed_story_version=signed_stories.get(item.id),
         ))
     return result
+
+
+def _teammates_work_items(
+    *, session: Session, audience: Audience, include: Collection[FactoryStateInclude],
+) -> list[SnapshotWorkItem]:
+    """The work items other people made in the projects ``audience``'s reader sees, as ``_work_items`` reads them and
+    without their authors' choices (the module's docstring)."""
+    items = read_listed_work_items(
+        session=session, belongs=audience.teammates(
+            author=col(FactoryWorkItemRow.owner_user_id), project_id=col(FactoryWorkItemRow.project_id),
+        ), with_repositories="repositories" in include, with_dropped="dropped" in include,
+    )
+    changed: dict[str, int] = {}
+    under_way: set[str] = set()
+    for author in sorted({item.owner_user_id for item in items}):
+        changed |= _changed_by_events(session=session, owner_user_id=author)
+        under_way |= handoffs_under_way(session=session, owner_user_id=author)
+    return [
+        SnapshotWorkItem(
+            **item.model_dump(exclude={"repositories", "prompts", "pending_close", "snoozed_until"}),
+            repositories=item.repositories, prompt_hidden=bool(item.prompts), changed_seq=changed.get(item.id, 0),
+            takes_linear_ticket=False, start_sign_off=None, handoff_under_way=item.id in under_way,
+            done_stage_session=done_stage_session(
+                session=session, item=item, stage=read_stage_sign_off(session=session, item=item),
+            ),
+        )
+        for item in items
+    ]
 
 
 def _latest_pages(
@@ -842,34 +914,49 @@ def _picks_restarts_due(*, session: Session, owner_user_id: str | None, rows: Co
 def _read_snapshot(
     *, db_uri: str, now: datetime, owner_user_id: str | None,
     include: Collection[FactoryStateInclude] = FACTORY_STATE_INCLUDES,
-    stopped_waiting: Callable[[str], bool] = lambda _: False,
+    stopped_waiting: Callable[[str], bool] = lambda _: False, whose: Whose = "me",
 ) -> FactoryState:
     with read_transaction(db_uri=db_uri) as session:
         position = read_stream_position(session=session)
-        rows = read_session_rows(session=session)
-        owed = start_lines_owed_in_transaction(session=session, rows=rows)
+        audience = caller_audience(session=session, whose=whose)
+        lost = frozenset() if audience is None else audience.lost
+        rows = read_session_rows(session=session, audience=audience)
+        authors = {} if audience is None else read_session_authors(session=session, session_ids=[row.session_id for row in rows])
+        # Only its author's window acts on an agent, so what tells a window to act is read for the caller's own.
+        own = rows if audience is None else [row for row in rows if authors[row.session_id] == audience.reader]
+        owed = start_lines_owed_in_transaction(session=session, rows=own)
         part_labels = launch_part_labels(session=session, session_ids=[row.session_id for row in rows])
         approved_stops = _approved_stops(session=session, rows=rows)
-        pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=rows)
+        pages = _latest_pages(session=session, owner_user_id=owner_user_id, rows=own)
+        for author in sorted(set(authors.values()) - {owner_user_id}):
+            pages |= _latest_pages(
+                session=session, owner_user_id=author, rows=[row for row in rows if authors[row.session_id] == author],
+            )
         # Only a Claude Code agent's own plan holds a go.
         held_gos = held_approvals_in_transaction(
-            session=session, session_ids=[row.session_id for row in rows if row.harness == "claude_code"],
+            session=session, session_ids=[row.session_id for row in own if row.harness == "claude_code"],
         )
         missing = missing_telemetry(
-            session=session, now=now, launches={row.session_id: row.launch_seq for row in rows if row.harness == "codex_tab"},
+            session=session, now=now, launches={row.session_id: row.launch_seq for row in own if row.harness == "codex_tab"},
         )
         texts = texts_on_their_way(session=session, agents=[row for row in rows if row.state == "idle"])
-        restarts = _picks_restarts_due(session=session, owner_user_id=owner_user_id, rows=rows)
+        restarts = _picks_restarts_due(session=session, owner_user_id=owner_user_id, rows=own)
         projects = stored_projects(session=session)
         listed = {row.session_id for row in rows}
         costs = read_session_costs(
-            session=session, rows=[*rows, *read_deleted_projects_coordinators(session=session, projects=projects)],
+            session=session, rows=[*own, *read_deleted_projects_coordinators(session=session, projects=projects)],
             owner_user_id=owner_user_id, now=now,
         )
-        shown = partial(_without_deleted_coordinators, session=session, projects=projects)
+        shown = partial(_without_deleted_coordinators, session=session, projects=projects, lost=lost)
+        work_items = _work_items(session=session, owner_user_id=owner_user_id, include=include, lost=lost)
+        if audience is not None and audience.whose == "everyone":
+            work_items += _teammates_work_items(session=session, audience=audience, include=include)
+            work_items.sort(key=lambda item: (item.created_at, item.id))
         return FactoryState(
             as_of_seq=position.last_seq, epoch=position.epoch, included=sorted(set(include)),
-            open_asks=shown(asks=_open_asks(session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting)),
+            open_asks=shown(asks=_open_asks(
+                session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting, audience=audience,
+            )),
             recent_rule_saves=shown(asks=_recent_rule_saves(session=session, owner=owner_user_id, now=now)),
             recent_change_cards=shown(asks=_recent_change_cards(session=session, owner=owner_user_id, now=now)),
             recent_expired_asks=shown(asks=_recent_expired_asks(session=session, owner=owner_user_id)),
@@ -881,11 +968,12 @@ def _read_snapshot(
                                                                launch_seq=row.launch_seq),
                                    part_label=part_labels.get(row.session_id), text_on_its_way=row.session_id in texts,
                                    picks_restart_due=row.session_id in restarts,
-                                   approved_stops=approved_stops.get(row.session_id, []))
+                                   approved_stops=approved_stops.get(row.session_id, []),
+                                   author_id=authors.get(row.session_id))
                 for row in rows
             ],
-            work_items=_work_items(session=session, owner_user_id=owner_user_id, include=include),
-            unread=read_unread(session=session, user_id=owner_user_id) if owner_user_id is not None else [],
+            work_items=work_items,
+            unread=_unread(session=session, owner_user_id=owner_user_id, lost=lost),
             session_costs=[cost for cost in costs if cost.session_id in listed],
             today=read_today(
                 session=session, owner_user_id=owner_user_id, since=local_midnight(now=now),
@@ -894,19 +982,33 @@ def _read_snapshot(
         )
 
 
+def _unread(*, session: Session, owner_user_id: str | None, lost: Collection[str]) -> list[UnreadEntry]:
+    """The owner's New entries, except those of work items in the ``lost`` projects."""
+    if owner_user_id is None:
+        return []
+    entries = read_unread(session=session, user_id=owner_user_id)
+    if not lost or not entries:
+        return entries
+    gone = set(session.exec(select(FactoryWorkItemRow.id).where(
+        col(FactoryWorkItemRow.id).in_([entry.entry_key for entry in entries]),
+        col(FactoryWorkItemRow.project_id).in_(sorted(lost)),
+    )))
+    return [entry for entry in entries if entry.entry_key not in gone]
+
+
 def _read_settled[R: (FactoryState, FactoryStartedRows)](
-    *, db_uri: str, now: datetime, read: Callable[[Callable[[str], bool]], R],
+    *, db_uri: str, now: datetime, read: Callable[[Callable[[str], bool]], R], owner: str | None,
 ) -> R:
     """``read`` with the ask broker's ``stopped_waiting``. When an open ask it read is past its deadline, or
     is a question whose ten minutes start now, the broker settles each such ask and ``read`` runs again, so the
-    answer shows those asks as they are."""
+    answer shows those asks as they are. In org mode only the author's own read writes to an ask."""
     broker = get_ask_broker(db_uri=db_uri)
 
     def stopped_waiting(ask_id: str) -> bool:
         return broker.stopped_waiting(ask_id=ask_id)
 
     result = read(stopped_waiting)
-    due = [ask.ask_id for ask in result.open_asks if ((action := deadline_action(row=ask, now=now)) is not None
+    due = [ask.ask_id for ask in result.open_asks if ask.author_id in (None, owner) and ((action := deadline_action(row=ask, now=now)) is not None
            and (action != "engine_overdue" or stopped_waiting(ask.ask_id)))
            # An older ask let go of this question, so its ten minutes start.
            or (clock_waits(row=ask) and not ask.queue_blocked)]
@@ -930,25 +1032,26 @@ def read_started_rows(*, db_uri: str, owner_user_id: str, work_item_id: str) -> 
                 open_asks=_without_deleted_coordinators(
                     session=session, projects=stored_projects(session=session), asks=_open_asks(
                         session=session, now=now, owner=owner_user_id, stopped_waiting=stopped_waiting,
-                        work_item_id=work_item_id,
+                        work_item_id=work_item_id, audience=caller_audience(session=session, whose="me"),
                     ),
                 ),
             )
 
-    return _read_settled(db_uri=db_uri, now=now, read=read)
+    return _read_settled(db_uri=db_uri, now=now, read=read, owner=owner_user_id)
 
 
 def read_factory_state(
     *, db_uri: str, owner_user_id: str | None = None,
-    include: Collection[FactoryStateInclude] = FACTORY_STATE_INCLUDES,
+    include: Collection[FactoryStateInclude] = FACTORY_STATE_INCLUDES, whose: Whose = "me",
 ) -> FactoryState:
     """The snapshot; ``work_items``, ``session_costs``, ``today`` and each row's
     ``latest_page`` hold ``owner_user_id``'s work items, agents' costs and
     totals and pages, and none without an owner. ``include`` names what
     ``work_items`` carries beyond the lean answer (``FactoryStateInclude``);
     it holds every value unless the caller narrows it, as the state route
-    does from its ``?include=``."""
+    does from its ``?include=``. In org mode ``whose="everyone"`` adds other
+    people's records (the module's docstring)."""
     now = datetime.now(UTC)
-    return _read_settled(db_uri=db_uri, now=now, read=lambda stopped_waiting: _read_snapshot(
-        db_uri=db_uri, now=now, owner_user_id=owner_user_id, include=include, stopped_waiting=stopped_waiting,
+    return _read_settled(db_uri=db_uri, now=now, owner=owner_user_id, read=lambda stopped_waiting: _read_snapshot(
+        db_uri=db_uri, now=now, owner_user_id=owner_user_id, include=include, stopped_waiting=stopped_waiting, whose=whose,
     ))

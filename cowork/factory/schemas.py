@@ -148,7 +148,7 @@ class StartSignOff(BaseModel):
 #: ``pending_close`` is null and none of whose agents still runs. A dropped item is sent either way while its
 #: ``pending_close`` is set, since the window finishes that close from the snapshot. It is also sent while one of its
 #: agents still runs, as the close's checks count them, since the Inbox keeps it In progress until the close ends that
-#: agent (``work_items.read_owner_work_items``). The parameter repeats, so ``?include=repositories&include=dropped``
+#: agent (``work_items.read_listed_work_items``). The parameter repeats, so ``?include=repositories&include=dropped``
 #: sends both. cowork's ``src/shared/factory-contract.ts`` mirrors them as ``FACTORY_STATE_INCLUDES`` and
 #: ``FactoryStateInclude``; change both sides together.
 FactoryStateInclude = Literal["repositories", "dropped"]
@@ -196,6 +196,8 @@ class SnapshotWorkItem(WorkItem):
     #: The version of the item's User story that holds the plan the person signed off last
     #: (``user_story.signed_story_versions``), or None before a sign-off.
     signed_story_version: int | None = None
+    #: The work item is another person's, and the ``prompts`` that person typed were left out of it.
+    prompt_hidden: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class LatestPage(BaseModel):
@@ -282,6 +284,8 @@ class SnapshotSessionRow(SessionRow):
     #: Text of Cowork's still starts the Idle agent's next turn (``agent_rest.texts_on_their_way``), as a close counts
     #: it, so the window reads the agent Working. False on an agent that isn't Idle.
     text_on_its_way: bool = False
+    #: In org mode, the person whose agent it is; left out on the desktop.
+    author_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The window may start this agent again now for the picks it saved, which ``runs_on`` says the agent's process
     #: doesn't run on yet: nothing the end of that process would cut is left (``agent_rest.picks_restart_due``). The
     #: window then asks desktop main, which checks the Terminal for unsent text first. Left out when false.

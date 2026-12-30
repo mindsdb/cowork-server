@@ -99,7 +99,7 @@ def test_an_edit_over_http_reaches_the_connection(client, url):
 def test_the_token_is_kept_from_caches_and_the_folder_from_the_client(client, url):
     res = client.post(f"{url}/live")
     assert res.headers["cache-control"] == "no-store"
-    assert set(res.json()) == {"coedit", "canEdit", "token"} and res.json()["canEdit"] is True
+    assert set(res.json()) == {"coedit", "canEdit", "canAskAgent", "token"} and res.json()["canEdit"] is True
 
 
 def test_a_token_that_waited_too_long_opens_nothing(client, url, monkeypatch):

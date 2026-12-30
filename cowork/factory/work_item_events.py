@@ -10,9 +10,11 @@ the item (``snapshot.joined_member``). So the page and the snapshot's
 of the two ways as its own arm of one ``UNION ALL``, so each arm finds its
 rows through ``ix_factory_events_work_item_seq`` from ``after`` on, never
 through the owner's whole history. Each item is the body the stream's
-frame carries for the owner's own event (``event_stream.frame_body``), so
+frame carries for its reader (``event_stream.frame_body``), so
 the page and the live stream share one shape. The page leaves out the
-kinds in ``WORK_ITEM_EVENTS_LEFT_OUT``, and it stops before the item that
+kinds in ``WORK_ITEM_EVENTS_LEFT_OUT``, and for anyone but the item's author
+the events of the asks that are that person's alone
+(``snapshot.OWNER_ONLY_ASK_KINDS``). It stops before the item that
 would take its JSON past ``event_stream.SESSION_EVENTS_PAGE_BYTES``, as an
 agent's page does (``event_stream.page_frames``).
 
@@ -22,17 +24,18 @@ again on the same store answers the same history.
 
 from collections.abc import Callable
 
-from sqlalchemy import Select, union_all
+from sqlalchemy import Select, exists, or_, union_all
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
-from sqlmodel import col, select
+from sqlmodel import col, func, select
 
+from cowork.factory.access import readable_owner, work_item_owner
 from cowork.factory.contract import SESSION_EVENT_KINDS
 from cowork.factory.event_stream import EventCursor, page_frames, read_stream_position
-from cowork.factory.models import FactoryEventRow
+from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.schemas import WorkItemEventsPage
-from cowork.factory.snapshot import joined_member, named_by_work_item, with_members
-from cowork.factory.work_items import WorkItemNotFound, owned_work_item_id
+from cowork.factory.snapshot import OWNER_ONLY_ASK_KINDS, joined_member, named_by_work_item, with_members
+from cowork.factory.work_items import WorkItemNotFound
 from cowork.factory.write_path import read_transaction
 
 #: The event kinds a work item's history leaves out: each model request's
@@ -48,16 +51,31 @@ class CursorStale(LookupError):
     ``StreamPosition.serves`` judges a stream's cursor."""
 
 
-def work_item_events_query(*, owner_user_id: str, work_item_id: str, after: int, limit: int) -> Select:
+def _of_an_owners_ask() -> ColumnElement[bool]:
+    """Whether an event is one of an ask in ``OWNER_ONLY_ASK_KINDS``. A close names its ask's kind only sometimes, so
+    the ask's row says it, and the opening of an ask whose row is gone says it itself."""
+    data = col(FactoryEventRow.data)
+    asked = exists().where(AskRow.ask_id == data["ask_id"].as_string(), col(AskRow.kind).in_(OWNER_ONLY_ASK_KINDS))
+    return col(FactoryEventRow.kind).startswith("ask.") & or_(
+        asked, func.coalesce(data["kind"].as_string(), "").in_(OWNER_ONLY_ASK_KINDS),
+        func.coalesce(data["display_kind"].as_string(), "").in_(OWNER_ONLY_ASK_KINDS),
+    )
+
+
+def work_item_events_query(
+    *, owner_user_id: str, work_item_id: str, after: int, limit: int, for_owner: bool = True,
+) -> Select:
     """The owner's events of the stored work item ``work_item_id`` with
     ``seq`` above ``after``, in ``seq`` order, at most ``limit`` of them:
     the events that name the item, and the events that name none from the
-    item's member sessions, as two arms of one ``UNION ALL``."""
+    item's member sessions, as two arms of one ``UNION ALL``. A page that
+    isn't ``for_owner`` leaves out ``_of_an_owners_ask``."""
     def arm(*, query: Select, belongs: Callable[..., ColumnElement[bool]]) -> Select:
-        return query.where(
+        query = query.where(
             FactoryEventRow.user_id == owner_user_id, belongs(work_item_id=work_item_id),
             col(FactoryEventRow.kind).not_in(WORK_ITEM_EVENTS_LEFT_OUT), FactoryEventRow.seq > after,
         )
+        return query if for_owner else query.where(~_of_an_owners_ask())
 
     both = union_all(
         arm(query=select(FactoryEventRow), belongs=named_by_work_item),
@@ -68,31 +86,34 @@ def work_item_events_query(*, owner_user_id: str, work_item_id: str, after: int,
 
 
 def read_work_item_events(
-    *, db_uri: str, owner_user_id: str, work_item_id: str, after: int, limit: int, epoch: int | None,
+    *, db_uri: str, reader: str, work_item_id: str, after: int, limit: int, epoch: int | None,
 ) -> WorkItemEventsPage:
-    """Up to ``limit`` of the owner's work item's events with ``seq`` above
+    """Up to ``limit`` of the work item's events with ``seq`` above
     ``after``, in ``seq`` order, read with the stream's position in one
     snapshot. The page stops sooner, with at least one item, once its items'
     JSON passes ``SESSION_EVENTS_PAGE_BYTES`` (``page_frames``).
 
     Every row the snapshot holds has a ``seq`` at or below its ``last_seq``,
     since ``_store_event`` raises ``last_seq`` in the row's own transaction.
-    Raises ``WorkItemNotFound`` for a work item that isn't the owner's, and
-    ``CursorStale`` when ``epoch`` names another epoch or ``after`` is past
+    Raises ``WorkItemNotFound`` for a work item ``reader`` may not read
+    (``access.readable_owner``), and ``CursorStale`` when ``epoch`` names another epoch or ``after`` is past
     the newest event.
     """
     with read_transaction(db_uri=db_uri) as session:
-        stored_id = owned_work_item_id(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id)
-        if stored_id is None:
+        item = readable_owner(
+            session=session, owner=work_item_owner(session=session, work_item_id=work_item_id), reader=reader,
+        )
+        if item is None:
             raise WorkItemNotFound
         position = read_stream_position(session=session)
         if not position.serves(EventCursor(epoch=epoch, seq=after)):
             raise CursorStale
         # One row past the page says whether another page follows.
         rows = session.exec(work_item_events_query(
-            owner_user_id=owner_user_id, work_item_id=stored_id, after=after, limit=limit + 1,
+            owner_user_id=item.author, work_item_id=work_item_id, after=after, limit=limit + 1,
+            for_owner=item.author == reader,
         )).all()
-    items = page_frames(rows=rows, limit=limit)
+    items = page_frames(rows=rows, limit=limit, reader=reader)
     return WorkItemEventsPage(
         items=items, as_of_seq=position.last_seq, epoch=position.epoch, more=len(rows) > len(items),
     )

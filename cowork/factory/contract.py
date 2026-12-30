@@ -113,7 +113,7 @@ PastedImageRefusal = Literal[
 EngineWithdrawal = Literal[
     "Agent withdrew the request", "Approval could not start", "Agent withdrew the question", "Agent interrupted",
     "Cowork restarted", "Hold lost", "Agent ended", "Agent relaunched", "Agent failed",
-    "Superseded by a newer request", "Request canceled", "Denied by another hook",
+    "Superseded by a newer request", "Request canceled", "Denied by another hook", "Agent stopped",
 ]
 
 #: Reasons reported by the answers route. A findings page edit closes a question
@@ -1519,6 +1519,8 @@ MCP_TOKEN_KEY = "mcp"
 #: names them ``mcp__cowork__<tool>``. Mirrored in cowork's
 #: src/shared/factory-contract.ts.
 COWORK_MCP_SERVER = "cowork"
+#: What a hook's tool name starts with for one of Cowork's own tools.
+COWORK_TOOL_PREFIX = f"mcp__{COWORK_MCP_SERVER}__"
 
 #: The Cowork MCP tool that pushes a work item's branch and opens its draft PR.
 #: ``mcp_bridge`` keeps its own literal, since it runs on the standard library

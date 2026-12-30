@@ -963,6 +963,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
         "desktop main registers its capability hashes using the loopback bearer for an existing "
         "hosted launch in this store; adding an inference hash also requires the window proof"
     ),
+    ("/api/v1/factory/sessions/{session_id}/stop", ("POST",)): (
+        "MindsHub mode only: the desktop answers it 404, and the write itself checks that the signed-in person is the "
+        "agent's author, its project's owner or an organization admin (cloud_stops._stoppable)"
+    ),
     ("/api/v1/factory/sessions/{session_id}/tokens", ("DELETE",)): (
         "desktop main revokes the session's capabilities when its process exits"
     ),

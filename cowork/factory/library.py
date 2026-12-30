@@ -5161,7 +5161,7 @@ def copy_pages_into_folder_in_transaction(
     is the store's Library folder, where the project's pages' files are
     until the copy.
 
-    Every page of the project counts: each kind, ``note`` and ``resume``
+    Every page of the project counts: each kind, ``user_story`` and ``resume``
     among them, and the archived pages. First each page's file in the store
     keeps an edit no check has kept yet as a version
     (``_keep_store_file_edit``), so the copy writes it. Each target is then
