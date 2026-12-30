@@ -11,6 +11,7 @@ from tests.support.coding.service_fakes import CREDS, FakeEngine, service_with, 
 from test_coding_projects import git, repository
 from cowork.coding.contracts import SessionCreateRequest, SessionStatus
 from cowork.coding.control_models import TaskResourceScope
+from cowork.coding.integrations import GitPushCredentials
 from cowork.coding.project_models import (
     CodeProject,
     LocalFolderResource,
@@ -20,7 +21,7 @@ from cowork.coding.project_models import (
 )
 from cowork.coding.project_workspaces import ProjectWorkspaceManager
 from cowork.coding.repository_setup import RepositorySetupService, task_project
-from cowork.coding.repository_setup_models import TaskRepositorySetup
+from cowork.coding.repository_setup_models import ProjectBranch, TaskRepositorySetup
 from cowork.coding.workspace import WorkspaceError, WorkspaceManager
 
 
@@ -564,7 +565,7 @@ def test_task_setup_rejects_a_saved_checkout_replaced_by_a_directory(tmp_path, i
     assert not list(service.project_workspaces.workspaces.worktrees_root.rglob("unrelated.txt"))
 
 
-@pytest.mark.parametrize("endpoint", ["status", "diff", "branches"])
+@pytest.mark.parametrize("endpoint", ["status", "diff", "branches", "base_branches"])
 def test_repository_inspection_never_exposes_a_replacement_parent_checkout(tmp_path, endpoint):
     parent = repository(tmp_path, "parent")
     git(parent, "branch", "parent-only")
@@ -581,6 +582,9 @@ def test_repository_inspection_never_exposes_a_replacement_parent_checkout(tmp_p
         assert status.branches == []
         assert status.changes == []
         assert status.change_count == 0
+    elif endpoint == "base_branches":
+        with pytest.raises(WorkspaceError, match="selected Git checkout"):
+            service.base_branches(project.resources[0], clone_credentials=no_credentials)
     else:
         with pytest.raises(WorkspaceError, match="selected Git checkout"):
             getattr(service, endpoint)(project, "app")
@@ -635,6 +639,117 @@ def test_remote_branch_selection_works_on_the_first_clone_and_next_task(tmp_path
         )
         assert not Path(prepared.primary.workspace_path, "later.txt").exists()
         assert prepared.primary.base_branch == "staging"
+
+
+def cloned_checkout(tmp_path: Path) -> Path:
+    """A clone whose ``staging`` is behind ``origin``'s, with a branch only it
+    has, one only ``origin`` has, and one only another remote has."""
+    upstream = repository(tmp_path, "upstream")
+    for branch in ("staging", "feat/on-origin"):
+        git(upstream, "branch", branch)
+    checkout = tmp_path / "app"
+    git(tmp_path, "clone", "-q", str(upstream), str(checkout))
+    git(checkout, "branch", "staging", "origin/staging")
+    git(checkout, "branch", "feat/only-here")
+    fork = repository(tmp_path, "fork")
+    git(fork, "branch", "fix/on-fork")
+    git(checkout, "remote", "add", "fork", str(fork))
+    git(upstream, "checkout", "-q", "staging")
+    (upstream / "later.txt").write_text("later")
+    git(upstream, "add", ".")
+    git(upstream, "commit", "-m", "later")
+    git(checkout, "fetch", "-q", "--all")
+    return checkout
+
+
+def no_credentials() -> None:
+    return None
+
+
+def test_a_checkouts_base_branches_show_each_name_once(tmp_path):
+    checkout = cloned_checkout(tmp_path)
+    head = git(checkout, "branch", "--show-current").strip()
+    service = RepositorySetupService(WorkspaceManager(tmp_path / "runtime"), "local")
+    resource = RepositoryResource(id="unsaved", name="App", local_path=str(checkout), computer_id="local")
+    assert service.base_branches(resource, clone_credentials=no_credentials) == [
+        ProjectBranch(name="feat/on-origin", remote="origin"),
+        ProjectBranch(name="feat/only-here", local=True),
+        ProjectBranch(name=head, local=True, remote="origin"),
+        ProjectBranch(name="staging", local=True, remote="origin"),
+    ]
+
+
+def test_every_listed_base_branch_starts_a_worktree(tmp_path):
+    checkout = cloned_checkout(tmp_path)
+    manager = WorkspaceManager(tmp_path / "runtime")
+    resource = RepositoryResource(id="app", name="App", local_path=str(checkout), computer_id="local")
+    branches = RepositorySetupService(manager, "local").base_branches(resource, clone_credentials=no_credentials)
+    starts = {
+        branch.name: manager.prepare(f"task-{index}", str(checkout), branch.name, base_remote=branch.remote).base_revision
+        for index, branch in enumerate(branches)
+    }
+    # The local staging is behind, and the pick starts from origin's.
+    assert starts["staging"] == git(checkout, "rev-parse", "refs/remotes/origin/staging").strip()
+    assert starts["staging"] != git(checkout, "rev-parse", "refs/heads/staging").strip()
+
+
+def test_a_new_task_lists_both_copies_of_a_branch_and_no_remote_head(tmp_path):
+    checkout = cloned_checkout(tmp_path)
+    assert git(checkout, "symbolic-ref", "refs/remotes/origin/HEAD").strip()
+    service = RepositorySetupService(WorkspaceManager(tmp_path / "runtime"), "local")
+    project = project_for(checkout)
+    for branches in (service.branches(project, "app"), service.status(project)[0].branches):
+        assert {"staging", "origin/staging", "fork/fix/on-fork"} <= set(branches)
+        assert not {"origin", "origin/HEAD"} & set(branches)
+
+
+def test_a_repository_with_no_checkout_lists_its_sources_branches(tmp_path):
+    upstream = repository(tmp_path, "upstream")
+    git(upstream, "branch", "staging")
+    head = git(upstream, "branch", "--show-current").strip()
+    service = RepositorySetupService(WorkspaceManager(tmp_path / "runtime"), "local")
+    unsaved = RepositoryResource(id="unsaved", name="App", source_url=str(upstream))
+    listed = service.base_branches(unsaved, clone_credentials=no_credentials)
+    assert listed == [ProjectBranch(name=name) for name in sorted([head, "staging"])]
+    # A row that clones through an account lists what that account's address answers.
+    elsewhere = unsaved.model_copy(update={"source_url": str(tmp_path / "missing")})
+    credentials = GitPushCredentials(remote_url=str(upstream), environment={})
+    assert service.base_branches(elsewhere, clone_credentials=lambda: credentials) == listed
+    with pytest.raises(WorkspaceError, match="missing"):
+        service.base_branches(elsewhere, clone_credentials=no_credentials)
+
+
+def test_a_checkout_on_another_computer_with_no_remote_says_why_it_lists_nothing(tmp_path):
+    repo = repository(tmp_path, "app")
+    service = RepositorySetupService(WorkspaceManager(tmp_path / "runtime"), "local")
+    resource = RepositoryResource(id="app", name="App", local_path=str(repo), computer_id="other")
+    with pytest.raises(WorkspaceError, match="unavailable on this computer"):
+        service.base_branches(resource, clone_credentials=no_credentials)
+
+
+@pytest.mark.parametrize("through_account", [True, False])
+def test_the_branches_route_reads_through_the_rows_account(tmp_path, monkeypatch, through_account):
+    from cowork.api.v1.endpoints import coding as endpoints
+
+    upstream = repository(tmp_path, "upstream")
+    head = git(upstream, "branch", "--show-current").strip()
+    asked = []
+
+    class Integrations:
+        def git_clone_credentials(self, *, repository_url, connection_name):
+            asked.append((repository_url, connection_name))
+            return GitPushCredentials(remote_url=str(upstream), environment={})
+
+    monkeypatch.setattr(endpoints, "_service", lambda: service_with(tmp_path, FakeEngine()))
+    page = endpoints.list_project_resource_branches(
+        RepositoryResource(
+            id="unsaved", name="App", source_url=str(upstream), connector_name="github-work",
+            use_connector_for_clone=through_account,
+        ),
+        Integrations(),
+    )
+    assert [branch.name for branch in page.items] == [head]
+    assert asked == ([(str(upstream), "github-work")] if through_account else [])
 
 
 def test_include_local_changes_on_an_unborn_branch_layers_working_files_over_the_staged_baseline(tmp_path):
