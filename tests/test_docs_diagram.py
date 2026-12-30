@@ -36,7 +36,7 @@ from cowork.services.preview_shim import js_string
 # Shared with cowork (components/markdown/drawMermaid.js); see its README. The
 # same digest is pinned in cowork's components/markdown/drawMermaid.test.js.
 _CONTRACT_BYTES = (Path(__file__).parent / "fixtures" / "docs_diagram" / "contract.json").read_bytes()
-_CONTRACT_SHA256 = "996771ab775ad24e2749af85baa0ed266231b3e5dbb335d42e92365415b47916"
+_CONTRACT_SHA256 = "d8ff97b9ea2250e83c2924e575618e244539984279679dfd1b31a29761bbb5f6"
 _CONTRACT = json.loads(_CONTRACT_BYTES)
 
 SOURCE = "flowchart LR\n  A[Start] --> B[End]"
@@ -383,7 +383,7 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
         top: () => String(top.location.href),
         cookie: () => document.cookie,
         storage: () => localStorage.length,
-        fetch: () => fetch('https://cdn.jsdelivr.net/npm/mermaid@11.17.2/package.json'),
+        fetch: () => fetch('https://cdn.jsdelivr.net/npm/mermaid@12.4.1/package.json'),
         image: () => new Promise((ok, no) => {
           const i = new Image(); i.onload = ok; i.onerror = no; i.src = 'https://doc.test/x.png';
         }),
@@ -585,3 +585,51 @@ def test_colours_are_drawn_in_light_and_dark(tmp_path):
             assert len(drawn["runaway"]) < 100_000, (browser, scheme)
             # The address got into the drawing, so nothing fetching it means something.
             assert "outside.test" in drawn["address"], (browser, scheme)
+
+
+# How far each label's middle is from its shape's, in the picture the page made.
+_MIND_MAP_CHECK = r"""
+const fs = require('fs');
+const pw = require(process.env.COWORK_TEST_PLAYWRIGHT);
+const [page_file, csp] = process.argv.slice(1);
+(async () => {
+  const out = {};
+  for (const name of ['chromium', 'firefox']) {
+    const browser = await pw[name].launch();
+    const page = await browser.newPage();
+    await page.route('https://doc.test/**', (r) => r.fulfill({
+      headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp }, body: fs.readFileSync(page_file) }));
+    out[name] = {};
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.goto('https://doc.test/doc.html');
+      await page.waitForFunction(() => document.querySelectorAll('figure.diagram img').length === 2
+        && !document.querySelector('iframe.diagram-frame'), null, { timeout: 30000 });
+      out[name][scheme] = await page.evaluate(() => {
+        const img = document.querySelector('figure.diagram img');
+        const holder = document.body.appendChild(document.createElement('div'));
+        holder.innerHTML = decodeURIComponent(img.src.slice(img.src.indexOf(',') + 1));
+        const middle = (part) => { const box = part.getBoundingClientRect(); return box.x + box.width / 2; };
+        return Object.fromEntries([...holder.querySelectorAll('.mindmap-node')].map((node) => {
+          const label = node.querySelector('text');
+          return [label.textContent.trim(), Math.abs(middle(label) - middle(node.querySelector('.label-container, .node-bkg')))];
+        }));
+      });
+    }
+    await browser.close();
+  }
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+def test_a_mind_maps_labels_are_in_the_middle_of_their_shapes(tmp_path):
+    diagrams = [
+        _diagram("mindmap\n  root((Product launch))\n    [Square]\n    (Rounded)\n    {{Hexagon}}\n    Plain", id_="b_map"),
+        # Mermaid carries this layout engine itself: the frame can load nothing.
+        _diagram("---\nconfig:\n  layout: elk\n---\nflowchart LR\n  A --> B", id_="b_elk"),
+    ]
+    for browser, seen in _in_browsers(tmp_path, _MIND_MAP_CHECK, diagrams).items():
+        for scheme, nodes in seen.items():
+            assert nodes.keys() == {"Product launch", "Square", "Rounded", "Hexagon", "Plain"}, (browser, scheme)
+            assert all(off < 2 for off in nodes.values()), (browser, scheme, nodes)
