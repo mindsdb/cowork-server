@@ -24,7 +24,9 @@ from cowork.capability_tokens import SessionScope
 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS
 from cowork.factory.ask_records import Harness, Proposal, proposal_of
 from cowork.factory.contract import ASK_PLAN_MAX_CHARS, DRAFT_PR_TOOL
-from cowork.factory.handoffs import PLAN_STEPS, following_agent, sign_off_successor, step_allowed
+from cowork.factory.handoffs import (
+    PLAN_STEPS, flow_agents, following_agent, sign_off_successor, stage_names, step_allowed,
+)
 from cowork.factory.models import AskRow
 from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL
 from cowork.factory.source_text import strip_hidden_characters
@@ -76,24 +78,18 @@ class Stop:
 
 @dataclass(frozen=True)
 class AgentFrame:
-    """An agent's stops in order, what its hand-off's summary carries, and whether its frame has it append a few lines
-    of what changed to the work item's description."""
+    """An agent's stops in order and what its hand-off's summary carries."""
 
     stops: tuple[Stop, ...]
     hand_off_carries: str
-    #: Whether the frame names ``work_item_note_append`` for a few lines of what changed, once, when the sidecar serves
-    #: the tool (``note_append_text``). Start work's draft enters the description only at the person's Sign off, so
-    #: its frame names no append. The tool stays served, for an append the person asks for in the chat. A skill's
-    #: status line stays a progress report on every agent, so no status line becomes a version of the description.
-    appends_to_description: bool = True
 
 
-def note_append_text(*, signs_off: bool) -> str:
-    """The frame's one sentence on the work item note's append: a few lines of what changed, once, before the agent's
-    sign-off, or before its hand-off for an agent with no sign-off, such as Answer."""
+def user_story_text(*, signs_off: bool) -> str:
+    """The frame's one sentence on the work item's User story: the agent updates only its State and the criteria it
+    met, before its sign-off, or before its hand-off for an agent with no sign-off, such as Answer."""
     when = "sign-off" if signs_off else "hand-off"
-    return (f"With `work_item_note_append`, append to the description a few lines of what changed, once, before your "
-            f"{when}.")
+    return (f"Before your {when}, call `user_story_update` with State and the criteria you met. What changed goes in "
+            "the Findings.")
 
 
 def _plan_stop(agent: FlowAgent, name: str) -> Stop:
@@ -118,7 +114,6 @@ AGENT_FRAMES: dict[FlowAgent, AgentFrame] = {
     "start_work": AgentFrame(
         stops=(_SIGN_OFF, Stop(step="create_ticket", name="Create the ticket")),
         hand_off_carries="the ticket draft only",
-        appends_to_description=False,
     ),
     "build": AgentFrame(
         stops=(_plan_stop("build", "Build plan approval"), _SIGN_OFF),
@@ -203,7 +198,7 @@ def _plan_text(*, flow_agent: FlowAgent, harness: FrameHarness, step: str) -> st
 _CLAUDE_CODE_PLAN_MODE = (
     "Outside plan mode a progress report opens no ask. Plan mode asks the user before each of Cowork's tools that "
     "write, such as `library_write` and `step_done`, a progress report included, so in plan mode make your step "
-    "reports, saves and appends after the user approves your plan in ExitPlanMode, which leaves plan mode."
+    "reports and saves after the user approves your plan in ExitPlanMode, which leaves plan mode."
 )
 #: Build's split reports its plan in plan mode before the go, so Build's step report line names that one report.
 _CLAUDE_CODE_SPLIT_REPORT = (" The one exception is a split's `step_done`, which you make in plan mode before the "
@@ -273,8 +268,8 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
                "off. On Send back, work on their note and ask again.")
     elif stop.step == "sign_off" and flow_agent == "start_work":
         how = ('Call `step_done` with agent_step "sign_off", the full draft as summary and no next, then end '
-               "your turn. The draft stays in the Inbox until the person decides. On Send back, Cowork starts "
-               "a new Plan attempt with their note.")
+               "your turn. The draft stays in the Inbox until the person decides. On Sign off, Cowork saves it as "
+               "the work item's whole User story. On Send back, Cowork starts a new Plan attempt with their note.")
     elif stop.step == "sign_off" and flow_agent in ("build", "debug"):
         how = ('After your checks, call `step_done` with agent_step "sign_off", a summary and no next, then end '
                "your turn. On Send back, Cowork starts another attempt with the person's note.")
@@ -283,11 +278,11 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
     elif stop.step == "create_ticket":
         how = ("This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
                "Linear ticket. Read the signed draft in signed_draft from `work_item_get` and call "
-               "`linear_issue_create` with a short title you write for it, the full draft as description, and parent "
-               "and part_label null. Only the window's separate Create the ticket decision publishes it. Reuse an "
-               "existing Linear source. When you run again and `work_item_get` already shows your sign_off answered "
-               "with decision sign_off, submit no new draft: report this step and create the ticket from its "
-               "signed_draft.")
+               "`linear_issue_create` with a short title you write for it, and parent and part_label null. Cowork "
+               "takes the ticket's description from the User story. Only the window's separate Create the ticket "
+               "decision publishes it. Reuse an existing Linear source. When you run again and `work_item_get` "
+               "already shows your sign_off answered with decision sign_off, submit no new draft: report this step "
+               "and create the ticket.")
     elif stop.step == "ask_for_reviews":
         how = ("After Sign off, each reply or resolution on an open PR thread needs the person's approval "
                "through the GitHub tool's own Reaches other people ask. Keep it pending if declined or unavailable. "
@@ -387,7 +382,8 @@ def agent_frame(
     flat = " ".join(strip_hidden_characters(text=item.title).split()).replace('"', "'")
     title = flat if len(flat) <= FRAME_TITLE_MAX_CHARS else flat[:FRAME_TITLE_MAX_CHARS - 1] + "…"
     label = f" {SOURCE_TITLE_IS_A_LABEL}" if item.sources else ""
-    appends = "work_item_note_append" in served and AGENT_FRAMES[flow_agent].appends_to_description
+    # A User story takes an update only once a plan is signed, so a kind with no Plan names none.
+    updates_story = "user_story_update" in served and "start_work" in flow_agents(item.work_kind)
     report_asks = f". {_CLAUDE_CODE_PLAN_MODE}" if harness == "claude_code" else "; a progress report opens no ask."
     if harness == "claude_code" and flow_agent == "build":
         report_asks += _CLAUDE_CODE_SPLIT_REPORT
@@ -402,15 +398,15 @@ def agent_frame(
         guidance = "Follow your kind's skill and your job skill, and " if skill_available else ""
         stops = frame_stops(item=item, flow_agent=flow_agent)
         signs_off = any(stop.step == "sign_off" for stop in stops)
-        note = f" {note_append_text(signs_off=signs_off)}" if appends else ""
+        story = f" {user_story_text(signs_off=signs_off)}" if updates_story else ""
         if harness == "anton":
-            work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
+            work = (f"Read the work item, its User story and its gates with `work_item_get` for {item.id} first. "
                     f"{guidance + 'choose' if guidance else 'Choose'} the files, checks and order of "
-                    f"investigation within each approved step.{note}")
+                    f"investigation within each approved step.{story}")
         else:
-            work = (f"Read the work item, its description and its gates with `work_item_get` for {item.id} first. "
+            work = (f"Read the work item, its User story and its gates with `work_item_get` for {item.id} first. "
                     f"{guidance + 'honor' if guidance else 'Honor'} the picks and gates Cowork records. Choose "
-                    f"the files, checks and order of investigation within each approved step.{note} Report each step "
+                    f"the files, checks and order of investigation within each approved step.{story} Report each step "
                     "you reach with `step_done` and only its agent_step id, unless a stop below says more"
                     f"{report_asks}")
         lines = [
@@ -434,7 +430,8 @@ def agent_frame(
             lines.append(f"At Push fixes, after the fix plan approval and before the sign-off, {DRAFT_PR_CALL}")
         lines.append(_hand_off_text(item=item, flow_agent=flow_agent, harness=harness, served=served))
     if flow_agent == "start_work":
-        lines.append("Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page.")
+        lines.append("Submit the ticket draft for sign-off. Save your findings in the "
+                     f"`## {stage_names(item)[flow_agent]}` section of the work item's Findings.")
     if harness == "anton":
         asks = "an approval or a sign-off" if in_chat else "an approval"
         # A skill stop's answer comes from the Inbox, so an ask_user question at one would leave it unanswered.

@@ -290,7 +290,7 @@ class RuntimeManager:
                     db_uri=self._factory_db_uri, session_id=session.id, project_id=session.project_id,
                     instructions=instructions, extra_folders=extra_folders, coding_root=self._root, task=session,
                 )
-                # The project's pasted images, which the work item's description links, are the agent's to read
+                # The project's pasted images, which the work item's User story links, are the agent's to read
                 # whatever Shared context says.
                 images = agent_images_folder(db_uri=self._factory_db_uri, project_id=mcp.scope.project_id)
                 read_folders = (str(images),) if images is not None else ()

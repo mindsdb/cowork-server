@@ -509,7 +509,8 @@ class WorkItemCreateInput(ToolInput):
     # A work item's title also names its note page, so it takes a to-do's title rules.
     title: TodoTitle = Field(description="The work item's title: one line, as the user would write it.")
     description: str = Field(min_length=1, max_length=TODO_TEXT_MAX_CHARS, description=(
-        "The work item's description in Markdown: what the user asked for, in their words, and what you know about it."
+        "The work item's User story in Markdown: what the user asked for, in their words. What you know about it goes in"
+        " the notes of work_item_suggest."
     ))
     source_url: str | None = Field(default=None, min_length=1, max_length=ORIGIN_URL_MAX_CHARS, description=(
         "Optional: an https link to the Linear issue, or the GitHub issue or pull request, the work item is about."
@@ -1038,7 +1039,7 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
     try:
         allowed = _agent_work_item(caller=caller, work_item_id=args.work_item_id)
     except ToolRefusal as refusal:
-        # An append to a description that isn't the caller's is refused as library_write's save of a page that isn't
+        # An append to a User story that isn't the caller's is refused as library_write's save of a page that isn't
         # its own is. A to-do's refusal below is no such attempt: the coordinator reaches it by a mistake.
         _record_denial(caller, route="work_item_note_append", reason=str(refusal))
         raise
@@ -1219,7 +1220,7 @@ def _reads_as_reference_data(*, db_uri: str, page: PageDetail, version: int) -> 
     file there, such as a top-level context.md the coordinator reads as
     ``project:context``, whose version 1 is that file whatever writer it
     names, and a page whose file Cowork first made whose text holds an edit
-    of the file that Cowork kept: a work item's description, a findings page
+    of the file that Cowork kept: a work item's User story, a findings page
     or a resume card as much as a project page. Such a page stays so until the
     person gives their own word on its text in the window, such as a save or
     a restore, since every version Cowork writes on its own carries the

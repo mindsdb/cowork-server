@@ -2,7 +2,7 @@
 name: work-item-format
 description: The team's shape for a ticket and a PR. Fixed sections in a fixed order, acceptance criteria with a negative case, and what a ticket or a PR never carries.
 metadata:
-  version: "3"
+  version: "4"
   cowork.builtin: "work-item-format"
 ---
 
@@ -18,10 +18,11 @@ Title it as a verb and its object. Write these sections, each under its own `##`
 4. **What should happen:** the target behavior.
 5. **Scope:** an "In scope" list, then an "Out of scope" list where each line says why it is out.
 6. **Security:** one or two sentences on what the change exposes or stops guarding and to whom, and what guards it, naming the guard in the code. Write it even when the request never mentions security. When nothing guards it, say so, and name the check its neighbors use if they have one. When the change exposes nothing new, say only that. Never list a risk you can't tie to this change. Use sentences such as “Nothing guards it”, since Cowork refuses a line such as `Authorization: none`.
-7. **Acceptance criteria:** one checkbox per observable pass or fail condition, with real thresholds. Include at least one negative case: what must not happen, or what must stay as it is. A bug's criteria include a test that fails without the fix.
+7. **Acceptance criteria:** one `- [ ]` checkbox per observable pass or fail condition, with real thresholds. Include at least one negative case: what must not happen, or what must stay as it is. A bug's criteria include a test that fails without the fix.
 8. **How to test:** numbered steps from a stated user and state, each an action and the result to see. End with the check most likely to expose a partial fix.
 9. **Definition of done:** the shipping checklist, such as checks passing, docs changed with the behavior, PRs merged, and the ticket moved. Never repeat a criterion here.
 10. **Links:** the source of the rationale, and each ticket it depends on or blocks.
+11. **State:** left empty in a draft. The agents that do the work say here where it stands.
 
 Mark a claim you haven't checked against the code or a source with `[VERIFY]`. Never turn a guessed mechanism into an acceptance criterion. One ticket carries one behavior across every repository it touches; propose a split when its criteria cover unrelated behaviors.
 
@@ -54,10 +55,10 @@ For a new issue, draft the full text in the ticket shape above. When the request
 
 | Request | Outcome |
 | --- | --- |
-| Draft only | Plan submits the full draft through Sign-off and revises that draft on Send back. Other roles, including Debug, show it under their stage on the work item's shared findings page. Hand back the draft with no tracker write. |
+| Draft only | Plan submits the full draft through Sign-off and revises that draft on Send back. Other roles, including Debug, show it in their stage's section of the work item's Findings. Hand back the draft with no tracker write. |
 | File or update | Show the target and relations. For a new Plan issue, wait for the separate Create the ticket decision. Use the connector's approval for each applicable write. Report each returned issue link, relations set and writes still pending. |
 
-Plan's signed-off draft becomes the work-item description. Keep that as the single ticket draft. Save a separately requested design or plan in the Library.
+Plan's signed-off draft becomes the work item's User story. Keep that as the single ticket draft. Save a separately requested design or plan in the Library.
 
 ## Filing and moving a ticket
 

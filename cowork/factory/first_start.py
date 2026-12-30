@@ -189,14 +189,14 @@ def _quoted_path(path: Path) -> str:
 
 
 def images_instruction(images: Sequence[Path]) -> str:
-    """The start line's sentence that names the absolute path of each image the work item's description links
+    """The start line's sentence that names the absolute path of each image the work item's User story links
     (``library.note_image_files``), which every harness's agent opens with its own file tools, or nothing for none."""
     if not images:
         return ""
     quoted = ", ".join(map(_quoted_path, images))
     if len(images) == 1:
-        return f" Its description links an image: {quoted}. Open it with your file tools."
-    return f" Its description links {len(images)} images: {quoted}. Open each with your file tools."
+        return f" Its User story links an image: {quoted}. Open it with your file tools."
+    return f" Its User story links {len(images)} images: {quoted}. Open each with your file tools."
 
 
 def _first_start_line(
@@ -224,7 +224,7 @@ def first_proposal(
 ) -> Proposal:
     """The first agent's proposal on ``pick``'s harness. Its line is all the sidecar's words, so the line on each
     harness the card can pick is its head there. A work item with no kind of work starts Start work, which picks
-    the kind at its sign-off. ``images`` are the images the work item's description links
+    the kind at its sign-off. ``images`` are the images the work item's User story links
     (``library.note_image_files``), which the line names on every harness. ``own_picks`` names which of ``pick``'s
     values the user made, which the waiting card keeps, and ``own_effort`` the effort the user picked, which a later
     kind may take again. ``notes`` are the coordinator's, which Plan's line quotes after its head."""

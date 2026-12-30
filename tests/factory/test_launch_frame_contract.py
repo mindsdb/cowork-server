@@ -28,7 +28,10 @@ NOTE_APPEND = "work_item_note_append"
 #: The tool that updates a User story's State and acceptance checkboxes, and the agents that the sidecar serves it.
 STORY_UPDATE = "user_story_update"
 STORY_UPDATERS = {"build", "debug", "review", "answer"}
-#: What a skill's status line is in a frame, on every agent: a progress report, never an append to the description.
+#: The frame's one sentence on that update, before a sign-off and, for Answer, which has none, before its hand-off.
+STORY_SENTENCE = ("Before your {when}, call `user_story_update` with State and the criteria you met. What changed goes in "
+                  "the Findings.")
+#: What a skill's status line is in a frame, on every agent: a progress report, never a version of the User story.
 STATUS_LINE: dict[FrameHarness, str] = {
     "claude_code": "a status line is a `step_done` progress report",
     "codex_engine": "a status line is a `step_done` progress report",
@@ -153,13 +156,22 @@ def test_a_frame_names_only_tools_the_sidecar_serves(kind, agent, harness):
     assert NOTE_APPEND not in served
     assert NOTE_APPEND not in frame and "a few lines of what changed" not in frame
     assert (STORY_UPDATE in served) == (agent in STORY_UPDATERS)
+    # A User story takes an update only once a plan is signed, so on Fix my PR, which has no Plan, Review's frame names
+    # none.
+    sentence = STORY_SENTENCE.format(when="hand-off" if agent == "answer" else "sign-off")
+    updates = agent in STORY_UPDATERS and "start_work" in flow_agents(kind)
+    assert frame.count(sentence) == frame.count(STORY_UPDATE) == updates
+    assert "its description" not in frame
     # A skill's status line stays a progress report on every agent, so no status line becomes a version of the
-    # description.
+    # User story.
     assert STATUS_LINE[harness] in frame
     if harness != "anton":
-        assert "within each approved step. Report each" in frame
+        assert f"within each approved step.{f' {sentence}' if updates else ''} Report each" in frame
     if agent == "start_work":
-        assert "Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page." in frame
+        assert ("Submit the ticket draft for sign-off. Save your findings in the `## Plan` section of the work item's "
+                "Findings.") in frame
+        if harness != "anton":
+            assert "On Sign off, Cowork saves it as the work item's whole User story." in line_starting(frame, "- Sign-off")
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -169,8 +181,8 @@ def test_a_build_parts_frame_names_only_tools_the_sidecar_serves(harness):
     named = named_tools(frame)
     assert named, harness
     assert named <= served, (harness, named - served)
-    # A skill's status line stays a progress report there too.
-    assert NOTE_APPEND not in frame
+    # A skill's status line stays a progress report there too, and the parent Build updates the User story.
+    assert NOTE_APPEND not in frame and STORY_UPDATE not in frame
     assert STATUS_LINE[harness] in frame
 
 

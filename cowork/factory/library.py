@@ -143,7 +143,7 @@ logger = logging.getLogger(__name__)
 #: The Versions panel's summary of a version that writes an Inbox answer back under its item.
 ANSWER_WRITTEN_BACK_SUMMARY = "Answer written back"
 #: The Versions panel's summaries of a version that records the person's word on the text the window showed them
-#: (``confirm_shown_text_in_transaction``): a description they started a to-do from, and a resume card they resumed
+#: (``confirm_shown_text_in_transaction``): a User story they started a to-do from, and a resume card they resumed
 #: an agent from.
 STARTED_FROM_SHOWN_SUMMARY = "Started from this text"
 RESUMED_FROM_SHOWN_SUMMARY = "Resumed from this card"
@@ -399,7 +399,7 @@ def save_note_text_in_transaction(
 
     The head's own text on the base the window showed is the person's word on that text: when it holds an outside
     edit, the Start records it as theirs (``confirm_shown_text_in_transaction``), so the agent follows the
-    description the person started it from, an edit they made in their own editor included.
+    User story the person started it from, an edit they made in their own editor included.
 
     Returns the new version, or None when the person changed nothing and nothing was recorded: the text is the
     head's, or, with an older base, that base's own. The caller publishes the pending version after its commit.
@@ -3381,7 +3381,7 @@ def get_agent_page(
     *, db_uri: str, owner_user_id: str, project_id: str, page_id: str, session_id: str,
     work_item_id: str | None, coordinator: bool,
 ) -> PageDetail:
-    """Select only the caller's own page, its work item's description, one of
+    """Select only the caller's own page, its work item's User story, one of
     its Cowork project's ``source`` pages or the page it was started to update
     (``cowork.factory.library_update``) before reading the body. The user adds
     a source page for the project's agents to read; ``library_read`` marks its
@@ -3496,7 +3496,7 @@ def _outside_edit_in_own_folder_in_transaction(*, session: Session, page: Librar
 
     The store's Library folder sits in Cowork's own data folder, which no
     teammate's commit or sync writes, so an outside edit of a page there,
-    such as the person's own clarification of a work item's description in
+    such as the person's own clarification of a work item's User story in
     their editor, reads as it did, and still does after the project's
     Library folder Save. So an outside edit counts only when Cowork kept it
     after the Save (``FactoryProjectLibraryFolder.saved_at``), as the Save
@@ -4804,7 +4804,7 @@ def linked_image_files(*, roots: LibraryRoots, project_id: str, page_path: str, 
             return ()
         if error.errno in (errno.EACCES, errno.EPERM):
             logger.warning(
-                "Could not read the images folder a work item's description links",
+                "Could not read the images folder a work item's User story links",
                 extra={"event": "factory_library_images_unreadable", "error_class": type(error).__name__},
             )
             return ()

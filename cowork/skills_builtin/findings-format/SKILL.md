@@ -2,19 +2,19 @@
 name: findings-format
 description: Record stage findings and decisions on the work item's shared Library page. Use when reporting findings, asking the user's open questions or replying to notes.
 metadata:
-  version: "8"
+  version: "9"
   cowork.builtin: "findings-format"
 ---
 
 # Record findings on the work item
 
-Each work item has one findings document. Plan, Build, Review and any other stage contribute to the same Library page with `library_write`, kind `findings`. Sync shares edits with the linked Linear ticket when enabled. Without a ticket the page stays local.
+Each work item has one findings document, its Findings. Plan, Build, Review and any other stage contribute to the same Library page with `library_write`, kind `findings`. Sync shares edits with the linked Linear ticket when enabled. Without a ticket the page stays local.
 
-Plan submits the full ticket draft for sign-off. Cowork records the signed plan and adds the change log entry for each completed hand-off. Every stage saves its findings and the reasons for its decisions before hand-off. Keep ticket drafts, requested artifacts and resume cards where their steps require. When updating a different page, link it from your findings.
+Plan submits the full ticket draft for sign-off. Cowork saves the signed draft as the work item's User story, so never copy it here, and adds the change log entry for each sign-off and hand-off. Every stage saves its findings and the reasons for its decisions before hand-off. Keep ticket drafts, requested artifacts and resume cards where their steps require. When updating a different page, link it from your findings.
 
 ## The page
 
-Cowork maintains `## Signed plan` and `## Change log`. Record decisions and reasons under `## Decisions`. Under `## Findings`, add a stage heading such as `### Build` with results, evidence, uncertainties and recommendations. Label checks by stage under `## How I checked`. Keep earlier contributions and user edits.
+Write in your own stage's section, one heading with its name such as `## Build`: your results, evidence, uncertainties and recommendations, then your decisions and reasons under `### Decisions` and your checks under `### How I checked`. Cowork puts the sections in the stages' order and keeps its own `## Change log` last. Keep the other stages' sections, `## Earlier description` and user edits as they are. A page from before the stages had sections keeps its text; add yours beside it.
 
 ## Saving and updating
 
@@ -77,10 +77,10 @@ Keep the keys across versions:
 
 The user can send you notes on passages they highlight on your page. The message opens with the send's ID, such as `snd_1`, gives each note as "Passage <n>" with the quoted passage, the note and a `library:<page_id>#L<line>` link, and ends with the thread address, `Thread: library:<page_id>#<send_id>`. A long send has you read the notes with `tray_read` instead, and still ends with it.
 
-After you answer the notes, append your answer to the work item's findings page under `## Replies to your notes`, adding that section right before `## How I checked` if it's missing. Put your newest replies last, and leave every other section as it was. Write one block per passage:
+After you answer the notes, append your answer at the end of your stage's section of the Findings, under `### Replies to your notes`. Put your newest replies last, and leave every other section as it was. Write one block per passage:
 
 ```markdown
-## Replies to your notes
+### Replies to your notes
 
 **Passage 1** · [the send's thread](library:pg_7f3a9c2e#snd_1)
 
@@ -95,4 +95,4 @@ Build: Yes. Staging's session store restarts nightly, so the header comes back e
 - Link the send's thread with the address on the message's `Thread:` line.
 - Quote the passage's text with `>` at the start of each line.
 - Put the user's note after `You:` and your answer after the agent name your start line opens with, such as `Plan:`, `Build:` or `Review:`, even for a Debug or General work item.
-- If the notes came from a different Library page, keep their thread address in the shared findings document so the user can follow the reply to the original passage.
+- If the notes came from a different Library page, keep their thread address in the Findings so the user can follow the reply to the original passage.

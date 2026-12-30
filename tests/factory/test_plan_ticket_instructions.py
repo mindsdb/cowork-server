@@ -1,9 +1,8 @@
 """What Plan and Build are told about their Linear writes matches what the sidecar does.
 
-A Plan that runs again after the person signed its draft creates the ticket from the words they signed. The
-description holds those words among the person's request and agents' notes, under no heading, so ``work_item_get``
-hands the Plan the signed draft itself while its ticket waits, and the skill, the launch frame and the tool's
-description all send the Plan there. A ``go_changed`` that names an issue an earlier approval created in another team
+A Plan that runs again after the person signed its draft creates the ticket from the words they signed. Cowork takes
+the ticket's description from the User story, and ``work_item_get`` hands the Plan the signed draft while its ticket
+waits, so the Plan titles the ticket from it. The skill, the launch frame and the tool's description all say so. A ``go_changed`` that names an issue an earlier approval created in another team
 refuses every new call until the person acts, so the skill and the create tool both have the agent report it and
 wait. Not now on Build's sub-issues leaves no ticket due, so the create tool scopes that wait to Plan.
 """
@@ -37,7 +36,7 @@ async def test_a_plan_reads_the_draft_the_person_signed_while_its_ticket_waits(
     caller, api, body, factory_home, linear_project,
 ):
     """The Plan that signed and the Plan that runs again both read the signed draft whole from ``work_item_get``,
-    though the description is Cowork's own page, and neither reads it once the ticket exists."""
+    though the User story is Cowork's own page, and neither reads it once the ticket exists."""
     uri, client = factory_home.db_uri, caller[2]
     client.headers["X-Cowork-MCP-Client"] = BRIDGE
     async with api as web:
@@ -88,17 +87,19 @@ async def test_a_plan_that_runs_again_after_a_send_back_reads_no_signed_draft(
 
 
 def test_the_skill_the_frame_and_the_tool_send_a_plan_to_signed_draft():
-    """Each text that tells Plan where the signed draft is names the field ``work_item_get`` answers it in."""
+    """Each text that tells Plan where the signed draft is names the field ``work_item_get`` answers it in, and none
+    has Plan send that draft as the ticket's description, which Cowork takes from the User story."""
     step = prose("start-work")[prose("start-work").index("4. create the ticket."):]
-    assert "the full signed draft from signed_draft in work_item_get" in step
-    assert "call linear_issue_create with the signed_draft from work_item_get" in step
-    assert "that signed draft from work_item_get" not in step
+    assert "a short title you write for its signed_draft" in step
+    assert "cowork takes the description from the user story" in step
+    assert "full signed draft" not in step
 
     for harness in HARNESSES:
         stop = stop_line(agent_frame(item=work_item(kind="feature"), flow_agent="start_work", harness=harness),
                          "create_ticket")
         assert "Read the signed draft in signed_draft from `work_item_get`" in stop, harness
-        assert "create the ticket from its signed_draft." in stop, harness
+        assert "Cowork takes the ticket's description from the User story." in stop, harness
+        assert "the full draft as description" not in stop, harness
 
     assert ("While the ticket the person signed off waits to be created, the Plan agent also gets signed_draft, the draft"
             " they signed off.") in TOOLS["work_item_get"].description

@@ -12,7 +12,8 @@ from cowork.factory.anton_bridge import agent_scope, agent_tools
 from cowork.factory.ask_records import Harness
 from cowork.factory.go_records import GoPick
 from cowork.factory.models import AskRow, FactoryWorkItemRow
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.schemas import FACTORY_API_MARKERS_DIR, SnapshotWorkItem, factory_api_markers
+from cowork.factory.work_item_contracts import CoordinatorSuggestion, FlowAgent
 from cowork.factory.work_items import join_work_item
 from cowork.factory.write_path import write_transaction
 from tests.factory import test_factory_mcp as mcp
@@ -241,3 +242,11 @@ async def test_an_anton_agent_updates_the_story_through_the_bridge(signed_story,
     assert factory_home.rows(
         sql="SELECT harness FROM factory_events WHERE kind = 'report.written' ORDER BY seq DESC LIMIT 1",
     ) == [("anton",)]
+
+
+def test_the_contract_marker_names_what_the_change_adds():
+    assert TOOL.replace("_", "-") in factory_api_markers()
+    text = (FACTORY_API_MARKERS_DIR / "user-story-update.md").read_text(encoding="utf-8")
+    assert TOOL in text and "409 user_story_signed with signed_version" in text
+    assert "signed_story_version" in text and "signed_story_version" in SnapshotWorkItem.model_fields
+    assert "notes" in text and "notes" in CoordinatorSuggestion.model_fields

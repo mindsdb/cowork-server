@@ -2256,7 +2256,7 @@ class GoCheckAnswer(BaseModel):
     library_folders: list[str]
     #: The folders the agent reads and never writes, each by its real path:
     #: the project's Library ``images/``, which holds the images its work
-    #: item's description links (``cowork.factory.library.agent_images_folder``),
+    #: item's User story links (``cowork.factory.library.agent_images_folder``),
     #: whatever Shared context says. Desktop main gives each to the tab to read.
     #: Left out when empty: for a Codex engine session and an Anton agent,
     #: whose runtime grants the folder itself, and when the folder can't be

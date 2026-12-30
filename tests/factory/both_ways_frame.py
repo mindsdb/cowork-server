@@ -8,7 +8,7 @@ import json
 import re
 
 from cowork.factory.launch_frame import (
-    CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, note_append_text, served_tools,
+    CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, served_tools, user_story_text,
 )
 from cowork.factory.shared_context import PLAN_SHARED_CONTEXT_INSTRUCTION, SHARED_CONTEXT_INSTRUCTION
 from cowork.factory.starter_skills import (
@@ -35,10 +35,10 @@ def with_head_sign_off_and_ticket(fixture: str) -> str:
             "Create a ticket only through a ticket tool's own ask. With none in your tools, the ticket waits.",
             "This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
             "Linear ticket. Read the signed draft in signed_draft from `work_item_get` and call `linear_issue_create` "
-            "with a short title you write for it, the full draft as description, and parent and part_label null. Only "
-            "the window's separate Create the ticket decision publishes it. Reuse an existing Linear source. When you "
-            "run again and `work_item_get` already shows your sign_off answered with decision sign_off, submit no new "
-            "draft: report this step and create the ticket from its signed_draft.",
+            "with a short title you write for it, and parent and part_label null. Cowork takes the ticket's "
+            "description from the User story. Only the window's separate Create the ticket decision publishes it. Reuse "
+            "an existing Linear source. When you run again and `work_item_get` already shows your sign_off answered "
+            "with decision sign_off, submit no new draft: report this step and create the ticket.",
         ),
         (
             "On Sign off, Cowork offers Start Build. The summary carries the draft and what remains.",
@@ -55,32 +55,28 @@ def with_head_sign_off_and_ticket(fixture: str) -> str:
     return fixture
 
 
-#: The words of the base's frame that the head's frame puts its one sentence on the work item note's append between,
-#: as the base wrote them while the sidecar served no ``work_item_note_append``.
-NOTE_APPEND_BETWEEN = ("of investigation within each approved step.", " Report each step you reach")
-#: Claude Code's plan mode line, as the base's frame wrote it and as the head's frame writes it now that it names
-#: appends beside step reports and saves.
-PLAN_MODE_WORDS = ("make your step reports and saves after", "make your step reports, saves and appends after")
-#: The start of a frame's line that reads the work item, which a launch's text holds only when it holds a frame.
-FRAME_LINE = "Read the work item, its description and its gates"
+#: The words of the base's frame that the head's frame puts its one sentence on the User story's update between, as
+#: the base wrote them while the sidecar served no ``user_story_update``.
+STORY_UPDATE_BETWEEN = ("of investigation within each approved step.", " Report each step you reach")
+#: The start of a frame's line that reads the work item, which a launch's text holds only when it holds a frame, as
+#: the base's frame wrote it and as the head's frame writes it.
+READ_ITEM_WORDS = ("Read the work item, its description and its gates", "Read the work item, its User story and its gates")
 
 
-def with_head_note_append(text: str, *, agent: str) -> str:
-    """``text``, a launch's text from a base, with the note's append as the head's frame writes it for ``agent``:
-    its one sentence on a few lines of what changed, before the agent's sign-off or, for Answer, which has none,
-    before its hand-off (``note_append_text``), and Claude Code's plan mode line, which names appends. A text that
-    holds no frame, such as a Codex tab's, stays as it is. The frame of an agent the sidecar serves no append gains no
-    sentence on it, and only its plan mode line changes. A skill's status line stays a progress report, as the base's frame wrote it."""
-    if FRAME_LINE not in text:
+def with_head_user_story(text: str, *, agent: str) -> str:
+    """``text``, a launch's text from a base, with the User story as the head's frame writes it for ``agent`` on a kind
+    with a Plan: the page's name, and the sentence on its update before the agent's sign-off or, for Answer, which has
+    none, before its hand-off (``user_story_text``). A text that holds no frame, such as a Codex tab's, stays as it is,
+    and the frame of an agent the sidecar serves no update gains no sentence on it."""
+    base_line, head_line = READ_ITEM_WORDS
+    if base_line not in text:
         return text
-    before, after = NOTE_APPEND_BETWEEN
+    before, after = STORY_UPDATE_BETWEEN
     base = before + after
     assert text.count(base) == 1, f"the base's frame no longer holds the words this substitution replaces: {base}"
-    if "work_item_note_append" in served_tools(flow_agent=agent, harness="claude_code", work_item_id="item"):
-        text = text.replace(base, f"{before} {note_append_text(signs_off=agent != 'answer')}{after}")
-    plan_base, plan_head = PLAN_MODE_WORDS
-    assert text.count(plan_base) <= 1, f"the base's frame holds the plan mode line more than once: {plan_base}"
-    return text.replace(plan_base, plan_head)
+    if "user_story_update" in served_tools(flow_agent=agent, harness="claude_code", work_item_id="item"):
+        text = text.replace(base, f"{before} {user_story_text(signs_off=agent != 'answer')}{after}")
+    return text.replace(base_line, head_line)
 
 
 #: A frame's identity line up to its title, and what follows the title.
@@ -98,7 +94,7 @@ def with_head_title_quotes(text: str) -> str:
 PLAN_HAND_OFF_WORDS = (
     "The summary carries the draft and what remains. Never start the next agent yourself.",
     ("The summary carries the ticket draft only. Never start the next agent yourself.\n"
-     "Submit the ticket draft for sign-off. Save Plan's findings on the work item's shared findings page."),
+     "Submit the ticket draft for sign-off. Save your findings in the `## Plan` section of the work item's Findings."),
 )
 
 
@@ -180,19 +176,20 @@ def with_head_names(fixture: str) -> str:
     return fixture
 
 
-#: What the frame tells a writer Cowork does on Send back, as the base wrote it and as the head writes it now that a
-#: Send back starts the agent's new attempt itself.
+#: What the frame tells an agent Cowork does on Send back, as the base wrote it and as the head writes it now that a
+#: Send back starts the agent's new attempt itself, and that Sign off saves Plan's draft as the User story.
 SEND_BACK_WORDS: tuple[tuple[str, str], ...] = (
     ("On Send back, Cowork offers a new Plan attempt with their note.",
-     "On Send back, Cowork starts a new Plan attempt with their note."),
+     "On Sign off, Cowork saves it as the work item's whole User story. On Send back, Cowork starts a new Plan attempt "
+     "with their note."),
     ("On Send back, Cowork offers another attempt with the person's note.",
      "On Send back, Cowork starts another attempt with the person's note."),
 )
 
 
 def with_head_send_back(fixture: str) -> str:
-    """``fixture``, a base's JSON read through ``with_head_names``, with what Cowork does on Send back in the head's
-    words."""
+    """``fixture``, a base's JSON read through ``with_head_names``, with what Cowork does on Plan's Sign off and on Send
+    back in the head's words."""
     for before, after in SEND_BACK_WORDS:
         base = _json_text(before)
         assert base in fixture, f"the base no longer holds the words this substitution replaces: {before}"

@@ -9,6 +9,7 @@ from cowork.factory.contract import ASK_PLAN_MAX_CHARS
 from cowork.factory.starter_skills import (
     AGENT_SKILLS, FACTORY_SKILL_SLUGS, SHARED_REVIEW_SKILL, review_facts_instruction, starter_skill_names,
 )
+from cowork.factory.user_story_text import AcceptanceCheck, with_update
 from cowork.services.skills import BUILTIN_SKILL_SLUGS, BUILTIN_SKILLS_DIR
 
 
@@ -186,7 +187,9 @@ def test_the_ticket_shape_holds_plans_sections_in_plans_order():
     text = packaged("work-item-format").instructions
     ticket = text[:text.index("## A PR")]
     sections = [name for name in re.findall(r"^\d+\. \*\*(.+?)[:.]?\*\*", ticket, re.M)]
-    assert [name for name in sections if name in TICKET_SECTIONS] == list(TICKET_SECTIONS), sections
+    assert sections == list(TICKET_SECTIONS)
+    # The draft becomes the User story, whose State and acceptance checkboxes later agents update.
+    in_order(ticket, "one `- [ ]` checkbox per observable", "**State:** left empty in a draft")
 
 
 def test_the_shared_review_runs_a_vulnerability_pass_over_the_diff():
@@ -217,7 +220,7 @@ def test_review_folds_the_passs_findings_into_its_fix_plan_and_reports_what_stay
 
 
 @pytest.mark.parametrize(("request_kind", "outcomes"), [
-    ("Draft only", ("Sign-off", "findings page", "no tracker write")),
+    ("Draft only", ("Sign-off", "their stage's section of the work item's Findings", "no tracker write")),
     ("File or update", ("Create the ticket", "returned issue")),
 ])
 def test_the_ticket_shape_says_what_each_request_ends_with(request_kind, outcomes):
@@ -261,7 +264,7 @@ def test_the_coordinator_names_only_tools_the_sidecar_serves_it():
 def test_the_coordinator_reads_the_agents_report_before_logging_a_hand_off():
     section = _coordinator_section("hand-offs")
     in_order(section, "hand-off notice", "latest_findings_page_id", "session_list", "session_get",
-             "library_read", "before writing the log entry", "unavailable", "work item", "notes", "diff")
+             "library_read", "before writing the log entry", "unavailable", "work item", "diff")
     assert "library_read refuses it to you" not in section
 
 
@@ -301,7 +304,7 @@ def _coordinator_section(heading):
 
 def test_the_coordinator_answers_agents_from_the_users_words_and_never_gives_a_go():
     section = _coordinator_section("agents' questions")
-    in_order(section, "mail_who", "mail_send", "mail_reply", "user's own words", "description and notes",
+    in_order(section, "mail_who", "mail_send", "mail_reply", "user's own words", "user story",
              "context's rules", "state's decisions", "quote the words you relied on", "mail_done")
     in_order(section, "don't settle the question", "tell the agent to raise an ask to the user", "never guess")
     in_order(section, "never the user's go or sign-off", '"go ahead", "approved" or "signed off"')
@@ -310,10 +313,10 @@ def test_the_coordinator_answers_agents_from_the_users_words_and_never_gives_a_g
 
 def test_the_coordinator_checks_each_hand_off_against_the_users_words():
     section = _coordinator_section("hand-offs")
-    in_order(section, "hand-off notice", "work_item_get", "notes page", "library_read", "commits and diff")
+    in_order(section, "hand-off notice", "user story", "work_item_get", "commits and diff")
     in_order(section, "against the user's words", "not against a ticket's text")
-    in_order(section, "one line", '"gap: <what the description asks> is missing from <what>"',
-             '"matches the description"')
+    in_order(section, "one line", '"gap: <what the user story asks> is missing from <what>"',
+             '"matches the user story"')
     in_order(section, "needs the user's decision", "waiting on", "becomes an ask")
 
 
@@ -324,6 +327,12 @@ def test_the_coordinator_asks_in_full_and_never_points_back():
              "who acts in each choice")
     in_order(section, "never point back at an earlier message")
     in_order(section, "expires", "waiting on", "ask again in full unless the result says it stays in the inbox")
+
+
+def test_the_coordinator_puts_what_it_knows_in_its_suggestion_and_leaves_the_user_story():
+    in_order(_coordinator_section("new work"), "what you know about an item goes in work_item_suggest's notes",
+             "use work_item_note_append only for text the user asks for")
+    assert prose("coordinator").count("work_item_note_append") == 1
 
 
 def test_the_coordinator_holds_work_until_its_dependency_merges():
@@ -353,14 +362,14 @@ def test_the_coordinator_skill_names_no_time_zone_or_organization():
 @pytest.mark.parametrize("name", STEPS)
 def test_agent_skills_leave_the_shared_lines_and_the_hand_off_to_the_launch_frame(name):
     # The launch frame carries the work item read, the messaging rules, the missing-tool rule and the hand-off. The
-    # note's append is no frame line: a Codex tab has no frame, so the skills that append name its tool themselves.
+    # frame names the User story's update in one sentence, and the skill says what goes in it and what goes elsewhere.
     body = prose(name)
     # The sentence about the suggested picks is the skill's own, and it ends in "for the next agent", words of the
     # launch frame's hand-off that the check below refuses. It comes out once, and only from the skills that
     # suggest picks, so every other use of those words still fails.
     assert body.count(HAND_OFF_TAKES_THE_PICKS) == (1 if name in SUGGESTERS else 0), name
     body = body.replace(HAND_OFF_TAKES_THE_PICKS, "")
-    for line in ("read the work item, its description and its gates", "sendmessage",
+    for line in ("read the work item, its user story and its gates", "sendmessage",
                  "peer message", "never grants the user's approval", "never substitute a shell command",
                  "for the next agent", "immediately before the final step_done", "never start that agent"):
         assert line not in body, (name, line)
@@ -382,16 +391,17 @@ def test_each_agent_reports_all_its_steps(name, steps):
     assert "step_done" in body and "agent_step" in body
 
 
-def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it_is_signed():
+def test_start_work_opens_one_durable_sign_off_and_cowork_saves_the_draft_when_it_is_signed():
     body = prose("start-work")
     in_order(body, "prepare the whole ticket", "sources", "provider linear", "pasted ticket link",
              "reuse its ref and url", "never request a second ticket", "existing linear issue",
              "send back attempt", "ended before the person answered its draft", "earlier draft", "any note",
              "sent_back_draft", "work_item_get", "revise that draft", "resume_card_write", "manual and auto",
              'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
-             "adds the draft to the work item's description when they sign off", "send back",
-             "after the sign-off continuation", "linear_issue_create", "the full signed draft", "parent", "part_label",
-             "user can edit the copy", "separate create the ticket card", "records the source and offers the next agent")
+             "saves the draft as the work item's user story when they sign off", "send back",
+             "after the sign-off continuation", "linear_issue_create", "short title", "signed_draft", "parent",
+             "part_label", "cowork takes the description from the user story", "user can edit both",
+             "separate create the ticket card", "records the source and offers the next agent")
     # The draft's decision is the sign-off, never a question. Only the comparison before the draft asks one.
     assert "ask_user" not in body[body.index("ticket_draft."):]
 
@@ -434,24 +444,31 @@ def test_debug_compares_fixes_only_when_the_person_asked():
              "write a plan page")
 
 
-#: The ticket's sections, as headings in the design's order, which Plan's draft holds and the tracker gets.
-TICKET_SECTIONS = ("Story", "Why this matters", "What happens today", "Scope", "Security",
-                   "Acceptance criteria", "How to test", "Definition of done", "Links")
+#: The ticket's sections, as headings in their order, which Plan's draft holds and the tracker gets.
+TICKET_SECTIONS = ("Story", "Why this matters", "What happens today", "What should happen", "Scope", "Security",
+                   "Acceptance criteria", "How to test", "Definition of done", "Links", "State")
 
 
 def test_start_work_drafts_the_whole_ticket_within_its_bound():
     body = prose("start-work")
     headings = ", ".join(TICKET_SECTIONS).lower()
-    in_order(body, f"the whole ticket, not a short note, under these headings in this order: {headings}.",
-             "story names the goal and who it is for", "what happens today also says what should happen",
-             "what is in scope and out of scope", "security says briefly what the change exposes or stops guarding, to whom, "
+    in_order(body, f"the whole ticket, not a short note, under these ## headings in this order: {headings}.",
+             "story names the goal and who it is for", "what is in scope and out of scope", "security says briefly what the change exposes or stops guarding, to whom, "
              "and what in the code guards it", "with no guard, say so", "with nothing new exposed, say only that",
-             "acceptance criteria are checks the work must pass",
+             "acceptance criteria are checks the work must pass, each a - [ ] line",
              "how to test says how to run them", "links lists the sources and any existing ticket",
+             "leave state empty: later agents fill it",
              "text that goes to the tracker", "text the next agents work from", "keep hand-off remarks out of it",
              "under 65,536 characters")
-    # The step names the nine sections once, so no older list of what the ticket holds stays beside them.
+    # The step names the sections once, so no older list of what the ticket holds stays beside them.
     assert "the goal and who it is for, why it matters" not in body
+
+
+def test_a_draft_in_the_ticket_shape_takes_the_user_storys_update():
+    draft = "\n\n".join(f"## {name}\n\n- [ ] It retries." if name == "Acceptance criteria" else f"## {name}"
+                        for name in TICKET_SECTIONS) + "\n"
+    updated = with_update(markdown=draft, state="Built.", checks=[AcceptanceCheck(criterion="It retries.", met=True)])
+    assert updated == draft.replace("- [ ]", "- [x]") + "\nBuilt.\n"
 
 
 def test_plan_formats_file_references_even_in_the_quoted_request():
@@ -474,16 +491,16 @@ def test_start_work_keeps_credential_shaped_text_out_of_the_draft_and_reads_the_
              "draft_not_shown_in_full", "its hint names the first line to change", "3. sign-off.")
 
 
-def test_start_work_never_appends_its_draft_and_the_description_keeps_the_signed_one():
-    """Cowork adds Plan's draft to the description when the person signs off, so a draft Plan appended itself would
-    stand there twice after Sign off and stay after a Send back."""
+def test_start_works_draft_carries_what_still_holds_and_the_user_story_keeps_the_signed_one():
+    """The signed draft becomes the whole User story, so what the draft leaves out leaves the page, a pasted image's
+    link included. Plan saves nothing there itself: what the person adds in the chat goes in the draft."""
     body = prose("start-work")
-    in_order(body, "2. ticket draft.", "never append the draft to the description with work_item_note_append",
-             "cowork adds it when the person signs off", "append only what the person asks for in the chat",
-             "3. sign-off.")
+    in_order(body, "2. ticket draft.", "the signed draft replaces the whole user story", "keep what still holds there",
+             "image links included", "put what the person adds in the chat into the draft", "3. sign-off.")
+    assert "work_item_note_append" not in body and "user_story_update" not in body
     in_order(body, "4. create the ticket.", "when the project has no linear team, cowork offers the next agent at the "
-             "sign off, and the description keeps the signed draft")
-    assert "keep the draft in the work item's description" not in body
+             "sign off, and the user story keeps the signed draft")
+    assert "keep the draft in the work item's user story" not in body
     # The next agent waits for a ticket that is due, so the skill never lets the draft stand in for it.
     assert "stands as the ticket" not in body
 
@@ -506,7 +523,7 @@ def test_a_plan_that_runs_again_creates_the_ticket_from_the_draft_the_person_alr
     body = prose("start-work")
     in_order(body[body.index("4. create the ticket."):], "when you run again, work_item_get already shows your sign_off "
              "answered with decision sign_off, and the work item has no linear issue", "write no new draft", "report create_ticket",
-             "linear_issue_create with the signed_draft from work_item_get")
+             "call linear_issue_create as above")
 
 
 def test_start_work_puts_its_hand_off_remarks_on_the_resume_card_not_in_the_draft():
@@ -519,10 +536,10 @@ def test_start_work_puts_its_hand_off_remarks_on_the_resume_card_not_in_the_draf
 
 def test_plan_reports_its_findings_on_the_shared_page_and_submits_its_full_draft_for_sign_off():
     body = prose("start-work")
-    in_order(body, "1. draft.", "save your stage findings and the reasons for decisions on the shared findings page",
-             "2. ticket draft.", "3. sign-off.")
+    in_order(body, "1. draft.", "save your findings and the reasons for decisions in the ## plan section of the work "
+             "item's findings", "2. ticket draft.", "3. sign-off.")
     in_order(prose("findings-format"), "one findings document", "plan submits the full ticket draft for sign-off",
-             "cowork records the signed plan")
+             "cowork saves the signed draft as the work item's user story, so never copy it here")
 
 
 def test_plan_lists_the_projects_pages_and_reads_the_ones_that_bear_on_the_request_before_it_drafts():
@@ -554,16 +571,17 @@ def test_no_skill_says_the_draft_is_saved_or_retained_before_the_sign_off():
     for stale in ("saved draft", "draft retained", "retained on the work item", "on the item", "keep the draft on the work item"):
         assert stale not in body, stale
     # The sentence names Send back once.
-    assert "when they choose send back, it adds nothing and offers a new plan attempt with their note." in body
+    assert ("when they choose send back, it leaves the user story as it was and offers a new plan attempt with their "
+            "note.") in body
     assert body.count("when they choose send back") == 1
 
 
-def test_the_skills_readme_says_the_persons_sign_off_adds_plans_draft():
-    """Plan saves nothing: its sign-off carries the draft, and the person's Sign off adds it to the description."""
+def test_the_skills_readme_says_the_persons_sign_off_saves_plans_draft():
+    """Plan saves nothing: its sign-off carries the draft, and the person's Sign off saves it as the User story."""
     readme = " ".join((BUILTIN_SKILLS_DIR / "README.md").read_text(encoding="utf-8").split())
     assert "Plan saves its draft" not in readme
-    assert ("Plan submits its draft with `step_done` and ends its turn. The person's Sign off adds the draft to the "
-            "work item's description and opens the next prompt") in readme
+    assert ("Plan submits its draft with `step_done` and ends its turn. The person's Sign off saves the draft "
+            "as the work item's User story and opens the next prompt") in readme
 
 
 def test_small_fix_drafts_the_whole_ticket_a_line_or_two_per_section():
@@ -574,33 +592,53 @@ def test_small_fix_drafts_the_whole_ticket_a_line_or_two_per_section():
     assert "short ticket" not in prose("small-fix") and "short ticket" not in skill.description
 
 
-@pytest.mark.parametrize(("name", "what"), (
-    ("kickoff-ticket", "what you built, what you left out, and how you checked it"),
-    ("find-and-fix", "what you fixed, what you left out, and how you checked it"),
-    ("review-own-pr", "what you found, what you changed in your fixes, and how you checked it"),
+@pytest.mark.parametrize(("name", "stage", "what"), (
+    ("kickoff-ticket", "build", "what you built, what you left out, and how you checked it"),
+    ("find-and-fix", "debug", "what you fixed, what you left out, and how you checked it"),
+    ("review-own-pr", "review", "what you found, what you changed in your fixes, and how you checked it"),
 ))
-def test_build_debug_and_review_append_what_changed_before_their_sign_off(name, what):
+def test_build_debug_and_review_record_what_changed_in_their_section_and_update_the_user_story(name, stage, what):
     body = prose(name)
-    # A Codex tab has no launch frame, so the skill names the tool. The agent appends once per attempt: it reads the
-    # description first, so a resumed agent that repeats its sign-off step adds no second section, and a redo after a
-    # Send back adds its own section below the earlier attempt's, which stays.
-    in_order(body, "before you open sign-off", "append what changed to the work item's description with "
-             "work_item_note_append", "short heading of your own", what, "a few lines, not the diff, once per "
-             "attempt", "read the description with work_item_get first", "skip the append when it already holds your "
-             "own section", "after a send back, the section an earlier attempt appended stays in the description",
-             "append your own below it", "sign-off operation", 'step_done(agent_step="sign_off", summary=...)')
-    # The resume card and the append share one sentence that opens the sign-off's preparations.
+    # What changed goes in the stage's own section. The User story gets State and the criteria alone, once, and a
+    # resumed agent that repeats its sign-off step makes no second version.
+    in_order(body, "before you open sign-off", f"record in the ## {stage} section of the findings {what}",
+             "then call user_story_update once with state and each acceptance criterion you met",
+             "call it again only when state or a criterion changed", "sign-off operation",
+             'step_done(agent_step="sign_off", summary=...)')
+    # The resume card and the record share one sentence that opens the sign-off's preparations.
     assert body.count("before you open sign-off") == 1
     assert "before opening sign-off" not in body
+
+
+def test_review_skips_the_user_storys_update_on_fix_my_pr():
+    # Fix my PR has no Plan, so its User story holds the request and takes no update.
+    in_order(prose("review-own-pr"), "user_story_update", "on fix my pr, skip that call, since no plan was signed",
+             "sign-off operation")
+
+
+def test_answer_links_its_answer_in_state():
+    in_order(prose("answer-question"), "read the question, the user story", "save the answer in the ## answer section",
+             "library_write", "put its link in the user story's state with user_story_update before you hand off")
+
+
+@pytest.mark.parametrize("name", sorted(path.parent.name for path in BUILTIN_SKILLS_DIR.glob("*/SKILL.md")))
+def test_no_shipped_skill_sends_a_stage_agent_to_the_description_or_the_old_sections(name):
+    """The User story holds the plan alone, and each stage writes in its own section, so no skill has an agent append
+    to the page, read the plan from the Findings, or read the work item's page under its old field."""
+    body = (BUILTIN_SKILLS_DIR / name / "SKILL.md").read_text(encoding="utf-8")
+    for old in ("work item's description", "work-item description", "Signed plan", "(`note`)", "append what changed",
+                "`## Findings`", "`## Decisions`", "`## How I checked`"):
+        assert old not in body, old
+    assert name == "coordinator" or "work_item_note_append" not in body
 
 
 @pytest.mark.parametrize("kind", [kind for kind, roles in KINDS.items() if "start-work" in roles])
 def test_each_start_work_kind_opens_sign_off_and_stops(kind):
     body = prose(kind)
     in_order(body, 'step_done(agent_step="sign_off", summary=...)', "ends its turn", "when the person signs off",
-             "adds the draft to the work item's description")
-    # The draft enters the description at the person's sign-off, so no kind says Start work saves it first.
-    assert "saves the draft" not in body and "keep the draft on the item" not in body
+             "cowork saves the draft as the work item's user story")
+    # Cowork saves the draft at the person's sign-off, so no kind says Plan saves it first.
+    assert body.count("saves the draft") == 1 and "keep the draft on the item" not in body
     assert "ask_user" not in body
     if kind == "general":
         in_order(body, "skip ticket creation", "sign-off", "offers answer", "user closes")
@@ -629,8 +667,8 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
         # The launch text also tells agents without the role skill when to stop.
         assert approval_instruction(agent, harness=harness) == (
             " Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
-            "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt when the "
-            "person signs off." if agent == "start_work" else "")
+            "Omit next and end your turn. Cowork saves the draft as the work item's User story and opens the next prompt "
+            "when the person signs off." if agent == "start_work" else "")
     for name in names:
         # Claude Code's plugin and Codex's snapshot both carry the named skill.
         assert name in starter_skill_names(work_kind, agent)
@@ -639,8 +677,8 @@ def test_the_launch_line_names_the_kind_and_agent_skills_only_where_they_load(ki
     assert skills_instruction(work_kind, agent, harness="codex_tab") == ""
     assert approval_instruction(agent, harness="codex_tab") == (
         " Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
-        "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt when the "
-        "person signs off." if agent == "start_work" else "")
+        "Omit next and end your turn. Cowork saves the draft as the work item's User story and opens the next prompt "
+        "when the person signs off." if agent == "start_work" else "")
 
 
 def test_the_plugin_name_matches_the_desktops_inline_plugin():

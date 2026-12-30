@@ -1756,7 +1756,7 @@ class PageVersionRow(FactoryModel, table=True):
     #: id the window gave a save from its editor or a restore, so the same
     #: save or restore sent again answers with this version
     #: (``save_page_version``, ``restore_page_version``); the Start's request
-    #: id for a description its Start box edited, or that the person started
+    #: id for a User story its Start box edited, or that the person started
     #: from as the box showed it; and a new id for a resume confirm's edit of
     #: a resume card, or for its confirm over the card as the window showed
     #: it (``_save_as_user`` and ``confirm_shown_text_in_transaction`` in
