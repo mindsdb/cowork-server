@@ -51,6 +51,8 @@ async def read_source(cap: Capability, token: str, rel_path: str, request: Reque
                 cors=True,
                 dest=request.headers.get("sec-fetch-dest", "").strip().lower(),
                 refuse_service_files=True,
+                http_range=request.headers.get("range", ""),
+                if_range=request.headers.get("if-range", ""),
             ),
         )
         return response

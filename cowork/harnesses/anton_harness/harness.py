@@ -255,6 +255,19 @@ def _overlay_user_settings(anton_settings, user, *, zdr: ZdrState = ZdrState.OFF
     # None where no image model can be served, so anton offers no image tool
     # (UserSettings.image_model_for_agent).
     values.append(("image_model", getattr(user, "image_model_for_agent", None)))
+    # The video model (ENG-6075), the same way. Video models are not covered
+    # by zero data retention, so none goes while ZDR is on or unknown. A clip's
+    # duration, shape and the rest are generate_video's own arguments.
+    video_model = getattr(user, "video_model_for_agent", None) if zdr is ZdrState.OFF else None
+    if video_model is not None:
+        values.append(("video_model", video_model))
+    # The audio models and the remembered voice (ENG-6108), the same way:
+    # none while zero data retention is on or unknown.
+    audio_models = getattr(user, "audio_models_for_agent", None) if zdr is ZdrState.OFF else None
+    if audio_models:
+        values.extend((f"{role}_model", model) for role, model in audio_models.items())
+        values.append(("voiceover_voice", getattr(user, "voiceover_voice_id", None) or None))
+        values.append(("voiceover_voice_name", getattr(user, "voiceover_voice_name", None) or None))
     for attr, db_val in values:
         if db_val is None:
             continue

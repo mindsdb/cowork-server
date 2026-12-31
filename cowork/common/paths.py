@@ -283,24 +283,27 @@ def dir_child_stat(
         folder.close()
 
 
+def validated_child_name(name: str) -> str | None:
+    """Return a single basename, refusing any input that would lose a prefix."""
+    child = os.path.basename(name)
+    if child != name or child in {"", ".", ".."} or "\\" in child or "\0" in child:
+        return None
+    return child
+
+
 def is_child_name(name: str) -> bool:
-    """Whether *name* names one direct child: no separator, not ``.`` or
-    ``..``, and no NUL. Destructive helpers check it beside their sink."""
-    return (
-        os.path.basename(name) == name
-        and name not in {"", ".", ".."}
-        and "\\" not in name
-        and "\0" not in name
-    )
+    """Whether *name* names one direct child."""
+    return validated_child_name(name) is not None
 
 
 def dir_unlink(d: PinnedDir, name: str) -> None:
-    if not is_child_name(name):
+    child = validated_child_name(name)
+    if child is None:
         raise ValueError("Unlink path must be a direct-child name")
     if d.fd is not None:
-        os.unlink(name, dir_fd=d.fd)
+        os.unlink(child, dir_fd=d.fd)
     else:
-        os.unlink(d.path / name)
+        os.unlink(d.path / child)
 
 
 def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:

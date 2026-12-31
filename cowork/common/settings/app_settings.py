@@ -157,9 +157,35 @@ IMAGE_ROLE = "image"
 # declaration has been cached, and whenever it cannot be reached. Demoted the
 # same way the chat roles' compiled defaults are (_defaults_with_declared).
 IMAGE_MODEL_DEFAULT = "gpt-image-2.6-flare"
+# The role video generation runs on (ENG-6075): the scratchpad's video helper
+# and the app's generate-clip dialog. Like the image role, only MindsHub serves
+# video models, and only a `kind: "video"` catalog row may claim it. Unlike it,
+# there is no compiled default: every video model bills per generated second,
+# so the role starts on the catalog's `default_for: ["video"]` or on nothing.
+VIDEO_ROLE = "video"
+# What a clip may be made with, chosen per video (the request's own fields,
+# never settings): Muse Video 2's choices, which the inference video API passes
+# through. The duration in whole seconds. A request that names no ratio gets
+# inference's default, the first.
+VIDEO_DURATION_MIN_S = 4
+VIDEO_DURATION_MAX_S = 30
+VIDEO_RATIOS: tuple[str, ...] = ("16:9", "9:16", "4:3", "3:4", "1:1", "21:9")
+VIDEO_RESOLUTIONS: tuple[str, ...] = ("720p",)
+VIDEO_MODERATIONS: tuple[str, ...] = ("auto", "low")
+# The roles audio generation runs on (ENG-6108): music, sound effects and
+# voice-over, each claimed only by a `kind: "audio"` catalog row (ElevenLabs
+# through MindsHub). Like video, no compiled default: a role starts on the
+# catalog's `default_for` or on nothing.
+MUSIC_ROLE = "music"
+SOUND_EFFECTS_ROLE = "sound_effects"
+VOICEOVER_ROLE = "voiceover"
+AUDIO_ROLES: tuple[str, ...] = (MUSIC_ROLE, SOUND_EFFECTS_ROLE, VOICEOVER_ROLE)
+# The streaming voice a call speaks in when the person picks an ElevenLabs
+# voice (ENG-6109): an audio row too, but the call's, not Anton's.
+LIVE_VOICE_ROLE = "live_voice"
 # Every role a catalog row's `default_for` may name, which is what the parse
 # keeps and the `minds_role_defaults` cache holds.
-CATALOG_ROLE_NAMES: frozenset[str] = AGENT_ROLE_NAMES | {IMAGE_ROLE}
+CATALOG_ROLE_NAMES: frozenset[str] = AGENT_ROLE_NAMES | {IMAGE_ROLE, VIDEO_ROLE, *AUDIO_ROLES, LIVE_VOICE_ROLE}
 
 # The table above, pivoted: role -> provider -> model. Anything that resolves a
 # role it was handed the name of reads this, so no caller has to line a role up

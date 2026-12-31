@@ -60,7 +60,9 @@ tenancy, so an org-tenancy test stats a file an org pod's chain leaves out
 
 Nothing is recorded for work a test arranged: a call whose innermost
 coroutine is a test's, such as a stub that runs a unit inline, a function a
-test handed to a thread, or a call a test's coroutine handed over.
+test handed to a thread, or a call a test's coroutine handed over. Nor is it
+for a call the garbage collector makes: a file an earlier test left open is
+closed in whatever runs when a collection starts.
 
 Each site is checked against ``ALLOWLIST``. An entry names a function's sites
 of one kind by their leaves, with its reason; ``(ANY_LEAF,)`` lists every
@@ -74,6 +76,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import gc
 import inspect
 import io
 import os
@@ -432,7 +435,14 @@ def _thread_site(frame: FrameType | None, *, roots: tuple[str, ...], kind: str) 
     return None
 
 
+def _note_collection(phase: str, _info: dict) -> None:
+    """A collection runs its finalizers on the thread that started it, between these two calls."""
+    _state.collecting = phase == "start"
+
+
 def _record(frame: FrameType, *, file_store: bool) -> None:
+    if getattr(_state, "collecting", False):
+        return
     if file_store and not _in_org_tenancy():
         return
     for watch in tuple(_watches):
@@ -588,6 +598,7 @@ def install() -> None:
         wrapper=_handing_to_the_executor(asyncio.BaseEventLoop.run_in_executor),
     )
     event.listen(Pool, "checkout", _on_checkout)
+    gc.callbacks.append(_note_collection)
 
 
 @contextmanager

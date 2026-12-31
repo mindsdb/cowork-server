@@ -326,6 +326,18 @@ ALLOWLIST = (
         "an agent's file",
     ),
     (
+        "services/video_generation.py",
+        "<module>",
+        "subprocess",
+        "import backing the desktop-only ffmpeg cut below",
+    ),
+    (
+        "services/video_generation.py",
+        "_run_ffmpeg",
+        "subprocess.run",
+        "cuts a frame or range of the person's own video artifact for a generated clip's reference; refused by _org_mode()",
+    ),
+    (
         "services/desktop_page_checker.py",
         "<module>",
         "subprocess",

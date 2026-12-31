@@ -60,6 +60,7 @@ from cowork.common.paths import (
     pinned_dir,
     read_bounded,
     safe_join,
+    validated_child_name,
 )
 from cowork.common.private_project import (
     PrivateFolderRefused,
@@ -1210,8 +1211,8 @@ def _opened_pinned_descendant(
     with ExitStack() as descendants:
         current = root
         for depth, raw_name in enumerate(names, start=1):
-            name = os.path.basename(raw_name)
-            if not name or name != raw_name or name in {".", ".."}:
+            name = validated_child_name(raw_name)
+            if name is None:
                 raise ValueError("invalid path component")
             if create:
                 try:
@@ -1475,6 +1476,20 @@ class _ImportTarget:
     backup: str | None = None
     state: str = "untouched"
 
+    @classmethod
+    def from_parts(cls, parts: tuple[str, ...]) -> "_ImportTarget":
+        """Validate even the suffix that a missing parent hides from the disk check."""
+        if not parts:
+            raise _ImportConflict("A file name is required.", "")
+        names: list[str] = []
+        for part in parts:
+            name = validated_child_name(part)
+            if name is None:
+                shown = "/".join((*names, part))
+                raise _ImportConflict(f"{shown} isn't a valid name.", "/".join(parts))
+            names.append(name)
+        return cls(tuple(names))
+
     @property
     def path(self) -> str:
         """The target as a project-relative path."""
@@ -1523,7 +1538,7 @@ class _ProjectImport:
     ) -> None:
         """Hold the pinned project root and each target's path below it."""
         self._root = root
-        self._targets = [_ImportTarget(tuple(parts)) for parts in targets]
+        self._targets = [_ImportTarget.from_parts(parts) for parts in targets]
         self._windows = windows
         self._clock = clock
         self._sleep = sleep
@@ -1548,7 +1563,7 @@ class _ProjectImport:
         files: set[tuple[str, ...]] = set()
         folders: dict[tuple[str, ...], tuple[str, ...]] = {}
         for target in self._targets:
-            if not target.parts or len(target.parts) > _IMPORT_MAX_DEPTH:
+            if len(target.parts) > _IMPORT_MAX_DEPTH:
                 raise _ImportConflict(f"{target.path} is more than {_IMPORT_MAX_DEPTH} folders deep.", target.path)
             key = tuple(_folded(part) for part in target.parts)
             if key in files:
@@ -1645,8 +1660,6 @@ class _ProjectImport:
             current = self._root
             for depth, name in enumerate(target.parts, start=1):
                 shown = "/".join(target.parts[:depth])
-                if not name or os.path.basename(name) != name or name in {".", ".."}:
-                    raise _ImportConflict(f"{shown} isn't a valid name.", target.path)
                 try:
                     found = dir_lstat(current, name)
                 except FileNotFoundError:
@@ -1654,7 +1667,7 @@ class _ProjectImport:
                 if stat.S_ISLNK(found.st_mode):
                     raise _ImportConflict(f"{shown} is a link, so the import won't write through it.", target.path)
                 try:
-                    _existing_entry_name(current, name)
+                    disk_name = _existing_entry_name(current, name)
                 except FileNotFoundError:
                     raise _ImportConflict(
                         f"{shown} matches an existing name that differs only in case or accents. Rename one of them.",
@@ -1663,7 +1676,7 @@ class _ProjectImport:
                 if depth < len(target.parts):
                     if not stat.S_ISDIR(found.st_mode):
                         raise _ImportConflict(f"{shown} is a file, but the import needs a folder there.", target.path)
-                    current = open_pinned_child(current, name)
+                    current = open_pinned_child(current, disk_name)
                     opened.callback(current.close)
                 elif stat.S_ISDIR(found.st_mode):
                     raise _ImportConflict(f"{shown} is a folder, so the file can't be saved there.", target.path)

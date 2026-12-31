@@ -24,6 +24,7 @@ from cowork.services.artifact_journal import (
     write_journal_file,
 )
 from cowork.services.artifact_lock import artifact_lock
+from cowork.services.artifact_video import TimeAnchorRefused, parse_time_anchor
 from cowork.services.artifact_roots import artifacts_sources_for_scan
 
 _VIEWER = {"user_id": "desktop-owner", "email": "You", "role": "owner"}
@@ -36,6 +37,16 @@ _CAPABILITIES = {
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def check_time_anchor(selector: object) -> None:
+    """422 for a selector that is a time anchor (ENG-6072) but not a valid
+    one. Any other selector (a CSS path, a text or doc anchor) passes as it is,
+    and a valid time anchor is kept exactly as the app sent it."""
+    try:
+        parse_time_anchor(selector)
+    except TimeAnchorRefused as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid time anchor: {exc}") from exc
 
 
 class LocalArtifactComments:
@@ -118,6 +129,7 @@ class LocalArtifactComments:
         selector = body.get("selector")
         if selector is not None and (not isinstance(selector, str) or len(selector) > 2_000):
             raise HTTPException(status_code=422, detail="Invalid comment selector")
+        check_time_anchor(selector)
         now = _now()
         thread = {
             "id": str(uuid4()),
