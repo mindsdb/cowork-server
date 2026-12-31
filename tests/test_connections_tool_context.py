@@ -10,10 +10,14 @@ import asyncio
 import json
 import sys
 
+import httpx
 import pytest
+from anton.cloud_turn.contract import _parse_custom_mcp_block
+from anton.cloud_turn.custom_mcp import build_custom_mcp_tools
 from anton.core.datasources.data_vault import LocalDataVault
 from anton.core.mcp import wiring
 from anton.core.mcp.client import McpSession
+from anton.core.mcp.tool_context import describe_mcp_tool_context_async
 from anton.core.tools.registry import ToolRegistry
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -27,6 +31,7 @@ from cowork.db.scoped import LOCAL_SCOPE, TenantScope, get_tenant_scope
 from cowork.principal import Principal, get_principal, personal_partition_id
 from cowork.schemas.connectors import MAX_TOOL_CONTEXT_DISABLED, TOOL_CONTEXT_DESCRIPTION_CHARS
 from cowork.services.connectors import app_held
+from cowork.services.connectors.oauth import auth_proxy
 from cowork.services.connectors.persist import own_vault_for_scope, own_vault_root, vault_for_scope
 
 ROUTE = "/api/v1/connectors/connections/tool-context"
@@ -296,14 +301,259 @@ def _org_app(*, signed_in: bool) -> FastAPI:
     return app
 
 
-def test_org_mode_answers_an_empty_list_without_reading_a_vault(org_mode, server, monkeypatch):
-    reads = []
-    monkeypatch.setattr(app_held, "scoped_turn_vault", lambda *args: reads.append(args))
+class _Auth:
+    """The auth service, faked at HTTP: a member's connections, tokens and custom servers."""
 
-    response = _client(_org_app(signed_in=True)).post(ROUTE, json={"disabled_connections": []})
+    def __init__(self) -> None:
+        self.connections: list[dict] = []
+        self.tokens: dict[tuple[str, str], httpx.Response | Exception] = {}
+        self.custom = httpx.Response(200, json={"items": []})
+        self.catalogue_status = 200
+        self.requests: list[httpx.Request] = []
 
-    assert (response.status_code, response.json()) == (200, {"connections": []})
-    assert reads == []
+    def add(self, engine: str, name: str, *, access_mode: str = "write", method: str = "mcp", status: str = "active",
+            token: httpx.Response | Exception | None = None) -> None:
+        """One connection in the catalogue, and what the token route answers for it."""
+        self.connections.append({
+            "engine": engine, "name": name, "method": method, "access_mode": access_mode, "status": status,
+        })
+        self.tokens[(engine, name)] = token or httpx.Response(200, json={
+            "access_token": f"{ORG_TOKEN}-{name}", "token_type": "Bearer", "scope": "", "expires_at": "",
+            "account_email": "", "_method": method, "_access_mode": access_mode,
+        })
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if path == "/v1/oauth/catalogue":
+            return httpx.Response(self.catalogue_status, json={
+                "items": [{"id": c["engine"], "connections": [c]} for c in self.connections],
+            })
+        if path == "/v1/custom-mcp/connections":
+            return self.custom
+        engine = path.removeprefix("/v1/oauth/").removesuffix("/token")
+        answer = self.tokens[(engine, json.loads(request.content)["name"])]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def paths(self, suffix: str) -> list[str]:
+        return [r.url.path for r in self.requests if r.url.path.endswith(suffix)]
+
+
+ORG_TOKEN = "org-secret-token"
+MEMBER = {"Authorization": "Bearer member-credential"}
+
+
+@pytest.fixture
+def auth(org_mode, monkeypatch):
+    monkeypatch.setenv("AUTH_SERVICE_BASE_URL", "http://auth.test")
+    fake = _Auth()
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        auth_proxy.httpx, "AsyncClient", lambda **kwargs: real(transport=httpx.MockTransport(fake.handle), **kwargs)
+    )
+    return fake
+
+
+def _ask_org(disabled: list[dict] | None = None):
+    return _client(_org_app(signed_in=True)).post(
+        ROUTE, json={"disabled_connections": disabled or []}, headers=MEMBER,
+    )
+
+
+def _rows(response) -> dict[tuple[str, str], dict]:
+    assert response.status_code == 200, response.text
+    return {(c["engine"], c["name"]): c for c in response.json()["connections"]}
+
+
+def _tool_names(row: dict) -> set[str]:
+    return {tool["name"] for tool in row["tools"]}
+
+
+def test_org_mode_lists_a_members_app_as_the_desktop_does_with_the_members_own_token(
+    auth, server, monkeypatch, caplog,
+):
+    auth.add("hubspot", "team")
+    opened = []
+    monkeypatch.setattr(
+        wiring, "McpSession", lambda **kwargs: opened.append(kwargs) or McpSession(server=server)
+    )
+    monkeypatch.setattr(app_held, "scoped_turn_vault", lambda *args: pytest.fail("org mode has no local vault"))
+
+    with caplog.at_level("DEBUG"):
+        response = _ask_org()
+
+    row = _rows(response)[("hubspot", "team")]
+    assert _tool_names(row) == {"hubspot__search", "hubspot__add"}
+    assert row["error"] is None
+    assert row["est_tokens"] == sum(tool["est_tokens"] for tool in row["tools"]) > 0
+    assert opened == [{"url": "https://mcp.hubspot.com", "access_token": f"{ORG_TOKEN}-team"}]
+    assert {r.headers["authorization"] for r in auth.requests} == {MEMBER["Authorization"]}
+    assert ORG_TOKEN not in response.text
+    assert ORG_TOKEN not in caplog.text
+
+
+def test_org_mode_sizes_match_the_desktops_for_the_same_connection(auth, server, sharepoint_stores):
+    auth.add("hubspot", "team")
+    listed = _rows(_ask_org())[("hubspot", "team")]
+
+    vault = LocalDataVault(sharepoint_stores / "same")
+    _save_mcp(vault, "team")
+    expected = asyncio.run(describe_mcp_tool_context_async(vault, vault.list_connections()))
+
+    assert listed == expected[0]
+
+
+def test_org_mode_asks_no_token_for_what_a_turn_leaves_out(auth, server):
+    auth.add("hubspot", "off")
+    auth.add("notion", "revoked", status="needs_reconnect")
+    auth.add("slack", "rest", method="browser_oauth_builtin")
+    auth.add("gmail", "mail", method=None)
+    auth.add("hubspot", "on")
+
+    rows = _rows(_ask_org([_off("hubspot", "off")]))
+
+    assert set(rows) == {("hubspot", "on")}
+    assert _tool_names(rows[("hubspot", "on")]) == {"hubspot__search", "hubspot__add"}
+    assert auth.paths("/token") == ["/v1/oauth/hubspot/token"]
+
+
+def test_org_mode_lists_only_the_tools_the_access_mode_allows(auth, server):
+    auth.add("hubspot", "team", access_mode="none")
+
+    row = _rows(_ask_org())[("hubspot", "team")]
+
+    assert (row["tools"], row["est_tokens"], row["error"]) == ([], 0, None)
+
+
+@pytest.mark.parametrize("refusal", [
+    httpx.Response(403, json={"detail": "needs reconnect", "code": "needs_reconnect"}),
+    httpx.Response(503, json={"detail": "refreshing"}),
+    httpx.ReadTimeout("slow"),
+    httpx.Response(200, json={"_method": "mcp", "_access_mode": "write"}),
+], ids=["needs_reconnect", "refreshing", "timeout", "no_token"])
+def test_org_mode_an_app_with_no_token_reads_unavailable_and_its_peer_keeps_its_names(auth, server, refusal):
+    auth.add("hubspot", "broken", token=refusal)
+    auth.add("hubspot", "team")
+
+    rows = _rows(_ask_org())
+
+    assert rows[("hubspot", "broken")] == {
+        "engine": "hubspot", "name": "broken", "tools": [], "est_tokens": 0, "error": "unavailable",
+    }
+    assert _tool_names(rows[("hubspot", "team")]) == {"hubspot__search", "hubspot__add"}
+
+
+def test_org_mode_passes_on_auths_refusal_of_the_list(auth, server):
+    auth.catalogue_status = 401
+
+    assert _ask_org().status_code == 401
+
+
+def _definition(name: str, description: str | int | None = "Reads things.") -> str:
+    """One definition as auth stores it: compact JSON with sorted keys."""
+    schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+    return json.dumps(
+        {"name": name, "description": description, "input_schema": schema},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    )
+
+
+def _custom_item(number: int, definitions: list[str] | None) -> dict:
+    """One server as auth's member list answers it; ``None`` is an auth without the parameter."""
+    item = {
+        "id": number, "name": f"cm-{number:032x}", "label": "My server", "server_url": "https://mcp.example/***",
+        "status": "active", "tools_revision": 1, "tools_on": len(definitions or []),
+    }
+    return item if definitions is None else {**item, "definitions": definitions}
+
+
+@pytest.fixture
+def custom(auth, monkeypatch):
+    monkeypatch.setenv("COWORK_TURN_CUSTOM_MCP_ENABLED", "true")
+    return auth
+
+
+def test_org_mode_lists_a_custom_server_as_a_cloud_turn_registers_it(custom, server):
+    texts = [_definition("read", "Café."), _definition("find", "x" * (TOOL_CONTEXT_DESCRIPTION_CHARS + 1))]
+    custom.custom = httpx.Response(200, json={"items": [_custom_item(1, texts), _custom_item(2, [])]})
+    name = _custom_item(1, [])["name"]
+    block = _parse_custom_mcp_block({
+        "protocol_version": 1,
+        "connections": [
+            {"connection_id": 1, "name": name, "label": "My server", "credential_version": 4, "tools": texts},
+        ],
+    }, "conversation")
+    registry = ToolRegistry()
+    for tool in build_custom_mcp_tools(
+        block, gateway_base_url="https://gateway.test/v1", turn_key="key", correlation_id="turn",
+    ):
+        registry.register_tool(tool)
+    turn = registry.dump()
+
+    rows = _rows(_ask_org())
+
+    row = rows[("custom_mcp", name)]
+    assert [(t["name"], t["est_tokens"]) for t in row["tools"]] == [(d["name"], _estimate(d)) for d in turn]
+    assert len(turn) == 2
+    assert row["est_tokens"] == sum(_estimate(d) for d in turn)
+    assert {t["description"] for t in row["tools"]} == {"Café.", "x" * TOOL_CONTEXT_DESCRIPTION_CHARS + "…"}
+    empty = rows[("custom_mcp", _custom_item(2, [])["name"])]
+    assert (empty["tools"], empty["est_tokens"], empty["error"]) == ([], 0, None)
+
+
+@pytest.mark.parametrize("count", [1, 25])
+def test_org_mode_reads_every_custom_server_in_one_call(custom, server, count):
+    items = [_custom_item(number, [_definition("read")]) for number in range(1, count + 1)]
+    custom.custom = httpx.Response(200, json={"items": items})
+
+    rows = _rows(_ask_org([_off("custom_mcp", items[0]["name"])]))
+
+    assert set(rows) == {("custom_mcp", item["name"]) for item in items[1:]}
+    asked = [r for r in custom.requests if "custom-mcp" in r.url.path]
+    assert [str(r.url) for r in asked] == ["http://auth.test/v1/custom-mcp/connections?definitions=true"]
+    assert asked[0].headers["authorization"] == MEMBER["Authorization"]
+
+
+@pytest.mark.parametrize("answer", [
+    httpx.Response(404, json={"error": "not_found", "detail": "Not found."}),
+    httpx.Response(429, json={"detail": "Request was throttled."}),
+    httpx.Response(200, json={"items": [_custom_item(1, None)]}),
+    httpx.Response(200, json={"items": [_custom_item(1, ["{"])]}),
+    httpx.Response(200, json={"items": [_custom_item(1, ["[]"])]}),
+    httpx.Response(200, json={"items": [_custom_item(1, [_definition("read", None)])]}),
+    httpx.Response(200, json={"items": [_custom_item(1, [_definition("read", 5)])]}),
+    httpx.Response(200, json={"items": [_custom_item(1, ['{"name":"a","description":"\\ud800","input_schema":{}}'])]}),
+    httpx.Response(200, json={"items": [{**_custom_item(1, [_definition("read")]), "name": "not-an-id"}]}),
+    httpx.Response(200, json={}),
+], ids=[
+    "switched_off", "rate_limited", "older_auth", "not_json", "not_a_definition", "no_description",
+    "number_description", "not_utf8", "not_a_connection_id", "no_list",
+])
+def test_org_mode_a_failed_custom_listing_leaves_the_apps_sized(custom, server, answer):
+    custom.add("hubspot", "team")
+    custom.custom = answer
+
+    rows = _rows(_ask_org())
+
+    assert set(rows) == {("hubspot", "team")}
+    assert _tool_names(rows[("hubspot", "team")]) == {"hubspot__search", "hubspot__add"}
+
+
+def test_org_mode_an_anton_without_the_custom_builder_leaves_the_apps_sized(custom, server, monkeypatch):
+    custom.add("hubspot", "team")
+    custom.custom = httpx.Response(200, json={"items": [_custom_item(1, [_definition("read")])]})
+    monkeypatch.setitem(sys.modules, "anton.cloud_turn.custom_mcp", None)
+
+    assert set(_rows(_ask_org())) == {("hubspot", "team")}
+
+
+def test_org_mode_asks_for_no_custom_server_while_the_setting_is_off(auth, server):
+    auth.custom = httpx.Response(200, json={"items": [_custom_item(1, [_definition("read")])]})
+
+    assert _rows(_ask_org()) == {}
+    assert auth.paths("/custom-mcp/connections") == []
 
 
 def test_org_mode_refuses_a_caller_who_is_not_signed_in(org_mode, server):
