@@ -52,6 +52,7 @@ from cowork.common.paths import (
     pinned_dir,
 )
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.services import app_written
 from cowork.services.connectors.sealed_vault import SealedRecordError
 from cowork.db.personal_resources import PersonalResource
 from cowork.models.artifact_owner_choice import AccessMode
@@ -475,6 +476,11 @@ def _load_published_map(folder: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def is_live_entry(entry: object) -> bool:
+    """Whether an entry of `.published.json` names a live page. Unsharing keeps the entry, marked off."""
+    return isinstance(entry, dict) and bool(entry.get("published", True)) and bool(entry.get("url"))
+
+
 def _load_published_map_pinned(folder: PinnedDir) -> dict:
     """Read the direct publish record without following a planted link."""
     return _load_object_pinned(folder, ".published.json")
@@ -499,6 +505,13 @@ def _load_object_pinned(folder: PinnedDir, name: str) -> dict:
         if fd >= 0:
             os.close(fd)
     return data if isinstance(data, dict) else {}
+
+
+def _note_not_shared(folder: Path, *pages: str) -> None:
+    """The person takes ``pages`` of the artifact in *folder* down. A sharing record that something else writes for its
+    doc from here on isn't the person's."""
+    if DOC_HTML in pages:
+        app_written.record(folder, {app_written.SHARING_PART: app_written.NOT_SHARED})
 
 
 def _write_published_map_pinned(folder: PinnedDir, payload: dict) -> None:
@@ -1364,6 +1377,7 @@ def _unpublish_recorded_id(
         _unpublish_identifier(
             str(identifier), entry, api_key=api_key, publish_url=publish_url, known_down=known_down
         )
+        _note_not_shared(folder, name)
         # A retry after a later page fails must not ask for this one again.
         with pinned_dir(folder) as record_dir:
             published_map = _load_published_map_pinned(record_dir)
@@ -1454,12 +1468,14 @@ def _unpublish_protected_pages(
                 page.entry.get("report_id"), url=page.entry.get("url", ""),
             )
             if identifier is None:
+                _note_not_shared(folder.path, page.name)
                 published_map.pop(page.name, None)
                 _write_published_map_pinned(folder, published_map)
                 continue
             _unpublish_identifier(
                 identifier, page.entry, api_key=api_key, publish_url=publish_url
             )
+        _note_not_shared(folder.path, page.name)
         page.entry["published"] = False
         published_map[page.name] = page.entry
         # Match the historical partial-progress behavior: if a later remote
@@ -1473,6 +1489,7 @@ def _record_taken_down(*, folder: PinnedDir, pages: list[_PageToTakeDown]) -> No
     written it while the pages came down."""
     for record in dict.fromkeys(page.record for page in pages):
         names = [page.name for page in pages if page.record == record]
+        _note_not_shared(folder.path.joinpath(*record), *names)
         try:
             with _opened_below(folder, record) as record_dir:
                 published_map = _load_published_map_pinned(record_dir)
@@ -1516,6 +1533,7 @@ def delete_artifact(
         scope=scope,
     )
     _remove_folder(partial(shutil.rmtree, folder))
+    app_written.forget(folder)
 
 
 def _remove_folder(remove: Callable[[], None]) -> None:
@@ -1689,6 +1707,7 @@ def _finish_delete(*, pinned: _PinnedDelete, remove: bool) -> None:
         # symlink-attack checks while walking. The root descriptor also keeps
         # this operation in the authorized container if its lexical path moves.
         _remove_folder(partial(dir_rmtree, pinned.root, pinned.folder_name))
+        app_written.forget(pinned.root.path / pinned.folder_name)
 
 
 async def delete_artifact_from_source(

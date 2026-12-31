@@ -1,10 +1,12 @@
 """Which docs are shared, catching them up at startup, and the debouncer their follow-ups run on."""
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import json
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,9 +19,15 @@ from cowork.docs import republish, sharing, sync
 from cowork.docs.debounce import Debouncer
 from cowork.docs.service import create_doc
 from cowork.docs.store import DOC_HTML
+from cowork.models.published_page import PageClaim
+from cowork.services import app_written, publish
+from cowork.services import published_page_ownership as ownership
+from cowork.services.artifacts import ProjectArtifacts, _unpublish_folder, delete_artifact_from_source
+from cowork.services.publish import take_doc_as_it_is
 from tests.anton_minds_fake import fake_minds_requests
 
 PAGE_URL = "https://view.staging.mindshub.ai/view/215f76ea7/4bbd890f"
+PUBLISHER = "https://publisher.invalid"
 KEY = "artifact/814c74db-0218-48d5-a29d-50be7bbfa243"
 
 
@@ -63,9 +71,70 @@ def test_the_shared_docs_are_the_doc_folders_with_a_live_page(folder, tmp_path, 
     (root / "notes").mkdir()
     monkeypatch.setattr(sharing, "artifacts_sources_for_scan",
                         lambda scope: [SimpleNamespace(base=str(root)), SimpleNamespace(base=str(tmp_path / "gone"))])
-    assert sharing.shared_doc_folders() == [folder]
+    assert sorted(sharing.doc_folders()) == sorted([folder, unshared])
+    assert [f for f in sharing.doc_folders() if sharing.is_shared(f)] == [folder]
     _publish_record(unshared)
-    assert sorted(sharing.shared_doc_folders()) == sorted([folder, unshared])
+    assert sharing.is_shared(unshared)
+    _publish_record(unshared, published=False)
+    assert not sharing.is_shared(unshared)
+
+
+def _stops_sharing(folder: Path) -> None:
+    publish.unpublish_artifact(folder / DOC_HTML, artifacts_base=folder.parent, api_key="k", publish_url=PUBLISHER)
+
+
+def _is_deleted(folder: Path) -> None:
+    _unpublish_folder(folder, artifacts_base=folder.parent, api_key="k", publish_url=PUBLISHER)
+
+
+def _is_deleted_as_a_copy(folder: Path) -> None:
+    """Another page's record says that the same page is down already."""
+    record = json.loads((folder / ".published.json").read_text())
+    record["copy.html"] = {**record[DOC_HTML], "published": False}
+    (folder / ".published.json").write_text(json.dumps(record))
+    _is_deleted(folder)
+
+
+def _is_deleted_through_its_row(folder: Path) -> None:
+    """As a deleted project takes its pages down, before its files."""
+    asyncio.run(delete_artifact_from_source(
+        source=ProjectArtifacts(base=folder.parent, project_id=None, project_name="project"), folder_name=folder.name,
+        expected_artifact_id=None, api_key="k", publish_url=PUBLISHER, scope=LOCAL_SCOPE, remove=False,
+    ))
+
+
+@pytest.mark.parametrize("claim", [None, PageClaim.OWNED, PageClaim.NO_OWNER_RECORD])
+@pytest.mark.parametrize("comes_down", [
+    _stops_sharing, _is_deleted, _is_deleted_as_a_copy, _is_deleted_through_its_row,
+])
+def test_a_docs_page_that_comes_down_leaves_the_doc_noted_as_not_shared(folder, monkeypatch, comes_down, claim):
+    """Each way a page comes down while its doc can stay, with and without a record of who owns each page."""
+    monkeypatch.setattr("anton.publisher.unpublish", lambda *_args, **_kwargs: {"deleted": True})
+    if claim is not None:
+        owner = SimpleNamespace(
+            claim=lambda *_args, **_kwargs: claim,
+            checked_report_id=lambda report_id, **_kwargs: report_id if claim is PageClaim.OWNED else None,
+        )
+        monkeypatch.setattr(ownership, "protects_publisher", lambda _url: True)
+        monkeypatch.setattr(ownership, "publication_owner", lambda *_args, **_kwargs: nullcontext(owner))
+    shared = json.loads((folder / ".published.json").read_text())[DOC_HTML]
+    app_written.record(folder, {app_written.SHARING_PART: publish.shared_with(shared)})
+    comes_down(folder)
+    if comes_down is _is_deleted_as_a_copy and claim is PageClaim.NO_OWNER_RECORD:
+        return  # nothing is sent and nothing is recorded
+    assert not sharing.is_shared(folder)
+    assert app_written.recorded(folder, app_written.SHARING_PART) == app_written.NOT_SHARED
+
+
+def test_another_page_that_comes_down_says_nothing_about_the_doc(folder, monkeypatch):
+    monkeypatch.setattr("anton.publisher.unpublish", lambda *_args, **_kwargs: {"deleted": True})
+    record = json.loads((folder / ".published.json").read_text())
+    shared = publish.shared_with(record[DOC_HTML])
+    app_written.record(folder, {app_written.SHARING_PART: shared})
+    (folder / "notes.html").write_text("<html></html>")
+    (folder / ".published.json").write_text(json.dumps({**record, "notes.html": {**record[DOC_HTML], "report_id": "n"}}))
+    publish.unpublish_artifact(folder / "notes.html", artifacts_base=folder.parent, api_key="k", publish_url=PUBLISHER)
+    assert app_written.recorded(folder, app_written.SHARING_PART) == shared
 
 
 def test_the_scan_reads_no_metadata_of_a_folder_without_a_doc_page(folder, monkeypatch):
@@ -77,15 +146,16 @@ def test_the_scan_reads_no_metadata_of_a_folder_without_a_doc_page(folder, monke
     real = sharing.is_doc_folder
     monkeypatch.setattr(sharing, "is_doc_folder", lambda f: read.append(f.name) or real(f))
     monkeypatch.setattr(sharing, "artifacts_sources_for_scan", lambda scope: [SimpleNamespace(base=str(root))])
-    assert sharing.shared_doc_folders() == [folder]
+    assert list(sharing.doc_folders()) == [folder]
     assert read == [folder.name]
 
 
 # --- catching up at startup ---
 
 
-def test_startup_republishes_a_page_that_changed_since_it_went_out(folder, monkeypatch):
+def test_startup_republishes_a_page_that_changed_since_it_went_out(folder, monkeypatch, tmp_path):
     scheduled = []
+    monkeypatch.setattr(app_written, "_folder", lambda: tmp_path / "app-written")
     monkeypatch.setattr(republish, "schedule", lambda f, **kw: scheduled.append(f) or True)
     monkeypatch.setattr(republish, "compute_publish_md5", lambda page, **kw: "new")
     _publish_record(folder, last_md5="new")
@@ -93,14 +163,18 @@ def test_startup_republishes_a_page_that_changed_since_it_went_out(folder, monke
     assert scheduled == []  # what went out is what the page is
     _publish_record(folder, last_md5="old")  # e.g. an edit just before the app quit
     republish.catch_up(folder)
-    assert scheduled == []  # a record the app didn't write
-    republish.take_as_it_is(folder)
-    republish.catch_up(folder)
     assert scheduled == [folder]
+    app_written.note_agent_ran()
+    republish.catch_up(folder)
+    assert scheduled == [folder]  # a record the app didn't write
+    take_doc_as_it_is(folder)
+    republish.catch_up(folder)
+    assert scheduled == [folder, folder]
 
 
 def test_startup_catches_each_shared_doc_up_and_one_failing_holds_none_back(folder, tmp_path, monkeypatch):
     other = create_doc(tmp_path / "b" / ".anton" / "artifacts", title="Other", markdown="x").folder
+    _publish_record(other)
     caught = []
 
     def catch_up(f, **kw):
@@ -108,7 +182,7 @@ def test_startup_catches_each_shared_doc_up_and_one_failing_holds_none_back(fold
             raise OSError("disk full")
         caught.append(f)
 
-    monkeypatch.setattr(sync, "shared_doc_folders", lambda: [folder, other])
+    monkeypatch.setattr(sync, "doc_folders", lambda: [folder, other])
     monkeypatch.setattr(sync.republish, "catch_up", catch_up)
     sync.catch_up_shared_docs()
     assert caught == [other]
@@ -172,7 +246,7 @@ def test_a_republish_asks_whether_the_doc_is_still_shared_under_the_pages_publis
             events.append("shared?")
         return True
 
-    def update_artifact(target, *, scope, approval):
+    def update_artifact(target, **_kwargs):
         if target == page:
             events.append("upload")
 
@@ -198,7 +272,7 @@ def test_a_republish_that_found_the_doc_being_saved_goes_again(tmp_path, monkeyp
     republish._republishes.cancel_all()
     tries = []
 
-    def update_artifact(target, *, scope, approval):
+    def update_artifact(target, **_kwargs):
         if target == str(folder / DOC_HTML):
             tries.append(target)
             if len(tries) == 1:

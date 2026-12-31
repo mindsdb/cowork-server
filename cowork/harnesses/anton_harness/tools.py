@@ -531,8 +531,8 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict, *, ask: AskTo
                 result = await publish(approval=PublishApproval(allowed=exc.ask))
             except PublishApprovalRequired:
                 return _fail(
-                    "PUBLISH FAILED: Who can open it, its name or its connections changed while the user was "
-                    "deciding, so nothing was published. Tell the user, and publish again only if they ask.",
+                    "PUBLISH FAILED: Who can open it, its name, its files or its connections changed while the user "
+                    "was deciding, so nothing was published. Tell the user, and publish again only if they ask.",
                     reason="publish_approval_changed",
                 )
         except DatasourceApprovalRequired as exc:

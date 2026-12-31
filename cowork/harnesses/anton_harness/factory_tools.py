@@ -16,13 +16,13 @@ import asyncio
 import json
 import logging
 import os
-import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import Any
 
 from anton.core.datasources.data_vault import _slug_env_prefix, withheld_fields
+from anton.core.mcp import access as anton_access
 from anton.core.mcp.access import TOOL_ACCESS, allowed_for_mode
 from anton.core.mcp.names import ToolNameParts, parse_namespaced_tool_name, registrable_tool_name
 from anton.core.mcp.servers import MCP_SERVER_URLS
@@ -31,7 +31,8 @@ from anton.core.tools.tool_defs import ToolDef
 
 from cowork.coding.integrations import credential_field, github_host
 from cowork.harnesses.anton_harness.factory_cards import (
-    MAX_CARD_CHARS, MAX_TEXT_CHARS, as_json, ask_card, code_span, fence, hides_text,
+    MAX_CARD_CHARS, MAX_SHOWN_CHARS, ask_card, card_part, code_span, drawn_card, hides_text, named_arguments,
+    plain_arguments,
 )
 from cowork.services.connectors.app_held import MCP_METHOD, secure_keys_naming
 from cowork.services.connectors.custom_mcp import CUSTOM_MCP_ENGINE
@@ -259,9 +260,14 @@ async def rate_custom_tools(*, vault: Any, connections: list[dict[str, str]]) ->
 #: a tool here still isn't registered on a read-mode connection.
 READS_ANTON_LEAVES_OUT: Mapping[str, frozenset[str]] = MappingProxyType({
     "notion": frozenset({
-        "notion-connector-search", "notion-download-skill", "notion-get-enabled-skills", "notion-get-groups",
-        "notion-get-tool-access", "notion-list-page-backlinks", "notion-list-pages", "notion-query-meeting-notes",
-        "notion-query-sessions", "notion-search-agents", "notion-search-sessions",
+        "notion-ai-search", "notion-calendar-list-calendar-resources", "notion-calendar-list-calendars",
+        "notion-calendar-list-contacts", "notion-calendar-list-coworkers-events", "notion-calendar-list-events",
+        "notion-connector-search", "notion-download-attachment", "notion-download-skill", "notion-get-async-task",
+        "notion-get-enabled-skills", "notion-get-file-content", "notion-get-groups", "notion-get-session-status",
+        "notion-get-suggested-edit", "notion-get-tool-access", "notion-get-version-changes",
+        "notion-list-page-backlinks", "notion-list-pages", "notion-list-session-events",
+        "notion-query-meeting-notes", "notion-query-sessions", "notion-read-session-event", "notion-search-agents",
+        "notion-search-sessions", "notion-view-version", "notion-wait-session",
     }),
 })
 
@@ -282,18 +288,19 @@ DECISIVE_FIELDS = (
     "state_reason", "duplicate_of", "duplicateOf", "replace_parent", "event", "reaction", "draft", "private",
     "allow_symlink_write", "user", "assignee", "delegate", "project", "resolved", "title",
 )
-#: The engines whose tools give the two lists' names a plain value and
-#: ``files`` a list of paths. Another service can hold an object under the
-#: same name, as Notion's ``title`` does, so its nested values are shown part
-#: by part.
-_PLAIN_FIELD_ENGINES = frozenset({GITHUB_ENGINE, LINEAR_ENGINE, CUSTOM_MCP_ENGINE})
-#: The longest identifier or decisive value a card shows. A longer one is
-#: refused, never cut. Any other value longer than this gets a fence of its own.
-MAX_SHOWN_CHARS = 200
+#: The engines the two lists come from, each with the listed names that hold
+#: words people chose: a title, or what someone named a Linear project, team or
+#: state. A long one, or one with a joined emoji, is shown like any other text.
+#: A plain value of any other listed name that a line of the card can't show
+#: whole is refused there, never cut. Another service can hold anything under
+#: the same name, so its value is shown like any other argument, and so is an
+#: object or a list for every engine.
+_NAMED_BY_PEOPLE: Mapping[str, frozenset[str]] = MappingProxyType({
+    GITHUB_ENGINE: frozenset({"name", "title"}),
+    LINEAR_ENGINE: frozenset({"name", "title", "team", "project", "state", "assignee", "delegate"}),
+})
 #: The most files a card lists.
 MAX_SHOWN_FILES = 20
-#: An argument name a path holds as written. Any other is quoted.
-_PLAIN_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 @dataclass(frozen=True)
@@ -314,44 +321,11 @@ class _Unshowable:
     reason: str
 
 
-class _Argument(NamedTuple):
-    """One value of a write and its path in the arguments, such as ``pages[0].content``."""
-
-    path: str
-    value: Any
-
-
-@dataclass(frozen=True)
-class _Part:
-    """One argument as the card can show it, a ``path=json`` line or a text in its own fence, or only name it."""
-
-    shown: str
-    named: str
-    is_line: bool
-
-    @property
-    def shown_cost(self) -> int:
-        """The most characters showing it adds to the card. A line goes in the fence it shares with the other values,
-        which can split each of its tildes with one more character. A text's own fence is already in ``shown``."""
-        if not self.is_line:
-            return len(self.shown) + 2
-        return len(fence(text=self.shown)) - len(fence(text="")) + self.shown.count("~") + 1
-
-    @property
-    def named_cost(self) -> int:
-        return len(self.named) + 2
-
-
 def _shown(*, field: str, value: Any) -> str | _Unshowable:
-    """``value`` as the card shows it, as JSON so no value can pass for another field's."""
-    if value is None or isinstance(value, (bool, int, float)):
-        text = json.dumps(value)
-    elif isinstance(value, str):
-        if hides_text(text=value):
-            return _Unshowable(field, "it holds a line break or a character the card can't show")
-        text = json.dumps(value, ensure_ascii=False)
-    else:
-        return _Unshowable(field, "it is not text or a number")
+    """``value``, a plain one, as the card shows it, as JSON so no value can pass for another field's."""
+    if isinstance(value, str) and hides_text(text=value):
+        return _Unshowable(field, "it holds a line break or a character the card can't show")
+    text = json.dumps(value, ensure_ascii=False)
     if len(text) > MAX_SHOWN_CHARS:
         return _Unshowable(field, f"it is longer than {MAX_SHOWN_CHARS} characters")
     return text
@@ -374,119 +348,47 @@ def _shown_files(*, files: Any) -> str | _Unshowable:
     return f"[{', '.join(paths)}]"
 
 
-def _named_parts(*, path: str, value: dict[Any, Any]) -> list[_Argument]:
-    """``value``'s own values by path. A name that isn't plain is quoted, so no name can pass for a value."""
-    parts = []
-    for key, part in value.items():
-        name = str(key)
-        if _PLAIN_NAME.fullmatch(name):
-            parts.append(_Argument(f"{path}.{name}" if path else name, part))
-        else:
-            parts.append(_Argument(f"{path}[{as_json(value=name)}]", part))
-    return parts
-
-
-def _values(*, arguments: list[_Argument]) -> Iterator[_Argument]:
-    """Every value in ``arguments``, in their order and down to the plain ones. An empty object or list is a value of
-    its own, and so is a short list of plain values."""
-    waiting = list(reversed(arguments))
-    while waiting:
-        path, value = waiting.pop()
-        if isinstance(value, dict) and value:
-            waiting.extend(reversed(_named_parts(path=path, value=value)))
-        elif isinstance(value, list) and value and (
-            any(isinstance(part, (dict, list)) for part in value) or len(as_json(value=value)) > MAX_SHOWN_CHARS
-        ):
-            waiting.extend(reversed([_Argument(f"{path}[{index}]", part) for index, part in enumerate(value)]))
-        else:
-            yield _Argument(path, value)
-
-
-def _part(*, argument: _Argument) -> _Part:
-    path, value = argument
-    text = value if isinstance(value, str) else as_json(value=value)
-    named = f"{code_span(text=path)} ({len(text):,} characters)"
-    if len(text) <= MAX_SHOWN_CHARS and "\n" not in text and "\r" not in text:
-        line = as_json(value=value)
-        if len(line) <= MAX_SHOWN_CHARS:
-            return _Part(shown=f"{path}={line}", named=named, is_line=True)
-    caption = f"{code_span(text=path)}:"
-    if len(text) > MAX_TEXT_CHARS:
-        caption = f"The first {MAX_TEXT_CHARS:,} of {len(text):,} characters of {caption}"
-    return _Part(shown=f"{caption}\n\n{fence(text=text[:MAX_TEXT_CHARS])}", named=named, is_line=False)
-
-
-def _long_prompt(*, action: str, connection: str, known: list[str], parts: list[_Part]) -> str:
-    """The card of a write that holds more than identifier and decisive values: ``known`` whole, then each of
-    ``parts`` that fits, then the names of the rest. It is longer than a card can be only when the names don't fit."""
-    question = f"Allow {code_span(text=action)} on {code_span(text=connection)}?"
-
-    def drawn(*, lines: list[str], texts: list[str], left_out: list[str]) -> str:
-        sections = [question, *([fence(text="\n".join(lines))] if lines else []), *texts]
-        if left_out:
-            sections.append(f"Not shown: {', '.join(left_out)}.")
-        return "\n\n".join(sections)
-
-    known_lines = [_Part(shown=value, named="", is_line=True) for value in known]
-    room = (
-        MAX_CARD_CHARS - len(drawn(lines=["", ""], texts=[], left_out=[""]))
-        - sum(line.shown_cost for line in known_lines)
-    )
-    # Each part is shown while every later one still fits at its shorter form.
-    later = sum(min(part.shown_cost, part.named_cost) for part in parts)
-    shown: list[_Part] = []
-    left_out: list[str] = []
-    for part in parts:
-        later -= min(part.shown_cost, part.named_cost)
-        if part.shown_cost + later <= room:
-            shown.append(part)
-            room -= part.shown_cost
-        else:
-            left_out.append(part.named)
-            room -= part.named_cost
-    return drawn(
-        lines=[*known, *(part.shown for part in shown if part.is_line)],
-        texts=[part.shown for part in shown if not part.is_line], left_out=left_out,
-    )
-
-
 def _card(*, engine: str, action: str, connection: str, arguments: Any) -> _Card | _Unshowable:
     """The card for one write, or why it can't show the write."""
     if not isinstance(arguments, dict):
         return _Unshowable("arguments", "they are not a set of named values")
-    nests = engine not in _PLAIN_FIELD_ENGINES
     identifiers: list[str] = []
     known: list[str] = []
     others = dict(arguments)
     for field in (*IDENTIFIER_FIELDS, *DECISIVE_FIELDS):
-        if field not in others or (nests and isinstance(others[field], (dict, list))):
+        value = others.get(field)
+        if field not in others or isinstance(value, (dict, list)):
             continue
-        value = others.pop(field)
         shown = _shown(field=field, value=value)
         if isinstance(shown, _Unshowable):
-            return shown
+            if engine in _NAMED_BY_PEOPLE and field not in _NAMED_BY_PEOPLE[engine]:
+                return shown
+            continue
+        del others[field]
         known.append(f"{field}={shown}")
         if field in IDENTIFIER_FIELDS and value is not None and value != "":
             identifiers.append(known[-1])
-    if others.get("files") is not None and not nests:
+    file_values = []
+    if engine == GITHUB_ENGINE and others.get("files") is not None:
         files = others.pop("files")
         shown = _shown_files(files=files)
         if isinstance(shown, _Unshowable):
             return shown
         known.append(f"files={shown}")
-        rest = [
-            part for index, item in enumerate(files)
-            for part in _named_parts(path=f"files[{index}]", value={k: v for k, v in item.items() if k != "path"})
+        file_values = [
+            argument for index, item in enumerate(files) for argument in named_arguments(
+                steps=("files", f"[{index}]"), value={key: value for key, value in item.items() if key != "path"},
+            )
         ]
-    else:
-        rest = []
     named = f"{action} on {connection}"
     parts = [
-        _part(argument=argument)
-        for argument in _values(arguments=[*_named_parts(path="", value=others), *rest])
+        card_part(argument=argument)
+        for argument in plain_arguments(arguments=[*named_arguments(steps=(), value=others), *file_values])
     ]
     prompt = (
-        _long_prompt(action=action, connection=connection, known=known, parts=parts) if parts
+        drawn_card(
+            head=f"Allow {code_span(text=action)} on {code_span(text=connection)}?", known=known, parts=parts,
+        ) if parts
         else f"Allow {named}" + (f" ({', '.join(known)})" if known else "") + "?"
     )
     if len(prompt) > MAX_CARD_CHARS:
@@ -542,10 +444,12 @@ def _hosted_connection_name(*, tool: str, parts: ToolNameParts, hosted: Sequence
 
 
 def _is_known_read(*, engine: str, tool: str) -> bool:
-    """Whether anton's table rates the tool a read, or lacks it and ``READS_ANTON_LEAVES_OUT`` lists it. False for an
-    engine or a tool neither knows."""
+    """Whether anton's table rates the tool a read, or lacks it and anton's ``CARD_READS`` or ``READS_ANTON_LEAVES_OUT``
+    lists it. False for an engine or a tool none of them knows."""
+    # An older anton has no list of reads for cards alone, and then a tool only that list names asks.
+    lists = (getattr(anton_access, "CARD_READS", {}), READS_ANTON_LEAVES_OUT)
     return allowed_for_mode(engine, tool, "read") or (
-        tool not in TOOL_ACCESS.get(engine, {}) and tool in READS_ANTON_LEAVES_OUT.get(engine, frozenset())
+        tool not in TOOL_ACCESS.get(engine, {}) and any(tool in reads.get(engine, frozenset()) for reads in lists)
     )
 
 

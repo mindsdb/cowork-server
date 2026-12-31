@@ -4,7 +4,9 @@ publish_artifact works out who a publish opens the page for from its arguments, 
 for an organization, MindsHub's rule, all under the page's publish lock. A caller that must ask a person first passes
 a PublishApproval. While that doesn't cover the publish, publish_artifact raises PublishApprovalRequired with a
 PublishAsk before anything is uploaded or recorded. The caller shows a card for it and publishes again with what the
-person allowed, and the whole ask is compared again under the lock, so nothing that changed in between goes out.
+person allowed, and the whole ask is compared again under the lock, so a publish that opens the page for other people,
+sends other files or connections, or replaces another page isn't made. The contents of the page and its files are not
+part of the ask: what goes out is what they hold when the person allows it.
 """
 from __future__ import annotations
 
@@ -31,8 +33,11 @@ class PublishAsk(BaseModel):
 
     #: The artifact's name, which its link shows, or its folder's name.
     title: str
-    #: The published file, as ``<folder>/<file>``.
+    #: The published file, as ``<folder>/<file>``, or the folder of a full-stack app, as ``<folder>/``.
     page: str
+    is_app: bool = False
+    #: The files that go out with the page, or all of an app's, by their path in the artifact's folder.
+    files: tuple[str, ...] = ()
     mode: AccessMode
     #: Who a restricted page is shared with; None for a page that isn't restricted.
     audience: ArtifactRule | None
@@ -63,8 +68,8 @@ class PublishApproval(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     allowed: PublishAsk | None = None
-    #: The publish follows an allowed edit of a shared doc, which can rename the doc. The link's name and the
-    #: address on record are then not compared.
+    #: The publish follows an allowed edit of a shared doc, which can rename the doc and change its images. The link's
+    #: name, the files and the address on record are then not compared.
     follows_edit: bool = False
     #: Covers nothing, so the publish always stops with its ask.
     asks_only: bool = False
@@ -76,5 +81,7 @@ class PublishApproval(BaseModel):
             return True
         allowed = self.allowed
         if allowed is not None and self.follows_edit:
-            allowed = allowed.model_copy(update={"title": ask.title, "replaces": ask.replaces})
+            allowed = allowed.model_copy(update={
+                "title": ask.title, "files": ask.files, "replaces": ask.replaces,
+            })
         return ask == allowed

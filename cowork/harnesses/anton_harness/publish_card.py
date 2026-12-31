@@ -8,13 +8,19 @@ a fence (factory_cards).
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cowork.harnesses.anton_harness.confirm_card import Decision
-from cowork.harnesses.anton_harness.factory_cards import MAX_TEXT_CHARS, as_json, ask_card, code_span, fence
+from cowork.harnesses.anton_harness.factory_cards import (
+    MAX_TEXT_CHARS, Argument, as_json, ask_card, card_part, code_span, drawn_card, fence, named_arguments,
+    plain_arguments,
+)
 from cowork.models.artifact_owner_choice import AccessMode
 from cowork.services.artifact_access import ArtifactRule
 from cowork.services.publish_approval import PublishAsk
+
+if TYPE_CHECKING:
+    from cowork.docs.tools import EditAsk
 
 #: The most of a name, a file or an address the card shows.
 _MAX_NAME_CHARS = 300
@@ -27,7 +33,8 @@ _OPENS_FOR = {
 
 
 def _shown(*, text: str) -> str:
-    escaped = as_json(value=text)[1:-1]
+    # Each backtick's escape is counted before the cut, so a name can't fill the card.
+    escaped = as_json(value=text)[1:-1].replace("`", "\\u0060")
     return code_span(text=escaped if len(escaped) <= _MAX_NAME_CHARS else f"{escaped[:_MAX_NAME_CHARS]}…")
 
 
@@ -93,7 +100,13 @@ def _link(*, ask: PublishAsk) -> str:
 
 
 def _publish_prompt(*, ask: PublishAsk) -> str:
-    parts = [f"Publish {_shown(text=ask.title)} (file {_shown(text=ask.page)})?", *_access(ask=ask), _link(ask=ask)]
+    what = "app in" if ask.is_app else "file"
+    parts = [f"Publish {_shown(text=ask.title)} ({what} {_shown(text=ask.page)})?", *_access(ask=ask), _link(ask=ask)]
+    if ask.files:
+        parts += [
+            "It uploads these files:" if ask.is_app else "It uploads these files with the page:",
+            _listed(values=list(ask.files)),
+        ]
     if ask.connections:
         parts += [
             "It uploads the credentials of these connections to MindsHub:",
@@ -103,16 +116,25 @@ def _publish_prompt(*, ask: PublishAsk) -> str:
     return "\n\n".join(parts)
 
 
-def _edit_prompt(*, title: str, ask: PublishAsk | None) -> str:
-    parts = [
-        f"Edit the shared doc {_shown(text=title)}?",
-        "Its shared page changes a few seconds after the edit.",
+def _edit_prompt(*, ask: EditAsk) -> str:
+    publish = ask.sharing.publish
+    head = [
+        f"Edit the shared doc {_shown(text=ask.title)}?",
+        "Its shared page doesn't show the edit until you publish the doc again." if ask.sharing.waits
+        else "Its shared page changes a few seconds after the edit.",
     ]
-    parts += _access(ask=ask) if ask is not None else ["This app can't tell who can open it right now."]
-    if ask is not None and ask.replaces is not None:
-        parts.append(f"The page is at {_shown(text=ask.replaces)}.")
-    parts.append("This card doesn't show the edit, the doc's contents or any password.")
-    return "\n\n".join(parts)
+    head += _access(ask=publish) if publish is not None else ["This app can't tell who can open it right now."]
+    if publish is not None and publish.replaces is not None:
+        head.append(f"The page is at {_shown(text=publish.replaces)}.")
+    before = [Argument((name,), words) for name, words in (("tabs", ask.tabs), ("blocks", ask.blocks)) if words]
+    head.append("The edit, then the first words of what it takes out, moves or rewrites:" if before else "The edit:")
+    return drawn_card(
+        head="\n\n".join(head), tail="This card doesn't show the rest of the doc or any password.",
+        parts=[
+            card_part(argument=argument)
+            for argument in plain_arguments(arguments=[*named_arguments(steps=(), value=ask.arguments), *before])
+        ],
+    )
 
 
 async def ask_to_publish(session: Any, ask: PublishAsk) -> Decision:
@@ -124,15 +146,15 @@ async def ask_to_publish(session: Any, ask: PublishAsk) -> Decision:
     )
 
 
-async def ask_to_edit_shared_doc(session: Any, title: str, ask: PublishAsk | None) -> Decision:
-    """Ask the person to allow an edit of the shared doc ``title``. ``ask`` is the publish that follows it, or None
-    when that can't be worked out."""
-    shared_with = f", open to {_who(ask=ask)}" if ask is not None else ""
+async def ask_to_edit_shared_doc(session: Any, ask: EditAsk) -> Decision:
+    """Ask the person to allow an edit of a shared doc."""
+    publish = ask.sharing.publish
+    shared_with = f", open to {_who(ask=publish)}" if publish is not None else ""
     return await ask_card(
-        session=session, prompt=_edit_prompt(title=title, ask=ask),
-        summary=f"Edit the shared doc {_summary_name(text=title)}{shared_with}",
-        approve_detail="Make this edit and update the shared page", cancel_detail="Leave the doc as it is",
-        log_label="Factory shared doc edit",
+        session=session, prompt=_edit_prompt(ask=ask),
+        summary=f"Edit the shared doc {_summary_name(text=ask.title)}{shared_with}",
+        approve_detail="Make this edit" if ask.sharing.waits else "Make this edit and update the shared page",
+        cancel_detail="Leave the doc as it is", log_label="Factory shared doc edit",
     )
 
 

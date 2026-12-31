@@ -16,12 +16,16 @@ from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from cowork.services import app_written
+
 from .markdown import _IMAGE
-from .model import DocError, image_src_ok
+from .model import DocError, image_src_ok, is_web_image
 from .store import child_exists, write_child
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 IMAGES_DIR = "images"
+# How much of an image's SHA-256 its name holds.
+_NAME_CHARS = 16
 
 _IMAGE_LINE = re.compile(_IMAGE.pattern, re.M)
 _LOCAL_PATH_MESSAGE = ("an image's src must be a web address (https://…), a data: image, or a file beside the doc; "
@@ -48,7 +52,12 @@ def image_name(data: bytes) -> str:
     kind = image_kind(data)
     if kind is None:
         raise DocError("bad_block", "only PNG, JPEG, GIF and WebP images can go in a doc.")
-    return f"{IMAGES_DIR}/{hashlib.sha256(data).hexdigest()[:16]}.{kind}"
+    return f"{IMAGES_DIR}/{hashlib.sha256(data).hexdigest()[:_NAME_CHARS]}.{kind}"
+
+
+def names_its_content(name: str, sha256: str) -> bool:
+    """Whether ``name`` is the one ``image_name`` gives an image with that SHA-256."""
+    return name.startswith(f"{IMAGES_DIR}/{sha256[:_NAME_CHARS]}.")
 
 
 def write_images(folder: Path, files: dict[str, bytes]) -> None:
@@ -60,6 +69,9 @@ def write_images(folder: Path, files: dict[str, bytes]) -> None:
         name = src.removeprefix(f"{IMAGES_DIR}/")
         if not child_exists(folder, name, below=(IMAGES_DIR,)):
             write_child(folder, name, data, below=(IMAGES_DIR,))
+    app_written.record(folder, {
+        f"{app_written.FILE_PART}{src}": app_written.digest(data) for src, data in files.items()
+    })
 
 
 def store_image(folder: Path, data: bytes) -> str:
@@ -96,6 +108,7 @@ def _read_allowed(path: Path, allowed: Callable[[Path], bool]) -> bytes | None:
 
 def localize_images(
     value: Any, allowed: Callable[[Path], bool], *, reader: Callable[[str], bytes] | None = None,
+    beside: Path | None = None,
 ) -> tuple[Any, dict[str, bytes]]:
     """``value`` (ops, or a create's markdown or tabs) with each usable local image pointed beside the doc.
 
@@ -106,8 +119,26 @@ def localize_images(
     its literal text. ``reader`` replaces ``allowed`` for a path the server must
     not resolve itself (a remote pod's): it returns the file's bytes or raises
     OSError, and the refusal names the path as the agent wrote it.
+
+    With ``beside``, the doc's folder, an image already beside the doc is taken as it
+    is now too, so what is drawn over it later doesn't show in the doc.
     """
     files: dict[str, bytes] = {}
+
+    def take(data: bytes) -> str:
+        name = image_name(data)
+        files[name] = data
+        return name
+
+    def fix_beside(src: str) -> str:
+        name = _unbracketed(src)
+        if beside is None or is_web_image(name):
+            return src
+        try:
+            data = _read_allowed(beside / name, allowed)
+        except (OSError, ValueError):  # no file, or no file's name
+            return src
+        return take(data) if data is not None and image_kind(data) else src
 
     def fix_src(src: str) -> str:
         path = _local_path(src)
@@ -116,9 +147,7 @@ def localize_images(
         try:
             data = reader(str(path)) if reader is not None else _read_allowed(path, allowed)
             if data is not None and image_kind(data):
-                name = image_name(data)
-                files[name] = data
-                return name
+                return take(data)
         except OSError:
             pass
         raise DocError("bad_block", _LOCAL_PATH_MESSAGE.format(src=src))
@@ -126,7 +155,9 @@ def localize_images(
     def fix_markdown(md: str) -> str:
         def line(m: re.Match[str]) -> str:
             src = m.group(2)
-            return m.group(0) if image_src_ok(_unbracketed(src)) else m.group(0).replace(src, fix_src(src), 1)
+            fix = fix_beside if image_src_ok(_unbracketed(src)) else fix_src
+            # By position: the alt text can hold the same words.
+            return md[m.start():m.start(2)] + fix(src) + md[m.end(2):m.end()]
         return _IMAGE_LINE.sub(line, md)
 
     def walk(v: Any) -> Any:
@@ -138,8 +169,8 @@ def localize_images(
         for k, x in v.items():
             if k == "markdown" and isinstance(x, str):
                 out[k] = fix_markdown(x)
-            elif k == "src" and isinstance(x, str) and not image_src_ok(x):
-                out[k] = fix_src(x)
+            elif k == "src" and isinstance(x, str):
+                out[k] = fix_beside(x) if image_src_ok(x) else fix_src(x)
             else:
                 out[k] = walk(x)
         return out

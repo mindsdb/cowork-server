@@ -2,6 +2,7 @@
 
 import datetime as dt
 import logging
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -117,6 +118,46 @@ async def test_unknown_write_without_a_window_is_denied_and_reads_pass_through()
     assert not outcome.ok
     handler.assert_not_awaited()
     assert all(left is right for left, right in zip(tools[1:], wrapped[1:], strict=True))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [
+    "notion-calendar-create-events", "notion-calendar-update-events", "notion-calendar-cancel-events",
+    "notion-create-attachment", "notion-create-suggested-edit", "notion-resolve-suggested-edit",
+    "notion-restore-version", "notion-send-message-to-session", "notion-spawn-session", "notion-stop-session",
+])
+async def test_a_notion_write_beside_a_read_the_gate_knows_still_asks(name):
+    await _card_for(f"notion__{name}", {"id": "1"})
+
+
+def test_the_notion_reads_the_gate_adds_are_ones_anton_doesnt_rate():
+    added = READS_ANTON_LEAVES_OUT["notion"]
+    assert {
+        "notion-ai-search", "notion-calendar-list-calendar-resources", "notion-calendar-list-calendars",
+        "notion-calendar-list-contacts", "notion-calendar-list-coworkers-events", "notion-calendar-list-events",
+        "notion-download-attachment", "notion-get-async-task", "notion-get-file-content", "notion-get-session-status",
+        "notion-get-suggested-edit", "notion-get-version-changes", "notion-list-session-events",
+        "notion-read-session-event", "notion-view-version", "notion-wait-session",
+    } <= added
+    assert not added & TOOL_ACCESS["notion"].keys()
+
+
+def test_a_read_anton_lists_for_cards_alone_passes_and_never_overrides_its_rating(monkeypatch):
+    """An anton that has the list names reads there that a read-only connection doesn't offer. An older one has none,
+    so the same tool asks."""
+    unrated, rated = "read_roadmap", "save_issue"
+    assert unrated not in TOOL_ACCESS["linear"] and TOOL_ACCESS["linear"][rated] == "write"
+    tools = [ToolDef(name=f"linear__{name}", description="", input_schema={}, handler=AsyncMock())
+             for name in (unrated, rated)]
+
+    def passes() -> list[bool]:
+        wrapped = confirm_connector_writes(tools=tools, custom_tools={}, hosted=[])
+        return [left is right for left, right in zip(tools, wrapped, strict=True)]
+
+    monkeypatch.setattr("anton.core.mcp.access.CARD_READS", {"linear": frozenset({unrated, rated})}, raising=False)
+    assert passes() == [True, False]
+    monkeypatch.delattr("anton.core.mcp.access.CARD_READS")
+    assert passes() == [False, False]
 
 
 def test_a_read_only_this_gate_knows_never_overrides_a_rating_of_antons(monkeypatch):
@@ -327,14 +368,57 @@ async def test_the_card_shows_a_slack_messages_text_and_a_hubspot_records_values
 
 @pytest.mark.asyncio
 async def test_a_known_name_that_holds_an_object_is_shown_in_parts_where_the_service_nests_it():
-    """Notion's ``title`` is a list of rich text and Slack's ``files`` a list of file ids. GitHub's and Linear's
-    tools have no such value, so there it is still refused."""
+    """Notion's ``title`` is a list of rich text and Slack's ``files`` a list of file ids."""
     database = {"title": [{"type": "text", "text": {"content": "Launch plan"}}], "files": [{"id": "F1"}]}
     card = await _card_for("notion__notion-create-database", database)
     assert card.prompt.split("```")[1] == (
         '\ntitle[0].type="text"\ntitle[0].text.content="Launch plan"\nfiles[0].id="F1"\n'
     )
     assert card.summary == "notion-create-database on notion"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "arguments", "values"), [
+    ("linear__UpdateIssue", {"issue": {"id": "ENG-1"}, "state": {"name": "In Progress"}},
+     'issue.id="ENG-1"\nstate.name="In Progress"'),
+    ("linear__CreateIssue", {"title": "Fix login", "team": {"key": "ENG"}}, 'title="Fix login"\nteam.key="ENG"'),
+    ("linear__UpdateProject", {"project": {"id": "p-1"}, "name": "Launch"}, 'name="Launch"\nproject.id="p-1"'),
+    ("custom_mcp__cal__create_event", {"event": {"summary": "Standup", "attendees": ["ada@example.com"]}},
+     'event.summary="Standup"\nevent.attendees=["ada@example.com"]'),
+    ("custom_mcp__drive__share", {"files": ["a.txt"], "user": {"email": "ada@example.com"}},
+     'files=["a.txt"]\nuser.email="ada@example.com"'),
+    ("custom_mcp__crm__create", {"name": {"first": "Ada"}, "project": [{"id": 7}]},
+     'name.first="Ada"\nproject[0].id=7'),
+    ("github__push_files", {"branch": {"name": "main"}}, 'branch.name="main"'),
+], ids=["issue", "team", "project", "event", "user", "name", "github"])
+async def test_an_object_under_a_known_name_is_shown_field_by_field_and_can_be_sent(name, arguments, values):
+    card = await _card_for(name, arguments)
+    assert card.prompt.split("```")[1] == f"\n{values}\n"
+
+    handler = AsyncMock(return_value="receipt")
+    tool, = confirm_connector_writes(
+        tools=[ToolDef(name=name, description="", input_schema={}, handler=handler)], custom_tools={}, hosted=[],
+    )
+    session = _session(AskAnswer("answered", ("approve",)))
+    assert await tool.handler(session, arguments) == "receipt"
+    handler.assert_awaited_once_with(session, arguments)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "arguments", "shown"), [
+    ("github__create_pull_request", {"title": "x" * 230}, f"`title`:\n\n```\n{'x' * 230}\n```"),
+    ("hubspot__manage_crm_objects", {"name": "First\nSecond"}, "`name`:\n\n```\nFirst\nSecond\n```"),
+    ("linear__save_issue", {"title": "Fix 👩\u200d💻 avatar"}, '```\ntitle="Fix 👩\\u200d💻 avatar"\n```'),
+    ("linear__save_issue", {"project": "👩\u200d💻 Dev tools", "state": "On\u200bhold"},
+     '```\nproject="👩\\u200d💻 Dev tools"\nstate="On\\u200bhold"\n```'),
+    ("linear__save_issue", {"team": "t" * 230}, f"`team`:\n\n```\n{'t' * 230}\n```"),
+    # A custom server's names are its own, so none of them has to fit one line.
+    ("custom_mcp__cal__create", {"event": "Standup\nBring notes"}, "`event`:\n\n```\nStandup\nBring notes\n```"),
+    ("custom_mcp__drive__share", {"id": "f" * 300}, f"`id`:\n\n```\n{'f' * 300}\n```"),
+], ids=["long", "line-break", "joined-emoji", "linear-names", "linear-long-name", "custom-text", "custom-id"])
+async def test_a_text_that_doesnt_fit_a_line_gets_a_fence_of_its_own(name, arguments, shown):
+    card = await _card_for(name, arguments)
+    assert card.prompt.endswith(f"?\n\n{shown}")
 
 
 @pytest.mark.asyncio
@@ -386,18 +470,38 @@ async def test_text_that_grows_as_it_is_drawn_never_takes_a_card_past_the_bound(
         )
         session = _session(AskAnswer("cancelled"))
         outcome = await tool.handler(session, arguments)
-        assert outcome.reason in ("write_not_approved", "write_not_shown")
+        assert outcome.reason == "write_not_approved"
         assert all(len(card.prompt) <= MAX_CARD_CHARS for card in _cards(session))
         handler.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("name", "arguments"), [
-    ("hubspot__manage_crm_objects", {"objects": [{"properties": {"name": f"n{i}"}} for i in range(500)]}),
-    # Identifier and decisive values are never left out, so enough long ones fill a card by themselves.
-    ("github__push_files", dict.fromkeys((*IDENTIFIER_FIELDS, *DECISIVE_FIELDS), "x" * 190)),
-], ids=["values-to-name", "identifiers"])
-async def test_a_write_with_more_values_than_a_card_can_name_is_refused(name, arguments):
+@pytest.mark.parametrize(("arguments", "left_out"), [
+    ({"createRequest": {"objects": [
+        {"properties": {f"property_name_{number}": f"value {number}" for number in range(12)}} for _ in range(25)
+    ]}}, r"[\d,]+ values in `createRequest\.objects`"),
+    # Nothing holds them all, and a holder whose path is long isn't named.
+    ({f"property_name_{number}": "a value" for number in range(700)}, r"[\d,]+ values"),
+    ({"k" * 250: {f"name_{number}": "a value" for number in range(100)}}, r"[\d,]+ values"),
+], ids=["batch", "no-holder", "long-holder"])
+async def test_a_write_with_more_values_than_a_card_can_name_says_how_many_it_leaves_out(arguments, left_out):
+    card = await _card_for("hubspot__manage_crm_objects", arguments)
+    values, last = card.prompt.split("```")[1:]
+    shown = len(values.strip().splitlines())
+    named = re.fullmatch(rf"\n\nNot shown: ({left_out})\.", last)
+    assert named is not None and shown > 10
+    total = sum(1 for _ in factory_cards.plain_arguments(
+        arguments=factory_cards.named_arguments(steps=(), value=arguments),
+    ))
+    assert shown + int(named[1].split(" ")[0].replace(",", "")) == total
+    assert len(card.prompt) <= MAX_CARD_CHARS and "inbox" in _answerable_in(card.prompt)
+
+
+@pytest.mark.asyncio
+async def test_identifiers_that_fill_a_card_by_themselves_are_refused():
+    """They are never left out."""
+    name = "github__push_files"
+    arguments = dict.fromkeys((*IDENTIFIER_FIELDS, *DECISIVE_FIELDS), "x" * 190)
     handler = AsyncMock()
     tool, = confirm_connector_writes(
         tools=[ToolDef(name=name, description="", input_schema={}, handler=handler)], custom_tools={}, hosted=[],
@@ -483,16 +587,33 @@ async def test_a_value_cannot_pass_for_another_field_on_the_card():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "arguments", "field"), [
+    ("linear__save_issue", {"id": "ENG-1\u200b"}, "id"),
+    ("linear__save_comment", {"issueId": "x" * 199}, "issueId"),
+    ("github__issue_write", {"state": "open\u200b"}, "state"),
+], ids=["linear-id", "linear-long-id", "github-state"])
+async def test_an_id_or_a_choice_is_shown_whole_or_not_at_all(name, arguments, field):
+    handler = AsyncMock()
+    tool, = confirm_connector_writes(
+        tools=[ToolDef(name=name, description="", input_schema={}, handler=handler)], custom_tools={}, hosted=[],
+    )
+    session = _session()
+    outcome = await tool.handler(session, arguments)
+    assert outcome.reason == "write_not_shown" and f"can't show `{field}` whole" in outcome.content
+    session.elicitor.begin.assert_not_awaited()
+    handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("arguments", "field"), [
-    ({"title": "x" * 199}, "title"),
+    ({"path": "x" * 199}, "path"),
     ({"path": "README.md\nbranch=main"}, "path"),
     ({"branch": "main‮"}, "branch"),
-    ({"branch": {"name": "main"}}, "branch"),
     ({"files": [{"path": f"f{index}.py"} for index in range(21)]}, "files"),
     ({"files": [{"content": "no path"}]}, "files"),
     ({"files": "a.py"}, "files"),
     (["not", "named"], "arguments"),
-], ids=["long", "line-break", "direction-override", "not-scalar", "too-many-files", "file-without-path",
+], ids=["long", "line-break", "direction-override", "too-many-files", "file-without-path",
         "files-not-list", "not-named"])
 async def test_a_write_the_card_cant_show_whole_is_refused_before_any_card(arguments, field):
     handler = AsyncMock()

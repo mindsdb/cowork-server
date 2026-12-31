@@ -178,7 +178,17 @@ Turns that run on a remote worker (org mode) do not get these tools yet, so they
 
 Sharing a doc publishes its page (`doc.html`) through the normal publish flow and access. From then on `cowork.docs.republish` republishes it four seconds after the last write, keeping its URL and access, so there is no "update the shared copy" step; a burst of writes (a person typing, the agent filling sections) is one republish. That is not done in org mode, where autopublish owns what a shared artifact shows. At startup (`sync.start`) each shared doc's page is re-rendered and republished if it differs from what went out, which catches an edit made just before the app quit.
 
-A republish that nobody asks about sends only what the app itself wrote. An agent's step can change `doc.cdoc.json` and `.published.json` on disk like any other file, so the app keeps a digest of its own last write of the doc and of who it last published the page for (`cowork.services.app_written`, in the app's data folder). At startup, a doc whose file or audience isn't the app's own waits for the next edit or publish, and so does a doc whose project moved. After a person's edit, a page whose audience was changed on disk waits for the next publish from Share. A doc shared before the app kept digests is taken as it is once, at the first startup that keeps them.
+Once an Anton agent has run in the Factory on this computer, a republish that nobody asks about sends only what the app itself wrote. An agent's step can change `doc.cdoc.json`, the page rendered from it, the images beside it, the name in `metadata.json` and the audience in `.published.json` like any other file, with no card. So the app keeps a digest of its own last write of each, in its data folder and not in the project (`cowork.services.app_written`), and compares them before a page goes out by itself. A publish records them again once its page is out, for everyone, and one that fails changes none of them. Where no such agent has run, nothing is compared and the page follows every write.
+
+A shared doc that something else changed keeps its last page online. The person's next edits don't send it either, and nor does a restart. It goes out when the person publishes it again, from Share or by allowing an agent's publish, and from then on the page follows edits as before. Any program that writes these files past the app has this effect, an ordinary chat's code included. An image or another file that the page shows, and that appears beside the doc only after the page went out, counts as changed too unless the app put it there.
+
+- A name changed on disk is the exception: the doc's own title replaces it at the next edit, and that is what the edit sends.
+- A `doc.html` that something else wrote is rendered again before it goes out. When the app can't replace the file, the page waits until it can.
+- A doc that the person never shared, or stopped sharing, stays private when something else writes a sharing record for it. The app notes that such a doc isn't shared when it makes it, when the sharing stops and at each start.
+- An agent's edit of a shared doc can name an image beside the doc by its file name. The doc then gets its own copy in `images/`, as for a full path, so the page shows the image as it was when the person was asked.
+- When the app starts, a doc it has no digest of, such as one whose project moved, waits for the next edit or publish.
+- A doc shared before the app kept digests is taken as it is once, at the first start that keeps them. What the app has a digest of by then isn't taken again.
+- An agent's edit that the person allows while signed out of MindsHub waits for the next publish, because its card can't say who can open the doc.
 
 ## Version history
 
