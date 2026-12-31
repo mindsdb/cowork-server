@@ -46,6 +46,28 @@ async def test_a_factory_turn_asks_before_an_outside_write_whatever_the_servers_
     assert AntonSettings().write_approval_scope == "all"
 
 
+async def test_a_factory_turn_hands_anton_the_scope_its_checkout_and_the_relays_hosts(
+    factory_home, build_suffix, monkeypatch,  # noqa: F811
+):
+    """On any anton: the settings the scope is set on are the ones the turn's session reads. The first checkout is
+    the folder anton takes as the project, and the relay's hosts come from the server's environment."""
+    scoped: list[AntonSettings] = []
+    monkeypatch.setattr(harness, "ask_before_outside_writes", scoped.append)
+    monkeypatch.setenv("ANTON_WRITE_RELAY_URL", "http://127.0.0.1:47100")
+    monkeypatch.setenv("ANTON_WRITE_RELAY_HOSTS", "api.relay.invalid")
+    workspace = AntonTurnWorkspace(folders=worktrees(factory_home, "app", "docs"), ports={}, flow_agent="build")
+
+    factory = (await build_suffix(workspace)).config
+    ordinary = (await build_suffix(None)).config
+
+    assert len(scoped) == 1 and scoped[0] is factory.settings
+    assert (factory.cell_working_directory, ordinary.cell_working_directory) == (workspace.folders[0], None)
+    for config in (factory, ordinary):
+        assert (config.settings.write_relay_url, config.settings.write_relay_hosts) == (
+            "http://127.0.0.1:47100", "api.relay.invalid",
+        )
+
+
 def test_an_anton_that_cant_hold_an_outside_write_builds_no_factory_turn():
     """Its steps would run with no card, so the turn stops."""
 
@@ -110,9 +132,9 @@ def test_an_anton_without_the_browser_rule_gives_a_factory_turn_no_browser(monke
     assert browser.desktop_browser_config(conversation_id="c", project_id="p") is not None
 
 
-@needs_anton_that_holds_writes
-async def test_a_factory_turns_browser_config_asks_on_every_control(monkeypatch):
-    """From the turn, through the app's own browser, to the config anton reads."""
+@pytest.fixture
+def desktop_browser(monkeypatch) -> None:
+    """The app registered its browser, and the person and the organization leave it on."""
 
     async def organization_off() -> bool:
         return False
@@ -123,6 +145,24 @@ async def test_a_factory_turns_browser_config_asks_on_every_control(monkeypatch)
     monkeypatch.setattr(browser, "desktop_organization_off", organization_off)
     monkeypatch.setattr("cowork.handlers.jev_route.browser_needs_zdr", lambda _user: False)
     monkeypatch.setattr("cowork.handlers.jev_route.own_decision_target", lambda _user: None)
+
+
+async def test_the_browser_rule_reaches_antons_config_for_a_factory_turn_only(desktop_browser, monkeypatch):
+    """On any anton: what the server passes, whether or not the installed anton takes it."""
+    passed: list[dict[str, object]] = []
+    monkeypatch.setattr(browser, "BrowserConfig", lambda **values: passed.append(values) or SimpleNamespace(**values))
+
+    async def config(**asks) -> object:
+        return await harness._browser_config(None, channel_context=None, conversation_id="c", project_id="p", **asks)
+
+    assert await config(ask_every_control=True) is not None
+    assert await config() is not None
+    assert [values.get("ask_every_control") for values in passed] == [True, None]
+
+
+@needs_anton_that_holds_writes
+async def test_a_factory_turns_browser_config_asks_on_every_control(desktop_browser):
+    """From the turn, through the app's own browser, to the config anton reads."""
 
     async def config(**asks) -> BrowserConfig:
         return await harness._browser_config(None, channel_context=None, conversation_id="c", project_id="p", **asks)
