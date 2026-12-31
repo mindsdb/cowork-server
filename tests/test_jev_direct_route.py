@@ -1011,7 +1011,7 @@ async def _produce(
 
     lifecycle = lifecycle or TurnLifecycle()
 
-    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False):
+    async def fake_start(_binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         if started is not None:
             # An answer that has not started yet: wait to be stopped.
             started.set()
@@ -1277,7 +1277,7 @@ async def test_a_delegated_direct_answer_carries_why_in_the_agents_trace_metadat
     async def no_router_binding():
         return None, None
 
-    async def complete_answer(_binding, *, history, needs_search=True, has_files=False, sources=None):
+    async def complete_answer(_binding, *, history, needs_search=True, has_files=False, sources=None, unattended=False):
         return delegation
 
     class StopBeforeAgent(Exception):

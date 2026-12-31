@@ -342,3 +342,43 @@ async def test_a_co_member_without_a_grant_gets_no_link(session, tmp_path):
             await workspace_ep.create_draft_link(str(row.id), artifact_id, other.scope)
 
     assert refused.value.status_code == 404
+
+
+# ── a link to one file: a video's variant or poster (ENG-6072) ──────────
+
+VIDEO_FILES = {"promo.mp4": "", "promo-9x16.mp4": "", "promo.poster.jpg": "JPG", "promo.video.json": "{}"}
+
+
+def test_a_link_can_name_a_variant(api, reviewed):
+    _seen, set_artifact = reviewed
+    set_artifact(files=VIDEO_FILES, metadata={"type": "video", "primary": "promo.mp4"})
+    response = api.post(LINK, headers=IDENTITY, json={"path": "promo-9x16.mp4"})
+
+    assert response.status_code == 200, response.text
+    url = response.json()["url"]
+    assert url.endswith("/promo-9x16.mp4")
+    token = _token_of(url)
+    claims = verify_draft_token(token, env="staging", keys=KEYS)
+    assert claims["exp"] == response.json()["expiresAt"]
+
+
+def test_a_link_to_a_file_is_checked_like_the_drafts_route(api, reviewed):
+    _seen, set_artifact = reviewed
+    set_artifact(files=VIDEO_FILES, metadata={"type": "video", "primary": "promo.mp4"})
+    assert api.post(LINK, headers=IDENTITY, json={"path": "../secret.txt"}).status_code == 400
+    assert api.post(LINK, headers=IDENTITY, json={"path": "promo.mp4", "revision": "r1"}).status_code == 422
+
+
+def test_a_video_link_serves_ranges_on_the_draft_host(api, reviewed):
+    _seen, set_artifact = reviewed
+    set_artifact(files={"promo.mp4": "0123456789" * 10}, metadata={"type": "video", "primary": "promo.mp4"})
+    url = api.post(LINK, headers=IDENTITY, json={"path": "promo.mp4"}).json()["url"]
+    host = TestClient(create_draft_app(), base_url=f"https://{DRAFT_HOST}")
+
+    part = host.get(_on_the_draft_host(url), headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "video",
+                                                     "Range": "bytes=10-19"})
+
+    assert part.status_code == 206
+    assert part.content == b"0123456789"
+    assert part.headers["content-range"] == "bytes 10-19/100"
+    assert part.headers["content-type"] == "video/mp4"

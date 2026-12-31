@@ -826,7 +826,7 @@ async def store_file(
         await check_file_bytes(checked, content_type=content_type or '', purpose='input', scope=scope)
         source = io.BytesIO(checked)
     if check_type:
-        source = checked_upload(source, filename)
+        source = checked_upload(source, filename, purpose=purpose)
     file = File(
         filename=filename,
         content_type=content_type or "application/octet-stream",

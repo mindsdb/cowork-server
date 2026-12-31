@@ -670,7 +670,7 @@ async def _saved(conversation_id):
 async def _produce_grounded(monkeypatch, *, citations: bool, chunks):
     seen = {}
 
-    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False):
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         seen["sources"] = sources
         seen["effort"] = binding.reasoning_effort
 
@@ -1468,7 +1468,7 @@ async def test_a_grounded_answer_waits_briefly_for_the_screening_then_runs_as_be
     monkeypatch.setattr(responses, "_GROUNDED_SCREEN_WAIT_SECONDS", 0.05)
     seen = {}
 
-    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False):
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         seen["sources"] = sources
 
         return direct_answer.DirectAnswer(("An answer.",))
@@ -1501,7 +1501,7 @@ async def _fallback_answer(monkeypatch, *, citations: bool, chunks, delegate=Fal
     monkeypatch.setattr(responses, "_GROUNDED_SCREEN_WAIT_SECONDS", 0.01)
     seen = {}
 
-    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False):
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         seen["sources"] = sources
         if delegate:
             return direct_answer.Delegated("tool_call")
@@ -1632,7 +1632,7 @@ async def _parallel_answer(monkeypatch, *, screening_result, delay=0.0, wait=1.0
             screening.set_result(screening_result)
     resolver = asyncio.create_task(resolve())
 
-    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False):
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         calls.append(sources)
 
         return direct_answer.DirectAnswer(("Answer [2].",))

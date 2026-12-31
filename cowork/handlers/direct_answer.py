@@ -25,12 +25,15 @@ from cowork.handlers.fast_search import PROVENANCE_NOTE, UNTRUSTED_NOTE, WebSear
 from cowork.handlers.response_routing import (
     ANSWER_HISTORY_MESSAGES,
     ANSWER_MESSAGE_CHARS,
+    CUT_OFF_REASONS,
     _DELEGATE_TOOL,
     _END,
+    UNATTENDED_NOTE,
     RouterBinding,
     _close,
     _text_history,
     answer_rejection,
+    finished_answer,
     products_named,
 )
 from cowork.host_skills import product_facts
@@ -120,6 +123,7 @@ delegate tool when it needs current facts they don't give."""
 
 def system_prompt(
     *, model: str, web_search: bool = True, ui_locale: str | None = None, sources: str | None = None,
+    unattended: bool = False,
 ) -> str:
     """The direct answer's system prompt: role, runtime identity, product
     facts, and on a grounded answer the numbered `sources`."""
@@ -143,6 +147,8 @@ def system_prompt(
         "PRODUCT FACTS (answer questions about the product from these, never from "
         "general knowledge or a web search):\n" + facts,
     ]
+    if unattended:
+        sections.append(UNATTENDED_NOTE)
     if sources:
         sections.append(_SOURCES_SECTION.format(sources=sources, provenance=PROVENANCE_NOTE, untrusted=UNTRUSTED_NOTE))
     # The app's language (ENG-4149), last so the sections above stay one prefix.
@@ -263,7 +269,7 @@ async def _close_answer(events) -> None:
 async def start_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True,
     ui_locale: str | None = None, has_files: bool = False,
-    sources: WebSearch | None = None, search_dropped: bool = False,
+    sources: WebSearch | None = None, search_dropped: bool = False, unattended: bool = False,
 ) -> DirectAnswer | Delegated:
     """Read the bounded provider response and return a checked `DirectAnswer`, or
     `Delegated` to hand the turn to the agent, saying why. Never raises,
@@ -299,6 +305,7 @@ async def start_answer(
             system=system_prompt(
                 model=binding.model, web_search="web_search" in web_tools, ui_locale=ui_locale,
                 sources=prompt_sources(sources) if sources is not None else None,
+                unattended=unattended,
             ),
             messages=messages,
             tools=[_DELEGATE_TOOL],
@@ -339,7 +346,8 @@ async def start_answer(
                 events = None
                 return await start_answer(
                     binding, history=history, needs_search=needs_search,
-                    ui_locale=ui_locale, has_files=has_files, sources=sources, search_dropped=True,
+                    ui_locale=ui_locale, has_files=has_files, sources=sources,
+                    search_dropped=True, unattended=unattended,
                 )
             if isinstance(event, StreamToolUseStart):
                 return _delegating("tool_call")
@@ -350,7 +358,7 @@ async def start_answer(
                 response = event.response
                 if getattr(response, "tool_calls", None):
                     return _delegating("tool_call")
-                if response.stop_reason in {"max_tokens", "length"}:
+                if response.stop_reason in CUT_OFF_REASONS:
                     return _delegating("cut_off")
                 served_model = _served_model(response)
                 break
@@ -386,6 +394,14 @@ async def start_answer(
     text = "".join(parts)
     if not text.strip():
         return _delegating("empty")
+    if unattended:
+        # A scheduled run has no one to answer a follow-up. Remove the
+        # completion mark before checking or saving any of the text.
+        finished = finished_answer(text)
+        if finished is None:
+            return _delegating("left_task_open")
+        text = finished
+        parts = [text]
     rejection = answer_rejection(text, allowed_products=allowed_products(model=binding.model, history=history))
     if rejection is not None:
         return _delegating(rejection.reason)
@@ -401,11 +417,12 @@ def _delegating(why: str) -> Delegated:
 
 async def complete_answer(
     binding: RouterBinding, *, history: list[dict], needs_search: bool = True, has_files: bool = False,
-    sources: WebSearch | None = None,
+    sources: WebSearch | None = None, unattended: bool = False,
 ) -> CompletedAnswer | Delegated:
     """Return the same checked answer for a turn delivered in one response."""
     answer = await start_answer(
         binding, history=history, needs_search=needs_search, has_files=has_files, sources=sources,
+        unattended=unattended,
     )
     if isinstance(answer, Delegated):
         return answer

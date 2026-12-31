@@ -1507,6 +1507,9 @@ class ResponsesHandler:
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
                     is_computer=request.computer,
+                    scheduled_prompt=(
+                        request.input if self.schedule_id is not None and isinstance(request.input, str) else None
+                    ),
                 )
                 self.turn_zdr = await self._zdr_state_quietly(turn_llm)
             except BaseException:
@@ -1608,7 +1611,8 @@ class ResponsesHandler:
                         )
                         completed = await direct_answer.complete_answer(
                             self._grounded_binding(answer_binding) if grounded is not None else answer_binding,
-                            history=answer_history, needs_search=route.needs_search, sources=grounded, has_files=route.has_files,
+                            history=answer_history, needs_search=route.needs_search, sources=grounded,
+                            has_files=route.has_files, unattended=self.schedule_id is not None,
                         )
                     finally:
                         reset_trace_context(token)
@@ -2181,6 +2185,7 @@ class ResponsesHandler:
         has_doc: bool = False,
         doc_open: bool = False,
         is_computer: bool = False,
+        scheduled_prompt: str | None = None,
     ) -> tuple[RouteDecision, dict | None]:
         """Run Cowork's narrow pre-Anton gate with only safe text context.
 
@@ -2254,8 +2259,11 @@ class ResponsesHandler:
             history = _routing_history(gate_rows, harness_input)
             # Kept for a direct answer, which reads the same scrubbed rows.
             self.routing_history = history
-            # What the turn's web search would look up: the prompt itself.
-            self._search_text = str(history[-1]["content"])
+            # Search and memory routing use the prompt without the clock
+            # note that precedes it in a scheduled run's history.
+            self._search_text = (
+                str(history[-1]["content"]) if scheduled_prompt is None else scrub_credentials(scheduled_prompt)
+            )
             if names_memory_request(self._search_text):
                 return RouteDecision(route=DELEGATED_AGENTIC, reason="memory_request"), None
             # The gate's LLM call is the only one a direct turn makes, and it
@@ -2358,6 +2366,8 @@ class ResponsesHandler:
                             jev=None if doc_open else jev,
                             jev_may_fall_back=jev_may_fall_back,
                             ui_locale=self.ui_locale,
+                            scheduled_prompt=scheduled_prompt,
+                            unattended=self.schedule_id is not None,
                         )
                     if self._files_fallback and decision.reason == "jev_direct" and decision.needs_search:
                         # The note couldn't be read whole: the rule it replaced.
@@ -3276,8 +3286,9 @@ class ResponsesHandler:
 
         The question is saved pending first (`_start_turn`, ENG-1231), as on
         the agent's producers, so a crash while the answer starts cannot lose
-        it. The complete candidate must pass validation
-        before the server replays any text. A delegation, timeout or failure
+        it. The complete candidate must pass validation before the server
+        replays any text. A scheduled answer must also finish the task
+        without asking a question. A delegation, timeout or failure
         before release runs `delegate`, whose producer reuses that question
         (`TurnLifecycle.question_id`). The server saves the answer and clears
         the pending flag in one commit
@@ -3429,11 +3440,12 @@ class ResponsesHandler:
                     tags=("cowork-direct",),
                     metadata={**trace_metadata, "correlation_id": corr},
                 ))
+                answer_with = self._grounded_binding(binding) if sources is not None else binding
                 try:
                     return await direct_answer.start_answer(
-                        self._grounded_binding(binding) if sources is not None else binding,
-                        history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
-                        sources=sources, has_files=route.has_files,
+                        answer_with, history=history, needs_search=route.needs_search,
+                        ui_locale=self.ui_locale, sources=sources, has_files=route.has_files,
+                        unattended=self.schedule_id is not None,
                     )
                 finally:
                     reset_trace_context(token)
@@ -3753,6 +3765,7 @@ class ResponsesHandler:
         None for a conversation in no project. A conversation that can't be
         read raises: without its project, the copy an earlier turn left can't
         be checked or emptied."""
+        from cowork.common.paths import makedirs_below_nofollow
         from cowork.services.artifact_roots import project_artifacts_base
         from cowork.services.files import stage_project_instructions
 
@@ -3773,8 +3786,9 @@ class ResponsesHandler:
             # the directory to exist before the pod starts. Project creation does
             # not make it, so make it here — this is the one place that runs
             # before every remote turn. First in the block: the pod needs it even
-            # when a later staging step degrades.
-            project_artifacts_base(project_path).mkdir(parents=True, exist_ok=True)
+            # when a later staging step degrades. A link at either component
+            # must not redirect creation outside this project.
+            makedirs_below_nofollow(Path(project_path), target=project_artifacts_base(project_path))
             FileService(session).stage_conversation_attachments(conv_id, project_path)
             SkillService(session.scope).ensure_builtin_skills()
         except Exception:

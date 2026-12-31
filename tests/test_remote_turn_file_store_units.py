@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import shutil
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -700,6 +702,47 @@ def test_a_turn_gets_only_its_own_organizations_project_files(org_deployment):
         record = project_file_copy.copy_record_path(conversation.scope, conversation.id)
         assert own in record.parents and record.is_file()
         assert sorted(project_file_copy.CopyRecord.model_validate_json(record.read_bytes()).files) == ["notes.md"]
+
+
+@pytest.mark.parametrize("when", ["before_instructions", "after_instructions"])
+def test_a_remote_turns_staging_never_makes_the_artifacts_folder_through_a_link(
+    org_conversation, tmp_path, monkeypatch, when,
+):
+    """The artifacts folder the pod mounts is made below the project folder
+    without following a link, so a link left at `.anton` can't send it into
+    another project's folder."""
+    from cowork.services import files, project_file_copy
+
+    anton = org_conversation.project_path / ".anton"
+    elsewhere = tmp_path / "another-project"
+    elsewhere.mkdir()
+
+    def replace_with_link():
+        if anton.exists():
+            shutil.rmtree(anton)
+        os.symlink(elsewhere, anton)
+
+    def stage():
+        asyncio.run(stage_remote_workspace(conv_id=org_conversation.id, scope=org_conversation.scope))
+
+    if when == "before_instructions":
+        replace_with_link()
+        with pytest.raises(project_file_copy.ProjectFilesRefused) as refused:
+            stage()
+        assert refused.value.refusal is project_file_copy.ProjectFilesRefusal.INSTRUCTIONS
+    else:
+        original = files.stage_project_instructions
+
+        def replace_after_read(*args, **kwargs):
+            result = original(*args, **kwargs)
+            replace_with_link()
+            return result
+
+        monkeypatch.setattr(files, "stage_project_instructions", replace_after_read)
+        stage()
+
+    assert not (elsewhere / "artifacts").exists()
+    assert anton.is_symlink()
 
 
 def test_a_remote_turns_memory_save_runs_on_the_file_store_threads(org_conversation):
