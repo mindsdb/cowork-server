@@ -24,7 +24,6 @@ from cowork.harnesses.anton_harness.harness import (
     _working_folder_paths,
     _working_folders_context,
 )
-from cowork.harnesses.base import ChannelContext
 from cowork.models.conversation import Conversation
 from cowork.models.conversation_folder import ConversationFolder
 from cowork.models.project import Project
@@ -106,15 +105,7 @@ async def test_a_chats_folders_reach_the_agent(local_mode, tmp_path):
     conversation = await _as_the_harness_gets_it(tmp_path, "ctx-folders", [docs, reports])
 
     assert object_session(conversation) is None
-    assert await _working_folder_paths(conversation, None) == [str(docs), str(reports)]
-
-
-@pytest.mark.asyncio
-async def test_a_channel_turn_is_offered_no_folders(local_mode, tmp_path):
-    docs = _folder(tmp_path, "docs")
-    conversation = await _as_the_harness_gets_it(tmp_path, "ctx-channel", [docs])
-
-    assert await _working_folder_paths(conversation, ChannelContext(channel_type="slack")) == []
+    assert await _working_folder_paths(conversation) == [str(docs), str(reports)]
 
 
 @pytest.mark.asyncio
@@ -124,7 +115,7 @@ async def test_a_folder_that_is_gone_is_left_out(local_mode, tmp_path):
     gone.rmdir()
     conversation = await _as_the_harness_gets_it(tmp_path, "ctx-gone", [docs, gone])
 
-    assert await _working_folder_paths(conversation, None) == [str(docs)]
+    assert await _working_folder_paths(conversation) == [str(docs)]
 
 
 @pytest.mark.asyncio
@@ -142,7 +133,7 @@ async def test_folders_are_checked_off_the_event_loop(local_mode, tmp_path, monk
 
     monkeypatch.setattr(harness, "folder_refusal", recording_refusal)
 
-    assert await _working_folder_paths(conversation, None) == [str(docs)]
+    assert await _working_folder_paths(conversation) == [str(docs)]
     assert checked_on and loop_thread not in checked_on
 
 
@@ -159,12 +150,12 @@ async def test_a_folder_check_that_hangs_offers_no_folders(local_mode, tmp_path,
     monkeypatch.setattr(harness, "folder_refusal", hanging_refusal)
     monkeypatch.setattr(harness, "_FOLDER_CHECK_TIMEOUT_S", 0.1)
     try:
-        assert await _working_folder_paths(conversation, None) == []
+        assert await _working_folder_paths(conversation) == []
     finally:
         release.set()
 
 
-async def _suffix(monkeypatch, conversation_id, channel_context=None) -> str:
+async def _suffix(monkeypatch, conversation_id) -> str:
     """The system prompt suffix one turn of this chat is built with, by the real harness."""
     settings = UserSettings(
         _env_file=None,
@@ -183,7 +174,7 @@ async def _suffix(monkeypatch, conversation_id, channel_context=None) -> str:
     conversation = await run_db(
         partial(_conversation_for_harness, conversation_id=conversation_id), scope=LOCAL_SCOPE,
     )
-    built = await harness.AntonHarness()._build_chat_session(conversation, channel_context=channel_context)
+    built = await harness.AntonHarness()._build_chat_session(conversation)
     config = built.session
     return config.system_prompt_context.suffix
 
@@ -227,17 +218,6 @@ async def test_without_folders_the_built_prompt_is_unchanged(local_mode, monkeyp
 
     assert suffix == without_lookup
     assert "located outside the project is strictly forbidden" in suffix
-    assert "working folder" not in suffix
-
-
-@pytest.mark.asyncio
-async def test_a_channel_turn_prompt_carries_no_folders(local_mode, monkeypatch, tmp_path):
-    docs = _folder(tmp_path, "docs")
-    chat = _chat_in_general(tmp_path, [docs])
-
-    suffix = await _suffix(monkeypatch, chat, ChannelContext(channel_type="slack"))
-
-    assert str(docs) not in suffix
     assert "working folder" not in suffix
 
 

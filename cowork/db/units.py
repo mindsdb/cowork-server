@@ -472,7 +472,7 @@ def _efs_slots() -> anyio.CapacityLimiter:
 def _efs_share_key(scope: TenantScope, share_as: str | None = None, *, for_copy: bool = False) -> str | None:
     """The key of the caller's share of the EFS slots (_efs_share): its
     person's user id, ``org:<org_id>`` for an organization's work with no
-    person, a separate copy share for an organization's channel turns, or a
+    person, a separate copy share for such work's file copies, or a
     caller-supplied share. Local single-user deployments have no share."""
     if not scope.partitioned:
         return None
@@ -490,17 +490,17 @@ def _efs_share(scope: TenantScope, share_as: str | None = None, *, for_copy: boo
     deployment (the desktop, the operator view) and there is nobody to keep
     apart. A share lives while someone waits for it or holds it.
 
-    Work in a partitioned scope with no person, such as a channel turn
-    (scope_for_org), shares as one person keyed ``org:<org_id>``, so one
-    organization's channel bookkeeping cannot take every slot. That key
+    Work in a partitioned scope with no person (scope_for_org) shares as
+    one person keyed ``org:<org_id>``, so one organization's bookkeeping
+    cannot take every slot. That key
     never matches a person's: ``TrustedHeaderMiddleware.dispatch``
     (cowork/principal.py) parses X-User-Id as a UUID, so no person's key
     starts with ``org:``.
 
     ``for_copy`` is a copy of a project's files (run_efs_copy). With no
     person, it shares under ``org:<org_id>:copy``: a copy holds its slot for
-    seconds, so an organization's channel copies never take the slots its
-    new bindings, staging and artifact sends wait for. A person's copy takes
+    seconds, so an organization's copies never take the slots its other
+    work waits for. A person's copy takes
     the person's own share.
     """
     key = _efs_share_key(scope, share_as, for_copy=for_copy)
@@ -672,7 +672,7 @@ async def run_efs_copy(fn: Callable[[], T], *, scope: TenantScope) -> T:
     ``run_efs`` returns, which waits for a copy that started even when the
     caller is cancelled.
 
-    A copy with no person behind it, a channel turn's, takes its
+    A copy with no person behind it takes its
     organization's copy share, not the share its other work takes
     (_efs_share's ``for_copy``).
     """

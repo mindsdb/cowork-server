@@ -739,7 +739,7 @@ def artifact_skill_dirs(
     (cowork.creators.turn_changer_for): the asker's whole store where skills
     are personal and on the desktop, only the ones they created where every
     person reads one store, and none there for a turn with no person, such
-    as a channel's or a shared schedule's, which is no operator. A skill
+    as a shared schedule's, which is no operator. A skill
     another person shares is never among them: it lives in its creator's
     store. anton follows a skill marked ``applies_to: artifacts`` only when
     its folder, links resolved, sits under one of these roots

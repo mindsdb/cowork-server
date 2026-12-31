@@ -73,10 +73,9 @@ def own_vault_root(scope: "TenantScope | None" = None) -> Path:
     # Org mode keys a member's vault per (org, user), as it does memory, so a
     # member never reads, replaces or edits another member's saved keys. The
     # top-level files of the org folder are older org-wide records with no
-    # creator; members no longer see them. An org scope with no user (a
-    # channel turn registering secrets to scrub) still reads that folder:
-    # raising there would leave those older records unscrubbed in channel
-    # history. Desktop passes no scope and gets vault_dir unchanged; on an org
+    # creator; members no longer see them. An org scope with no user
+    # still reads that folder: raising there would leave those older records
+    # unscrubbed. Desktop passes no scope and gets vault_dir unchanged; on an org
     # deployment a missing scope RAISES rather than falling back, because the
     # fallback path is the shared namespace root and saved credentials must
     # never land there.

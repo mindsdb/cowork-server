@@ -308,7 +308,7 @@ async def bind_project_viewer(
 
 @contextmanager
 def acting_for_standing_work(scope: TenantScope, project_id: UUID | None) -> Iterator[None]:
-    """Background work (a scheduled run, a channel's message) acting for the
+    """Background work (a scheduled run) acting for the
     person who set it up in ``project_id``. There is no request to read their
     MindsHub teams with, so a project shared with teams counts as shared with
     them, as it was when they set the work up there. A project that is no

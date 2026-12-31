@@ -969,8 +969,7 @@ class _RemoteTurnInputs:
     # (_remote_seed_history); None when compaction is off.
     seed_info: dict | None
     artifacts: _RemoteArtifactsDir | None
-    # The project's memory slots (_remote_memory); None for a channel turn,
-    # which has never sent them.
+    # The project's memory slots (_remote_memory).
     memory: dict | None
     # The project the turn runs in, or None when it could not be resolved
     # (_remote_workspace).
@@ -1002,7 +1001,7 @@ def remote_turn_skills(
     """The skills block for a cloud turn's request: every skill the pod's
     agent may recall in it, and the always-on ones flagged
     (cowork.services.skills.build_turn_skills). In MindsHub mode only the
-    skills ``viewer`` sees; without one (a scheduled or channel turn, or one
+    skills ``viewer`` sees; without one (a scheduled turn, or one
     whose teams couldn't be read) the fail-closed viewer's. Always with
     Cowork's own skills, first (with_host_skills).
 
@@ -3755,7 +3754,7 @@ class ResponsesHandler:
         org's skill store with the packaged builtins if it hasn't been yet.
 
         The seeding call belongs here, not just behind ``GET /skills``: this
-        runs before every remote turn, web or channel, and catches an org that
+        runs before every remote turn and catches an org that
         chats before it ever opens the skills menu, as the turn's skills block
         (remote_turn_skills) seeds again. A staging error degrades to a turn
         without the missing piece.
@@ -4066,10 +4065,9 @@ class ResponsesHandler:
         ``with_memory``, its workspace, when the conversation started, and
         whether this server applies the memory changes the pod sends. A
         browser turn reads memory, which lives on the file store, so it reads
-        this on the file store's threads (run_efs_unit); a channel turn never
-        sends memory, and reads only rows here. Its skills block reads skill
-        folders, so each turn reads it in a unit of its own on the file
-        store's threads (_produce_remote, remote_turn_events)."""
+        this on the file store's threads (run_efs_unit). Its skills block
+        reads skill folders, so each turn reads it in a unit of its own on the
+        file store's threads (_produce_remote)."""
         history, seed_info = ResponsesHandler._remote_seed_history(session, conv_id)
         workspace = ResponsesHandler._remote_workspace(session, conv_id)
         target = ResponsesHandler._remote_memory_target(session, conv_id, workspace)
@@ -4206,8 +4204,7 @@ class ResponsesHandler:
                 conv_id, summary, message_ids[idx],
             )
         except Exception:
-            # Rolled back so the session stays usable: the unit still commits,
-            # and a channel turn goes on in the same session.
+            # Rolled back so the session stays usable: the unit still commits.
             session.rollback()
             logger.exception(
                 "[responses] failed to persist history compaction",
@@ -4881,7 +4878,6 @@ class ResponsesHandler:
             # Every change to a scheduled task waits on a card the user confirms,
             # so the tools exist only where someone can: not in a scheduled run
             # (a task must not rewrite itself unattended) or with questions off.
-            # Channel turns never come through this handler.
             if self.interactive and self.schedule_id is None and get_app_settings().ask_user_enabled:
                 schedule_tools = start_remote_schedule_tools(
                     scope=scope,
@@ -4974,8 +4970,7 @@ class ResponsesHandler:
                 writable_artifacts=writable_artifacts,
                 # This handler serves the cowork UI (scheduled turns show
                 # there too), which renders a tool's message whether or
-                # not it can answer questions. Channel turns build their
-                # own request in turnqueue/remote_turn.py and leave it off.
+                # not it can answer questions.
                 tool_messages=True,
                 # A member's turn in the cowork UI, where the card is saved.
                 connector_drafts=True,
@@ -6264,8 +6259,7 @@ class ResponsesHandler:
 async def stage_remote_workspace(*, conv_id: UUID, scope: TenantScope) -> StagedWorkspace | None:
     """Stage what a remote turn's pod reads from the shared mount
     (ResponsesHandler._stage_remote_workspace_files), in a unit on the file
-    store's threads (run_efs_unit), before the pod runs. The browser and the
-    channel producers both stage here. Staging stuck on a slow file store
+    store's threads (run_efs_unit), before the pod runs. Staging stuck on a slow file store
     holds a file store slot from the caller's share, and file units together
     hold at most EFS_UNIT_SLOTS of the database unit slots, so database units
     keep the rest.
@@ -6439,11 +6433,10 @@ async def save_turn_memory(
 ) -> None:
     """Apply what a remote turn's pod asked to remember, in a unit on the
     file store's threads (run_efs_unit), as it arrives: the memory store
-    lives on the file store. The browser and the channel producers both save
-    memory here. The dispatch project ID pins the shared store for this
+    lives on the file store. The dispatch project ID pins the shared store for this
     pod even if its conversation moves. With ``forget`` the entries are the saved entries the pod
-    asked to remove (_persist_turn_memory_forget). Both producers await this
-    before they read the next reply, so a removal and a write apply in the
+    asked to remove (_persist_turn_memory_forget). The producer awaits this
+    before it reads the next reply, so a removal and a write apply in the
     order the pod sent them: anton sends memory_forget before memory
     (anton/cloud_turn/contract.py), so a removal never takes a line the turn
     saves again.
@@ -6499,8 +6492,7 @@ async def save_turn_compaction(
 ) -> None:
     """Save the summary a remote turn's pod folded earlier history into, in a
     unit, as it arrives: the cutoff names a message from an earlier turn, so
-    it stays correct even if this turn goes on to fail. The browser and the
-    channel producers both save compaction here.
+    it stays correct even if this turn goes on to fail.
 
     Never fails the turn: without the summary the next turn replays in full.
     A pool that frees no connection within POOL_TIMEOUT drops it with a

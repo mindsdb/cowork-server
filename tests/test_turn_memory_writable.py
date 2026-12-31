@@ -19,13 +19,10 @@ import pytest
 
 import cowork.handlers.responses as responses_mod
 import cowork.services.shared_resources as shared_resources
-import cowork.turnqueue.remote_turn as remote_turn_mod
 from cowork.common.settings.user_settings import UserSettings
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
 from cowork.handlers.responses import ResponsesHandler
 from cowork.services.projects import COMPARISON_SANDBOX_PREFIX
-from cowork.turnqueue.remote_turn import remote_turn_events
-from tests.test_remote_turn import _drain, _fake_handler
 from tests.test_responses_remote_backend import _FakeBuffer, _no_workspace_or_memory_units, _remote_handler
 
 # The real read, kept before the shared test helpers replace it.
@@ -154,49 +151,6 @@ async def test_a_browser_or_scheduled_turns_job_says_whether_memory_is_writable(
 
     assert sent == [memory_case.writable]
     assert persisted == ([True, False] if memory_case.writable else [])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "scope",
-    [LOCAL_SCOPE, TenantScope(org_mode=True, org_id="org-123")],
-    ids=["local", "organization"],
-)
-async def test_a_channel_turns_job_says_whether_memory_is_writable(monkeypatch, memory_case, scope):
-    """Outside org tenancy a channel turn's memory changes pass the same check
-    as a browser turn's. An organization's channel turn has no member, and
-    none of its memory changes is applied, so its job always says read-only."""
-    _fake_handler(monkeypatch)
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory_target", staticmethod(_REMOTE_MEMORY_TARGET))
-    monkeypatch.setattr(responses_mod, "ConversationService", _conversation_service(object, memory_case.project))
-    sent: list = []
-    persisted = []
-
-    async def save(**kwargs):
-        persisted.append(kwargs["forget"])
-
-
-    async def fake_replies(**kwargs):
-        sent.append(kwargs.get("memory_writable"))
-        # The conversation is now in another writable project and the user's
-        # settings allow memory. The old pod still has its dispatch policy.
-        memory_case.project.id, memory_case.project.name = uuid4(), "destination"
-        monkeypatch.setattr(responses_mod, "get_user_settings", lambda scope=None: UserSettings(memory_enabled=True))
-        yield "turn_memory_forget", {"entries": [{"text": "Use teal", "scope": "global"}]}
-        yield "turn_memory", {"entries": [{"text": "Use teal", "scope": "global", "kind": "always"}]}
-        yield "turn_completed", {}
-
-    monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
-    monkeypatch.setattr(remote_turn_mod, "save_turn_memory", save)
-
-    _events, failure = await _drain(remote_turn_events(
-        scope=scope, conv_id=uuid4(), org_id=scope.org_id, user_id=None,
-        input_text="remember that", model="anton", turn_rows=[],
-    ))
-
-    assert failure is None
-    assert sent == [memory_case.writable and not scope.org_mode]
-    assert persisted == ([True, False] if memory_case.writable and not scope.org_mode else [])
 
 
 @pytest.mark.parametrize("workspace_matches", [None, False, True])

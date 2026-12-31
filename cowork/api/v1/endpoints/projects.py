@@ -1399,7 +1399,7 @@ async def set_default_project(
     principal: Principal | None = Depends(get_principal),
 ):
     """Make the project the caller's default for new tasks (ENG-5823): where
-    a task started with no project goes, from voice, Home, a channel or a
+    a task started with no project goes, from voice, Home or a
     schedule. MindsHub mode only (404 elsewhere, where the one General stays
     everyone's default). The caller must own it (403) and it must be private,
     shared with nobody (409); the org's General is never a default (400). A

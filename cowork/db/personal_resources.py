@@ -76,7 +76,7 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     "messages": PersonalResource.CONVERSATIONS,
     # A chat's working folders belong to it and go when it is deleted.
     "conversation_folders": PersonalResource.CONVERSATIONS,
-    # A channel installation and its bindings and events route an external chat
+    # The archived rows of the removed channels, which routed an external chat
     # into conversations, so they follow conversations.
     "channel_installations": PersonalResource.CONVERSATIONS,
     "channel_bindings": PersonalResource.CONVERSATIONS,

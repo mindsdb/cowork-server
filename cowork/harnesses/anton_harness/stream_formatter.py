@@ -156,9 +156,8 @@ class TurnContext:
     """Synthetic pre-turn event: what the formatter needs to know about the
     turn that its other events don't carry. Never emitted as SSE. Every
     producer of a turn's stream yields it first: AntonHarness.stream_response
-    for a turn in this process (from the web UI or a channel),
-    ResponsesHandler._run_remote_turn for a web turn on the remote worker,
-    and remote_turn_events for a channel turn there.
+    for a turn in this process, and ResponsesHandler._run_remote_turn for a
+    web turn on the remote worker.
 
     ``question`` is the text the turn was sent with. The formatter counts as
     the question only the part the user typed (_typed_text), so that a figure
@@ -862,7 +861,7 @@ async def format_responses_stream(
     `form_blocks` is for a turn shown in the Cowork UI. With it on, a
     connection form the turn's `request_credentials` returned and the answer
     left out is added to the end of the answer as one more text delta, so the
-    side panel opens it and the saved answer keeps it. A channel or a
+    side panel opens it and the saved answer keeps it. A
     non-streaming caller leaves it off: it has no side panel.
 
     `routers` are the router ids (`auto`) whose replies get a served-model label.
