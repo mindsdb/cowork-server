@@ -62,13 +62,13 @@ from cowork.factory.work_item_contracts import (
     RepositorySelection, WorkItem, WorkItemPatch, WorkKind, flow_agents, makes_branch, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
-    UnknownRepositoryName, WorkItemRepositoryError, repository_choices, resources_by_name,
+    UnknownRepositoryName, WorkItemProjectNotFound, WorkItemRepositoryError, repository_choices, resources_by_name,
 )
 from cowork.factory.work_items import (
     RepositoriesFixed, WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, patch_work_item_in_transaction,
     report_agent_step, set_agent_kind_pick,
 )
-from cowork.factory.work_settings import work_settings_in_transaction
+from cowork.factory.work_settings import keeps_suggestions_in_transaction
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 
 
@@ -705,7 +705,7 @@ def _proposal(
 def kept_suggestion(*, session: Session, suggested: SuggestedPicks | None) -> SuggestedPicks | None:
     """``suggested`` while the person's "Suggest each agent's picks" is on, and None while it is off, so a
     suggestion that arrives then is dropped."""
-    if suggested is None or not work_settings_in_transaction(session=session).suggest_picks:
+    if suggested is None or not keeps_suggestions_in_transaction(session=session):
         return None
     return suggested
 
@@ -1477,7 +1477,8 @@ def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput)
     """Add the repositories Start work's plan names, sent with its sign-off, to the work item's, after its own, and
     return the work item as the rest of the call reads it. Names the work item already has change nothing. The list
     is fixed once the work item's branch exists, as for the person's own change (``work_items.RepositoriesFixed``).
-    A repository no work item can take, such as one with no default branch, is refused with the reason."""
+    A repository no work item can take, such as one with no default branch, is refused with the reason, and so is any
+    name in a Project that is gone."""
     if args.repositories is None:
         return item
     if args.agent_step != "sign_off" or args.summary is None or item.flow_step != "start_work":
@@ -1489,6 +1490,10 @@ def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput)
         named = resources_by_name(session=session, project_id=item.project_id, names=args.repositories)
     except UnknownRepositoryName as unknown:
         raise HandoffError("invalid_argument", hint=str(unknown)) from None
+    except WorkItemProjectNotFound:
+        raise HandoffError("invalid_argument", hint=(
+            "The work item's project is gone, so it has no repository to name. Sign off without repositories."
+        )) from None
     held = {repository.resource_id for repository in item.repositories}
     added = [resource for resource in named if resource.id not in held]
     if not added:
@@ -1522,13 +1527,17 @@ def _require_repository(*, session: Session, item: WorkItem) -> None:
     """Refuse a sign-off, which is Start work's, while the work item has no repository, the next agent makes its
     branch and the Project has several repositories, so that agent's Start doesn't stop for one
     (``work_item_repositories.repositories_to_pick_from``). The hint lists the ones a sign-off can name, as owner/name
-    since two can share a name, or, when no work item can take any of them, what the person must fix."""
+    since two can share a name, or, when no work item can take any of them, what the person must fix. In a Project
+    that is gone there is nothing to name, so the sign-off goes through."""
     if item.repositories:
         return
     following = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
     if following is None or not makes_branch(flow_agent=following, work_kind=item.work_kind):
         return
-    choices = repository_choices(session=session, project_id=item.project_id)
+    try:
+        choices = repository_choices(session=session, project_id=item.project_id)
+    except WorkItemProjectNotFound:
+        return
     if choices.usable:
         raise HandoffError("invalid_argument", hint=(
             f"This work item has no repository yet, and {FLOW_AGENT_LABELS[following]} needs one for its branch. Send"

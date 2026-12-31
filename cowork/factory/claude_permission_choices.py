@@ -1,19 +1,28 @@
 """The lasting choices Claude Code's own prompt offers for one permission request, and the hook answer each sends.
 
 Claude Code 2.1.348 hands a PermissionRequest hook ``permission_suggestions``, the changes its prompt would make
-beside Yes. The card offers the same choices, each for the agent's session only: Claude Code writes every other
-destination to a settings file, which a card never does. The payload doesn't cover every row of the prompt:
+beside Yes. The card offers the same choices, less one that would change nothing, each for the agent's session
+only: Claude Code writes every other destination to a settings file, which a card never does. The payload doesn't
+cover every row of the prompt:
 
 - Each Bash prompt that no ask rule forced also offers auto mode, in the manual and accept edits modes, when the
   agent's model runs auto mode. No suggestion names it.
 - In plan mode, a Write, an Edit or an MCP tool comes with no suggestions, and its prompt still offers accept edits
   or "don't ask again" for the tool.
-- When an ask rule forces the prompt, the payload carries no suggestions. Bash then offers only Yes and No. An MCP
-  tool still offers "don't ask again", whose rule Claude Code ignores, because an ask rule wins over an allow rule.
+- When an ask rule or a PreToolUse hook's ask forces the prompt, the payload carries no suggestions. Bash then
+  offers only Yes and No. An MCP tool still offers "don't ask again", whose rule Claude Code ignores, because the ask
+  wins over an allow rule, so the card leaves it out. That covers each Linear and GitHub write, which desktop main's
+  ask rules and read gate force (cowork's ``src/main/factory/ask-rules.ts``).
 - For ``touch`` and other file commands, the suggestions also turn on accept edits, and the prompt offers only the
   folder.
 - A Bash prompt keeps its own rule, which the payload doesn't carry (``claude_bash_rules``). It offers a folder and
   the payload's rules as one row, and a command with a line over 4096 characters offers no lasting choice at all.
+
+The auto mode choice changes more than the prompt's row does. Auto mode approves an edit inside the agent's folders with
+no ask, so desktop main gives an agent that starts in auto mode ask rules for its folders at launch, and an agent that
+starts in another mode may lack them. The choice adds the same rules before it sets the mode
+(``worktree_edit_rules.auto_mode_edit_asks``). A switch to auto mode in the Terminal adds none: Shift+Tab fires no hook,
+and the auto mode choice of the agent's own prompt there doesn't use Cowork's answer.
 
 A suggestion of another shape is left out, so the card offers what it can name, and Allow once and Deny stay.
 """
@@ -22,6 +31,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -37,6 +47,7 @@ from cowork.factory.claude_hook_decisions import (
 from cowork.factory.contract import ASKED_COMMANDS, runs_auto_mode
 from cowork.factory.hook_inputs import PermissionRequest
 from cowork.factory.permission_choices import ChoiceWarning, LastingAllow, PermissionChoice
+from cowork.factory.worktree_edit_rules import RULE_TOOL
 
 #: What Claude Code tells the agent when the person answers No with a note in its own prompt, before the note.
 DENY_NOTE = (
@@ -163,9 +174,10 @@ def _inside(path: str, folder: str | None) -> bool:
 
 
 def _without_suggestions(payload: PermissionRequest, *, home: str) -> list[OfferedChoice]:
-    """The rows a prompt shows when its payload carries no suggestions: plan mode's, and an ask rule's MCP row."""
-    if payload.tool_name.startswith("mcp__"):
-        return _rules_choices([AllowedRule(tool_name=payload.tool_name)], home=home)
+    """The rows that change something when the payload carries no suggestions, all plan mode's. In any other mode an
+    ask rule or a hook forced the prompt. Plan mode asks before each MCP tool its server doesn't mark read-only, and
+    a saved allow doesn't lift that while the agent plans, so an MCP tool offers none there either. The rule would work
+    after the plan, and the choice comes back at the tool's first ask after it."""
     path = _file_path(payload)
     if payload.permission_mode != "plan" or path is None:
         return []
@@ -195,7 +207,16 @@ def _asks_first(command: str) -> bool:
                for part in command_parts(command) for words in ASKED_COMMANDS)
 
 
-def _bash_choices(payload: PermissionRequest, *, home: str) -> list[OfferedChoice]:
+def _auto_mode_choice(asks: Sequence[str]) -> OfferedChoice:
+    """Auto mode, with ``asks`` first, so the asks are in place before the mode turns on."""
+    rules = [AllowedRule(tool_name=RULE_TOOL, rule_content=ask) for ask in asks]
+    updates: list[PermissionUpdate] = [AddRules(behavior="ask", rules=rules)] if rules else []
+    return _choice("allow_auto", [], [*updates, SetMode(mode="auto")], [])
+
+
+def _bash_choices(
+    payload: PermissionRequest, *, auto_mode_asks: Sequence[str] | None, home: str,
+) -> list[OfferedChoice]:
     """A Bash prompt's one lasting row, then auto mode. The row allows a folder, reads from a folder, or the rule
     the prompt keeps, and a folder beside the payload's rules allows both. A file command's suggestions also turn
     on accept edits, and its prompt offers only the folder. An ask rule's prompt, whose payload has no suggestions,
@@ -228,16 +249,21 @@ def _bash_choices(payload: PermissionRequest, *, home: str) -> list[OfferedChoic
     elif kept_rules := [AllowedRule(tool_name="Bash", rule_content=rule) for rule in prompt_rules(command, bash)]:
         offered.append(_choice("allow_rule", [_rule_text(rule) for rule in kept_rules], [AddRules(rules=kept_rules)],
                                [_rule_warning(rule) for rule in kept_rules]))
-    if payload.permission_mode in _AUTO_MODE_MODES and runs_auto_mode(model=payload.model):
-        offered.append(_choice("allow_auto", [], [SetMode(mode="auto")], []))
+    if (auto_mode_asks is not None and payload.permission_mode in _AUTO_MODE_MODES
+            and runs_auto_mode(model=payload.model)):
+        offered.append(_auto_mode_choice(auto_mode_asks))
     return offered
 
 
-def offered_choices(payload: PermissionRequest, *, home: str | None = None) -> list[OfferedChoice]:
-    """Every lasting choice the agent's own prompt offers for ``payload``, in its order, each for the session only."""
+def offered_choices(
+    payload: PermissionRequest, *, auto_mode_asks: Sequence[str] | None, home: str | None = None,
+) -> list[OfferedChoice]:
+    """Every lasting choice the agent's own prompt offers for ``payload``, in its order, each for the session only.
+    ``auto_mode_asks`` are the ask rules the auto mode choice adds (``worktree_edit_rules.auto_mode_edit_asks``), or
+    None when the agent's folders aren't known, which leaves that choice out."""
     home = home if home is not None else str(Path.home())
     if payload.tool_name == "Bash":
-        return _bash_choices(payload, home=home)
+        return _bash_choices(payload, auto_mode_asks=auto_mode_asks, home=home)
     if payload.permission_suggestions is None:
         return _without_suggestions(payload, home=home)
     suggested = _suggestions(payload)
