@@ -43,6 +43,20 @@ WorkKind = Literal[
 PR_FIX: WorkKind = "pr_fix"
 
 
+def flow_agents(work_kind: WorkKind | None) -> tuple[FlowAgent, ...]:
+    """The agents a kind of work runs, in order."""
+    if work_kind is None:
+        # Until its kind arrives, a work item's flow is Start work alone, which picks the kind.
+        return ("start_work",)
+    if work_kind == "pr_review":
+        return ("pr_review",)
+    if work_kind == PR_FIX:
+        return ("review",)
+    if work_kind == "general":
+        return ("start_work", "answer")
+    return ("start_work", "debug" if work_kind == "debug" else "build", "review")
+
+
 def makes_branch(*, flow_agent: FlowAgent, work_kind: WorkKind | None) -> bool:
     """Whether this agent's first start takes the work item's branch: Build's and Debug's new one, or the PR's
     head for a Fix my PR Review. cowork's makesBranch (src/shared/factory-branch.ts) answers the same."""

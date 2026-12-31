@@ -1,6 +1,6 @@
 """Carry a person's Sign off to an agent whose own work goes on after its sign-off.
 
-Review goes on to Ask for reviews and PR review to Post after Your sign-off, and so do Build and Debug to their draft
+Review goes on to its closing note and PR review to Post after Your sign-off, and so do Build and Debug to their draft
 PR requests when ``pr_create_draft`` is offered to them (``cowork.factory.handoffs.sign_off_successor``). Plan goes on
 to create its Linear ticket when its draft's Sign off leaves one due (``Handoff.linear_ticket_due``). Such a Sign off
 opens no next agent, so the answer marks the hand-off's ``continue_line`` (``cowork.factory.handoff_answers``) on a

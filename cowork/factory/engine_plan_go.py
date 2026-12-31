@@ -17,6 +17,7 @@ import logging
 import threading
 import time
 import weakref
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -30,12 +31,12 @@ from cowork.factory import session_wrap_up, skill_stops
 from cowork.factory.engine_events import desktop_code_store, serves_desktop_store
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.go_records import engine_build_mode
-from cowork.factory.handoffs import WRITER_PLANS
+from cowork.factory.handoffs import WRITER_PLANS, build_step_label
 from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.stage_steps import DEFAULT_STEP_IDS, StageStep
-from cowork.factory.work_item_contracts import DETACHED_AGENTS, FlowAgent
+from cowork.factory.stage_steps import BUILD_STEPS, StageStep
+from cowork.factory.work_item_contracts import DETACHED_AGENTS, FlowAgent, WorkItem
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -78,35 +79,57 @@ class ModeTurns(Protocol):
     def return_to_plan(self, session_id: str) -> CodingSession: ...
 
 
-def build_line(flow_agent: FlowAgent, *, owed: StageStep | None = None) -> str:
+def build_line(flow_agent: FlowAgent, *, owed: StageStep | None = None, steps: Sequence[StageStep] = ()) -> str:
     """The line a plan's go starts the writer's build turn with. It names ``owed``, the skill's stop that comes
-    before the build step (``owed_before_build``), in place of the build step, which that stop still holds.
+    before the build step (``owed_before_build``), in place of the build step, which that stop still holds. The build
+    step has its name in ``steps``, the writer's own.
 
     The go moves the task to build either way, as an approval takes a Claude Code writer out of plan mode, so one go
     starts one turn, and the answer to the stop finds the task ready to build. Until a person answers it, Cowork
     refuses the agent's report of the build step, its Sign-off and its hand-off (``skill_stops.owed``)."""
-    build_step = WRITER_PLANS[flow_agent].build_step_label
+    build_step = build_step_label(flow_agent=flow_agent, steps=steps)
     if owed is None:
         return f"Your plan is approved. Go on to {build_step}."
     return (f"Your plan is approved. Before {build_step}, report {owed.id} with step_done and a summary, end your turn "
             "and wait for the person's answer. Change no file until then.")
 
 
-def owed_before_build(*, db: Session, plan: AskRow, flow_agent: FlowAgent) -> StageStep | None:
-    """The first stop that the skill of ``plan``'s writer puts before its build step, the one after its plan step,
-    and that no person has answered yet, or None. A plan on no work item has no stage, so it owes none."""
+def _plan_item(*, db: Session, plan: AskRow) -> WorkItem | None:
+    """The work item ``plan``'s writer builds, or None for a plan on none, which has no stage."""
     if plan.work_item_id is None or plan.session_id is None:
         return None
     try:
-        item = get_work_item_in_transaction(session=db, owner_user_id=plan.user_id, work_item_id=plan.work_item_id)
+        return get_work_item_in_transaction(session=db, owner_user_id=plan.user_id, work_item_id=plan.work_item_id)
     except WorkItemNotFound:
         return None
-    steps = DEFAULT_STEP_IDS[flow_agent]
-    build_step = steps[steps.index(WRITER_PLANS[flow_agent].plan_step) + 1]
-    return skill_stops.owed(
-        db=db, item=item, session_id=plan.session_id, before=build_step,
-        steps=skill_stops.stage_steps(db=db, item=item, session_id=plan.session_id),
-    )
+
+
+class _WriterStage(NamedTuple):
+    """The steps of the writer that opened a plan, and the first stop before its build step that no person answered."""
+
+    steps: list[StageStep]
+    owed: StageStep | None
+
+
+def _writer_stage(*, db: Session, plan: AskRow, flow_agent: FlowAgent) -> _WriterStage:
+    item = _plan_item(db=db, plan=plan)
+    if item is None:
+        return _WriterStage(steps=[], owed=None)
+    steps = skill_stops.stage_steps(db=db, item=item, session_id=plan.session_id)
+    return _WriterStage(steps=steps, owed=skill_stops.owed(
+        db=db, item=item, session_id=plan.session_id, before=BUILD_STEPS[flow_agent], steps=steps))
+
+
+def owed_before_build(*, db: Session, plan: AskRow, flow_agent: FlowAgent) -> StageStep | None:
+    """The first stop that the skill of ``plan``'s writer puts before its build step, and that no person has answered
+    yet, or None. A plan on no work item owes none."""
+    return _writer_stage(db=db, plan=plan, flow_agent=flow_agent).owed
+
+
+def plan_go_line(*, db: Session, plan: AskRow, flow_agent: FlowAgent) -> str:
+    """``build_line`` for the go on ``plan``, with the steps its writer's launch pinned."""
+    stage = _writer_stage(db=db, plan=plan, flow_agent=flow_agent)
+    return build_line(flow_agent, owed=stage.owed, steps=stage.steps)
 
 
 def _flow_agent(launch: FactoryEventRow) -> FlowAgent | None:
@@ -338,7 +361,7 @@ def send_build_turn(*, db_uri: str, session_id: str, service: ModeTurns, credent
                 return False
             mark = newest.go_used_at
             permission_mode = engine_build_mode(session=db, project_id=newest.project_id, flow_agent=flow_agent)
-            line = build_line(flow_agent, owed=owed_before_build(db=db, plan=newest, flow_agent=flow_agent))
+            line = plan_go_line(db=db, plan=newest, flow_agent=flow_agent)
         if permission_mode is None:
             return False
         task = _code_task(service, session_id)

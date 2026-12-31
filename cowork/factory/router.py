@@ -72,6 +72,7 @@ from cowork.factory.event_stream import (
 from cowork.factory.handoffs import GateRequest, HandoffError, open_manual_gate
 from cowork.factory.inbox_routes import router as inbox_router
 from cowork.factory.kind_of_work_routes import router as kind_of_work_router
+from cowork.factory.kind_stage_routes import router as kind_stage_router
 from cowork.factory.launch_routes import factory_route, router as launch_router
 from cowork.factory.library_folder_routes import router as library_folder_router
 from cowork.factory.library_preferences import router as library_preferences_router
@@ -151,6 +152,7 @@ router.include_router(library_linear_router)
 router.include_router(todo_router)
 router.include_router(inbox_router)
 router.include_router(kind_of_work_router)
+router.include_router(kind_stage_router)
 router.include_router(skill_layer_router)
 router.include_router(standards_router)
 router.include_router(library_router)

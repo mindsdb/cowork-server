@@ -48,7 +48,7 @@ def set_row(scope, session_id, **changes):
 
 
 def install_steps(scope, session_id, declaration):
-    steps, _ = resolve_steps(declaration=declaration, flow_agent=scope.flow_agent, work_kind="feature")
+    steps, _ = resolve_steps(declaration=declaration, flow_agent=scope.flow_agent, work_kind="feature", edits=False)
     set_row(scope, session_id, stage_steps=[step.model_dump() for step in steps])
 
 
