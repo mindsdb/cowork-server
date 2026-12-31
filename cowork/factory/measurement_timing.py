@@ -123,6 +123,13 @@ def open_compaction_clock(session: Session, *, session_id: str, conversation: st
     ))
 
 
+def _seconds(total: float) -> float:
+    """A clock's seconds to the microsecond its timestamps hold. Each span adds
+    its seconds as a float, so a sum can come out as 119.99999999999999 for
+    two minutes."""
+    return round(max(0, total), 6)
+
+
 def _close(session: Session, clock: MeasurementClock, event: FactoryEvent, at: datetime, close_turn: CloseTurn) -> None:
     if event.harness == "codex_tab" and event.kind in {"turn.started", "session.ended", "session.launching"}:
         # A new command or process boundary can establish that the previous attempt was the final failure.
@@ -149,8 +156,8 @@ def _close(session: Session, clock: MeasurementClock, event: FactoryEvent, at: d
     turn = TurnRecord.model_validate({
         "session_id": clock.session_id, "turn_index": clock.turn_index, "harness_session_id": clock.harness_session_id,
         "conversation_index": clock.conversation_index, "opened_by": clock.opened_by, "source": clock.source,
-        "began_at": clock.began_at, "ended_at": ended, "working_seconds": max(0, clock.working),
-        "waiting_on_person_seconds": max(0, clock.waiting), "idle_gap_seconds": max(0, clock.idle),
+        "began_at": clock.began_at, "ended_at": ended, "working_seconds": _seconds(clock.working),
+        "waiting_on_person_seconds": _seconds(clock.waiting), "idle_gap_seconds": _seconds(clock.idle),
         # A session's end, a new launch or the next turn's start ends a turn whose own end never came.
         "complete": consistent and event.kind not in {"session.ended", "session.launching", "turn.started"},
         "interrupted": event.kind in {"stopped", "interrupted"} or (event.kind == "turn.ended" and event.data.reason == "interrupt"),

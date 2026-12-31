@@ -433,10 +433,12 @@ def table(base: list[ModeOutcome], head: ModeCapture) -> str:
 
 
 def test_the_cells_run_every_flow_agent_of_a_work_item():
-    """The later go cells take each flow agent but the coordinator, which runs on no work item, from ``FlowAgent``
-    itself, so a new flow agent gets its cells."""
-    assert set(WRITERS_AND_READERS) == set(get_args(FlowAgent)) - {"coordinator"}
-    assert {cell.flow_agent for cell in CELLS if isinstance(cell, LaterGoCell)} == set(get_args(FlowAgent))
+    """The later go cells take each flow agent from ``FlowAgent`` itself, so a new flow agent gets its cells. The
+    coordinator runs on no work item and has its own cells. The bases have no ``sub_session``, whose mode
+    ``test_sub_sessions.py`` covers."""
+    assert set(WRITERS_AND_READERS) == set(get_args(FlowAgent)) - {"coordinator", "sub_session"}
+    assert {cell.flow_agent for cell in CELLS if isinstance(cell, LaterGoCell)} == (
+        set(get_args(FlowAgent)) - {"sub_session"})
 
 
 def test_each_reason_names_a_change_and_each_cell_label_is_its_own():

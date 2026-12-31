@@ -514,7 +514,7 @@ def _store_in_transaction(
     observed_at = answered if _answered_hook(hook=hook) else hook.received_at
     if (exit_receipt is not None and exited and exit_receipt.quitting and not exit_receipt.sequence_supplied and exit_receipt.pid is not None
             and hook.received_at >= exit_receipt.at and isinstance(payload, hook_inputs.SessionStart)
-            and payload.source in ("startup", "resume") and re.fullmatch(SESSION_ID_PATTERN, payload.session_id)):
+            and payload.source in ("startup", "resume", "fork") and re.fullmatch(SESSION_ID_PATTERN, payload.session_id)):
         # A late hook alone cannot revive a quit process. Keep only the bounded Start
         # metadata until an unsequenced spawn confirms a different PID and the same ID.
         start = _session_started(hook, None, legacy_restore=True)
@@ -527,7 +527,7 @@ def _store_in_transaction(
     # Older hooks still refresh the receipt. Completed tools also keep their history.
     switching = isinstance(payload, hook_inputs.SessionStart) and payload.source in ("clear", "resume", "fork")
     awaiting_restore = state.expected_restore_id is not None and not (
-        isinstance(payload, hook_inputs.SessionStart) and payload.source in ("startup", "resume")
+        isinstance(payload, hook_inputs.SessionStart) and payload.source in ("startup", "resume", "fork")
         and payload.session_id == state.expected_restore_id
     )
     stale_conversation = awaiting_restore or (not switching and (
@@ -646,7 +646,7 @@ def _store_in_transaction(
             if payload.agent_id or payload.agent_type:
                 spans = []
             if opened_by == "start_line" and event.data.prompt:
-                spans = start_line_spans(event.data.prompt)
+                spans = start_line_spans(db=db, session_id=session_id, prompt=event.data.prompt)
             event = event.model_copy(update={"data": event.data.model_copy(update={
                 "spans": spans, "hook_started_at": hook.relay_started_at(),
             })})

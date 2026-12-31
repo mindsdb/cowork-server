@@ -49,7 +49,7 @@ class AdaptationState(StrEnum):
 
 FACTORY_METADATA_FIELDS = {"factory_agents": "cowork.agents", "factory_requires": "cowork.requires",
                            "factory_steps": "cowork.steps"}
-_FACTORY_ROLES = {role.replace("_", "-") for role in get_args(FlowAgent)}
+_FACTORY_ROLES = {role.replace("_", "-") for role in get_args(FlowAgent) if role != "sub_session"}
 
 
 class StoredFactorySkillFields(BaseModel):

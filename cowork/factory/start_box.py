@@ -326,6 +326,8 @@ class AgentProposal(BaseModel):
 
     @model_validator(mode="after")
     def _check_proposal(self) -> Self:
+        if self.flow_agent == "sub_session":
+            raise ValueError("Only the person starts a sub-session, from an agent's own page")
         if self.flow_agent == "coordinator":
             if self.work_item_id is not None or self.replaces is None:
                 raise ValueError("A coordinator replacement names its predecessor and takes no work item")
@@ -466,7 +468,8 @@ def _open_proposal(*, session: Session, ask_id: str, owner: str, project_id: str
     """Open a sidecar next-agent ask that no session holds, so it never blocks one."""
     ask = Ask(
         ask_id=ask_id, work_item_id=proposal.work_item_id, kind="next_agent",
-        summary=FLOW_AGENT_LABELS[proposal.flow_agent], proposal=proposal, answerable_in=["inbox"],
+        summary=proposal.sub_session.link.title if proposal.sub_session is not None else FLOW_AGENT_LABELS[proposal.flow_agent],
+        proposal=proposal, answerable_in=["inbox"],
     )
     record_opening_in_transaction(db=session, ask=ask, user_id=owner, project_id=project_id, source="sidecar")
     row = session.get(AskRow, ask_id)
@@ -489,6 +492,7 @@ def _open_start(
     proposal = first_proposal(
         item=item, pick=proposal_pick, images=note_image_files(session=session, page_id=item.notes_page_id),
         update_page_id=request.update_page_id, own_picks=own_picks, own_effort=own_effort,
+        model_alias=opening.model_alias if opening and not (own_picks and own_picks.model) else None,
     )
     row = _open_proposal(
         session=session, ask_id=ask_id, owner=item.owner_user_id, project_id=item.project_id, proposal=proposal,
@@ -575,22 +579,9 @@ def _record_click(
         session=session, owner=row.user_id, project_id=row.project_id,
     ) is not None:
         raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
-    # Check the current library inside the same transaction as the click, including the first
-    # work item's creation. The launch checks it again before pinning to cover intervening edits.
-    from cowork.coding.skill_layers import SkillUnavailable
-    from cowork.factory.launches import GoRefused, TeamSourcesUnreadable, checked_skill_graph, dependency_layers
-
-    try:
-        checked_skill_graph(
-            work_kind=proposal.work_kind, flow_agent=proposal.flow_agent, harness=pick.harness,
-            layers=dependency_layers(session=session, project_id=row.project_id),
-        )
-    except GoRefused as error:
-        raise AskError(status_code=error.status_code, body={"reason": error.detail}) from error
-    except SkillUnavailable as error:
-        raise AskError(status_code=409, body={"reason": "skill_unavailable", "skill": error.name}) from error
-    except TeamSourcesUnreadable as error:
-        raise AskError(status_code=409, body={"reason": "team_sources_unreadable"}) from error
+    # The first work item's creation is in this transaction too.
+    check_click_skills(session=session, project_id=row.project_id, work_kind=proposal.work_kind,
+                       flow_agent=proposal.flow_agent, harness=pick.harness)
     start_line = proposal.start_line
     item = _proposal_item(session=session, row=row)
     if item is not None:
@@ -623,6 +614,27 @@ def _record_click(
     except GoPickInvalid:
         # A stored start line Start can't record, such as a blank one.
         raise AskError(status_code=422, body={"detail": "invalid_start_proposal"}) from None
+
+
+def check_click_skills(
+    *, session: Session, project_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent, harness: StartHarness,
+) -> None:
+    """Check the current library inside the same transaction as the click. The launch checks it again before pinning,
+    to cover intervening edits. Raises ``AskError`` with the skill's refusal."""
+    from cowork.coding.skill_layers import SkillUnavailable
+    from cowork.factory.launches import GoRefused, TeamSourcesUnreadable, checked_skill_graph, dependency_layers
+
+    try:
+        checked_skill_graph(
+            work_kind=work_kind, flow_agent=flow_agent, harness=harness,
+            layers=dependency_layers(session=session, project_id=project_id),
+        )
+    except GoRefused as error:
+        raise AskError(status_code=error.status_code, body={"reason": error.detail}) from error
+    except SkillUnavailable as error:
+        raise AskError(status_code=409, body={"reason": "skill_unavailable", "skill": error.name}) from error
+    except TeamSourcesUnreadable as error:
+        raise AskError(status_code=409, body={"reason": "team_sources_unreadable"}) from error
 
 
 def _check_clones(*, session: Session, item: WorkItem) -> None:

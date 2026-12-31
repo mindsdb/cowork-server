@@ -17,8 +17,9 @@ from sqlmodel import Session, select
 from cowork.coding.contracts import PermissionMode
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.ask_records import CODEX_HARNESSES, Ask, Harness, ask_from_row, harness_offers
-from cowork.factory.contract import ModelId, PermissionModeFlag
+from cowork.factory.contract import CLAUDE_MODEL_ALIASES, ModelId, PermissionModeFlag
 from cowork.factory.events import Effort, HarnessPick, MemoryLevel
+from cowork.factory.model_menu import model_menu_in_transaction, resolve_claude_alias
 from cowork.factory.models import AskRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.permission_contracts import engine_mode
@@ -171,13 +172,14 @@ def binds_project_mode(*, pick: GoPick) -> bool:
             and pick.engine_permission_mode is not None)
 
 
-def engine_task_mode(*, pick: GoPick, project_mode: PermissionMode | None) -> PermissionMode:
+def engine_task_mode(*, pick: GoPick, project_mode: PermissionMode | None, may_write: bool = True) -> PermissionMode:
     """The permission mode a Codex engine agent's task is made with, by ``engine_mode`` from its Code Project's mode
     at the launch, so a writer's Chat shows the mode its build takes: a pick from the Start box names no Project mode.
     A writer plans in it, held to reading by its task mode, and its plan's go sets the mode it builds in
     (``engine_build_mode``). With no ``project_mode``, the Project is gone, and making the task fails."""
     return engine_mode(
         flow_agent=pick.flow_agent, project_mode=project_mode or PermissionMode.supervised, ask_first=pick.ask_first,
+        may_write=may_write,
     )
 
 
@@ -303,6 +305,16 @@ def record_go_in_transaction(
         raise AutoGoNeedsClick("go_auto_skips_asks")
     if not engine_go_holds(session=db, project_id=row.project_id, pick=pick):
         raise GoPermissionChanged("the Code Project changed to or from Read only after the ask opened")
+    if row.start_opening and pick.harness == "claude_code" and pick.launch_mode == "mindshub":
+        # A card can open before its catalog arrives. Save the family resolution at the click, since a
+        # later menu change or sidecar restart must not turn that unchanged choice into a user edit.
+        prefill = row.start_opening["prefill"]
+        alias = row.start_opening.get("model_alias") or prefill.get("model")
+        if alias in CLAUDE_MODEL_ALIASES and prefill.get("harness") == "claude_code":
+            resolved = resolve_claude_alias(
+                menu=model_menu_in_transaction(session=db, owner=row.user_id), launch_mode="mindshub", model=alias,
+            )
+            row.start_opening = {**row.start_opening, "prefill": {**prefill, "resolved_model": resolved}}
     row.memory_level = memory_level
     row.launch_failure_reason = row.launch_failure_folder = None
     row.go_pick = pick.model_dump(mode="json")

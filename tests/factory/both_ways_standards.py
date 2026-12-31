@@ -148,7 +148,8 @@ class StandardsLaunches(BaseModel):
 CASES = [
     StandardsCase(harness=harness, flow_agent=flow_agent, memory_enabled=enabled)
     for harness in HARNESSES for flow_agent in get_args(FlowAgent) for enabled in (True, False)
-    if harness != "codex_engine" or flow_agent != "coordinator"
+    # A sub-session's go needs its parent (tests/factory/test_sub_sessions.py).
+    if flow_agent != "sub_session" and (harness != "codex_engine" or flow_agent != "coordinator")
 ]
 
 

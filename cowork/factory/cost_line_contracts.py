@@ -147,6 +147,8 @@ class WorkItemCost(_Fields):
     reverted: bool | None = None
     first_estimate: FirstEstimate | None = None
     took_hours: Duration | None = None
+    #: The part of ``took_hours`` the work item's sub-sessions ran, which its estimate didn't cover.
+    sub_session_hours: Duration = 0
 
     @property
     def fully_priced(self) -> bool:
@@ -157,7 +159,8 @@ class WorkItemCost(_Fields):
         estimate = self.first_estimate
         if estimate is None:
             return None
-        return estimate_ratio(basis=estimate.basis, high_hours=estimate.high_hours, took_hours=self.took_hours)
+        return estimate_ratio(basis=estimate.basis, high_hours=estimate.high_hours,
+                              took_hours=None if self.took_hours is None else max(0.0, self.took_hours - self.sub_session_hours))
 
 
 class CoordinatorSpend(_Fields):

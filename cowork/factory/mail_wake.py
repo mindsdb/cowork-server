@@ -98,6 +98,16 @@ def _sender_bypasses(*, sender: FactorySessionRow | None, tab: FactoryHostedTab 
     return harness == "codex_engine" and sender.projection.get("permission_mode") in SKIPS_ASKS_MODES
 
 
+def _asked_report(*, mail: MailMessage, sender: FactorySessionRow | None, receiver_id: str) -> bool:
+    """Whether ``mail`` is the one report the person asked a sub-session to send its parent. Their press, which only
+    the window can make, lets that report wake a parent in Bypass permissions."""
+    if sender is None:
+        return False
+    row = SessionProjection.model_validate(sender.projection)
+    return (row.sub_session is not None and row.sub_session.parent_session_id == receiver_id
+            and row.sub_session_report is not None and row.sub_session_report.mail_id == mail.id)
+
+
 def _wake_sender(*, sender: FactorySessionRow | None, other_session: bool) -> tuple[str | None, WakeSenderFallback | None]:
     # Only Cowork's plain session labels enter hook stderr. The message's
     # subject and body, and arbitrary text on imported rows, stay out of it.
@@ -167,7 +177,8 @@ def _mailbox(*, db: Session, row: FactorySessionRow, live: bool) -> _Mailbox:
     for mail in pending:
         if mail.chain_id is not None and mail.chain_id in cut:
             held[mail.id] = "loop_stopped"
-        elif restricted and not _sender_bypasses(sender=senders.get(mail.from_session), tab=tabs.get(mail.from_session)):
+        elif (restricted and not _sender_bypasses(sender=senders.get(mail.from_session), tab=tabs.get(mail.from_session))
+              and not _asked_report(mail=mail, sender=senders.get(mail.from_session), receiver_id=row.session_id)):
             held[mail.id] = "permission_class"
         elif mail.id in issued_ids:
             held[mail.id] = "no_wait"

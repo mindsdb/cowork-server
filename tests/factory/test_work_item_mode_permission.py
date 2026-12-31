@@ -1,9 +1,13 @@
 """A work item's mode sets its Claude Code agents' permission mode at each go (``first_start.claude_permission``), and
 each Codex agent starts with Ask in the Inbox in both Modes (``go_records.codex_asks_first``)."""
 
+from typing import get_args
+
 import pytest
 
-from cowork.factory.contract import claude_model_version, lacks_auto_mode, runs_auto_mode
+from cowork.factory.contract import (
+    CLAUDE_AUTO_MODE_MINIMUM, CLAUDE_MODEL_ALIASES, ClaudeModelVersion, claude_model_version, lacks_auto_mode, runs_auto_mode,
+)
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.schemas import factory_api_markers
 
@@ -110,6 +114,14 @@ AUTO_MODE_MODELS: list[tuple[str | None, bool]] = [
 #: The ids above that name no Claude family and version the sidecar reads.
 UNREAD_MODELS = {None, "", "sonnet", "opus", "haiku", "fable", "best", "default", "us.anthropic.claude-sonnet-4-6-v1:0",
                  "gpt-sol-6-1"}
+
+
+def test_every_claude_family_has_an_alias_a_minimum_and_both_version_forms():
+    families = set(get_args(ClaudeModelVersion.model_fields["family"].annotation))
+    assert set(CLAUDE_MODEL_ALIASES) == set(CLAUDE_AUTO_MODE_MINIMUM) == families
+    for family in families:
+        for model in (f"claude-{family}-5-5", f"claude-5-5-{family}-20260101"):
+            assert claude_model_version(model=model) == ClaudeModelVersion(family=family, major=5, minor=5)
 
 
 @pytest.mark.parametrize(("model", "runs"), AUTO_MODE_MODELS, ids=[repr(model) for model, _ in AUTO_MODE_MODELS])

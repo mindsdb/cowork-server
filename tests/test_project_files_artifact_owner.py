@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 
 from test_org_list_scaling import (  # noqa: F401  (fixtures)
     ALICE,
@@ -21,7 +22,7 @@ from test_org_list_scaling import (  # noqa: F401  (fixtures)
 )
 from test_project_files_artifact_roots import _conversation, _project
 
-pytestmark = pytest.mark.usefixtures("granted_product_permissions")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "granted_product_permissions")
 
 OWNER_ONLY = {"detail": "Only the artifact owner can change this draft"}
 OWNER_UNKNOWN = {"detail": "Artifact owner is unknown"}

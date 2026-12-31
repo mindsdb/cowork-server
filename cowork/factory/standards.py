@@ -67,7 +67,7 @@ logger = logging.getLogger(__name__)
 
 #: The flow agents that get each standard.
 STANDARD_AGENTS: dict[StandardSlot, frozenset[FlowAgent]] = {
-    StandardSlot.CODING: frozenset({"build", "review", "debug", "pr_review"}),
+    StandardSlot.CODING: frozenset({"build", "review", "debug", "pr_review", "sub_session"}),
     StandardSlot.WRITING: frozenset(get_args(FlowAgent)),
     StandardSlot.REVIEW: frozenset({"review", "pr_review"}),
 }

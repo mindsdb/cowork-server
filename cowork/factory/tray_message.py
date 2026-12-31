@@ -276,9 +276,15 @@ def page_passage(*, anchor: Anchor, harness: TrayRecipientHarness) -> str:
     included, with no "@" Claude Code reads as a file mention. A selection
     over the quote's limit keeps its start and its end. A Codex tab's word
     joiners come after ``tray_text``, which would remove them."""
-    passage = inert_mentions(text=tray_text(text=anchor.quote))
-    if anchor.end_quote is not None:
-        passage = f"{passage}\n{_ELLIPSIS}\n{inert_mentions(text=tray_text(text=anchor.end_quote))}"
+    return quoted_passage(start=anchor.quote, end=anchor.end_quote, harness=harness)
+
+
+def quoted_passage(*, start: str, end: str | None, harness: TrayRecipientHarness) -> str:
+    """Text an agent reads as data, as a fence quotes it: ``start``, and after an ellipsis the ``end`` of a selection
+    that was cut. Nothing in it reads as a file mention, or in Codex as a skill."""
+    passage = inert_mentions(text=tray_text(text=start))
+    if end is not None:
+        passage = f"{passage}\n{_ELLIPSIS}\n{inert_mentions(text=tray_text(text=end))}"
     if harness in ("codex_tab", "codex_engine"):
         passage = _CODEX_DOLLAR.sub("$" + WORD_JOINER, passage)
     return passage

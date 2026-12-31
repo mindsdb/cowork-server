@@ -33,6 +33,7 @@ from uuid import UUID, uuid4
 import anyio
 import httpx
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from sqlmodel import Session, select
 from starlette.types import ASGIApp
@@ -69,7 +70,7 @@ WORKSPACE = f"/api/v1/artifacts/workspace/local/{ARTIFACT_ID}"
 REVIEW = f"{WORKSPACE}/review"
 
 # These tests time the event loop; see without_gc_pauses.
-pytestmark = pytest.mark.usefixtures("without_gc_pauses")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "without_gc_pauses")
 
 # Every route that resolves an artifact folder: the review and source routes,
 # the owner-gated workspace routes, the audience any reviewer reads, and the
@@ -705,7 +706,8 @@ async def test_taking_the_live_publish_lock_waits_out_a_busy_file_store(monkeypa
 # Each run_efs call waits for a file store slot and can refuse the request
 # with 503 when none frees in time, so a route that waited again after its
 # lookup could be refused with the lookup's work done. A route whose
-# authorization ends with the review reads in the lookup's own call. An
+# authorization ends with the review reads in the lookup's own call for the
+# owner, and in one more, after the sharing check, for anyone else. An
 # owner-only route checks ownership in a database unit after the lookup, so
 # it reads in one more call, and only once that check has passed.
 
@@ -717,6 +719,9 @@ LOOKUP = ["run_db", "run_efs"]
 SCANNED_LOOKUP = [*LOOKUP, "record"]
 # The lookup, the owner check, then the route's one read.
 OWNER_READ = [*LOOKUP, "run_db", "run_efs"]
+# The lookup, the check that the artifact's sharing includes the caller, then
+# the read.
+REVIEWER_READ = [*LOOKUP, "run_db", "run_efs"]
 
 
 def _own_slug() -> str:
@@ -790,8 +795,9 @@ async def test_a_review_entry_reads_its_revision_in_the_lookups_file_store_call(
     assert entry["capabilities"]["role"] == role
     assert entry["currentRevision"]["artifactId"] == artifact_id
     assert reads == [True]
-    # Then the capabilities, in a database unit.
-    assert hops == [*LOOKUP, "run_db"]
+    # Then the capabilities, and whether the artifact's rule lets a reviewer comment.
+    assert hops == ([*LOOKUP, "run_db"] if role == "owner" else [*REVIEWER_READ, "run_db", "run_db"])
+    assert entry["capabilities"]["canComment"] is True
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, OSError, ValueError, TimeoutError])
@@ -810,7 +816,7 @@ async def test_a_review_entry_with_no_readable_source_still_answers_without_a_re
 
     assert entry["currentRevision"] is None
     assert entry["capabilities"]["role"] == "commenter"
-    assert hops == [*LOOKUP, "run_db"]
+    assert hops == [*REVIEWER_READ, "run_db", "run_db"]
 
 
 async def test_a_draft_link_names_its_file_in_the_lookups_file_store_call(
@@ -832,7 +838,8 @@ async def test_a_draft_link_names_its_file_in_the_lookups_file_store_call(
     assert response.status_code == 200, response.body
     assert json.loads(response.body)["url"].endswith("/index.html")
     assert names == [True]
-    assert hops == SCANNED_LOOKUP
+    # No row yet says who owns it, so the check runs before the read.
+    assert hops == [*SCANNED_LOOKUP, "run_db", "run_efs"]
 
 
 class _PinnedOpen(NamedTuple):
@@ -878,7 +885,8 @@ async def _preview(route: str, project_id: str, artifact_id: str, caller):
 @pytest.mark.parametrize("user_id", [tenancy.USER_A, tenancy.USER_A2], ids=["owner", "reviewer"])
 async def test_a_draft_file_is_opened_in_the_lookups_file_store_call(owned, monkeypatch, route, user_id):
     """Every asset of a preview is a request of its own, so the path checks
-    and the open run in the lookup's file store call: one wait for a slot."""
+    and the open run in the lookup's file store call: one wait for a slot.
+    A reviewer's file is opened only once they are known to see the artifact."""
     project_id, artifact_id = owned
     opens = _pinned_opens(monkeypatch)
     hops = _count_hops(monkeypatch, artifact_scope, artifact_workspace)
@@ -887,7 +895,7 @@ async def test_a_draft_file_is_opened_in_the_lookups_file_store_call(owned, monk
 
     assert response.status_code == 200
     assert opens == [_PinnedOpen(("index.html",), True)]
-    assert hops == LOOKUP
+    assert hops == (LOOKUP if user_id == tenancy.USER_A else REVIEWER_READ)
 
 
 @pytest.mark.parametrize("route", ["drafts", "draft_host"])
@@ -998,11 +1006,11 @@ async def test_a_non_owner_is_refused_access_before_any_read(
         await artifact_workspace.artifact_access(str(row.id), artifact_id, _caller(tenancy.USER_A2))
 
     assert refused.value.status_code == status_code
-    # A reviewer's lookup opens the row's folder and the owner check refuses;
+    # A reviewer's lookup opens the row's folder, their sharing check passes and the owner check refuses;
     # with no grant, the lookup scans, records its folder and refuses. Either
     # way the access state is never read.
     assert access_reads == []
-    assert hops == ([*LOOKUP, "run_db"] if granted else SCANNED_LOOKUP)
+    assert hops == ([*LOOKUP, "run_db", "run_db"] if granted else SCANNED_LOOKUP)
 
 
 # In org tenancy, where COWORK_HOME is the shared file store: with every file
