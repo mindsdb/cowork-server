@@ -5,6 +5,7 @@ Uses a local JSON state file for publish history tracking.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import html as _html
 import io
@@ -32,7 +33,8 @@ from cowork.code_sandbox import refuse_planted_links
 from cowork.common.launch_environment import launch_value
 from cowork.common.logger import log_context
 from cowork.common.minds_tls import PublisherUnavailable, publisher_request_ssl_verify
-from cowork.common.paths import cowork_home, pod_local_only
+from cowork.common.paths import atomic_write_file, cowork_home, pod_local_only
+from cowork.common.private_project import new_file_mode, read_the_users_file
 # Imported for its side effect on the module namespace as well as its use:
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
@@ -97,6 +99,8 @@ from anton.publisher import PUBLISH_JOB_BUDGET_S, PublishJobFailed, PublishJobTi
 from anton.publish_access import access_from_owner_side
 from anton.publish_access import resolve_access as _resolve_access
 from anton.publish_access import resolve_publish_target as _anton_resolve_publish_target
+from cowork.docs.model import DocError
+from cowork.docs.service import refresh_page
 from cowork.docs.store import DOC_HTML, is_doc_folder, is_doc_primary
 from cowork.schemas.export_child import PublishFileRequest, PublishMarkdownRequest
 from cowork.services.artifact_metadata import WIDGET_PUBLISH_REFUSAL, is_widget
@@ -166,6 +170,17 @@ def is_widget_folder(folder: Path) -> bool:
         return False
     metadata = _load_metadata(folder)
     return metadata is not None and is_widget(metadata.display)
+
+
+def _in_widget_folder(published_dir: Path, artifacts_base: Path) -> bool:
+    """Whether the page's folder is in a widget: only the folder directly below
+    *artifacts_base* is an artifact. A metadata.json deeper in it, such as one
+    a build left, says nothing about the artifact."""
+    base = Path(os.path.realpath(artifacts_base))
+    folder = Path(os.path.realpath(published_dir))
+    if base not in folder.parents:
+        return is_widget_folder(published_dir)
+    return is_widget_folder(base / folder.relative_to(base).parts[0])
 
 
 class _CodedRefusal(HTTPException):
@@ -386,6 +401,9 @@ class AccessModeChanged(PublishRejected):
     no key for is refused the same way, since no rule can be read for it.
     Refused before anything is uploaded, so the artifact never goes public
     or password-protected over the rule (_access_mode_refusal).
+
+    Also a restricted re-publish of a page that takes the artifact's key while
+    that key holds the rule of another page (_audience_refusal).
 
     Also a re-publish that would open the artifact wider than the sharing its
     owner last chose, as recorded where the pod can't write
@@ -665,8 +683,9 @@ def _restore_after_refused_save(
     Any other ending leaves it narrowed, and so does any refusal from a
     publisher that isn't MindsHub's (is_mindshub_publish_url), whose order
     of writes this can't know. A restore that fails leaves it narrowed too,
-    which only refuses wider re-publishes, and is logged: the save answers
-    with the upload's refusal either way."""
+    which refuses wider re-publishes and can hide the artifact from
+    colleagues, and is logged: the save answers with the upload's refusal
+    either way."""
     if (
         narrowing is None
         or scope is None
@@ -698,9 +717,9 @@ def _clip(text: str) -> str:
     return f"{text[:head]}{gap}{text[-tail:]}"
 
 
-#: The files the publish store holds: its state, and the temporary file a
-#: save writes and moves over it.
-_STATE_FILES = ("state.json", "state.json.tmp")
+#: The files the publish store holds: its state. A save writes a new file
+#: under a unique name and renames it over state.json (atomic_write_file).
+_STATE_FILES = ("state.json",)
 
 
 def _cowork_state_dir(*, scope: TenantScope | None) -> Path:
@@ -736,27 +755,73 @@ def _state_path(*, scope: TenantScope | None) -> Path:
     return _cowork_state_dir(scope=scope) / "state.json"
 
 
+class _PublishStateReadError(OSError):
+    """The server could not read existing history and must not overwrite it."""
+
+
 def _load_state(*, scope: TenantScope | None) -> dict[str, Any]:
+    """Read state.json for an update. A missing file starts a new history.
+
+    An I/O failure propagates before the caller can replace any history.
+    The listing and approval checks use _history_for_read instead.
+
+    On the desktop (protect_desktop_project_dirs) the store is the Cowork
+    home, which an older build left open to other accounts where the umask
+    allowed it. Its publish history decides which saved connections a page
+    keeps without asking (_last_published_at), so a file another account
+    put there, or a link, is never read (read_the_users_file): it reads as
+    {}, with a warning, and the next publish replaces it.
+    """
     path = _state_path(scope=scope)
-    if not path.exists():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if get_app_settings().protect_desktop_project_dirs:
+            content = read_the_users_file(path)
+            if content is None:
+                _warn_state_left_unread()
+                return {}
+            text = content.decode("utf-8")
+        else:
+            text = path.read_text(encoding="utf-8")
+        data = json.loads(text)
         return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
+    except FileNotFoundError:
         return {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    except OSError as exc:
+        raise _PublishStateReadError(exc.errno, "Could not read the existing publish history") from exc
+
+
+def _history_for_read(*, scope: TenantScope | None) -> list[dict[str, Any]]:
+    """Show no history and inherit no approvals while the history file is unavailable."""
+    try:
+        return _load_state(scope=scope).get("publish_history", [])
+    except _PublishStateReadError:
+        return []
+
+
+@functools.cache
+def _warn_state_left_unread() -> None:
+    """Warn, once, that the publish store's state.json is not the user's own file, so it reads as empty."""
+    logger.warning(
+        "Left the publish history unread: another account owns it, or it is a link. The next publish replaces it",
+        extra={"event": "publish_state_left_unread", "reason": "not_the_users"},
+    )
 
 
 def _save_state(state: dict[str, Any], *, scope: TenantScope | None) -> None:
     path = _state_path(scope=scope)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-    try:
-        tmp.chmod(0o600)
-    except OSError:
-        pass
-    tmp.replace(path)
+    # A new 0600 file under a unique name, renamed over state.json, so a link
+    # or a second name there is replaced, never written through.
+    atomic_write_file(path, content=json.dumps(state, indent=2, sort_keys=True).encode("utf-8"))
+
+
+def _record_publish(history_item: dict[str, Any], *, scope: TenantScope | None) -> None:
+    """Prepend one publish to the history only after reading the existing entries."""
+    state = _load_state(scope=scope)
+    state["publish_history"] = [history_item, *state.get("publish_history", [])][:100]
+    _save_state(state, scope=scope)
 
 
 def _secret_str(val: SecretStr | str | None) -> str:
@@ -790,18 +855,19 @@ def _write_published_map(published_json: Path, published_map: dict[str, Any]) ->
     slug, and a publish thread abandoned by a timeout can still land here after
     the turn closed. A partially written record would lose `report_id` - and with
     it the ability to reuse or revoke the published URL - so the write goes to a
-    sibling temp file and is swapped in with os.replace.
+    sibling temp file under a unique name and is renamed over the record
+    (atomic_write_file), so a link at either name is never written through.
+    The record takes new_file_mode's mode: 0600 on the desktop, and the
+    umask's elsewhere, as before.
     """
-    tmp = published_json.with_name(f"{published_json.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(json.dumps(published_map, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, published_json)
+        atomic_write_file(
+            published_json,
+            content=(json.dumps(published_map, indent=2) + "\n").encode("utf-8"),
+            create_mode=new_file_mode(),
+        )
     except Exception:
         logger.warning("Could not write %s", published_json, exc_info=True)
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def _keep_timed_out_report(
@@ -889,6 +955,10 @@ def desktop_publish_credential() -> tuple[str, str]:
     if not api_key:
         raise ValueError("Configure your provider API key in Settings before publishing")
     return api_key, publish_url
+
+
+class DocBeingSaved(PublisherUnavailable):
+    """A doc's writers kept its lock too long to render the page this would send."""
 
 
 class PublishContext(NamedTuple):
@@ -1032,13 +1102,13 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
 
 def list_publishable(*, scope: TenantScope | None) -> dict:
     settings = get_user_settings()
-    state = _load_state(scope=scope)
+    history = _history_for_read(scope=scope)
     publish_url, api_key = _resolve_publish_endpoint(settings)
     return {
         "artifacts": html_artifacts(scope=scope),
         "publishReady": bool(api_key),
         "publishUrl": publish_url,
-        "history": state.get("publish_history", [])[:40],
+        "history": history[:40],
     }
 
 
@@ -1671,6 +1741,39 @@ def _access_mode_refusal(
     return None
 
 
+def _audience_refusal(
+    canonical_key: str | None, entry: Any, *, scope: TenantScope
+) -> Literal["rule_of_another_page"] | None:
+    """Why a restricted re-publish that isn't a person's save must not go
+    ahead (AccessModeChanged), or None. ``entry`` says the page was last
+    published under another key than the artifact's, and the rule under the
+    artifact's key differs from the page's own: it belongs to the page the
+    artifact published before, whose audience the owner never gave this one.
+    A failed read raises."""
+    if not canonical_key or not isinstance(entry, dict):
+        return None
+    if canonical_key in (entry.get("artifact_key"), entry.get("lambda_artifact_key")):
+        return None
+    held = _held_rule([canonical_key], scope)
+    if held is None or held == _stored_rule([_report_rule_key(entry, owner_user_id=scope.user_id)], scope):
+        return None
+    return "rule_of_another_page"
+
+
+def _choice_key_to_narrow(canonical_key: str | None, entry: Any, scope: TenantScope) -> str:
+    """The key an owner's save narrows their recorded choice under before it
+    uploads: the one the save records under (_rule_key), else, while nothing
+    is recorded there, the report's id from before stable ids
+    (_report_rule_key), where a page published without the artifact's
+    identity keeps its choice until this save moves it."""
+    from cowork.services.artifact_owner_choice import read_owner_choice
+
+    key = _rule_key(canonical_key, entry)
+    if read_owner_choice(keys=[key], scope=scope) is not None:
+        return key
+    return _report_rule_key(entry, owner_user_id=scope.user_id) or key
+
+
 def _held_rule(keys: list[str], scope: TenantScope) -> ArtifactRule | None:
     """The first rule MindsHub holds under ``keys``, in order, or
     None when it holds none. A failed read raises, a 409 for a key
@@ -1684,21 +1787,31 @@ def _held_rule(keys: list[str], scope: TenantScope) -> ArtifactRule | None:
 
 
 def _authorization_key(
-    published_dir: Path, artifacts_base: Path, project_id: str | None, scope: TenantScope | None
+    published_dir: Path, published_key: str, artifacts_base: Path, project_id: str | None,
+    scope: TenantScope | None,
 ) -> str | None:
     """One identity spans private drafts, published versions, and comments:
-    the artifact's, from its metadata. A legacy loose file has no metadata
-    and keeps the service-generated key (None)."""
-    if not (published_dir / "metadata.json").is_file():
-        return None
+    the artifact's, from the metadata in its root folder. The page the
+    artifact publishes can sit in a subfolder of it. Any other file in a
+    subfolder has no identity, like a legacy loose file, and keeps the
+    service-generated key (None): under the artifact's key, sharing that file
+    would replace who the artifact's own page is shared with."""
     from cowork.services.artifact_identity import artifact_key, ensure_full_id
+    from cowork.services.artifact_rename import artifact_root, is_artifacts_page
 
-    artifact_id, _metadata = ensure_full_id(published_dir)
+    # The page's own folder is used unresolved, so ensure_full_id still
+    # refuses a linked one.
+    root = published_dir
+    if not (published_dir / "metadata.json").is_file():
+        root = artifact_root(published_dir, artifacts_base)
+        if root is None or not is_artifacts_page(root, published_dir, published_key, artifacts_base):
+            return None
+    artifact_id, _metadata = ensure_full_id(root)
     if scope is not None and scope.org_mode:
         from cowork.services.artifact_authorization_identity import publish_authorization_key
 
         return publish_authorization_key(
-            artifact_id, artifacts_base, published_dir.name, project_id, scope
+            artifact_id, artifacts_base, root.name, project_id, scope
         )
     return artifact_key(artifact_id)
 
@@ -1741,7 +1854,7 @@ def stored_rule_keys(
         artifact, container_dirs=[artifacts_base]
     )
     previous = _load_published_map(published_dir).get(published_key)
-    canonical_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+    canonical_key = _authorization_key(published_dir, published_key, artifacts_base, project_id, scope)
     return _audience_rule_keys(canonical_key, previous, owner_user_id=scope.user_id)
 
 
@@ -1780,7 +1893,7 @@ def held_rule_keys_over_entry(
     entry = _load_published_map(published_dir).get(published_key)
     if not isinstance(entry, dict) or not entry.get("published", True):
         return []
-    canonical_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+    canonical_key = _authorization_key(published_dir, published_key, artifacts_base, project_id, scope)
     return _held_rule_keys(canonical_key, entry, owner_user_id=scope.user_id)
 
 
@@ -1836,7 +1949,7 @@ def _last_published_at(target: _ApprovalTarget) -> float | None:
     if not isinstance(report_id, str) or not report_id:
         return None
     artifact = str(target.publish_target)
-    for item in _load_state(scope=target.scope).get("publish_history", []):
+    for item in _history_for_read(scope=target.scope):
         if isinstance(item, dict) and item.get("artifact") == artifact and item.get("reportId") == report_id:
             if item.get(_APPROVAL_CHECKED):
                 return None
@@ -1933,7 +2046,7 @@ def pending_datasources(raw_path: str, *, scope: TenantScope | None) -> list[dic
     )
     if not is_fullstack:
         return []
-    artifact_key = _authorization_key(published_dir, found.artifacts_base, None, scope)
+    artifact_key = _authorization_key(published_dir, published_key, found.artifacts_base, None, scope)
     if not artifact_key:
         return []
     target = _ApprovalTarget(
@@ -2152,9 +2265,25 @@ def publish_artifact(
         raise ValueError(
             "Only web pages, Markdown, PDF, Word, Excel, PowerPoint, CSV and text artifact content can be published"
         )
+    if published_key == DOC_HTML and is_doc_folder(published_dir):
+        # A doc's page follows its edits a moment later (cowork.docs.writer): send the latest.
+        try:
+            refresh_page(published_dir)
+        except DocError as exc:
+            if exc.code == "busy" and not owner_save:
+                raise DocBeingSaved("This doc is being saved; try again in a moment.") from exc
+            # A doc that no longer loads is shared as its last page, and so is a busy one
+            # its owner saves the access of: that must not wait, it may be closing the link.
+            logger.warning("could not refresh a doc's page before publishing it (%s)", exc.code,
+                           extra={"artifact_slug": published_dir.name})
+    from cowork.services.artifact_rename import artifact_root
+
+    # The page can sit in a subfolder; its metadata, its revisions and the
+    # card's mtime are the whole artifact's. A loose file has no artifact.
+    artifact_dir = artifact_root(publish_target, artifacts_base) or published_dir
     # Every publish path ends here, so this is the one place a widget is kept
     # from going live or being shared; the routes also refuse it up front.
-    if is_widget_folder(published_dir):
+    if _in_widget_folder(published_dir, artifacts_base):
         raise WidgetPublishRefused()
     # anton bundles files from this folder by path. A file there with a second
     # name, such as a hard link a cell made to the project's `.anton/.env`,
@@ -2175,7 +2304,7 @@ def publish_artifact(
         if resolved is not None and resolved.mode == AccessMode.WEBSITE:
             _refuse_a_website(
                 scope=scope, owner_save=owner_save, is_fullstack=is_fullstack,
-                project_id=project_id, artifact_slug=published_dir.name,
+                project_id=project_id, artifact_slug=artifact_dir.name,
             )
 
     refuse_website(access)
@@ -2205,7 +2334,7 @@ def publish_artifact(
     # is built so it names what goes live (ENG-4595). Never raises.
     from cowork.services.artifact_revisions import published_head_revision_id
 
-    published_revision_id = published_head_revision_id(published_dir)
+    published_revision_id = published_head_revision_id(artifact_dir)
 
     with publication_owner(
         publish_target, published_dir=published_dir, publish_url=publish_url, scope=scope,
@@ -2249,11 +2378,11 @@ def publish_artifact(
                     extra={
                         "event": "artifact_website_refused",
                         "reason": WEBSITE_REQUIRES_OWNER_CODE,
-                        **log_context(project_id=project_id, artifact_slug=published_dir.name),
+                        **log_context(project_id=project_id, artifact_slug=artifact_dir.name),
                     },
                 )
                 raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE, remembered=True)
-        canonical_artifact_key = _authorization_key(published_dir, artifacts_base, project_id, scope)
+        canonical_artifact_key = _authorization_key(published_dir, published_key, artifacts_base, project_id, scope)
         from cowork.services.artifact_rename import anton_titles, artifact_name, link_title
 
         # The artifact's name, sent once and compared after the upload: a
@@ -2279,22 +2408,22 @@ def publish_artifact(
             )
         org_scope = scope if scope is not None and scope.org_mode else None
         restricted = access is not None and access.restricted
-        refusal = (
-            _access_mode_refusal(
-                canonical_artifact_key, previous, reuses_report=report_id is not None, scope=org_scope
+        refusal = None
+        if org_scope is not None and not owner_save:
+            refusal = (
+                _audience_refusal(canonical_artifact_key, previous, scope=org_scope)
+                if restricted
+                else _access_mode_refusal(
+                    canonical_artifact_key, previous, reuses_report=report_id is not None, scope=org_scope
+                )
             )
-            if org_scope is not None and not owner_save and not restricted
-            else None
-        )
         if refusal is not None:
             logger.warning(
-                "Refused a re-publish whose .published.json entry isn't restricted: "
-                "MindsHub still holds a restricted rule for the artifact, "
-                "or the entry names no key to read one under",
+                "Refused a re-publish that could open the page to people its owner didn't choose",
                 extra={
                     "event": "artifact_access_mode_changed",
                     "reason": refusal,
-                    **log_context(project_id=project_id, artifact_slug=published_dir.name),
+                    **log_context(project_id=project_id, artifact_slug=artifact_dir.name),
                 },
             )
             raise AccessModeChanged()
@@ -2333,7 +2462,10 @@ def publish_artifact(
         )
         if chosen is not None and not owner_save:
             widened = republish_widening(
-                keys=_prior_rule_keys(canonical_artifact_key, previous),
+                keys=[
+                    *_prior_rule_keys(canonical_artifact_key, previous),
+                    _report_rule_key(previous, owner_user_id=org_scope.user_id),
+                ],
                 mode=chosen.access_mode,
                 scope=org_scope,
             )
@@ -2343,7 +2475,7 @@ def publish_artifact(
                     extra={
                         "event": "artifact_access_mode_changed",
                         "reason": widened.value,
-                        **log_context(project_id=project_id, artifact_slug=published_dir.name),
+                        **log_context(project_id=project_id, artifact_slug=artifact_dir.name),
                     },
                 )
                 raise AccessModeChanged()
@@ -2365,7 +2497,9 @@ def publish_artifact(
             # record as it was.
             narrowing = (
                 narrow_before_save(
-                    key=_rule_key(canonical_artifact_key, previous), chosen=chosen, scope=org_scope
+                    key=_choice_key_to_narrow(canonical_artifact_key, previous, org_scope),
+                    chosen=chosen,
+                    scope=org_scope,
                 )
                 if chosen is not None and owner_save
                 else None
@@ -2410,14 +2544,14 @@ def publish_artifact(
             # report_id for another account.
             _restore_after_refused_save(
                 narrowing=narrowing, exc=exc, publish_url=publish_url, scope=org_scope,
-                project_id=project_id, artifact_slug=published_dir.name,
+                project_id=project_id, artifact_slug=artifact_dir.name,
             )
             raise PublishOwnedByOtherUser() from exc
         except Exception as exc:
             # Before classify_upload_error, which raises the typed refusal.
             _restore_after_refused_save(
                 narrowing=narrowing, exc=exc, publish_url=publish_url, scope=org_scope,
-                project_id=project_id, artifact_slug=published_dir.name,
+                project_id=project_id, artifact_slug=artifact_dir.name,
             )
             if isinstance(exc, PublishJobTimeout) and exc.report_id and report_id is None:
                 _keep_timed_out_report(
@@ -2516,7 +2650,7 @@ def publish_artifact(
                 # Snapshot of the artifact's content mtime at publish time — the
                 # cheap gate for the `modified` badge (see card_for_folder). Uses
                 # the SAME basis as the card's `mtime` so the comparison is exact.
-                "published_mtime": _content_mtime(published_dir),
+                "published_mtime": _content_mtime(artifact_dir),
                 # The revision this publish put live, so the viewer can show
                 # what a later draft changed against it (ENG-4595). None for a
                 # folder with no editable source.
@@ -2551,6 +2685,7 @@ def publish_artifact(
             if chosen is not None and owner_save:
                 record_owner_choice(
                     key=_rule_key(canonical_artifact_key, entry),
+                    replaces=_report_rule_key(entry, owner_user_id=org_scope.user_id),
                     choice=chosen,
                     scope=org_scope,
                     # "Only me": other members of its project don't see it
@@ -2602,9 +2737,7 @@ def publish_artifact(
             # Only a request MindsHub took: the access route pushes the same people.
             if notified and notices is not None:
                 notices.append(notice)
-            state = _load_state(scope=scope)
-            state["publish_history"] = [history_item, *state.get("publish_history", [])][:100]
-            _save_state(state, scope=scope)
+            _record_publish(history_item, scope=scope)
 
         if scope is not None and scope.org_mode:
             # Org comment routing never reads the record, so only the echo can
@@ -2635,10 +2768,8 @@ def _is_bundle_refusal(exc: BaseException) -> bool:
     """anton's refusal of a page whose bundle breaks a limit or rule
     (``PublishBundleError``): its text is written for the person and names
     no local path, so it is shown as is."""
-    try:
-        from anton.publisher import PublishBundleError
-    except ImportError:
-        return False
+    from anton.publisher import PublishBundleError
+
     return isinstance(exc, PublishBundleError)
 
 
@@ -2697,8 +2828,11 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
     return hashlib.md5(zipped).hexdigest()
 
 
-def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: str, api_key: str) -> bool:
-    """Check the publisher. Return True if its current account lists this exact link."""
+def _verify_desktop_publication(
+    entry: dict, *, identifier: str, publish_url: str, api_key: str, known_down: bool = False
+) -> bool:
+    """Check the publisher. Return True if its current account lists this exact link,
+    or, for a ``known_down`` page, if it answers with its list at all."""
     if publish_url != desktop_publish_url():
         raise ValueError("The publisher does not match the desktop launch.")
     recorded_origin = entry.get("publisher_origin")
@@ -2716,16 +2850,20 @@ def _verify_desktop_publication(entry: dict, *, identifier: str, publish_url: st
             raise RuntimeError("Could not verify this share with the current publisher.") from exc
         except (OSError, ValueError) as exc:
             raise RuntimeError("Could not verify this share with the current publisher.") from exc
-        if isinstance(pages, list) and any(
+        if isinstance(pages, list) and (known_down or any(
             isinstance(page, dict) and page.get("report_id") == identifier and page.get("view_url") == entry["url"]
             for page in pages
-        ):
+        )):
             return True
     raise ValueError("Could not confirm this share belongs to the current publisher. Its link may still be live.")
 
 
-def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_url: str) -> None:
-    """Take down a recorded page before Stop sharing or deleting its local files."""
+def unpublish_identifier(
+    identifier: str, entry: dict, *, api_key: str, publish_url: str, known_down: bool = False
+) -> None:
+    """Take down a recorded page before Stop sharing or deleting its local files.
+    ``known_down``: another record says this page was taken down already, so a
+    publisher that no longer has it is no error."""
     if not publish_url:
         raise PublishUrlMissing()
     if not api_key:
@@ -2736,7 +2874,7 @@ def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_
         if entry.get("published") is False:
             return
         account_listed_page = _verify_desktop_publication(
-            entry, identifier=identifier, publish_url=publish_url, api_key=api_key,
+            entry, identifier=identifier, publish_url=publish_url, api_key=api_key, known_down=known_down,
         )
     try:
         from anton.publisher import unpublish
@@ -2753,7 +2891,7 @@ def unpublish_identifier(identifier: str, entry: dict, *, api_key: str, publish_
         if desktop:
             # A report 404 is scoped to the account. Without proof that this
             # account owned the link it may still be live under another owner.
-            if account_listed_page and (
+            if (account_listed_page or known_down) and (
                 isinstance(exc, urllib.error.HTTPError) and exc.geturl() == f"{publish_url}/{route}"
                 and failure is not None and failure.status == 404
                 and (failure.code in {"report_not_found", "artifact_not_found"}

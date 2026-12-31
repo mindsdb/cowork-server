@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from anton.utils.datasources import ensure_unique_user_label
 
 from cowork.code_sandbox import PlantedLinkError, refuse_planted_links
+from cowork.common.private_project import check_the_users_folder
 from cowork.common.settings.app_settings import ConnectorSettings, get_app_settings
 from cowork.creators import Changer, changer_for, turn_changer_for
 from cowork.managed import (
@@ -72,10 +73,9 @@ def own_vault_root(scope: "TenantScope | None" = None) -> Path:
     # Org mode keys a member's vault per (org, user), as it does memory, so a
     # member never reads, replaces or edits another member's saved keys. The
     # top-level files of the org folder are older org-wide records with no
-    # creator; members no longer see them. An org scope with no user (a
-    # channel turn registering secrets to scrub) still reads that folder:
-    # raising there would leave those older records unscrubbed in channel
-    # history. Desktop passes no scope and gets vault_dir unchanged; on an org
+    # creator; members no longer see them. An org scope with no user
+    # still reads that folder: raising there would leave those older records
+    # unscrubbed. Desktop passes no scope and gets vault_dir unchanged; on an org
     # deployment a missing scope RAISES rather than falling back, because the
     # fallback path is the shared namespace root and saved credentials must
     # never land there.
@@ -109,9 +109,19 @@ def own_vault_for_scope(scope: "TenantScope | None" = None) -> LocalDataVault:
     left in it by agent code before the sandbox fails the read or save here
     (refuse_planted_links) instead of the server following it. Someone else
     reading what they share goes on without it (_shared_sources).
+
+    On the desktop (protect_desktop_project_dirs) the vault is a folder in
+    the Cowork home from before the upgrade, which an older build left open
+    to other accounts where the umask allowed it. A record another account
+    put there would be listed as the user's connection, in the turn's prompt
+    and its code's environment. So the vault is used only while every entry
+    in it is the user's (check_the_users_folder), and otherwise raises
+    PrivateFolderRefused naming the entry.
     """
     root = own_vault_root(scope)
     refuse_planted_links(root)
+    if get_app_settings().protect_desktop_project_dirs:
+        check_the_users_folder(root)
     return data_vault_at(root)
 
 

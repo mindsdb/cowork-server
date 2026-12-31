@@ -13,7 +13,7 @@ import signal
 import stat
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -60,7 +60,13 @@ from cowork.common.loop_watchdog import LoopWatchdog
 from cowork.draft_host.listener import start_draft_listener, stop_draft_listener
 from cowork.preview_host.listener import start_preview_listener, stop_preview_listener
 from cowork.handlers.turn_errors import SERVER_BUSY_CODE, server_busy_message
-from cowork.harnesses.anton_harness.settings import AntonHarnessSettings, check_write_approval_startup
+from cowork.harnesses.anton_harness.settings import (
+    AntonHarnessSettings,
+    check_write_approval_startup,
+    keep_anton_datasources_to_the_users_file,
+    keep_anton_settings_to_the_users_files,
+    make_anton_home_private,
+)
 from cowork.harnesses.memory.policy import memory_start_warning
 from cowork.host_middleware import RebindingHostMiddleware
 from cowork.managed import (
@@ -82,6 +88,7 @@ from cowork.streaming.turn_claim import TurnClaimUnavailable
 from cowork.common.request_logging import RequestLoggingApp
 from cowork.common.logger import find_database_error, relayed_error, setup_logging
 from cowork.common.paths import O_NONBLOCK, dir_open, dir_scandir, dir_stat, pinned_dir
+from cowork.common.private_project import PrivateFolderRefused
 from cowork.common.launch_environment import launch_value
 from cowork.common.paths import cowork_home
 from cowork.common.settings.app_settings import (
@@ -178,25 +185,6 @@ class _StartupClock:
                 "duration_ms": round((time.time() - _PROCESS_STARTED_AT) * 1000),
                 "steps": ", ".join(self._steps),
             },
-        )
-
-
-async def _start_channels(app: FastAPI) -> None:
-    """Build live adapters from stored credentials and start ingress.
-
-    Local mode only: adapters/ingress are boot-time and singleton, built from
-    the one deployment-global installation. Org mode resolves adapters
-    per-request instead (LiveAdapterRegistry.resolve_org_bridge), since
-    credentials are per-org and there is no single set to preload at boot."""
-    if get_app_settings().tenancy_mode == "org":
-        return
-    await app.state.channel_adapters.refresh_all()
-    from cowork.channels.ingress import sync_channel_ingress
-    from cowork.channels.registry import get_registry
-
-    for plugin in get_registry().all():
-        await sync_channel_ingress(
-            app.state.channel_ingress, app.state.channel_adapters, plugin.channel_type
         )
 
 
@@ -805,15 +793,15 @@ async def lifespan(app: FastAPI):
     # is closed before the first turn. Bounded and fail-open; see the helper.
     if await _warm_model_map_on_boot():
         logger.info("warmed MindsHub model-availability map on boot")
-    clock.begin("scheduler_and_channels")
+    clock.begin("scheduler")
     start_scheduler()
-    await _start_channels(app)
     # Shared docs catch up on what was still waiting when the app quit (see
     # cowork.docs.sync; on a background thread, so boot never waits).
     from cowork.docs import sync as shared_docs
 
     shared_docs.start()
     from cowork.docs.relay import start_doc_relay, stop_doc_relay
+    from cowork.docs.writer import stop as stop_doc_writers
     from cowork.docs.publish_queue import (
         pause_doc_publish_worker,
         start_doc_publish_worker,
@@ -823,16 +811,10 @@ async def lifespan(app: FastAPI):
     clock.begin("draft_listener")
     app.state.doc_relay = None
     app.state.doc_publish_worker = None
-    app.state.channel_ingress_reconciler = None
     app.state.artifact_owner_backfill = None
     app.state.artifact_location_backfill = None
     app.state.artifact_location_backfill_stop = threading.Event()
     if get_app_settings().tenancy_mode == "org":
-        from cowork.channels.ingress import start_reconciler
-
-        app.state.channel_ingress_reconciler = start_reconciler(
-            app.state.channel_ingress, app.state.channel_adapters
-        )
         # Background so the port binds without waiting for an EFS walk.
         app.state.artifact_owner_backfill = asyncio.create_task(
             _run_artifact_owner_backfill()
@@ -884,7 +866,6 @@ async def lifespan(app: FastAPI):
         # while the steps below close them.
         await stop_draft_listener(draft_listener)
         await stop_preview_listener(preview_listener)
-        from cowork.channels.webhooks import drain_background_tasks
         from cowork.services.push.dispatch import drain_background_tasks as drain_push_notifications
         from cowork.common.chat_session import drain_scratchpad_closes
         from cowork.common.http_client import close_proxy_client
@@ -907,7 +888,6 @@ async def lifespan(app: FastAPI):
             _log_cancelled_turns(await registry.shutdown())
         await revoking_turn_keys
 
-        await _cancel_and_wait(getattr(app.state, "channel_ingress_reconciler", None))
         await _cancel_and_wait(getattr(app.state, "artifact_owner_backfill", None))
         await _stop_location_backfill(
             task=getattr(app.state, "artifact_location_backfill", None),
@@ -915,31 +895,49 @@ async def lifespan(app: FastAPI):
         )
         await _cancel_and_wait(getattr(app.state, "router_startup_probe", None))
 
-        await app.state.channel_ingress.stop_all()
-        await drain_background_tasks()
         await cancel_compactions()
         await cancel_model_list_refreshes()
         # After the turn drains above, whose endings may each have started a
         # push, and the scheduled runs, which push when they finish.
         await drain_push_notifications()
-        shared_docs.stop()
-        await stop_doc_relay(getattr(app.state, "doc_relay", None))
+
+        def docs_stop_failed(operation: str, exc: Exception) -> None:
+            logger.warning("docs_stop", exc_info=exc, extra={
+                "event": "docs_stop", "outcome": "stop_failed", "operation": operation,
+                "error_type": type(exc).__name__})
+
+        async def step(operation: str, stopping: Awaitable[None]) -> None:
+            try:
+                await stopping
+            except Exception as exc:  # noqa: BLE001 - one failed step must not skip the others
+                docs_stop_failed(operation, exc)
+
+        async def stop_docs() -> None:
+            # The writers first: an ended turn's last edits may still be queued, and
+            # their events and republishes go to the relay and the publish worker.
+            await step("writers", stop_doc_writers())
+            try:
+                shared_docs.stop()
+            except Exception as exc:  # noqa: BLE001 - as above
+                docs_stop_failed("publish_worker", exc)
+            await asyncio.gather(
+                step("relay", stop_doc_relay(getattr(app.state, "doc_relay", None))),
+                step("publish_worker", stop_doc_publish_worker(getattr(app.state, "doc_publish_worker", None))),
+                return_exceptions=True,
+            )
+
         # After both turn drains above: each turn they unwound has queued the
         # close of its scratchpad processes, and its last doc writes their
-        # pages. The worker's stop runs inside the closes' wait: the pod's
+        # pages. The docs' stop runs inside the closes' wait: the pod's
         # grace period has no room for a wait of its own.
-        closes, worker_stop = await asyncio.gather(
+        closes, _ = await asyncio.gather(
             drain_scratchpad_closes(),
-            stop_doc_publish_worker(getattr(app.state, "doc_publish_worker", None)),
+            stop_docs(),
             return_exceptions=True,
         )
-        if isinstance(worker_stop, BaseException):
-            logger.warning("doc_publish", exc_info=worker_stop, extra={
-                "event": "doc_publish", "outcome": "stop_failed", "error_type": type(worker_stop).__name__})
         if isinstance(closes, BaseException):
             # As before the gather: a failed wait for the closes ends the teardown.
             raise closes
-        await app.state.channel_adapters.shutdown()
         teams_bot = getattr(app.state, "teams_bot", None)
         if teams_bot is not None:
             await teams_bot.aclose()
@@ -1097,6 +1095,15 @@ def create_app() -> FastAPI:
     """
 
     settings = get_app_settings()
+    # On the desktop, anton keeps ~/.anton private and checks it, from before
+    # anything builds an AntonSettings (make_anton_home_private). Its own
+    # settings then read only the user's .env files
+    # (keep_anton_settings_to_the_users_files), and its data sources only the
+    # user's own definitions (keep_anton_datasources_to_the_users_file).
+    if settings.protect_desktop_project_dirs:
+        make_anton_home_private()
+        keep_anton_settings_to_the_users_files()
+        keep_anton_datasources_to_the_users_file()
     # PDF export settings come from the process environment alone. An engine
     # other than "render", or "render" without an http(s) URL, stops the start.
     get_export_pdf_settings()
@@ -1225,6 +1232,14 @@ def create_app() -> FastAPI:
         )
         return JSONResponse({"detail": str(exc)}, status_code=409)
 
+    # A desktop project's .anton, or an entry in it, that a write refused
+    # (private_project_folder). Its message names the folder or entry
+    # relative to the project and what to do about it.
+    @app.exception_handler(PrivateFolderRefused)
+    async def _private_folder_refused(request, exc: PrivateFolderRefused):
+        """Answer 409 with the refusal's message."""
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
     # A save whose sealed record would be larger than the vault reads back
     # (SealedDataVault.save). Its message names the connection and the sizes.
     @app.exception_handler(RecordTooLargeError)
@@ -1251,10 +1266,11 @@ def create_app() -> FastAPI:
     # flows back through CORS and carries Access-Control-Allow-Origin, so the
     # browser sees the 401 rather than an opaque CORS failure.
     #
-    # External channel webhooks carry their own signature, not the bearer
-    # token; _install_channels fills this set with their paths so the auth
-    # layer lets them through.
+    # Routes that check their own caller rather than the bearer token or the
+    # identity headers; both auth layers let these paths through. The Teams
+    # connector adds its routes to this same set through app.state.
     channel_webhook_paths: set[str] = set()
+    app.state.channel_webhook_paths = channel_webhook_paths
 
     # Trusted identity headers name a person in local tenancy. Only a request
     # that already passed the bearer token may name one, and each person's
@@ -1533,8 +1549,12 @@ def create_app() -> FastAPI:
     app.include_router(v1_router)
     # Beside api_router: its bind_project_viewer takes a Request, which a WebSocket route cannot give.
     app.include_router(realtime_ws_router)
+    from cowork.api.v1.endpoints.voice import relay_ws_router
 
-    _install_channels(app, channel_webhook_paths)
+    app.include_router(relay_ws_router)
+    from cowork.docs import live as live_docs
+
+    live_docs.install()
 
     # The Teams connector's internal routes, called only by the recording proxy and signed by it, so
     # they join the paths the bearer and identity layers skip.
@@ -1606,56 +1626,6 @@ def _warn_if_the_front_door_outranks_the_identity_layer(app: FastAPI) -> None:
         settings.identity_enforce,
         still_enforcing,
     )
-
-
-def _install_channels(app: FastAPI, webhook_paths: set[str]) -> None:
-    """Discover channel plugins, mount their webhook routes, and build the
-    Anton-only channel runtime + live-adapter registry.
-
-    The registry/runtime are stashed on ``app.state`` so the lifespan can build
-    adapters from stored credentials at startup and tear them down on shutdown.
-    Webhook routes resolve the live adapter synchronously through the registry's
-    cache, which the lifespan populates — so routes are mounted here but only
-    serve once a channel is configured (otherwise the route ACK-ignores: 204).
-
-    Every mounted webhook path is recorded in ``webhook_paths`` so the bearer
-    auth layer exempts it — these endpoints are called by external platforms
-    that authenticate with their own signature, not the Cowork token.
-
-    Mounted in both local and org mode: org mode resolves the org per-request
-    from the payload (LiveAdapterRegistry.resolve_org_bridge) rather than
-    from one boot-time adapter, so there's no global set of credentials to
-    preload here the way local mode's lifespan startup does (_start_channels).
-    """
-    from cowork.channels.ingress import IngressManager
-    from cowork.channels.registry import get_registry, load_first_party_plugins
-    from cowork.channels.runtime import AntonChannelRuntime, LiveAdapterRegistry
-    from cowork.channels.webhooks import build_channel_webhook_router
-
-    load_first_party_plugins()
-    adapters = LiveAdapterRegistry()
-    runtime = AntonChannelRuntime(adapters)
-
-    for plugin in get_registry().all():
-        if not plugin.webhooks:
-            continue
-        app.include_router(
-            build_channel_webhook_router(
-                plugin, resolver=adapters.get, sink=runtime.handle,
-                org_resolver=adapters.resolve_org_bridge,
-            ),
-            prefix="/api/v1/channels",
-        )
-        # Mirrors the route path built in webhooks._add_webhook_route:
-        # f"/{channel_type}{webhook.path}" under the /api/v1/channels prefix.
-        webhook_paths.update(
-            f"/api/v1/channels/{plugin.channel_type}{webhook.path}"
-            for webhook in plugin.webhooks
-        )
-    app.state.channel_adapters = adapters
-    app.state.channel_runtime = runtime
-    app.state.channel_ingress = IngressManager(sink=runtime.handle)
-    app.state.channel_webhook_paths = webhook_paths
 
 
 # Create the application instance

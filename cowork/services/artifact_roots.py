@@ -34,11 +34,13 @@ import stat
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
+from cowork.common.private_project import PrivateFolderRefused, check_before_reading
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import ScopedSession, TenantScope
+from cowork.services.artifact_files import ArtifactFileRefused, refuse_housekeeping
 from cowork.services.artifact_identity import may_not_read
 from cowork.services.artifacts import (
     ProjectArtifacts,
@@ -74,6 +76,70 @@ _ARTIFACTS_SUBPATH = (".anton", "artifacts")
 CONVERSATIONS_DIRNAME = "conversations"
 #: Top-level project folders that are Cowork's own, not the user's files.
 SERVER_PROJECT_FOLDERS = frozenset({CONVERSATIONS_DIRNAME, "skills"})
+#: Org mode only. The folder in a conversation's workspace,
+#: `conversations/<conversation_id>/project-files/`, where the server copies the
+#: project's ordinary files before each cloud turn (`stage_project_files` in
+#: cowork.services.project_file_copy), since the pod mounts its conversation folder and not
+#: the project. The hyphen keeps it from being imported as a package from the
+#: workspace root.
+PROJECT_FILES_DIRNAME = "project-files"
+#: Org mode only. The hidden folder beside it,
+#: `conversations/<conversation_id>/.project-files-removed/`, that holds what a
+#: copy removes until a turn has time to delete it (`_CopyFolders.remove` in
+#: cowork.services.project_file_copy). The agent reads only the project-files folder, so it
+#: never lists this one, and the project's listing skips both.
+REMOVED_DIRNAME = ".project-files-removed"
+
+
+class ArtifactLocation(NamedTuple):
+    """An artifacts root (its parts below the project root) and the name of an
+    artifact's folder, or a loose file, directly in it."""
+
+    root: tuple[str, ...]
+    name: str
+
+
+def artifact_location(parts: tuple[str, ...]) -> ArtifactLocation | None:
+    """The artifacts root a project path sits in and the artifact's folder (or
+    loose file) name below it, for `.anton/artifacts/<name>/…` at the project
+    root or inside `conversations/<id>/`. None for any other path.
+
+    Compared case-sensitively, as the organization's file store is: a case
+    variant names a different folder there, so it must not stand in for the
+    artifact's own."""
+    prefix: tuple[str, ...] = ()
+    if len(parts) > 2 and parts[0] == CONVERSATIONS_DIRNAME:
+        try:
+            UUID(parts[1])
+        except ValueError:
+            return None
+        prefix = parts[:2]
+    rest = parts[len(prefix):]
+    if len(rest) < 3 or tuple(rest[:2]) != _ARTIFACTS_SUBPATH:
+        return None
+    return ArtifactLocation((*prefix, *rest[:2]), rest[2])
+
+
+def is_artifact_housekeeping(parts: tuple[str, ...]) -> bool:
+    """Whether a project path is an artifact's housekeeping, which the
+    artifact routes refuse: the publish record, which holds the link password
+    in plain text, the revision journal, metadata.json and the rest. So is
+    every dot entry directly in an artifacts root, which is never an
+    artifact: the locks, named by artifact, and the one publish record older
+    publishes kept there."""
+    location = artifact_location(parts)
+    if location is None:
+        return False
+    if location.name.startswith("."):
+        return True
+    below = parts[len(location.root) + 1:]
+    if not below:
+        return False
+    try:
+        refuse_housekeeping(parts=below)
+    except ArtifactFileRefused:
+        return True
+    return False
 
 
 def _artifacts_base(project_path: str) -> Path:
@@ -117,6 +183,9 @@ def _storage_components_are_safe(workspace: Path, *, may_be_absent: bool, strict
     use time too. With `strict`, a stat error other than FileNotFoundError,
     NotADirectoryError or one that says the server may not read the entry
     (may_not_read) raises instead of answering False.
+
+    On the desktop, the project's `.anton` must also pass its own checks
+    (_anton_may_be_read), since an older build left it open to other accounts.
     """
     for component in (workspace / _ARTIFACTS_SUBPATH[0], workspace.joinpath(*_ARTIFACTS_SUBPATH)):
         try:
@@ -131,6 +200,34 @@ def _storage_components_are_safe(workspace: Path, *, may_be_absent: bool, strict
             return False
         if not stat.S_ISDIR(mode):
             return False
+    return _anton_may_be_read(workspace, strict=strict)
+
+
+def _anton_may_be_read(workspace: Path, *, strict: bool = False) -> bool:
+    """Whether the server may read the artifacts in ``workspace``'s `.anton`.
+
+    On the desktop its `.anton` is checked first (check_before_reading): an
+    artifact another account put in an older `.anton` would otherwise be
+    listed, previewed, opened with the system's app, or started as a backend
+    with the user's connections before any turn checked the folder. A
+    `.anton` the checks refuse leaves the project's artifacts out, logged with
+    the refusal's case (PrivateFolderRefused.reason), such as another
+    account's entry, a link or a read-only disk; the project's next turn
+    names the entry. Elsewhere it is True. With `strict`, an error other
+    than a refusal raises as the stat errors above do.
+    """
+    try:
+        check_before_reading(workspace)
+    except PrivateFolderRefused as refused:
+        logger.warning(
+            "artifacts: Cowork won't use a project's .anton, so its artifacts are left out",
+            extra={"event": "artifact_folder_refused", "reason": refused.reason},
+        )
+        return False
+    except OSError as exc:
+        if strict and not may_not_read(exc=exc):
+            raise
+        return False
     return True
 
 
@@ -525,7 +622,7 @@ def project_roots(
 
     roots = [root(_artifacts_base(project.path))]
     if not _org_mode():
-        return roots
+        return roots if _anton_may_be_read(project_path, strict=strict) else []
     if owned is not None and not owned:
         # No workspace can pass the owner filter.
         return roots

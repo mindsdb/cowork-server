@@ -181,7 +181,7 @@ def test_a_pull_request_runs_the_chosen_files_and_the_nightly_runs_the_whole_sui
     assert 'if [ "$GITHUB_EVENT_NAME" = pull_request ]; then' in choose
     assert 'python -m scripts.macos_tests > "$report_dir/selection.txt"' in choose
     assert 'echo tests/ > "$report_dir/selection.txt"' in choose
-    assert 'pytest "${selection[@]}" --ignore=tests/integration -n 4' in _step("Run the unit tests on macOS")["run"]
+    assert 'pytest "${selection[@]}" --ignore=tests/integration -n 3' in _step("Run the unit tests on macOS")["run"]
 
 
 def test_the_check_requires_each_case_in_the_committed_list():

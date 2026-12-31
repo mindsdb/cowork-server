@@ -798,6 +798,40 @@ def test_a_same_size_source_edit_still_stops_handoff(tmp_path: Path) -> None:
     assert (source / "notes.txt").read_text(encoding="utf-8") == "v3\n"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize(("original", "changed"), [(0o644, 0o600), (0o600, 0o644)])
+def test_an_outside_mode_change_stops_handoff(tmp_path: Path, original: int, changed: int) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    note = source / "notes.txt"
+    note.write_text("original", encoding="utf-8")
+    note.chmod(original)
+    manager = WorkspaceManager(tmp_path / "coding")
+    workspace = manager._prepare_local_copy("stat-5", source).workspace_path
+    (workspace / "notes.txt").chmod(changed)
+    assert manager.local_copies.diff(workspace) == []
+    (workspace / "notes.txt").chmod(original)
+    (workspace / "notes.txt").write_text("task edit", encoding="utf-8")
+    note.chmod(changed)
+
+    with pytest.raises(LocalCopyError, match="changed outside the task: notes.txt"):
+        manager.local_copies.apply(source, workspace)
+    assert note.read_text(encoding="utf-8") == "original"
+    assert note.stat().st_mode & 0o777 == changed
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_a_source_made_executable_outside_the_task_still_stops_handoff(tmp_path: Path) -> None:
+    source, workspace, manager = prepared_copy(tmp_path, "stat-6")
+    (workspace / "notes.txt").write_text("v2\n", encoding="utf-8")
+    shift_mtime(workspace / "notes.txt")
+    (source / "notes.txt").chmod(0o755)
+
+    with pytest.raises(LocalCopyError, match="changed outside the task: notes.txt"):
+        manager.local_copies.apply(source, workspace)
+    assert (source / "notes.txt").read_text(encoding="utf-8") == "v1\n"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="sockets and FIFOs are POSIX")
 def test_a_local_copy_skips_entries_a_copy_cannot_reproduce(tmp_path: Path) -> None:
     source = tmp_path / "plain"
@@ -1254,3 +1288,38 @@ def test_project_branch_failure_preserves_every_checkout(tmp_path: Path, collisi
     assert git(second, "branch", "--list", "feature*") == ("feature" if collision else "feature/other")
     assert len(manager.create_branches([str(first), str(second)], "other")) == 2
     assert all(git(folder, "branch", "--show-current") == "other" for folder in (first, second))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_rollback_preserves_a_permission_change_after_apply(tmp_path: Path):
+    source, workspace, manager = prepared_copy(tmp_path, "rollback-mode")
+    (workspace / "notes.txt").write_text("task edit", encoding="utf-8")
+    paths = manager.local_copies.apply(source, workspace)
+    path = source / "notes.txt"
+    mode = (path.stat().st_mode & 0o777) ^ 0o040
+    path.chmod(mode)
+    with pytest.raises(LocalCopyError, match="permissions changed outside the task"):
+        manager.local_copies.rollback_checked(source, workspace, paths)
+    assert path.stat().st_mode & 0o777 == mode
+    assert path.read_text(encoding="utf-8") == "task edit"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize("task_mode", [0o644, 0o600])
+def test_a_permission_change_between_preflight_and_apply_survives_rollback(tmp_path: Path, task_mode: int):
+    source = tmp_path / "source"
+    source.mkdir()
+    note = source / "notes.txt"
+    note.write_text("original", encoding="utf-8")
+    note.chmod(0o644)
+    copies = WorkspaceManager(tmp_path / "coding").local_copies
+    task = copies.prepare("checked-mode", source).workspace
+    (task / note.name).write_text("task edit", encoding="utf-8")
+    (task / note.name).chmod(task_mode)
+    paths = copies.preflight(source, task)
+    note.chmod(0o600)
+    for operation in (copies.apply_checked, copies.rollback_checked):
+        with pytest.raises(LocalCopyError, match="permissions changed outside the task"):
+            operation(source, task, paths)
+        assert stat.S_IMODE(note.stat().st_mode) == 0o600
+        assert note.read_text(encoding="utf-8") == "original"

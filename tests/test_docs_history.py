@@ -13,7 +13,7 @@ from cowork.docs import history, store
 from cowork.docs.changes import describe
 from cowork.docs.model import DocError
 from cowork.docs.ops import apply_ops, build_new_doc
-from cowork.docs.service import apply, create_doc
+from cowork.docs.service import apply, create_doc, ops_change
 from cowork.docs.store import DOC_FILENAME, DOC_HTML, list_history, load_doc
 from cowork.services.projects import GENERAL_PROJECT_ID
 
@@ -448,12 +448,11 @@ def test_list_read_restore_and_undo_over_http(client, doc, later):
 
 
 def test_a_restore_is_announced_to_the_open_editors(client, doc, monkeypatch, later):
-    from cowork.api.v1.endpoints import docs
+    from cowork.docs import sync
 
     later()
     heard = []
-    monkeypatch.setattr(docs, "after_write", lambda folder, d, result, **kw: heard.append((d["rev"], kw["by"],
-                                                                                         kw["client_id"])))
+    monkeypatch.setattr(sync, "announce_doc", lambda folder, d, **kw: heard.append((d["rev"], kw["by"], kw["client_id"])))
     lead = doc["doc"]["tabs"][0]["blocks"][0]
     client.post(_url(doc, "/ops"), json={"ops": [{"op": "update", "id": lead["id"], "set": {"text": "Typed."}}]})
     client.post(_url(doc, "/history/1/restore"), json={"clientId": "tab-1"})
@@ -536,7 +535,7 @@ def test_a_restore_whose_replaced_version_cant_be_kept_writes_nothing(made, monk
     def unwritable(*_a, **_kw):
         raise OSError("read-only file system")
 
-    monkeypatch.setattr(store, "_record_write", unwritable)
+    monkeypatch.setattr(store, "_keep_version", unwritable)
     with pytest.raises(DocError) as refused:
         history.restore(made.folder, 1)
     assert refused.value.code == "busy"
@@ -555,3 +554,28 @@ def test_a_status_columns_new_choices_are_a_change():
     retoned, _ = apply_ops(new, [{"op": "update_column", "table": table["id"], "col": state["id"],
                                   "options": [{"name": "Open", "tone": "red"}]}])
     assert describe(new, retoned) == "Changed the choices in “State”"
+
+
+def test_a_version_names_who_wrote_it_and_whether_the_agent_did_too(made, monkeypatch):
+    now = [time.time()]
+    monkeypatch.setattr(store.time, "time", lambda: now[0])
+
+    def write(text, user, *, by="user", turn=None):
+        lead = load_doc(made.folder)["tabs"][0]["blocks"][0]
+        ops = [{"op": "update", "id": lead["id"], "set": {"text": text}}]
+        [out] = store.mutate_batch(made.folder, [store.Write(ops_change(ops, by=by, user_id=user), by, turn, user_id=user)])
+        assert not isinstance(out, Exception)
+
+    write("One.", "ann", by="agent", turn="r1")
+    write("Two.", "ann")
+    write("Three.", "bob")
+    write("Four.", "ann", by="agent", turn="r1")
+    listed = history.list_versions(made.folder, user_id="ann")["current"]
+    assert (listed["by"], listed["agent"]) == ("user", True)
+    assert listed["people"] == [{"id": "ann", "own": True}, {"id": "bob", "own": False}]
+    now[0] += 6 * 60
+    write("Five.", "bob")
+    listed = history.list_versions(made.folder, user_id="ann")
+    assert listed["versions"][0]["people"] == [{"id": "ann", "own": True}, {"id": "bob", "own": False}]
+    assert listed["versions"][0]["agent"] is True
+    assert listed["current"]["people"] == [{"id": "bob", "own": False}] and "agent" not in listed["current"]

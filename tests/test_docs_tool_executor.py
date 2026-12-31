@@ -2,6 +2,7 @@
 ToolDefs and a remote turn's host tools."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import threading
@@ -9,9 +10,10 @@ import threading
 import pytest
 
 from cowork.docs import tools as doc_tools
+from cowork.docs import writer
 from cowork.docs.model import DocError
 from cowork.docs.prompt import DOC_PROMPT, DOC_SKILL_LABEL, DOC_SKILL_MD, REMOTE_DOC_PROMPT, REMOTE_RETRY_RULE
-from cowork.docs.store import DOC_FILENAME, find_doc_folder
+from cowork.docs.store import DOC_FILENAME, doc_lock, find_doc_folder, load_doc
 from cowork.docs.tools import DOC_TOOL_NAMES, TOO_BIG_TEXT, DocToolContext, remote_doc_tool_specs, run_doc_tool
 from cowork.harnesses.anton_harness.doc_tools import build_doc_tools
 
@@ -175,11 +177,46 @@ async def test_a_stale_edit_is_refused_even_when_the_doc_cannot_be_read_again(ct
             raise DocError("not_found", "gone")
         return real_load(folder)
 
-    def stale(*_args, **_kwargs):
+    async def stale(*_args, **_kwargs):
         raise DocError("stale", "the doc changed", ids=[])
 
     monkeypatch.setattr(doc_tools, "load_doc", load)
-    monkeypatch.setattr(doc_tools, "apply", stale)
+    monkeypatch.setattr(doc_tools, "submit", stale)
     _steps, result = await _run(ctx, "edit_doc", doc="Board memo", ops=[
         {"op": "replace", "target": {"find": "Intro"}, "markdown": "New intro."}])
     assert not result.ok and result.text.startswith("Refused (stale): the doc changed")
+
+
+async def test_a_cancelled_edit_ends_at_once_and_is_still_written(ctx):
+    await _run(ctx, "create_doc", title="Plan", markdown="Lead.")
+    folder = find_doc_folder(ctx.artifacts_base, "Plan")
+    written: list[str] = []
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with doc_lock(folder):
+            held.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(5)
+        call = asyncio.create_task(_run(ctx, "edit_doc", on_written=lambda slug, tool: written.append(tool),
+                                        doc="Plan", ops=[{"op": "rename_doc", "title": "Plan B"}]))
+        queued = lambda: [w for w in writer._writers.get(asyncio.get_running_loop(), {}).values() if w._queue]  # noqa: E731
+        async with asyncio.timeout(2):
+            while not queued():
+                await asyncio.sleep(0.01)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, 1)
+        assert written == []
+    finally:
+        release.set()
+        holder.join()
+    async with asyncio.timeout(3):
+        while not written:
+            await asyncio.sleep(0.01)
+    assert written == ["edit_doc"] and load_doc(folder)["title"] == "Plan B"
+    await writer.stop(timeout=1)

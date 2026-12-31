@@ -21,7 +21,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 from redis.exceptions import RedisError
 
-from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, surface
+from cowork.build_info import KEY_ANTON_VERSION, account_ids, build_trace_metadata, supported_kwargs, surface
 from cowork.handlers.turn_errors import (
     BALANCE_USE_CODES,
     BUDGET_EXCEEDED_CODE,
@@ -89,7 +89,6 @@ from cowork.turnqueue.models import (
 )
 from cowork.streaming.cancellation import stop_controller_turn
 from cowork.streaming.liveness import WORKER_ALIVE_PHASE
-from cowork.streaming.turn_index import record_channel_turn
 from cowork.turnqueue.redis_client import (
     REDIS_BLOCK_MS,
     cancel_cause_key,
@@ -321,6 +320,18 @@ def turn_zdr_blocked(user_settings, org_id: str | None = None) -> frozenset[str]
     return blocked
 
 
+def _video_zdr_on(org_id: str | None) -> bool:
+    """Whether the org's last zero data retention answer, read recently in
+    this process, is on. Only then does a turn go without a video model (or
+    the audio models, ENG-6108): an
+    unknown answer still hands it over, since inference refuses a ZDR org's
+    clip itself, and the turn's settings already drop a ZDR-blocked model."""
+    from cowork.services.mindshub_teams import recent_org_zdr_state
+    from cowork.services.mindshub_zdr import LAST_ZDR_ANSWER_MAX_AGE_S
+
+    return bool(org_id) and recent_org_zdr_state(org_id, max_age_s=LAST_ZDR_ANSWER_MAX_AGE_S) is ZdrState.ON
+
+
 def turn_coding_model(
     user_settings, org_id: str | None = None, blocked: frozenset[str] | None = None,
 ) -> str | None:
@@ -395,7 +406,7 @@ def _build_llm_block(
 
 
 class TurnLlm(NamedTuple):
-    """A web or channel turn's llm block, with what the job needs to know about its key."""
+    """A turn's llm block, with what the job needs to know about its key."""
 
     block: dict
     #: The key's public prefix, which auth binds datasource and custom API
@@ -979,7 +990,7 @@ async def _mint_custom_api_block(*, scope: TenantScope, correlation_id: str, tur
     """The member's custom API connections for this turn, with grants bound to its turn key.
 
     None, logged, when the turn cannot carry them: outside org mode, the
-    setting off, no turn key prefix (a channel turn), no producer key, a
+    setting off, no turn key prefix, no producer key, a
     listing that failed or contradicts itself, or a grant call auth refused.
     The turn then runs without custom connections. Only a grant answer that
     contradicts this turn fails it.
@@ -1265,7 +1276,8 @@ _JOB_READBACK_COUNT = 5
 # Replies a turn streams to the client before it ends; each needs the
 # workspace authorized first. `TurnReply.kind` lists the kinds it accepts.
 _STREAMED_REPLY_KINDS = (
-    "turn_delta", "turn_step", "turn_memory", "turn_skill", "turn_connector", "turn_history", "turn_compaction",
+    "turn_delta", "turn_step", "turn_memory", "turn_memory_forget", "turn_skill", "turn_connector",
+    "turn_history", "turn_compaction",
 )
 
 
@@ -1385,15 +1397,16 @@ def step_stream_events(data: dict) -> list:
     if step == "compacted":
         return [StreamContextCompacted(message=data.get("message") or "")]
     if step == "browser":
-        # The agent opened the person's browser session. Its id only: any
-        # other field the line carries, a viewer link included, is dropped,
-        # so nothing that opens the browser is ever stored with the turn.
+        # The agent opened the person's browser session. Its id and the show
+        # flag only: any other field the line carries, a viewer link included,
+        # is dropped, so nothing that opens the browser is ever stored with the turn.
         from cowork.services.browser_contract import SESSION_ID
 
         session_id = data.get("session_id")
         if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
             return []
-        return [StreamBrowserSession(session_id=session_id)]
+        show = supported_kwargs(StreamBrowserSession, show=True) if data.get("show") is True else {}
+        return [StreamBrowserSession(session_id=session_id, **show)]
     if step == "round_end":
         # Only stop_reason and tool_calls truthiness drive the formatter's
         # round-break decision; a placeholder call carries the truthiness.
@@ -1437,6 +1450,13 @@ def step_stream_events(data: dict) -> list:
             values=tuple(v for v in data.get("values") or [] if isinstance(v, str)),
             text=str(data.get("text") or ""),
         ))]
+    if step == "web_sources":
+        # What one of the agent's searches found (ENG-6076); a line with no
+        # usable source is dropped.
+        from cowork.harnesses.anton_harness.web_sources import step_from_wire
+
+        found = step_from_wire(data)
+        return [found] if found is not None else []
     if step == "served_models":
         from cowork.harnesses.anton_harness.served_models import ServedModels, calls_from_wire
 
@@ -1448,7 +1468,7 @@ def step_stream_events(data: dict) -> list:
     # `addon` steps (ENG-4194) are relayed only after a check this sync
     # mapping can't make: that the addon is one this server accepted for the
     # turn (turnqueue.addons.relay_addon_step, which the web turn's relay
-    # calls). A channel turn takes no mid-task messages, so it renders none.
+    # calls).
     # `ask_user_answer_rejected` is the pod's verdict on one answer; only
     # /answer reads it (turnqueue/answers.py), nothing renders it.
     return []
@@ -1496,6 +1516,48 @@ def _offered_effort(model: str, effort: str | None, *, org_id: str | None,
         return effort
     logger.warning("dropping the selected reasoning effort: model %s does not offer it", model)
     return None
+
+
+#: Reasoning efforts from least to most, for picking a model's lowest.
+_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+#: The least effort a fast call takes when its model offers it. "none" turns
+#: reasoning off altogether on the families that offer it (GPT-5.x), and
+#: "minimal" there loses instruction-following a grounded answer relies on
+#: (citing only the numbered sources, delegating when they don't answer);
+#: "low" keeps that and still starts in about a second.
+_FAST_EFFORT_FLOOR = "low"
+
+
+def lowest_offered_effort(model: str, user_settings, *, org_id: str | None, user_id: str | None,
+                          current: str | None) -> str | None:
+    """The least reasoning effort ``model`` advertises on MindsHub, but not
+    below ``_FAST_EFFORT_FLOOR`` when it offers that or more, for a call
+    that must start fast (the grounded direct answer): None for a router
+    (``auto``) or a model that takes no effort, and ``current`` when the
+    listing doesn't know the model, as ``_offered_effort`` keeps a pick it
+    can't check. The listing is the org member's with ``org_id`` and
+    ``user_id``, else the desktop's (``router_model_ids`` reads the same)."""
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str
+    from cowork.services.providers import cached_minds_models
+
+    if model in router_model_ids(user_settings, org_id=org_id, user_id=user_id):
+        return None
+    if org_id and user_id:
+        listing = cached_org_model_catalog(org_id=org_id, user_id=user_id)
+    else:
+        key = inference_api_key_str(user_settings, Provider.MINDS_CLOUD)
+        listing = cached_minds_models(user_settings.minds_url, api_key=key) if key else None
+    offered = advertised_levels(model, listing)
+    if offered is None:
+        return current
+    if not offered:
+        return None
+    known = [level for level in offered if level in _EFFORT_ORDER]
+    if not known:
+        return offered[0]
+    floor = _EFFORT_ORDER.index(_FAST_EFFORT_FLOOR)
+    above = [level for level in known if _EFFORT_ORDER.index(level) >= floor]
+    return min(above or known, key=_EFFORT_ORDER.index)
 
 
 #: A scope that takes longer than this is logged: every web turn waits on it.
@@ -1615,6 +1677,7 @@ async def revoke_turn_key_quietly(correlation_id: str) -> None:
 async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
                                 user_id: str | None, input_text: str,
                                 model: str | None,
+                                memory_writable: bool,
                                 turn_id: int = 0,
                                 history: list | None = None,
                                 memory: dict | None = None,
@@ -1646,24 +1709,28 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     when the worker goes quiet past the idle timeout).
     `correlation_id`/`llm` reuse a turn key the routing gate already minted
     (mint_turn_llm), with its prefix and the lifetime auth minted it for.
-    `interactive` tells the pod it may ask `ask_user` questions (web UI turns;
-    channel turns never).
+    `interactive` tells the pod it may ask `ask_user` questions (web UI turns).
     `tool_messages` tells the pod the client renders a tool's message to the
-    user (the cowork UI does; channel turns never).
+    user (the cowork UI does).
+    `memory_writable` tells the pod whether this server applies the memory
+    saves and removals it sends (cowork.handlers.responses.turn_memory_writable);
+    with False its memory tools answer that memory is read-only. Required, so
+    every caller decides it: a wrong False makes the pod refuse a save this
+    server would apply, and a wrong True makes it report one that is dropped.
     `connector_drafts` asks for the pod's connector template tool. It reaches
     the job only with the deployment setting on, in org mode, for a turn with
     a user; the caller passes it only where a member sees and saves the card.
     `preview_checks` lets the pod's artifact editor ask the app's open
     preview whether an edit runs (ENG-4227, turnqueue/preview_checks.py).
     Only with `interactive`: the answer reaches the pod on the stdin an
-    interactive turn keeps open. Channel turns never.
+    interactive turn keeps open.
     `host_tools` are tools this server runs for the pod
     (turnqueue/host_tools.py), sent only with `interactive`: their answers
     reach the pod on the stdin an interactive turn keeps open, and only for
     a persistent workspace: the doc tools write into the project's folder from
     this server whatever the pod mounts, but without artifact.manage the
     caller may not change artifacts, and the turn end records nothing for a
-    workspace that is not persistent. Channel turns never send them.
+    workspace that is not persistent.
     `writable_artifacts` are the slugs of the project's artifacts the turn's
     user owns, newest first (artifact_writable). scratchpad-controller
     mounts them writable when it keeps the shared artifacts root read-only.
@@ -1705,8 +1772,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
             else "ephemeral"
         )
     except product_permissions.ProductPermissionUnavailable as exc:
-        # Raised to every caller, a channel turn and a scheduled run among
-        # them, so it is logged here, before any of them answers it.
+        # Raised to every caller, a scheduled run among them, so it is logged here, before any of them answers it.
         product_permissions.report_permission_unavailable(exc)
         raise
     r = get_redis()
@@ -1813,6 +1879,17 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     image_model = getattr(user_settings, "image_model_for_agent", None)
     if image_model and "image_model" not in llm_block:
         llm_block = {**llm_block, "image_model": image_model}
+    # The video model (ENG-6075), unless zero data retention
+    # is known on: video models are not covered by it (_video_zdr_on).
+    video_model = getattr(user_settings, "video_model_for_agent", None)
+    if video_model and "video_model" not in llm_block and not _video_zdr_on(org_id):
+        llm_block = {**llm_block, "video_model": video_model}
+    # The audio models and the remembered voice (ENG-6108), the same way.
+    audio_models = getattr(user_settings, "audio_models_for_agent", None)
+    if audio_models and "audio_models" not in llm_block and not _video_zdr_on(org_id):
+        llm_block = {**llm_block, "audio_models": dict(audio_models)}
+        if user_settings.voiceover_voice is not None:
+            llm_block["voiceover_voice"] = user_settings.voiceover_voice
 
     # anton fetches connector tokens with the connector key when the turn has
     # an MCP connection, else with the turn key llm_block already carries. The
@@ -1867,9 +1944,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     from cowork.db.units import run_on_unit_threads
 
     # The organization's Jev opt-out and per-task limits, read here so every
-    # remote turn carries them: web UI, scheduled and channel turns alike. Off
-    # the loop: a turn with no settings snapshot, such as a channel turn, reads
-    # them through a session of its own.
+    # remote turn carries them: web UI and scheduled turns alike. Off the
+    # loop: a turn with no settings snapshot reads them through a session of
+    # its own.
     turn_settings = await run_on_unit_threads(partial(get_user_settings, scope))
     jev_decisions = getattr(turn_settings, "jev_decisions_enabled", True) is not False
     jev_classify = getattr(turn_settings, "jev_classify_enabled", True) is not False
@@ -1969,6 +2046,12 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               # TurnRequestV1. A controller or pod that predates it drops it.
               "preview_policy": preview_policy(),
               **({"memory": memory_block} if memory_block else {}),
+              # False when this server drops every memory save and removal
+              # the turn sends: memory off, its mode "off" or a comparison
+              # side. The pod's memory tools then
+              # answer read-only. A controller or pod that predates the field
+              # keeps memory writable, as before.
+              "memory_writable": memory_writable,
               **({"memory_off": True} if memory_off else {}),
               # Only the skills the caller sees, and the pod's whole
               # recallable set, so always present, even empty.
@@ -2058,17 +2141,6 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     # new stream has no consumer group, so the script never retires it, and
     # the controller creates the group when it next reads.
     await r.sadd(registry_key, conversation_id)
-    # Any replica can now find this turn: its turn_id to open the buffer, its
-    # correlation_id to cancel it, its org to authorize the caller. Recorded
-    # here rather than after the first buffer record, because this generator
-    # does not own the buffer; _shared_turn covers the gap between the two.
-    # A turn with a run id was recorded by RunRegistry.start, which holds the
-    # conversation's claim; one without is skipped while such a run holds it.
-    if run_id is None:
-        await record_channel_turn(
-            conversation_id=conversation_id, turn_id=turn_id, correlation_id=corr,
-            org_id=org_id, user_id=user_id, client=r,
-        )
 
     authorized_workspace_mode = None
     idle_timeout = settings.reply_idle_timeout_seconds

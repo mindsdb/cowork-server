@@ -259,8 +259,8 @@ def test_pdf_settings_the_server_started_with_are_the_ones_it_keeps(monkeypatch,
 
 
 def _cli_loads_dotenv(monkeypatch: pytest.MonkeyPatch, *, env_path: Path) -> None:
-    """Make the CLI's .env search (find_dotenv) find ``env_path``, which its
-    load_dotenv() then reads.
+    """Make the CLI's .env search (find_dotenv) find ``env_path``, which the
+    CLI then loads (load_env_file).
 
     On the desktop the server is installed under COWORK_HOME, so the CLI's
     search finds <COWORK_HOME>/.env walking up from the package.

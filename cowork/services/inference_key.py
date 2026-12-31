@@ -193,7 +193,7 @@ def remint_after_view_only() -> None:
 
     Desktop only (a hand-over is held); the new mint falls back to Default when the pick is view-only.
     """
-    token, organization_id = runtime_credential.get_minds_credential(), runtime_credential.get_organization()
+    token, organization_id = runtime_credential.get_hand_over()
     if not (token and organization_id):
         return
     threading.Thread(
@@ -299,8 +299,7 @@ def _cancel_retry() -> None:
 
 def _retry() -> None:
     # The latest hand-over's token and organization; nothing if signed out since.
-    token = runtime_credential.get_minds_credential()
-    organization_id = runtime_credential.get_organization()
+    token, organization_id = runtime_credential.get_hand_over()
     if token and organization_id:
         refresh_inference_key(token, organization_id)
 

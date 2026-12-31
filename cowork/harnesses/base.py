@@ -1,5 +1,4 @@
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Protocol
 from typing_extensions import TypedDict
 
@@ -27,26 +26,26 @@ def prompt_text(blocks: Iterable[Mapping[str, Any]]) -> str:
     return " ".join(block["text"] for block in blocks if block.get("type") == "text")
 
 
-@dataclass(frozen=True)
-class ChannelContext:
-    """Origin of a turn that arrived via a chat channel (Telegram, Slack, ...).
+def question_text(blocks: Iterable[Mapping[str, Any]]) -> str:
+    """`prompt_text` without the turn's web search results block, which the
+    server puts ahead of an agent turn's input (ENG-6076): what a turn's
+    question, revision labels and add-on task read. Every other block reads
+    as `prompt_text` reads it."""
+    from cowork.handlers.fast_search import RESULTS_TAG
 
-    None on the harness call means the turn came from the desktop UI. Harnesses
-    use it to swap desktop-oriented prompt guidance for chat/support-mode
-    guidance; harnesses without channel-aware prompts accept and ignore it.
-    """
-
-    channel_type: str
-    is_group: bool = False
-    display_name: str | None = None
-    instructions: str | None = None
+    prefix = f"<{RESULTS_TAG} "
+    return prompt_text(
+        b for b in blocks if not (b.get("type") == "text" and str(b.get("text", "")).startswith(prefix))
+    )
 
 
 class HarnessProvider(Protocol):
     id: str
     label: str
     # Called as formatter(stream, model, event_sink, form_blocks=..., routers=...); the
-    # in-process UI turn passes form_blocks=True (format_responses_stream).
+    # in-process UI turn passes form_blocks=True (format_responses_stream). A turn
+    # whose client shows web sources also passes web_sources= (ENG-6076); others
+    # never do, so a formatter without that keyword keeps working.
     formatter: AsyncIterator[str]
     # Whether this harness is offered in org (multi-tenant) deployments.
     # Defaults True for implementers that don't set it (see _harness_options).
@@ -75,10 +74,9 @@ class HarnessProvider(Protocol):
         # data without changing the harness contract.
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
-        channel_context: ChannelContext | None = None,
         # True only for a client that renders a tool's message to the user
-        # as an agent message (the cowork UI). A channel bot or the
-        # non-streaming API gets only the answer text.
+        # as an agent message (the cowork UI). The non-streaming API gets only
+        # the answer text.
         tool_messages: bool = False,
         # Liveness hook for silent model calls (cowork/streaming/liveness.py).
         # A harness with an anton session attaches it so the producer can keep

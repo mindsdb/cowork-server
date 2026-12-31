@@ -29,6 +29,20 @@ The response is ``text/event-stream``:
   ``summary``, and a reply that comes back empty or fails ends ``agent``
 * ``error``         ``{"message": str}``
 
+``anchor`` (ENG-6072), optional, scopes the change to a moment or a range of
+a video: the comment selector's time anchor as an object,
+``{"kind": "time", "start": 12.4, "end": 15.0}`` (``end`` left out for one
+moment; ``start >= 0``, ``end > start``); anything else is a 422. The request
+then reaches anton as ``"At 0:12–0:15 (scene: Features)\n<message>"``, the
+scenes named from the video's ``<name>.video.json`` when it has one, and the
+anchor and those scenes ride along as ``anchor=`` where anton's router and
+editor take it. The scope line and the message together keep the message's
+4,000-character cap. ``done`` then also carries ``scope``: ``{"anchor",
+"scenes", "line", "message"}``, ``message`` being the scoped text the app
+sends to the chat when the status is ``agent``. A video primary (``.mp4``,
+``.webm``) is never edited here: it has no text source to journal, so the
+route answers ``agent`` at once with ``"reason": "video_not_editable"``.
+
 ``images`` (at most 4 PNG, JPEG, GIF or WebP images of up to 5 MB, base64)
 go to the editor's model beside the request and are never stored; the router
 reads the text alone. Anything else there is a 422 before the stream starts.
@@ -70,9 +84,10 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
+from anton.core.artifacts.internal_files import PRESENTATION_PROGRAM_FILENAME
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from cowork.api.v1.endpoints import artifact_workspace
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep, ScopeDep, _not_found_detail, _owner_workspace
@@ -85,6 +100,7 @@ from cowork.page_checker import page_checker_kwargs
 from cowork.preview_policy import preview_policy_kwargs
 from cowork.principal import caller_bearer
 from cowork.services import artifact_quick_edits
+from cowork.services import artifact_video
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services import quick_edit as quick_edit_service
 from cowork.services import artifact_bundle
@@ -140,13 +156,23 @@ NO_DECISIONS_REASON = quick_edit_service.NO_DECISIONS_REASON
 ZDR_ON_REASON = quick_edit_service.ZDR_ON_REASON
 #: The route event's reason for a document the editor can't change itself.
 DOCUMENT_NOT_EDITABLE_REASON = "document_not_editable"
+#: The route event's reason for a video, which only the agent re-renders.
+VIDEO_NOT_EDITABLE_REASON = "video_not_editable"
+#: The bar's message cap: what the person typed (or the client wrote, as for
+#: an inserted clip). The scope line the server puts before it is bounded on
+#: its own (artifact_video.MAX_SCOPE_LINE), so neither is ever cut or refused
+#: for the other.
+MAX_MESSAGE_CHARS = 4000
+#: A scoped message: the scope line, a newline, then the message.
+MAX_SCOPED_MESSAGE_CHARS = MAX_MESSAGE_CHARS + 1 + artifact_video.MAX_SCOPE_LINE
 
 QUICK_EDIT_STATUSES = frozenset({"applied", "escalate", "failed", "noop"})
 
 
 class _HistoryEntry(BaseModel):
     role: Literal["user", "assistant"]
-    text: str = Field(max_length=4000)
+    # A scoped message (``done.scope.message``) echoed back fits too.
+    text: str = Field(max_length=MAX_SCOPED_MESSAGE_CHARS)
 
 
 class _QuickEditImage(BaseModel):
@@ -159,7 +185,10 @@ class _QuickEditImage(BaseModel):
 
 
 class _QuickEditBody(BaseModel):
-    message: str = Field(min_length=1, max_length=4000)
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+    # A time anchor scoping the change to part of a video (ENG-6072); None is
+    # the whole artifact. Checked by artifact_video, as comment anchors are.
+    anchor: dict[str, Any] | None = None
     images: list[_QuickEditImage] = Field(default_factory=list, max_length=MAX_REQUEST_IMAGES)
     # Earlier messages of the bar's thread, so "make it bigger" has a referent.
     history: list[_HistoryEntry] = Field(default_factory=list, max_length=20)
@@ -175,6 +204,80 @@ class _QuickEditBody(BaseModel):
     # Ignored for a model without effort levels; null on one that has them
     # means "medium" (or the model's own default when it has no medium).
     reasoningEffort: Literal["low", "medium", "high"] | None = None
+
+    @field_validator("anchor")
+    @classmethod
+    def _time_anchor(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            # TimeAnchorRefused is a ValueError: a 422 naming the field.
+            artifact_video.time_anchor_from_mapping(value)
+        return value
+
+
+@dataclass(frozen=True)
+class QuickEditScope:
+    """Where a time-scoped change applies (ENG-6072)."""
+
+    anchor: artifact_video.TimeAnchor
+    scenes: list[artifact_video.Scene]
+    line: str
+    # The sidecar variant the anchor's ``variant`` names, when the sidecar lists it.
+    variant: artifact_video.Variant | None = None
+
+    def anchor_json(self) -> dict:
+        """The anchor as anton gets it: the time anchor (with its ``variant``),
+        the scenes it covers and, when the sidecar lists that version, its
+        details (``variantInfo``: name, file, aspect, language)."""
+        found = {**self.anchor.as_json(), "scenes": [scene.as_json() for scene in self.scenes]}
+        if self.variant is not None:
+            found["variantInfo"] = self.variant.as_json()
+        return found
+
+    def scoped(self, message: str) -> str:
+        return f"{self.line}\n{message}"
+
+
+async def _quick_edit_scope(
+    body: _QuickEditBody, scope: TenantScope, source: Any, folder: Path, metadata: ArtifactMetadata,
+) -> QuickEditScope | None:
+    """The request's scope, with the scenes named from the video's sidecar
+    when the artifact's primary is a video that has one, and the anchor's
+    ``variant`` and ``track`` checked against the sidecar's variants and
+    sound tracks when it lists any (422 for one it doesn't). The scope line is bounded on its own, so the
+    message keeps its whole cap and nothing is cut."""
+    if body.anchor is None:
+        return None
+    anchor = artifact_video.time_anchor_from_mapping(body.anchor)
+    video = _video_primary(metadata)
+    sidecar = artifact_video.EMPTY_SIDECAR
+    if video is not None:
+        sidecar = await run_efs(partial(artifact_video.read_sidecar, source, folder, video), scope=scope)
+    try:
+        variant = artifact_video.match_variant(anchor, sidecar.variants)
+        artifact_video.check_track(anchor, sidecar.audio)
+    except artifact_video.TimeAnchorRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    covered = artifact_video.scenes_at(anchor, sidecar.scenes)
+    return QuickEditScope(
+        anchor=anchor, scenes=covered, line=artifact_video.scope_line(anchor, covered, variant), variant=variant,
+    )
+
+
+def _video_primary(metadata: ArtifactMetadata) -> str | None:
+    """The artifact's primary file when it is a video, as its metadata names it."""
+    primary = (metadata.primary or "").strip().replace("\\", "/")
+    return primary if artifact_video.is_video(primary) else None
+
+
+def _anchor_kwargs(fn: Callable[..., Any], scope: QuickEditScope | None) -> dict:
+    """``{"anchor": ...}`` for an anton entry point that takes it, else {}."""
+    if scope is None:
+        return {}
+    try:
+        takes = "anchor" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {"anchor": scope.anchor_json()} if takes else {}
 
 
 #: The bar's effort when it sends none, on a model that takes one.
@@ -343,12 +446,7 @@ def _capture_for_undo(anton: AntonQuickEdit, folder: Path, kind: str, source_pat
         except Exception:
             logger.warning("Could not list the artifact's files for the quick edit's undo", exc_info=True)
             return None
-    try:
-        from anton.core.artifacts.internal_files import PRESENTATION_PROGRAM_FILENAME
-
-        paths.append(PRESENTATION_PROGRAM_FILENAME)
-    except ImportError:
-        pass
+    paths.append(PRESENTATION_PROGRAM_FILENAME)
     return artifact_quick_edits.capture(folder, paths)
 
 
@@ -437,8 +535,10 @@ def _done(
     check: dict | None = None,
     edit_id: str | None = None,
     published: bool | None = None,
+    scope: dict | None = None,
     started: float,
 ) -> str:
+    extra = {"scope": scope} if scope is not None else {}
     return sse_frame("done", {
         "status": status_,
         "summary": summary,
@@ -455,6 +555,7 @@ def _done(
         # failed, None for a draft that isn't published.
         "published": published,
         "ms": _ms(started),
+        **extra,
     })
 
 
@@ -473,8 +574,9 @@ class QuickEditRun:
     artifact_id: str
     body: _QuickEditBody
     # From begin_quick_edit: the tracked source and the head the edit follows.
+    # A video primary has no journal (it is never edited here): no head.
     source_path: str
-    base_revision_id: str
+    base_revision_id: str | None
     started: float
     lock_key: str
     # The artifact's project, for republishing a published artifact's page
@@ -493,6 +595,8 @@ class QuickEditRun:
     edit_timeout_s: float | None = None
     # The caller's own credential on the web, for the ZDR read.
     org_bearer: str = ""
+    # The part of a video the change is scoped to (ENG-6072); None: all of it.
+    edit_scope: QuickEditScope | None = None
     _released: bool = field(default=False, init=False)
     # The context the router got, for a quick reply to read too.
     _route_context: dict = field(default_factory=dict, init=False)
@@ -501,6 +605,25 @@ class QuickEditRun:
     def document(self) -> bool:
         """Whether the tracked source is a document (ENG-4687)."""
         return is_document(self.source_path)
+
+    @property
+    def request(self) -> str:
+        """The request as anton reads it: the message, after its scope line."""
+        return self.edit_scope.scoped(self.body.message) if self.edit_scope is not None else self.body.message
+
+    def _scope_json(self) -> dict | None:
+        if self.edit_scope is None:
+            return None
+        return {
+            "anchor": self.edit_scope.anchor.as_json(),
+            **({"variant": self.edit_scope.variant.as_json()} if self.edit_scope.variant else {}),
+            "scenes": [scene.as_json() for scene in self.edit_scope.scenes],
+            "line": self.edit_scope.line,
+            "message": self.request,
+        }
+
+    def _done(self, **kwargs: Any) -> str:
+        return _done(scope=self._scope_json(), started=self.started, **kwargs)
 
     @property
     def kind(self) -> str:
@@ -544,11 +667,13 @@ class QuickEditRun:
         self._route_context = {key: extra[key] for key in quick_edit_service.REPLY_CONTEXT if key in extra}
         if self.anton.can_reply and body.allowReply:
             extra["allow_reply"] = True
+        if "anchor" in self.anton.route_extras and self.edit_scope is not None:
+            extra["anchor"] = self.edit_scope.anchor_json()
         refusals: list[dict] = []
         http = _jev_client(refusals)
         try:
             decision = await self.anton.route_request(
-                body.message,
+                self.request,
                 files=files,
                 kind=self.kind,
                 base_url=backend.route_base_url,
@@ -596,9 +721,9 @@ class QuickEditRun:
         try:
             answer = await asyncio.wait_for(
                 self.anton.answer_request(
-                    self.body.message,
+                    self.request,
                     llm=quick_edit_service.with_request_images(
-                        backend.llm, request=self.body.message, images=self.images,
+                        backend.llm, request=self.request, images=self.images,
                     ),
                     **self._route_context,
                     **({"timeout_s": REPLY_TIMEOUT_S} if "timeout_s" in params else {}),
@@ -683,15 +808,17 @@ class QuickEditRun:
         try:
             if self.body.forceRoute == "agent":
                 emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": "forced"}))
-                emit(_done(status_="agent", started=self.started))
+                emit(self._done(status_="agent"))
                 return
             if not quick_edit_service.edits_in_place(self.source_path):
-                # A PDF, or an OOXML package this anton can't patch: the
-                # change is the agent's, even when the app forces the edit.
-                emit(sse_frame("route", {
-                    "route": "agent", "confidence": 1.0, "ms": 0, "reason": DOCUMENT_NOT_EDITABLE_REASON,
-                }))
-                emit(_done(status_="agent", started=self.started))
+                # A PDF, an OOXML package this anton can't patch, or a video:
+                # the change is the agent's, even when the app forces the edit.
+                reason = (
+                    VIDEO_NOT_EDITABLE_REASON if artifact_video.is_video(self.source_path)
+                    else DOCUMENT_NOT_EDITABLE_REASON
+                )
+                emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": reason}))
+                emit(self._done(status_="agent"))
                 return
             user, decisions, blocked = await quick_edit_service.decisions_to_ask(
                 self.anton, self.scope, org_bearer=self.org_bearer,
@@ -703,7 +830,7 @@ class QuickEditRun:
                 # even when the app forces the edit, and the app sends the
                 # message to the chat.
                 emit(sse_frame("route", {"route": "agent", "confidence": 1.0, "ms": 0, "reason": blocked}))
-                emit(_done(status_="agent", started=self.started))
+                emit(self._done(status_="agent"))
                 return
             backend = await (self.resolve_backend or quick_edit_service.resolve_backend)(
                 self.scope, user, decisions, model=self.model, reasoning_effort=self.reasoning_effort,
@@ -715,10 +842,10 @@ class QuickEditRun:
                 # A reply changes nothing: the artifact is free for an edit now.
                 self.release()
                 answer = await self._reply(backend)
-                emit(_done(status_="reply" if answer else "agent", summary=answer, started=self.started))
+                emit(self._done(status_="reply" if answer else "agent", summary=answer))
                 return
             if route == "agent":
-                emit(_done(status_="agent", started=self.started))
+                emit(self._done(status_="agent"))
                 return
 
             before = await self._capture()
@@ -733,23 +860,24 @@ class QuickEditRun:
                 result = await asyncio.wait_for(
                     self.anton.run_quick_edit(
                         self.folder,
-                        self.body.message,
+                        self.request,
                         kind=self.kind,
                         llm=quick_edit_service.with_request_images(
-                            backend.llm, request=self.body.message, images=self.images,
+                            backend.llm, request=self.request, images=self.images,
                         ),
                         checker=self._checker(emit),
                         history=[entry.model_dump() for entry in self.body.history],
                         on_progress=on_progress,
                         **artifact_bundle.multi_file_kwargs(self.anton.run_quick_edit),
                         **preview_policy_kwargs(self.anton.run_quick_edit),
+                        **_anchor_kwargs(self.anton.run_quick_edit, self.edit_scope),
                     ),
                     timeout=timeout_s,
                 )
             except asyncio.TimeoutError:
                 # wait_for cancelled the edit, and a cancelled edit restores.
                 logger.warning("Quick edit on %s timed out after %ss", self.artifact_id, timeout_s)
-                emit(_done(status_="failed", summary=_TIMEOUT_SUMMARY, started=self.started))
+                emit(self._done(status_="failed", summary=_TIMEOUT_SUMMARY))
                 return
 
             status_ = getattr(result, "status", "failed")
@@ -782,14 +910,14 @@ class QuickEditRun:
                         artifact_title=self.metadata.name or "",
                         edit=quick_edit_service.quick_edit_entry(
                             edit_id=edit_id,
-                            request=self.body.message,
+                            request=self.request,
                             summary=summary,
                             changed=changed,
                             revision_id=revision["id"] if revision else None,
                             model=self.model or getattr(user, "resolved_planning_model", None),
                         ),
                     )
-            emit(_done(
+            emit(self._done(
                 status_=status_,
                 summary=summary,
                 revision_id=revision["id"] if revision else None,
@@ -798,7 +926,6 @@ class QuickEditRun:
                 check=_check_json(getattr(result, "check", None)),
                 edit_id=edit_id,
                 published=published,
-                started=self.started,
             ))
         except asyncio.CancelledError:
             raise
@@ -879,6 +1006,8 @@ async def quick_edit_artifact(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     source, folder, metadata, _capabilities = await _owner_workspace(scope, project_ref, artifact_id)
     model, reasoning_effort = await _model_choice(request, scope, body)
+    edit_scope = await _quick_edit_scope(body, scope, source, folder, metadata)
+    video = _video_primary(metadata)
 
     lock_key = _lock_key(scope, artifact_id)
     if not quick_edit_service.quick_edit_locks.acquire(lock_key):
@@ -887,12 +1016,18 @@ async def quick_edit_artifact(
             detail={"message": "A quick edit is already running on this artifact", "reason": "quick_edit_running"},
         )
     try:
-        begun = await run_efs(
-            partial(
-                begin_quick_edit, folder, metadata, artifact_id, expected_revision_id=body.expectedRevisionId,
-            ),
-            scope=scope,
-        )
+        if video is not None:
+            # A video has no text source for the journal to keep, and the
+            # request goes to the agent at once (edits_in_place), so there is
+            # no head to start from.
+            begun = {"path": video, "revision": None}
+        else:
+            begun = await run_efs(
+                partial(
+                    begin_quick_edit, folder, metadata, artifact_id, expected_revision_id=body.expectedRevisionId,
+                ),
+                scope=scope,
+            )
     except BaseException as exc:
         quick_edit_service.quick_edit_locks.release(lock_key)
         if isinstance(exc, RevisionConflict):
@@ -927,11 +1062,12 @@ async def quick_edit_artifact(
         artifact_id=artifact_id,
         body=body,
         source_path=begun["path"],
-        base_revision_id=begun["revision"]["id"],
+        base_revision_id=begun["revision"]["id"] if begun["revision"] else None,
         started=started,
         lock_key=lock_key,
         org_bearer=caller_bearer(request),
         project_id=getattr(source, "project_id", None),
+        edit_scope=edit_scope,
     )
     try:
         return StreamingResponse(

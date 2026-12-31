@@ -1,4 +1,5 @@
 import asyncio
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -102,7 +103,6 @@ async def test_text_context_routes_direct_with_resolved_router(monkeypatch):
         ],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert decision.route == DIRECT_CONTEXT
@@ -170,7 +170,6 @@ async def test_gate_runs_on_resolved_gate_model_not_the_router_pick(monkeypatch)
         history=[{"role": "user", "content": "Hello"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert seen_models == ["mindshub_air"]
@@ -198,7 +197,6 @@ async def test_router_decline_delegates(monkeypatch):
         history=[{"role": "user", "content": "Search the web for today's news."}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert decision.route == DELEGATED_AGENTIC
@@ -220,7 +218,6 @@ async def test_router_error_fails_open_to_anton(monkeypatch):
         history=[{"role": "user", "content": "Hello"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert decision.route == DELEGATED_AGENTIC
@@ -247,7 +244,6 @@ async def test_slow_gate_times_out_and_fails_open(monkeypatch):
         history=[{"role": "user", "content": "Hello"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert decision.route == DELEGATED_AGENTIC
@@ -302,7 +298,6 @@ async def test_route_request_runs_gate_under_org_scope(monkeypatch):
         gate_rows=[],
         harness_input=[{"type": "text", "text": "Hello"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert seen["scope"] is sentinel_scope
@@ -328,7 +323,6 @@ async def test_gate_without_a_minted_turn_key_carries_no_correlation_id(monkeypa
         gate_rows=[],
         harness_input=[{"type": "text", "text": "Hello"}],
         has_attachments=False,
-        has_disabled_connections=False,
         trace_metadata={"cowork_server_version": "1.2.3"},
     )
 
@@ -367,7 +361,6 @@ async def test_route_request_scrubs_secrets_from_history_and_current_prompt(monk
         gate_rows=rows,
         harness_input=[{"type": "text", "text": f"and my other key is {current_key}"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     blob = str(seen["history"])
@@ -417,7 +410,6 @@ async def test_route_request_scrubs_a_registered_vault_secret_by_value(monkeypat
         gate_rows=rows,
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     blob = str(seen["history"])
@@ -555,7 +547,7 @@ async def test_handle_logs_every_router_fallback_at_default_level(
             raise RuntimeError(private)
         return (None if failure == "no_model" else binding), None
 
-    async def gate(_binding, *, history, ui_locale=None):
+    async def gate(_binding, *, history, **_kwargs):
         if failure == "provider":
             raise RuntimeError(private)
         if failure == "timeout":
@@ -625,8 +617,9 @@ async def test_handle_logs_every_router_fallback_at_default_level(
     ],
 )
 async def test_handle_keeps_answers_about_a_projects_files_off_the_web(
-    monkeypatch, caplog, tmp_path, project_file, needs_search, reason, web,
+    monkeypatch, caplog, owned_logger, tmp_path, project_file, needs_search, reason, web,
 ):
+    """Jev sees file names but cannot answer a file question from the web."""
     import logging
     from uuid import uuid4
 
@@ -636,7 +629,7 @@ async def test_handle_keeps_answers_about_a_projects_files_off_the_web(
     from cowork.schemas.responses import ResponsesRequest
 
     if project_file:
-        (tmp_path / "Chapter 1.md").write_text("The porter was named in chapter one.")
+        (tmp_path / "q3_pipeline.csv").write_text("stage,amount")
     handler = _routing_handler(monkeypatch)
     conv_id = uuid4()
     monkeypatch.setattr(
@@ -650,7 +643,16 @@ async def test_handle_keeps_answers_about_a_projects_files_off_the_web(
         ),
     )
 
+    monkeypatch.setattr(responses, "_connections_cache", {})
+
+    async def no_connections(_scope, **_kwargs):
+        return [{"engine": "hubspot", "name": "hubspot"}, {"engine": "gmail", "name": "work"}]
+
+    monkeypatch.setattr(responses, "listed_connections", no_connections)
+    notes = []
+
     async def ask(_messages):
+        notes.append(await handler._jev_note())
         return jev_route.JevRoute(direct=True, p_direct=0.9, needs_search=needs_search)
 
     async def no_binding():
@@ -668,9 +670,15 @@ async def test_handle_keeps_answers_about_a_projects_files_off_the_web(
     async def turn_gate(_turn_llm):
         return ask, None
 
+    async def jev_decides():
+        return True
+
     handler._turn_gate = turn_gate
     handler._answer_binding = answer_binding
     monkeypatch.setattr(handler, "_router_binding", no_binding)
+    # Jev decides this organization's turns (the settings say so).
+    monkeypatch.setattr(handler, "_decision_model_may_decide", jev_decides)
+    monkeypatch.setattr(responses.jev_route, "gate_mode", lambda _settings: "jev")
     monkeypatch.setattr(routing, "_gate", no_gate)
 
     class StopBeforeAgent(Exception):
@@ -680,39 +688,53 @@ async def test_handle_keeps_answers_about_a_projects_files_off_the_web(
         raise StopBeforeAgent
 
     monkeypatch.setattr(handler, "_get_harness", stop_before_agent)
-    caplog.set_level(logging.INFO, logger=responses.__name__)
+    logged = owned_logger(responses.__name__, level=logging.INFO)
     with pytest.raises(StopBeforeAgent):
-        await handler.handle(
-            ResponsesRequest(input="What's the porter's name?", conversation=str(conv_id), stream=False)
-        )
+        await handler.handle(ResponsesRequest(
+            input="when was the airplane invented", conversation=str(conv_id), stream=False,
+            disabled_connections=[{"engine": "gmail", "name": "work"}],
+        ))
 
     (record,) = [row for row in caplog.records if getattr(row, "event", None) == "router_route"]
     assert record.reason == reason
     assert answer_kwargs.get("web") is web
+    # The serialized line, as the server writes it, carries Jev's probability.
+    assert_log_fields(
+        logged.output(), event="router_gate_decided", provider="jev", reason=reason, p_direct=0.9,
+    )
+    expected = "Connected connectors: hubspot"
+    if project_file:
+        expected += "\nFiles in the current project: q3_pipeline.csv"
+    assert notes == [expected]
 
 
 @pytest.mark.asyncio
-async def test_route_request_hands_has_files_to_decide_route(monkeypatch):
+async def test_route_request_sends_project_instructions_to_the_agent_before_any_router(monkeypatch):
+    """No gate key, no first take and no router: only the agent's prompt carries the instructions."""
     import cowork.handlers.responses as responses
 
     handler = _routing_handler(monkeypatch)
-    seen = {}
 
-    async def fake_decide_route(**kwargs):
-        seen.update(kwargs)
-        return RouteDecision(route=DELEGATED_AGENTIC, reason="files_present")
+    async def no_router(**_kwargs):
+        pytest.fail("decide_route must not run")
 
-    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
-    await handler._route_request(
+    async def no_mint():
+        pytest.fail("no gate key is minted")
+
+    monkeypatch.setattr(responses, "decide_route", no_router)
+    monkeypatch.setattr(handler, "_router_binding", no_mint)
+    decision, turn_llm = await handler._route_request(
         conversation_id=None,
         gate_rows=[],
         harness_input=[{"type": "text", "text": "hi"}],
         has_attachments=False,
         has_disabled_connections=False,
-        has_files=True,
+        has_instructions=True,
+        first_take=True,
     )
 
-    assert seen["has_files"] is True
+    assert (decision, turn_llm) == (RouteDecision(route=DELEGATED_AGENTIC, reason="project_instructions"), None)
+    assert getattr(handler, "first_take", None) is None
 
 
 @pytest.mark.asyncio
@@ -751,10 +773,14 @@ async def test_files_send_a_direct_route_that_would_search_to_the_agent(has_file
         (["research/"], False),
         (["research/notes.md"], True),
         ([".anton/", "conversations/", "notes.md"], True),
+        # An in-process agent reads the project folder itself, so a folder a
+        # cloud turn's copy skips still holds files it can read.
+        (["node_modules/x.js"], True),
     ],
 )
 def test_project_holds_files_counts_only_files_there_are_to_read(tmp_path, entries, holds):
-    from cowork.services.files import project_holds_files
+    """An in-process turn's rule: its agent works in the project folder."""
+    from cowork.services.files import project_holds_files_in_place
 
     for entry in entries:
         path = tmp_path / entry
@@ -764,29 +790,393 @@ def test_project_holds_files_counts_only_files_there_are_to_read(tmp_path, entri
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("x")
 
-    assert project_holds_files(tmp_path) is holds
+    assert project_holds_files_in_place(tmp_path) is holds
 
 
-def test_a_missing_project_folder_holds_no_files(tmp_path):
-    from cowork.services.files import project_holds_files
+_ORDINARY_FILE_LAYOUTS = [
+    [],
+    ["notes.md"],
+    ["research/"],
+    ["research/notes.md"],
+    [".anton/anton.md", ".hidden.md"],
+    ["conversations/c/notes.md", "skills/s/SKILL.md"],
+    # The server's folder names below the root are the user's folders.
+    ["docs/skills/guide.md"],
+    ["Research/Memory/porter.md"],
+    ["archive/conversations/2024.md"],
+    ["memory/notes.md"],
+    ["data/memory/notes.md"],
+    ["node_modules/x.js", "__pycache__/m.pyc"],
+    ["src/node_modules/x.js"],
+    ["desktop.ini", "Thumbs.db"],
+    ["Q3: results.csv"],
+    ["data/back\\slash.csv"],
+    ["<hard link>"],
+    ["<link>"],
+    ["<too large>"],
+    ["<pipe>"],
+]
 
-    assert project_holds_files(tmp_path / "moved-away") is False
+
+def _lay_out(project, outside, entries):
+    project.mkdir(parents=True, exist_ok=True)
+    outside.mkdir(parents=True, exist_ok=True)
+    for entry in entries:
+        if entry == "<hard link>":
+            (outside / "shared.md").write_text("x")
+            os.link(outside / "shared.md", project / "second-name.md")
+        elif entry == "<link>":
+            (outside / "target.md").write_text("x")
+            (project / "link.md").symlink_to(outside / "target.md")
+        elif entry == "<too large>":
+            (project / "big.csv").write_text("x" * 2000)
+        elif entry == "<pipe>":
+            os.mkfifo(project / "pipe")
+        elif entry.endswith("/"):
+            (project / entry).mkdir(parents=True, exist_ok=True)
+        else:
+            (project / entry).parent.mkdir(parents=True, exist_ok=True)
+            (project / entry).write_text("x")
 
 
-@pytest.mark.parametrize(("rows", "attached"), [([object()], True), ([], False)])
-def test_reads_attached_files_counts_an_attachment_from_any_turn(monkeypatch, rows, attached):
+@pytest.mark.skipif(os.name == "nt", reason="org mode runs on POSIX only")
+@pytest.mark.parametrize("entries", _ORDINARY_FILE_LAYOUTS)
+def test_routing_counts_exactly_the_files_a_cloud_turn_gets(tmp_path, org_deployment, entries):
+    """A turn in a project with files skips the web gate and goes to the
+    agent, so the agent must get those files: a project routes as holding
+    files exactly when the cloud copy copies, or names as not copied, at
+    least one file. Caches and hard links counted for routing and copied
+    nothing before both used one rule."""
+    from uuid import uuid4
+
+    from cowork.db.scoped import TenantScope
+    from cowork.services.files import project_holds_ordinary_files
+    from cowork.services.project_file_copy import ProjectFileCopyLimits, ProjectFilesOutcome, stage_project_files
+    from cowork.services.projects import projects_root
+
+    scope = TenantScope(org_mode=True, org_id=str(uuid4()), user_id=str(uuid4()))
+    project = projects_root(scope=scope) / "p"
+    _lay_out(project, tmp_path / "outside", entries)
+    holds = project_holds_ordinary_files(project)
+
+    staged = stage_project_files(
+        project, uuid4(), scope=scope,
+        limits=ProjectFileCopyLimits(max_file_bytes=1000, max_files=10, max_total_bytes=10_000, seconds=30.0),
+    )
+
+    assert staged.outcome is ProjectFilesOutcome.STAGED
+    assert holds is (staged.files + staged.not_copied > 0)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="org mode runs on POSIX only")
+@pytest.mark.parametrize(
+    ("entries", "in_process", "cloud"),
+    [
+        (["research/node_modules/x.js"], True, False),
+        (["<hard link>"], True, False),
+        (["notes.md"], True, True),
+        # A memory folder, and the server's folder names below the root,
+        # count on both.
+        (["memory/notes.md"], True, True),
+        (["docs/skills/guide.md"], True, True),
+    ],
+)
+def test_an_in_process_turn_counts_what_its_agent_reads_in_place(tmp_path, entries, in_process, cloud):
+    """A cloud turn counts by its copy's rule. An in-process turn's agent
+    reads the project folder itself, so a cache or a second name for a file
+    still holds something for it to read."""
+    from cowork.services.files import project_holds_files_in_place, project_holds_ordinary_files
+
+    project = tmp_path / "project"
+    _lay_out(project, tmp_path / "outside", entries)
+
+    assert (project_holds_files_in_place(project), project_holds_ordinary_files(project)) == (
+        in_process, cloud,
+    )
+
+
+@pytest.mark.parametrize("rule", ["project_holds_files_in_place", "project_holds_ordinary_files"])
+def test_a_missing_project_folder_holds_no_files(tmp_path, rule):
+    from cowork.services import files
+
+    assert getattr(files, rule)(tmp_path / "moved-away") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("backend", "cloud"), [("remote", True), ("inprocess", False)])
+async def test_routing_reads_the_project_by_where_the_turn_runs(monkeypatch, backend, cloud):
+    """The handler asks for the cloud rule exactly when turns run in a pod."""
+    import cowork.handlers.responses as responses
+    from cowork.services.files import ProjectContext
+
+    monkeypatch.setenv("COWORK_TURN_BACKEND", backend)
+    asked: list[dict] = []
+
+    async def efs(call, **_kwargs):
+        asked.append(call.keywords)
+        return ProjectContext(has_files=False, has_instructions=False)
+
+    monkeypatch.setattr(responses, "run_efs", efs)
+
+    await ResponsesHandler()._read_project_context("/projects/p", files_known=False)
+
+    assert asked == [{"files_known": False, "cloud": cloud}]
+
+
+@pytest.mark.parametrize(
+    ("entries", "instructions", "expected"),
+    [
+        # A missing folder holds neither.
+        (None, None, (False, False)),
+        # The new project's empty instructions file, or one with only blank lines, is none.
+        ([], "", (False, False)),
+        ([], "\n  \n", (False, False)),
+        ([], "Answer in French.", (False, True)),
+        (["notes.md"], None, (True, False)),
+        (["notes.md"], "Answer in French.", (True, True)),
+    ],
+)
+def test_read_project_context_reads_files_and_instructions(tmp_path, entries, instructions, expected):
+    from cowork.services.files import ProjectContext, read_project_context
+
+    project = tmp_path / "project"
+    if entries is not None:
+        project.mkdir()
+        for entry in entries:
+            (project / entry).write_text("x")
+    if instructions is not None:
+        (project / ".anton").mkdir()
+        (project / ".anton" / "anton.md").write_text(instructions)
+
+    assert read_project_context(project, files_known=False, cloud=False) == ProjectContext(*expected)
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        # The template anton writes when it sets up a workspace, untouched.
+        ("{template}", False),
+        # The same template from another anton version: a BOM, CRLF, no heading.
+        ("\ufeff# Anton Workspace\r\n\r\nCreated: 2025-01-02\r\n", False),
+        ("Created: 2025-01-02\n\n<!-- Add project context, conventions, and notes below.\n"
+         "Anton reads this file at the start of every conversation. -->\n", False),
+        # Text the user added under the template is instructions.
+        ("{template}\narranca: send today's campaign email.\n", True),
+    ],
+)
+def test_anton_template_alone_is_not_instructions(tmp_path, written, expected):
+    """Pinned to the installed anton's own template, so a change to it fails
+    here instead of sending every turn in a used project to the agent."""
+    from anton.workspace import ANTON_MD_TEMPLATE
+
+    from cowork.services.files import project_has_instructions
+
+    (tmp_path / ".anton").mkdir()
+    (tmp_path / ".anton" / "anton.md").write_text(
+        written.replace("{template}", ANTON_MD_TEMPLATE.format(date="2026-11-12")), newline="",
+    )
+
+    assert project_has_instructions(tmp_path) is expected
+
+
+def test_read_project_context_skips_the_listing_when_an_attachment_counts(monkeypatch, tmp_path):
+    import cowork.services.files as files
+
+    for rule in ("project_holds_files_in_place", "project_holds_ordinary_files"):
+        monkeypatch.setattr(files, rule, lambda _path: pytest.fail("listed the folder"))
+
+    assert files.read_project_context(tmp_path, files_known=True, cloud=False) == files.ProjectContext(
+        has_files=True, has_instructions=False,
+    )
+
+
+def test_read_project_context_raises_a_failed_instructions_read(monkeypatch, tmp_path):
+    """Only a missing file means no instructions; the caller decides the rest."""
+    from cowork.services.files import read_project_context
+
+    (tmp_path / ".anton").mkdir()
+    (tmp_path / ".anton" / "anton.md").write_text("Answer in French.")
+
+    def denied(path, flags):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr("cowork.services.files.open_fd", denied)
+
+    with pytest.raises(PermissionError):
+        read_project_context(tmp_path, files_known=False, cloud=False)
+
+
+def test_a_project_path_that_is_a_file_holds_neither(tmp_path):
+    from cowork.services.files import ProjectContext, read_project_context
+
+    project = tmp_path / "project"
+    project.write_text("x")
+
+    assert read_project_context(project, files_known=False, cloud=False) == ProjectContext(False, False)
+
+
+def test_an_anton_entry_that_is_a_file_means_no_instructions(tmp_path):
+    from cowork.services.files import ProjectContext, read_project_context
+
+    (tmp_path / ".anton").write_text("x")
+
+    assert read_project_context(tmp_path, files_known=False, cloud=False) == ProjectContext(False, False)
+
+
+@pytest.mark.parametrize("shape", ["directory", "fifo"])
+def test_instructions_that_are_not_a_regular_file_are_none(tmp_path, shape):
+    """As in ``stage_project_instructions``: only a regular file gives the agent instructions,
+    and a pipe at that path is never opened, so the read cannot block."""
+    import os
+
+    from cowork.services.files import ProjectContext, read_project_context
+
+    instructions = tmp_path / ".anton" / "anton.md"
+    instructions.parent.mkdir()
+    if shape == "directory":
+        instructions.mkdir()
+    else:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("no named pipes on this platform")
+        os.mkfifo(instructions)
+
+    assert read_project_context(tmp_path, files_known=True, cloud=False) == ProjectContext(True, False)
+
+
+@pytest.mark.parametrize("gone", [FileNotFoundError, NotADirectoryError])
+def test_instructions_removed_after_the_file_check_are_none(monkeypatch, tmp_path, gone):
+    """The file, or its ``.anton`` folder, can go between the check and the read."""
+    from cowork.services.files import ProjectContext, read_project_context
+
+    (tmp_path / ".anton").mkdir()
+    (tmp_path / ".anton" / "anton.md").write_text("Answer in French.")
+
+    def removed(path, flags):
+        raise gone(2, "gone", str(path))
+
+    monkeypatch.setattr("cowork.services.files.open_fd", removed)
+
+    assert read_project_context(tmp_path, files_known=True, cloud=False) == ProjectContext(True, False)
+
+
+def test_read_project_context_raises_a_failed_instructions_stat(monkeypatch, tmp_path):
+    """A stat that fails for any reason but a missing path raises too."""
+    from cowork.services.files import read_project_context
+
+    (tmp_path / ".anton").mkdir()
+    (tmp_path / ".anton" / "anton.md").write_text("Answer in French.")
+    def denied(fd):
+        raise PermissionError("stat failed")
+
+    monkeypatch.setattr("cowork.services.files.os.fstat", denied)
+
+    with pytest.raises(PermissionError):
+        read_project_context(tmp_path, files_known=True, cloud=False)
+
+def test_the_context_note_names_without_contents_and_stays_bounded():
+    from cowork.handlers.response_routing import context_note
+
+    note = context_note(
+        connectors=["hubspot"], project_files=[f"file_{n}.csv" for n in range(40)],
+        attached_files=["deck.pdf"], instructions="  You help\tthe sales team.  ",
+    )
+
+    lines = note.splitlines()
+    assert lines[0] == "Connected connectors: hubspot"
+    assert lines[1].startswith("Files in the current project: file_0.csv, file_1.csv")
+    assert lines[1].endswith("file_29.csv (and 10 more)")
+    assert lines[2] == "Files attached earlier in this conversation: deck.pdf"
+    assert lines[3] == "Project instructions begin: You help the sales team."
+    assert context_note(connectors=[], project_files=[], attached_files=[], instructions="") == ""
+
+
+def test_jevs_history_makes_room_for_the_context_note():
+    from cowork.handlers.response_routing import JEV_HISTORY_CHARS, fit_jev_history
+
+    messages = [
+        {"role": "user", "content": "a" * 10_000},
+        {"role": "assistant", "content": "b" * 10_000},
+        {"role": "user", "content": "latest"},
+    ]
+
+    assert fit_jev_history(messages, reserve=0) == messages
+    fitted = fit_jev_history(messages, reserve=JEV_HISTORY_CHARS - 15_000)
+    # The oldest go first, and the view still starts on a user message.
+    assert fitted == [messages[-1]]
+
+
+@pytest.mark.parametrize(
+    ("entries", "names"),
+    [
+        ([], []),
+        # The server's own folders, in any case, and files the OS leaves.
+        ([".anton/", "conversations/", "skills/", "Skills/"], []),
+        (["desktop.ini", "Thumbs.db"], []),
+        (["research/"], []),
+        # Files first, then one folder down, in the order the folder lists them.
+        (["research/notes.md", "b.csv", "A.md"], ["A.md", "b.csv", "research/notes.md"]),
+        ([".anton/", "conversations/", "notes.md"], ["notes.md"]),
+    ],
+)
+def test_project_file_names_lists_only_what_there_is_to_read(tmp_path, entries, names):
+    from cowork.services.files import project_file_names
+
+    for entry in entries:
+        path = tmp_path / entry
+        if entry.endswith("/"):
+            path.mkdir(exist_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x")
+
+    found = project_file_names(tmp_path)
+    assert sorted(found) == sorted(names)
+    # The folder's own files come before what is one folder down.
+    nested = [n for n in found if "/" in n]
+    assert found[len(found) - len(nested):] == nested
+
+
+def test_project_file_names_stops_at_its_limit_and_a_missing_folder_has_none(tmp_path):
+    from cowork.services.files import project_file_names
+
+    for n in range(5):
+        (tmp_path / f"f{n}.md").write_text("x")
+
+    found = project_file_names(tmp_path, limit=3)
+    assert len(found) == 3 and set(found) <= {f"f{n}.md" for n in range(5)}
+    assert project_file_names(tmp_path / "moved-away") == []
+
+
+def test_project_instructions_line_reads_the_first_line_and_follows_no_link(tmp_path):
+    from cowork.services.files import project_instructions_line
+
+    (tmp_path / ".anton").mkdir()
+    assert project_instructions_line(tmp_path) == ""
+    (tmp_path / "elsewhere.md").write_text("secret")
+    (tmp_path / ".anton" / "anton.md").symlink_to(tmp_path / "elsewhere.md")
+    assert project_instructions_line(tmp_path) == ""
+    (tmp_path / ".anton" / "anton.md").unlink()
+    (tmp_path / ".anton" / "anton.md").write_text("\n\n## Be brief\nsecond")
+    assert project_instructions_line(tmp_path) == "Be brief"
+
+
+@pytest.mark.parametrize(
+    ("rows", "names"),
+    [([SimpleNamespace(filename="deck.pdf"), SimpleNamespace(filename=None)], ("deck.pdf",)), ([], ())],
+)
+def test_reads_attached_files_names_the_attachments_from_any_turn(monkeypatch, rows, names):
     from uuid import uuid4
 
     import cowork.handlers.responses as responses
 
     monkeypatch.setattr(responses, "FileService", lambda _s: SimpleNamespace(list_file_rows=lambda _purpose: rows))
 
-    assert ResponsesHandler._reads_attached_files(SimpleNamespace(), conversation_id=uuid4()) is attached
+    assert ResponsesHandler._reads_attached_files(SimpleNamespace(), conversation_id=uuid4()) == names
 
 
 @pytest.mark.asyncio
-async def test_failed_files_reads_count_as_files(monkeypatch):
-    """A failed read only takes the web away from the direct answer."""
+async def test_failed_context_reads_leave_the_note_without_them(monkeypatch):
+    """A note Jev can't have is only a note without names: never a failed turn."""
     from uuid import uuid4
 
     import cowork.handlers.responses as responses
@@ -797,14 +1187,65 @@ async def test_failed_files_reads_count_as_files(monkeypatch):
     async def efs_fails(*_args, **_kwargs):
         raise RuntimeError("store gone")
 
+    async def connections_fail(_scope):
+        raise RuntimeError("auth down")
+
     rolled_back = []
     monkeypatch.setattr(responses, "FileService", lambda _s: SimpleNamespace(list_file_rows=fail))
     monkeypatch.setattr(responses, "run_efs", efs_fails)
+    monkeypatch.setattr(responses, "listed_connections", connections_fail)
     session = SimpleNamespace(rollback=lambda: rolled_back.append(True))
 
-    assert ResponsesHandler._reads_attached_files(session, conversation_id=uuid4()) is True
+    assert ResponsesHandler._reads_attached_files(session, conversation_id=uuid4()) is None
     assert rolled_back == [True]
-    assert await ResponsesHandler()._project_has_files("/projects/p") is True
+    note = await ResponsesHandler()._jev_context_note(
+        project_path="/projects/p", attached_files=("deck.pdf",), disabled=None,
+    )
+    assert note.text == "Files attached earlier in this conversation: deck.pdf"
+    # Parts it couldn't read: the note may not relax the files rule.
+    assert note.complete is False and note.may_have_files is True
+
+
+@pytest.mark.asyncio
+async def test_a_failed_project_read_counts_as_files_and_instructions(monkeypatch):
+    """Routing failures fail open to the agent: the turn goes there, as a
+    router fallback (router_unavailable), never labeled project_instructions,
+    and, as with instructions it may hold, with no gate key and no first take."""
+    import cowork.handlers.responses as responses
+    from cowork.services.files import ProjectContext
+
+    async def efs_fails(*_args, **_kwargs):
+        raise PermissionError("store gone")
+
+    async def no_router(**_kwargs):
+        pytest.fail("decide_route must not run")
+
+    async def no_mint():
+        pytest.fail("no gate key is minted")
+
+    monkeypatch.setattr(responses, "run_efs", efs_fails)
+    handler = _routing_handler(monkeypatch)
+    monkeypatch.setattr(responses, "decide_route", no_router)
+    monkeypatch.setattr(handler, "_router_binding", no_mint)
+
+    project = await handler._read_project_context("/projects/p", files_known=False)
+    decision, turn_llm = await handler._route_request(
+        conversation_id=None,
+        gate_rows=[],
+        harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False,
+        has_disabled_connections=False,
+        has_files=project.has_files,
+        has_instructions=project.has_instructions,
+        project_unread=project.unread,
+        first_take=True,
+    )
+
+    assert project == ProjectContext(has_files=True, has_instructions=False, unread=True)
+    assert (decision, turn_llm) == (
+        RouteDecision(route=DELEGATED_AGENTIC, reason="router_unavailable", fallback=True), None,
+    )
+    assert getattr(handler, "first_take", None) is None
 
 
 @pytest.mark.asyncio
@@ -829,7 +1270,6 @@ async def test_route_request_does_not_hand_the_composer_pick_to_the_gate(monkeyp
         gate_rows=[],
         harness_input=[{"type": "text", "text": "Hello"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert "model_override" not in seen
@@ -871,7 +1311,6 @@ async def test_ineligible_route_skips_the_history_query(monkeypatch):
         harness_input=start.harness_input,
         gate_rows=start.gate_rows,
         has_attachments=True,
-        has_disabled_connections=False,
     )
 
     assert start.gate_rows == []
@@ -902,7 +1341,6 @@ async def test_history_query_failure_fails_open(monkeypatch):
         harness_input=[{"type": "text", "text": "Hello"}],
         gate_rows=rows,
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert rows is None
@@ -1002,7 +1440,6 @@ async def test_pre_minted_binding_skips_settings_and_is_used(monkeypatch):
         history=[{"role": "user", "content": "Hello"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=RouterBinding(provider=provider, model="minds-free", label="minds_cloud"),
     )
 
@@ -1086,7 +1523,6 @@ async def test_router_binding_mints_per_turn_key_in_hosted_org_mode(monkeypatch)
             history=[{"role": "user", "content": "Hello"}],
             has_non_text_input=False,
             has_attachments=False,
-            has_disabled_connections=False,
             binding=binding,
         )
     finally:
@@ -1291,7 +1727,7 @@ async def test_produce_direct_persists_before_emitting_and_roots_metadata(monkey
         "ConversationService",
         lambda scoped: SimpleNamespace(
             save_user_message=lambda cid, content, pending=False: calls.append("save_user") or SimpleNamespace(id=_uuid4()),
-            save_assistant_turn=lambda cid, text, events, harness=None: calls.append("save_assistant"),
+            save_assistant_turn=lambda cid, text, events, harness=None, tool_rows=None: calls.append("save_assistant"),
         ),
     )
 
@@ -1451,7 +1887,7 @@ def _saving_conversation_service(monkeypatch, saved: dict):
 
     import cowork.handlers.responses as responses
 
-    def save_assistant_turn(cid, text, events, harness=None):
+    def save_assistant_turn(cid, text, events, harness=None, tool_rows=None):
         saved["events"] = events
         return SimpleNamespace(id=_uuid4())
 
@@ -1849,7 +2285,6 @@ async def test_router_unavailable_keeps_model_attribution(monkeypatch):
         history=[{"role": "user", "content": "Hello"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
     )
 
     assert decision.route == DELEGATED_AGENTIC
@@ -1890,7 +2325,6 @@ async def _route_on(provider):
         history=[{"role": "user", "content": "What is a bar chart good for?"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=RouterBinding(provider=provider, model="gpt-6-luna", label="openai_compatible"),
     )
 
@@ -2170,6 +2604,7 @@ async def test_gate_delegates_an_empty_or_truncated_answer():
     assert await _gate(_binding(_StreamProvider([_text("  "), _complete()])), history=HISTORY) is None
     assert await _gate(_binding(_StreamProvider([_complete()])), history=HISTORY) is None
     assert await _gate(_binding(_StreamProvider([])), history=HISTORY) is None
+    assert await _gate(_binding(_StreamProvider([_text("I can't")])), history=HISTORY) is None
     truncated = _StreamProvider([_text("a long answer that"), _complete("max_tokens")])
     assert await _gate(_binding(truncated), history=HISTORY) is None
 
@@ -2490,7 +2925,6 @@ async def test_gate_answer_naming_a_foreign_product_is_discarded_and_delegated()
         history=[{"role": "user", "content": "how do i install this on my pc"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=RouterBinding(provider=provider, model="minds-free", label="minds_cloud"),
     )
 
@@ -2510,7 +2944,6 @@ async def test_clean_direct_answer_still_ships():
         history=[{"role": "user", "content": "is there a shortcut?"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=RouterBinding(provider=provider, model="minds-free", label="minds_cloud"),
     )
 
@@ -2555,7 +2988,6 @@ async def test_product_identity_questions_never_answer_with_a_competitor(questio
         history=[{"role": "user", "content": question}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=RouterBinding(provider=provider, model="minds-free", label="minds_cloud"),
     )
 
@@ -2675,7 +3107,6 @@ async def test_answer_denying_our_product_is_discarded_with_its_own_reason():
         history=[{"role": "user", "content": "what is MindsHub Cowork?"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=RouterBinding(provider=provider, model="minds-free", label="minds_cloud"),
     )
 
@@ -2826,7 +3257,6 @@ async def test_streamed_gate_answer_naming_the_gate_tool_is_discarded_and_delega
         history=[{"role": "user", "content": "list the tools you have access to"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=_binding(provider),
     )
 
@@ -2934,17 +3364,16 @@ async def test_streamed_gate_answer_asking_a_question_is_discarded_and_delegated
         history=[{"role": "user", "content": "compare the base plan with the demand surge scenario"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=_binding(provider),
     )
 
-    from cowork.handlers.response_routing import imitates_approval
+    from cowork.handlers.response_routing import denies_agent_capability, imitates_approval
 
-    # The approval-imitation check runs first; an answer it catches ("Where
-    # should I get the data?") keeps that reason.
-    expected = (
-        "router_answer_imitated_approval" if imitates_approval(answer) else "router_answer_asked_question"
-    )
+    expected = "router_answer_asked_question"
+    if imitates_approval(answer):
+        expected = "router_answer_imitated_approval"
+    elif denies_agent_capability(answer):
+        expected = "router_answer_denied_capability"
     assert decision.route == DELEGATED_AGENTIC
     assert decision.reason == expected
     assert decision.text == ""
@@ -2960,7 +3389,6 @@ async def test_short_greeting_with_a_question_still_routes_direct():
         history=[{"role": "user", "content": "hi"}],
         has_non_text_input=False,
         has_attachments=False,
-        has_disabled_connections=False,
         binding=_binding(provider),
     )
 
@@ -3107,6 +3535,7 @@ def _gate_spy(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompt", [
     "Summarise source.json for me.",
+    "Who is the porter in chapter.txt?",
     "Is Q3_forecast.xlsx up to date?",
     "Compare data/orders.csv with the last run",
     "Make report.html easier to read.",
@@ -3122,6 +3551,8 @@ async def test_naming_a_file_delegates_without_gate_call(monkeypatch, prompt):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prompt", [
     "What is a .csv file?",
+    "What is a .txt file?",
+    "What is robots.txt?",
     "Explain the difference between HTML and Markdown.",
     "Use JSON or YAML for config?",
 ])
@@ -3142,6 +3573,414 @@ async def test_only_the_latest_prompt_is_checked_for_file_names(monkeypatch):
     decision = await _route(history)
     assert decision.route == DIRECT_CONTEXT and seen
 
+
+
+
+# --- turns that need the agent, on both routers -------------------------------
+#
+# Jev decides on MindsHub and the LLM gate on other providers (and when Jev
+# refuses or fails). Each rule below holds on both.
+
+
+_MEMORY_PROMPT = "Please remember this for my later chats: my preferred chart color is teal (#008080)."
+
+
+def _jev_must_not_run():
+    async def ask(_messages):
+        pytest.fail("Jev must not be asked")
+
+    return ask
+
+
+def _jev_answers(**fields):
+    from cowork.handlers import jev_route
+
+    async def ask(_messages):
+        return jev_route.JevRoute(**fields)
+
+    return ask
+
+
+async def _route_turn(prompt, **kwargs):
+    return await decide_route(
+        history=[{"role": "user", "content": prompt}],
+        has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_jev", [False, True], ids=["llm_gate", "jev"])
+@pytest.mark.parametrize("prompt", [
+    _MEMORY_PROMPT,
+    "Keep this in mind: I prefer teal for charts.",
+    "Recuerda que prefiero el color verde azulado para los gráficos.",
+])
+async def test_a_memory_request_goes_to_the_agent_without_a_router_call(monkeypatch, on_jev, prompt):
+    _no_gate(monkeypatch)
+    decision = await _route_turn(prompt, jev=_jev_must_not_run() if on_jev else None)
+    assert decision == RouteDecision(route=DELEGATED_AGENTIC, reason="memory_request")
+
+
+@pytest.mark.parametrize("prompt", [
+    _MEMORY_PROMPT,
+    "From now on, answer in Spanish.",
+    "Keep in mind that our fiscal year starts in April.",
+    "Forget what I said about the budget.",
+    "My preferred chart color is teal (#008080). Please remember this for my later chats.",
+    "Ok, remember that I prefer teal charts.",
+    "I'd like you to remember that my preferred chart color is teal.",
+    "Forget everything about my chart colors.",
+    "Please forget the chart color I told you.",
+    "Prefiero verde. Recuerda esto para mis conversaciones.",
+    "Prefiro verde. Lembre-se de que uso essa cor.",
+    "Use this in future conversations too.",
+    "That works. Use EUR in every chat.",
+    "Could you please remember to call me Kai?",
+    "Forget everything you know about me.",
+    # The words of a request need not sit side by side.
+    "Keep this in mind: I prefer teal for charts.",
+    "Bear that in mind for next time.",
+    "For future reference, my preferred chart color is teal.",
+    "Take note: I'm allergic to peanuts.",
+    "Store my preferred date format as DD/MM/YYYY.",
+    "Can you retain my preference for dark-mode dashboards across sessions?",
+    # Spanish and Portuguese.
+    "Recuerda que mi color preferido para los gráficos es el verde.",
+    "Recuérdalo para mis próximos chats: prefiero barras.",
+    "Acuérdate de que trabajo en Bogotá.",
+    "No olvides que trabajo en Bogotá.",
+    "Olvida lo que te dije sobre el presupuesto.",
+    "Memoriza esto: mi equipo es Ana y Raj.",
+    "Guarda esto en tu memoria: mi jefa es Marta.",
+    "A partir de ahora responde siempre en español.",
+    "De ahora en adelante usa el color verde.",
+    "Lembre-se de que prefiro gráficos em azul.",
+    "Não esqueça que trabalho em Lisboa.",
+    "Esqueça o meu endereço antigo.",
+    "Lembre que prefiro tabelas.",
+    "Guarde isso para as próximas conversas.",
+    "Registre minha preferência por gráficos.",
+    "Recuérdame que prefiero el formato de 24 horas.",
+    "Por favor, anota que prefiero los gráficos de barras.",
+    "Note that I prefer metric units.",
+    "Make a note of it for later.",
+    "Please remember: I work in Vienna.",
+    "Could you keep in mind that our fiscal year starts in May?",
+    "Olvídate de mi dirección anterior.",
+    "Lembre-se do meu formato preferido.",
+])
+def test_memory_requests_are_named(prompt):
+    from cowork.handlers.response_routing import names_memory_request
+
+    assert names_memory_request(prompt) is not None
+
+
+@pytest.mark.parametrize("prompt", [
+    "Hi", "thanks!", "explain a p-value", "What is the capital of France?", "Is Remembrance Day a holiday?",
+    # Words that come mostly in general questions are not on the list.
+    "I forgot my password, how do I reset it?",
+    'Translate "Please remember this for my later chats."',
+    "Hi. Do you remember who won the 1998 World Cup?",
+    "What's the economic outlook going forward?",
+    "Let's say the team had forgotten to renew the certificate: what breaks?",
+    "¿Recuerdas quién ganó el mundial de 1998?",
+    "Do you remember who won the 1998 World Cup?",
+    "How do I memorize a keyboard shortcut?",
+    "Keep in mind I'm a beginner: what's compound interest?",
+    "Note that the sample is small. What does its mean tell us?",
+    "Note that my sample is small. Is its mean reliable?",
+    "Keep in mind that our sample is small: how wide is its confidence interval?",
+    "Eso me recuerda: ¿qué es un intervalo de confianza?",
+    "Recuérdame qué significa el término EBITDA.",
+    "Você se lembra de quem ganhou a Copa de 1998?",
+    "O que significa a expressão ‘guarde isso’?",
+])
+def test_plain_questions_are_not_memory_requests(prompt):
+    from cowork.handlers.response_routing import names_memory_request
+
+    assert names_memory_request(prompt) is None
+
+
+def test_memory_request_search_keeps_late_instructions_and_excludes_the_boundary():
+    from cowork.handlers.response_routing import names_memory_request
+
+    prefix = "Here is the report.\n" + " \n" * 500
+    assert names_memory_request(prefix + "  Forget the chart color I told you.") == "forget the chart color i told you"
+    assert names_memory_request(prefix + "  Thanks, please use EUR in future chats.") == "thanks, please use eur in future chats"
+    assert names_memory_request(prefix + "Great, thanks.\nWhat is the exchange rate?") is None
+
+
+@pytest.mark.asyncio
+async def test_a_change_word_keeps_its_reason_beside_a_memory_word(monkeypatch):
+    _no_gate(monkeypatch)
+    decision = await _route_turn("Remember to email the summary to the planning team.")
+    assert decision.reason == "write_or_approval_request"
+
+
+_DENYING_ANSWERS = [
+    "I can’t forget your preferences.",
+    "Não tenho acesso aos seus arquivos.",
+    "No puedo buscar en la web.",
+    "I can't save preferences for later chats here, but you can note: preferred chart color teal (#008080).",
+    "I don't have access to information about specific staff members at the Riverside Auction House or other "
+    "businesses... I'd recommend visiting their official website.",
+    "I can’t remember anything between chats.",
+    "I’m unable to open links.",
+    "I am not able to look at your files.",
+    "I won't be able to recall this next time.",
+    "I have no access to your project.",
+    "I don't retain information between sessions.",
+    "I have no memory of previous conversations.",
+    "I don't currently have access to your files.",
+    "I don't have real-time access to the web.",
+    "As an AI, I don't have personal memories.",
+    # An adverb before the verb.
+    "I currently can't access your files.",
+    "I'm currently unable to access your files.",
+    "I'm not currently able to access your files.",
+    # A modifier before memory, and the other ways to say "can't".
+    "I don't have persistent memory between chats.",
+    "I don't have long-term memory.",
+    "I don't have a memory feature, so I can't hold on to your teal preference.",
+    "I have no persistent memory.",
+    "I lack persistent memory.",
+    "I have no ability to remember what you said across chats.",
+    "Retaining information between chats isn't something I can do.",
+    "Memory isn't something I have access to.",
+    "My memory resets with every chat.",
+    "There's no way for me to save that.",
+    "I don't have the capability to remember.",
+    "I lack the ability to remember past chats.",
+    "I'm not capable of saving preferences.",
+    "I have no way to save that.",
+    "I won't remember this in future chats.",
+    "I won't keep your preferences between chats.",
+    "I won't save that for next time.",
+    "I'm not going to remember this next time.",
+    # Cowork as the subject.
+    "Cowork can't save preferences between chats.",
+    "Cowork doesn't have memory.",
+    "This assistant can't remember previous chats.",
+    # Search, which the agent has.
+    "I can't look up live stock prices.",
+    "I can't search the web for current prices.",
+    # Spanish and Portuguese.
+    "No puedo guardar preferencias entre conversaciones.",
+    "Lo siento, no tengo acceso a tus archivos.",
+    "No tengo memoria entre chats.",
+    "No puedo ver tus archivos.",
+    "No puedo abrir los documentos que subiste.",
+    "Não consigo guardar as suas preferências entre conversas.",
+    "Não consigo ler os seus arquivos.",
+    "Não tenho memória entre conversas.",
+]
+_PLAIN_ANSWERS = [
+    "Hello! How can I help you today?",
+    "Paris is the capital of France.",
+    "I don't know who won that drawing.",
+    "I don't have information about the attendance.",
+    "Playing the piano isn't something I can do.",
+    "You can't divide by zero.",
+    "A p-value is the probability of seeing results at least as extreme as yours if the null hypothesis is true.",
+    # Honest "I can't" and "I don't": idioms, quotes and privacy answers.
+    "I can't see any reason why that formula would fail; the ranges match.",
+    "I can't see why that would fail.",
+    "I can't read your mind, so tell me which option you prefer!",
+    "I can't open a bank account on your behalf, but here are the usual steps.",
+    'If a client says "I can\'t read this chart", the usual fix is to simplify the axes.',
+    "In English that is: “I can’t open the file.”",
+    "Se dice: «I don’t have access to the folder.»",
+    "I don't store your passwords anywhere, and I never will.",
+    "No, I don't retain your data for training.",
+    "I don't remember the exact number, but it was around 4 million.",
+    "I won't keep you long: the answer is 42.",
+    "No puedo ver por qué falla tu fórmula sin más contexto.",
+    "No puedo leer la mente, pero aquí va una idea.",
+    "Não consigo ver por que a fórmula falha sem mais contexto.",
+    # What Cowork can't do on a surface is a product fact, not a denial.
+    "Cowork can't read local folders in the browser — that's desktop only.",
+    "No puedo predecir el mercado de valores.",
+    "Não posso prever o mercado de ações.",
+]
+
+
+@pytest.mark.parametrize("answer", _DENYING_ANSWERS)
+def test_capability_denials_are_named(answer):
+    from cowork.handlers.response_routing import denies_agent_capability
+
+    assert denies_agent_capability(answer) is not None
+
+
+@pytest.mark.parametrize("answer", _PLAIN_ANSWERS)
+def test_plain_answers_deny_nothing(answer):
+    from cowork.handlers.response_routing import denies_agent_capability, promises_memory
+
+    assert denies_agent_capability(answer) is None
+    assert promises_memory(answer) is None
+
+
+_PROMISING_ANSWERS = [
+    "I’ll forget it.",
+    "Got it! I'll keep teal in mind for your charts.",
+    "Sure, I'll remember that you prefer teal.",
+    "I will remember your preference.",
+    "Of course, I'll bear that in mind.",
+    "Noted for next time: teal charts.",
+    "I'll store this for next time.",
+    "Lo recordaré para la próxima vez.",
+    "I’ve stored your chart color for next time.",
+    "Vou lembrar disso na próxima vez.",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", _PROMISING_ANSWERS)
+async def test_an_llm_gate_answer_promising_to_remember_is_not_shipped(answer):
+    """Only the agent saves anything, so the router's promise is false."""
+    provider = _StreamProvider([_text(answer), _complete()])
+    decision = await _route_turn("I prefer teal for charts.", binding=_binding(provider))
+    assert (decision.route, decision.reason, decision.text) == (
+        DELEGATED_AGENTIC, "router_answer_promised_memory", "",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", _DENYING_ANSWERS)
+async def test_an_llm_gate_answer_denying_what_the_agent_can_do_is_not_shipped(answer):
+    """Through the real gate, streamed in two pieces, so the check reads the whole answer."""
+    provider = _StreamProvider([_text(answer[:10]), _text(answer[10:]), _complete()])
+    decision = await _route_turn("Who works at the auction house?", binding=_binding(provider))
+    assert (decision.route, decision.reason, decision.text) == (
+        DELEGATED_AGENTIC, "router_answer_denied_capability", "",
+    )
+    assert decision.fallback is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", _PLAIN_ANSWERS)
+async def test_a_plain_llm_gate_answer_still_ships(answer):
+    provider = _StreamProvider([_text(answer), _complete()])
+    decision = await _route_turn("hello there", binding=_binding(provider))
+    assert (decision.route, decision.text) == (DIRECT_CONTEXT, answer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("jev_error", [None, "http_403"], ids=["llm_gate", "jev_fallback"])
+async def test_files_send_an_llm_gate_turn_to_the_agent(monkeypatch, jev_error):
+    _no_gate(monkeypatch)
+    jev = _jev_answers(error=jev_error) if jev_error else None
+    decision = await _route_turn("Who is the porter at the Holt Saleroom?", has_files=True, jev=jev)
+    assert decision == RouteDecision(route=DELEGATED_AGENTIC, reason="files_present")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", ["Hi", "explain a p-value", "Do you remember who won the 1998 World Cup?"])
+async def test_plain_turns_stay_direct_on_the_llm_gate(monkeypatch, prompt):
+    seen = _gate_spy(monkeypatch)
+    decision = await _route_turn(prompt)
+    assert decision.reason == "router_direct_response" and seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("prompt", "has_files"), [("Hi", False), ("explain a p-value", False), ("Do you remember who won the 1998 World Cup?", False), ("Hi", True)])
+async def test_plain_turns_stay_direct_on_jev(monkeypatch, prompt, has_files):
+    _no_gate(monkeypatch)
+    decision = await _route_turn(
+        prompt, has_files=has_files, jev=_jev_answers(direct=True, p_direct=0.95, needs_search=False),
+    )
+    assert (decision.route, decision.reason) == (DIRECT_CONTEXT, "jev_direct")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_jev", [False, True], ids=["llm_gate", "jev"])
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+async def test_handle_sends_a_turn_in_a_project_with_instructions_to_the_agent(
+    monkeypatch, caplog, tmp_path, on_jev, stream,
+):
+    """A real `.anton/anton.md`, read by `handle()` on the file store's threads."""
+    import logging
+    from uuid import uuid4
+
+    import cowork.handlers.responses as responses
+    from cowork.schemas.responses import ResponsesRequest
+
+    (tmp_path / ".anton").mkdir()
+    (tmp_path / ".anton" / "anton.md").write_text("Always answer in French.")
+    handler = _routing_handler(monkeypatch)
+    conv_id = uuid4()
+    monkeypatch.setattr(
+        responses,
+        "ConversationService",
+        lambda scoped: SimpleNamespace(
+            get_conversation=lambda _cid: SimpleNamespace(id=conv_id, project=SimpleNamespace(path=str(tmp_path))),
+            message_count=lambda _conversation: 0,
+            record_turn_picks=lambda **_picks: None,
+            get_recent_messages=lambda *_a, **_k: [],
+        ),
+    )
+
+    calls: list[str] = []
+
+    async def mint():
+        calls.append("mint")
+        return None, None
+
+    def first_take(*_args, **_kwargs):
+        calls.append("first_take")
+
+    if on_jev:
+        handler._jev_gate = lambda _turn_llm: _jev_must_not_run()
+    monkeypatch.setattr(handler, "_router_binding", mint)
+    monkeypatch.setattr(responses, "_start_first_take", first_take)
+    _no_gate(monkeypatch)
+
+    class StopBeforeAgent(Exception):
+        pass
+
+    def stop_before_agent():
+        raise StopBeforeAgent
+
+    monkeypatch.setattr(handler, "_get_harness", stop_before_agent)
+    caplog.set_level(logging.INFO, logger=responses.__name__)
+    with pytest.raises(StopBeforeAgent):
+        await handler.handle(ResponsesRequest(input="Hi", conversation=str(conv_id), stream=stream))
+
+    (record,) = [row for row in caplog.records if getattr(row, "event", None) == "router_route"]
+    assert record.reason == "project_instructions"
+    # As with an always-on skill: no gate key minted and no first take written
+    # without the instructions, streamed or not.
+    assert calls == []
+
+
+def test_both_routers_are_told_to_hand_these_turns_over():
+    from cowork.handlers import direct_answer
+    from cowork.handlers.response_routing import _SYSTEM_PROMPT, denies_agent_capability
+
+    gate = " ".join(_SYSTEM_PROMPT.split())
+    answer = " ".join(direct_answer._SYSTEM_PROMPT.split())
+    assert "Delegate any request to remember, save or forget something for later" in gate
+    # The gate runs only on turns with no files (`files_present` returns
+    # first), so a files line could only take general questions from it.
+    assert "files or project" not in gate
+    assert "about the user's own preferences or about something they said in another conversation" in gate
+    assert "any request to remember or forget something" in answer
+    # Both name what the agent can do and the answer check refuses a denial
+    # of (denies_agent_capability), in the same words. A line against every
+    # "can't" would send general questions whose honest answer is no, such
+    # as dividing by zero, to the agent.
+    never_deny = (
+        "Never say you can't save, remember, search, look up or access something, "
+        "or open or read the user's files:"
+    )
+    assert f"{never_deny} delegate it instead." in gate
+    assert f"{never_deny} call the delegate tool instead." in answer
+    assert "Never say you can't do something" not in gate + answer
+    for denial in (
+        "I can't save that", "I can't remember that", "I can't search for that",
+        "I can't look up that", "I can't access that", "I can't open your files", "I can't read your files",
+    ):
+        assert denies_agent_capability(denial), denial
 
 
 def test_progress_lines_describe_each_step_and_flag_the_running_one():
@@ -3253,7 +4092,6 @@ async def test_a_failed_gate_revokes_the_key_it_minted(monkeypatch):
         gate_rows=[],
         harness_input=[{"type": "text", "text": "Hello"}],
         has_attachments=False,
-        has_disabled_connections=False,
     )
     assert decision.fallback is True
     assert turn_llm is None
@@ -3297,7 +4135,6 @@ async def test_a_failed_gate_cancels_the_first_take_before_revoking_its_key(monk
         gate_rows=[],
         harness_input=[{"type": "text", "text": "Hello"}],
         has_attachments=False,
-        has_disabled_connections=False,
         first_take=True,
     )
     assert decision.fallback is True
@@ -3335,7 +4172,6 @@ async def test_a_gate_cancelled_after_its_mint_revokes_the_key(monkeypatch):
             gate_rows=[],
             harness_input=[{"type": "text", "text": "Hello"}],
             has_attachments=False,
-            has_disabled_connections=False,
         )
     assert revoked == ["corr-gate"]
 
@@ -3536,7 +4372,6 @@ async def test_a_turn_about_a_doc_goes_to_the_agent_not_the_gate(monkeypatch, re
         harness_input=start.harness_input,
         gate_rows=start.gate_rows,
         has_attachments=False,
-        has_disabled_connections=False,
         has_doc=responses._turn_needs_doc_agent(request),
     )
 
@@ -3585,7 +4420,6 @@ async def test_with_a_doc_merely_open_the_llm_gate_decides_and_is_told_a_doc_is_
         gate_rows=[],
         harness_input=[{"type": "text", "text": block}, {"type": "text", "text": "Thanks!"}],
         has_attachments=False,
-        has_disabled_connections=False,
         doc_open=True,
     )
 
@@ -3659,3 +4493,235 @@ def test_a_new_conversation_is_titled_by_what_the_person_typed():
     assert _title_text(blocks) == "Give me three tips for a good team retro."
     # Nothing typed but the context: still a title, not an empty row.
     assert _title_text(blocks[:1]).startswith("<doc-view-context>")
+
+
+async def _route_with_note(monkeypatch, *, note, needs_search, project_path=None, attached=()):
+    """`_route_request` with Jev deciding direct and the context note `note`
+    (a coroutine function, or None for one that never arrives)."""
+    import cowork.handlers.responses as responses
+    from cowork.handlers import jev_route
+
+    handler = _routing_handler(monkeypatch)
+
+    async def ask(_messages):
+        await handler._jev_note()
+        return jev_route.JevRoute(direct=True, p_direct=0.9, needs_search=needs_search)
+
+    async def turn_gate(_turn_llm):
+        return ask, None
+
+    async def no_binding():
+        return None, None
+
+    handler._turn_gate = turn_gate
+    monkeypatch.setattr(handler, "_router_binding", no_binding)
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    decision, _ = await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "when was the airplane invented"}],
+        has_attachments=False, project_path=project_path, attached_files=attached,
+    )
+    return handler, decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "read_failed"])
+async def test_a_context_note_that_cannot_be_read_keeps_the_files_rule(monkeypatch, tmp_path, failure):
+    """ENG-6076 review: only a note read whole may relax the rule it replaced."""
+    import cowork.handlers.responses as responses
+    from cowork.handlers.responses import _ContextNote
+
+    monkeypatch.setattr(responses, "_CONTEXT_NOTE_SECONDS", 0.05)
+
+    async def note(**_kwargs):
+        if failure == "timeout":
+            await asyncio.sleep(5)
+        return _ContextNote(text="Connected connectors: hubspot", complete=False, may_have_files=True)
+
+    # A project that holds a file: what a timed-out note falls back to reading.
+    (tmp_path / "pipeline.csv").write_text("x")
+    project = str(tmp_path)
+    handler, decision = await _route_with_note(monkeypatch, note=note, needs_search=True, project_path=project)
+
+    assert decision.reason == "files_present"
+    assert handler._files_fallback is True
+    # And a direct answer that needs no web still gets none there.
+    handler2, decision2 = await _route_with_note(monkeypatch, note=note, needs_search=False, project_path=project)
+    assert decision2.reason == "jev_direct" and handler2._files_fallback is True
+
+
+@pytest.mark.asyncio
+async def test_a_note_that_cannot_be_read_relaxes_nothing_only_when_there_can_be_no_files(monkeypatch):
+    from cowork.handlers.responses import _ContextNote
+
+    async def note(**_kwargs):
+        return _ContextNote(text="", complete=False, may_have_files=False)
+
+    handler, decision = await _route_with_note(monkeypatch, note=note, needs_search=True, project_path=None)
+
+    assert decision.reason == "jev_direct" and handler._files_fallback is False
+
+
+@pytest.mark.asyncio
+async def test_a_note_read_whole_lets_jev_route_a_web_question_direct(monkeypatch):
+    from cowork.handlers.responses import _ContextNote
+
+    async def note(**_kwargs):
+        return _ContextNote(text="Files in the current project: a.csv", complete=True, may_have_files=True)
+
+    handler, decision = await _route_with_note(monkeypatch, note=note, needs_search=True)
+
+    assert decision.reason == "jev_direct" and handler._files_fallback is False
+
+
+@pytest.mark.asyncio
+async def test_the_context_note_is_read_only_when_jev_decides(monkeypatch):
+    """The LLM gate never reads it, so a turn on another provider pays nothing for it."""
+    import cowork.handlers.responses as responses
+
+    handler = _routing_handler(monkeypatch)
+    read = []
+
+    async def note(**_kwargs):
+        read.append(True)
+
+    async def fake_decide_route(**_kwargs):
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="router_declined_direct_response")
+
+    async def no_binding():
+        return None, None
+
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    monkeypatch.setattr(handler, "_router_binding", no_binding)
+    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
+    await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False, project_path="/projects/p",
+    )
+
+    assert read == []
+
+
+@pytest.mark.asyncio
+async def test_a_slow_context_note_delays_jev_no_longer_than_its_cap_from_its_own_start(monkeypatch, tmp_path):
+    """The note is read beside the gate's key mint, so a slow mint uses its
+    cap up; Jev then waits only what is left of it, and decides with the old
+    files rule (`_jev_note`)."""
+    import time as _time
+
+    import cowork.handlers.responses as responses
+    from cowork.handlers import jev_route
+    from cowork.handlers.responses import _ContextNote
+
+    monkeypatch.setattr(responses, "_CONTEXT_NOTE_SECONDS", 0.2)
+    handler = _routing_handler(monkeypatch)
+    asked_at = []
+
+    async def note(**_kwargs):
+        await asyncio.sleep(5)
+        return _ContextNote(text="never", complete=True, may_have_files=True)
+
+    async def may_decide():
+        return True
+
+    async def slow_mint():
+        await asyncio.sleep(0.15)
+        return None, None
+
+    async def ask(_messages):
+        waited = _time.monotonic()
+        await handler._jev_note()
+        asked_at.append(_time.monotonic() - waited)
+        return jev_route.JevRoute(direct=True, p_direct=0.9, needs_search=True)
+
+    async def turn_gate(_turn_llm):
+        return ask, None
+
+    handler._turn_gate = turn_gate
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    monkeypatch.setattr(handler, "_decision_model_may_decide", may_decide)
+    monkeypatch.setattr(handler, "_router_binding", slow_mint)
+    (tmp_path / "pipeline.csv").write_text("x")  # the fallback finds a file
+    started = _time.monotonic()
+    decision, _ = await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "when was the airplane invented"}],
+        has_attachments=False, project_path=str(tmp_path),
+    )
+
+    # 0.15 s of the 0.2 s cap went by during the mint: Jev waited the rest only.
+    assert asked_at[0] < 0.15
+    assert _time.monotonic() - started < 0.5
+    assert decision.reason == "files_present"
+
+
+@pytest.mark.asyncio
+async def test_a_note_started_beside_the_mint_is_dropped_when_no_decision_model_decides(monkeypatch):
+    import cowork.handlers.responses as responses
+
+    handler = _routing_handler(monkeypatch)
+    cancelled = asyncio.Event()
+
+    async def note(**_kwargs):
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def may_decide():
+        return True
+
+    async def no_binding():
+        await asyncio.sleep(0)
+        return None, None
+
+    async def fake_decide_route(**_kwargs):
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="router_declined_direct_response")
+
+    monkeypatch.setattr(handler, "_jev_context_note", note)
+    monkeypatch.setattr(handler, "_decision_model_may_decide", may_decide)
+    monkeypatch.setattr(handler, "_router_binding", no_binding)
+    monkeypatch.setattr(responses, "decide_route", fake_decide_route)
+    await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": "hi"}],
+        has_attachments=False, project_path="/projects/p",
+    )
+
+    await asyncio.wait_for(cancelled.wait(), 1)
+    assert handler._jev_note_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "My preferred chart color is teal (#008080). Please remember this for my later chats.",
+    "Please forget the chart color I told you.",
+    "Prefiero verde. Recuerda esto para mis conversaciones.",
+    "Prefiro verde. Lembre que gosto de verde.",
+])
+async def test_memory_requests_precede_the_gate_key_first_take_and_search(monkeypatch, text):
+    handler = _routing_handler(monkeypatch)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A memory request must not start a model call or a search")
+
+    monkeypatch.setattr(handler, "_router_binding", unexpected)
+    monkeypatch.setattr(handler, "_start_search", unexpected)
+    monkeypatch.setattr("cowork.handlers.responses._start_first_take", unexpected)
+    decision, key = await handler._route_request(
+        conversation_id=None, gate_rows=[], harness_input=[{"type": "text", "text": text}],
+        has_attachments=False, has_disabled_connections=False, first_take=True,
+    )
+    assert (decision.reason, key) == ("memory_request", None)
+
+
+def test_incomplete_project_reads_do_not_allow_a_direct_answer(monkeypatch, tmp_path):
+    from cowork.services import files
+
+    def truncated(project, *, state):
+        state.truncated = True
+        yield from ()
+
+    monkeypatch.setattr(files, "walk_ordinary_files", truncated)
+    (tmp_path / ".anton").mkdir()
+    (tmp_path / ".anton" / "anton.md").write_text(" " * 70000 + "Answer in French")
+    result = files.read_project_context(tmp_path, files_known=False, cloud=True)
+    assert result.has_files and result.has_instructions

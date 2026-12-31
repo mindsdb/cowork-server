@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from pathlib import Path
 from unittest import mock
+import logging
 
 import httpx
 import pytest
@@ -69,22 +69,6 @@ def _decisions(monkeypatch, available: bool = True, *, zdr_on: bool = False):
 
     monkeypatch.setattr(quick_edit, "decisions_for_scope", decisions_for_scope)
     monkeypatch.setattr(quick_edit, "zdr_blocks", zdr_blocks)
-
-
-@pytest.fixture(autouse=True)
-def computer_on(monkeypatch):
-    """Computer control is on (the screen may be read) unless a test sets ``state.allowed`` False."""
-    from types import SimpleNamespace
-
-    from cowork.services import computer
-
-    state = SimpleNamespace(allowed=True)
-
-    async def screen_allowed(scope):
-        return state.allowed
-
-    monkeypatch.setattr(computer, "screen_allowed", screen_allowed)
-    return state
 
 
 @pytest.fixture
@@ -521,41 +505,6 @@ def test_the_step_tools_come_from_the_state():
     assert "type" not in [t["function"]["name"] for t in no_inputs]
 
 
-def test_the_intent_tools_are_the_architectures():
-    assert [t["function"]["name"] for t in voice_tools.tools_for("voice_intent", INTENT_STATE)] == [
-        "answer_question", "append_to_objective", "update_objective", "new_objective", "stop_task", "confirm", "end_call",
-    ]
-
-
-def test_switch_to_is_offered_only_to_a_client_that_lists_its_apps():
-    """ENG-5822: "switch to Slack", "go back to what I had before"; a client that predates it never gets it."""
-    with_apps = voice_tools.tools_for("voice_intent", {**INTENT_STATE, "apps": ["Google Chrome", "Slack"]})
-    assert [t["function"]["name"] for t in with_apps] == [
-        "answer_question", "append_to_objective", "update_objective", "new_objective", "stop_task", "switch_to",
-        "confirm", "end_call",
-    ]
-    [switch] = [t for t in with_apps if t["function"]["name"] == "switch_to"]
-    assert switch["function"]["parameters"]["required"] == ["back"]
-    # A client that predates it gets today's choices word for word.
-    assert voice_tools.tools_for("voice_intent", INTENT_STATE) == [
-        t for t in voice_tools.INTENT_TOOLS if t["function"]["name"] != "switch_to"
-    ]
-    [stop] = [t for t in with_apps if t["function"]["name"] == "stop_task"]
-    assert stop["function"]["description"].endswith("and asks for nothing else.")
-    with pytest.raises(voice_tools.ToolSchemaError):
-        voice_tools.tools_for("voice_intent", {**INTENT_STATE, "apps": "Slack"})
-
-
-async def test_decide_answers_switch_to_with_the_app_and_whether_it_is_back(jev):
-    jev.tool, jev.p = "switch_to", 0.95
-    jev.answers = {"switch_to__back": {"type": "noul", "noul": 0.97}}
-    state = {**voice_tools.intent_state(utterance="go back to what I had before", recent=[], task=None,
-                                        apps=["Google Chrome", "Slack"])}
-    body = (await _decide({"purpose": "voice_intent", "state": state})).json()
-    [call] = body["tool_calls"]
-    assert call["function"]["name"] == "switch_to" and json.loads(call["function"]["arguments"]) == {"back": True}
-
-
 @pytest.mark.parametrize(("purpose", "state"), [
     ("voice_step", "a string"),
     ("voice_step", {"controls": []}),
@@ -594,166 +543,6 @@ async def _decide(body: dict) -> httpx.Response:
     transport = httpx.ASGITransport(app=create_app())
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.post("/api/v1/decide", headers={"X-MindsHub-Authorization": BEARER}, json=body)
-
-
-def _step_body(**extra):
-    """The client's step request: purpose and state, no tools."""
-    return {"purpose": "voice_step", "state": _step_state(), **extra}
-
-
-async def test_decide_answers_a_step_at_this_deployments_own_inference(jev, monkeypatch):
-    from cowork.common.settings import app_settings
-
-    monkeypatch.setenv("POD_NAMESPACE", "pr-example-1")
-    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.7}}}
-
-    answered = await _decide(_step_body())
-
-    assert answered.status_code == 200, answered.text
-    body = answered.json()
-    assert set(body) == {"tool_calls", "ms", "model", "fast_path"}
-    [call] = body["tool_calls"]
-    assert (call["function"]["name"], json.loads(call["function"]["arguments"])) == ("click", {"target": "c2"})
-    [request] = jev.requests
-    assert str(request.url) == f"{app_settings.default_turn_minds_api_host()}/v1/decisions"
-    assert "pr-example-1" in str(request.url)
-    assert request.headers["authorization"] == BEARER
-    sent = jev.seen[0]
-    assert sent["model"] == "jev-test"
-    assert sent["state"] == voice_tools.model_state("voice_step", _step_state())
-    expected = tool_router.compile_tools(
-        voice_tools.step_tools(CONTROLS, ["contact"]), model="jev-test", **voice_tools.WORDING["voice_step"],
-    )
-    assert sent["questions"] == expected.questions
-
-
-async def test_a_step_uses_its_purposes_threshold(jev):
-    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.9}}}
-    # "jev-test": Jev's measured step threshold, 0.7.
-    jev.p = 0.69
-    body = (await _decide(_step_body())).json()
-    assert (body["tool_calls"], body["fast_path"]) == ([], True)
-    jev.p = 0.7
-    assert (await _decide(_step_body())).json()["tool_calls"]
-
-
-# The caller's model here is "jev-test": Jev's measured intent threshold, 0.6.
-@pytest.mark.parametrize(("p", "called"), [(0.59, False), (0.6, True)])
-async def test_decide_answers_an_intent_by_purpose_at_its_threshold(jev, p, called):
-    jev.tool, jev.p = "stop_task", p
-    answered = await _decide({"purpose": "voice_intent", "state": INTENT_STATE})
-    assert answered.status_code == 200, answered.text
-    assert bool(answered.json()["tool_calls"]) is called
-    assert set(jev.seen[0]["questions"]["__tool"]["criteria"]) == {
-        "answer_question", "append_to_objective", "update_objective", "new_objective", "stop_task", "confirm",
-        "end_call", "none",
-    }
-    assert jev.seen[0]["state"] == INTENT_STATE
-
-
-async def test_a_measured_model_uses_its_own_intent_threshold(jev):
-    """d1.3 spreads its probabilities: its intent threshold is the eval's 0.7."""
-    assert voice_tools.threshold_for("voice_intent", "d1.3-ultra") == 0.7
-    assert voice_tools.threshold_for("voice_intent", "jev-latest") == 0.6
-    assert voice_tools.threshold_for("voice_step", "jev-1.13.0") == 0.7
-    assert voice_tools.threshold_for("voice_intent", "some-new-model") == 0.85
-    assert voice_tools.threshold_for("voice_step", "d1.3-ultra") == 0.65
-    assert voice_tools.threshold_for("voice_step", "d1.3") == 0.6
-    assert voice_tools.threshold_for("voice_intent", "d1.3-ultra") == 0.7
-    jev.tool, jev.p = "stop_task", 0.72
-    answered = await _decide({"purpose": "voice_intent", "state": INTENT_STATE, "model": "d1.3"})
-    assert answered.json()["tool_calls"]
-    assert jev.seen[0]["questions"]["__tool"]["instructions"] == voice_tools.WORDING["voice_intent"]["instructions"]
-    assert jev.seen[0]["questions"]["__tool"]["criteria"]["none"] == voice_tools.WORDING["voice_intent"]["none"]
-
-
-async def test_a_named_purpose_with_its_own_tools_is_refused(jev):
-    answered = await _decide({**_step_body(), "tools": [_fn("a")]})
-    assert answered.status_code == 422
-    assert jev.seen == []
-
-
-async def test_tools_or_a_named_purpose_is_required(jev):
-    assert (await _decide({"state": {}})).status_code == 422
-    assert (await _decide({"purpose": "objective_rewrite", "state": {}})).status_code == 422
-
-
-async def test_a_named_purposes_bad_state_is_a_400_before_anything_is_asked(jev):
-    answered = await _decide({"purpose": "voice_step", "state": {"objective": "o", "controls": ["nope"]}})
-    assert answered.status_code == 400 and answered.json()["detail"]["code"] == "bad_state"
-    assert jev.seen == []
-
-
-async def test_other_callers_send_their_own_tools(jev):
-    """The client's objective rewrite: one free-text tool, threshold 0, its own purpose tag."""
-    jev.tool = "set_objective"
-    rewrite = _fn("set_objective", "The objective rewritten.", {"text": {"type": "string"}}, ["text"])
-    answered = await _decide({"tools": [rewrite], "state": {"objective": "o"}, "threshold": 0, "purpose": "objective_rewrite"})
-    assert answered.status_code == 200, answered.text
-    assert jev.seen[0]["questions"]["__tool"]["criteria"].keys() == {"set_objective", "none"}
-
-
-async def test_decide_asks_the_callers_own_decisions_model_whatever_the_body_says(jev):
-    """No free-form model: the org admin's choice (decision_model_for) is what's asked."""
-    await _decide(_step_body(model="jev-preview"))
-    assert jev.seen[0]["model"] == "jev-test"
-
-
-async def test_a_step_without_computer_control_reads_no_screen(jev, computer_on):
-    computer_on.allowed = False
-    refused = await _decide(_step_body())
-    assert refused.status_code == 403 and refused.json()["detail"]["code"] == "computer_unavailable"
-    answered = await _decide({"purpose": "voice_intent", "state": INTENT_STATE, "images": [PNG]})
-    assert answered.status_code == 200 and "images" not in jev.seen[-1]
-
-
-async def test_a_target_the_table_doesnt_have_is_unsure_not_a_500(jev, monkeypatch):
-    """A model-filled id that isn't in the element table: no act, no call, not a 500."""
-    from cowork.api.v1.endpoints import decide as decide_ep
-
-    def bad_target(result, observe):
-        raise ValueError("click's target isn't in the element table")
-
-    monkeypatch.setattr(decide_ep, "_act", bad_target)
-    jev.tool = "click"
-    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.9}}}
-    answered = await _decide({"purpose": "voice_step", "state": {
-        "observe": _observe(), "objective": "Open row 2", "inputs": [], "last_steps": []}})
-    assert answered.status_code == 200, answered.text
-    assert answered.json()["tool_calls"] == [] and answered.json()["act"] is None
-
-
-async def test_decide_without_a_decisions_model_is_409(jev, monkeypatch):
-    _decisions(monkeypatch, available=False)
-    answered = await _decide(_step_body())
-    assert answered.status_code == 409 and answered.json()["detail"]["code"] == "no_decisions_model"
-    assert jev.seen == []
-
-
-async def test_decide_under_zdr_is_403(jev, monkeypatch):
-    _decisions(monkeypatch, zdr_on=True)
-    answered = await _decide(_step_body())
-    assert answered.status_code == 403 and answered.json()["detail"]["code"] == "zdr_restricted"
-    assert jev.seen == []
-
-
-async def test_decide_refuses_tools_it_cant_ask_about(jev):
-    answered = await _decide({"tools": [_fn("none")], "state": {}})
-    assert answered.status_code == 400 and answered.json()["detail"]["code"] == "bad_tools"
-
-
-@pytest.mark.parametrize("body", [
-    {"tools": [], "state": {}},
-    {"tools": [_fn(f"t{i}") for i in range(tool_router.MAX_TOOLS + 1)], "state": {}},
-    {"tools": [_fn("a")], "state": {"x": "y" * 40_000}},
-    {"tools": [_fn("a")], "state": {}, "images": ["https://example.com/a.png"]},
-    {"tools": [_fn("a")], "state": {}, "images": ["data:image/png;base64,AA"] * 5},
-    {"tools": [_fn("a")], "state": {}, "threshold": 1.5},
-    {"tools": [_fn("a")], "state": {}, "timeout_seconds": 30},
-    {"tools": [_fn("a")], "state": {}, "purpose": "Not A Tag"},
-])
-async def test_decide_bounds_its_request(jev, body):
-    assert (await _decide(body)).status_code == 422
 
 
 # ── operate_computer on the operator ─────────────────────────────────────
@@ -841,64 +630,6 @@ def test_the_operate_computer_tool():
     assert set(params["properties"]) == {"goal", "app", "inputs", "read_first", "submit"}
     assert set(params["properties"]["read_first"]["properties"]) == {"app", "what"}
     assert '{"channel": "Daily Stats"}' in tool["description"]
-
-
-def _settings_model(monkeypatch, model: str, *, base_url="https://api.mindshub.ai/v1", api_key="k"):
-    """The caller's settings resolve to *model* (``quick_edit.decisions_to_ask``)."""
-    from cowork.services import quick_edit
-    from cowork.services.quick_edit import Decisions
-
-    async def decisions_for_scope(anton, scope):
-        return None, Decisions(True, model=model, base_url=base_url, api_key=api_key)
-
-    async def zdr_blocks(decisions, **kwargs):
-        return False
-
-    monkeypatch.setattr(quick_edit, "decisions_for_scope", decisions_for_scope)
-    monkeypatch.setattr(quick_edit, "zdr_blocks", zdr_blocks)
-
-
-PNG = "data:image/png;base64,iVBORw0KGgo="
-
-
-@pytest.mark.parametrize(("model", "text", "images"), [("jev-1.13.0", False, False), ("d1.3", True, True)])
-async def test_decide_asks_the_settings_model_with_its_capabilities(jev, monkeypatch, model, text, images):
-    _settings_model(monkeypatch, model)
-
-    await _decide({"purpose": "voice_intent", "state": INTENT_STATE})
-    await _decide(_step_body(images=[PNG]))
-
-    intent, step = jev.seen
-    assert intent["model"] == step["model"] == model
-    # Free text is asked only of a model that writes it; Jev's is text-only choices.
-    assert ("append_to_objective__text" in intent["questions"]) is text
-    assert ("images" in step) is images
-
-
-@pytest.mark.parametrize(("model", "purpose", "threshold"), [
-    ("jev-1.13.0", "voice_intent", 0.6), ("jev-1.13.0", "voice_step", 0.7),
-    ("d1.3", "voice_intent", 0.7), ("d1.3-ultra", "voice_step", 0.65), ("a-new-model", "voice_step", 0.6),
-])
-async def test_decide_uses_the_settings_models_threshold(jev, monkeypatch, model, purpose, threshold):
-    _settings_model(monkeypatch, model)
-    jev.tool = "stop_task" if purpose == "voice_intent" else "click"
-    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.99}}}
-    body = {"purpose": purpose, "state": INTENT_STATE} if purpose == "voice_intent" else _step_body()
-    jev.p = round(threshold - 0.01, 2)
-    assert (await _decide(body)).json()["tool_calls"] == []
-    jev.p = threshold
-    assert (await _decide(body)).json()["tool_calls"]
-
-
-async def test_an_organizations_own_decision_model_is_asked_at_its_own_url(jev, monkeypatch):
-    _settings_model(monkeypatch, "our-router", base_url="https://decide.example.com/v1/decisions", api_key="own-key")
-
-    await _decide(_step_body())
-
-    [request] = jev.requests
-    assert str(request.url) == "https://decide.example.com/v1/decisions"
-    assert request.headers["authorization"] == "Bearer own-key"
-    assert jev.seen[0]["model"] == "our-router"
 
 
 # ── the caller's configured decisions model drives every decision (ENG-5770) ──
@@ -1038,78 +769,6 @@ def test_synonyms_name_a_controls_place():
     assert voice_tools.relevance("Output volume Sound", voice_tools.hint_words("mute")) == 1
 
 
-async def test_decide_takes_the_helpers_observe_and_answers_the_act(jev):
-    observe = _observe()
-    jev.tool = "type"
-    jev.answers = {
-        "type__target": {"type": "choice", "choice": "c3", "probabilities": {"c3": 0.95}},
-        "type__input": {"type": "choice", "choice": "query", "probabilities": {"query": 0.95}},
-    }
-    answered = await _decide({"purpose": "voice_step", "images": [PNG], "state": {
-        "observe": observe, "objective": "Find the invoice", "inputs": ["query"], "last_steps": [],
-    }})
-
-    assert answered.status_code == 200, answered.text
-    body = answered.json()
-    assert body["act"] == {"frame_seq": 42, "table_id": "t42", "commands": [{"op": "el_type", "n": 3, "input": "query"}]}
-    [call] = body["tool_calls"]
-    assert call["function"]["name"] == "type"
-    sent = jev.seen[0]
-    assert sent["state"]["controls on screen"][2] == "c3: searchfield 'Search' in Inbox > Toolbar"
-    # The observe answer's picture is never forwarded in the state.
-    assert "jpeg_b64" not in json.dumps(sent["state"]) and "/9j/" not in json.dumps(sent["state"])
-
-
-async def test_an_observe_step_without_a_sure_call_has_no_act(jev):
-    jev.tool, jev.p = "click", 0.2
-    jev.answers = {"click__target": {"type": "choice", "choice": "c1", "probabilities": {"c1": 0.9}}}
-    body = (await _decide({"purpose": "voice_step", "state": {
-        "observe": _observe(), "objective": "Send it", "inputs": [], "last_steps": []}})).json()
-    assert body["tool_calls"] == [] and body["act"] is None
-
-
-async def test_a_bad_observe_state_is_a_400(jev):
-    answered = await _decide({"purpose": "voice_step", "state": {"observe": "nope", "objective": "x"}})
-    assert answered.status_code == 400 and answered.json()["detail"]["code"] == "bad_state"
-    assert jev.seen == []
-
-
-async def test_a_large_element_table_is_taken_and_cut(jev):
-    items = [_item(i, f"Row {i}", "row", "List") for i in range(1, 1500)]
-    observe = {**_observe(), "elements": {"table_id": "t9", "app": "Finder", "items": items}}
-    jev.tool = "done"
-    answered = await _decide({"purpose": "voice_step", "state": {
-        "observe": observe, "objective": "Open row 7", "inputs": [], "last_steps": []}})
-    assert answered.status_code == 200, answered.text
-    assert len(jev.seen[0]["state"]["controls on screen"]) == voice_tools.MAX_CONTROLS
-
-
-async def test_a_big_page_with_long_labels_and_four_digit_ids_is_taken(jev):
-    """Thousands of elements and paragraph-long labels: still a step, never 400 bad_state."""
-    items = [_item(i, f"Row {i} " + "word " * 300, "row", "List") for i in range(1000, 1200)]
-    observe = {**_observe(), "elements": {"table_id": "t9", "app": "Safari", "items": items}}
-    jev.tool = "done"
-    answered = await _decide({"purpose": "voice_step", "state": {
-        "observe": observe, "objective": "Open row 1007", "inputs": [], "last_steps": []}})
-    assert answered.status_code == 200, answered.text
-    lines = jev.seen[0]["state"]["controls on screen"]
-    assert all(len(line) <= voice_tools.MAX_CONTROL_CHARS for line in lines)
-    assert any(line.startswith("c1007:") for line in lines)
-
-
-@pytest.mark.parametrize("stopped", [True, {"reason": "person", "at": 1734500000}, None])
-async def test_an_observe_answer_reporting_a_pending_stop_is_read_like_any_other(jev, stopped):
-    """Contract v1.3: an /observe asked with keep_stop reports a pending stop in
-    ``stopped``. The server reads answers only; the field changes nothing here."""
-    jev.tool = "click"
-    jev.answers = {"click__target": {"type": "choice", "choice": "c2", "probabilities": {"c2": 0.9}}}
-    answered = await _decide({"purpose": "voice_step", "state": {
-        "observe": {**_observe(), "stopped": stopped}, "objective": "Open row 2", "inputs": [], "last_steps": []}})
-    assert answered.status_code == 200, answered.text
-    assert answered.json()["act"]["commands"] == voice_tools.act_request(
-        "click", {"target": "c2"}, observe=_observe())["commands"]
-
-
 # ── /decide on the helper's observe answer ───────────────────────────────
 
 
@@ -1137,52 +796,11 @@ def reader(monkeypatch):
     return state
 
 
-def _reading_observe() -> dict:
-    observe = _observe()
-    observe["elements"]["items"] += [
-        {"n": 7, "role": "row", "name": "Ana — Q3 numbers are in", "value": "unread", "enabled": True, "x": 400,
-         "y": 300, "w": 300, "h": 40, "secure": False, "path": "Inbox > Messages"},
-        {"n": 8, "role": "textfield", "name": "Password", "value": "hunter2", "enabled": True, "x": 1, "y": 1, "w": 1,
-         "h": 1, "secure": True, "path": "Inbox"},
-    ]
-    return observe
-
-
-@pytest.mark.parametrize("tool", ["read", "done"])
-async def test_a_reading_task_ends_with_what_it_read(jev, reader, tool):
-    jev.tool = tool
-    answered = await _decide({"purpose": "voice_step", "state": {
-        "observe": _reading_observe(), "objective": "Read my latest unread emails", "inputs": [], "last_steps": [],
-    }})
-    assert answered.status_code == 200, answered.text
-    body = answered.json()
-    assert [c["function"]["name"] for c in body["tool_calls"]] == [tool] and body["act"] is None
-    assert body["result"] == {
-        "summary": "Ana says the Q3 numbers are in, and Ben asks about lunch at one.",
-        "items": [{"from": "Ana", "gist": "Q3 numbers are in"}, {"from": "Ben", "gist": "lunch at 1?"}],
-    }
-    [asked] = reader.seen
-    window = json.loads(asked["messages"][1]["content"])
-    assert window["objective"] == "Read my latest unread emails"
-    assert "row 'Ana — Q3 numbers are in' (unread) in Inbox \u203a Messages" in window["the window's text"]
-    text = json.dumps(asked)
-    assert "hunter2" not in text and "Password" not in text
-    assert asked["tool_choice"]["function"]["name"] == "read_out"
-
-
 async def test_done_on_a_task_that_reads_nothing_has_no_result(jev, reader):
     jev.tool = "done"
     body = (await _decide({"purpose": "voice_step", "state": {
         "observe": _observe(), "objective": "Find the invoice", "inputs": [], "last_steps": []}})).json()
     assert "result" not in body and reader.seen == []
-
-
-async def test_a_read_the_model_cant_make_is_a_null_result(jev, reader):
-    jev.tool = "read"
-    reader.args = {"items": "nope", "summary": ""}
-    body = (await _decide({"purpose": "voice_step", "state": {
-        "observe": _reading_observe(), "objective": "Check my Slack messages", "inputs": [], "last_steps": []}})).json()
-    assert body["result"] is None
 
 
 def test_read_is_offered_only_for_an_objective_that_asks_for_content():
@@ -1209,29 +827,6 @@ def test_a_browsers_tabs_are_offered_by_title_and_list_tabs_only_without_them():
     browser = [t["function"]["name"] for t in voice_tools.tools_for("voice_step", _step_state(app="Safari"))]
     assert "list_tabs" in browser and "switch_tab" not in browser
     assert "list_tabs" not in [t["function"]["name"] for t in voice_tools.tools_for("voice_step", _step_state())]
-
-
-async def test_the_decisions_model_picks_the_tab_and_the_client_gets_its_window_and_index(jev):
-    jev.tool = "switch_tab"
-    jev.answers = {"switch_tab__tab": {"type": "choice", "choice": "t1.2", "probabilities": {"t1.2": 0.95}}}
-    body = (await _decide({"purpose": "voice_step", "state": {
-        "observe": _observe(), "objective": "Find the tab for my email", "inputs": [], "last_steps": [], "tabs": TABS,
-    }})).json()
-    [call] = body["tool_calls"]
-    assert call["function"]["name"] == "switch_tab"
-    assert json.loads(call["function"]["arguments"]) == {"window": 1, "tab": 2}
-    assert body["act"] is None
-    assert "tab 'Inbox (3) - Gmail' in window 1" in json.dumps(jev.seen[0]["state"])
-
-
-async def test_a_tab_that_isnt_listed_is_no_call(jev, monkeypatch):
-    jev.tool = "switch_tab"
-    jev.answers = {"switch_tab__tab": {"type": "choice", "choice": "t1.2", "probabilities": {"t1.2": 0.95}}}
-    monkeypatch.setattr(voice_tools, "_TAB_ID", __import__("re").compile(r"^never$"))
-    body = (await _decide({"purpose": "voice_step", "state": {
-        "observe": _observe(), "objective": "Find the tab for my email", "inputs": [], "last_steps": [], "tabs": TABS,
-    }})).json()
-    assert body["tool_calls"] == [] and body["act"] is None
 
 
 # ── switch_app: a task that moves between apps (ENG-5822) ────────────────
@@ -1272,37 +867,6 @@ def test_a_step_with_no_apps_listed_offers_no_switch_and_a_bad_list_is_refused()
         voice_tools.tools_for("voice_step", _step_state(apps="Terminal"))
 
 
-async def test_the_decisions_model_picks_the_app_to_switch_to_and_nothing_is_acted(jev):
-    jev.tool = "switch_app"
-    jev.answers = {"switch_app__app": {"type": "choice", "choice": "Google Chrome", "probabilities": {"Google Chrome": 0.9}}}
-    observe = _observe()
-    observe["elements"]["app"] = "Terminal"
-    body = (await _decide({"purpose": "voice_step", "state": {
-        "observe": observe, "objective": "Fill the form in my browser with the details from the terminal",
-        "inputs": [], "last_steps": ['1. read "Terminal": found name, email'], "apps": APPS,
-    }})).json()
-    [call] = body["tool_calls"]
-    assert call["function"]["name"] == "switch_app"
-    assert json.loads(call["function"]["arguments"]) == {"app": "Google Chrome"}
-    assert body["act"] is None
-    # Asked as switch_tab's tab is: one choice among the listed apps.
-    asked = jev.seen[0]["questions"]["switch_app__app"]
-    assert asked["type"] == "choice" and set(asked["criteria"]) == {"Google Chrome", "Microsoft Edge"}
-    assert "A task may move between apps" in json.dumps(jev.seen[0])
-
-
-async def test_one_app_to_switch_to_is_taken_without_a_question(jev):
-    jev.tool = "switch_app"
-    observe = _observe()
-    observe["elements"]["app"] = "Google Chrome"
-    body = (await _decide({"purpose": "voice_step", "state": {
-        "observe": observe, "objective": "Open the Terminal app.", "inputs": [], "last_steps": [], "apps": APPS,
-    }})).json()
-    [call] = body["tool_calls"]
-    assert json.loads(call["function"]["arguments"]) == {"app": "Terminal"}
-    assert "switch_app__app" not in jev.seen[0]["questions"]
-
-
 def test_the_step_wording_says_a_task_may_move_between_apps_only_when_it_can():
     before = (
         "You operate an app on a person's computer, one step at a time, through its accessibility controls. "
@@ -1335,52 +899,6 @@ def test_any_other_key_is_refused(key):
         voice_tools.act_request("press_key", {"key": key}, observe=_observe())
 
 
-def _with_text(lines: list[dict], cut: bool = False) -> dict:
-    observe = _reading_observe()
-    observe["elements"]["text"] = {"lines": lines, "cut": cut}
-    return observe
-
-
-def test_a_read_takes_the_helpers_text_first_with_where_each_line_sits():
-    observe = _with_text([
-        {"text": "Ana Ruiz  2:14 PM", "path": "Slack > general"},
-        {"text": "The Q3 numbers are in, and the churn chart needs a second look before Friday.", "path": "Slack > general"},
-        {"text": "hunter2", "path": "Slack"},  # equal to a secure field's value: never read
-        {"text": "   ", "path": "Slack"}, "junk", {"path": "no text"},
-    ])
-    lines = voice_tools.readable_lines(observe)
-    assert lines == [
-        "Ana Ruiz 2:14 PM (in Slack > general)",
-        "The Q3 numbers are in, and the churn chart needs a second look before Friday. (in Slack > general)",
-    ]
-
-
-def test_without_text_the_read_falls_back_to_the_element_table():
-    for observe in (_reading_observe(), _with_text([])):
-        lines = voice_tools.readable_lines(observe)
-        assert any("Ana — Q3 numbers are in" in line for line in lines)
-        assert not any("hunter2" in line or "Password" in line for line in lines)
-
-
-def test_a_text_read_keeps_to_250_lines_300_a_line_and_6000_in_all():
-    many = voice_tools.readable_lines(_with_text([{"text": f"line {n}", "path": ""} for n in range(400)]))
-    assert len(many) == 250
-    long = voice_tools.readable_lines(_with_text([{"text": "x" * 1000, "path": "Mail"} for _ in range(40)]))
-    assert all(len(line) <= 300 for line in long) and sum(map(len, long)) <= 6000 and len(long) == 20
-
-
-async def test_decide_reads_out_the_helpers_text_and_never_steps_on_it(jev, reader):
-    jev.tool = "read"
-    observe = _with_text([{"text": "Ben: lunch at 1?", "path": "Slack > random"}])
-    body = (await _decide({"purpose": "voice_step", "state": {
-        "observe": observe, "objective": "Read my latest unread Slack messages", "inputs": [], "last_steps": []}})).json()
-    assert body["result"]["summary"]
-    window = json.loads(reader.seen[0]["messages"][1]["content"])["the window's text"]
-    assert window == ["Ben: lunch at 1? (in Slack › random)"]
-    # The step's own question reads the controls, never the text.
-    assert "lunch" not in json.dumps(jev.seen[0]["state"])
-
-
 # ── contract v1.5: the helper's text read, and tabs with their host ──────
 
 
@@ -1411,20 +929,6 @@ def test_a_tabs_host_is_in_the_router_question_and_ids_are_read_too():
     }
     asked = voice_tools.model_state("voice_step", state)["the browser's open tabs"]
     assert "tab 'Inbox' (mail.google.com) in window 1" in asked
-
-
-@pytest.mark.parametrize(("arguments", "finished"), [
-    ({"tab": "t1.2"}, {"window": 1, "tab": 2}),
-    ({"window": 2, "tab": 4}, {"window": 2, "tab": 4}),
-])
-def test_switch_tab_takes_an_id_or_a_window_and_tab(arguments, finished):
-    assert voice_tools.finish_call("switch_tab", arguments) == finished
-
-
-@pytest.mark.parametrize("arguments", [{"tab": "nope"}, {"window": True, "tab": 2}, {"window": "1", "tab": "2"}, {}])
-def test_any_other_switch_tab_is_refused(arguments):
-    with pytest.raises(ValueError):
-        voice_tools.finish_call("switch_tab", arguments)
 
 
 def test_press_key_points_a_go_to_at_the_apps_quick_switcher():

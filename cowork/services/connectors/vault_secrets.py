@@ -41,7 +41,7 @@ async def register_vault_secrets(scope: TenantScope | None) -> None:
     cannot read does not fail the turn: scrubbing falls back to the
     shape-based regex. A file store with no slot free within POOL_TIMEOUT
     does: ``FilesystemBusy`` propagates, so a web turn answers 503 with
-    Retry-After and a channel turn fails, rather than replay a saved secret,
+    Retry-After rather than replay a saved secret,
     such as a DSN password, unredacted. So does a sealed record that won't
     open: ``SealedRecordError`` propagates, logged naming the connection.
     """

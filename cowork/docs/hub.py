@@ -21,7 +21,8 @@ carries each published event to the other replicas. ``publish`` hands the relay
 a small message and never waits on it; the relay gives the other replicas'
 messages back through ``deliver_remote``. A ``doc:`` message carries no doc:
 it wakes this replica's streams of that doc (a ``NUDGE`` event), and each
-stream reads the doc from the file. A ``conv:`` message is the event itself.
+stream reads the doc from the file. A ``conv:`` message is the event itself, and
+so is a ``live:`` one: who has a doc open (``cowork.docs.live.presence``).
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ DOC_PUBLISHED = "doc.published"
 
 _DOC_PREFIX = "doc:"
 _CONV_PREFIX = "conv:"
+_LIVE_PREFIX = "live:"
 # Keys a relay message adds around the event; no event uses them.
 _ENVELOPE = ("origin", "topic")
 # Doc event types that mean the file changed: this replica's streams reread it.
@@ -63,6 +65,8 @@ _NUDGED = frozenset({"doc.created", "doc.updated"})
 # and a doc stream does arithmetic on the rev.
 _REMOTE_TYPES = _NUDGED | {DOC_PUBLISHED}
 _CLIENT_ID_MAX = 100
+# Blocks a relay message names at most.
+_WROTE_MAX = 500
 
 
 class DocHub:
@@ -83,6 +87,11 @@ class DocHub:
         with self._guard:
             if self._relay == relay:
                 self._relay = None
+
+    @property
+    def relayed(self) -> bool:
+        """Whether the other replicas hear of this one's events."""
+        return self._relay is not None
 
     def subscribe(self, topic: str, *, replay: bool = False) -> asyncio.Queue:
         loop = asyncio.get_running_loop()
@@ -122,18 +131,26 @@ class DocHub:
         if message.get("origin") == self.origin:
             return
         topic = message.get("topic")
-        if not isinstance(topic, str) or not _well_formed(message):
+        if not isinstance(topic, str):
+            return
+        if topic.startswith(_LIVE_PREFIX):
+            self._fan_out(topic, {k: v for k, v in message.items() if k not in _ENVELOPE})
+            return
+        if not _well_formed(message):
             return
         if topic.startswith(_DOC_PREFIX):
             kind = NUDGE if message.get("type") in _NUDGED else message.get("type")
-            self._fan_out(topic, {"type": kind, "rev": message.get("rev"), "clientId": message.get("clientId")})
+            self._fan_out(topic, {"type": kind, "rev": message.get("rev"), "clientId": message.get("clientId"),
+                                  **_wrote(message.get("wrote"))})
         elif topic.startswith(_CONV_PREFIX):
             self._fan_out(topic, {k: v for k, v in message.items() if k not in _ENVELOPE}, keep=True)
 
     def _message(self, topic: str, event: dict[str, Any]) -> dict[str, Any]:
         # A doc event's body stays here: the other replicas read the doc from the shared file.
         if topic.startswith(_DOC_PREFIX):
-            body = {"type": event.get("type"), "rev": event.get("rev"), "clientId": event.get("clientId")}
+            body = {"type": event.get("type"), "rev": event.get("rev"), "clientId": event.get("clientId"),
+                    # One write may hold several people's edits, and the file shows only the last one's blocks.
+                    **_wrote({"by": event.get("by"), "touched": event.get("touched")})}
         else:
             body = dict(event)
         return {**body, "origin": self.origin, "topic": topic}
@@ -164,6 +181,18 @@ def _well_formed(message: dict[str, Any]) -> bool:
     )
 
 
+def _wrote(raw: Any) -> dict[str, Any]:
+    """``wrote``: whose a write was and which blocks it wrote. Nothing when that isn't said, or is too long to send."""
+    touched = raw.get("touched") if isinstance(raw, dict) else None
+    if not isinstance(touched, dict) or raw.get("by") not in ("user", "agent"):
+        return {}
+    if not all(isinstance(ids, list) and all(isinstance(i, str) for i in ids) for ids in touched.values()):
+        return {}
+    if sum(map(len, touched.values())) > _WROTE_MAX:
+        return {}
+    return {"wrote": {"by": raw["by"], "touched": touched}}
+
+
 def _offer(queue: asyncio.Queue, event: dict[str, Any]) -> None:
     try:
         queue.put_nowait(event)
@@ -184,6 +213,11 @@ hub = DocHub()
 def doc_topic(folder: Path | str) -> str:
     # Normalized without touching the disk, so it is safe on the event loop.
     return _DOC_PREFIX + os.path.normpath(os.path.abspath(folder))
+
+
+def live_topic(folder: Path | str) -> str:
+    """Who has the doc open: apart from its writes, which a caret's every move would crowd out."""
+    return _LIVE_PREFIX + doc_topic(folder).removeprefix(_DOC_PREFIX)
 
 
 def conv_topic(conversation_id: str) -> str:

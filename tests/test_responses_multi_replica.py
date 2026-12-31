@@ -27,6 +27,7 @@ from cowork.streaming.buffer import RedisStreamBuffer
 from cowork.streaming.registry import RunRegistry, TurnInProgress, TurnLifecycle, mark_question_saved, registry
 from cowork.streaming.turn_claim import TurnClaim, TurnClaimUnavailable, claim_key, pod_name
 from tests._logging_assertions import assert_log_fields
+from tests.support.waits import HANG_SECONDS
 
 from _fakes import UnreachableRedis
 
@@ -409,7 +410,7 @@ async def test_a_duplicate_send_on_another_replica_is_refused(fake_redis, caplog
     first = await replica_a.start(
         conversation_id="dup", turn_id=1, open_buffer=_opens("dup", 1), produce=_waiting(started, release),
     )
-    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(started.wait(), timeout=HANG_SECONDS)
     opened: list[int] = []
 
     with pytest.raises(TurnInProgress) as refused:
@@ -431,12 +432,12 @@ async def test_a_duplicate_send_on_another_replica_is_refused(fake_redis, caplog
     assert first.is_answering
     assert await fake_redis.xlen("cowork:stream:dup:1") == 1
     release.set()
-    await asyncio.wait_for(first.task, timeout=2)
+    await asyncio.wait_for(first.task, timeout=HANG_SECONDS)
     # Released with the terminal record, so the next send is admitted anywhere.
     after = await replica_b.start(
         conversation_id="dup", turn_id=3, open_buffer=_opens("dup", 3), produce=_answered,
     )
-    await asyncio.wait_for(after.task, timeout=2)
+    await asyncio.wait_for(after.task, timeout=HANG_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -447,14 +448,14 @@ async def test_an_absent_claim_admits_and_the_winner_writes_the_index(fake_redis
     handle = await runs.start(
         conversation_id="fresh", turn_id=0, open_buffer=_opens("fresh", 0), produce=_waiting(started, release),
     )
-    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(started.wait(), timeout=HANG_SECONDS)
 
     stored = TurnClaim.model_validate_json(await fake_redis.get(claim_key("fresh")))
     assert (stored.run_id, stored.turn_id) == (handle.run_id, 0)
     assert stored.correlation_id == handle.lifecycle.identity.correlation_id
     assert (await turn_index.get_turn("fresh")).run_id == handle.run_id
     release.set()
-    await asyncio.wait_for(handle.task, timeout=2)
+    await asyncio.wait_for(handle.task, timeout=HANG_SECONDS)
     assert await fake_redis.exists(claim_key("fresh")) == 0
 
 
@@ -474,7 +475,7 @@ async def test_a_follow_up_on_another_replica_waits_for_a_holder_writing_its_las
     first = await replica_a.start(
         conversation_id="fu", turn_id=0, open_buffer=_opens("fu", 0), produce=finishing,
     )
-    await asyncio.wait_for(final_written.wait(), timeout=2)
+    await asyncio.wait_for(final_written.wait(), timeout=HANG_SECONDS)
     following = asyncio.create_task(replica_b.start(
         conversation_id="fu", turn_id=2, open_buffer=_opens("fu", 2), produce=_answered,
     ))
@@ -519,7 +520,7 @@ async def test_a_claim_left_over_an_ended_turn_is_cleared_and_the_send_admitted(
     )
 
     assert handle.claim is not None
-    await asyncio.wait_for(handle.task, timeout=2)
+    await asyncio.wait_for(handle.task, timeout=HANG_SECONDS)
     assert [f["type"] for _id, f in await fake_redis.xrange("cowork:stream:left:1")] == ["sse", "Done"]
 
 
@@ -669,7 +670,7 @@ async def test_a_stale_local_handle_after_a_truncation_elsewhere_does_not_refuse
         conversation_id="trunc", turn_id=3, open_buffer=_opens("trunc", 3), produce=_answered,
         lifecycle=TurnLifecycle(saved_question=True, question_id=uuid4()),
     )
-    await asyncio.wait_for(ended.task, timeout=2)
+    await asyncio.wait_for(ended.task, timeout=HANG_SECONDS)
     for runs in (replica_a, replica_b):
         with pytest.raises(TurnInProgress):
             await runs.start(
@@ -683,7 +684,7 @@ async def test_a_stale_local_handle_after_a_truncation_elsewhere_does_not_refuse
         conversation_id="trunc", turn_id=3, open_buffer=_opens("trunc", 3), produce=_answered,
     )
     assert admitted is not ended
-    await asyncio.wait_for(admitted.task, timeout=2)
+    await asyncio.wait_for(admitted.task, timeout=HANG_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -707,14 +708,14 @@ async def test_a_stale_local_handle_defers_to_the_entry_another_replicas_run_wro
         conversation_id="moved", turn_id=3, open_buffer=_opens("moved", 3), produce=_answered,
         lifecycle=TurnLifecycle(saved_question=True, question_id=uuid4()),
     )
-    await asyncio.wait_for(ended.task, timeout=2)
+    await asyncio.wait_for(ended.task, timeout=HANG_SECONDS)
     if elsewhere_turn <= 3:
         await turn_index.forget_turn("moved")
     elsewhere = await replica_b.start(
         conversation_id="moved", turn_id=elsewhere_turn, open_buffer=_opens("moved", elsewhere_turn),
         produce=_answered, lifecycle=TurnLifecycle(saved_question=elsewhere_saved),
     )
-    await asyncio.wait_for(elsewhere.task, timeout=2)
+    await asyncio.wait_for(elsewhere.task, timeout=HANG_SECONDS)
 
     for runs in (replica_a, replica_b):
         start = runs.start(
@@ -726,33 +727,7 @@ async def test_a_stale_local_handle_defers_to_the_entry_another_replicas_run_wro
             assert caught.value.turn_id == refused_at
             continue
         admitted = await start
-        await asyncio.wait_for(admitted.task, timeout=2)
-
-
-@pytest.mark.asyncio
-async def test_a_channel_turn_does_not_replace_a_claimed_turns_index_entry(fake_redis):
-    """Cancel and answer resolve a turn through its index entry. A channel
-    turn on the same conversation used to replace it, so they reached the
-    channel turn instead of the web turn holding the claim."""
-    runs = RunRegistry()
-    started, release = asyncio.Event(), asyncio.Event()
-    handle = await runs.start(
-        conversation_id="chan", turn_id=1, open_buffer=_opens("chan", 1), produce=_waiting(started, release),
-    )
-    await asyncio.wait_for(started.wait(), timeout=2)
-
-    wrote = await turn_index.record_channel_turn(
-        conversation_id="chan", turn_id=0, correlation_id="corr-channel", org_id=None, user_id=None,
-    )
-
-    assert wrote is False
-    assert (await turn_index.get_turn("chan")).run_id == handle.run_id
-    release.set()
-    await asyncio.wait_for(handle.task, timeout=2)
-    assert await turn_index.record_channel_turn(
-        conversation_id="chan", turn_id=0, correlation_id="corr-channel", org_id=None, user_id=None,
-    ) is True
-    assert (await turn_index.get_turn("chan")).correlation_id == "corr-channel"
+        await asyncio.wait_for(admitted.task, timeout=HANG_SECONDS)
 
 
 # ── the stale-number rule across replicas ────────────────────────────
@@ -815,7 +790,7 @@ async def test_a_stale_send_that_waited_for_a_finishing_turn_on_another_replica_
         conversation_id="fin", turn_id=2, open_buffer=_opens("fin", 2), produce=finishing,
         lifecycle=TurnLifecycle(saved_question=True, question_id=uuid4()),
     )
-    await asyncio.wait_for(final_written.wait(), timeout=2)
+    await asyncio.wait_for(final_written.wait(), timeout=HANG_SECONDS)
     opened: list[int] = []
     stale = asyncio.create_task(replica_b.start(
         conversation_id="fin", turn_id=2, open_buffer=_opens("fin", 2, opened), produce=_answered,
@@ -823,7 +798,7 @@ async def test_a_stale_send_that_waited_for_a_finishing_turn_on_another_replica_
     await asyncio.sleep(0.3)
     assert not stale.done(), "the stale send must have reached the wait for the finishing turn"
     release.set()
-    await asyncio.wait_for(first.task, timeout=2)
+    await asyncio.wait_for(first.task, timeout=HANG_SECONDS)
 
     with pytest.raises(TurnInProgress) as refused:
         await asyncio.wait_for(stale, timeout=5)
@@ -838,7 +813,7 @@ async def test_a_stale_send_that_waited_for_a_finishing_turn_on_another_replica_
     after = await replica_b.start(
         conversation_id="fin", turn_id=3, open_buffer=_opens("fin", 3), produce=_answered,
     )
-    await asyncio.wait_for(after.task, timeout=2)
+    await asyncio.wait_for(after.task, timeout=HANG_SECONDS)
 
 
 @pytest.mark.asyncio
@@ -878,7 +853,7 @@ async def test_a_stale_send_over_another_replicas_ended_turn_waits_for_its_relea
     await asyncio.sleep(0.3)
     assert not stale.done(), "the stale send must wait for the ended turn's own release"
     gate.set()
-    await asyncio.wait_for(first.task, timeout=2)
+    await asyncio.wait_for(first.task, timeout=HANG_SECONDS)
 
     with pytest.raises(TurnInProgress) as refused:
         await asyncio.wait_for(stale, timeout=5)
@@ -903,7 +878,7 @@ async def test_a_turn_stamps_its_saved_question_when_it_saves_it(fake_redis, mon
         produce=_saving(conversation_id="early", lifecycle=lifecycle, final_written=final_written, release=release),
         lifecycle=lifecycle,
     )
-    await asyncio.wait_for(final_written.wait(), timeout=2)
+    await asyncio.wait_for(final_written.wait(), timeout=HANG_SECONDS)
 
     entry = await turn_index.get_turn("early")
     assert (entry.run_id, entry.saved_question, entry.released_at) == (first.run_id, True, None)
@@ -913,7 +888,7 @@ async def test_a_turn_stamps_its_saved_question_when_it_saves_it(fake_redis, mon
 
     monkeypatch.setattr(turn_index, "stamp_question", failing_stamp)
     release.set()
-    await asyncio.wait_for(first.task, timeout=2)
+    await asyncio.wait_for(first.task, timeout=HANG_SECONDS)
     assert await fake_redis.exists(claim_key("early")) == 0
 
     for runs in (replica_a, replica_b):
@@ -958,12 +933,12 @@ async def test_a_remote_turns_producer_stamps_the_turn_index_as_it_saves_the_que
         buffer=_FakeBuffer(), turn_id=2, lifecycle=lifecycle,
     ))
     try:
-        await asyncio.wait_for(asked.wait(), timeout=5)
+        await asyncio.wait_for(asked.wait(), timeout=HANG_SECONDS)
         entry = await turn_index.get_turn(str(conversation_id))
         assert (entry.run_id, entry.saved_question, entry.released_at) == (lifecycle.identity.run_id, True, None)
     finally:
         release.set()
-        await asyncio.wait_for(producing, timeout=5)
+        await asyncio.wait_for(producing, timeout=HANG_SECONDS)
 
 
 @pytest.mark.asyncio

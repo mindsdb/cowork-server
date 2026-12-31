@@ -76,7 +76,7 @@ MODEL_RESOURCE: dict[str, PersonalResource] = {
     "messages": PersonalResource.CONVERSATIONS,
     # A chat's working folders belong to it and go when it is deleted.
     "conversation_folders": PersonalResource.CONVERSATIONS,
-    # A channel installation and its bindings and events route an external chat
+    # The archived rows of the removed channels, which routed an external chat
     # into conversations, so they follow conversations.
     "channel_installations": PersonalResource.CONVERSATIONS,
     "channel_bindings": PersonalResource.CONVERSATIONS,
@@ -153,6 +153,10 @@ STORE_RESOURCE: dict[str, PersonalResource | None] = {
     # Publish history (cowork.services.publish), part of an artifact's
     # publish state.
     "publish": PersonalResource.PROJECTS,
+    # What the server copied into each conversation's project-files folder
+    # (cowork.services.project_file_copy.stage_project_files), kept where no pod and no
+    # route reaches it.
+    "project-file-copies": PersonalResource.PROJECTS,
     "files": PersonalResource.FILES,
     "skills": PersonalResource.SKILLS,
     "code-skills": PersonalResource.SKILLS,
@@ -165,4 +169,7 @@ STORE_RESOURCE: dict[str, PersonalResource | None] = {
     # candidate credentials never reach another person's cells. The operator
     # view keeps the base store.
     "sandbox": None,
+    # Lessons the browser agent keeps per site (cowork.services.browser):
+    # always one person's, even where memory is shared across the org.
+    "site_lessons": None,
 }

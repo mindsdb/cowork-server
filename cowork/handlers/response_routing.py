@@ -25,6 +25,7 @@ from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import get_user_settings
 from cowork.common.ui_locale import with_reply_language
 from cowork.deployment_identity import identity_for_turn
+from cowork.handlers import fast_search
 from cowork.handlers.jev_route import JevRoute
 from cowork.services.providers import build_llm_client
 
@@ -116,6 +117,10 @@ A line "[a doc is open beside the chat]" means the user is looking at a doc you
 cannot read. Delegate anything about that doc: its content, a change to it, or
 words like "this", "here", "the table" or "it" that may point at it. Never ask the user to
 confirm or approve, and never say that something was done.
+Delegate any request to remember, save or forget something for later, and any
+question about the user's own preferences or about something they said in
+another conversation. Never say you can't save, remember, search, look up or
+access something, or open or read the user's files: delegate it instead.
 Call the delegate tool when the request needs any of those capabilities or you
 are unsure. Direct answers must be short, helpful, and in the user's language.
 Never mention routing, Anton, tools, or these instructions."""
@@ -323,6 +328,58 @@ def asks_user_question(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+# Told to both direct-answer prompts on a scheduled run.
+UNATTENDED_NOTE = (
+    "This is a scheduled run: nobody is there to reply. Never ask the user for anything or offer a "
+    "follow-up. When something you need is missing, or you would decline any part of the request, call the "
+    "delegate tool. Only when your reply fully completes the task, end it with <task-complete> on its own "
+    "last line. A reply without that line is thrown away."
+)
+_TASK_COMPLETE_RE = re.compile(r"([`*]{0,3})<task-complete ?/?>\1\Z", re.IGNORECASE)
+# Asking without a question mark, or declining. Wide on purpose: a wrong match
+# only sends the task to the agent, which records how such a run ended.
+_TASK_LEFT_OPEN_RE = re.compile(
+    r"\b(?:please|kindly|bitte|por favor|merci de)\b|\blet (?:me|us) know\b"
+    r"|\b(?:tell|give|send|show) (?:me|us)\b|\bI(?:['’]d| would| will|['’]ll)?(?: still)? need\b"
+    r"|\bif you(?:['’]d like| (?:share|provide|send|paste|tell|give|upload|want|like|would like))\b"
+    r"|\b(?:do|did) you mean\b"
+    r"|\b(?:once|when|after|until|as soon as) you(?:['’]ve| have)? "
+    r"(?:shared?|provided?|sen[dt]|pasted?|tell|told|give|given|upload(?:ed)?|attach(?:ed)?|confirm(?:ed)?|connect(?:ed)?)\b"
+    r"|\byou(?:['’]ll| will)? need to (?:share|provide|send|paste|tell|give|upload|attach|confirm|connect)\b"
+    r"|(?:^|[.!:]\s+)(?:share|paste|send|upload|provide|specify|attach|enter)\b"
+    r"|\bI (?:can['’]?t|cannot|can not|won['’]?t|don['’]t have|do not have)\b|\bI(?:['’]m| am) (?:unable|not able)\b"
+    # Japanese か and ください, Chinese 请, Korean 주세요, and the Greek question mark, typed as a semicolon.
+    r"|か(?:[。．！!]|\s*$)|ください|[请請]|주세요|[\u0370-\u03ff\u1f00-\u1fff][;\u037e]",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def leaves_task_open(text: str) -> str | None:
+    """What in ``text`` asks the user for anything or declines, at any length, or None.
+
+    For a scheduled run, which would otherwise be recorded as finished."""
+    prose = _NOT_PROSE_RE.sub(" ", text or "")
+    match = _QUESTION_RE.search(prose) or _TASK_LEFT_OPEN_RE.search(prose)
+    return match.group(0) if match else None
+
+
+def finished_answer(text: str) -> str | None:
+    """A scheduled run's answer without its completion mark, or None to delegate:
+    unmarked, empty, marked twice, or marked though it asks for something or
+    declines."""
+    text = text.strip()
+    mark = _TASK_COMPLETE_RE.search(text)
+    answer = text[:mark.start()].strip() if mark else ""
+    if not answer or "task-complete" in answer.lower():
+        return None
+    return answer if leaves_task_open(answer) is None else None
+
+
+# Stop reasons that leave a reply unfinished: the token limit, or the
+# provider's own filter or refusal, which can follow part of an answer.
+CUT_OFF_REASONS = frozenset({"max_tokens", "length", "content_filter", "refusal"})
+
+
 class _RejectedAnswer(Exception):
     """The gate produced an answer we will not ship; delegate instead.
 
@@ -392,8 +449,10 @@ def _whole_words(words: tuple[str, ...]) -> re.Pattern[str]:
 # changes something, or asks for a confirmation, can only imitate that card or
 # claim work that never ran, and a "yes" typed under it reaches the router
 # again. Whole words, English only: a false positive costs one hop. After a
-# router answer every reply goes to the agent in any language (`decide_route`'s
-# `after_router_answer`); the answer check below reads English only.
+# router answer that asked something or offered an action, every reply goes
+# to the agent in any language (`answer_invites_reply`, read by
+# `decide_route`'s `after_router_answer`); the answer check below reads
+# English only.
 _CHANGE_WORDS = (
     "add", "added", "adding", "apply", "applied", "assign", "build", "built",
     "cancel", "change", "changed", "copy", "create", "created", "creating",
@@ -410,6 +469,64 @@ _APPROVAL_WORDS = (
     "proceed",
 )
 _CHANGE_OR_APPROVAL_RE = _whole_words(_CHANGE_WORDS + _APPROVAL_WORDS)
+# Match requests addressed to the assistant. The same words in a general
+# question, a quote, or a description of somebody else's memory are common.
+# Consume the sentence boundary. Indentation and repeated greetings cannot
+# cross into the next line, so a search never retries the same long prefix
+# from every newline. Only the request itself is returned.
+_MEMORY_REQUEST_RE = re.compile(
+    r"""(?ix)(?:^|[.!?。！？\n])[^\S\n]*(?P<request>[¿¡]?
+    (?:(?:hi|hello|hey|hola|oi|olá|great|thanks|ok(?:ay)?)[\s,!.-]+)?
+    (?:(?:please|por\s+favor)[,\s]+)?
+    (?:i(?:['’]d|\s+would)\s+like\s+you\s+to\s+)?
+    (?P<question>(?:can|could|would|will)\s+you\s+(?:please\s+)?
+      |(?:puedes|podrías|pode|poderia)\s+(?:por\s+favor[,\s]+)?)?
+    (?:
+        # English
+        (?:remember|memori[sz]e|forget|(?:don['’]t|do\s+not)\s+forget|
+           stop\s+remembering|store|retain|wipe)
+        \s+(?:my|our|that|this|what\s+(?:i|we|you)\b|everything\s+about\s+(?:me|my|our))
+      | remember\s+to\s+(?:call\s+me|use\s+my|address\s+me)\b
+      | forget\s+everything\s+you\s+know\s+about\s+(?:me|us)\b
+      | forget\s+the\s+[^\s.?!][^.?!\n]{0,99}?\s+(?:i|we)\s+(?:told|gave|showed)\s+you
+      | (?:remember|forget)\s+(?:i|we)\b
+      | (?:remember|memori[sz]e)\s*[:,]\s*(?=\w)
+      | make\s+a\s+note\s+of\s+(?:it|this|that)
+      | (?:take\s+note|note\s+for\s+next\s+time|make\s+a\s+note)
+        [\s,:]+(?:that\s+)?(?:i|we|my|our)\b
+      | (?:keep|bear)\s+(?:this|that|it)\s+in\s+mind
+      | (?P<qualifier>(?:keep|bear)\s+in\s+mind\s+that|note\s+that)\s+(?:i|we|my|our)\b
+      | (?:from\s+now\s+on|going\s+forward)[,\s]+(?:always\s+)?(?:use|answer|reply|call|format|write)\b
+      | (?:for\s+future\s+reference)[,\s]+(?:i|we|my|our)\b
+      | always\s+call\s+me
+      # Spanish
+      | (?:recuerda|recuerde|recordar|memoriza|memorice|memorizar|olvida|olvide|olvidar|
+           no\s+olvides|(?:acuérdate|acuérdese|olvídate)\s+de)
+        \s+(?:que|esto|eso|mi|mis|lo\s+que|el\s+dato)\b
+      | (?:recuérdalo|recuérdelo|olvídalo|olvídelo)\b
+      | recuérdame\s+(?:que|mi|mis|lo\s+que)\b
+      | (?:guarda|guarde|guardar|anota|anote|anotar|apunta|apunte)
+        \s+(?:en\s+(?:tu|su)\s+memoria|esto\s+(?:en|para)|que\s+(?:prefiero|mi|mis)|mi|mis)\b
+      | (?:a\s+partir\s+de\s+ahora|de\s+ahora\s+en\s+adelante)[,\s]+(?:usa|use|resp[oó]nd\w+|llámame)\b
+      # Portuguese
+      | (?:lembre(?:-se)?|lembra(?:-te)?|lembrar|recorde|memorize|memorizar|
+           (?:não\s+)?esqueça|esquece|esquecer)
+        \s+(?:(?:de|da|do)\s+)?(?:que|isto|isso|o\s+que|minhas?|meus?|a\s+minha|o\s+meu)\b
+      | (?:salve|salvar|guarde|guardar|registre|registrar|anote|anotar)
+        \s+(?:(?:na|em\s+sua)\s+memória|(?:isto|isso)|
+                que\s+(?:prefiro|minha?|meu)|(?:a\s+)?minhas?|(?:o\s+)?meus?)\b
+    )\b)"""
+)
+# A continuing instruction can name its lifetime after the requested action.
+# Without that anchor, "use this" applies to the current task.
+_CONTINUING_INSTRUCTION_RE = re.compile(
+    r"""(?ix)(?:^|[.!?。！？\n])[^\S\n]*(?P<request>
+    (?:(?:great|thanks|please|hi)(?:,|[^\S\n])+)*
+    (?:(?:can|could|would)\s+you\s+)?(?:use|keep|bear|remember|prefer|call|answer|reply)\b
+    [^?!.\n]{0,160}\b(?:from\s+now\s+on|next\s+time|
+        (?:in|for|across)\s+(?:(?:my|our|all|every|later|future|next)\s+)*(?:chats?|conversations?|sessions?))\b
+    )"""
+)
 # A message that is only a yes or a no answers a question someone asked, and
 # the router can only act the answer out.
 _BARE_REPLIES = frozenset({
@@ -417,6 +534,36 @@ _BARE_REPLIES = frozenset({
     "do it", "please do", "yes please", "proceed", "confirm", "confirmed",
     "approve", "approved", "correct", "no", "n", "nope", "cancel", "stop",
 })
+# Wording that offers the user something to do next, with or without a
+# question mark ("Let me know if you'd like me to build a chart."), in the
+# languages the app ships. A short reply to such an answer accepts the offer,
+# which only the agent can carry out (`replies_to_router_answer`).
+_OFFER_PHRASES = (
+    "let me know if", "let me know whether", "would you like", "do you want me", "want me to",
+    "shall i", "should i", "i can do that for you", "i can build", "i can create", "i can make",
+    "i can set up", "i can prepare", "i can draft", "happy to help with", "if you'd like, i",
+    "if you want, i", "just say the word",
+    # Spanish, Portuguese, German, French, Italian.
+    "quieres que", "¿quieres", "te gustaría", "le gustaría", "si quieres", "avísame",
+    "você quer", "quer que eu", "gostaria que", "se quiser",
+    "möchtest du", "möchten sie", "soll ich", "sag bescheid",
+    "voulez-vous", "veux-tu", "souhaitez-vous", "voulez-vous que", "dites-moi si", "si vous voulez",
+    "vuoi che", "ti piacerebbe", "fammi sapere", "se vuoi",
+)
+_OFFER_RE = _whole_words(_OFFER_PHRASES)
+# Japanese, Korean and Chinese offers, which have no word boundaries.
+_OFFER_CJK_RE = re.compile(r"しましょうか|しますか|ましょうか|해 드릴까요|할까요|드릴까요|要我|需要我|我可以帮你|我可以為你")
+# Words in a reply short enough to be an acceptance of an offer.
+_OFFER_REPLY_WORDS = 6
+
+
+def offers_action(text: str) -> str | None:
+    """The offer phrase in ``text``, or None."""
+    prose = _NOT_PROSE_RE.sub(" ", text or "")
+    match = _OFFER_RE.search(prose) or _OFFER_CJK_RE.search(prose)
+    return " ".join(match.group(0).lower().split()) if match else None
+
+
 # Wording only an approval card, a confirmation question or finished work
 # would use. The router has none of the three to offer.
 _IMITATION_RE = _whole_words((
@@ -448,6 +595,20 @@ def names_change_or_approval(text: str) -> str | None:
     return " ".join(match.group(0).lower().split()) if match else None
 
 
+def names_memory_request(text: str) -> str | None:
+    """The remember or forget wording in ``text``, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
+    match = _MEMORY_REQUEST_RE.search(text or "")
+    if match and match["qualifier"] and not match["question"] and "?" in text[match.end():]:
+        # "Note that my sample is small. Is the estimate reliable?" gives
+        # context for this question. The model can decide ambiguous cases.
+        match = None
+    match = match or _CONTINUING_INSTRUCTION_RE.search(text or "")
+    return " ".join(match["request"].lower().split()) if match else None
+
+
 def imitates_approval(text: str) -> str | None:
     """The approval or finished-change wording in ``text``, or None.
 
@@ -455,6 +616,190 @@ def imitates_approval(text: str) -> str | None:
     """
     match = _IMITATION_RE.search(text or "")
     return " ".join(match.group(0).lower().split()) if match else None
+
+
+# The agent can save, remember, read and search what the router cannot, so a
+# router answer saying "I" cannot do one of those speaks for the wrong one: the
+# agent would have done it. "Cowork" or "this assistant" as the subject says
+# the same about memory; other things Cowork can't do ("Cowork can't read local
+# folders in the browser") are product facts, so they ship. "You can't divide
+# by zero" ships, and so does a quoted "I can't". English, Spanish and
+# Portuguese; a false positive costs one hop.
+_APOSTROPHE = "['’]"
+# No word and no opening quote right before the subject.
+_SUBJECT_START = r"(?<![\w'’‘\"“„«])"
+# One adverb between the subject and the verb: "I currently can't".
+_ADVERB = r"(?:\s+(?:\w+ly|still|also|just|now))?"
+_CANNOT = rf"can(?:not|{_APOSTROPHE}t|\s+not)"
+_DO_NOT = rf"(?:do|does)(?:\s+not|n{_APOSTROPHE}t)"
+# Each with its -ing form, for "I'm not capable of saving".
+_CAPABILITY_VERBS = (
+    "forget(?:ting)?", "sav(?:e|ing)", "stor(?:e|ing)", "remember(?:ing)?", "memori[sz](?:e|ing)",
+    "keep(?:ing)?", "retain(?:ing)?", "recall(?:ing)?", "access(?:ing)?",
+    "brows(?:e|ing)", "search(?:ing)?", r"look(?:ing)?\s+up",
+)
+# Idioms too ("I can't see why", "I can't read your mind", "I can't open a bank
+# account"), so these count only with the user's data as their object.
+_SEEING_VERBS = (
+    "see(?:ing)?", "view(?:ing)?", "read(?:ing)?", "open(?:ing)?", "check(?:ing)?",
+    r"look(?:ing)?\s+at",
+)
+_USER_DATA = (
+    "files?", "documents?", "attachments?", "spreadsheets?", "projects?", "drives?",
+    "folders?", "notes", "conversations?", "chats?", "sessions?", "history",
+    "preferences", "data", "workspaces?", "uploads?", "links?", "images?",
+)
+_CAPABILITY = (
+    rf"(?:{'|'.join(_CAPABILITY_VERBS)}"
+    rf"|(?:{'|'.join(_SEEING_VERBS)})(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_USER_DATA)}))"
+)
+_MEMORY = r"(?:an?\s+|any\s+)?(?:[\w-]+\s+)?memor(?:y|ies)"
+# "I don't store your passwords" and "I won't keep you long" are honest
+# answers; "I don't store anything between chats" is the denial.
+_KEPT_ACROSS_CHATS = (
+    r"(?:retain|remember|store|keep|save)(?:\s+[\w'’-]+){0,5}?\s+"
+    r"(?:between|across|for\s+(?:later|next\s+time|the\s+future)|after\s+(?:this|the|our|each|it)"
+    r"|(?:previous|past|earlier|prior|other|future|later)\s+(?:chats?|conversations?|sessions?))"
+)
+# The Spanish and Portuguese seeing verbs take the user's data as their
+# object too, as _SEEING_VERBS do: "No puedo leer la mente" ships.
+_DATOS = (
+    "archivos?", "ficheros?", "documentos?", "adjuntos?", r"hojas?\s+de\s+c[aá]lculo", "proyectos?",
+    "carpetas?", "notas", r"conversaci[oó]n(?:es)?", "chats?", r"sesi[oó]n(?:es)?", "historial",
+    "preferencias", "datos", r"im[aá]gen(?:es)?", "enlaces?",
+)
+_DADOS = (
+    "arquivos?", "ficheiros?", "documentos?", "anexos?", "planilhas?", "projetos?", "pastas?", "notas",
+    "conversas?", "chats?", r"sess(?:ão|ões)", r"hist[oó]rico", r"prefer[eê]ncias", "dados",
+    r"image(?:m|ns)", "links?",
+)
+_DENIES_CAPABILITY_RE = re.compile(
+    rf"""(?ix)
+    {_SUBJECT_START}i{_ADVERB}
+    (?:
+        (?:
+            \s+{_CANNOT}
+          | (?:\s+am|{_APOSTROPHE}m){_ADVERB}\s+(?:unable|not{_ADVERB}\s+(?:able|capable\s+of))
+          | \s+{_DO_NOT}{_ADVERB}\s+have\s+(?:the|an?)\s+(?:ability|capability|way)
+          | \s+(?:have\s+no\s+(?:way|ability|capability)|lack\s+the\s+(?:ability|capability))
+          | \s+(?:will\s+not|won{_APOSTROPHE}t)\s+be\s+able
+        )
+        (?:\s+to)?(?:\s+\w+ly)?\s+{_CAPABILITY}
+      | \s+{_DO_NOT}{_ADVERB}\s+have\s+(?:[\w-]+\s+)?access\s+to
+      | \s+have\s+no\s+(?:[\w-]+\s+)?access\s+to
+      | \s+{_DO_NOT}{_ADVERB}\s+have\s+{_MEMORY}
+      | \s+(?:have\s+no|lack)\s+{_MEMORY}
+      | \s+{_DO_NOT}{_ADVERB}\s+{_KEPT_ACROSS_CHATS}
+      | \s+(?:will\s+not|won{_APOSTROPHE}t){_ADVERB}\s+(?:remember|recall)
+      | \s+(?:will\s+not|won{_APOSTROPHE}t){_ADVERB}\s+{_KEPT_ACROSS_CHATS}
+      | (?:\s+am|{_APOSTROPHE}m){_ADVERB}\s+not\s+going\s+to\s+(?:remember|recall|retain)
+    )
+    (?!\w)
+  | {_SUBJECT_START}(?:cowork|this\s+assistant){_ADVERB}
+    (?:
+        \s+{_CANNOT}{_ADVERB}\s+(?:remember|recall|retain|save|store|keep|memori[sz]e)
+      | \s+{_DO_NOT}{_ADVERB}\s+have\s+{_MEMORY}
+      | \s+{_DO_NOT}{_ADVERB}\s+{_KEPT_ACROSS_CHATS}
+    )
+    (?!\w)
+  | {_SUBJECT_START}(?:remembering|memorizing|memorising|saving\s+preferences|retaining\s+information)
+    (?:\s+[\w'’-]+){{0,8}}?\s+is(?:\s+not|n{_APOSTROPHE}t)\s+something\s+i\s+can\s+do\b
+  | {_SUBJECT_START}memory\s+is(?:\s+not|n{_APOSTROPHE}t)\s+something\s+i\s+have\s+access\s+to\b
+  | {_SUBJECT_START}my\s+memory\s+(?:resets|is\s+cleared)\s+(?:with|after|between)\s+
+    (?:(?:each|every|new)\s+)*(?:chats?|conversations?|sessions?)\b
+  | {_SUBJECT_START}there(?:\s+is|{_APOSTROPHE}s)\s+no\s+way\s+for\s+me\s+to\s+{_CAPABILITY}(?!\w)
+  | (?<!\w)no\s+memory\s+of\s+(?:previous|past|earlier|prior)(?!\w)
+  | (?<!\w)no\s+puedo\s+(?:guardar|recordar|acceder|olvidar|buscar)(?!\w)
+  | (?<!\w)no\s+puedo\s+(?:ver|leer|abrir)(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DATOS)})(?!\w)
+  | (?<!\w)no\s+tengo\s+(?:acceso|memoria|la\s+capacidad)(?!\w)
+  | (?<!\w)não\s+(?:consigo|posso)\s+(?:guardar|salvar|lembrar|recordar|acessar|esquecer|pesquisar)(?!\w)
+  | (?<!\w)não\s+(?:consigo|posso)\s+(?:ver|ler|abrir)(?:\s+[\w'’-]+){{0,3}}?\s+(?:{'|'.join(_DADOS)})(?!\w)
+  | (?<!\w)não\s+tenho\s+(?:acesso|memória)(?!\w)
+    """
+)
+# A router answer promising to remember: nothing is saved, so the promise is
+# false, and the next chat shows it.
+_PROMISES_MEMORY_RE = re.compile(
+    rf"""(?ix)
+    {_SUBJECT_START}i(?:{_APOSTROPHE}ll|\s+will){_ADVERB}(?:\s+make\s+sure\s+to)?\s+
+    (?:remember|forget|memori[sz]e|(?:save|store)\s+(?:this|that|it|your\s+preference)|
+       (?:keep|bear)(?:\s+[\w'’-]+){{0,4}}?\s+in\s+mind)
+    (?!\w)
+  | {_SUBJECT_START}i(?:{_APOSTROPHE}ve|\s+have)?\s+(?:saved|stored|memorized|memorised)\s+
+    (?:your\s+(?:[\w-]+\s+){{0,3}}?(?:preference|color|name|settings?)|this|that|it)\b
+  | {_SUBJECT_START}(?:lo\s+)?(?:recordaré|olvidaré)\s+(?:esto|eso|tu|para|en)\b
+  | {_SUBJECT_START}(?:vou\s+(?:lembrar|esquecer)|lembrarei)\s+(?:disso|disto|de|para|nas?)\b
+  | (?<!\w)noted(?:\s+(?:this|that|it))?\s+for\s+
+    (?:next\s+time|later|the\s+future|future\s+(?:reference|chats|conversations))
+    (?!\w)
+    """
+)
+
+
+def denies_agent_capability(text: str) -> str | None:
+    """The denial of something the agent can do in ``text``, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
+    match = _DENIES_CAPABILITY_RE.search(text or "")
+    return " ".join(match.group(0).split())[:120] if match else None
+
+
+def promises_memory(text: str) -> str | None:
+    """The promise to remember something in ``text``, or None.
+
+    Exported for the same reason as :func:`names_foreign_product`.
+    """
+    match = _PROMISES_MEMORY_RE.search(text or "")
+    return " ".join(match.group(0).split())[:120] if match else None
+
+
+_SENTENCE_RE = re.compile(r"[^.!?？؟。\n]*[?？؟]")
+
+
+def answer_invites_reply(text: str) -> str | None:
+    """What in a direct answer makes the next message a reply to it, or None.
+
+    A reply to a question the answer asked, or to an action it offered, is
+    the agent's: the router could only act it out, and a typed "yes" would
+    read as an approval (ENG-3896). The answer asks something when it is a
+    long answer with a question (`asks_user_question`; a short greeting's
+    "How can I help?" asks nothing to act on), offers an action when one of
+    its questions names a change or an approval ("Want me to build a
+    chart?"), and imitates an approval card or claims finished work as
+    `imitates_approval` reads it.
+    """
+    question = asks_user_question(text)
+    if question is not None:
+        return question
+    for sentence in _SENTENCE_RE.findall(_NOT_PROSE_RE.sub(" ", text or "")):
+        offered = _CHANGE_OR_APPROVAL_RE.search(sentence)
+        if offered is not None:
+            return " ".join(offered.group(0).lower().split())
+    return imitates_approval(text or "")
+
+
+# A reply this short to an answer that asked anything answers that question
+# ("sí", "both", "the second one"), in any language.
+_SHORT_REPLY_WORDS = 3
+
+
+def replies_to_router_answer(answer: str, reply: str) -> str | None:
+    """Why the latest message is a reply to the direct answer before it, or
+    None: the answer invites one (`answer_invites_reply`), it offered
+    something (`offers_action`, with or without a question mark) and the
+    message is at most six words, or it asked anything at all and the message
+    is a few words, an answer to that question in whatever language."""
+    invited = answer_invites_reply(answer)
+    if invited is not None:
+        return invited
+    offered = offers_action(answer)
+    if offered is not None and len((reply or "").split()) <= _OFFER_REPLY_WORDS:
+        return offered
+    question = _QUESTION_RE.search(_NOT_PROSE_RE.sub(" ", answer or ""))
+    if question is not None and len((reply or "").split()) <= _SHORT_REPLY_WORDS:
+        return question.group(0)
+    return None
 
 
 def _latest_text(history: list[dict], role: str) -> str:
@@ -543,12 +888,18 @@ def answer_rejection(
     - It imitates an approval card or claims a finished change (ENG-3896):
       saved, it reads as an approval or as work that never ran, and a "yes"
       typed under it reaches the router again.
+    - It says it cannot do something the agent can: save or remember, read
+      or open the user's files, or search. The agent would have done it, so
+      the answer speaks for the wrong one.
+    - It promises to remember something. Only the agent saves anything, so
+      the promise is false.
 
-    The evidence is a slice of the model's answer for the last two, which no
+    The evidence is a slice of the model's answer for the last four, which no
     scrubber has seen, so callers log only the reason.
 
     The gate also delegates a long answer that asks the user a question
-    (`asks_user_question`); the direct answer does not, see `_gate`.
+    (`asks_user_question`); the direct answer does not, see `_gate`. On a
+    scheduled run both need an answer marked complete (`finished_answer`).
     """
     if names_gate_tool(answer) is not None:
         return _RejectedAnswer("router_answer_named_gate_tool", "gate tool")
@@ -561,10 +912,18 @@ def answer_rejection(
     imitation = imitates_approval(answer)
     if imitation is not None:
         return _RejectedAnswer("router_answer_imitated_approval", imitation)
+    denied = denies_agent_capability(answer)
+    if denied is not None:
+        return _RejectedAnswer("router_answer_denied_capability", denied)
+    promise = promises_memory(answer)
+    if promise is not None:
+        return _RejectedAnswer("router_answer_promised_memory", promise)
     return None
 
 
-async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str | None = None) -> str | None:
+async def _gate(
+    binding: RouterBinding, *, history: list[dict], ui_locale: str | None = None, unattended: bool = False,
+) -> str | None:
     """One gating call on the router role, streamed, decided when it ends.
 
     Returns the direct answer, or None to delegate — on a tool call (as an
@@ -575,7 +934,8 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     delegations, but raised rather than returned as None so the decision can
     carry its own reason instead of reporting that the model declined, which it
     did not. An answer naming the gate's own tool, or a long one asking the
-    user a question, raises it the same way.
+    user a question, raises it the same way; when ``unattended``, so does one
+    `finished_answer` turns down.
 
     Streaming is what makes the budget meetable: the delegate decision is the
     first event, so the ~100% delegate path pays only
@@ -591,9 +951,12 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     """
     from anton.core.llm.provider import StreamComplete, StreamTextDelta, StreamToolUseStart
 
+    system = with_deployment_identity(_SYSTEM_PROMPT)
+    if unattended:
+        system = f"{system}\n\n{UNATTENDED_NOTE}"
     events = binding.provider.stream(
         model=binding.model,
-        system=with_reply_language(with_deployment_identity(_SYSTEM_PROMPT), ui_locale),
+        system=with_reply_language(system, ui_locale),
         messages=history,
         tools=[_DELEGATE_TOOL],
         max_tokens=_DIRECT_MAX_TOKENS,
@@ -619,7 +982,8 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
                 drain = get_app_settings().usage_log
                 return None
             if event is _END:
-                break
+                # A dropped stream may end in the middle of a denial or tool call.
+                return None
             if isinstance(event, StreamComplete):
                 # `tool_calls` on the completed response is checked as well as
                 # the event: a provider that fills in a tool call's id or name
@@ -629,7 +993,7 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
                 # outcome this gate must never produce.
                 response = event.response
                 if (getattr(response, "tool_calls", None)
-                        or response.stop_reason in {"max_tokens", "length"}):
+                        or response.stop_reason in CUT_OFF_REASONS):
                     return None
                 break
             if isinstance(event, StreamTextDelta):
@@ -642,10 +1006,15 @@ async def _gate(binding: RouterBinding, *, history: list[dict], ui_locale: str |
     answer = text.strip()
     if not answer:
         return None
+    if unattended:
+        finished = finished_answer(answer)
+        if finished is None:
+            logger.info("[gate] discarding a direct answer; delegating", extra={"reason": "router_answer_left_task_open"})
+            raise _RejectedAnswer("router_answer_left_task_open", "unfinished")
+        answer = finished
     rejection = answer_rejection(answer)
     # The question check is the gate's own, not in `answer_rejection`: the
-    # direct answer on the user's own model checks a 300-character opening,
-    # and a question there can be fine.
+    # user's own model can ask a question in a direct answer.
     question = asks_user_question(answer) if rejection is None else None
     if question is not None:
         rejection = _RejectedAnswer("router_answer_asked_question", question)
@@ -692,6 +1061,8 @@ class RouteDecision:
     # Whether Jev expects the direct answer to need a web search; sets how
     # long the answer may take to start (`direct_answer.start_answer`).
     needs_search: bool = True
+    # Only the agent can check files when the direct answer reports missing information.
+    has_files: bool = False
     # The model the provider says wrote a direct answer, for a router's label (ENG-5543).
     served_model: str | None = None
 
@@ -704,7 +1075,8 @@ def _condense_content(content) -> str | None:
     Dropping the row instead (the previous behavior) hid that work happened at
     all, and a follow-up to a tool-derived answer is the case most likely to
     need tools again — so the gate must see the marker even though it never
-    needs the payload.
+    needs the payload. The one exception is a web search the server saved
+    with a turn (`fast_search.tool_rows`), whose results are shown.
     """
     if isinstance(content, str):
         return content
@@ -717,10 +1089,15 @@ def _condense_content(content) -> str | None:
         btype = block.get("type")
         if btype in {"text", "input_text"}:
             parts.append(str(block.get("text", "")))
+        elif fast_search.is_search_call(block):
+            # A search the server made for the turn (fast_search.tool_rows):
+            # its results are short and public, so they are shown, not
+            # omitted. A follow-up about them is one the fast path can answer.
+            parts.append(f"[searched the web for: {(block.get('input') or {}).get('query', '')}]")
         elif btype == "tool_use":
             parts.append(f"[ran tool: {block.get('name', '?')}]")
         elif btype == "tool_result":
-            parts.append("[tool output omitted]")
+            parts.append(fast_search.saved_results(block) or "[tool output omitted]")
         elif btype == "image":
             parts.append("[image]")
     return "\n".join(p for p in parts if p)
@@ -770,6 +1147,54 @@ def jev_history(history: list[dict]) -> list[dict]:
         history, max_messages=ANSWER_HISTORY_MESSAGES, max_chars=ANSWER_MESSAGE_CHARS,
         max_total_chars=JEV_HISTORY_CHARS,
     )
+
+
+def fit_jev_history(messages: list[dict], *, reserve: int) -> list[dict]:
+    """`messages` (a `jev_history` view) with its oldest messages dropped
+    until they and `reserve` more characters (the turn's context note) fit
+    `JEV_HISTORY_CHARS`. Never the latest message, and still starting on a
+    user message, as `_text_history` leaves it."""
+    result = list(messages)
+    while len(result) > 1 and sum(len(m["content"]) for m in result) + reserve > JEV_HISTORY_CHARS:
+        result.pop(0)
+    while len(result) > 1 and result[0]["role"] != "user":
+        result.pop(0)
+    return result
+
+
+# What Jev reads about the turn's surroundings (`context_note`): names only,
+# never contents. Bounded so the note never crowds out the conversation.
+CONTEXT_FILES = 30
+_CONTEXT_NAME_CHARS = 120
+_CONTEXT_CONNECTORS = 30
+_CONTEXT_INSTRUCTIONS_CHARS = 200
+
+
+def context_note(
+    *, connectors: list[str], project_files: list[str], attached_files: list[str], instructions: str,
+) -> str:
+    """The turn's context as Jev reads it: the connected connectors, the
+    project's files and the files attached earlier, by name, and the first
+    line of the project's instructions. Empty when there is none of these.
+
+    Jev decides from it whether the latest message is about any of them,
+    instead of every turn in a project with files going to the agent."""
+    def names(values: list[str], limit: int) -> str:
+        kept = [" ".join(v.split())[:_CONTEXT_NAME_CHARS] for v in values[:limit] if v and v.strip()]
+        more = len(values) - limit
+        return ", ".join(kept) + (f" (and {more} more)" if more > 0 else "")
+
+    lines = []
+    if connectors:
+        lines.append("Connected connectors: " + names(connectors, _CONTEXT_CONNECTORS))
+    if project_files:
+        lines.append("Files in the current project: " + names(project_files, CONTEXT_FILES))
+    if attached_files:
+        lines.append("Files attached earlier in this conversation: " + names(attached_files, CONTEXT_FILES))
+    line = " ".join((instructions or "").split())[:_CONTEXT_INSTRUCTIONS_CHARS]
+    if line:
+        lines.append("Project instructions begin: " + line)
+    return "\n".join(lines)
 
 
 # How many of a running turn's last steps Jev reads when it decides where a
@@ -844,7 +1269,7 @@ def ineligible_reason(
     *,
     has_non_text_input: bool,
     has_attachments: bool,
-    has_disabled_connections: bool,
+    has_disabled_connections: bool = False,
     is_comparison_side: bool = False,
     is_pinned_schedule: bool = False,
     has_doc: bool = False,
@@ -865,6 +1290,14 @@ def ineligible_reason(
     `is_computer`: the floating widget asked for the computer (ENG-5748).
     Only the agent has the `computer` tool, so a direct answer could only
     say it can't act.
+
+    `has_disabled_connections`: the person turned connections off for the
+    conversation (``disabled_connections``) and no decision model decides
+    the turn (the LLM gate, own keys without MindsHub): such turns go to the
+    agent, as they always have there. Where a decision model decides, the
+    callers pass False: turned-off connections only take tools away from the
+    agent, the direct path uses none, and what is connected reaches the
+    decision model as names (`context_note`).
     """
     if is_comparison_side:
         return "comparison_side"
@@ -888,7 +1321,7 @@ def ineligible_reason(
 # question is phrased conversationally. This only delegates; it never authorizes
 # file access or fabricates a fast answer. Normal tool and completion checks run.
 _FILE_CONTEXT_RE = re.compile(
-    r"(?<![\w])[^\s<>\"'`/\\]+\.(?:json|csv|tsv|xlsx|xls|parquet|html|htm|md|docx|pdf|pptx|png|jpg|jpeg)(?![\w]|\.[\w])",
+    r"(?<![\w])[^\s<>\"'`/\\]+\.(?:json|csv|tsv|xlsx|xls|parquet|html|htm|md|docx|pdf|pptx|png|jpg|jpeg|(?<!\brobots\.)txt)(?![\w]|\.[\w])",
     re.IGNORECASE,
 )
 
@@ -939,14 +1372,16 @@ async def decide_route(
     history: list[dict],
     has_non_text_input: bool,
     has_attachments: bool,
-    has_disabled_connections: bool,
-    after_router_answer: bool = False,
+    has_disabled_connections: bool = False,
     has_files: bool = False,
+    after_router_answer: bool = False,
     binding: RouterBinding | None = None,
     binding_factory: Callable[[], RouterBinding | None] | None = None,
     jev: Callable[[list[dict]], Awaitable[JevRoute]] | None = None,
     jev_may_fall_back: Callable[[], Awaitable[bool]] | None = None,
     ui_locale: str | None = None,
+    scheduled_prompt: str | None = None,
+    unattended: bool = False,
 ) -> RouteDecision:
     """Choose a direct answer or safe delegation.
 
@@ -958,14 +1393,31 @@ async def decide_route(
 
     `after_router_answer` says the assistant message before the latest prompt
     is a direct answer (saved under ``DIRECT_HARNESS``), which the history's
-    rows don't carry. Such a turn always goes to the agent: whatever the reply
-    says, in any language, the router could only act out what its own answer
-    asked, and a typed "yes" would then read as an approval.
+    rows don't carry. With Jev, such a turn goes to the agent when that
+    answer asked the user something or offered an action, or asked anything
+    and the message is a short reply to it (`replies_to_router_answer`): the router could only act out what its own
+    answer asked, and a typed "yes" would then read as an approval. Any other
+    follow-up is Jev's to route, so a conversation that started direct can
+    stay direct. The LLM gate answers in the same call that decides, so after
+    a direct answer every turn still goes to the agent there.
 
     `has_files` says the conversation has files only the agent reads: an
     attachment on any turn, or the project's own. When Jev routes such a turn
     direct but expects a web search, it goes to the agent, which reads the
-    files first: the web would answer a question the files may hold.
+    files first: the web would answer a question the files may hold. The LLM
+    gate has no web search to hold back and answers on a small model that
+    cannot tell which questions the files hold, so with files every turn it
+    would decide goes to the agent.
+
+    A request to remember or forget something goes to the agent too: only it
+    keeps anything past this conversation.
+
+    `scheduled_prompt` is a scheduled run's own prompt, read for a change
+    request in place of the history's latest message: that one starts with the
+    server's clock note, whose words ("scheduled run") are not a request.
+
+    `unattended` says nobody is there to reply (a scheduled run), so only an
+    answer marked complete is used (`finished_answer`).
 
     `binding` lets the caller supply a pre-built gate target (org mode mints a
     per-turn key); when None the binding comes from stored settings or the
@@ -981,7 +1433,8 @@ async def decide_route(
     reason = ineligible_reason(
         has_non_text_input=has_non_text_input,
         has_attachments=has_attachments,
-        has_disabled_connections=has_disabled_connections,
+        # Only without a decision model: Jev reads the connections as names.
+        has_disabled_connections=has_disabled_connections and jev is None,
     )
     if reason:
         return RouteDecision(route=DELEGATED_AGENTIC, reason=reason)
@@ -996,11 +1449,17 @@ async def decide_route(
     if jev is None and prior_turn_ran_tools(history):
         return RouteDecision(route=DELEGATED_AGENTIC, reason="prior_turn_ran_tools")
 
-    if after_router_answer:
+    if after_router_answer and (jev is None or replies_to_router_answer(
+        _latest_text(history, "assistant"), _latest_text(history, "user"),
+    ) is not None):
         return RouteDecision(route=DELEGATED_AGENTIC, reason="follow_up_to_router_answer")
 
-    if names_change_or_approval(_latest_text(history, "user")) is not None:
+    request_text = _latest_text(history, "user") if scheduled_prompt is None else scheduled_prompt
+    if names_change_or_approval(request_text) is not None:
         return RouteDecision(route=DELEGATED_AGENTIC, reason="write_or_approval_request")
+
+    if names_memory_request(request_text) is not None:
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="memory_request")
 
     messages = _text_history(history)
     if not messages:
@@ -1009,10 +1468,10 @@ async def decide_route(
     if jev is not None:
         result = await jev(jev_history(history))
         if not result.error:
-            if result.direct and result.needs_search and has_files:
+            if has_files and result.direct and result.needs_search:
                 return RouteDecision(
                     route=DELEGATED_AGENTIC, reason="files_present", provider="jev",
-                    model=result.model or None, p_direct=result.p_direct,
+                    model=result.model or None, p_direct=result.p_direct, has_files=True,
                 )
             return RouteDecision(
                 route=DIRECT_CONTEXT if result.direct else DELEGATED_AGENTIC,
@@ -1021,6 +1480,7 @@ async def decide_route(
                 model=result.model or None,
                 p_direct=result.p_direct,
                 needs_search=result.needs_search,
+                has_files=has_files,
             )
         if not result.falls_back_to_llm_gate or (
             jev_may_fall_back is not None and not await jev_may_fall_back()
@@ -1042,6 +1502,10 @@ async def decide_route(
         if prior_turn_ran_tools(history):
             return RouteDecision(route=DELEGATED_AGENTIC, reason="prior_turn_ran_tools")
 
+    # The LLM gate decides from here, on Jev's fallback too.
+    if has_files:
+        return RouteDecision(route=DELEGATED_AGENTIC, reason="files_present")
+
     try:
         if binding is None:
             binding = (binding_factory or _settings_binding)()
@@ -1050,7 +1514,7 @@ async def decide_route(
                 route=DELEGATED_AGENTIC, reason="router_model_unavailable", fallback=True
             )
         try:
-            text = await _gate(binding, history=messages, ui_locale=ui_locale)
+            text = await _gate(binding, history=messages, ui_locale=ui_locale, unattended=unattended)
         except TimeoutError:
             return RouteDecision(
                 route=DELEGATED_AGENTIC,

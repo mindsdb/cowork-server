@@ -63,17 +63,48 @@ def test_project_base_accepts_registered_path_through_symlink(tmp_path):
 
     # A desktop session; no project here is an adopted folder.
     session = SimpleNamespace(scope=LOCAL_SCOPE)
-    with patch(
-        "cowork.services.artifacts._registered_project_dirs",
-        return_value=[alias_root / "proj"],
-    ), patch(
-        "cowork.services.artifacts._projects_root",
-        return_value=alias_root,
-    ), patch(
-        "cowork.services.artifacts._external_project_dir",
-        return_value=None,
+    with (
+        patch("cowork.services.artifacts._projects_root", return_value=alias_root),
+        patch("cowork.services.artifacts._external_project_dir", return_value=None),
     ):
         assert _project_artifacts_base("proj", session) == artifacts.resolve()
+
+
+def test_project_base_selects_the_alias_by_its_listed_name(tmp_path):
+    root = tmp_path / "projects"
+    direct = root / "reports" / ".anton" / "artifacts"
+    nested = root / "archive" / "reports" / ".anton" / "artifacts"
+    outside = tmp_path / "elsewhere" / ".anton" / "artifacts"
+    for folder in (direct, nested, outside):
+        folder.mkdir(parents=True)
+    (root / "東京 Q1").symlink_to(nested.parent.parent, target_is_directory=True)
+    (root / "outside").symlink_to(outside.parent.parent, target_is_directory=True)
+
+    session = SimpleNamespace(scope=LOCAL_SCOPE)
+    with (
+        patch("cowork.services.artifacts._projects_root", return_value=root),
+        patch("cowork.services.artifacts._external_project_dir", return_value=None),
+    ):
+        assert _project_artifacts_base("東京 Q1", session) == nested.resolve()
+        assert _project_artifacts_base("reports", session) == direct.resolve()
+        assert _project_artifacts_base("outside", session) is None
+
+
+def test_project_base_requires_an_exact_name_even_when_the_target_is_registered(tmp_path):
+    # A partial scan found only the alias. The target exists, but the scan
+    # never returned its own name.
+    target = tmp_path / "reports"
+    (target / ".anton" / "artifacts").mkdir(parents=True)
+    alias = tmp_path / "Published"
+    alias.symlink_to(target, target_is_directory=True)
+    session = SimpleNamespace(scope=LOCAL_SCOPE)
+    with (
+        patch("cowork.services.artifacts._projects_root", return_value=tmp_path),
+        patch("cowork.services.artifacts._external_project_dir", return_value=None),
+        patch.object(Path, "iterdir", return_value=[alias]),
+    ):
+        assert _project_artifacts_base("reports", session) is None
+        assert _project_artifacts_base("published", session) is None
 
 
 def test_serve_url_is_empty_for_a_linked_artifacts_folder(tmp_path):

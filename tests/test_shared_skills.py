@@ -1490,7 +1490,7 @@ async def test_in_one_shared_store_a_build_follows_only_the_askers_own(all_share
 
 
 async def test_a_turn_with_no_person_follows_no_persons_skill(all_shared, managed_dir, monkeypatch, stores):
-    """A channel's turn or a shared schedule's runs in the operator view,
+    """A shared schedule's turn runs in the operator view,
     which is no operator in a turn (turn_changer_for): it owns no stored
     skill, so it follows the managed folder's and not Alice's."""
     SkillService(ALICE_SHARED).create_skill("alices-charts", "Use only ECharts.")

@@ -464,26 +464,14 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     # action == 'publish' — delegate to the service (single source of truth for
     # target resolution, fullstack bundling, vault secrets, access, history,
     # and report_id reuse).
-    #
-    # The SideEffectResult envelope (ENG-696) lives in anton; cowork-server and
-    # anton deploy independently, so an older anton without it must not break
-    # publishing. When absent, fall back to the plain `message` string — the
-    # exact pre-envelope return value, so behavior is byte-identical there.
-    try:
-        from anton.core.tools.side_effect import SideEffectResult, now_iso
-    except ImportError:
-        SideEffectResult = None
+    from anton.core.tools.side_effect import SideEffectResult, now_iso
 
     def _ok(message: str, **fields):
-        if SideEffectResult is None:
-            return message
         return SideEffectResult(
             success=True, message=message, committed_at=now_iso(), **fields
         ).to_outcome()
 
     def _fail(message: str, reason: str = ""):
-        if SideEffectResult is None:
-            return message
         return SideEffectResult.failed(message, reason=reason)
 
     from fastapi import HTTPException
@@ -1505,12 +1493,25 @@ async def _cowork_connect_datasource(session: Any, tc_input: dict) -> str:
     ~/.anton/datasources.md by then, with the same field names any connect
     with them writes, and a retry with a smaller value keeps them, so anton
     drops none.
+
+    On the desktop, an engine anton doesn't know is refused first while
+    ~/.anton/datasources.md is a file that isn't the user's own
+    (refuse_rewriting_another_accounts_datasources): anton would read that
+    file and write it back as the user's. That check reads ~/.anton, and the
+    process's first check that needs the account directory reads it too,
+    which on macOS runs dscl, so it runs in a worker thread, off the event
+    loop.
     """
     from anton.tools import handle_connect_datasource
 
     from cowork.common.encryption import sealing_keys
+    from cowork.harnesses.anton_harness.settings import refuse_rewriting_another_accounts_datasources
     from cowork.services.connectors.layered_vault import FilteredDataVault, LayeredDataVault
     from cowork.services.connectors.sealed_vault import SEALED_FIELD, RecordTooLargeError, ReservedFieldError
+
+    refused = await asyncio.to_thread(refuse_rewriting_another_accounts_datasources, str(tc_input.get("engine", "")))
+    if refused is not None:
+        return refused
 
     known_variables = tc_input.get("known_variables")
     if sealing_keys() is not None and isinstance(known_variables, dict) and SEALED_FIELD in known_variables:

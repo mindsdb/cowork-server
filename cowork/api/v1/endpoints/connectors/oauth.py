@@ -90,7 +90,11 @@ async def start_oauth(service: str, request: Request, scope: ScopeDep,
                 "Connect it with its credentials instead."
             ),
         )
-    return oauth_service.start(service, OAuthSettings(), client_id=body.client_id, client_secret=body.client_secret, extra_fields=body.extra_fields)
+    return await run_efs(
+        lambda: oauth_service.start(service, OAuthSettings(), client_id=body.client_id,
+                                    client_secret=body.client_secret, extra_fields=body.extra_fields),
+        scope=scope,
+    )
 
 
 # LoopbackDesktopOnly: returns a raw client_secret, so the credential is the
@@ -199,21 +203,9 @@ async def get_mcp_identity(engine: str, body: McpIdentityRequest):
     # Only an MCP engine's identity needs a tool call Electron can't make itself.
     if engine not in registry.mcp_engines():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"No MCP identity resolution for {engine!r}.")
-    # Capability-gated like the harness's own discovery call. Every anton this
-    # server can start with has anton.core.mcp (ENG-1816): it predates the
-    # anton.core.artifacts.internal_files constants the server imports at
-    # startup. So the 501 serves only an anton too old to start this server,
-    # and says what is true there: this build cannot do MCP identity
-    # resolution at all.
-    try:
-        from anton.core.mcp.servers import mcp_server_url
-        from anton.core.mcp.wiring import call_mcp_tool
-    except ImportError as exc:
-        _log.warning("MCP identity resolution unavailable for %s: installed anton has no anton.core.mcp", engine)
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail=f"This build's anton has no MCP client, so {engine} identity cannot be resolved.",
-        ) from exc
+    from anton.core.mcp.servers import mcp_server_url
+    from anton.core.mcp.wiring import call_mcp_tool
+
     # An anton that predates this engine's server URL would otherwise fail
     # inside call_mcp_tool, and the user would be told to try again.
     if mcp_server_url(engine) is None:
@@ -296,7 +288,10 @@ async def _resolve_notion_identity(call_mcp_tool, body: McpIdentityRequest) -> d
 async def oauth_catalogue(request: Request, scope: ScopeDep):
     if scope.org_mode:
         return await auth_proxy.proxy_catalogue(request, OAuthSettings())
-    return {"items": oauth_service.get_catalogue(ConnectorSettings(), OAuthSettings(), scope=scope)}
+    items = await run_efs(
+        lambda: oauth_service.get_catalogue(ConnectorSettings(), OAuthSettings(), scope=scope), scope=scope
+    )
+    return {"items": items}
 
 
 # AuthenticatedInOrgMode: in org mode this forwards to auth_proxy.proxy_status.
@@ -304,15 +299,9 @@ async def oauth_catalogue(request: Request, scope: ScopeDep):
 # (IsAuthenticated) independently of anything cowork-server does.
 @router.get("/status", dependencies=[Depends(require(AuthenticatedInOrgMode))])
 async def oauth_status(request: Request, scope: ScopeDep, state: str = Query(...)):
-    settings = OAuthSettings()
     if scope.org_mode:
-        return await auth_proxy.proxy_status(state, request, settings)
-    outcome = oauth_service.get_outcome(state, settings)
-    if outcome is None:
-        return {"status": "expired"}
-    if outcome.get("status") in {"success", "error"}:
-        oauth_service.clear_outcome(state, settings)
-    return outcome
+        return await auth_proxy.proxy_status(state, request, OAuthSettings())
+    return await run_efs(lambda: oauth_service.poll_status(state, OAuthSettings()), scope=scope)
 
 
 # AuthenticatedInOrgMode: forwards to auth_proxy.proxy_finish, which binds the

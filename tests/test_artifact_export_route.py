@@ -28,6 +28,7 @@ import anyio
 import docx
 import httpx
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 import yaml
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -56,7 +57,7 @@ ARTIFACT_ID = "0123456789abcdef0123456789abcdef"
 EXPORT_URL = f"/api/v1/artifacts/workspace/local/{ARTIFACT_ID}/export"
 MIB = 1024 * 1024
 
-pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "cleanup_tmp_projects")
 
 
 def _snapshot(folder: Path) -> dict[str, object]:
@@ -370,7 +371,7 @@ def test_a_failed_write_without_hard_links_leaves_nothing(client, local_artifact
     folder = local_artifact({"report.md": "# R\n"}, primary="report.md")
     before = _snapshot(folder)
     monkeypatch.setattr(os, "link", _no_hard_links(errno.ENOTSUP))
-    written = artifact_export._write_all
+    written = artifact_export.write_all
     calls: list[int] = []
 
     def full_disk(fd, data):
@@ -380,7 +381,7 @@ def test_a_failed_write_without_hard_links_leaves_nothing(client, local_artifact
             raise OSError(errno.ENOSPC, "No space left on device")
         written(fd, data)
 
-    monkeypatch.setattr(artifact_export, "_write_all", full_disk)
+    monkeypatch.setattr(artifact_export, "write_all", full_disk)
 
     response = client.post(EXPORT_URL, json={"format": "docx"})
 

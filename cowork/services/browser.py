@@ -284,17 +284,13 @@ def own_model_reaches_browser() -> bool:
     (``decisions_proxy.proxy_url``) and an anton whose browser config takes
     one (``_decisions_proxy_block``). On the desktop the in-process anton
     takes the model itself, as ``DecisionsTarget`` (``_decisions_block``).
-    Without either, the browser asks Jev on MindsHub or the LLM, so status
+    Where the model can't reach it, the browser asks Jev on MindsHub or the LLM, so status
     and Settings don't name the organization's model
     (``jev_route.decisions_model``)."""
     if on_web():
         from cowork.services.decisions_proxy import proxy_url
 
         return bool(proxy_url()) and "decisions_proxy" in BrowserConfig.model_fields
-    try:
-        from anton.core.browser.config import DecisionsTarget  # noqa: F401
-    except ImportError:
-        return False
     return True
 
 
@@ -774,8 +770,7 @@ def turn_block(
 
     None when this deployment has no router, when the person turned the
     browser off or it can't run (``browser_runs``), and for a turn with no
-    person behind it: an organization's channel turn, which comes from a chat
-    anyone in it can write to, while the browser holds one person's sign-ins.
+    person behind it, while the browser holds one person's sign-ins.
 
     When the organization set up a decision model of its own, the block also
     names this server's decisions proxy (``decisions_proxy``: its URL and the
@@ -811,8 +806,7 @@ def _decisions_proxy_block(user_settings: UserSettings) -> dict:
 
 def _decisions_block(decisions: Any) -> dict:
     """The organization's own decision model as anton's browser takes it,
-    or nothing for none, or for an anton that predates it (its browser then
-    asks Jev on MindsHub, or the model, as before).
+    or nothing for none.
 
     Also nothing for a target anton refuses, such as a stored URL with no
     scheme from before Settings checked it: the browser still runs, and its
@@ -820,10 +814,8 @@ def _decisions_block(decisions: Any) -> dict:
     without the URL or the key."""
     if decisions is None:
         return {}
-    try:
-        from anton.core.browser.config import DecisionsTarget
-    except ImportError:
-        return {}
+    from anton.core.browser.config import DecisionsTarget
+
     target, model = decisions
     try:
         return {"decisions": DecisionsTarget(url=target.url, api_key=target.api_key, model=model)}
@@ -833,6 +825,23 @@ def _decisions_block(decisions: Any) -> dict:
             extra={"event": "desktop_browser_decisions_refused"},
         )
         return {}
+
+
+_lessons_missing_logged = False
+
+
+def site_lessons_config_class() -> Any | None:
+    """anton's ``SiteLessonsConfig``, or None on an anton that predates it.
+    Logged once, at debug: turns then run without site lessons."""
+    global _lessons_missing_logged
+    try:
+        from anton.core.browser.config import SiteLessonsConfig
+    except ImportError:
+        if not _lessons_missing_logged:
+            _lessons_missing_logged = True
+            logger.debug("installed anton has no site lessons; turns run without them")
+        return None
+    return SiteLessonsConfig
 
 
 def desktop_browser_config(

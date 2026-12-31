@@ -8,16 +8,12 @@ none opens; then it seals everything under the key file's first key, records the
 leftover temporary files, and deletes the legacy key file last. A refused run exits 1 and leaves
 every file, link target and row as it was. A run an error stops part-way exits 2 and keeps the
 legacy key, and the same command again finishes the job.
-
-The channel plugins fill the process-wide registry only in create_app, which other tests call, so
-each channel test empties it first, as a fresh ``python -m cowork.ops.reseal`` finds it.
 """
 from __future__ import annotations
 
 import errno
 import json
 import os
-import sys
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,8 +24,8 @@ from anton.core.datasources.data_vault import LocalDataVault
 from cryptography.fernet import Fernet, MultiFernet
 from sqlmodel import Session, SQLModel, select
 
-from cowork.channels import registry as channel_registry
 from cowork.common.encryption import get_fernet, sealing_keys
+from cowork.common.settings import app_settings
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.session import get_engine
@@ -103,14 +99,6 @@ def setting_value(deployment, *, key: str) -> str:
         return session.exec(select(Setting).where(Setting.key == key)).one().value
 
 
-@pytest.fixture
-def no_channels_loaded(monkeypatch):
-    """The process-wide channel registry empty, as a fresh python -m cowork.ops.reseal finds it."""
-    empty = channel_registry.PluginRegistry()
-    monkeypatch.setattr(channel_registry, "default_registry", empty)
-    yield empty
-
-
 def legacy_fernet(deployment) -> Fernet:
     return Fernet(deployment["legacy"].read_bytes())
 
@@ -166,7 +154,7 @@ def test_turning_on_seals_every_record_setting_and_cookie_then_removes_the_old_k
 
     printed = capsys.readouterr().out
     assert printed.splitlines() == [
-        "Sealed 4 saved connection(s) in 4 vault(s), 1 setting(s) and channel credential(s), "
+        "Sealed 4 saved connection(s) in 4 vault(s), 1 setting(s) "
         "and 1 live-app preview cookie(s) under the key file's first key.",
         "Cleared 1 preview cookie(s) no key opened; those previews ask to sign in again.",
         "Removed 1 leftover temporary file(s).",
@@ -308,54 +296,27 @@ def test_an_old_key_file_that_is_the_key_file_stops_it(deployment, capsys):
     assert deployment["key_file"].exists()
 
 
-# ── channel credentials ─────────────────────────────────────────────────────
+# ── rows left by the removed channels ─────────────────────────────────────────────────────
 
 
-def test_turning_on_seals_a_channel_credential_with_no_channel_loaded(deployment, no_channels_loaded):
-    store_setting(deployment, key="channel.slack.bot_token", value=legacy_fernet(deployment).encrypt(SECRET_CHANNEL.encode()).decode())
-
-    assert run(deployment) == 0
-
-    assert file_fernet(deployment).decrypt(setting_value(deployment, key="channel.slack.bot_token").encode()) == SECRET_CHANNEL.encode()
-    assert not deployment["legacy"].exists()
-    assert no_channels_loaded.channel_types() == []
-    assert channel_registry.get_registry() is no_channels_loaded
-
-
-def test_rotation_seals_a_channel_credential_under_the_new_key(deployment, no_channels_loaded):
-    old = deployment["key_file"].read_bytes().strip()
-    store_setting(deployment, key="channel.slack.bot_token", value=Fernet(old).encrypt(SECRET_CHANNEL.encode()).decode())
-    assert run(deployment) == 0
-    new = Fernet.generate_key()
-    deployment["key_file"].write_bytes(new + b"\n" + old + b"\n")
-
-    assert run(deployment) == 0
-    deployment["key_file"].write_bytes(new + b"\n")
-    assert run(deployment) == 0
-
-    assert Fernet(new).decrypt(setting_value(deployment, key="channel.slack.bot_token").encode()) == SECRET_CHANNEL.encode()
-
-
-def test_a_credential_of_a_channel_plugin_that_failed_to_import_stops_it(deployment, monkeypatch, capsys, no_channels_loaded):
-    """load_first_party_plugins logs a plugin it can't import and goes on, so the Slack credentials
-    drop out of the sealed set, and only the legacy key the run would delete opens this row."""
-    monkeypatch.setitem(sys.modules, "cowork.channels.plugins.slack", None)
+def test_a_removed_channels_credential_still_stored_stops_it(deployment, capsys):
+    """The command never migrates the database, so before this release's first start a bot password
+    is still stored, and only the legacy key the run would delete opens it."""
     store_setting(deployment, key="channel.slack.bot_token", value=legacy_fernet(deployment).encrypt(SECRET_CHANNEL.encode()).decode())
 
     printed = _refused(deployment, capsys, names="setting channel.slack.bot_token (global)")
 
     assert "open with the legacy key or an older key in the key file, not with its first key" in printed
-    assert "A channel plugin that failed to import" in printed
+    assert "Start Cowork once as before" in printed
     assert SECRET_CHANNEL not in printed
 
 
-def test_a_credential_of_a_channel_plugin_that_failed_to_import_stops_a_rotation(deployment, monkeypatch, capsys, no_channels_loaded):
+def test_a_removed_channels_credential_still_stored_stops_a_rotation(deployment, capsys):
     """In a rotation the row opens with the key file's older key, which the operator drops next,
     and with neither the first key nor any legacy key."""
     old = deployment["key_file"].read_bytes().strip()
     deployment["key_file"].write_bytes(Fernet.generate_key() + b"\n" + old + b"\n")
     deployment["legacy"].unlink()
-    monkeypatch.setitem(sys.modules, "cowork.channels.plugins.slack", None)
     store_setting(deployment, key="channel.slack.bot_token", value=Fernet(old).encrypt(SECRET_CHANNEL.encode()).decode())
 
     printed = _refused(deployment, capsys, names="setting channel.slack.bot_token (global)")
@@ -815,7 +776,7 @@ def test_a_managed_folder_without_its_vault_path_stops_it(deployment, capsys):
 # ── where the legacy key comes from ─────────────────────────────────────────
 
 
-@pytest.mark.parametrize("source", ["environment", "env-file"])
+@pytest.mark.parametrize("source", ["environment", "env-file", "env-file-read-checked"])
 def test_turning_on_with_the_legacy_key_in_cowork_master_key_names_where_it_is_left(deployment, monkeypatch, capsys, source):
     plain_records(deployment)
     key = Fernet.generate_key()
@@ -825,7 +786,14 @@ def test_turning_on_with_the_legacy_key_in_cowork_master_key_names_where_it_is_l
     else:
         env_file = deployment["root"] / "home" / ".env"
         env_file.write_text(f"COWORK_MASTER_KEY={key.decode()}\n")
-        monkeypatch.setitem(type(get_app_settings()).model_config, "env_file", [str(env_file)])
+        if source == "env-file":
+            monkeypatch.setitem(type(get_app_settings()).model_config, "env_file", [str(env_file)])
+        else:
+            # On the desktop pydantic-settings reads only the local .env by
+            # name, and the Cowork home's file is read checked
+            # (dotenv_sources), so the settings' env_file no longer names it.
+            monkeypatch.setitem(type(get_app_settings()).model_config, "env_file", [])
+            monkeypatch.setattr(app_settings, "_SETTINGS_FILES_READ_CHECKED", [env_file])
         where = f"the .env file that sets it ({env_file})"
     get_app_settings.cache_clear()
     store_setting(deployment, key="anthropic_api_key", value=Fernet(key).encrypt(SECRET_SETTING.encode()).decode())

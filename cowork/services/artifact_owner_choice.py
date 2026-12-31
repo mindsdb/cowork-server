@@ -42,6 +42,8 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from cowork.db.scoped import ScopedSession, TenantScope
+from cowork.models.artifact_identity import ArtifactIdentity
+from cowork.models.artifact_location import ArtifactLocation
 from cowork.models.artifact_owner_choice import (
     ARTIFACT_KEY_MAX_CHARS,
     AccessMode,
@@ -49,6 +51,7 @@ from cowork.models.artifact_owner_choice import (
 )
 from cowork.services.artifact_access import ArtifactAccessUnavailable
 from cowork.services.artifact_authorization_identity import authorization_session
+from cowork.services.artifact_locations import Location
 from cowork.services.mindshub_client import canonical_uuid
 
 # How far each mode opens the link: a mode is wider than another when its
@@ -131,7 +134,8 @@ def republish_widening(
     the artifact wider than its owner chose, judged against the narrowest
     choice recorded under any key its rule could sit under (``keys``: the
     artifact's identity first, then each key its entry recorded, which the
-    pod can write but which only ever adds a narrower record). None when it
+    pod can write but which only ever adds a narrower record, then the
+    report's id from before stable ids). None when it
     wouldn't, or when no choice is recorded."""
     choice = read_owner_choice(keys=keys, scope=scope)
     return None if choice is None else widening(mode=mode, choice=choice)
@@ -157,7 +161,8 @@ def narrow_before_save(*, key: str, chosen: OwnerChoice, scope: TenantScope) -> 
     this replaced when the upload service refuses the save before writing.
     So the record is never wider than the owner's last confirmed choice:
     narrowed while the upload is out, ``chosen`` once it is live, and what
-    it held before after such a refusal. Nothing while no choice is recorded.
+    it held before after such a refusal. A password artifact narrowed to
+    restricted stays hidden from colleagues until then. Nothing while no choice is recorded.
 
     The row is read and written under one lock, and stamped even when its
     mode stays, so a save that started earlier and narrowed it can tell that
@@ -177,7 +182,11 @@ def narrow_before_save(*, key: str, chosen: OwnerChoice, scope: TenantScope) -> 
                 return None
             stored = OwnerChoice(access_mode=AccessMode(row.access_mode), published=bool(row.published))
             narrowed = stored.narrowest(chosen)
-            stamp = _stage_choice(session, key=key, choice=narrowed)
+            # A password already hid it from colleagues: keep it hidden until
+            # the save is confirmed, whoever the new choice names.
+            was_password = stored.access_mode is AccessMode.PASSWORD
+            hide = True if was_password and narrowed.access_mode is AccessMode.RESTRICTED else None
+            stamp = _stage_choice(session, key=key, choice=narrowed, owner_only=hide)
             session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not record the sharing the artifact's owner chose") from exc
@@ -210,14 +219,18 @@ def restore_after_refused_save(*, narrowing: Narrowing, scope: TenantScope) -> N
             ).first()
             if row is None:
                 return
-            _stage_choice(session, key=narrowing.key, choice=narrowing.replaced)
+            # Only a restricted choice can be "Only me": undo the narrowing's mark.
+            keeps_mark = narrowing.replaced.access_mode is AccessMode.RESTRICTED
+            _stage_choice(
+                session, key=narrowing.key, choice=narrowing.replaced, owner_only=None if keeps_mark else False
+            )
             session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not restore the sharing the artifact's owner chose") from exc
 
 
 def record_owner_choice(
-    *, key: str, choice: OwnerChoice, scope: TenantScope, owner_only: bool | None = None
+    *, key: str, choice: OwnerChoice, scope: TenantScope, owner_only: bool | None = None, replaces: str = ""
 ) -> None:
     """Record ``choice`` as the owner's for the artifact under ``key``,
     replacing what was there, under the row's lock (_stage_choice), so a
@@ -225,11 +238,18 @@ def record_owner_choice(
     key the column can't hold, as a legacy loose file's service-generated
     key may be: that artifact keeps no record. A failed write raises
     ArtifactAccessUnavailable. ``owner_only``, when given, records whether
-    the owner kept it to themselves (owner_only_hidden)."""
+    the owner kept it to themselves (artifact_visibility). ``replaces`` is an
+    older key of the same artifact: its row goes in the same transaction, so
+    a narrower choice left there never outlives this one."""
     if not _keyable(key):
         return
+    if replaces == key or not _keyable(replaces):
+        replaces = ""
     try:
         with authorization_session(scope) as session:
+            # First: its read would flush a staged insert here, outside the
+            # retry below.
+            _stage_removal(session, key=replaces)
             _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
             try:
                 session.commit()
@@ -237,10 +257,48 @@ def record_owner_choice(
                 # Another save of the same artifact inserted its row first;
                 # this one replaces it.
                 session.rollback()
+                _stage_removal(session, key=replaces)
                 _stage_choice(session, key=key, choice=choice, owner_only=owner_only)
                 session.commit()
     except SQLAlchemyError as exc:
         raise ArtifactAccessUnavailable("Could not record the sharing the artifact's owner chose") from exc
+
+
+def end_sharing_of_deleted(session: ScopedSession, *, artifact_id: str, location: Location) -> None:
+    """Record a deleted artifact as unpublished, so a copy of its folder that
+    kept its id isn't seen under the deleted one's sharing. Nothing when the
+    id's location row names another folder: then a copy was deleted. Commits."""
+    held_at = session.exec(
+        session.select(ArtifactLocation).where(ArtifactLocation.artifact_id == artifact_id)
+    ).first()
+    if held_at is not None and (held_at.project_id, held_at.conversation_id, held_at.slug) != tuple(location):
+        return
+    identity = session.exec(
+        session.select(ArtifactIdentity).where(ArtifactIdentity.local_artifact_id == artifact_id)
+    ).first()
+    if identity is None or not identity.canonical_artifact_id:
+        return
+    row = session.exec(
+        session.select(ArtifactOwnerChoice)
+        .where(ArtifactOwnerChoice.artifact_key == identity.canonical_artifact_id)
+        .with_for_update()
+    ).first()
+    if row is not None:
+        row.published = False
+        row.modified_at = datetime.now(UTC)
+        session.add(row)
+        session.commit()
+
+
+def _stage_removal(session: ScopedSession, *, key: str) -> None:
+    """Stage the removal of the row under ``key``; nothing for "" or no row."""
+    if not key:
+        return
+    row = session.exec(
+        session.select(ArtifactOwnerChoice).where(ArtifactOwnerChoice.artifact_key == key).with_for_update()
+    ).first()
+    if row is not None:
+        session.delete(row)
 
 
 def _owner_user_id(scope: TenantScope) -> UUID:
@@ -285,46 +343,3 @@ def _stage_choice(
     row.modified_at = stamp
     session.add(row)
     return stamp
-
-
-def owner_only_hidden(session: ScopedSession, local_ids: Iterable[str]) -> set[str]:
-    """Which of ``local_ids`` (artifact ids, as metadata.json and the cards
-    carry them) their owner kept to themselves, for anyone in the session's
-    scope but that owner (ENG-4943): other members of the artifact's project
-    don't list or preview it. Read through the artifact's identity alias,
-    which the server writes, and the owner's own record of their choice. MindsHub
-    mode only; empty elsewhere."""
-    from cowork.models.artifact_identity import ArtifactIdentity
-
-    scope = session.scope
-    if not scope.org_mode or not scope.user_id:
-        return set()
-    by_hex: dict[str, str] = {}
-    for raw in local_ids:
-        try:
-            by_hex[UUID(str(raw)).hex] = raw
-        except (ValueError, TypeError, AttributeError):
-            continue
-    if not by_hex:
-        return set()
-    identities = session.exec(
-        session.select(ArtifactIdentity).where(
-            ArtifactIdentity.local_artifact_id.in_(list(by_hex))  # type: ignore[attr-defined]
-        )
-    ).all()
-    local_by_key = {
-        row.canonical_artifact_id: row.local_artifact_id for row in identities if row.canonical_artifact_id
-    }
-    if not local_by_key:
-        return set()
-    me = canonical_uuid(scope.user_id)
-    hidden: set[str] = set()
-    for row in session.exec(
-        session.select(ArtifactOwnerChoice).where(
-            ArtifactOwnerChoice.artifact_key.in_(list(local_by_key)),  # type: ignore[attr-defined]
-            ArtifactOwnerChoice.owner_only.is_(True),  # type: ignore[attr-defined]
-        )
-    ).all():
-        if str(row.owner_user_id) != me:
-            hidden.add(by_hex[local_by_key[row.artifact_key]])
-    return hidden
