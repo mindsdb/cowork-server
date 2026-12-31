@@ -1189,6 +1189,7 @@ def go_write_in_transaction(
         effort=launched_pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         telemetry=request.telemetry if pick.harness in HOSTED_HARNESSES else None,
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
+                           resolved_prefill_model=row.start_opening["prefill"].get("resolved_model") if row.start_opening else None,
                            by_auto=row.go_by == "auto", **_recommended(proposal=proposal)),
         started_by=_started_by(row=row, flow_agent=pick.flow_agent), update_page_id=row.update_page_id,
         harness_version=request.harness_version, attempt=attempt, redo_of=redo_of, continues=continues, replaces=replaces, trust_step=request.trust_step,

@@ -62,7 +62,9 @@ from cowork.factory.ask_records import Ask, AskKind, Harness, RepositoryAddReque
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.auto_mode import auto_answer
 from cowork.factory.contract import FACTORY_WORK_SETTINGS_PATH
+from cowork.factory.handoffs import HandoffError
 from cowork.factory.lineage import checkout_commit
+from cowork.factory.model_menu import record_model_menu
 from cowork.factory.models import AskRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WRITERS, FlowAgent
@@ -104,6 +106,8 @@ from tests.factory.both_ways_auto import (
     tree_mismatches,
 )
 from tests.factory.kept_cards import kept_card
+from tests.factory.test_auto_mode import _card, _opened_on
+from tests.factory.test_coordinator_prepares import CLAUDE_LEVELS, _menu
 from tests.factory.test_launch_go import OWNER
 from tests.factory.test_session_end import Store, open_ask
 from tests.factory.test_start_box import START
@@ -678,6 +682,35 @@ def test_the_bench_reads_no_env_file_for_antons_write_approval(bench_parts, monk
     assert approval is not None and approval.on is False
 
 
+@pytest.mark.parametrize("opener", SUGGESTERS)
+async def test_claude_suggestion_needs_a_menu_and_preserves_the_personal_hold(
+    api, bench_parts: BenchParts, opener: Opener,
+):
+    """Inspect the actual card before the comparison's _with_next_path can replace the proposal.
+
+    A hand-off can carry the asking agent's MindsHub sign-in. The personal kind row still requires a click.
+    """
+    cell = AutoCell(opener=opener, asker="claude_mindshub", next_path="claude_mindshub", prefill="claude_own",
+                    mode="auto")
+    async with api as client:
+        bench = Bench(client, bench_parts.home.db_uri, bench_parts.project_id, bench_parts.folder)
+        async with both_ways_auto._prefill(bench, cell.prefill):
+            with pytest.raises(HandoffError, match="invalid_argument") as refused:
+                await both_ways_auto.OPEN[opener](bench, cell)
+            assert refused.value.hint
+            assert "No Claude models are listed yet. Leave recommended_model out." in refused.value.hint
+            assert not read_factory_state(db_uri=bench.db_uri, owner_user_id=OWNER).open_asks
+
+            release = "claude-opus-5-7"
+            record_model_menu(db_uri=bench.db_uri, owner=OWNER, menu=_menu({release: CLAUDE_LEVELS}))
+            opened = await both_ways_auto.OPEN[opener](bench, cell)
+            assert opened.ask_id is not None
+            card = _card(bench_parts.home, opened.ask_id)
+            assert _opened_on(card) == {**both_ways_auto.START_PICKS["claude_mindshub"], "model": release}
+            assert (card.proposal.suggested_by, card.proposal.recommended_model) == (SUGGESTERS[opener], release)
+            assert (card.auto, card.auto_start_hold) == (None, "kind_own_login")
+
+
 async def test_a_suggestion_onto_anton_reaches_the_card_through_step_done_alone(
     api, bench_parts: BenchParts, monkeypatch,
 ):
@@ -713,6 +746,9 @@ ROWS: list[Row] = []
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("group", CELL_GROUPS)
 async def test_auto_both_ways(api, bench_parts: BenchParts, group: Opener, monkeypatch):
+    if group in SUGGESTERS:
+        # Keep the historical release on the menu so the click and Auto still measure the same start.
+        record_model_menu(db_uri=bench_parts.home.db_uri, owner=OWNER, menu=_menu({"claude-opus-5-5": CLAUDE_LEVELS}))
     if group == "draft_pr_hook":
         # This bench has no repository. Give Auto an eligible draft and keep the real permission hook and
         # approval policy. test_draft_pr_publication.py exercises the repository checks with actual commits.

@@ -65,6 +65,7 @@ from tests.factory import test_anton_launch, test_start_box
 from tests.factory.both_ways_auto import Bench, _propose, plant
 from tests.factory.both_ways_engine import set_project_mode
 from tests.factory.claude_hook_driver import LaunchedAgent
+from tests.factory.draft_pr_tool import offer_draft_pr
 from tests.factory.test_factory_mcp import caller, library_call  # noqa: F401 - the agent's MCP fixture.
 from tests.factory.test_handoffs import running
 from tests.factory.test_engine_launch import _prepare
@@ -176,15 +177,14 @@ async def _auto_next_ask(
     client, body, home, *, pick=MINDSHUB, mode_first=True, own=OWN_MINDSHUB, recommended_harness=None,
     kind: str = "general",
 ) -> tuple[str, str]:
-    """A work item of ``kind`` in Auto whose Start work, on ``pick``, suggested high effort and handed off: the
-    open next-agent ask, for Answer on the General kind. ``own`` is the person's own picks for the kind, which
-    that ask opens on under the suggestion. With ``mode_first`` off, the user switches to Auto only once that ask
-    is open."""
+    """A work item of ``kind`` in Auto whose Plan suggests high effort on the saved harness or on the named
+    alternative. With ``mode_first`` off, the user switches to Auto only once the next-agent ask is open."""
     await _own_picks(client, own, kind=kind)
     item_id, first = await _start_item(client, {**body, "pick": pick}, kind)
     if mode_first:
         await _set_mode(client, item_id, "auto")
-    sign_off = _sign_off_ask(home, item_id, first, recommended_harness=recommended_harness, recommended_effort="high")
+    sign_off = _sign_off_ask(home, item_id, first, recommended_harness=recommended_harness or own["harness"],
+                             recommended_effort="high")
     assert sign_off.auto is None
     assert (await _answer(client, sign_off, "sign_off")).status_code == 200
     successor, = _next_gates(home.db_uri, item_id)
@@ -312,12 +312,12 @@ async def test_auto_explains_the_kind_row_when_both_agents_use_their_own_sign_in
         assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
 
 
-@pytest.mark.parametrize(("override", "opened_harness", "personal_link"), [
-    (OWN_CODEX_TAB, "codex_tab", None),
-    ({**OWN_CODEX_ENGINE, "model": "limited", "effort": "xhigh"}, "claude_code", True),
+@pytest.mark.parametrize(("override", "personal_link"), [
+    (OWN_CODEX_TAB, None),
+    ({**OWN_CODEX_ENGINE, "model": "limited", "effort": "xhigh"}, True),
 ], ids=["usable project row", "skipped project row"])
-async def test_held_starts_open_the_effective_kind_row(
-    api, body, factory_home, monkeypatch, override, opened_harness, personal_link,
+async def test_held_starts_point_settings_at_the_effective_kind_row(
+    api, body, factory_home, monkeypatch, override, personal_link,
 ):
     # The Codex model no longer offers the effort saved in its override.
     levels = SimpleNamespace(ids=["limited"], efforts={"limited": {"efforts": ["low", "high"]}})
@@ -329,7 +329,7 @@ async def test_held_starts_open_the_effective_kind_row(
     async with api as client:
         _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_SIGN_IN, kind="feature")
         card = _card(factory_home, ask_id)
-        assert card.proposal.harness == opened_harness
+        assert (card.proposal.harness, card.proposal.launch_mode) == ("claude_code", "mindshub")
         assert card.auto is None and card.auto_start_hold == "kind_own_login"
         assert card.model_dump().get("auto_start_hold_personal_row") is personal_link
         with read_transaction(db_uri=factory_home.db_uri) as db:
@@ -338,6 +338,8 @@ async def test_held_starts_open_the_effective_kind_row(
             # The original public StartPrefill contract strips the private storage metadata.
             public_opening = StartPrefill.model_validate(stored).model_dump()
             assert "personal_row_behind_override" not in public_opening["prefill"]
+            assert "kind_pick" not in public_opening["prefill"]
+            assert stored["prefill"]["kind_pick"]["harness"] == ("claude_code" if personal_link else "codex_tab")
         # Make the skipped Codex override usable, or remove the usable override. Each old target stays put.
         path = f"{FACTORY_KIND_OF_WORK_PATH}/feature"
         params = {"project_id": body["project_id"]}
@@ -347,12 +349,17 @@ async def test_held_starts_open_the_effective_kind_row(
         else:
             removed = await client.delete(path, headers=START, params=params)
             assert removed.status_code == 204, removed.text
-        assert _card(factory_home, ask_id).model_dump().get("auto_start_hold_personal_row") is personal_link
+        get_ask_broker(db_uri=factory_home.db_uri).recover()
+        recovered = _card(factory_home, ask_id)
+        assert (recovered.auto, recovered.auto_start_hold) == (None, "kind_own_login")
+        assert recovered.model_dump().get("auto_start_hold_personal_row") is personal_link
+        refused = await _branch_start(client, recovered, pick=_opened_on(recovered), by_auto=True)
+        assert (refused.status_code, refused.json()) == (409, {"error": "auto_declined"})
 
 
 async def test_old_held_start_resolves_its_scope_from_current_rows(api, body, factory_home):
     async with api as client:
-        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_SIGN_IN)
+        _, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_SIGN_IN, pick=PICK)
         with write_transaction(db_uri=factory_home.db_uri) as db:
             ask = db.get(AskRow, ask_id)
             ask.start_opening = StartPrefill.model_validate(ask.start_opening).model_dump(mode="json")
@@ -403,27 +410,21 @@ async def test_auto_starts_only_the_next_agent_asks_its_rules_cover(
         assert (_offer(factory_home, ask_id) == AutoAnswer(decision="start")) is starts
 
 
-#: Each row is the person's own picks for the next agent, and the Claude path the card opens on when Start work,
-#: on Claude · MindsHub, suggests Claude Code. On neither does the agent's suggestion get an Auto start.
-MOVES_ONTO_MINDSHUB = [
-    ("their own Claude sign-in keeps its path", OWN_SIGN_IN, "own_login"),
-    ("a Codex tab has no Claude path to keep", OWN_CODEX_TAB, "mindshub"),
-]
-
-
-@pytest.mark.parametrize(("case", "own", "opens_on"), MOVES_ONTO_MINDSHUB, ids=[case for case, _, _ in MOVES_ONTO_MINDSHUB])
-async def test_no_suggestion_moves_an_auto_start_onto_mindshub(api, body, factory_home, case, own, opens_on):
+@pytest.mark.parametrize("own", [OWN_SIGN_IN, OWN_CODEX_TAB], ids=["personal Claude", "personal Codex"])
+async def test_no_suggestion_moves_an_auto_start_onto_mindshub(api, body, factory_home, own):
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=own, recommended_harness="claude_code")
         card = _card(factory_home, ask_id)
         opened = _opened_on(card)
-        assert (opened["harness"], opened["launch_mode"], card.proposal.suggested_by) == ("claude_code", opens_on, "start_work")
+        assert (opened["harness"], opened["launch_mode"], card.proposal.suggested_by) == ("claude_code", "mindshub", "start_work")
         assert card.auto is None
         assert card.model_dump()["auto_start_hold"] == "kind_own_login"
         declined = await _answer(client, card, "start", by_auto=True, pick=opened)
         assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
-        # The person's own click starts it where they choose.
-        assert (await _answer(client, card, "start", pick={**opened, "launch_mode": "mindshub"})).status_code == 200
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, ask_id)
+            assert (row.state, row.decision, row.go_by) == ("open", None, None)
+        assert (await _answer(client, card, "start", pick=opened)).status_code == 200
         assert _log(factory_home, item_id) == []
 
 
@@ -617,6 +618,51 @@ async def test_a_waiting_ask_that_the_persons_repositories_change_opens_again_st
         again = _card(factory_home, ask_id)
         assert (again.opened_seq > card.opened_seq, again.launch_failure_reason) == (True, "repositories_changed")
         assert again.auto == AutoAnswer(decision="start")
+
+
+async def test_a_carried_mindshub_start_still_needs_a_click_after_a_retry_and_repository_change(
+    api, body, factory_home, add_work_item_project_resources,
+):
+    async with api as client:
+        await _own_picks(client, OWN_SIGN_IN)
+        item_id, first = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
+        await _set_mode(client, item_id, "auto")
+        signed = await _answer(client, _sign_off_ask(factory_home, item_id, first), "sign_off")
+        assert signed.status_code == 200, signed.text
+        card, = _next_gates(factory_home.db_uri, item_id)
+        opened = _opened_on(card)
+        assert (opened["launch_mode"], card.auto, card.auto_start_hold) == ("mindshub", None, "kind_own_login")
+        assert (await _answer(client, card, "start", pick=opened)).status_code == 200
+        attempt = str(uuid4())
+        checked = await check(client, session_id=attempt, ask_id=card.ask_id, expected_opened_seq=card.opened_seq)
+        assert checked.status_code == 200, checked.text
+        fail_launch(db_uri=factory_home.db_uri, session_id=attempt, reason="spawn_failed", ask_id=card.ask_id,
+                    expected_opened_seq=card.opened_seq)
+        retry = _card(factory_home, card.ask_id)
+        assert (retry.launch_failure_reason, retry.auto, retry.auto_start_hold) == ("spawn_failed", None, "kind_own_login")
+        declined = await _answer(client, retry, "start", by_auto=True, pick=opened)
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        # A repository edit makes an ordinary hand-off eligible again. Keep the original kind's hold.
+        await _repositories_changed(client, factory_home, item_id, card.ask_id, retry, add_work_item_project_resources)
+        edited = _card(factory_home, card.ask_id)
+        assert edited.launch_failure_reason == "repositories_changed"
+        assert (_opened_on(edited), edited.auto, edited.auto_start_hold) == (opened, None, "kind_own_login")
+        declined = await _answer(client, edited, "start", by_auto=True, pick=opened)
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        assert _log(factory_home, item_id) == []
+
+
+async def test_a_kind_edit_rechecks_the_new_rows_payer_on_the_original_launch(api, body, factory_home):
+    async with api as client:
+        item_id, ask_id = await _auto_next_ask_on_a_picked_kind(client, body, factory_home)
+        card = _card(factory_home, ask_id)
+        assert card.auto == AutoAnswer(decision="start")
+        await _kind_changed(client, factory_home, item_id, ask_id, card, None)
+        edited = _card(factory_home, ask_id)
+        assert (edited.proposal.flow_agent, edited.proposal.launch_mode) == ("build", "mindshub")
+        assert (edited.auto, edited.auto_start_hold) == (None, "kind_own_login")
+        declined = await _branch_start(client, edited, by_auto=True, pick=_opened_on(edited))
+        assert (declined.status_code, declined.json()) == (409, {"error": "auto_declined"})
 
 
 def test_each_reason_a_start_did_not_happen_has_the_logs_words():
@@ -1036,9 +1082,8 @@ async def test_an_anton_next_agent_after_an_agent_on_the_users_own_claude_sign_i
 async def test_a_general_work_item_in_auto_starts_answer_on_its_shipped_anton_row(
     anton_go, anton_writes_ask, mindshub_signed_in, api, body, factory_home, starts, start_work_on,
 ):
-    """The General kind's shipped row starts its agents on Anton. A General work item in Auto whose Start work ran
-    on a MindsHub path, and whose draft the person signed off, gets Auto's start of Answer on that row, and Answer
-    launches on Anton with a record that says Auto started it."""
+    """A General Plan on Anton uses the shipped row. A Claude Plan can explicitly recommend Anton instead.
+    Both leave Answer eligible for Auto on MindsHub."""
     async with api as client:
         if start_work_on == "anton":
             created = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
@@ -1050,7 +1095,10 @@ async def test_a_general_work_item_in_auto_starts_answer_on_its_shipped_anton_ro
         else:
             item_id, first = await _start_item(client, {**body, "pick": MINDSHUB}, "general")
         await _set_mode(client, item_id, "auto")
-        sign_off = _sign_off_ask(factory_home, item_id, first)
+        suggestion = {} if start_work_on == "anton" else {
+            "recommended_harness": "anton", "recommended_model": starts["model"], "recommended_effort": starts["effort"],
+        }
+        sign_off = _sign_off_ask(factory_home, item_id, first, **suggestion)
         assert sign_off.auto is None
         assert (await _answer(client, sign_off, "sign_off")).status_code == 200
         card, = _next_gates(factory_home.db_uri, item_id)
@@ -1060,7 +1108,8 @@ async def test_a_general_work_item_in_auto_starts_answer_on_its_shipped_anton_ro
         assert card.auto == AutoAnswer(decision="start")
         started = await _answer(client, card, "start", by_auto=True, pick=opened)
         assert started.status_code == 200, started.text
-        assert _log(factory_home, item_id) == ["Started Answer on Anton, `claude-sonnet-5-5`, medium effort."]
+        suffix = ", as Plan suggested" if suggestion else ""
+        assert _log(factory_home, item_id) == [f"Started Answer on Anton, `claude-sonnet-5-5`, medium effort{suffix}."]
         answer = await _launch_on_anton(client, item_id=item_id, ask_id=card.ask_id, flow_agent="answer")
     assert anton_go[-1] == answer
     record = read_session_record(db_uri=factory_home.db_uri, session_id=answer)
@@ -1259,7 +1308,8 @@ async def test_auto_starts_at_an_anton_hand_off_only_while_the_persons_anton_run
             first = await _launch_on_anton(client, item_id=item_id, ask_id=created.json()["proposal_ask_id"],
                                            flow_agent="start_work")
             await _set_mode(client, item_id, "auto")
-            sign_off = _sign_off_ask(factory_home, item_id, first, recommended_effort="high")
+            sign_off = _sign_off_ask(factory_home, item_id, first, recommended_harness="claude_code",
+                                     recommended_effort="high")
             assert (await _answer(client, sign_off, "sign_off")).status_code == 200
             successor, = _next_gates(factory_home.db_uri, item_id)
             ask_id = successor.ask_id
@@ -1441,6 +1491,30 @@ async def test_autos_anton_go_that_anton_refused_says_why_in_the_log(
     assert (again.launch_failure_reason, again.auto) == (reason, None)
 
 
+async def test_an_auto_sign_off_does_not_waive_the_personal_kind_click_for_review(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    offer_draft_pr(monkeypatch, offered=False)
+    _repository(tmp_path, add_work_item_project_resources)
+    async with api as client:
+        item_id, _ = await _start_item(client, {**body, "pick": MINDSHUB}, "feature")
+        await _gate(client, item_id)
+        start = _only_card(factory_home)
+        assert (await _branch_start(client, start, pick=MINDSHUB)).status_code == 200
+        build = await _launch_writer(client, start)
+        await _set_mode(client, item_id, "auto")
+        sign_off = _sign_off_ask(factory_home, item_id, build)
+        assert sign_off.auto == AutoAnswer(decision="sign_off")
+        signed = await _answer(client, sign_off, "sign_off", by_auto=True)
+        assert signed.status_code == 200, signed.text
+        review, = _next_gates(factory_home.db_uri, item_id)
+        assert (review.proposal.flow_agent, review.proposal.launch_mode) == ("review", "mindshub")
+        assert (review.auto, review.auto_start_hold) == (None, "kind_own_login")
+        declined = await _answer(client, review, "start", by_auto=True, pick=_opened_on(review))
+        assert (declined.status_code, declined.json()) == (409, {"reason": "auto_declined"})
+        assert _log(factory_home, item_id) == ["Signed off Build's work."]
+
+
 async def test_switching_to_manual_while_an_agent_runs_makes_its_next_sign_off_wait(
     api, body, factory_home, tmp_path, add_work_item_project_resources,
 ):
@@ -1568,7 +1642,13 @@ async def test_auto_runs_the_tickets_chain_from_start_work_to_reviews_sign_off(
         build_sign_off = _card(factory_home, _agent_done(factory_home, build, agent_step="sign_off",
                                                          summary="Retry patched.").ask_id)
         assert (await _send_auto(client, build_sign_off)).status_code == 200
-        _agent_done(factory_home, build, summary="Ready for Review.", next="review")
+        handoff = _agent_done(factory_home, build, summary="Ready for Review.", next="review",
+                              recommended_harness="claude_code")
+        # The suggestion overrides Build's launch. Plan ran on Claude and no longer chooses the harness.
+        opening = StartPrefill.model_validate(handoff.start_opening)
+        assert (opening.prefill_source, opening.prefill.harness, opening.prefill.effort) == (
+            "previous_launch", "codex_engine", "high",
+        )
 
         # Review on Claude · MindsHub.
         card, = _next_gates(factory_home.db_uri, item.id)
@@ -1617,7 +1697,7 @@ async def test_auto_runs_the_tickets_chain_from_start_work_to_reviews_sign_off(
     assert read_session_record(db_uri=factory_home.db_uri, session_id=start_work).launch.took != "auto_mode"
     assert _log(factory_home, item.id) == [
         "Signed off Review's work.", "Approved Review's plan, for a build with Ultracode off.",
-        "Started Review on Claude · MindsHub.", "Signed off Build's work.",
+        "Started Review on Claude · MindsHub, as Build suggested.", "Signed off Build's work.",
         "Approved Build's plan, for a build at high effort.",
         "Started Build on Codex · MindsHub, high effort, as Plan suggested.",
     ]
@@ -1661,7 +1741,8 @@ async def test_a_codex_builds_plan_shows_no_rows_and_its_approval_leaves_ultraco
     async with api as client:
         await _own_picks(client, OWN_CODEX_ENGINE, kind="feature")
         item_id, first = await _start_item(client, {**body, "pick": MINDSHUB}, "feature")
-        assert (await _answer(client, _sign_off_ask(factory_home, item_id, first), "sign_off")).status_code == 200
+        sign_off = _sign_off_ask(factory_home, item_id, first, recommended_harness="codex_engine")
+        assert (await _answer(client, sign_off, "sign_off")).status_code == 200
         card, = _next_gates(factory_home.db_uri, item_id)
         pick = {**_opened_on(card), "engine_permission_mode": PermissionMode.supervised.value}
         assert (await _branch_start(client, card, pick=pick)).status_code == 200

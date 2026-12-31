@@ -225,6 +225,7 @@ def launch_pick(
     approved: HarnessPick | None = None,
     prefill: HarnessPick | None = None,
     prefill_source: PrefillSource = "harness_default",
+    resolved_prefill_model: str | None = None,
     recommended: SuggestedModelEffort | None = None,
     recommended_ultracode: bool | None = None,
     recommended_harness: Harness | None = None,
@@ -246,10 +247,13 @@ def launch_pick(
     """
     selected = approved or launched
     opened_on = prefill or harness_default_pick(launched=selected)
+    as_opened = selected.model_copy(update={"mode": opened_on.mode})
+    if resolved_prefill_model is not None and selected.model == resolved_prefill_model:
+        as_opened = as_opened.model_copy(update={"model": opened_on.model})
     if by_auto:
         took = "auto_mode"
     # The mode is the work item's, which no start picks, so a start in Auto on the picks it opened on took them.
-    elif selected.model_copy(update={"mode": opened_on.mode}) == opened_on:
+    elif as_opened == opened_on:
         took = "prefill"
     elif recommended is not None and (selected.model, selected.effort) == (recommended.model, recommended.effort) and (
         recommended_ultracode is None or selected.ultracode == recommended_ultracode
@@ -535,6 +539,17 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
     at = row.at
     match event.kind:
         case "session.started":
+            if event.source == "hook" and event.harness == "claude_code" and event.data.model:
+                original = LaunchPick.model_validate(record.launch)
+                launched = original.launched.with_reported_model(model=event.data.model)
+                if launched != original.launched:
+                    # Two launches can share a timestamp. Only the first can supply the record's release.
+                    launches = session.exec(select(FactoryEventRow.seq).where(
+                        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "session.launching",
+                        FactoryEventRow.source == "launcher",
+                    ).limit(2)).all()
+                    if len(launches) == 1:
+                        record.launch = {**record.launch, "launched": launched.model_dump(mode="json")}
             _current_conversation(session=session, record=record, at=at, harness_session_id=event.harness_session_id)
         case "conversation.started":
             _open_conversation(

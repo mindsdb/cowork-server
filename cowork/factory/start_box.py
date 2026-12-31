@@ -487,6 +487,7 @@ def _open_start(
     proposal = first_proposal(
         item=item, pick=proposal_pick, images=note_image_files(session=session, page_id=item.notes_page_id),
         update_page_id=request.update_page_id, own_picks=own_picks, own_effort=own_effort,
+        model_alias=opening.model_alias if opening and not (own_picks and own_picks.model) else None,
     )
     row = _open_proposal(
         session=session, ask_id=ask_id, owner=item.owner_user_id, project_id=item.project_id, proposal=proposal,
