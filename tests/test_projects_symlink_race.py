@@ -9,13 +9,14 @@ and assert the operation still lands in the right org, or refuses.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
-from cowork.common.paths import dir_rmdir
+from cowork.common.paths import PinnedDir, dir_replace, dir_rmdir
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession, TenantScope
 import cowork.services.projects as projects_module
@@ -165,26 +166,47 @@ def test_rmtree_helper_rejects_a_nested_name(tmp_path):
     assert target.is_dir()
 
 
-def test_rmdir_helper_rejects_a_nested_name(tmp_path):
-    root = tmp_path / "root"
-    target = root / "nested" / "target"
-    target.mkdir(parents=True)
+@pytest.fixture(params=["path"] if os.name == "nt" else ["dir_fd", "path"])
+def parent_dir(tmp_path, request):
+    if request.param == "path":
+        yield PinnedDir(None, tmp_path)
+    else:
+        with projects_module.pinned_dir(tmp_path) as pinned:
+            yield pinned
 
-    with projects_module.pinned_dir(root) as pinned:
-        with pytest.raises(ValueError, match="direct-child name"):
-            dir_rmdir(pinned, "nested/target")
+
+def test_replace_helper_requires_two_direct_children(parent_dir):
+    source = parent_dir.path / "source"
+    target = parent_dir.path / "target"
+    source.write_bytes(b"new")
+    target.write_bytes(b"old")
+
+    for prefix in ("nested/", "nested\\", str(parent_dir.path) + os.sep):
+        with pytest.raises(ValueError, match="direct-child"):
+            dir_replace(parent_dir, prefix + "source", "target")
+        with pytest.raises(ValueError, match="direct-child"):
+            dir_replace(parent_dir, "source", prefix + "target")
+
+    assert source.read_bytes() == b"new"
+    assert target.read_bytes() == b"old"
+    dir_replace(parent_dir, "source", "target")
+    assert not source.exists()
+    assert target.read_bytes() == b"new"
+
+
+def test_rmdir_helper_requires_a_direct_child(parent_dir):
+    target = parent_dir.path / "target"
+    nested = parent_dir.path / "nested" / "target"
+    target.mkdir()
+    nested.mkdir(parents=True)
+
+    for bad in ("nested/target", r"nested\target", str(target)):
+        with pytest.raises(ValueError, match="direct-child"):
+            dir_rmdir(parent_dir, bad)
 
     assert target.is_dir()
-
-
-def test_rmdir_helper_removes_a_direct_child(tmp_path):
-    root = tmp_path / "root"
-    target = root / "target"
-    target.mkdir(parents=True)
-
-    with projects_module.pinned_dir(root) as pinned:
-        dir_rmdir(pinned, "target")
-
+    assert nested.is_dir()
+    dir_rmdir(parent_dir, "target")
     assert not target.exists()
 
 

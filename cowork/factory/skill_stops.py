@@ -10,8 +10,8 @@ from sqlmodel import Session, col, select
 from cowork.factory.ask_answers import prepare_opening
 from cowork.factory.ask_broker import record_opening_in_transaction, withdraw_in_transaction
 from cowork.factory.ask_records import Ask, Harness
-from cowork.factory.models import AskRow, FactorySessionRecordRow
-from cowork.factory.session_launches import stored_projection
+from cowork.factory.models import AskRow, FactorySessionRecordRow, FactorySessionRow
+from cowork.factory.session_launches import active_launch_in_transaction, stored_projection
 from cowork.factory.stage_steps import StageStep, steps_for_session
 from cowork.factory.work_item_contracts import WorkItem
 from cowork.factory.work_items import report_agent_step
@@ -21,6 +21,18 @@ def stage_steps(*, db: Session, item: WorkItem, session_id: str) -> list[StageSt
     if item.flow_step is None:
         return []
     return steps_for_session(session=db, session_id=session_id, flow_agent=item.flow_step, work_kind=item.work_kind)
+
+
+def pin(*, db: Session, session_id: str, steps: list[StageStep]) -> None:
+    """Give the running agent ``steps`` in place of the ones its launch pinned, on the launch, which a Resume reads, and
+    on its row, which its reports and the work item read."""
+    launch = active_launch_in_transaction(session=db, session_id=session_id)
+    row = db.get(FactorySessionRow, session_id)
+    assert launch is not None and row is not None
+    stored = [step.model_dump() for step in steps]
+    launch.data = {**launch.data, "stage_steps": stored}
+    row.projection = {**row.projection, "stage_steps": stored}
+    db.add_all([launch, row])
 
 
 def attempt_sessions(*, db: Session, item: WorkItem, session_id: str) -> set[str]:

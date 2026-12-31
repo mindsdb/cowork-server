@@ -4,8 +4,8 @@ import hashlib
 import logging
 import shutil
 import stat
-from collections.abc import Collection, Mapping
-from contextlib import ExitStack
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -15,7 +15,9 @@ from uuid import UUID
 from pydantic import ValidationError
 
 from cowork.common.logger import log_context
-from cowork.common.paths import dir_lstat, dir_scandir, pinned_dir
+from cowork.common.paths import PinnedDir, dir_lstat, dir_scandir, pinned_dir
+from cowork.common.private_project import PrivateFolderRefused, private_project_folder
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
@@ -24,14 +26,18 @@ from cowork.services.artifact_identity import (
     ArtifactListing,
     ListedIds,
     _opened_child_directory,
+    _opened_from_trusted_root,
     opened_artifact_root,
     read_full_id,
 )
 from cowork.services.artifact_metadata import ArtifactMetadata, is_widget, shows_inline
 from cowork.services.artifact_move import (
+    FolderMoveRefused,
     PinnedRoots,
+    _opened_destination_child,
     candidate_names,
     is_absent,
+    links_refused,
     move_pinned_folder,
     pinned_artifact_roots,
 )
@@ -50,6 +56,42 @@ KIND_FILE = "file"
 def _artifacts_base(project: Project) -> Path:
     """A project's on-disk artifacts root (`<project>/.anton/artifacts`)."""
     return Path(project.path) / ".anton" / "artifacts"
+
+
+@contextmanager
+def _private_artifacts(project: Project, *, create: bool) -> Iterator[PinnedDir]:
+    """Open a desktop project's artifacts through the very .anton we checked.
+
+    Check the source before reading provenance and again when opening the
+    folder for the move. Only the destination may create missing folders,
+    and only below an existing project. Keep both .anton handles open until
+    the move finishes.
+    """
+    open_artifacts = _opened_destination_child if create else _opened_child_directory
+    with (
+        _opened_from_trusted_root(Path(project.path)) as root,
+        private_project_folder(root, create=create) as anton,
+        open_artifacts(anton, "artifacts") as artifacts,
+    ):
+        yield artifacts
+
+
+@contextmanager
+def _move_roots(*, source: Project, dest: Project) -> Iterator[PinnedRoots]:
+    """Pin both roots, preserving operator modes outside the desktop."""
+    if not get_app_settings().protect_desktop_project_dirs:
+        with pinned_artifact_roots(source=source, dest=dest) as roots:
+            yield roots
+        return
+    with ExitStack() as stack:
+        with links_refused("an artifacts folder"):
+            src = stack.enter_context(_private_artifacts(source, create=False))
+            try:
+                dst = stack.enter_context(_private_artifacts(dest, create=True))
+            except FileNotFoundError as error:
+                # Only a missing source means a task's old index rows can follow it.
+                raise FolderMoveRefused("the destination's artifacts folder is gone") from error
+        yield PinnedRoots(src, dst)
 
 
 def _folder_gone(roots: PinnedRoots, ref: str) -> bool:
@@ -141,7 +183,12 @@ class TaskObjectService:
         # Check for work before opening the destination, which would otherwise
         # create an empty artifacts tree even when nothing belongs to this task.
         try:
-            with opened_artifact_root(project_root_source(source)) as base, dir_scandir(base) as entries:
+            opened = (
+                _private_artifacts(source, create=False)
+                if get_app_settings().protect_desktop_project_dirs
+                else opened_artifact_root(project_root_source(source))
+            )
+            with opened as base, dir_scandir(base) as entries:
                 for entry in entries:
                     if entry.name in indexed:
                         continue
@@ -155,6 +202,8 @@ class TaskObjectService:
                         continue
                     if _artifact_owner(metadata) == str(conversation.id):
                         found[entry.name] = artifact_id
+        except PrivateFolderRefused:
+            raise  # The whole move must stop, including already indexed artifacts.
         except FileNotFoundError:
             pass  # No artifacts root yet.
         except (OSError, ValueError):
@@ -241,7 +290,14 @@ class TaskObjectService:
                 TaskObject.project_id == source.id,
             )
         ).all()
-        discovered = self.reconcile_conversation(conversation, source, {row.ref for row in rows})
+        try:
+            discovered = self.reconcile_conversation(conversation, source, {row.ref for row in rows})
+        except PrivateFolderRefused as refused:
+            logger.warning(
+                "Left a task's artifacts in its old project: Cowork won't use that project's .anton",
+                extra={"event": "artifact_folder_refused", "reason": refused.reason},
+            )
+            return 0
         # These candidates stay transient until the move succeeds.
         rows.extend(
             TaskObject(conversation_id=conversation.id, project_id=source.id, kind=KIND_ARTIFACT, ref=slug)
@@ -272,9 +328,13 @@ class TaskObjectService:
         moved = 0
         with ExitStack() as stack:
             try:
-                roots: PinnedRoots | None = stack.enter_context(
-                    pinned_artifact_roots(source=source, dest=dest)
+                roots: PinnedRoots | None = stack.enter_context(_move_roots(source=source, dest=dest))
+            except PrivateFolderRefused as refused:
+                logger.warning(
+                    "Left a task's artifacts in its old project: Cowork refused a project's .anton",
+                    extra={"event": "artifact_folder_refused", "reason": refused.reason},
                 )
+                return 0
             except FileNotFoundError:
                 # The source has no artifacts folder: every row's folder is gone.
                 roots = None
@@ -348,7 +408,8 @@ class TaskObjectService:
         index rows and the published page's link. The caller checked who
         owns it. With ``expected_id``, the folder must still hold that
         artifact when the move opens it. Returns its slug in ``dest``, or None
-        when there was no such folder to move. Raises FolderMoveRefused when
+        when there was no such folder to move or the desktop refused a
+        project's private .anton. Raises FolderMoveRefused when
         a link or a file stands in its way, or it changed during the move.
         """
         from cowork.common.paths import is_child_name
@@ -358,10 +419,16 @@ class TaskObjectService:
         src_folder = _artifacts_base(source) / slug
         dest_base = _artifacts_base(dest)
         try:
-            with pinned_artifact_roots(source=source, dest=dest) as roots:
+            with _move_roots(source=source, dest=dest) as roots:
                 dest_slug = self._move_artifact_folder(
                     roots, source, dest, slug, suffix_id=dest.id, expected_id=expected_id
                 )
+        except PrivateFolderRefused as refused:
+            logger.warning(
+                "Left an artifact in its project: Cowork refused a project's .anton",
+                extra={"event": "artifact_folder_refused", "reason": refused.reason},
+            )
+            return None
         except FileNotFoundError:
             return None
         for row in self.session.exec(

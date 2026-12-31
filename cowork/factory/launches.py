@@ -53,7 +53,9 @@ from cowork.coding.skill_layers import (
     verified_plugin_page,
 )
 from cowork.coding.skill_library import SkillLibraryService
-from cowork.coding.skill_runtime import FactorySkillGraph, SkillRuntimeResolver, remove_skill_snapshot, resolve_factory_graph
+from cowork.coding.skill_runtime import (
+    FactorySkillGraph, SkillReader, SkillRuntimeResolver, remove_skill_snapshot, resolve_factory_graph, stage_skills,
+)
 from cowork.common.paths import cowork_home, desktop_coding_root
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, tenant_scope_required
 from cowork.factory.ask_broker import finish_in_transaction, get_ask_broker, reopen_launch_ask, withdraw_in_transaction
@@ -136,7 +138,7 @@ from cowork.factory.start_box import (
     go_item_closed,
     notify_proposer_in_transaction,
 )
-from cowork.factory.stage_steps import StageStep, stage_steps_instruction
+from cowork.factory.stage_steps import StageStep, stage_steps as resolved_stage_steps, stage_steps_instruction
 from cowork.factory.starter_skills import AGENT_SKILLS, launch_skills_instruction
 from cowork.factory.team_guidance import (
     NO_TEAM_GUIDANCE, TeamGuidance, TeamSourcesUnreadable, desktop_skill_library, read_team_guidance, team_bindings,
@@ -445,6 +447,17 @@ def dependency_layers(*, session: Session, project_id: str) -> SkillLayers:
                          and project_id not in skill.enabled_project_ids)
 
     return replace(layers, disabled_team_names=disabled_team_names)
+
+
+def kind_stage_steps(
+    *, session: Session, project_id: str, work_kind: WorkKind, flow_agent: FlowAgent,
+) -> list[StageStep]:
+    """The steps a start of ``flow_agent`` on ``work_kind`` in the Project would pin now. Raises ``SkillUnavailable``,
+    ``TeamSourcesUnreadable`` and ``StepsError``."""
+    stage = stage_skills(reader=SkillReader(dependency_layers(session=session, project_id=project_id)),
+                         work_kind=work_kind, flow_agent=flow_agent)
+    return resolved_stage_steps(declaration=stage.declaration, flow_agent=flow_agent, work_kind=work_kind,
+                                edits=stage.edits_steps, from_kind=stage.steps_from_kind)
 
 
 class RelaunchSkills(NamedTuple):

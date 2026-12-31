@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from cowork.common.paths import O_NOFOLLOW, dir_lstat, dir_open, read_bounded
+from cowork.common.private_project import open_the_users_entry
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.watched_files import NotRegularFile, is_link, named_folder, open_named_file, read_named_file
 from cowork.harnesses.memory.registry import SLOT_REGISTRY, MemorySlot
 
@@ -120,17 +122,47 @@ def _combine_slot_memory(chunks: list[str]) -> str:
     return "\n\n".join(parts)
 
 
+def _legacy_slot_body(*, source: Path) -> bytes | None:
+    """The bytes of the ordinary legacy slot file ``source``, or None for anything else at its name.
+
+    The legacy layout also had runtime links, so no link on the way or at the name is followed, and a link is
+    passed over. On the desktop (protect_desktop_project_dirs) the file must also be the user's own
+    (open_the_users_entry): the sources sit in the Cowork home from before the upgrade, which an older build left
+    open to other accounts where the umask allowed it, and the migration copies them into the user's own memory.
+    Another account's file is left as it is, with a warning.
+    """
+    base = source.parent.parent.parent
+    parts = source.relative_to(base).parts
+    if not get_app_settings().protect_desktop_project_dirs:
+        body = read_named_file(base=base, parts=parts, limit=sys.maxsize)
+        return body if isinstance(body, bytes) else None
+    try:
+        with named_folder(base=base, parts=parts[:-1]) as folder:
+            if is_link(info=dir_lstat(folder, parts[-1])):
+                return None
+            with open_the_users_entry(folder, parts[-1]) as stream:
+                if stream is None:
+                    logger.warning(
+                        "Left a legacy memory file unread: another account owns it, or it isn't a regular file",
+                        extra={"event": "legacy_memory_left_unread", "reason": "not_the_users"},
+                    )
+                    return None
+                return stream.read()
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return None
+        raise
+
+
 def migrate_slot_files(*, store: GlobalMemoryStore, sources: list[tuple[Path, MemorySlot]]) -> bool:
     """Return whether every ordinary legacy slot has reached its canonical tier."""
     available = ensure_slot_files(directory=store.root)
     incoming_by_slot: dict[MemorySlot, list[tuple[Path, str]]] = {}
 
     for source, slot in sources:
-        # The legacy layout also had runtime links. Migrate only its own ordinary files.
         source = source.absolute()
-        base = source.parent.parent.parent
-        body = read_named_file(base=base, parts=source.relative_to(base).parts, limit=sys.maxsize)
-        if not isinstance(body, bytes):
+        body = _legacy_slot_body(source=source)
+        if body is None:
             continue
         incoming = body.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         if not incoming.strip():

@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlmodel import select
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import Ask, RuleItem, ask_row
 from cowork.factory.launch_memory import memory_project_path
@@ -180,6 +181,7 @@ def test_profile_recognizes_existing_plain_and_bulleted_facts(versions, factory_
     uri, ask, _ = versions
     directory = factory_home.home / "profile-memory"
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(directory))
+    get_app_settings.cache_clear()
     directory.mkdir()
     (directory / "profile.md").write_text("# Profile\nLikes purple.\n- Uses draft PRs.\n")
     with write_transaction(db_uri=uri) as db:

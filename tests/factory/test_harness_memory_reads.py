@@ -133,6 +133,7 @@ async def test_memory_mode_off_reads_unversioned_global_and_managed_slots_withou
     token = mcp.agent_token(scope, "reader", project_id=store.project_id, work_item_id=store.work_item_id)
     personal, operator = tmp_path / "personal", tmp_path / "operator"
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(personal))
+    get_app_settings.cache_clear()
     monkeypatch.setenv("COWORK_MANAGED_DIR", str(operator))
     monkeypatch.setenv("MEMORY_ENABLED", "true")
     monkeypatch.setenv("MEMORY_MODE", "off")

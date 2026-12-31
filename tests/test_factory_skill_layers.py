@@ -28,6 +28,7 @@ from cowork.coding.skill_layers import (
     SkillFrontmatterError,
     SkillLayers,
     SkillUnavailable,
+    THIN_HEADER,
     TeamLayerSource,
     adapt_skill_markdown,
     bundle_plugin_skills,
@@ -1948,3 +1949,51 @@ def test_steps_on_a_role_that_takes_no_declaration_are_named_as_unused(own, kind
         graph = _graph(own, kind=kind, role=role)
         assert graph.stage_steps is None and graph.preview.warning_revision is None
         assert [(w.code, w.name) for w in graph.preview.warnings] == [(code, skill) for code in expected]
+
+
+def test_a_version_that_changes_only_keys_runs_the_text_of_the_layer_below(resolver, own, managed, team_cache):
+    """A person's version of a kind holds the one key they changed, so the team's text and files still reach the
+    agent, and a later change to that text does too."""
+    folder = team_cache / "skills" / NAME
+    write(folder, text=skill_md(name=NAME, body="The team's way."))
+    (folder / "notes.md").write_text("Team notes.\n", encoding="utf-8", newline="\n")
+    write(own.root / NAME, text=skill_md(
+        name=NAME, body=THIN_HEADER, metadata={**THIN_OF_BUILT_IN, "cowork.steps.review": "checks: Checks (stop)"}))
+    layers = layers_of(managed=managed, own=own, team=team_of(team_cache, TEAM_PATH))
+
+    _, bundle, snapshot = resolve(resolver, layers=layers)
+    text = (snapshot / NAME / "SKILL.md").read_text(encoding="utf-8")
+    assert "The team's way." in text and THIN_HEADER not in text and "cowork.steps.review" in text
+    assert (snapshot / NAME / "notes.md").read_text(encoding="utf-8") == "Team notes.\n"
+    assert (bundle.skills[0].layer, bundle.skills[0].replaced) == ("yours", ["team", "built_in"])
+    # One line of its own makes it an ordinary thin version, whose text the agent reads.
+    write(own.root / NAME, text=skill_md(name=NAME, body=f"{THIN_HEADER}\n- Read the logs.", metadata=THIN_OF_BUILT_IN))
+    _, _, mine = resolve(resolver, layers=layers, session_id="second")
+    assert "- Read the logs." in (mine / NAME / "SKILL.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("body", [
+    "Always reproduce the bug first.", f"{THIN_HEADER} Always reproduce the bug first.",
+    "Follow `replaced/built-in.md`, with these changes.",
+])
+def test_a_thin_version_of_one_line_keeps_that_line(resolver, own, managed, body):
+    """Only the first line Cowork writes says nothing. Any other single line is the person's."""
+    write(own.root / NAME, text=skill_md(name=NAME, body=body, metadata=THIN_OF_BUILT_IN))
+    _, _, snapshot = resolve(resolver, layers=layers_of(managed=managed, own=own))
+    assert body in (snapshot / NAME / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_a_kind_that_names_one_role_keeps_the_roles_the_layer_below_names(own, team_cache):
+    """Naming Build's skill never drops the review skill a team's kind names, whose steps can hold a stop."""
+    write(team_cache / "feature", text=skill_md(name="feature", claims="feature", metadata={
+        "cowork.agents": "build: team-build, review: team-review"}))
+    write(own.root / "team-review", text=skill_md(name="team-review", claims=None, metadata={
+        "cowork.steps": "legal: Legal (stop)"}))
+    write(own.root / "my-build", text=skill_md(name="my-build", claims=None))
+    write(own.root / "feature", text=skill_md(name="feature", claims="feature", metadata={
+        "cowork.agents": "build: my-build"}))
+    team = (team_of(team_cache, "feature/SKILL.md"),)
+    assert _graph(own, team=team).agent_skill == "my-build"
+    review = _graph(own, role="review", team=team)
+    assert review.agent_skill == "team-review"
+    assert "legal" in [step.id for step in review.stage_steps]

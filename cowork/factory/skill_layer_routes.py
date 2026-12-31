@@ -11,14 +11,13 @@ from cowork.coding.skill_layers import EXHAUSTED_ERRNOS, SkillUnavailable, pinne
 from cowork.coding.skill_runtime import FactorySkillPreview, resolve_factory_graph
 from cowork.coding.workspace import WorkspaceError
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import SessionIdText
 from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.kind_stages import project_layers
 from cowork.factory.launch_routes import factory_route
 from cowork.factory.launches import (
-    TeamSourcesUnreadable, dependency_layers, desktop_skill_library, hosted_skill_runtime, new_project_skill_layers,
-    skill_refusal_headers,
+    TeamSourcesUnreadable, desktop_skill_library, hosted_skill_runtime, skill_refusal_headers,
 )
 from cowork.factory.skill_layer_contract import (
     FACTORY_SESSION_SKILLS_PATH,
@@ -35,7 +34,7 @@ from cowork.factory.models import FactoryHostedTab, FactoryWorkItemRow
 from cowork.factory.session_launches import ended_by_user_in_transaction, last_launch_state_in_transaction
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.factory.write_path import read_transaction
-from cowork.services.projects import ProjectNotFoundError, ProjectService
+from cowork.services.projects import ProjectNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +46,7 @@ def skill_dependencies(flow_agent: FlowAgent, harness: Harness, project_id: UUID
                        work_kind: WorkKind | None = None) -> FactorySkillPreview:
     with read_transaction(db_uri=get_app_settings().database.uri) as session:
         try:
-            if project_id is None:
-                layers = new_project_skill_layers(session=session)
-            else:
-                ProjectService(ScopedSession(session, LOCAL_SCOPE)).get_project(project_id)
-                layers = dependency_layers(session=session, project_id=str(project_id))
+            layers = project_layers(session=session, project_id=project_id)
             return resolve_factory_graph(layers=layers, flow_agent=flow_agent, work_kind=work_kind, harness=harness).preview
         except ProjectNotFoundError:
             raise HTTPException(status_code=404, detail="project_not_found") from None
