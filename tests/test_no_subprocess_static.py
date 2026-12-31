@@ -262,6 +262,19 @@ ALLOWLIST = (
         "import backing reveal_in_file_manager's subprocess.run calls below",
     ),
     (
+        "common/account_directory.py",
+        "<module>",
+        "subprocess",
+        "import backing _dscl_output's subprocess.run call below",
+    ),
+    (
+        "common/account_directory.py",
+        "_dscl_output",
+        "subprocess.run(/usr/bin/dscl)",
+        "reads macOS's local account directory for the desktop's private-folder checks, with fixed arguments; "
+        "refused by _org_mode()",
+    ),
+    (
         "services/artifacts.py",
         "reveal_in_file_manager",
         "subprocess.run(open)",
