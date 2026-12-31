@@ -1125,3 +1125,76 @@ async def test_on_the_file_backend_the_local_handle_is_the_turn(client, monkeypa
         registry.reset()
 
     assert (body["in_flight"], body["turn_id"]) == (False, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_recorded_under_the_same_number_by_another_run_is_the_current_one(fake_redis):
+    """A finished local turn 3 and a shared entry for turn 3 that another turn
+    wrote (a channel turn carries no run id): told apart by correlation id,
+    as cancel does, so the stale handle never wins."""
+    handle = await _earlier_turn_here("same", 3)
+    await turn_index.record_turn(
+        "same", turn_id=3, correlation_id="corr-another-turn", org_id=None, user_id=None, run_id=None,
+    )
+
+    local, shared = await responses_ep._current_turn("same", TenantScope())
+
+    assert local is None and shared.index.correlation_id == "corr-another-turn"
+    # Its own entry still makes the handle the current turn.
+    await turn_index.record_turn(
+        "same", turn_id=3, correlation_id=handle.lifecycle.identity.correlation_id,
+        org_id=None, user_id=None, run_id=handle.run_id,
+    )
+    assert await responses_ep._current_turn("same", TenantScope()) == (handle, None)
+
+
+@pytest.mark.asyncio
+async def test_tail_watches_a_turn_another_replica_runs(client, fake_redis, monkeypatch):
+    """The reader counts as watching that turn, as a reader on its own replica does."""
+    seen = []
+    real = responses_ep.sse_from_buffer
+
+    def recording(buffer, from_seq, *, watching=None):
+        seen.append(watching)
+        return real(buffer, from_seq, watching=watching)
+
+    monkeypatch.setattr(responses_ep, "sse_from_buffer", recording)
+    buf = await _running_turn("watch", 7, "corr-watch")
+    await buf.close("completed")
+
+    with client.stream("GET", "/api/v1/responses/tail?conversation_id=watch") as resp:
+        "".join(resp.iter_text())
+
+    assert seen == [("watch", 7)]
+
+
+@pytest.mark.asyncio
+async def test_another_users_turn_reads_as_absent_in_in_flight_and_tail(fake_redis):
+    conversation_id = str(uuid4())
+    await turn_index.record_turn(
+        conversation_id, turn_id=1, correlation_id="corr-alice", run_id="run-alice", org_id="org", user_id="alice",
+    )
+    await RedisStreamBuffer(conversation_id=conversation_id, turn_id=1).append("sse", _sse("alice's"))
+    bob = TenantScope(org_mode=True, org_id="org", user_id="bob")
+    alice = TenantScope(org_mode=True, org_id="org", user_id="alice")
+
+    assert await responses_ep.in_flight(scope=bob, conversation_id=conversation_id) == {
+        "in_flight": False, "has_buffer": False, "latest_seq": 0, "turn_id": None,
+    }
+    refused = await responses_ep.tail_response(scope=bob, conversation_id=conversation_id, from_seq=0)
+    assert refused.status_code == 404
+    # Its owner sees it.
+    assert (await responses_ep.in_flight(scope=alice, conversation_id=conversation_id))["in_flight"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_shared_turn_read_redis_cannot_answer_in_time_raises(fake_redis, monkeypatch):
+    """Bounded like the registry's reads; it raises as it does with no local handle."""
+    async def hangs(*_args, **_kwargs):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(responses_ep, "_shared_turn", hangs)
+    monkeypatch.setattr(responses_ep, "REDIS_CALL_SECONDS", 0.05)
+
+    with pytest.raises(TimeoutError):
+        await responses_ep._current_turn("slow", TenantScope())

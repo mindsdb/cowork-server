@@ -179,17 +179,22 @@ async def _current_turn(
     turn ends, and on the Redis backend a later turn may run on another
     replica (ENG-6107). A running handle is the current turn (the claim
     admits one running turn per conversation). A finished one is trusted
-    only when the shared turn index names that same turn, or names none;
+    only when the shared turn index names that same turn (its correlation
+    id, as `cancel_response` matches them), or names none;
     otherwise the shared turn is the current one, as when there is no local
     handle at all. On the file backend there is one process, and the local
-    handle is the turn."""
+    handle is the turn. The Redis read is bounded by ``REDIS_CALL_SECONDS``,
+    as the registry's are; a read that fails or runs out raises, as it does
+    with no local handle."""
     handle = _authorized_handle(registry.get(conversation_id), scope) if conversation_id else None
     if handle is not None and (handle.is_running or get_backend() != "redis"):
         return handle, None
-    found = await _shared_turn(conversation_id, scope)
+    async with asyncio.timeout(REDIS_CALL_SECONDS):
+        found = await _shared_turn(conversation_id, scope)
     if handle is None or found is None:
         return handle, found
-    if found.index.turn_id == handle.turn_id and found.index.run_id in (None, handle.run_id):
+    # As cancel_response tells them apart: a turn is its correlation id.
+    if found.index.correlation_id == handle.lifecycle.identity.correlation_id:
         return handle, None
     return None, found
 
