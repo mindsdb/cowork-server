@@ -377,6 +377,17 @@ _LAYER_TEMPLATE = r"""
   var draftGhost = null, draftTarget = null, draftSelector = '';
   var ICONS = __ICONS__;
   var mode = false, comments = [], hoverEl = null, pop = null, menu = null;
+  // A time anchor ({"kind":"time",...}, ENG-6072) marks a moment of a video,
+  // not an element of this page: the thread shows here as a general one,
+  // never as a pin or as orphaned.
+  function pageAnchored(c){
+    var s = c && typeof c.selector === 'string' ? c.selector.trim() : '';
+    if (s.charAt(0) !== '{') return c;
+    try { if (JSON.parse(s).kind !== 'time') return c; } catch (e) { return c; }
+    var copy = {}; for (var k in c) copy[k] = c[k];
+    copy.selector = null;
+    return copy;
+  }
   var meViewer = null;  // parent-echoed {user_id,email}; gates edit/delete UI
 
   var css = document.createElement('style');
@@ -1337,7 +1348,7 @@ _LAYER_TEMPLATE = r"""
     var d = ev.data || {};
     if (d.source !== 'anton-comments') return;
     if (d.type === 'list') {
-      comments = Array.isArray(d.comments) ? d.comments : [];
+      comments = Array.isArray(d.comments) ? d.comments.map(pageAnchored) : [];
       if ('viewer' in d) meViewer = d.viewer || null;
       if ('markersVisible' in d) {
         markersVisible = !!d.markersVisible;

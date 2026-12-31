@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import json
+import re
 from collections.abc import Collection
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -23,9 +24,15 @@ from cowork.common.settings.app_settings import (
     PLANNING_MODEL_DEFAULTS,
     ROLE_MODEL_DEFAULTS,
     ROUTER_MODEL_DEFAULTS,
+    VIDEO_ROLE,
+    AUDIO_ROLES,
+    MUSIC_ROLE,
+    SOUND_EFFECTS_ROLE,
+    VOICEOVER_ROLE,
     LaunchEnvironmentSource,
     Settings,
     default_minds_url,
+    dotenv_sources,
     get_app_settings,
 )
 from cowork.common.settings.runtime_credential import get_minds_credential
@@ -449,6 +456,15 @@ UI_TYPE_TO_PROVIDER: dict[str, "Provider"] = {
 
 logger = logging.getLogger(__name__)
 
+#: A voice id as ElevenLabs spells one (``21m00Tcm4TlvDq8ikWAM``).
+_VOICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+#: The variable each audio role's model reaches Anton in (ENG-6108).
+AUDIO_ENV_NAMES = {
+    MUSIC_ROLE: "ANTON_AUDIO_MUSIC_MODEL",
+    SOUND_EFFECTS_ROLE: "ANTON_AUDIO_SFX_MODEL",
+    VOICEOVER_ROLE: "ANTON_AUDIO_VOICEOVER_MODEL",
+}
+
 
 class _DynamicOptions:
     """Annotated metadata marker for fields whose valid options are resolved lazily from a callable."""
@@ -627,7 +643,7 @@ class UserSettings(Settings):
                 SecretFileSettingsSource(settings_cls),
                 env_settings,
                 LaunchEnvironmentSource(settings_cls),
-                dotenv_settings,
+                *dotenv_sources(settings_cls, dotenv_settings),
                 file_secret_settings,
             )
         return (init_settings,)
@@ -767,6 +783,65 @@ class UserSettings(Settings):
             "The model used to generate and edit images. Defaults to the image model "
             "MindsHub recommends."
         ),
+    )
+    # Video role (ENG-6075): the model the scratchpad's video helper and the
+    # generate-clip dialog render with. MindsHub only, like the image role, and
+    # with no compiled default: unset follows the catalog's declared video
+    # default, and with none there is no video model (video_model_for_agent).
+    video_model: Annotated[str | None, PINNED] = Field(
+        default=None,
+        title="Video Model",
+        description=(
+            "The model used to generate video clips. Video models bill per generated "
+            "second and are not covered by zero data retention. Defaults to the video "
+            "model MindsHub recommends, if any."
+        ),
+    )
+    # The organization's switch for video generation: off, neither the agent
+    # nor anyone in the app generates video, whatever model is set.
+    video_generation_enabled: Annotated[bool, ORG] = Field(
+        default=True,
+        title="Video Generation",
+        description=(
+            "Let people and the agent generate video clips with the video model. Clips "
+            "bill per generated second and are not covered by zero data retention."
+        ),
+    )
+    # Audio roles (ENG-6108): music, sound effects and voice-over, generated
+    # through MindsHub (ElevenLabs). The music model may be picked; sound
+    # effects and voice-over follow the catalog's declared default. Like video,
+    # no compiled default: with none declared there is no such model.
+    music_model: Annotated[str | None, PINNED] = Field(
+        default=None,
+        title="Music Model",
+        description=(
+            "The model used to generate music for videos. Audio models are not covered "
+            "by zero data retention. Defaults to the music model MindsHub recommends, if any."
+        ),
+    )
+    # The organization's switch for generated audio (music, sound effects and
+    # voice-over), apart from video's: off, the agent uses its built-in synth.
+    music_generation_enabled: Annotated[bool, ORG] = Field(
+        default=True,
+        title="Music Generation",
+        description=(
+            "Let people and the agent generate music, sound effects and voice-overs. "
+            "Generated audio bills per use and is not covered by zero data retention."
+        ),
+    )
+    # The person's remembered voice-over voice: the picker's last choice, the
+    # agent's default (ANTON_VOICEOVER_VOICE). Per person.
+    voiceover_voice_id: str = Field(
+        default="",
+        max_length=64,
+        title="Voice-over Voice",
+        description="The voice a voice-over is spoken in, unless the request names another.",
+    )
+    voiceover_voice_name: str = Field(
+        default="",
+        max_length=100,
+        title="Voice-over Voice Name",
+        description="The name of the voice-over voice, as the voice list shows it.",
     )
     harness: Annotated[str, _DynamicOptions(_harness_options), ORG] = Field(
         default="anton",
@@ -1385,6 +1460,28 @@ class UserSettings(Settings):
         ),
     )
 
+    # The video models' map (ENG-6075), kept like the image models' one.
+    minds_video_model_enabled: Annotated[str, ORG, PINNED] = Field(
+        default="{}",
+        title="MindsHub Video Model Availability",
+        description=(
+            "JSON-encoded map of MindsHub video model id → enabled flag, cached "
+            "from /v1/models whenever recommended-models fetches it live. Lets the "
+            "video model resolve off a locked or retired model without a network "
+            "call in the turn path."
+        ),
+    )
+
+    # The audio models' map (ENG-6108), kept like the video models' one.
+    minds_audio_model_enabled: Annotated[str, ORG, PINNED] = Field(
+        default="{}",
+        title="MindsHub Audio Model Availability",
+        description=(
+            "JSON-encoded map of MindsHub audio model id → enabled flag (music, sound "
+            "effects and voice-over), cached from /v1/models like the video models' map."
+        ),
+    )
+
     # The decisions models' availability map (`kind: "decision"` rows: Jev, d1),
     # apart from the chat and image maps: the chosen `decision_model` is checked
     # against it (``jev_route.decision_model_for``). Org-wide like them.
@@ -1404,10 +1501,26 @@ class UserSettings(Settings):
     _enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
     # Same, for `minds_image_model_enabled` (see `_minds_image_enabled_map`).
     _image_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
+    # Same, for `minds_video_model_enabled` (see `_minds_video_enabled_map`).
+    _video_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
+    # Same, for `minds_audio_model_enabled` (see `_minds_audio_enabled_map`).
+    _audio_enabled_map_cache: dict[str, bool] | None = PrivateAttr(default=None)
     # Same, for `minds_role_defaults` (see `_minds_role_default_map`).
     _role_default_cache: dict[str, str] | None = PrivateAttr(default=None)
     # The role models apply_model_defaults filled in, which the operator never chose.
     _prefilled_role_models: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @field_validator("voiceover_voice_id")
+    @classmethod
+    def _voice_id(cls, value: str) -> str:
+        if value and not _VOICE_ID.fullmatch(value):
+            raise ValueError("must be a voice id from the voice list")
+        return value
+
+    @field_validator("voiceover_voice_name")
+    @classmethod
+    def _voice_name(cls, value: str) -> str:
+        return " ".join(value.split())
 
     @field_validator("harness", "channels_harness")
     @classmethod
@@ -1468,6 +1581,18 @@ class UserSettings(Settings):
         if self._image_enabled_map_cache is None:
             self._image_enabled_map_cache = self._parse_enabled_map(self.minds_image_model_enabled)
         return self._image_enabled_map_cache
+
+    def _minds_video_enabled_map(self) -> dict[str, bool]:
+        """``_minds_image_enabled_map`` for the video models (``minds_video_model_enabled``)."""
+        if self._video_enabled_map_cache is None:
+            self._video_enabled_map_cache = self._parse_enabled_map(self.minds_video_model_enabled)
+        return self._video_enabled_map_cache
+
+    def _minds_audio_enabled_map(self) -> dict[str, bool]:
+        """``_minds_image_enabled_map`` for the audio models (``minds_audio_model_enabled``)."""
+        if self._audio_enabled_map_cache is None:
+            self._audio_enabled_map_cache = self._parse_enabled_map(self.minds_audio_model_enabled)
+        return self._audio_enabled_map_cache
 
     def _minds_decision_enabled_map(self) -> dict[str, bool]:
         """The decisions models MindsHub last listed: id → enabled, or {} when
@@ -1836,6 +1961,119 @@ class UserSettings(Settings):
             # Only reached with nothing enabled: prefer a wallet-locked model, else none.
             return next((m for m in available if m not in restricted), None)
         return model
+
+    def _video_model_default(self) -> str | None:
+        """What an unset video role resolves to: the catalog's declared video
+        default, moved off one that is locked, retired or blocked; None when the
+        catalog declares none. Never a compiled model (ENG-6075)."""
+        declared = self._minds_role_default_map().get(VIDEO_ROLE)
+        available = self._minds_video_enabled_map()
+        if declared is None:
+            return None
+        return _availability_adjusted(declared, available, self._minds_zdr_blocked_ids()) or declared
+
+    @property
+    def resolved_video_model(self) -> str | None:
+        """The video model a clip renders with, or None: the pick while MindsHub
+        lists it and this member may use it, else the declared default."""
+        available = self._minds_video_enabled_map()
+        default = self._video_model_default()
+        pick = self.video_model or default
+        if pick is None:
+            return None
+        if available and pick not in available:
+            # Retired: the default takes over, as for the image role.
+            pick = default
+        return pick
+
+    @property
+    def video_model_for_agent(self) -> str | None:
+        """The video model to hand Anton, its scratchpads and the generate-clip
+        routes, or None for no video generation.
+
+        None while the organization's switch is off, where video calls would
+        not go to MindsHub (``_images_go_to_mindshub``: the same gateway rule),
+        while MindsHub lists no video model, and for a model this member is
+        restricted from or that zero data retention blocks. Zero data
+        retention itself is checked live where video is made (it needs a
+        MindsHub read): ``services.video_generation.video_reason``.
+        """
+        if not self.video_generation_enabled or not self._images_go_to_mindshub():
+            return None
+        available = self._minds_video_enabled_map()
+        model = self.resolved_video_model
+        if model is None or available.get(model) is not True:
+            return None
+        if model in self._minds_restricted_ids() | self._minds_zdr_blocked_ids():
+            return None
+        return model
+
+    def video_agent_env(self) -> dict[str, str]:
+        """The variables Anton's video helper reads: the model, or nothing when
+        there is no video model (``video_model_for_agent``). A clip's duration,
+        shape, resolution and moderation are chosen per video, never set here."""
+        model = self.video_model_for_agent
+        if model is None:
+            return {}
+        return {"ANTON_VIDEO_MODEL": model, "ANTON_SCRATCHPAD_VIDEO_MODEL": model}
+
+    def _audio_model_default(self, role: str) -> str | None:
+        """What an unset audio role resolves to: the catalog's declared default
+        for it, or None (ENG-6108). Never moved to another listed audio model,
+        as the video role's is: the audio map holds every role's models, and a
+        music model can't speak a voice-over."""
+        return self._minds_role_default_map().get(role)
+
+    def resolved_audio_model(self, role: str) -> str | None:
+        """``resolved_video_model`` for an audio role: the music pick, else the
+        role's declared default."""
+        available = self._minds_audio_enabled_map()
+        default = self._audio_model_default(role)
+        pick = (self.music_model if role == MUSIC_ROLE else None) or default
+        if pick is not None and available and pick not in available:
+            pick = default
+        return pick
+
+    def audio_model_for(self, role: str) -> str | None:
+        """``video_model_for_agent`` for an audio role: None while the
+        organization's music switch is off, off MindsHub, while MindsHub lists
+        no such model, and for one this member is restricted from or zero data
+        retention blocks. ZDR itself is checked live where audio is made
+        (``services.audio_generation.audio_reason``)."""
+        if not self.music_generation_enabled or not self._images_go_to_mindshub():
+            return None
+        model = self.resolved_audio_model(role)
+        if model is None or self._minds_audio_enabled_map().get(model) is not True:
+            return None
+        if model in self._minds_restricted_ids() | self._minds_zdr_blocked_ids():
+            return None
+        return model
+
+    @property
+    def audio_models_for_agent(self) -> dict[str, str]:
+        """Each audio role's model to hand Anton, its scratchpads and the voice
+        routes; a role with none is left out."""
+        return {role: model for role in AUDIO_ROLES if (model := self.audio_model_for(role)) is not None}
+
+    @property
+    def voiceover_voice(self) -> dict[str, str] | None:
+        """The remembered voice ``{id, name}``, or None."""
+        if not self.voiceover_voice_id:
+            return None
+        return {"id": self.voiceover_voice_id, "name": self.voiceover_voice_name or self.voiceover_voice_id}
+
+    def audio_agent_env(self) -> dict[str, str]:
+        """The variables Anton's audio helpers read (``generate_music``,
+        ``generate_sfx``, ``speak``): each role's model and the remembered
+        voice, or nothing when no audio model is available."""
+        models = self.audio_models_for_agent
+        if not models:
+            return {}
+        env = {name: models[role] for role, name in AUDIO_ENV_NAMES.items() if role in models}
+        if VOICEOVER_ROLE in models and self.voiceover_voice_id:
+            env["ANTON_VOICEOVER_VOICE"] = self.voiceover_voice_id
+            env["ANTON_VOICEOVER_VOICE_NAME"] = self.voiceover_voice_name or self.voiceover_voice_id
+        return env
 
     def _images_go_to_mindshub(self) -> bool:
         """Whether Anton sends image calls to MindsHub.

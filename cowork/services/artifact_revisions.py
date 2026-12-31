@@ -62,6 +62,7 @@ from cowork.services.artifact_bundle import (
     remove_confined,
     write_confined,
 )
+from cowork.services import artifact_video
 from cowork.services.artifact_lock import artifact_lock
 from cowork.services.artifact_metadata import ArtifactMetadata
 from cowork.services.comment_images import comment_image_ids
@@ -2060,6 +2061,14 @@ def _anchor_line(selector: str | None, source_path: str, content: str) -> str:
             path = _flatten(str(quoted.get("path") or "")) or source_path
             if quote:
                 return f"the text \u201c{quote}\u201d in {path}"
+        # A moment or range of a video (ENG-6072): {kind: "time", start, end?}.
+        if isinstance(quoted, dict) and quoted.get("kind") == artifact_video.TIME_ANCHOR_KIND:
+            try:
+                moment = artifact_video.time_anchor_from_mapping(quoted)
+            except artifact_video.TimeAnchorRefused:
+                moment = None
+            if moment is not None:
+                return f"{artifact_video.scope_line(moment)} in {source_path}"
     flat = _flatten(raw)
     if flat.lower() in _PAGE_SELECTORS:
         return f"the artifact as a whole ({source_path})"

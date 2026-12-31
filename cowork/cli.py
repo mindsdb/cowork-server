@@ -25,8 +25,11 @@ from cowork.common.env_lines import StartupFile, read_dotenv_text
 from cowork.common.launch_environment import scrub_launch_environment, scrub_python_launch_environment
 from cowork.common.settings.app_settings import (
     AppSettings,
+    _launcher_keeps_folders_private,
     get_app_settings,
     get_export_pdf_settings,
+    load_env_file,
+    settings_env_files,
 )
 from cowork.realtime.limits import uvicorn_ws_options
 
@@ -115,11 +118,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     # loads nothing, and so does python-dotenv's own off switch, which
     # load_dotenv would honor before it opened the file.
     dotenv_path = "" if _dotenv_disabled() else find_dotenv()
-    startup_text = read_dotenv_text(dotenv_path)
-    load_dotenv(stream=io.StringIO(startup_text), override=False)
-    startup = StartupFile.parse(path=dotenv_path, text=startup_text) if dotenv_path else None
+    if dotenv_path and _launcher_keeps_folders_private():
+        # Keep the desktop's ownership check and recheck any moved data
+        # folders. Only the bytes accepted by that read may reach diagnostics.
+        startup_text = load_env_file(Path(dotenv_path))
+    else:
+        startup_text = read_dotenv_text(dotenv_path)
+        load_dotenv(stream=io.StringIO(startup_text), override=False)
+    startup = StartupFile.parse(path=dotenv_path, text=startup_text) if dotenv_path and startup_text is not None else None
     # Settings fold environment names with str.lower() and keep the last of
-    # two spellings, which is the one load_dotenv just added. A settings
+    # two spellings, which is the one load_env_file just added. A settings
     # object built from here on reads the environment again: each turn's
     # AntonSettings reads ANTON_* names, so an anton_analytics_enabled=true
     # line would win over the ANTON_ANALYTICS_ENABLED=false the desktop app
@@ -154,7 +162,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     # The files settings read. The one load_dotenv loaded is checked as well,
     # from the text it loaded.
-    settings_files = list(AppSettings.model_config.get("env_file") or ())
+    settings_files = settings_env_files(AppSettings)
     launch_switches.record_ignored_lines(
         lines=launch_switches.find_ignored_lines(environ=spawned, files=settings_files, startup=startup)
     )

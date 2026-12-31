@@ -6,6 +6,7 @@ agent-produced artifacts.
 """
 from __future__ import annotations
 
+import errno
 import logging
 import mimetypes
 import os
@@ -36,7 +37,7 @@ from cowork.db.scoped import (
     get_tenant_scope,
 )
 from cowork.db.session import get_session
-from cowork.principal import Principal, get_principal
+from cowork.principal import Principal, can_manage_org, get_principal
 from cowork.preview_host.capability import app_label
 from cowork.preview_host.listener import preview_url
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, OpenByDesign, WindowProof, require
@@ -102,6 +103,15 @@ from cowork.services.artifacts import (
     preview_mount_for,
     resolve_artifact_path,
     reveal_in_file_manager,
+)
+from cowork.services.artifact_visibility import (
+    ArtifactFacts,
+    Seen,
+    Settled,
+    ask,
+    ask_off_loop,
+    hidden_by_records,
+    settle,
 )
 from cowork.services.projects import ProjectService, is_comparison_sandbox
 
@@ -170,7 +180,7 @@ def _artifact_folder_name(source, folder: Path) -> str:
     return relative.name
 
 
-def _legacy_artifact_for_sources(sources, folder_name: str):
+def _legacy_artifact_for_sources(sources, folder_name: str, *, for_return: bool = False):
     """Find an exact, real directory entry below an authorized pinned root."""
     from cowork.services.artifact_identity import opened_artifact_root
 
@@ -181,17 +191,23 @@ def _legacy_artifact_for_sources(sources, folder_name: str):
                     for entry in entries:
                         if entry.name != folder_name:
                             continue
-                        try:
-                            if entry.is_symlink() or not entry.is_dir(
-                                follow_symlinks=False
-                            ):
-                                break
-                        except OSError:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                             break
                         return source, root.path / entry.name
-        except (OSError, ValueError):
+        except (FileNotFoundError, NotADirectoryError, ValueError):
             continue
+        except OSError as exc:
+            if for_return and exc.errno != errno.ELOOP:
+                raise
     return None, None
+
+
+def _legacy_artifact_for_return(plan: RootsPlan, folder_name: str):
+    """Read only the authorized roots, reporting storage failures to Give back."""
+    from cowork.services.artifact_roots import discover_roots
+
+    sources = discover_roots(plan, own_only=True, strict=True).sources()
+    return _legacy_artifact_for_sources(sources, folder_name, for_return=True)
 
 
 def _legacy_artifact_in_plan(plan: RootsPlan, folder_name: str):
@@ -214,7 +230,8 @@ def _artifact_cards(session, sources) -> list[ArtifactCard]:
     worker threads instead (``_cards_for``)."""
     # Org-mode cards leave out owner-side fields in `_prepare_artifact_card`.
     found = _sources_and_cards(find_sources=lambda: sources)
-    return _card_capabilities(session, sources=found.sources, cards=found.cards)
+    settled = _settled_cards(session, sources=found.sources, cards=found.cards)
+    return _seen_cards([card.card for card in found.cards], ask(settled, scope=session.scope))
 
 
 class _FoundCard(NamedTuple):
@@ -241,24 +258,39 @@ def _sources_and_cards(
     *,
     find_sources: Callable[[], list[ProjectArtifacts]],
     newest: NewestFolders | None = None,
+    skip: frozenset[Location] = frozenset(),
+    limit: int = LIST_CARDS,
 ) -> _SourcesAndCards:
     """The roots ``find_sources`` finds and their cards, each with its export
     source, on the calling thread. With ``newest``, the plan's newest folders
     (RootsPlan.newest), only those folders are opened, beside every folder
-    of the projects in newest.unread (_newest_cards)."""
+    of the projects in newest.unread (_newest_cards). ``skip`` names folders
+    to leave unopened: those already known to be hidden from the caller, and
+    ``limit`` is how many cards to build."""
     from cowork.services.artifact_export import card_export_source
 
     sources = find_sources()
     stale: tuple[ProjectArtifacts, ...] = ()
     if newest is None:
-        cards = _list_artifacts(sources)
+        cards = cards_for_candidates(
+            _unskipped(list_candidates(sources, indexes=range(len(sources))), skip), limit=limit
+        ).cards if limit > LIST_CARDS else _list_artifacts(sources)
     else:
-        cards, stale = _newest_cards(sources, newest)
+        cards, stale = _newest_cards(sources, newest, skip=skip, limit=limit)
     return _SourcesAndCards(
         sources=sources,
         cards=[_FoundCard(card, card_export_source(card)) for card in cards],
         stale=stale,
     )
+
+
+def _unskipped(candidates: list[ListCandidate], skip: frozenset[Location]) -> list[ListCandidate]:
+    if not skip:
+        return candidates
+    return [
+        candidate for candidate in candidates
+        if recorded_location(candidate.source, Path(candidate.source.base) / candidate.name) not in skip
+    ]
 
 
 class _NewestCards(NamedTuple):
@@ -270,7 +302,13 @@ class _NewestCards(NamedTuple):
     stale: tuple[ProjectArtifacts, ...]
 
 
-def _newest_cards(sources: list[ProjectArtifacts], newest: NewestFolders) -> _NewestCards:
+def _newest_cards(
+    sources: list[ProjectArtifacts],
+    newest: NewestFolders,
+    *,
+    skip: frozenset[Location] = frozenset(),
+    limit: int = LIST_CARDS,
+) -> _NewestCards:
     """The cards of the folders ``newest`` names among ``sources``, and of
     every folder in the roots of the projects in newest.unread, whose rows
     the list cannot trust (NewestFolders.unread). Those roots are read here
@@ -326,8 +364,8 @@ def _newest_cards(sources: list[ProjectArtifacts], newest: NewestFolders) -> _Ne
             candidates = [candidate for candidate in candidates if candidate.sort_time >= oldest_kept]
         else:
             candidates = [candidate for candidate in candidates if candidate.sort_time > oldest_kept]
-    listed = cards_for_candidates(candidates)
-    if newest.complete or len(listed.cards) >= LIST_CARDS:
+    listed = cards_for_candidates(_unskipped(candidates, skip), limit=limit)
+    if newest.complete or len(listed.cards) >= limit:
         return _NewestCards(cards=listed.cards, stale=())
     every = walked + list_candidates(
         sources, indexes=[position for position in range(len(sources)) if position not in walked_at]
@@ -344,7 +382,8 @@ def _newest_cards(sources: list[ProjectArtifacts], newest: NewestFolders) -> _Ne
         if candidate.source_index in shared_at and (candidate.source_index, candidate.name) not in usable
     }
     return _NewestCards(
-        cards=cards_for_candidates(every).cards, stale=tuple(sources[position] for position in sorted(stale_at))
+        cards=cards_for_candidates(_unskipped(every, skip), limit=limit).cards,
+        stale=tuple(sources[position] for position in sorted(stale_at)),
     )
 
 
@@ -378,15 +417,68 @@ async def _cards_for(
     (_ask_for_location_checks). That check drops the rows of the folders
     it finds gone or holding no id, so the project's later lists open only
     its newest folders again, and keeps the rows of the folders it could
-    not read."""
-    found = await run_efs(partial(_sources_and_cards, find_sources=find_sources, newest=newest), scope=scope)
-    _ask_for_location_checks(scope, roots=found.stale)
-    cards = found.cards if include_widgets else [
-        card for card in found.cards if not is_widget(card.card.display)
-    ]
-    return await run_db(
-        partial(_card_capabilities, sources=found.sources, cards=cards), scope=scope
-    )
+    not read.
+
+    The walk stops at LIST_CARDS, before anyone knows which artifacts are
+    hidden from the caller. When it filled up and some were, it runs again
+    without them (_hidden_and_rows) and builds twice as many cards each time,
+    until it holds LIST_CARDS cards the caller sees or every one there is."""
+    skip: frozenset[Location] = frozenset()
+    limit = LIST_CARDS
+    confirmed: set[str] = set()
+    while True:
+        found = await run_efs(
+            partial(_sources_and_cards, find_sources=find_sources, newest=newest, skip=skip, limit=limit),
+            scope=scope,
+        )
+        _ask_for_location_checks(scope, roots=found.stale)
+        settled = await run_db(partial(_settled_cards, sources=found.sources, cards=found.cards), scope=scope)
+        new = await ask_off_loop(
+            settled._replace(ask={folder: name for folder, name in settled.ask.items() if name not in confirmed}),
+            scope=scope,
+        )
+        # Kept across passes, so a later answer that fails takes nothing back.
+        confirmed |= {settled.ask[folder] for folder in new.shared}
+        shared = frozenset(folder for folder, name in settled.ask.items() if name in confirmed)
+        seen = Seen(settled.hidden | (settled.ask.keys() - shared), shared)
+        by_base = {Path(source.base): source for source in found.sources}
+        located = {
+            folder: recorded_location(by_base[Path(folder).parent], Path(folder))
+            for folder in (card.card.folder for card in found.cards)
+        }
+        hidden = {location for folder, location in located.items() if location and folder in seen.hidden}
+        if not hidden or len(found.cards) < limit or len(found.cards) - len(seen.hidden) >= LIST_CARDS:
+            break
+        if limit == LIST_CARDS:
+            known, newest = await run_db(
+                partial(_hidden_and_rows, sources=found.sources, newest=newest), scope=scope
+            )
+            hidden |= known - {location for folder, location in located.items() if folder not in seen.hidden}
+        skip |= hidden
+        limit *= 2
+    cards = _seen_cards([card.card for card in found.cards], seen)[:LIST_CARDS]
+    return cards if include_widgets else [card for card in cards if not is_widget(card.display)]
+
+
+# The rows a list reads once hidden artifacts left it short: enough to hold
+# every artifact of the projects it spans, so it needn't walk their folders.
+_REFILL_CANDIDATES = 20_000
+
+
+def _hidden_and_rows(
+    session, *, sources: list[ProjectArtifacts], newest: NewestFolders | None
+) -> tuple[frozenset[Location], NewestFolders | None]:
+    """What the database alone knows to be hidden in ``sources``, and the sort-time
+    rows of all their folders when the list reads those."""
+    from cowork.services.artifact_sort_times import newest_folders
+
+    roots = {root: source for source in sources if (root := held_root_of(source)) is not None}
+    known = hidden_by_records(session, roots).hidden
+    if newest is None:
+        return known, None
+    timed = [root for root in roots if root.project_id not in newest.unread]
+    rows = newest_folders(session, roots=timed, limit=_REFILL_CANDIDATES)
+    return known, rows._replace(unread=rows.unread | newest.unread) if rows is not None else None
 
 
 def _ask_for_location_checks(scope: TenantScope, *, roots: tuple[ProjectArtifacts, ...]) -> None:
@@ -412,10 +504,11 @@ def _ask_for_location_checks(scope: TenantScope, *, roots: tuple[ProjectArtifact
         request_project_location_check(artifacts_base=Path(root.base), scope=project_scope, project_id=root.project_id)
 
 
-def _card_capabilities(session, *, sources, cards: list[_FoundCard]) -> list[ArtifactCard]:
+def _settled_cards(session, *, sources, cards: list[_FoundCard]) -> Settled[str]:
     """The database half of the cards: each card's owner, its capabilities and,
-    with live apps, who shared it. Reads no artifact folder: the file store
-    half found each card's export source (``_sources_and_cards``)."""
+    with live apps, who shared it, then what the database says of whether the
+    caller sees it, by the card's folder. Reads no artifact folder: the file
+    store half found each card's export source (``_sources_and_cards``)."""
     from cowork.services.artifact_ownership import (
         OwnerRequest,
         resolve_artifact_owners_by_source,
@@ -441,9 +534,16 @@ def _card_capabilities(session, *, sources, cards: list[_FoundCard]) -> list[Art
             for base, entries in roots
         ],
     )
+    facts: dict[str, ArtifactFacts] = {}
     for (base, entries), resolutions in zip(roots, owners_by_root, strict=True):
         source = by_base[base]
         for slug, found in entries:
+            facts[found.card.folder] = ArtifactFacts(
+                artifact_id=found.card.id,
+                owner=resolutions[slug],
+                origin=found.card.origin_conversation_id,
+                location=recorded_location(source, Path(found.card.folder)),
+            )
             found.card.capabilities = artifact_capabilities(
                 session,
                 source,
@@ -454,12 +554,17 @@ def _card_capabilities(session, *, sources, cards: list[_FoundCard]) -> list[Art
             )
     plain = [found.card for found in cards]
     _mark_received_live_apps(session, cards_by_base=cards_by_base, by_base=by_base, cards=plain)
-    # An artifact its owner kept to themselves ("Only me") is not listed to
-    # the other members of its project (ENG-4943).
-    from cowork.services.artifact_owner_choice import owner_only_hidden
+    return settle(session, facts)
 
-    hidden = owner_only_hidden(session, [card.id for card in plain])
-    return [card for card in plain if card.id not in hidden] if hidden else plain
+
+def _seen_cards(cards: list[ArtifactCard], seen: Seen[str]) -> list[ArtifactCard]:
+    """The cards of the artifacts the caller sees, each saying whether they
+    may comment: on someone else's, only when its sharing rule names them."""
+    listed = [card for card in cards if card.folder not in seen.hidden]
+    for card in listed:
+        if card.capabilities and not card.capabilities["canEdit"]:
+            card.capabilities = {**card.capabilities, "canComment": card.folder in seen.shared}
+    return listed
 
 
 def _mark_received_live_apps(
@@ -1056,12 +1161,13 @@ async def take_down_credential(scope: TenantScope) -> tuple[str, str]:
 
 
 async def resolve_artifact_for_request(
-    scope: TenantScope, ref: _ArtifactDeleteRef, *, project_id: UUID, hide_owner_only: bool = True
+    scope: TenantScope, ref: _ArtifactDeleteRef, *, project_id: UUID, hide_unshared: bool = True,
+    for_return: bool = False,
 ) -> tuple[ProjectArtifacts, Path]:
     """The root and folder of one artifact of one project the caller may at
     least review, by its id or (older desktop clients) its folder name; 404
-    when there is none. ``hide_owner_only`` off finds an artifact its owner
-    kept to themselves too, for the project owner's removal of it."""
+    when there is none. ``hide_unshared`` off finds an artifact its owner
+    hides from others too, for the project owner's removal of it."""
     project_id = UUID(str(project_id))
     # New clients address deletion by artifact id. Keep the slug fallback for
     # older desktop clients, but never use it when the caller supplied a UUID:
@@ -1084,7 +1190,7 @@ async def resolve_artifact_for_request(
         from cowork.api.v1.artifact_scope import review_artifact_for_request
 
         source, folder, _metadata, _is_own = await review_artifact_for_request(
-            scope, project_ref, artifact_id, hide_owner_only=hide_owner_only
+            scope, project_ref, artifact_id, hide_unshared=hide_unshared, for_return=for_return
         )
     else:
         # The legacy name is compared with entries discovered under each
@@ -1092,9 +1198,8 @@ async def resolve_artifact_for_request(
         # artifact folders are not eligible for mutation.
         assert ref.legacy_slug is not None
         plan = await _scoped_project_plan(scope, project_id)
-        source, folder = await run_efs(
-            partial(_legacy_artifact_in_plan, plan, ref.legacy_slug), scope=scope
-        )
+        lookup = _legacy_artifact_for_return if for_return else _legacy_artifact_in_plan
+        source, folder = await run_efs(partial(lookup, plan, ref.legacy_slug), scope=scope)
     if source is None or folder is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found")
     return source, folder
@@ -1123,8 +1228,10 @@ async def delete_artifact_for_request(
 
     project_id = UUID(str(project_id))
     ref = slug if isinstance(slug, _ArtifactDeleteRef) else _artifact_delete_ref(slug)
+    # An org admin may delete an ownerless artifact, which nobody is shown.
+    org_admin = isinstance(principal, Principal) and can_manage_org(principal)
     source, folder = await resolve_artifact_for_request(
-        scope, ref, project_id=project_id, hide_owner_only=not removed_by_project_owner
+        scope, ref, project_id=project_id, hide_unshared=not (removed_by_project_owner or org_admin)
     )
     artifact_id = UUID(ref.artifact_id).hex if ref.artifact_id is not None else None
     folder_name = _artifact_folder_name(source, folder)
@@ -1149,7 +1256,13 @@ async def delete_artifact_for_request(
             unit, source, folder_name, principal, resolution=resolution
         )
         if not admin_delete:
-            require_artifact_owner(unit, source, folder_name, resolution=resolution)
+            try:
+                require_artifact_owner(unit, source, folder_name, resolution=resolution)
+            except HTTPException as refused:
+                # A folder name was never checked against the artifact's sharing.
+                if ref.artifact_id is None and _org_mode():
+                    raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Artifact not found") from refused
+                raise
         return admin_delete
 
     admin_delete = await run_db(owner_decision, scope=scope)
@@ -1272,11 +1385,19 @@ async def delete_artifact_for_request(
 
 def _forget_deleted_folder(session, *, artifact_id: str, location: Location) -> None:
     """Drop the rows of a folder just deleted: its location row
-    (forget_location) and its sort time (forget_sort_time). Each has its own
-    try, so a failed drop of one still drops the other."""
+    (forget_location) and its sort time (forget_sort_time), and end its
+    sharing (end_sharing_of_deleted). Each has its own try, so a failed drop
+    of one still drops the others."""
+    from cowork.services.artifact_owner_choice import end_sharing_of_deleted
     from cowork.services.artifact_sort_times import forget_sort_time
 
     context = log_context(project_id=location.project_id, artifact_slug=location.slug)
+    try:
+        # First: it reads the location row, to tell a deleted copy from the original.
+        end_sharing_of_deleted(session, artifact_id=artifact_id, location=location)
+    except Exception:
+        session.rollback()
+        logger.warning("Could not end the sharing of a deleted artifact", exc_info=True, extra=context)
     try:
         forget_location(session, artifact_id=artifact_id, location=location)
     except Exception:
@@ -1334,7 +1455,9 @@ def _refuse_a_second_name(artifact: Path) -> None:
 @router.get("/preview", dependencies=[Depends(require(DesktopOnly))])
 async def preview_artifact(scope: ScopeDep, adopted: AdoptedRowsDep, path: str = Query(...)):
     try:
-        artifact = resolve_artifact_path(path, scope=scope, adopted=adopted)
+        # Off the event loop: on the desktop it checks each project's .anton
+        # first (check_before_reading), and the first check walks it.
+        artifact = await run_efs(partial(resolve_artifact_path, path, scope=scope, adopted=adopted), scope=scope)
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except ValueError as e:
@@ -1390,7 +1513,8 @@ def _add_preview_url(payload: dict, artifact: Path, *, snapshot) -> None:
 async def preview_mount_endpoint(req: _PathBody, request: Request, scope: ScopeDep):
     snapshot = None
     try:
-        artifact = resolve_artifact_path(req.path, scope=scope)
+        # Off the event loop, as in preview_artifact.
+        artifact = await run_efs(partial(resolve_artifact_path, req.path, scope=scope), scope=scope)
     except FileNotFoundError as e:
         plan = await run_db(plan_scope_roots, scope=scope)
         match = await run_in_threadpool(_adopted_preview_file, req.path, plan) if plan.adopted else None
@@ -1520,7 +1644,8 @@ async def open_artifact(req: _PathBody, scope: ScopeDep, adopted: AdoptedRowsDep
     if _org_mode() or scope.personal:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_NO_EXEC_DETAIL)
     try:
-        artifact = resolve_artifact_path(req.path, scope=scope, adopted=adopted)
+        # Off the event loop, as in preview_artifact.
+        artifact = await run_efs(partial(resolve_artifact_path, req.path, scope=scope, adopted=adopted), scope=scope)
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except ValueError as e:
@@ -1584,7 +1709,9 @@ async def reveal_artifact(req: _PathBody, session: ScopedSessionDep, adopted: Ad
         from cowork.services.artifacts import _NO_EXEC_DETAIL
 
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_NO_EXEC_DETAIL)
-    target = _resolve_reveal_path(req.path, session, adopted)
+    # Off the event loop, as in preview_artifact; the fallback's project list
+    # reads the request's session there too.
+    target = await run_in_threadpool(_resolve_reveal_path, req.path, session, adopted)
     try:
         reveal_in_file_manager(target)
     except ExecutionRefused as exc:

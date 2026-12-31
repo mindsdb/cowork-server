@@ -172,6 +172,111 @@ def app_settings_rebuilt_after_a_test_replaced_them():
 
 
 @pytest.fixture(autouse=True)
+def anton_env_files_put_back():
+    """Put anton's ``.env`` chain back after each test, and the files the server reads checked for it.
+
+    A desktop create_app edits the chain in place and moves its files
+    outside the working folder to a source that reads them checked
+    (keep_anton_settings_to_the_users_files), and a test that makes a file
+    report another owner would otherwise leave it out for every later test.
+    """
+    from anton.config.settings import AntonSettings
+
+    from cowork.harnesses.anton_harness import settings
+
+    files = AntonSettings.model_config["env_file"]
+    before = list(files) if isinstance(files, list) else None
+    checked_before = list(settings._ANTON_FILES_READ_CHECKED)
+    yield
+    if before is not None:
+        files[:] = before
+    settings._ANTON_FILES_READ_CHECKED[:] = checked_before
+
+
+@pytest.fixture(autouse=True)
+def account_directory_unknown():
+    """Give every test an account directory that can't be read, so the host's own groups decide nothing.
+
+    Only uid 0 then counts as an administrator, and every group-writable
+    entry counts as exposed (cowork.common.account_directory). A test of the
+    rule sets the directory it needs, and tests/test_account_directory.py
+    reads this host's own. It patches by hand, not with ``monkeypatch``, for
+    the reason pinned_responses_released gives.
+    """
+    from cowork.common import account_directory
+
+    real = account_directory.process_account_directory
+    account_directory.process_account_directory = lambda: None
+    try:
+        yield
+    finally:
+        account_directory.process_account_directory = real
+
+
+@pytest.fixture(autouse=True)
+def owner_probe_answers_forgotten():
+    """Forget the folders an owner probe found to record owners, before and after each test.
+
+    private_project keeps them for the whole process
+    (_FOLDERS_THAT_RECORD_OWNERS), and a later test's folder may get the
+    device and number of one a test before it removed.
+    """
+    from cowork.common import private_project
+
+    private_project._FOLDERS_THAT_RECORD_OWNERS.clear()
+    yield
+    private_project._FOLDERS_THAT_RECORD_OWNERS.clear()
+
+
+@pytest.fixture(autouse=True)
+def anton_private_home_put_back():
+    """Put anton's private-home state back after each test.
+
+    A desktop create_app asks anton for a private ~/.anton
+    (make_anton_home_private), which anton records for the whole process, as
+    it records a ~/.anton it refused. Left set, every later test's anton
+    writer would check ~/.anton as the desktop does. The anton uv.lock pins
+    has neither yet, so this does nothing there.
+    """
+    try:
+        from anton.utils import private_dir
+    except ImportError:
+        yield
+        return
+    if not hasattr(private_dir, "set_private_home"):
+        yield
+        return
+    requested = private_dir._private_home_requested
+    refused = set(private_dir._REFUSED_ANTON_DIRS)
+    yield
+    private_dir.set_private_home(enabled=requested)
+    private_dir._REFUSED_ANTON_DIRS.clear()
+    private_dir._REFUSED_ANTON_DIRS.update(refused)
+
+
+@pytest.fixture(autouse=True)
+def anton_datasources_file_put_back():
+    """Put back where anton's registry reads the user's engines after each test, and the reasons named for that file.
+
+    A desktop create_app points DatasourceRegistry._USER_PATH at a checked
+    read of that test's ``~/.anton/datasources.md``, or at os.devnull, for
+    the whole process (keep_anton_datasources_to_the_users_file), and names
+    a file it leaves out once per process. Left set, a later test on the
+    same worker would read the earlier test's home, or miss a warning.
+    """
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.harnesses.anton_harness import settings
+
+    path = DatasourceRegistry._USER_PATH
+    warned = set(settings._DATASOURCES_FILE_WARNED)
+    yield
+    DatasourceRegistry._USER_PATH = path
+    settings._DATASOURCES_FILE_WARNED.clear()
+    settings._DATASOURCES_FILE_WARNED.update(warned)
+
+
+@pytest.fixture(autouse=True)
 def fresh_env_line_record():
     """Each test starts with no recorded .env lines: the settings filter
     records each auth-base line it drops for the rest of the process

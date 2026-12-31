@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 
 from cowork.api.v1.endpoints import artifact_workspace, docs
@@ -35,8 +36,8 @@ pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects", "granted_product_pe
 
 
 @pytest.fixture
-def shared(tmp_path, monkeypatch):
-    """Alice's doc in a project the whole organization sees, and what MindsHub says of everyone's role in it."""
+def shared(tmp_path, monkeypatch, artifacts_shared_with_the_org):  # noqa: F811
+    """Alice's doc, shared with the whole organization, and what MindsHub says of everyone's role in it."""
     alice, bob = str(uuid4()), str(uuid4())
     project = make_project(tmp_path, str(uuid4()))
     source = project_root(project)
@@ -191,7 +192,7 @@ async def test_a_role_the_owner_gives_reaches_the_editor(issuer, tmp_path, monke
     get_app_settings.cache_clear()
     monkeypatch.setattr(live, "available", lambda: True)
     monkeypatch.setattr(tokens, "_store", None)
-    alice, bob, carol = (str(uuid4()) for _ in range(3))
+    alice, bob, carol, dave = (str(uuid4()) for _ in range(4))
     project = make_project(tmp_path, str(uuid4()))
     source = project_root(project)
     made = create_doc(source.base, title="Plan", markdown="Lead.", by="user")
@@ -204,6 +205,9 @@ async def test_a_role_the_owner_gives_reaches_the_editor(issuer, tmp_path, monke
     assert artifact_key(doc.id) not in issuer.rules
     assert (await _join(doc, _member(project, bob)))["canEdit"] is True
     assert (await _join(doc, _member(project, carol)))["canEdit"] is False
+    with pytest.raises(HTTPException) as err:  # in the project, but the doc isn't shared with them
+        await _join(doc, _member(project, dave))
+    assert err.value.status_code == 404
     edit = {"doc": "Plan", "ops": [{"op": "edit_text", "find": "Lead", "replace": "Led"}]}
     assert (await run_doc_tool(_context(project, _member(project, bob)), "edit_doc", edit, _emit)).ok
     get_app_settings.cache_clear()

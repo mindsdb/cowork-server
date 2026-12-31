@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import hashlib
 import io
 import logging
 import os
 import shutil
 import stat
+from contextlib import ExitStack, closing
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO, NamedTuple
@@ -13,9 +16,13 @@ from uuid import UUID
 
 from fastapi import UploadFile
 
+from cowork.common.logger import log_context
 from cowork.common.paths import (
+    O_NOCTTY,
     O_NOFOLLOW,
+    O_NONBLOCK,
     PinnedDir,
+    dir_chmod_folder,
     dir_lstat,
     dir_mkdir,
     dir_open,
@@ -23,16 +30,21 @@ from cowork.common.paths import (
     dir_scandir,
     dir_stat,
     dir_unlink,
+    is_child_name,
     open_fd,
     open_pinned_child,
     pinned_dir,
+    read_bounded,
     safe_join,
+    write_all,
 )
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession, TenantScope, scoped_storage_root
 from cowork.db.units import run_db, run_efs
 from cowork.models.file import File
 from cowork.schemas.files import FileResponse, StoredFileContent
+from cowork.services.artifact_roots import SERVER_PROJECT_FOLDERS
+from cowork.services.project_file_view import OS_FILES, WalkState, walk_ordinary_files
 from cowork.services.upload_types import checked_upload
 
 logger = logging.getLogger(__name__)
@@ -110,7 +122,14 @@ def remove_conversation_workspace_dir(
             try:
                 conversations = open_pinned_child(project_dir, "conversations")
                 try:
-                    dir_rmtree(conversations, conv_seg)
+                    try:
+                        dir_rmtree(conversations, conv_seg)
+                    except PermissionError:
+                        # The pod took a folder's access away; give each
+                        # folder left its owner's access back and remove
+                        # the rest.
+                        _restore_tree_access(conversations, conv_seg)
+                        dir_rmtree(conversations, conv_seg)
                 finally:
                     conversations.close()
             finally:
@@ -118,97 +137,175 @@ def remove_conversation_workspace_dir(
     except FileNotFoundError:
         return
     except OSError:
+        # Fields, not template values: the log formatter drops those.
         logger.warning(
-            "could not remove conversation workspace dir %s",
-            Path(project_path) / "conversations" / conv_seg,
+            "Could not remove a deleted conversation's folder",
             exc_info=True,
+            extra={"event": "conversation_folder_not_removed", **log_context(conversation_id=conv_seg)},
         )
+
+
+def _restore_tree_access(parent: PinnedDir, name: str) -> None:
+    """Give the folder ``name`` in ``parent``, and every folder below it,
+    its owner's access back when the pod took it away (_restore_folder_mode),
+    so a removal can open and empty each one. The pod runs as the server's
+    user, so it can make any folder in its conversation's folder ``0o000``.
+
+    ``os.fwalk`` opens each folder through its parent's descriptor and, with
+    ``follow_symlinks=False``, never descends through a link; each mode is
+    set before the walk opens that folder. A folder that goes away meanwhile
+    is skipped, and one the walk can't open is left to the removal that
+    follows, which raises. POSIX only, as org mode is."""
+    _restore_folder_mode(parent, name)
+    for path, folders, _files, folder_fd in os.fwalk(name, dir_fd=parent.fd, follow_symlinks=False):
+        here = PinnedDir(folder_fd, parent.path / path)
+        for folder in folders:
+            try:
+                _restore_folder_mode(here, folder)
+            except FileNotFoundError:
+                continue
 
 
 def stage_project_instructions(
-    project_path: str | Path, conversation_id: str | UUID
+    project_path: str | Path, conversation_id: str | UUID, *, strict: bool = False,
 ) -> bool:
-    """Copy the project's ``anton.md`` into the conversation workspace so the
-    pod picks it up: anton reads ``<workspace>/.anton/anton.md``, but the pod's
-    workspace is the conversation dir while the project's Instructions live at
-    the project root — the same project-level/conversation-scoped delivery gap
-    as attachments. Re-copied every turn (the file is tiny), best-effort.
-    Returns whether an instruction file is in place. ``.anton/anton.md`` matches
-    anton's Workspace and cowork's project_files endpoint.
-    """
+    """Refresh the instructions the pod reads at <workspace>/.anton/anton.md.
+    False means there were no instructions, including a successful clear.
+    A cloud turn requests strict staging so an error refuses the turn before
+    it can read stale instructions. Older callers get a best-effort False."""
     try:
-        conv_seg = str(
-            UUID(str(conversation_id))
-        )  # path segment must be a real id, never `..`
-    except (ValueError, TypeError):
+        conv_seg = str(UUID(str(conversation_id)))
+        project = Path(project_path)
+        if not is_child_name(project.name):
+            raise ValueError("invalid project folder")
+        with pinned_dir(project.parent, nofollow_base=True) as parent:
+            with closing(open_pinned_child(parent, project.name)) as root:
+                if root.fd is None:
+                    # Windows local mode has no descriptor-relative no-follow open.
+                    safe_join(project, ".anton", "anton.md")
+                    safe_join(project, "conversations", conv_seg, ".anton", "anton.md")
+                return _refresh_instructions(root, conv_seg)
+    except (OSError, TypeError, ValueError) as error:
+        if strict:
+            if isinstance(error, OSError):
+                raise
+            raise OSError(errno.EINVAL, "invalid instructions path") from error
+        logger.warning("Could not stage project instructions", exc_info=True)
         return False
-    conv_root = Path(project_path) / "conversations" / conv_seg
-    # Containment: the workspace is writable by the (untrusted) pod, so resolve
-    # symlinks and refuse a dest that escapes the conversation dir — a planted
-    # `.anton` symlink must not redirect the write into another tenant's tree.
-    try:
-        dest = safe_join(conv_root, ".anton", "anton.md")
-    except ValueError:
-        logger.warning(
-            "staged instructions path escapes workspace for conversation %s",
-            conversation_id,
-        )
-        return False
-    src = Path(project_path) / ".anton" / "anton.md"
-    if not src.is_file():
-        # Instructions removed at the project → clear the stale staged copy so
-        # the agent stops seeing them. Cleared by truncating IN PLACE, never by
-        # unlink: the sandbox pod caches NFS handles for this file (gVisor
-        # gofer), and deleting the inode leaves the pod failing every stat
-        # with ESTALE until the pod is recycled — retries inside the pod
-        # cannot recover it (ENG-1817). Truncation keeps the inode, so the
-        # pod's cached handle stays valid and reads empty content instead.
-        # O_NOFOLLOW + no O_CREAT: the workspace is writable by the untrusted
-        # pod and safe_join is not atomic, so a symlink planted at dest after
-        # the check must fail (ELOOP) rather than truncate its target, and a
-        # file that vanished in between must not be recreated here. Windows
-        # has no O_NOFOLLOW (the constant is 0 there), which leaves only that
-        # post-check race open; Windows runs local mode only, with no untrusted
-        # pod to plant the link (see ``cowork.common.paths``).
+
+
+def _refresh_instructions(project: PinnedDir, conv_seg: str) -> bool:
+    """Open every component without following links. Restore the workspace
+    and .anton folder modes before attempting to edit or clear an old copy."""
+    flags = O_NOFOLLOW | O_NONBLOCK | O_NOCTTY
+    with ExitStack() as stack:
         try:
-            if dest.is_file() and dest.stat().st_size > 0:
-                fd = open_fd(dest, os.O_WRONLY | os.O_TRUNC | O_NOFOLLOW)
-                os.close(fd)
-        except OSError:
-            pass
-        return False
+            source_dir = stack.enter_context(closing(open_pinned_child(project, ".anton")))
+            src = dir_open(source_dir, "anton.md", os.O_RDONLY | flags)
+        except FileNotFoundError:
+            src = None
+        if src is not None:
+            stack.callback(os.close, src)
+            source = os.fstat(src)
+            if not stat.S_ISREG(source.st_mode) or source.st_nlink != 1:
+                raise OSError(errno.EINVAL, "expected one regular project instructions file")
+
+        if src is not None:
+            _make_dir(project, "conversations")
+        try:
+            conversations = stack.enter_context(closing(open_pinned_child(project, "conversations")))
+            if src is not None:
+                _make_dir(conversations, conv_seg)
+            workspace = stack.enter_context(closing(_open_workspace_folder(conversations, conv_seg)))
+            if src is not None:
+                _make_dir(workspace, ".anton")
+            target = stack.enter_context(closing(_open_workspace_folder(workspace, ".anton")))
+            create = os.O_CREAT if src is not None else 0
+            dst = dir_open(target, "anton.md", os.O_RDWR | create | flags, 0o600)
+        except FileNotFoundError:
+            if src is None:
+                return False
+            raise
+        stack.callback(os.close, dst)
+        before = os.fstat(dst)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise OSError(errno.EINVAL, "expected one regular staged instructions file")
+
+        # Never unlink a staged file. A warm pod may hold the inode through
+        # NFS and get ESTALE on every subsequent open if it is replaced.
+        # Check the descriptor before truncating, including on a clear.
+        if src is not None or before.st_size:
+            os.ftruncate(dst, 0)
+        if src is not None:
+            # Always restage, including same-size edits in one mtime second.
+            digest = hashlib.sha256()
+            for chunk in read_bounded(src, source.st_size):
+                write_all(dst, chunk)
+                digest.update(chunk)
+            os.fsync(dst)
+            written = os.fstat(dst)
+            os.lseek(dst, 0, os.SEEK_SET)
+            check = hashlib.sha256()
+            for chunk in read_bounded(dst, source.st_size):
+                check.update(chunk)
+            current = dir_lstat(source_dir, "anton.md")
+            if (
+                not os.path.samestat(source, current)
+                or current.st_ctime_ns != source.st_ctime_ns
+                or check.digest() != digest.digest()
+                or not _folder_still_named(source_dir, project, ".anton")
+            ):
+                raise OSError(errno.EAGAIN, "instructions changed while staging")
+
+        final = dir_lstat(target, "anton.md")
+        if (
+            not os.path.samestat(before, final)
+            or final.st_nlink != 1
+            or final.st_size != (source.st_size if src is not None else 0)
+            or (src is not None and final.st_ctime_ns != written.st_ctime_ns)
+            or not _folder_still_named(target, workspace, ".anton")
+            or not _folder_still_named(workspace, conversations, conv_seg)
+            or not _folder_still_named(conversations, project, "conversations")
+        ):
+            raise OSError(errno.EAGAIN, "staged instructions changed before dispatch")
+        return src is not None
+
+
+def _folder_still_named(folder: PinnedDir, parent: PinnedDir, name: str) -> bool:
+    return folder.fd is None or os.path.samestat(os.fstat(folder.fd), dir_lstat(parent, name))
+
+
+def project_holds_ordinary_files(project_path: str | Path) -> bool:
+    """Whether a project folder holds a file a cloud turn's agent gets, by
+    the rule of the copy a cloud turn reads (stage_project_files in
+    cowork.services.project_file_copy): an ordinary file
+    (``cowork.services.project_file_view``). A project routes as holding
+    files exactly when its turn gets one, copied, or named or counted as not
+    copied (a file whose path is not valid UTF-8 is counted). Stops at the
+    first. A missing folder holds none; any other read error raises, and the
+    caller decides."""
     try:
-        # anton.md is tiny — always overwrite rather than skip on a size/mtime
-        # match: a same-length edit that lands on the same mtime second (both
-        # files share the EFS clock) would otherwise serve stale instructions.
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        return True
-    except OSError:
-        logger.warning(
-            "could not stage instructions for conversation %s",
-            conversation_id,
-            exc_info=True,
-        )
+        state = WalkState()
+        with pinned_dir(project_path) as project, closing(
+            walk_ordinary_files(project, state=state)
+        ) as walk:
+            return next(walk, None) is not None or state.truncated
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 
-# Files the OS leaves in a folder, which are not the user's.
-_OS_FILES = frozenset({"desktop.ini", "thumbs.db", "icon\r"})
-
-
-def project_holds_files(project_path: str | Path) -> bool:
-    """Whether a project folder holds anything the user or the agent put
-    there: a file, or a folder with something in it, other than hidden ones
-    (``.anton``), the server's own folders and OS files. Stops at the first.
-    A missing folder holds none."""
-    from cowork.services.artifact_roots import SERVER_PROJECT_FOLDERS
-
+def project_holds_files_in_place(project_path: str | Path) -> bool:
+    """Whether a project folder holds files a turn that runs in this process
+    can read. Its agent works in the project folder itself, so anything
+    there the user or the agent put counts: a file, or a folder with
+    something in it, other than hidden ones (``.anton``), the server's own
+    folders and OS files. Stops at the first. A missing folder holds none;
+    any other read error raises, and the caller decides."""
     try:
         with os.scandir(project_path) as entries:
             for entry in entries:
                 name = entry.name.casefold()
-                if name.startswith(".") or name in SERVER_PROJECT_FOLDERS or name in _OS_FILES:
+                if name.startswith(".") or name in SERVER_PROJECT_FOLDERS or name in OS_FILES:
                     continue
                 if not entry.is_dir(follow_symlinks=False):
                     return True
@@ -216,11 +313,64 @@ def project_holds_files(project_path: str | Path) -> bool:
                     with os.scandir(entry.path) as inner:
                         if next(inner, None) is not None:
                             return True
-                except FileNotFoundError:
+                except (FileNotFoundError, NotADirectoryError):
                     continue
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
     return False
+
+
+def _instructions_path(project_path: str | Path) -> Path:
+    """Where a project keeps its instructions for the agent."""
+    return Path(project_path) / ".anton" / "anton.md"
+
+
+def project_has_instructions(project_path: str | Path) -> bool:
+    """Ignore the stock template. An incomplete read cannot rule out user instructions."""
+    from anton.workspace import anton_md_user_text
+
+    path = _instructions_path(project_path)
+    try:
+        fd = open_fd(path, os.O_RDONLY | O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        limit = 64 * 1024
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            content = stream.read(limit + 1)
+        return len(content) > limit or bool(anton_md_user_text(content.decode("utf-8", errors="replace")))
+    finally:
+        os.close(fd)
+
+
+class ProjectContext(NamedTuple):
+    """What a project's folder says about routing a turn."""
+
+    #: Files the user or the agent put there, or an attachment on any turn.
+    has_files: bool
+    #: Project instructions, which only the agent's prompt carries.
+    has_instructions: bool
+    #: The folder could not be read, so neither fact is known. The turn
+    #: counts as having files, and routing sends it to the agent as a router
+    #: fallback (ResponsesHandler._route_request).
+    unread: bool = False
+
+
+def read_project_context(project_path: str | Path, *, files_known: bool, cloud: bool) -> ProjectContext:
+    """Both routing facts about a project's folder in one pass on the file
+    store. ``files_known`` says an attachment already counts as files, so
+    the folder is not listed; ``cloud`` says the turn runs in a pod, which
+    counts files by its copy's rule (project_holds_ordinary_files), and
+    otherwise by what the agent reads in place
+    (project_holds_files_in_place). A missing folder holds neither; any read
+    error other than a missing path raises, and the caller decides."""
+    holds_files = project_holds_ordinary_files if cloud else project_holds_files_in_place
+    return ProjectContext(
+        has_files=files_known or holds_files(project_path),
+        has_instructions=project_has_instructions(project_path),
+    )
 
 
 def project_file_names(project_path: str | Path, *, limit: int = 30) -> list[str]:
@@ -230,11 +380,9 @@ def project_file_names(project_path: str | Path, *, limit: int = 30) -> list[str
     OS files. A missing folder holds none. In the order the folder lists them,
     and it stops at ``limit``: every routed turn in the project reads it
     (`response_routing.context_note`), so a large folder costs no more."""
-    from cowork.services.artifact_roots import SERVER_PROJECT_FOLDERS
-
     def kept(entry: os.DirEntry) -> bool:
         name = entry.name.casefold()
-        return not (name.startswith(".") or name in SERVER_PROJECT_FOLDERS or name in _OS_FILES)
+        return not (name.startswith(".") or name in SERVER_PROJECT_FOLDERS or name in OS_FILES)
 
     names: list[str] = []
     folders: list[str] = []
@@ -336,18 +484,103 @@ def _secure_attachments_dir(conv_dir: Path, dirname: str = "attachments") -> Pin
         # state (the pod mounts INTO <conv>, it does not create it), so creating
         # them is trusted. Only the `attachments` child below is agent-reachable.
         with pinned_dir(conv_dir, create=True, nofollow_base=True) as conv:
-            try:
-                st = dir_lstat(conv, dirname)
-                if not stat.S_ISDIR(st.st_mode):
-                    # A symlink (S_ISLNK, never S_ISDIR under lstat) or a plain
-                    # file squatting the name: remove it and recreate a real dir.
-                    dir_unlink(conv, dirname)
-                    dir_mkdir(conv, dirname)
-            except FileNotFoundError:
-                dir_mkdir(conv, dirname)
-            return open_pinned_child(conv, dirname)
+            return _secure_workspace_child(conv, dirname)
     except OSError:
         return None
+
+
+def _secure_workspace_child(parent: PinnedDir, name: str) -> PinnedDir:
+    """Open the folder ``name`` in ``parent``, a folder the pod can write, as
+    a pinned handle the caller must ``close()``. A link or anything else that
+    is not a folder squatting the name is removed (the link only, never its
+    target) and a real folder made in its place. The folder is opened by
+    _open_workspace_folder, so one the pod made unreadable still opens, and a
+    link planted between the check and the open raises ``OSError``."""
+    try:
+        st = dir_lstat(parent, name)
+        if not stat.S_ISDIR(st.st_mode):
+            # A symlink (S_ISLNK, never S_ISDIR under lstat) or a plain
+            # file squatting the name: remove it and recreate a real dir.
+            if parent.fd is not None and "\\" in name:
+                # A project folder's name may hold a "\" (the copy opens its
+                # folders here), an ordinary character through a descriptor.
+                # dir_unlink refuses one for its path fallback, which has no
+                # descriptor (is_child_name); the rest of that check holds.
+                if not is_child_name(name.replace("\\", "_")):
+                    raise ValueError("Unlink path must be a direct-child name")
+                os.unlink(name, dir_fd=parent.fd)
+            else:
+                dir_unlink(parent, name)
+            _make_dir(parent, name)
+    except FileNotFoundError:
+        _make_dir(parent, name)
+    return _open_workspace_folder(parent, name)
+
+
+#: The mode a folder the pod can write gets back when the pod took away any of
+#: its owner's read, write or search access. The pod runs as the server's own
+#: user, so it can chmod any folder in its conversation's folder, and a folder
+#: it made unreadable (``0o000``) or unwritable would refuse every later turn's
+#: open, copy or removal there.
+_WORKSPACE_FOLDER_MODE = 0o700
+
+
+def _lacks_owner_access(info: os.stat_result) -> bool:
+    return info.st_mode & stat.S_IRWXU != stat.S_IRWXU
+
+
+def _restore_folder_mode(parent: PinnedDir, name: str) -> os.stat_result:
+    """Give the folder ``name`` in ``parent`` _WORKSPACE_FOLDER_MODE when the
+    pod took its owner's access away, without opening it for reading and
+    never through a link (dir_chmod_folder), and return its stat. The folder
+    a later open finds may not be this one, so the caller compares their
+    ``st_dev`` and ``st_ino`` (_open_workspace_folder). Anything but a folder
+    is left alone, for the caller's open to refuse."""
+    info = dir_lstat(parent, name)
+    if parent.fd is not None and stat.S_ISDIR(info.st_mode) and _lacks_owner_access(info):
+        # Windows (no descriptor) runs local mode only, with no pod.
+        return dir_chmod_folder(parent, name, mode=_WORKSPACE_FOLDER_MODE)
+    return info
+
+
+def _open_workspace_folder(parent: PinnedDir, name: str) -> PinnedDir:
+    """Open the folder ``name`` in ``parent``, a folder the pod can write, as
+    a pinned handle the caller must ``close()``, giving its owner's access
+    back first (_restore_folder_mode) so a folder the pod made unreadable or
+    unwritable still opens and can be written. The open never follows a link,
+    and must find the folder whose mode was set: one the pod swapped in
+    between raises ``OSError``."""
+    if parent.fd is None:
+        # Windows runs local mode only, with no pod (cowork.common.paths).
+        return open_pinned_child(parent, name)
+    restored = _restore_folder_mode(parent, name)
+    folder = open_pinned_child(parent, name)
+    try:
+        info = os.fstat(folder.fd)
+        if (info.st_dev, info.st_ino) != (restored.st_dev, restored.st_ino):
+            raise OSError(errno.EAGAIN, "the folder was replaced while its mode was restored", name)
+        _own_folder(folder)
+    except BaseException:
+        folder.close()
+        raise
+    return folder
+
+
+def _own_folder(folder: PinnedDir) -> None:
+    """Give an open folder _WORKSPACE_FOLDER_MODE back when the pod took its
+    owner's access away after it was opened."""
+    if folder.fd is not None and _lacks_owner_access(os.fstat(folder.fd)):
+        os.fchmod(folder.fd, _WORKSPACE_FOLDER_MODE)
+
+
+def _make_dir(parent: PinnedDir, name: str) -> None:
+    """Make the folder ``name``. One that appears between the check and the
+    make (another staging of the same conversation, or the pod) is left to
+    the open that follows, which refuses anything but a real folder."""
+    try:
+        dir_mkdir(parent, name)
+    except FileExistsError:
+        pass
 
 
 # Web copies of a conversation's images, for a page (ENG-5493): a folder of
@@ -463,14 +696,7 @@ def _stage_attachment(
     the file name (``O_NOFOLLOW`` on every component the agent can reach). Skips
     a copy already present at the right size so the caller stays idempotent.
     """
-    try:
-        st = dir_lstat(attach, file_id)
-        if not stat.S_ISDIR(st.st_mode):
-            dir_unlink(attach, file_id)
-            dir_mkdir(attach, file_id)
-    except FileNotFoundError:
-        dir_mkdir(attach, file_id)
-    id_dir = open_pinned_child(attach, file_id)
+    id_dir = _secure_workspace_child(attach, file_id)
     try:
         try:
             dst_st = dir_stat(id_dir, name, follow_symlinks=False)
@@ -600,7 +826,7 @@ async def store_file(
         await check_file_bytes(checked, content_type=content_type or '', purpose='input', scope=scope)
         source = io.BytesIO(checked)
     if check_type:
-        source = checked_upload(source, filename)
+        source = checked_upload(source, filename, purpose=purpose)
     file = File(
         filename=filename,
         content_type=content_type or "application/octet-stream",

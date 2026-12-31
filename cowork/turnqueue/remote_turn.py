@@ -14,6 +14,7 @@ from cowork.handlers.responses import (
     ResponsesHandler,
     _RemoteArtifactsDir,
     _RemoteTurnInputs,
+    StagedWorkspace,
     remote_turn_skills,
     save_turn_compaction,
     save_turn_memory,
@@ -67,6 +68,7 @@ async def remote_turn_events(
     turn_id: int = 0,
     correlation_id: str | None = None,
     memory_off: bool = False,
+    staged_workspace: StagedWorkspace | None = None,
 ):
     """Yields the same stream format_responses_stream renders for local turns.
     Mutates turn_rows in place; raises RemoteTurnFailed on a worker failure.
@@ -113,6 +115,8 @@ async def remote_turn_events(
     # a web turn; the seed history below is scrubbed against them.
     await register_vault_secrets(scope)
     inputs = await run_db(partial(_read_channel_turn_inputs, conv_id=conv_id), scope=scope)
+    if staged_workspace is not None:
+        staged_workspace.check(conv_id, inputs.workspace)
     # A channel turn has no member behind it: the fail-closed set, the skills
     # shared with everyone, and never a fallback to a mounted skills tree
     # (remote_turn_skills). It seeds the built-in skills and reads each
@@ -146,6 +150,13 @@ async def remote_turn_events(
     # compacted step comes for both, its compaction reply for a summary. Both
     # arrive before the history frame.
     compacted = False
+    # A channel turn runs for its organization, with no member, and in org
+    # tenancy neither memory tier takes an entry without one, to save or to
+    # remove: apply_turn_memory and apply_turn_forget refuse project entries
+    # that carry no trusted member, and the person's tier (GlobalMemoryStore)
+    # needs a user. Outside org tenancy the turn changes memory with no
+    # principal.
+    saves_memory = not scope.org_mode
 
     try:
         async for kind, data in stream_remote_replies(
@@ -159,6 +170,9 @@ async def remote_turn_events(
             workspace=inputs.workspace,
             started_at=inputs.started_at,
             skills=skills,
+            # False when the save below drops every memory change the pod
+            # sends, so its memory tools say so.
+            memory_writable=inputs.memory_target.writable and saves_memory and not memory_off,
             correlation_id=correlation_id,
             memory_off=memory_off,
         ):
@@ -181,27 +195,22 @@ async def remote_turn_events(
                     continue
                 for event in step_stream_events(data):
                     yield event
-            elif kind == "turn_memory":
+            elif kind in ("turn_memory", "turn_memory_forget"):
                 entries = data.get("entries") or []
-                if entries and scope.org_mode:
-                    # A channel turn runs for its organization, with no member,
-                    # and in org tenancy neither memory tier takes an entry
-                    # without one: apply_turn_memory drops project entries that
-                    # carry no trusted member, and the person's tier
-                    # (GlobalMemoryStore) needs a user.
+                if entries and not saves_memory:
                     logger.info(
                         "channel turn memory not saved: an organization's channel turn has no member",
                         extra=log_context(request_id=correlation_id, conversation_id=conv_id),
                     )
-                else:
-                    # Outside org tenancy the turn writes memory with no
-                    # principal.
+                elif inputs.memory_target.writable and not memory_off:
                     await save_turn_memory(
+                        dispatch_project_id=inputs.memory_target.project_id,
                         conv_id=conv_id,
                         entries=entries,
                         principal=None,
                         scope=scope,
                         request_id=correlation_id,
+                        forget=kind == "turn_memory_forget",
                     )
             elif kind == "turn_history":
                 history = remote_turn_history(pod_rows=data.get("rows"), compacted=compacted)

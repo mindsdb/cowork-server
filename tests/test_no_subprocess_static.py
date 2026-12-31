@@ -262,6 +262,19 @@ ALLOWLIST = (
         "import backing reveal_in_file_manager's subprocess.run calls below",
     ),
     (
+        "common/account_directory.py",
+        "<module>",
+        "subprocess",
+        "import backing _dscl_output's subprocess.run call below",
+    ),
+    (
+        "common/account_directory.py",
+        "_dscl_output",
+        "subprocess.run(/usr/bin/dscl)",
+        "reads macOS's local account directory for the desktop's private-folder checks, with fixed arguments; "
+        "refused by _org_mode()",
+    ),
+    (
         "services/artifacts.py",
         "reveal_in_file_manager",
         "subprocess.run(open)",
@@ -311,6 +324,18 @@ ALLOWLIST = (
         "a conversion: a fixed command that runs cowork's own "
         "cowork.services.export_child module, never a name or path from input or "
         "an agent's file",
+    ),
+    (
+        "services/video_generation.py",
+        "<module>",
+        "subprocess",
+        "import backing the desktop-only ffmpeg cut below",
+    ),
+    (
+        "services/video_generation.py",
+        "_run_ffmpeg",
+        "subprocess.run",
+        "cuts a frame or range of the person's own video artifact for a generated clip's reference; refused by _org_mode()",
     ),
     (
         "services/desktop_page_checker.py",

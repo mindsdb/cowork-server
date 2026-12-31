@@ -21,6 +21,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import threading
 import time
 from functools import partial
@@ -33,6 +34,7 @@ from uuid import UUID, uuid4
 import anyio
 import httpx
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from sqlmodel import Session, select
 from starlette.types import ASGIApp
@@ -40,6 +42,7 @@ from starlette.types import ASGIApp
 import cowork.db.session as db_session
 from cowork.api.v1 import artifact_scope
 from cowork.api.v1.endpoints import artifact_workspace
+from cowork.common import private_project
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import units
 from cowork.db.scoped import LOCAL_SCOPE, TenantScope
@@ -68,7 +71,7 @@ WORKSPACE = f"/api/v1/artifacts/workspace/local/{ARTIFACT_ID}"
 REVIEW = f"{WORKSPACE}/review"
 
 # These tests time the event loop; see without_gc_pauses.
-pytestmark = pytest.mark.usefixtures("without_gc_pauses")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "without_gc_pauses")
 
 # Every route that resolves an artifact folder: the review and source routes,
 # the owner-gated workspace routes, the audience any reviewer reads, and the
@@ -202,6 +205,57 @@ async def test_every_artifact_route_leaves_the_loop_and_liveness_free_while_its_
     # A free loop ticks about 100 times a second here; a blocked one stops.
     assert ticks[0] >= 50 * elapsed * 0.5, f"{ticks[0]} heartbeat ticks in {elapsed:.1f}s"
     assert sorted(slow_lookup) == sorted((method, path) for method, path, _ in ROUTES)
+
+
+@pytest.fixture
+def older_desktop_anton(monkeypatch, seeded_artifact):
+    """The desktop, with the seeded project's .anton open to the group and others, as an older build left it.
+
+    Each artifact route's lookup then checks the folder before it reads from
+    it (check_before_reading), which makes it private again, and that check
+    walks every entry below it (_check_tree_once). Yields the .anton.
+    """
+    monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+    get_app_settings.cache_clear()
+    assert get_app_settings().protect_desktop_project_dirs
+    anton = seeded_artifact.parents[1]
+    mode = stat.S_IMODE(anton.stat().st_mode)
+    anton.chmod(0o755)
+    yield anton
+    for name in private_project._TREE_MARKERS:
+        (anton / name).unlink(missing_ok=True)
+    anton.chmod(mode)
+    get_app_settings.cache_clear()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes reopen .anton for the check")
+@pytest.mark.parametrize(("method", "path", "body"), ROUTES)
+async def test_every_artifact_route_checks_and_walks_an_older_desktop_anton_off_the_loop(
+    older_desktop_anton, monkeypatch, granted_product_permissions, method, path, body
+):
+    """On the desktop the route's check of the project's .anton, and the
+    walk below it that the check runs, never run on the event loop, as
+    _check_tree_once promises. The walk is wrapped where the check calls it
+    each time, its marker shortcut included, so a check moved onto the loop
+    fails here whatever the tree's size or the runner's load."""
+    loop_thread = threading.get_ident()
+    checked_on: list[int] = []
+    real_walk = private_project._check_tree_once
+
+    def walk(anton, **kwargs):
+        checked_on.append(threading.get_ident())
+        return real_walk(anton, **kwargs)
+
+    monkeypatch.setattr(private_project, "_check_tree_once", walk)
+    transport = httpx.ASGITransport(app=create_app(), raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await client.request(method, path, json=body)
+
+    assert checked_on, "the route never checked the project's .anton"
+    assert loop_thread not in checked_on
+    # The first check closed .anton again, so its walk ran in full.
+    assert stat.S_IMODE(older_desktop_anton.stat().st_mode) == 0o700
+    assert (older_desktop_anton / private_project.PRIVATE_TREE_MARKER).is_file()
 
 
 class _DraftRequest(NamedTuple):
@@ -704,7 +758,8 @@ async def test_taking_the_live_publish_lock_waits_out_a_busy_file_store(monkeypa
 # Each run_efs call waits for a file store slot and can refuse the request
 # with 503 when none frees in time, so a route that waited again after its
 # lookup could be refused with the lookup's work done. A route whose
-# authorization ends with the review reads in the lookup's own call. An
+# authorization ends with the review reads in the lookup's own call for the
+# owner, and in one more, after the sharing check, for anyone else. An
 # owner-only route checks ownership in a database unit after the lookup, so
 # it reads in one more call, and only once that check has passed.
 
@@ -716,6 +771,9 @@ LOOKUP = ["run_db", "run_efs"]
 SCANNED_LOOKUP = [*LOOKUP, "record"]
 # The lookup, the owner check, then the route's one read.
 OWNER_READ = [*LOOKUP, "run_db", "run_efs"]
+# The lookup, the check that the artifact's sharing includes the caller, then
+# the read.
+REVIEWER_READ = [*LOOKUP, "run_db", "run_efs"]
 
 
 def _own_slug() -> str:
@@ -789,8 +847,9 @@ async def test_a_review_entry_reads_its_revision_in_the_lookups_file_store_call(
     assert entry["capabilities"]["role"] == role
     assert entry["currentRevision"]["artifactId"] == artifact_id
     assert reads == [True]
-    # Then the capabilities, in a database unit.
-    assert hops == [*LOOKUP, "run_db"]
+    # Then the capabilities, and whether the artifact's rule lets a reviewer comment.
+    assert hops == ([*LOOKUP, "run_db"] if role == "owner" else [*REVIEWER_READ, "run_db", "run_db"])
+    assert entry["capabilities"]["canComment"] is True
 
 
 @pytest.mark.parametrize("error", [FileNotFoundError, OSError, ValueError, TimeoutError])
@@ -809,7 +868,7 @@ async def test_a_review_entry_with_no_readable_source_still_answers_without_a_re
 
     assert entry["currentRevision"] is None
     assert entry["capabilities"]["role"] == "commenter"
-    assert hops == [*LOOKUP, "run_db"]
+    assert hops == [*REVIEWER_READ, "run_db", "run_db"]
 
 
 async def test_a_draft_link_names_its_file_in_the_lookups_file_store_call(
@@ -831,7 +890,8 @@ async def test_a_draft_link_names_its_file_in_the_lookups_file_store_call(
     assert response.status_code == 200, response.body
     assert json.loads(response.body)["url"].endswith("/index.html")
     assert names == [True]
-    assert hops == SCANNED_LOOKUP
+    # No row yet says who owns it, so the check runs before the read.
+    assert hops == [*SCANNED_LOOKUP, "run_db", "run_efs"]
 
 
 class _PinnedOpen(NamedTuple):
@@ -877,7 +937,8 @@ async def _preview(route: str, project_id: str, artifact_id: str, caller):
 @pytest.mark.parametrize("user_id", [tenancy.USER_A, tenancy.USER_A2], ids=["owner", "reviewer"])
 async def test_a_draft_file_is_opened_in_the_lookups_file_store_call(owned, monkeypatch, route, user_id):
     """Every asset of a preview is a request of its own, so the path checks
-    and the open run in the lookup's file store call: one wait for a slot."""
+    and the open run in the lookup's file store call: one wait for a slot.
+    A reviewer's file is opened only once they are known to see the artifact."""
     project_id, artifact_id = owned
     opens = _pinned_opens(monkeypatch)
     hops = _count_hops(monkeypatch, artifact_scope, artifact_workspace)
@@ -886,7 +947,7 @@ async def test_a_draft_file_is_opened_in_the_lookups_file_store_call(owned, monk
 
     assert response.status_code == 200
     assert opens == [_PinnedOpen(("index.html",), True)]
-    assert hops == LOOKUP
+    assert hops == (LOOKUP if user_id == tenancy.USER_A else REVIEWER_READ)
 
 
 @pytest.mark.parametrize("route", ["drafts", "draft_host"])
@@ -997,11 +1058,11 @@ async def test_a_non_owner_is_refused_access_before_any_read(
         await artifact_workspace.artifact_access(str(row.id), artifact_id, _caller(tenancy.USER_A2))
 
     assert refused.value.status_code == status_code
-    # A reviewer's lookup opens the row's folder and the owner check refuses;
+    # A reviewer's lookup opens the row's folder, their sharing check passes and the owner check refuses;
     # with no grant, the lookup scans, records its folder and refuses. Either
     # way the access state is never read.
     assert access_reads == []
-    assert hops == ([*LOOKUP, "run_db"] if granted else SCANNED_LOOKUP)
+    assert hops == ([*LOOKUP, "run_db", "run_db"] if granted else SCANNED_LOOKUP)
 
 
 # In org tenancy, where COWORK_HOME is the shared file store: with every file

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from sqlalchemy import delete
 from sqlmodel import Session, select
 
@@ -52,7 +53,7 @@ from test_router_probe_lifespan import boot  # noqa: F401  (a fixture)
 from tests._artifact_rows import sort_sentinel
 from tests._logging_assertions import assert_log_fields
 
-pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "cleanup_tmp_projects")
 
 OWNER = "11111111-1111-4111-8111-111111111111"
 CO_MEMBER = "22222222-2222-4222-8222-222222222222"

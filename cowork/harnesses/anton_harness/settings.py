@@ -1,8 +1,26 @@
+import inspect
+import io
+import logging
+import os
+from pathlib import Path
+
 from pydantic import Field
 
 from cowork.common.paths import cowork_home
+from cowork.common.private_project import (
+    OTHER_NAME_FIX,
+    ROOTS_ANTON_HOME_FIX,
+    UsersFile,
+    check_the_named_file,
+    env_file_may_be_read,
+    read_checked_file,
+    shown_from_home,
+)
 from cowork.common.settings import Settings
-from cowork.common.settings.app_settings import default_publish_url
+from cowork.common.settings.app_settings import default_publish_url, settings_files_read_checked
+
+
+logger = logging.getLogger(__name__)
 
 
 class AntonHarnessSettings(Settings):
@@ -41,6 +59,428 @@ _ONLY_ANTON_READS_IT = (
     "read it as on, from a .env file anton reads: .env or .anton/.env in the working "
     "folder, ~/.anton/.env or ~/.cowork/.env. Remove it there to leave the setting off."
 )
+
+
+def make_anton_home_private() -> None:
+    """Ask anton to keep ``~/.anton`` private to the user, and check it, before anything builds an AntonSettings.
+
+    The desktop calls it first at start, on every platform. anton then
+    treats ``~/.anton`` as its command line does (set_private_home): 0700 on
+    macOS and Linux, and on Windows the owner-only list for a ``~/.anton``
+    whose real path is outside the profile. Every anton writer that adds a
+    file there, such as a custom engine, the default data vault and the
+    installation id, goes through the same check (host_anton_home). The
+    check runs here once, before anything reads ``~/.anton/.env`` or
+    ``datasources.md``: it checks each entry anton reads or writes there,
+    then every entry below it, once, behind anton's marker. A ``~/.anton``
+    the check refuses, such as one holding a ``datasources.md`` another
+    account owns, is left out of every later read and write, as the command
+    line leaves it (refuse_anton_dir_env), with a warning that gives anton's
+    message, which names the entry. A missing ``~/.anton`` is made private by
+    the first writer that needs it.
+
+    It takes effect once uv.lock pins an anton release that has
+    set_private_home, a pin that moves at release time, anton's release
+    first. An anton without it, such as the release uv.lock pins
+    today, does none of this, and the server's own checks of
+    ``~/.anton/.env`` and ``datasources.md`` are what cover it
+    (keep_anton_settings_to_the_users_files,
+    keep_anton_datasources_to_the_users_file).
+    """
+    try:
+        from anton.config.settings import refuse_anton_dir_env
+        from anton.utils.private_dir import host_anton_home, set_private_home
+    except ImportError:
+        return
+    set_private_home(enabled=True)
+    home = Path.home() / ".anton"
+    if not home.is_dir():
+        return
+    try:
+        host_anton_home()
+    except OSError as exc:
+        # Never fatal, as for anton's command line: the desktop still starts,
+        # without ~/.anton's settings, data sources and data vault.
+        logger.warning(
+            "Left ~/.anton out of anton's settings and data: %s",
+            exc.strerror or str(exc),
+            extra={"event": "anton_home_left_out", "reason": type(exc).__name__},
+        )
+        refuse_anton_dir_env(home)
+
+
+def keep_anton_settings_to_the_users_files() -> None:
+    """Leave out of anton's own settings every ``.env`` file that isn't the user's, and read each one kept checked.
+
+    anton builds its chain once, at import: the local ``.env``,
+    ``<cwd>/.anton/.env``, ``~/.anton/.env`` and ``~/.cowork/.env``, the
+    last one winning. Every AntonSettings this process builds, the
+    harness's and anton's own inside a turn, reads it again, and anton's
+    command line checks ``~/.anton`` before it reads the chain, but this
+    process never runs that check. So on the desktop the server keeps only
+    the chain's files that count as the user's (env_file_may_be_read): the
+    user's own, and in ``~/.anton`` root's file, or a link root or an
+    administrator made there, that the user can use and no other account
+    can have changed. The local ``.env``, the chain's one relative name,
+    stays, read by name, as in the server's own chain. Every AntonSettings
+    then reads each kept file checked again, from the very file the check
+    judged (_antons_settings_sources), ranked over the local ``.env``, where
+    the chain put them, so a file another account renamed over a name after
+    this check is never read either. It edits the chain in place, as
+    anton's own ``refuse_anton_dir_env`` edits it. The caller runs it once
+    at start, before any AntonSettings is built. A later call that finds
+    no name outside the working folder in the chain, as the first call
+    left it, keeps the files that call kept.
+    """
+    from anton.config import settings as anton_settings
+
+    AntonSettings = anton_settings.AntonSettings
+    files = AntonSettings.model_config.get("env_file")
+    if not isinstance(files, list):
+        # Newer releases install a lazy chain instead of passing a list to
+        # Pydantic. Enable Anton's own checked reader before the first load.
+        enable_checked_reads = getattr(anton_settings, "leave_out_env_files_not_own", None)
+        if enable_checked_reads is not None:
+            if "refresh" in inspect.signature(enable_checked_reads).parameters:
+                enable_checked_reads(refresh=True)
+            else:
+                enable_checked_reads()
+        return
+    outside = [Path(name) for name in files if os.path.isabs(name)]
+    if outside:
+        _ANTON_FILES_READ_CHECKED[:] = [path for path in outside if env_file_may_be_read(path)]
+        files[:] = [name for name in files if not os.path.isabs(name)]
+    _read_antons_settings_files_checked(AntonSettings)
+
+
+#: The files of anton's ``.env`` chain outside the working folder that
+#: every AntonSettings reads checked on the desktop
+#: (keep_anton_settings_to_the_users_files); none elsewhere.
+_ANTON_FILES_READ_CHECKED: list[Path] = []
+
+#: AntonSettings' own settings_customise_sources, which
+#: _antons_settings_sources wraps once it is in place.
+_antons_own_sources = None
+
+
+def _read_antons_settings_files_checked(anton_settings: type) -> None:
+    """Make ``anton_settings`` rank _ANTON_FILES_READ_CHECKED among its sources (_antons_settings_sources), once per process."""
+    global _antons_own_sources
+    own = anton_settings.settings_customise_sources.__func__
+    if own is _antons_settings_sources:
+        return
+    _antons_own_sources = own
+    anton_settings.settings_customise_sources = classmethod(_antons_settings_sources)
+
+
+def _antons_settings_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings):
+    """AntonSettings' own sources, with _ANTON_FILES_READ_CHECKED read checked just over its chain's local ``.env``.
+
+    Those files came after the local ``.env`` in anton's chain, so they
+    outrank it, and every source anton ranks over its chain still outranks
+    them (settings_files_read_checked).
+    """
+    sources = _antons_own_sources(cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings)
+    checked = settings_files_read_checked(settings_cls, dotenv_settings, files=_ANTON_FILES_READ_CHECKED)
+    if checked is None or dotenv_settings not in sources:
+        return sources
+    at = sources.index(dotenv_settings)
+    return (*sources[:at], checked, *sources[at:])
+
+
+def _users_datasources_file() -> Path:
+    """Where anton keeps the user's own engine definitions.
+
+    anton reads them there on every DatasourceRegistry()
+    (DatasourceRegistry._USER_PATH) and writes a new one there
+    (anton.utils.datasources.persist_custom_engine).
+    """
+    return Path("~/.anton/datasources.md").expanduser()
+
+
+def _datasources_file_check() -> UsersFile:
+    """Whether the user's datasources file counts as the user's (check_the_users_file); a missing one does.
+
+    A file root made in ``~/.anton`` counts when the user can read it and
+    its group and others can't write it, as anton takes it, and so does a
+    link root made there that leads, through no folder another account can
+    write, to such a file or to the user's own. The other ROOTS_ values say
+    why one doesn't. A name in a ``~/.anton`` the user can't search, such as
+    one root owns, which anton makes 0700, is no missing file
+    (check_the_named_file): in root's it is ROOTS_ANTON_HOME, whose warning
+    asks an administrator to inspect the specific entry. On Linux a file on
+    a FUSE mount another account made, or a link to one, is OTHERS_FUSE,
+    whatever owner its program reports.
+    """
+    found = check_the_named_file(_users_datasources_file())
+    return UsersFile.THE_USERS if found is None else found
+
+
+#: Why anton's data sources leave out ``~/.anton/datasources.md``, by what
+#: check_the_users_file found.
+_DATASOURCES_FILE_LEFT_OUT = {
+    UsersFile.ROOTS_UNREADABLE: (
+        "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
+        "with sudo can, and it is no file you can read. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
+    ),
+    UsersFile.ROOTS_WRITABLE: (
+        "Left anton's datasources.md out of the data sources: root or an administrator left it, as running anton "
+        "with sudo can, and its group or others can write it or the file it leads to. Another account may have "
+        "written it. Verify its contents before use. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
+    ),
+    UsersFile.ROOTS_LINK_REFUSED: (
+        "Left anton's datasources.md out of the data sources: root or an administrator made it, and another "
+        "account owns or can change what it leads to. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
+    ),
+    UsersFile.UNCHECKED: (
+        "Left anton's datasources.md out of the data sources: root or an administrator made it, and Cowork "
+        "couldn't check what it leads to. Restart Cowork to try again"
+    ),
+    UsersFile.ROOTS_ANTON_HOME: (
+        "Left anton's datasources.md out of the data sources: root owns the ~/.anton that holds it, as running "
+        "anton with sudo before ~/.anton existed can leave it, and Cowork takes root's entries only in a ~/.anton "
+        "you own. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
+    ),
+    UsersFile.UNSEARCHABLE_FOLDER: (
+        "Left anton's datasources.md out of the data sources: Cowork can't look in the folder that holds it, so it "
+        "can't tell whose file it is. Make that folder one you can open, or ask an administrator to, and restart "
+        "Cowork"
+    ),
+    UsersFile.OTHER_NAME: (
+        "Left anton's datasources.md out of the data sources: root or an administrator owns it, and it has "
+        "another name, which another account may have made. "
+        f"{OTHER_NAME_FIX} Restart Cowork"
+    ),
+    UsersFile.ADMINISTRATORS: (
+        "Left anton's datasources.md out of the data sources: root or an administrator owns it, and Cowork takes "
+        "such an entry as yours only in a ~/.anton you own, as a regular file root made there or a link root or "
+        "an administrator made there. "
+        f"{ROOTS_ANTON_HOME_FIX} Restart Cowork"
+    ),
+    UsersFile.NOT_THE_USERS: (
+        "Left anton's datasources.md out of the data sources: another account owns it, or it is a link to "
+        "a file that isn't yours. Remove it, or ask an administrator to, and restart Cowork"
+    ),
+    UsersFile.OTHERS_FUSE: (
+        "Left anton's datasources.md out of the data sources: it sits on a filesystem another account mounted, "
+        "whose program reports whatever owner and mode it likes. Ask an administrator to unmount it, and restart "
+        "Cowork"
+    ),
+    UsersFile.MOUNT_UNCHECKED: (
+        "Left anton's datasources.md out of the data sources: Cowork couldn't check whether it sits on a "
+        "filesystem another account mounted. Restart Cowork to try again"
+    ),
+}
+
+#: Why anton's data sources leave out ``~/.anton/datasources.md`` when
+#: another file took its name each time the server read it
+#: (_DatasourcesFileReadChecked).
+_DATASOURCES_FILE_CHANGED = (
+    "Left anton's datasources.md out of the data sources: another file took its place each time Cowork read it, "
+    "as when another account replaces it. Restart Cowork to try again"
+)
+
+#: The reasons _DatasourcesFileReadChecked has warned of, so a file left out
+#: at every registry anton builds is named once per process for each reason.
+_DATASOURCES_FILE_WARNED: set[str] = set()
+
+
+class _DatasourcesFileReadChecked(Path):
+    """``~/.anton/datasources.md`` as anton's registry reads it on the desktop: checked again at every read (read_checked_file).
+
+    anton's registry reads the file by name at every DatasourceRegistry() it
+    builds, several times a turn, following a link there
+    (``_parse_file``, which asks ``is_file`` and then ``read_text``). The
+    server checks the file once at start, so another account that could
+    still write ``~/.anton``, while an older build left it open, could
+    rename its own file over the checked one after that, or, on Linux, mount
+    its own FUSE filesystem there, and its ``test_snippet`` would run with
+    the credentials a connect saves. So each read checks the file again,
+    the mount table included, and reads the very file it checked. One that
+    doesn't count, or one another file replaced at each try, reads as empty,
+    so the registry holds anton's own engines alone, with a warning named
+    once per process for each reason. anton reads the file only when
+    ``is_file`` says so, as ``Path.is_file`` answers: a missing file, and the
+    user's own folder, FIFO or link to nothing at the name, are passed over
+    without a word, as before. A name in a ``~/.anton`` the user can't
+    search, where ``Path.is_file`` raises PermissionError, is read, so the
+    checked read names the folder root owns (ROOTS_ANTON_HOME). A
+    path made from this one, such as its
+    folder, is a plain path.
+    """
+
+    def with_segments(self, *pathsegments: str | os.PathLike[str]) -> Path:
+        """A plain path for a path made from this one, such as its folder, so only ``datasources.md`` itself reads checked."""
+        return Path(*pathsegments)
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        """Whether anton reads the file, as ``Path.is_file`` answers, and True where that raises PermissionError, since the checked read decides whether what is there counts."""
+        try:
+            return super().is_file()
+        except PermissionError:
+            return True
+
+    def read_text(self, encoding: str | None = None, errors: str | None = None, newline: str | None = None) -> str:
+        """The file's text, read checked (read_checked_file); empty, with a warning named once per process for its reason, when the file doesn't count or another file replaced it at each try."""
+        read = read_checked_file(self)
+        if read.found is not None:
+            _warn_datasources_file_left_out_once(read.found.value, _DATASOURCES_FILE_LEFT_OUT[read.found])
+        elif read.changed:
+            _warn_datasources_file_left_out_once("changed", _DATASOURCES_FILE_CHANGED)
+        if read.data is None:
+            return ""
+        with io.TextIOWrapper(io.BytesIO(read.data), encoding=encoding or "utf-8", errors=errors, newline=newline) as text:
+            return text.read()
+
+
+def _warn_datasources_file_left_out_once(reason: str, message: str) -> None:
+    """Log ``message`` with ``reason`` once per process for that reason."""
+    if reason in _DATASOURCES_FILE_WARNED:
+        return
+    _DATASOURCES_FILE_WARNED.add(reason)
+    logger.warning(message, extra={"event": "datasources_file_left_out", "reason": reason})
+
+
+#: Why a connect won't add an engine to ``~/.anton/datasources.md`` (named
+#: first), by what check_the_users_file found; the engine is named second.
+_DATASOURCES_FILE_NOT_REWRITTEN = {
+    UsersFile.ROOTS_UNREADABLE: (
+        "{shown} is an entry root or an administrator left, as running anton with sudo can, and it is no file you "
+        "can read, so Cowork won't add the {engine} engine to it. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
+    ),
+    UsersFile.ROOTS_WRITABLE: (
+        "{shown} is an entry root or an administrator left, as running anton with sudo can, and its group or "
+        "others can write it or the file it leads to, so Cowork won't add the {engine} engine to it. Another "
+        "account may have written it. Verify its contents before use. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
+    ),
+    UsersFile.ROOTS_LINK_REFUSED: (
+        "{shown} is a link root or an administrator made, and another account owns or can change what it leads "
+        "to, so Cowork won't add the {engine} engine to it. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
+    ),
+    UsersFile.UNCHECKED: (
+        "{shown} is a link root or an administrator made, and Cowork couldn't check what it leads to, so Cowork "
+        "won't add the {engine} engine to it. Try again."
+    ),
+    UsersFile.ROOTS_ANTON_HOME: (
+        "{shown} is in a ~/.anton that root owns, as running anton with sudo before ~/.anton existed can leave "
+        "it, so Cowork won't add the {engine} engine to it. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
+    ),
+    UsersFile.UNSEARCHABLE_FOLDER: (
+        "{shown} is in a folder Cowork can't look in, so it can't tell whose file it is, and Cowork won't add the "
+        "{engine} engine to it. Make that folder one you can open, or ask an administrator to, and try again."
+    ),
+    UsersFile.OTHER_NAME: (
+        "{shown} belongs to root or an administrator and has another name, which another account may have made, "
+        "so Cowork won't add the {engine} engine to it. "
+        f"{OTHER_NAME_FIX} Try again."
+    ),
+    UsersFile.ADMINISTRATORS: (
+        "{shown} belongs to root or an administrator, and Cowork takes such an entry as yours only in a ~/.anton "
+        "you own, as a regular file root made there or a link root or an administrator made there, so Cowork "
+        "won't add the {engine} engine to it. "
+        f"{ROOTS_ANTON_HOME_FIX} Try again."
+    ),
+    UsersFile.NOT_THE_USERS: (
+        "{shown} belongs to another account on this computer, or is a link to a file "
+        "that isn't yours, so Cowork won't add the {engine} engine to it. Remove it, or ask an "
+        "administrator to, and try again."
+    ),
+    UsersFile.OTHERS_FUSE: (
+        "{shown} sits on a filesystem another account mounted, whose program reports whatever owner and mode it "
+        "likes, so Cowork won't add the {engine} engine to it. Ask an administrator to unmount it, and try again."
+    ),
+    UsersFile.MOUNT_UNCHECKED: (
+        "Cowork couldn't check whether {shown} sits on a filesystem another account mounted, so it won't add the "
+        "{engine} engine to it. Try again."
+    ),
+}
+
+
+def keep_anton_datasources_to_the_users_file() -> None:
+    """Leave out of anton's data sources a ``~/.anton/datasources.md`` that isn't the user's.
+
+    A definition there overrides a built-in engine of the same slug, its
+    ``test_snippet`` included, and the connect tool runs that snippet in the
+    user's scratchpad with the credentials being saved. An older build left
+    ``~/.anton`` open to other accounts where the umask allowed it. anton's
+    command line checks ``~/.anton`` before it reads the file, but this
+    process never runs that check. So on the desktop a file there that
+    doesn't count as the user's (check_the_users_file) is left as it is,
+    unread, with a warning that says why (_DATASOURCES_FILE_LEFT_OUT), and
+    anton's registry reads its built-in engines alone. A file root made there
+    counts when the user can read it and its group and others can't write
+    it, as anton takes it, and the warning for an entry root left there that
+    doesn't count asks for an administrator to verify the affected entry
+    (ROOTS_ANTON_HOME_FIX), after asking the user to check what a file its
+    group or others can write holds. On Linux a file on a FUSE mount another
+    account made is left out too, by the mount table, whatever owner its
+    program reports (OTHERS_FUSE). The caller runs it once at
+    start, after make_anton_home_private. With an anton that has
+    set_private_home, that call has closed ``~/.anton`` to other accounts by
+    then on every platform: 0700 on macOS and Linux, and on Windows the
+    profile's own list, or the owner-only list for a ``~/.anton`` whose real
+    path is outside the profile. It has also refused a ``datasources.md``
+    another account owns, by name. With an older anton, only cowork's
+    one-time pass closes ``~/.anton`` (tightenLegacyHome), on macOS and
+    Linux alone: on Windows a ``~/.anton`` outside the profile keeps the
+    list its drive gave it, so an account that could write there before can
+    still put a file there after this check. So a file that counts, or a
+    missing one, is read checked again at every registry anton builds
+    (_DatasourcesFileReadChecked): a file another account renames over the
+    name after this check is never read, and the user's own later change,
+    such as a connect's new engine, still is. A connect that would make
+    anton rewrite a file that doesn't count is refused
+    (refuse_rewriting_another_accounts_datasources). anton's own read before
+    that rewrite (persist_custom_engine) still reads the name, right after
+    the refusal's check.
+    """
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    found = _datasources_file_check()
+    if found is UsersFile.THE_USERS:
+        # Each registry reads the file checked again, so one another account
+        # renames over it after this check is never read.
+        DatasourceRegistry._USER_PATH = _DatasourcesFileReadChecked(_users_datasources_file())
+        return
+    logger.warning(
+        _DATASOURCES_FILE_LEFT_OUT[found], extra={"event": "datasources_file_left_out", "reason": found.value}
+    )
+    # No file is ever there, so every registry reads only anton's own engines.
+    DatasourceRegistry._USER_PATH = Path(os.devnull)
+
+
+def refuse_rewriting_another_accounts_datasources(engine: str) -> str | None:
+    """The refusal for a desktop connect that would make anton rewrite a datasources file that isn't the user's, or None.
+
+    For an engine its registry doesn't know, anton's handle_connect_datasource
+    reads ``~/.anton/datasources.md`` and renames a copy with the new
+    definition over it (persist_custom_engine). A file another account put
+    there would become the user's own, every definition in it kept, and the
+    next start would load it. A known engine writes nothing there, so it
+    connects as usual. A file root left there that doesn't count, such as
+    one the user can't read, isn't rewritten either, and its refusal says
+    why and how to ask for a targeted repair
+    (_DATASOURCES_FILE_NOT_REWRITTEN, ROOTS_ANTON_HOME_FIX).
+    """
+    from anton.core.datasources.datasource_registry import DatasourceRegistry
+
+    from cowork.common.settings.app_settings import get_app_settings
+
+    if not get_app_settings().protect_desktop_project_dirs:
+        return None
+    found = _datasources_file_check()
+    if found is UsersFile.THE_USERS or DatasourceRegistry().find_by_name(engine) is not None:
+        return None
+    shown = shown_from_home(_users_datasources_file())
+    return _DATASOURCES_FILE_NOT_REWRITTEN[found].format(shown=shown, engine=engine)
 
 
 def _anton_reads_write_approval() -> bool:

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse
 
 from cowork.api.v1.permissions import Authenticated, AuthenticatedInOrgMode, WindowProof, require
+from cowork.common.logger import log_context
 from cowork.db.scoped import ScopedSession, TenantScopeDep
 from cowork.db.units import run_db, run_efs_unit
 from cowork.harnesses.memory.registry import MemorySlot
@@ -389,7 +390,7 @@ def _list_projects(
         if stranded:
             if not provision:
                 return None
-            give_back_stranded(service, stranded)
+            give_back_stranded(service, stranded, access=SharedResourceAccess(session, principal))
     elif provision or not session.scope.org_mode:
         # Bootstrap site: adopt the seeded GENERAL project into this org before
         # the first listing (no-op in local mode / once claimed).
@@ -851,10 +852,43 @@ def _give_back_before_delete(
     project's: what is theirs goes with it."""
     if not visibility_applies(session.scope):
         return
+    from cowork.services.artifact_move import FolderMoveRefused
     from cowork.services.project_give_back import give_back_for_delete
 
     project = _deletable_project(session, project_id=project_id, principal=principal)
-    give_back_for_delete(ProjectService(session), project, _project_owner_id(session, project))
+    try:
+        give_back_for_delete(
+            ProjectService(session),
+            project,
+            _project_owner_id(session, project),
+            access=SharedResourceAccess(session, principal),
+        )
+    except FolderMoveRefused as e:
+        session.rollback()
+        logger.warning(
+            "project delete stopped: other people's work can't move",
+            exc_info=True,
+            extra=log_context(project_id=project_id),
+        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_GIVE_BACK_REFUSED) from e
+    except OSError as e:
+        session.rollback()
+        logger.warning(
+            "project delete stopped: other people's work didn't move",
+            exc_info=True,
+            extra=log_context(project_id=project_id),
+        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_GIVE_BACK_FAILED) from e
+
+
+_GIVE_BACK_REFUSED = (
+    "The project was not deleted because some work could not be moved safely. "
+    "Check the destination and try again."
+)
+_GIVE_BACK_FAILED = (
+    "Could not move other people's work out of this project, so the project was not deleted. "
+    "Try again in a moment."
+)
 
 
 @router.get("/{project_id}/delete-impact", response_model=ProjectDeleteImpact)
@@ -880,7 +914,13 @@ def _project_delete_impact(
     from cowork.services.project_give_back import delete_impact
 
     owner_id = _project_owner_id(session, project)
-    return {"returned": delete_impact(ProjectService(session), project, owner_id).as_list()}
+    try:
+        return {"returned": delete_impact(ProjectService(session), project, owner_id).as_list()}
+    except OSError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not check all the work in this project. Try again in a moment.",
+        ) from e
 
 
 _TAKE_DOWN_FAILED = (
@@ -1543,7 +1583,7 @@ def _save_project_sharing(
         raise
     # Whoever the save took out gets their conversations back now, so none
     # of them keeps working in a project no longer shared with them.
-    give_back_unshared(ProjectService(session), project, owner_id)
+    give_back_unshared(ProjectService(session), project, owner_id, access=SharedResourceAccess(session, principal))
     if notify:
         _notify_shared(session, project, notify)
     return _sharing_view(session, project)
@@ -1634,20 +1674,35 @@ async def remove_project_artifact(
 
     ref = _artifact_delete_ref(slug)
     await run_db(partial(_require_project_owner, project_id=project_id), scope=scope)
-    source, folder = await resolve_artifact_for_request(
-        scope, ref, project_id=project_id, hide_owner_only=False
-    )
+    try:
+        source, folder = await resolve_artifact_for_request(
+            scope, ref, project_id=project_id, hide_unshared=False, for_return=body.action == "return"
+        )
+    except OSError as error:
+        if body.action != "return":
+            raise
+        logger.warning(
+            "Could not look up the artifact for return", exc_info=True, extra=log_context(project_id=project_id)
+        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_RETURN_FAILED) from error
     folder_name = folder.name
-    owner_id = await run_db(
-        partial(_others_artifact_owner, source=source, folder_name=folder_name), scope=scope
-    )
+    expected_owner = await run_db(partial(_others_artifact_owner, source=source, folder_name=folder_name), scope=scope)
     if body.action == "delete":
         await delete_artifact_for_request(
             scope, ref, project_id=project_id, principal=principal, removed_by_project_owner=True
         )
         return {"action": "delete", "moved_to_project_id": None}
+    expected_id = os.path.basename(UUID(ref.artifact_id).hex) if ref.artifact_id is not None else None
     moved_to = await run_efs_unit(
-        partial(_return_artifact, project_id=project_id, folder_name=folder_name, owner_id=owner_id),
+        partial(
+            _return_artifact,
+            project_id=project_id,
+            expected_owner=expected_owner,
+            principal=principal,
+            source=source,
+            folder_name=folder_name,
+            expected_id=expected_id,
+        ),
         scope=scope,
     )
     return {"action": "return", "moved_to_project_id": moved_to}
@@ -1678,14 +1733,57 @@ def _others_artifact_owner(session: ScopedSession, *, source, folder_name: str) 
     return resolution.owner_user_id
 
 
-def _return_artifact(session: ScopedSession, *, project_id: UUID, folder_name: str, owner_id: str) -> UUID:
+_RETURN_REFUSED = "Could not safely give this artifact back. Refresh the project and try again."
+_RETURN_FAILED = "Could not give this artifact back to its owner. Try again in a moment."
+
+
+def _return_artifact(
+    session: ScopedSession,
+    *,
+    project_id: UUID,
+    principal: Principal | None,
+    source,
+    folder_name: str,
+    expected_id: str | None,
+    expected_owner: str | None = None,
+) -> UUID:
+    """Give the artifact back in one file store unit: the project's owner,
+    the artifact's recorded owner and, for an id, the artifact the folder
+    holds are all checked again here, beside the move. A failure leaves
+    nothing behind (give_back_artifact) and answers 404 when the artifact is
+    gone, 409 when something in its way can't be moved past safely, and 503
+    when the file store fails."""
+    from cowork.services.artifact_move import FolderMoveRefused
     from cowork.services.project_give_back import give_back_artifact
 
     _require_project_owner(session, project_id=project_id)
+    owner_id = _others_artifact_owner(session, source=source, folder_name=folder_name)
     service = ProjectService(session)
     project = service.get_project(project_id)
     try:
-        dest = give_back_artifact(service, project, folder_name, owner_id)
+        if expected_owner is not None and owner_id != expected_owner:
+            raise FolderMoveRefused("The artifact owner changed while waiting for the return")
+        dest = give_back_artifact(
+            service,
+            project,
+            folder_name,
+            owner_id,
+            access=SharedResourceAccess(session, principal),
+            expected_id=expected_id,
+        )
     except FileNotFoundError as e:
+        session.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Artifact not found") from e
+    except FolderMoveRefused as e:
+        session.rollback()
+        logger.warning(
+            "artifact return stopped: it can't move safely", exc_info=True, extra=log_context(project_id=project_id)
+        )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_RETURN_REFUSED) from e
+    except OSError as e:
+        session.rollback()
+        logger.warning(
+            "artifact return stopped: the file store failed", exc_info=True, extra=log_context(project_id=project_id)
+        )
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=_RETURN_FAILED) from e
     return dest.id
