@@ -8,6 +8,7 @@ from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import func
 from sqlmodel import Session, col, select
 
 from cowork.factory.ask_broker import finish_in_transaction, record_opening_in_transaction, withdraw_in_transaction
@@ -210,12 +211,33 @@ def reviewing_replacement(*, session: Session, owner: str, project_id: str, sess
             or record.projection.get("line_code") == "stopped_no_note"):
         return False
     # A page the predecessor wrote before this Replace is not the requested hand-off.
+    if ask.replace_start:
+        return _written_after_send(session=session, ask=ask) is not None
+    # A Replace accepted before the store kept ``replace_start`` has no seq of its send.
     return session.exec(select(FactoryEventRow.seq).where(
         FactoryEventRow.user_id == owner, FactoryEventRow.project_id == project_id,
         FactoryEventRow.session_id == session_id,
         FactoryEventRow.kind == "resume_card.written", FactoryEventRow.seq > ask.opened_seq,
         FactoryEventRow.received_at >= ask.sent_at,
     ).limit(1)).first() is not None
+
+
+def _written_after_send(*, session: Session, ask: AskRow, page_id: str | None = None,
+                        version: int | None = None) -> int | None:
+    """The seq of the stopped coordinator's newest ``resume_card.written`` event after its Replace was sent, for
+    ``page_id`` at ``version`` when given. Events are ordered by the owner's seq, never by a clock."""
+    if not ask.replace_start:
+        return None
+    sent_seq = ReplaceStart.model_validate(ask.replace_start).sent_seq
+    written = select(FactoryEventRow.seq).where(
+        FactoryEventRow.user_id == ask.user_id, FactoryEventRow.project_id == ask.project_id,
+        FactoryEventRow.session_id == ask.session_id,
+        FactoryEventRow.kind == "resume_card.written", FactoryEventRow.seq > sent_seq,
+    )
+    if page_id is not None:
+        written = written.where(col(FactoryEventRow.data)["page_id"].as_string() == page_id,
+                                col(FactoryEventRow.data)["version"].as_integer() == version)
+    return session.exec(written.order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
 
 
 class ReplaceNoteRefused(ValueError):
@@ -248,7 +270,7 @@ def bound_note(*, session: Session, owner: str, project_id: str, session_id: str
         raise ReplaceNoteRefused("note_changed")
     head = session.get(PageVersionRow, (page.page_id, page.head_version))
     if (head is None or PageActor.model_validate(head.actor) != PageActor(kind="session", id=session_id)
-            or head.created_at < ask.sent_at):
+            or _written_after_send(session=session, ask=ask, page_id=page.page_id, version=page.head_version) is None):
         raise ReplaceNoteRefused("note_changed")
     markdown = _markdown(body=_head_body(session=session, page=page))
     if not markdown.strip():
@@ -358,7 +380,9 @@ def act(*, db_uri: str, owner: str, request: LifecycleAction) -> StopBatch:
             record = session.get(FactorySessionRow, request.session_id)
             request_stop = StopRequest(session_id=request.session_id, how="wrap_up")
             ask.sent_at = now
-            ask.replace_start = ReplaceStart(accepted=request.accepted or AcceptedChecks()).model_dump(mode="json")
+            sent_seq = session.exec(select(func.max(FactoryEventRow.seq)).where(FactoryEventRow.user_id == owner)).one()
+            ask.replace_start = ReplaceStart(accepted=request.accepted or AcceptedChecks(),
+                                             sent_seq=sent_seq or 0).model_dump(mode="json")
             session.add(ask)
             if record.projection["state"] in ("starting", "waiting_on_trust", "waiting_on_setup"):
                 # A stale Start can reach the offer before its incumbent gets a prompt.
@@ -391,7 +415,7 @@ def _answer_hold(*, db_uri: str, owner: str, request: LifecycleAction) -> None:
         if (request.action == "accept") != (start.hold.code == "checks"):
             raise CoordinatorChanged
         accepted = request.accepted if request.action == "accept" else start.accepted
-        ask.replace_start = ReplaceStart(accepted=accepted).model_dump(mode="json")
+        ask.replace_start = start.model_copy(update={"accepted": accepted, "hold": None, "held_at": None}).model_dump(mode="json")
         session.add(ask)
     notifier_for(db_uri=db_uri).publish_state_change()
 

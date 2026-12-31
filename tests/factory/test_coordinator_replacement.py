@@ -27,11 +27,11 @@ from cowork.factory.coordinator_lifecycle import reconcile_stopped_coordinators
 from cowork.factory.library import RESUMED_FROM_SHOWN_SUMMARY, write_resume_card
 from cowork.factory.lifecycle_contracts import Confirmation
 from cowork.factory.mail import read_mail
-from cowork.factory.models import AskRow, LibraryPageRow, PageVersionRow
+from cowork.factory.models import AskRow, FactoryEventRow, LibraryPageRow, PageVersionRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_item_contracts import WorkItemCreate
 from cowork.factory.work_items import create_work_item, start_work_item
-from cowork.factory.write_path import read_transaction
+from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_codex_tab import CODEX_CONVERSATION, codex_check, codex_spawn, exit_tab
 from tests.factory.test_coordinator import _start
 from tests.factory.test_coordinator_notices import handoff_notice, lifecycle_notice, notices, started_item
@@ -413,6 +413,38 @@ async def test_a_note_that_is_not_the_one_written_for_the_replace_starts_nothing
     assert (restart["kind"], restart["replace_refused"]) == ("coordinator_restart", "note_changed")
     listed = await window.get(FACTORY_COORDINATOR_REPLACEMENTS_PATH, headers=BEARER)
     assert listed.json()["replacements"] == []
+
+
+@pytest.mark.parametrize("order", ["clock_stepped_back", "written_before_the_click"])
+async def test_the_note_counts_as_written_for_the_replace_by_event_order_never_by_clock(window, store, order):
+    """The note's ``resume_card.written`` event decides whether it came after the click, by the owner's seq. A clock
+    that stepped back while the note was written stamps it before ``sent_at`` and still starts the successor. A note
+    whose event came before the click starts nothing, whatever its stamps say."""
+    body = await accepted_replacement(window, store)
+    old_id = body["target_session_id"]
+    page = _resume_page(store, old_id)
+    with write_transaction(db_uri=store.db_uri) as session:
+        ask = session.get(AskRow, body["replacement_ask_id"])
+        written = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == old_id, FactoryEventRow.kind == "resume_card.written",
+        )).one()
+        if order == "clock_stepped_back":
+            earlier = ask.sent_at - timedelta(hours=1)
+            written.received_at = earlier
+            session.get(PageVersionRow, (page.page_id, page.head_version)).created_at = earlier
+            session.add(written)
+        else:
+            ask.replace_start = {**ask.replace_start, "sent_seq": written.seq}
+            session.add(ask)
+    shown = await preview(client=window, session_id=old_id)
+    opened = await post_review(window, {**body, "revision": shown.json()["revision"]})
+    if order == "clock_stepped_back":
+        assert opened.status_code == 200, opened.text
+    else:
+        assert (opened.status_code, opened.json()["detail"]) == (409, "resume_changed")
+        assert (await panel(window, store))["lifecycle"]["stage"] == "writing"
+        listed = await window.get(FACTORY_COORDINATOR_REPLACEMENTS_PATH, headers=BEARER)
+        assert listed.json()["replacements"] == []
 
 
 async def test_a_start_line_from_the_window_never_replaces_the_note(window, store):

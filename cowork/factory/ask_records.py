@@ -937,6 +937,9 @@ class ReplaceStart(BaseModel):
     """``AskRow.replace_start`` on an accepted Replace."""
 
     accepted: AcceptedChecks
+    #: The owner's newest event seq when the Replace was sent. A note counts as written for this Replace only when
+    #: its ``resume_card.written`` event comes after it, so no clock decides "written after the click".
+    sent_seq: int = Field(ge=0)
     hold: ReplaceHold | None = None
     held_at: AwareDatetime | None = None
 
