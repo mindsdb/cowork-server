@@ -18,7 +18,7 @@ from cowork.factory.cloud import FactoryCaller, learn_callers_teams, run_factory
 from cowork.factory.contract import LaunchMode
 from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.findings_document import findings_page_id, latest_contributors
-from cowork.factory.launch_frame import approved_split_names
+from cowork.factory.launch_frame import SplitOwner, approved_split_parts
 from cowork.factory.library import page_writer_name, project_labels
 from cowork.factory.library_contracts import IMAGE_KIND, PageKind
 from cowork.factory.library_listing import listed
@@ -143,7 +143,7 @@ def _id_match(*, item_id: ColumnElement, needle: str) -> ColumnElement[bool]:
 def _declared_step_labels(*, session: Session, authors: dict[str, str], hits: list[WorkItemHit]) -> dict[str, str | None]:
     """The label of each hit's ``agent_step`` by the hit's id, from the steps that the launch of its current agent
     pinned. ``authors`` holds each hit's author by the hit's id. One read covers every hit, and none runs while each
-    hit is at a step whose name nobody can change. A launch whose go names a part takes one more, for the split plan."""
+    hit is at a step whose name nobody can change. The split plans of the agents in a part take one more read."""
     declared = {
         hit.id: hit for hit in hits if hit.flow_step in CUSTOMIZABLE_STAGES and hit.agent_step is not None
         and hit.agent_step not in FACTORY_STOPS
@@ -162,14 +162,15 @@ def _declared_step_labels(*, session: Session, authors: dict[str, str], hits: li
     ).where(
         _sessions.c.user_id.in_(sorted(set(authors.values()))), item_id.in_(list(declared)),
     ).order_by(json_seq(projection["launch_seq"]).nulls_first())).all()
+    in_parts = {agent.item_id for agent in agents if agent.stage_steps is None and agent.part_label is not None}
+    split_parts = approved_split_parts(session=session, work_item_ids=in_parts) if in_parts else {}
     labels: dict[str, str | None] = {}
     for agent in agents:
         hit = declared[agent.item_id]
         if (agent.project_id, agent.flow_agent, agent.user_id) != (hit.project_id, hit.flow_step, authors[hit.id]):
             continue
-        if agent.stage_steps is None and agent.part_label is not None and approved_split_names(
-            session=session, owner=agent.user_id, project_id=hit.project_id, work_item_id=hit.id,
-            part_label=agent.part_label,
+        if agent.stage_steps is None and agent.part_label in split_parts.get(
+            SplitOwner(agent.user_id, hit.project_id, hit.id), ()
         ):
             # A part of a split Build pins no steps, and the Build that owns the split reports them.
             continue
@@ -186,6 +187,9 @@ def _work_items(*, session: Session, owner: str, audience: Audience | None, need
     item = _items
     ask = AskRow.__table__
     agent = _sessions.c
+    flow_agent = agent.projection["flow_agent"].as_string()
+    # A sub-session runs beside the stages: its own row in the side bar carries its ask, and its work item stays put.
+    of_sub_session = func.coalesce(flow_agent, "") == "sub_session"
     # Inbox assigns an ask without an explicit item to its own agent's work item.
     ask_item_id = func.coalesce(ask.c.work_item_id, agent.projection["work_item_id"].as_string())
     waits = select(ask.c.project_id, ask_item_id).select_from(
@@ -194,7 +198,7 @@ def _work_items(*, session: Session, owner: str, audience: Audience | None, need
         ))
     ).where(
         ask.c.user_id == owner, ask.c.state == "open", ask_item_id.is_not(None),
-        ask.c.kind.in_(SEARCH_BLOCKING_ASK_KINDS),
+        ask.c.kind.in_(SEARCH_BLOCKING_ASK_KINDS), ~of_sub_session,
     )
     blocking = tuple_(item.project_id, item.id).in_(waits)
     # Build account-scoped lists of projected and joined items, then match each work
@@ -203,6 +207,7 @@ def _work_items(*, session: Session, owner: str, audience: Audience | None, need
     active = select(
         agent.project_id, agent.projection["work_item_id"].as_string().label("projected_id"),
         _members.c.work_item_id.label("joined_id"), agent_state.label("state"), agent.user_id,
+        of_sub_session.label("sub_session"),
     ).select_from(_sessions.outerjoin(_members, _members.c.session_id == agent.session_id)).where(
         # The account filter is defense in depth: a launch already refuses another account's work item
         # (launches.approved_launch). The side bar's snapshot (snapshot.read_factory_state) scopes agents in org mode alone.
@@ -210,7 +215,7 @@ def _work_items(*, session: Session, owner: str, audience: Audience | None, need
         agent_state.in_(_RUNNING_STATES),
     ).cte("active_agents")
     needs_you_agents = select(active).where(
-        active.c.user_id == owner, active.c.state.in_(_NEEDS_YOU_STATES),
+        active.c.user_id == owner, active.c.state.in_(_NEEDS_YOU_STATES), ~active.c.sub_session,
     ).cte("needs_you_agents")
 
     def has_agent(*, agents: CTE) -> ColumnElement[bool]:
@@ -219,7 +224,8 @@ def _work_items(*, session: Session, owner: str, audience: Audience | None, need
             tuple_(item.project_id, item.id).in_(select(agents.c.project_id, agents.c.joined_id).where(agents.c.joined_id.is_not(None))),
         )
 
-    # An open item needs the user while it holds a blocking ask or an agent that waits on the user.
+    # An open item needs the user while it holds a blocking ask or an agent that waits on the user,
+    # other than a sub-session's.
     # cowork's src/renderer/cowork/factory/inbox/inboxModel.ts holds the side bar's copy of this rule in
     # buildEntries and workItemStanding: change both together.
     needs_you = item.state.not_in(CLOSED_WORK_ITEM_STATES) & (blocking | has_agent(agents=needs_you_agents))

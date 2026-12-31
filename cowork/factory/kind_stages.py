@@ -3,9 +3,9 @@
 What a kind runs lives in the kind's skill (``skill_runtime.stage_skills``). A change is written to the person's own
 version of that skill, which holds only the keys they changed (``skill_layers.changes_settings_only``)."""
 
-import threading
+import os
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import NamedTuple, get_args
 from uuid import UUID
@@ -13,9 +13,10 @@ from uuid import UUID
 from sqlmodel import Session
 
 from cowork.coding.skill_layers import (
-    AGENTS_KEY, CASCADED_KEYS, SkillLayers, SkillUnavailable, agent_pairs, agents_text, changes_settings_only,
+    AGENTS_KEY, CASCADED_KEYS, THIN_HEADER, SkillLayers, SkillUnavailable, agent_pairs, agents_text,
+    changes_settings_only,
 )
-from cowork.coding.skill_runtime import SkillReader, StageSkills, stage_skills
+from cowork.coding.skill_runtime import SkillReader, StageSkills, covers_stop, declared_stops, stage_skills
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.factory.handoffs import send_back_agent
 from cowork.factory.kind_stage_contract import (
@@ -24,18 +25,17 @@ from cowork.factory.kind_stage_contract import (
 from cowork.factory.launches import dependency_layers, new_project_skill_layers
 from cowork.factory.stage_steps import (
     CUSTOMIZABLE_STAGES, KIND_STEP_KEYS, STEPS_KEY, StageStep, StepsError, built_in_step, declaration_for, default_steps,
-    removable_steps, renamable_steps, stage_steps, step_id_for, step_slots,
+    removable_steps, renamable_steps, stage_steps, step_id_for, step_slots, taken_out,
 )
 from cowork.factory.starter_skills import AGENT_SKILLS, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind, flow_agents
-from cowork.models.skill import Skill
+from cowork.models.skill import META_DISPLAY_NAME, Skill
 from cowork.schemas.skills import AdaptedForm, FactorySkillFields
 from cowork.services.projects import ProjectService
-from cowork.services.skill_adaptation import THIN_HEADER, adapt, read_adaptation, reset
-from cowork.services.skills import SkillNotFoundError, SkillService, SkillStoreFolders, reaches_project
-
-#: A save reads the person's version, changes one key and writes the file, so two saves never run at once.
-_SAVES = threading.Lock()
+from cowork.services.skill_adaptation import adapt, left_by_a_crashed_create, read_adaptation, reset
+from cowork.services.skills import (
+    SkillNotFoundError, SkillService, SkillStoreFolders, one_local_save, reaches_project,
+)
 
 
 class KindStageRefused(Exception):
@@ -67,6 +67,12 @@ class _Own(NamedTuple):
     def metadata(self) -> dict[str, str]:
         return dict(self.skill.metadata) if self.skill is not None else {}
 
+    @property
+    def reset_deletes(self) -> bool:
+        """Whether Reset puts Factory's skill in place of the person's file: their version, also one that can't be
+        read. A skill of theirs that only shares the name stays."""
+        return self.lock == "unavailable" or self.lock is None and self.skill is not None
+
 
 def _own_version(*, slug: str, service: SkillService, layers: SkillLayers) -> _Own:
     # A reserved name refuses every write (``SkillService._refuse_if_reserved``), also where the person switched the
@@ -74,11 +80,18 @@ def _own_version(*, slug: str, service: SkillService, layers: SkillLayers) -> _O
     locked: KindLock | None = (
         "managed" if layers.managed is not None and slug in layers.managed.skills.reserved else None
     )
+    folders = SkillStoreFolders.for_scope(LOCAL_SCOPE)
+    entry = service._skill_entry(slug)
+    if entry.is_symlink() or entry.is_junction():
+        return _Own(lock=locked or "own_skill")
     try:
         skill = service.get_skill(slug)
     except SkillNotFoundError:
-        return _Own(lock=locked)
-    read = read_adaptation(service, skill, folders=SkillStoreFolders.for_scope(LOCAL_SCOPE))
+        absent = not os.path.lexists(entry) or left_by_a_crashed_create(folders, slug)
+        return _Own(lock=locked or (None if absent else "unavailable"))
+    except (OSError, UnicodeError):
+        return _Own(lock=locked or "unavailable")
+    read = read_adaptation(service, skill, folders=folders)
     if read.as_shipped:
         return _Own(lock=locked)
     if read.adaptation is None:
@@ -86,14 +99,14 @@ def _own_version(*, slug: str, service: SkillService, layers: SkillLayers) -> _O
     return _Own(skill=skill, form=read.adaptation.form, lock=locked)
 
 
-def _version(*, own: _Own, service: SkillService, layers: SkillLayers) -> KindVersion | None:
+def _version(*, own: _Own, layers: SkillLayers) -> KindVersion | None:
     skill = own.skill
     if skill is None or own.form is None:
         return None
     applies = "yes"
     if own.lock == "managed":
         applies = "managed"
-    elif not skill.enabled or skill.name in service.off_for_me():
+    elif not skill.enabled:
         applies = "off"
     elif not reaches_project(skill, project_name=layers.project_name):
         applies = "other_projects"
@@ -118,15 +131,6 @@ def _skill(*, reader: SkillReader, name: str) -> StageSkill:
     )
 
 
-def _without_mine(*, reader: SkillReader, slug: str) -> SkillReader:
-    """The same skills with the person's version of ``slug`` left out."""
-    below = SkillReader(reader.layers)
-    below.candidates = dict(reader.candidates)
-    below.disabled = reader.disabled
-    below.candidates[slug] = [candidate for candidate in reader.lookup(slug) if candidate.layer != "yours"]
-    return below
-
-
 class _Steps(NamedTuple):
     steps: list[StageStep]
     invalid: bool
@@ -135,7 +139,7 @@ class _Steps(NamedTuple):
 def _steps(*, stage: StageSkills, flow_agent: FlowAgent, work_kind: WorkKind) -> _Steps:
     try:
         return _Steps(stage_steps(declaration=stage.declaration, flow_agent=flow_agent, work_kind=work_kind,
-                                  edits=stage.edits_steps), False)
+                                  edits=stage.edits_steps, from_kind=stage.steps_from_kind), False)
     except StepsError:
         return _Steps(default_steps(flow_agent, work_kind), True)
 
@@ -171,10 +175,10 @@ def _kind(*, reader: SkillReader, service: SkillService, work_kind: WorkKind) ->
     slug = KIND_SKILLS[work_kind]
     own = _own_version(slug=slug, service=service, layers=reader.layers)
     skill = _skill(reader=reader, name=slug)
-    below = reader if skill.state != "ready" else _without_mine(reader=reader, slug=slug)
+    below = reader if skill.state != "ready" else reader.without_mine(slug)
     return KindStages(
-        work_kind=work_kind, skill=skill, version=_version(own=own, service=service, layers=reader.layers),
-        lock=own.lock or ("unavailable" if skill.state == "unavailable" else None),
+        work_kind=work_kind, skill=skill, version=_version(own=own, layers=reader.layers),
+        reset_deletes=own.reset_deletes, lock=own.lock or ("unavailable" if skill.state == "unavailable" else None),
         stages=[_stage(reader=reader, below=below, own=own, work_kind=work_kind, flow_agent=flow_agent)
                 for flow_agent in flow_agents(work_kind)],
     )
@@ -221,7 +225,7 @@ def _change(*, reader: SkillReader, own: _Own, work_kind: WorkKind, flow_agent: 
             write: KindStageWrite) -> FactorySkillFields:
     """The one key of the kind's skill that ``write`` changes. It goes, so the layer below applies again, when the
     change asks for what that layer gives."""
-    below = _without_mine(reader=reader, slug=KIND_SKILLS[work_kind])
+    below = reader.without_mine(KIND_SKILLS[work_kind])
     lower = stage_skills(reader=below, work_kind=work_kind, flow_agent=flow_agent)
     if "skill" in write.model_fields_set:
         if write.skill is not None and _skill(reader=reader, name=write.skill).state != "ready":
@@ -243,9 +247,27 @@ def _change(*, reader: SkillReader, own: _Own, work_kind: WorkKind, flow_agent: 
     current = _steps(stage=fallback, flow_agent=flow_agent, work_kind=work_kind)
     if wanted == current.steps and not current.invalid:
         return FactorySkillFields.model_validate({field: None})
-    return FactorySkillFields.model_validate(
-        {field: declaration_for(steps=wanted, flow_agent=flow_agent, work_kind=work_kind, edits=stage.own_text)},
-    )
+    without = _left_out(stage=stage, shown=write.shown or [], wanted=wanted)
+    return FactorySkillFields.model_validate({field: declaration_for(
+        steps=wanted, flow_agent=flow_agent, work_kind=work_kind, edits=stage.own_text, without=without)})
+
+
+def _left_out(*, stage: StageSkills, shown: Sequence[StageStep], wanted: Sequence[StageStep]) -> list[str]:
+    """The ids of the stops of the replaced declarations that the person took out, now or in an earlier save. One the
+    page never showed them isn't theirs to take out, so a start still warns about it (``skill_stop_replaced``)."""
+    replaced = [declared.declaration for declared in stage.replaces]
+    ids = [] if not stage.steps_from_kind else taken_out(stage.declaration)
+    if stage.steps_from_kind:
+        replaced.append(stage.declaration)
+    for declaration in replaced:
+        try:
+            stops = declared_stops(declaration)
+        except StepsError:
+            continue
+        ids.extend(stop.id for stop in stops
+                   if covers_stop(stop=stop, steps=shown) and not covers_stop(stop=stop, steps=wanted))
+    kept = {step.id for step in wanted}
+    return [step_id for step_id in dict.fromkeys(ids) if step_id not in kept]
 
 
 def _declared_by(*, reader: SkillReader, agent: str) -> StageSkills:
@@ -264,13 +286,18 @@ def save_kind_stage(*, session: Session, project_id: UUID | None, work_kind: Wor
     slug = KIND_SKILLS[work_kind]
     service = SkillService(LOCAL_SCOPE)
     folders = SkillStoreFolders.for_scope(LOCAL_SCOPE)
-    with _SAVES:
+    with one_local_save(LOCAL_SCOPE):
         reader = SkillReader(project_layers(session=session, project_id=project_id))
         kind = _kind(reader=reader, service=service, work_kind=work_kind)
         stage = next(stage for stage in kind.stages if stage.flow_agent == flow_agent)
         locked = stage.skill_lock if "skill" in write.model_fields_set else stage.steps_lock
         if kind.lock is not None or locked is not None:
             raise KindStageRefused(f"locked_{kind.lock or locked}")
+        if kind.version is not None and kind.version.applies != "yes":
+            # The page shows the steps that apply here, not this version's, so the save would replace steps unseen.
+            raise KindStageRefused("version_unused")
+        if "steps" in write.model_fields_set and write.shown != stage.steps:
+            raise KindStageRefused("stage_changed")
         own = _own_version(slug=slug, service=service, layers=reader.layers)
         change = _change(reader=reader, own=own, work_kind=work_kind, flow_agent=flow_agent, write=write)
         metadata = own.metadata
@@ -279,19 +306,29 @@ def save_kind_stage(*, session: Session, project_id: UUID | None, work_kind: Wor
             if changed:
                 adapt(service=service, folders=folders, slug=slug, form=AdaptedForm.THIN, body=THIN_HEADER,
                       factory_fields=change)
-        elif changes_settings_only(metadata=metadata, body=own.skill.instructions) and not any(
-            key in metadata for key in CASCADED_KEYS
-        ):
+        elif _holds_nothing_else(own=own.skill, metadata=metadata, below=reader.without_mine(slug)):
             reset(service=service, folders=folders, slug=slug)
         elif changed:
             service.update_skill(slug, factory_fields=change)
 
 
+def _holds_nothing_else(*, own: Skill, metadata: Mapping[str, str], below: SkillReader) -> bool:
+    """Whether the version is left with no change of the person's once its metadata is ``metadata``: no key, no text,
+    and no name, description or Projects they set in Skills."""
+    followed = below.lookup(own.name)
+    return (
+        changes_settings_only(metadata=metadata, body=own.instructions)
+        and not any(key in metadata for key in CASCADED_KEYS) and not own.projects
+        and own.description in {layer.description for layer in followed}
+        and metadata.get(META_DISPLAY_NAME) in {layer.metadata.get(META_DISPLAY_NAME) for layer in followed}
+    )
+
+
 def reset_kind_skill(*, session: Session, work_kind: WorkKind) -> None:
-    """Delete the person's own version of the kind's skill, if they have one."""
+    """Put Factory's kind back in place of the person's own version, if they have one (``_Own.reset_deletes``)."""
     slug = KIND_SKILLS[work_kind]
     service = SkillService(LOCAL_SCOPE)
-    with _SAVES:
+    with one_local_save(LOCAL_SCOPE):
         own = _own_version(slug=slug, service=service, layers=new_project_skill_layers(session=session))
-        if own.skill is not None and own.lock is None:
+        if own.reset_deletes:
             reset(service=service, folders=SkillStoreFolders.for_scope(LOCAL_SCOPE), slug=slug)

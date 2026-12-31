@@ -42,7 +42,7 @@ NEXT_AFTER_START_WORK: dict[WorkKind, FlowAgent] = {
     "general": "answer",
 }
 #: Small fix's shipped picks, from the kind-of-work table.
-SMALL_FIX_PICK = ("kind_of_work_table", "claude_code", "claude-sonnet-5-5", "medium")
+SMALL_FIX_PICK = ("kind_of_work_table", "claude_code", "sonnet", "medium")
 
 
 def _store_default(db_uri):
@@ -477,7 +477,7 @@ def test_start_work_picks_every_kind_but_pr_review_and_pr_fix():
 
 def test_the_start_work_skill_lists_the_kinds_start_work_may_pick():
     skill = (BUILTIN_SKILLS_DIR / "start-work" / "SKILL.md").read_text(encoding="utf-8")
-    listed = skill.split("pick the kind that fits the draft, one of ", 1)[1].split(" (never `pr_review` or `pr_fix`)", 1)[0]
+    listed = skill.split("choose the best fit for the draft from ", 1)[1].split(" (never `pr_review` or `pr_fix`)", 1)[0]
     assert set(re.findall(r"`([a-z_]+)`", listed)) == START_WORK_KINDS
 
 

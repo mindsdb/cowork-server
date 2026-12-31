@@ -167,7 +167,7 @@ def _answer_request() -> Callable[..., Any] | None:
 
 #: route_request's optional context, passed only when this anton takes it.
 ROUTE_EXTRAS = frozenset({
-    "name", "description", "data", "outline", "history", "recent_changes", "chat", "allow_reply",
+    "name", "description", "data", "outline", "history", "recent_changes", "chat", "allow_reply", "anchor",
 })
 #: The router's context answer_request reads too.
 REPLY_CONTEXT = ("name", "description", "data", "outline", "recent_changes", "history", "chat")
@@ -244,12 +244,17 @@ def ooxml_edits_available() -> bool:
 def edits_in_place(rel_path: str | None) -> bool:
     """Whether a quick edit of the tracked source *rel_path* can run here.
 
-    Text sources always can. A document can only when it is an OOXML package
+    Text sources always can; a video never does. A document can only when it is an OOXML package
     and this anton has ``OOXML_EDITS``. A PDF can't at all: there is no part
     to patch, so a change to it is the agent's. A message the editor can't
     take still reaches the chat, as with no decisions model."""
     from cowork.services.artifact_revisions import is_document, is_ooxml
+    from cowork.services.artifact_video import is_video
 
+    if is_video(rel_path):
+        # A video is rendered, not patched: a change to it is the agent's
+        # (ENG-6072).
+        return False
     if not is_document(rel_path):
         return True
     return is_ooxml(rel_path) and ooxml_edits_available()

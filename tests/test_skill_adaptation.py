@@ -188,9 +188,9 @@ def tree(root: Path) -> dict[str, bytes | None]:
 
 
 def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, desktop, monkeypatch, tmp_path):
-    """Both ways: all 23 Factory names adapted in both forms, 46 cells, then the next
+    """Both ways: all 24 Factory names adapted in both forms, 48 cells, then the next
     release changes kickoff-ticket alone."""
-    assert len(FACTORY_SKILL_SLUGS) == 23 and "debug" in FACTORY_SKILL_SLUGS
+    assert len(FACTORY_SKILL_SLUGS) == 24 and "debug" in FACTORY_SKILL_SLUGS
     forms = {form: seeded(tmp_path / form.value / "skills", monkeypatch=monkeypatch) for form in AdaptedForm}
     for form, service in forms.items():
         for slug in sorted(FACTORY_SKILL_SLUGS):
@@ -206,15 +206,15 @@ def test_a_change_to_one_built_in_flags_only_the_versions_made_from_it(package, 
         for form, service in forms.items()
         for slug in FACTORY_SKILL_SLUGS
     }
-    assert len(states) == 46
+    assert len(states) == 48
     assert states[(AdaptedForm.COPY, SLUG)] == AdaptationState.UPDATE_AVAILABLE
     assert states[(AdaptedForm.THIN, SLUG)] == AdaptationState.SOURCE_CHANGED
     others = {cell: state for cell, state in states.items() if cell != (AdaptedForm.COPY, SLUG)}
-    assert len(others) == 45
+    assert len(others) == 47
     false_flags = [cell for cell, state in others.items() if state == AdaptationState.UPDATE_AVAILABLE]
     assert len(false_flags) == 0, false_flags
     up_to_date = [cell for cell, state in others.items() if state == AdaptationState.UP_TO_DATE]
-    assert len(up_to_date) == 44
+    assert len(up_to_date) == 46
     assert states[(AdaptedForm.COPY, "debug")] == states[(AdaptedForm.THIN, "debug")] == AdaptationState.UP_TO_DATE
 
 
@@ -249,7 +249,7 @@ def test_a_built_in_changed_only_in_its_settings_is_still_the_built_in(package, 
 
 
 def test_turning_every_built_in_off_flags_none_and_an_edit_still_flags(package, desktop):
-    """Both ways over all 22 names: each built-in turned off reads as no adaptation and can
+    """Both ways over all 24 names: each built-in turned off reads as no adaptation and can
     be adapted; the same built-in with one word of its text changed reads as a copy."""
     service = seeded()
     for slug in sorted(FACTORY_SKILL_SLUGS):
@@ -1284,6 +1284,20 @@ def test_an_edit_of_anything_but_the_built_in_as_shipped_stays_free(api, package
     turned_off = api.put(f"{SKILLS}/{slug}", json={"enabled": False}, headers=WINDOW)
     assert turned_off.status_code == 200, turned_off.text
     assert turned_off.json()["enabled"] is False
+
+
+def test_the_switch_of_a_thin_version_with_no_change_left_still_works(api, package):
+    """A key can be taken out of the file by hand or by a newer built-in that ships the same value. The switch and the
+    Projects change neither the text nor a key, so they aren't held to the rules for them."""
+    service = seeded()
+    _thin_version(service)
+    document = skill_md(service)
+    document.write_text(document.read_text(encoding="utf-8").split(THIN_HEADER)[0] + f"{THIN_HEADER}\n", encoding="utf-8",
+                        newline="\n")
+    turned_off = api.put(f"{SKILLS}/{SLUG}", json={"enabled": False}, headers=WINDOW)
+    assert (turned_off.status_code, turned_off.json()["enabled"]) == (200, False), turned_off.text
+    refused = api.put(f"{SKILLS}/{SLUG}", json={"declarative": f"{THIN_HEADER}\n"}, headers=WINDOW)
+    assert (refused.status_code, refused.json()["detail"]) == (422, THIN_CHANGES_MISSING)
 
 
 def test_an_edit_of_a_thin_version_keeps_its_first_line_and_a_change(api, package):

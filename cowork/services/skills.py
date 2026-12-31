@@ -9,8 +9,10 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
 import zipfile
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -99,6 +101,20 @@ if TYPE_CHECKING:
     from cowork.models.skill_access import SkillAccess
 
 logger = logging.getLogger(__name__)
+
+_LOCAL_SAVES = threading.RLock()
+
+
+@contextmanager
+def one_local_save(scope: TenantScope) -> Iterator[None]:
+    """One change at a time to the skill store that a desktop's requests share. Skills and Factory's Kinds of work each
+    read a skill, change part of it and write it back, so two at once would lose one of the changes. An org's or a
+    person's partition has locks of its own (``SharedResourceAccess``). Take it before any database write lock."""
+    if scope.partitioned_for(PersonalResource.SKILLS):
+        yield
+        return
+    with _LOCAL_SAVES:
+        yield
 
 
 class SkillNotFoundError(ValueError):

@@ -882,6 +882,14 @@ FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
 FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
 
+#: A sub-session's start, from the popover on another agent's work (``cowork.factory.sub_sessions``): GET on the agent
+#: reads what the popover opens on, and POST starts it. Mirrored in cowork src/shared/factory-contract.ts.
+FACTORY_SUB_SESSIONS_PATH = "/api/v1/factory/sub-sessions"
+SESSION_SUB_SESSION_PATH = "/api/v1/factory/sessions/{session_id}/sub-session"
+#: "Report to {agent}" on a Codex · MindsHub or Anton sub-session (``cowork.factory.sub_session_reports``). A hosted
+#: one takes the press as a send record of the ``sub_session_report`` box, which desktop main types.
+SESSION_SUB_SESSION_REPORT_PATH = SESSION_SUB_SESSION_PATH + "/report"
+
 #: The models the default harness's model menu lists, with the effort levels it offers each: the window's PUT names
 #: them, the coordinator's ``work_item_suggest`` refuses a model outside the newest menu, and a start maps a suggested
 #: depth onto the levels it offers the start's model (``cowork.factory.model_menu``). Mirrored in cowork
@@ -2179,6 +2187,23 @@ class PluginSkill(BaseModel):
         return self
 
 
+class SubSessionLaunch(BaseModel):
+    """What desktop main needs to launch a sub-session (``cowork.factory.sub_sessions``). Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    parent_session_id: str
+    #: The parent's Claude Code conversation the first start copies (``--resume <id> --fork-session``). None starts a
+    #: new conversation. A resume of the sub-session's own conversation copies nothing.
+    fork_of: SessionIdText | None
+    #: The Claude config folder that holds that conversation; None when the parent's spawn named none.
+    fork_config_dir: HostedConfigPath | None = None
+    #: The parent's own folders, which desktop main keeps the sub-session from editing. Empty when they share them.
+    parent_folders: list[str]
+    may_write: bool
+
+
 class GoCheckAnswer(BaseModel):
     """The go check's yes: the pick the user clicked Start on, and what desktop
     main needs to build the launch. Mirrored in cowork's
@@ -2200,6 +2225,8 @@ class GoCheckAnswer(BaseModel):
     launch_mode: LaunchMode | None
     #: The project owning the Claude config directory, absent on older answers.
     project_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: A sub-session's own launch facts; left out for every other agent.
+    sub_session: SubSessionLaunch | None = Field(default=None, exclude_if=lambda value: value is None)
     model: str | None
     effort: str | None
     ultracode: bool
@@ -2667,6 +2694,9 @@ class RelaunchAnswerFields(BaseModel):
     name: str
     flow_agent: FlowAgent
     work_item_id: str | None
+    #: As ``GoCheckAnswer.sub_session``. A relaunch copies the parent again only with ``start_line``, when no process
+    #: of the sub-session reached Claude Code.
+    sub_session: SubSessionLaunch | None = Field(default=None, exclude_if=lambda value: value is None)
     cwd: str
     worktree: str | None
     extra_dirs: list[str]
@@ -2710,6 +2740,9 @@ class RelaunchAnswerFields(BaseModel):
 
 #: The first prompt of a Claude Code writer's process that starts again after a held approval of its plan.
 PLAN_GO_LINE = "Your plan is approved. Go on to Code."
+
+#: The family picks Claude Code resolves on a personal sign-in, in menu order. Mirrored in cowork.
+CLAUDE_MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
 
 #: A full Claude model id names its family and then its version, as in ``claude-opus-5-5``. It may end in an
 #: 8-digit date, as in ``claude-sonnet-4-5-20250929``, or a context window, as in ``claude-opus-5-5[1m]``.
@@ -3076,10 +3109,12 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="POST", path=SESSION_RESUME_MISSING_TRANSCRIPT_PATH),
     FactorySignedInRoute(method="POST", path=SESSION_RESUME_RECEIPT_PATH),
     FactorySignedInRoute(method="GET", path=SESSION_RESUME_SIGNAL_PATH),
+    FactorySignedInRoute(method="POST", path=SESSION_SUB_SESSION_REPORT_PATH),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/sessions/{session_id}/submitted-input"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/sessions/{session_id}/submitted-input"),
     FactorySignedInRoute(method="DELETE", path="/api/v1/factory/standards/{kind}"),
     FactorySignedInRoute(method="PUT", path="/api/v1/factory/standards/{kind}"),
+    FactorySignedInRoute(method="POST", path=FACTORY_SUB_SESSIONS_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_WORK_ITEMS_PATH),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/bulk"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/bulk/undo"),

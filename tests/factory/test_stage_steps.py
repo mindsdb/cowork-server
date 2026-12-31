@@ -6,7 +6,8 @@ from pydantic import ValidationError
 
 from cowork.factory.stage_steps import (
     BUILD_STEPS, CUSTOMIZABLE_STAGES, KIND_STEP_KEYS, StageStep, StepsError, check_declaration, declaration_for,
-    default_steps, parse_declaration, removable_steps, renamable_steps, resolve_steps, stage_steps, step_slots,
+    default_steps, parse_declaration, removable_steps, renamable_steps, resolve_steps, stage_steps, step_id_for, step_slots,
+    taken_out,
 )
 from cowork.factory.work_item_contracts import WorkKind
 from cowork.schemas.skills import FactorySkillFields
@@ -163,6 +164,7 @@ def test_a_marker_is_read_in_any_case_and_spacing(text, kind):
     "Design (stop).", "Design [stop]", "Design ( stop", "Design stop)", "Design (stop))", "Design (Stop!)",
     "Design （stop）", "Design 「stop」", "Design (stop for review)", "Design (stop here) now", "Design (\"stop\")", "Design (*stop*)", "Design (_stop_)", "Design (__stop__) x",
     "Design [work]", "Design (stop) (work)", "Design (stop) for UX", "Review (UI) stop)", "[stop]",
+    "Design （ＳＴＯＰ）", "Design (ｓｔｏｐ)", "Design （ｗｏｒｋ）",
 ])
 def test_a_broken_marker_is_refused_instead_of_becoming_a_work_step(text):
     with pytest.raises(StepsError) as refused:
@@ -248,7 +250,7 @@ def test_edits_apply_only_where_the_stage_runs_the_persons_own_text(stage, kind,
     ("build", "code: (removed)", "reserved"), ("review", "push_fixes: (removed)", "reserved"),
     ("build", "code: Implement (stop)", "reserved"), ("build", "plan: My plan", "reserved"),
     ("build", "plan: (removed)", "reserved"), ("start_work", "create_ticket: (removed)", "reserved"),
-    ("start_work", "code: Implement", "reserved"), ("start_work", "design: (removed)", "marker"),
+    ("start_work", "code: Implement", "reserved"), ("start_work", "design: (removed) (stop)", "marker"),
     ("start_work", "ticket_draft: Write, draft: Look around", "order"),
 ])
 def test_no_key_renames_a_stop_removes_the_build_step_or_reorders(stage, declaration, code):
@@ -287,6 +289,65 @@ def test_a_stop_before_code_stays_before_code_when_the_line_renames_it(edits):
         StageStep(id="plan", kind="stop"), StageStep(id="risks", label="Risks", kind="stop"),
         StageStep(id="code", label="Implement" if edits else None, kind="work"), StageStep(id="sign_off", kind="stop"),
     ]
+
+
+@pytest.mark.parametrize(("stage", "text"), [
+    ("build", "code, sign_off, risks: Risks (stop)"), ("build", "sign_off, risks: Risks (stop), code"),
+    ("start_work", "create_ticket, design: Design (stop)"), ("review", "sign_off, design: Design, push_fixes"),
+])
+def test_a_kinds_key_runs_each_step_on_the_side_of_the_approvals_where_it_is_written(stage, text):
+    """A stop written after an approval would run before it, so the person would read one order and get another."""
+    with pytest.raises(StepsError) as refused:
+        check_declaration(text, flow_agent=stage)
+    assert refused.value.code == "order"
+    with pytest.raises(StepsError):
+        resolve_steps(declaration=text, flow_agent=stage, work_kind="feature", edits=False, from_kind=True)
+
+
+def test_a_kinds_key_may_name_steps_the_kind_lacks():
+    """The key of a kind with no fix plan can still list it, as a skill's own steps can."""
+    for kind in KINDS:
+        steps = stage_steps(declaration="verify, fix_plan, push_fixes, design: Design (stop), sign_off",
+                            flow_agent="review", work_kind=kind, edits=False, from_kind=True)
+        ids = [step.id for step in steps]
+        assert ids[-1] == "sign_off" and "design" in ids
+
+
+def test_a_kinds_key_says_which_stops_it_leaves_out():
+    text = "legal: (removed), risks: Risks (stop), code"
+    check_declaration(text, flow_agent="build")
+    assert taken_out(text) == ["legal"]
+    steps = stage_steps(declaration=text, flow_agent="build", work_kind="feature", edits=False, from_kind=True)
+    assert [step.id for step in steps] == ["plan", "risks", "code", "sign_off"]
+    assert stage_steps(declaration="legal: (removed)", flow_agent="build", work_kind="feature", edits=False,
+                       from_kind=True) == default_steps("build", "feature")
+    # A skill has nothing above it to leave out, and one of Factory's stops is never left out.
+    with pytest.raises(StepsError) as own_key:
+        check_declaration(text)
+    assert own_key.value.code == "marker"
+    with pytest.raises(StepsError) as factorys:
+        check_declaration("sign_off: (removed)", flow_agent="build")
+    assert factorys.value.code == "reserved"
+    assert taken_out("Legal: (removed)") == []
+    written = declaration_for(steps=steps, flow_agent="build", work_kind="feature", edits=False, without=["legal"])
+    assert taken_out(written) == ["legal"]
+    assert stage_steps(declaration=written, flow_agent="build", work_kind="feature", edits=False, from_kind=True) == steps
+
+
+def test_a_new_steps_id_holds_its_whole_label_or_a_digest_of_it():
+    """The person's approval of a stop is kept under its id, so two labels never share one."""
+    assert step_id_for(label="Design spec", taken=[]) == "design_spec"
+    assert step_id_for(label="Résumé check", taken=[]) == "resume_check"
+    made = [step_id_for(label=label, taken=[]) for label in (
+        "確認", "承認", "Проверка", "Überprüfung №1", "Check α", "Check β", "2nd check", "3rd check",
+        "Read every file the change touches before it goes out", "Read every file the change touches before it goes in",
+    )]
+    assert len(set(made)) == len(made)
+    for step_id in made:
+        check_declaration(f"{step_id}: Step (stop)")
+        assert len(step_id) <= 40
+    assert step_id_for(label="Design spec", taken=["design_spec"]) == "design_spec_1"
+    assert step_id_for(label="Sign off", taken=[]) == "sign_off_1"
 
 
 def _takes(steps: list[StageStep], *, flow_agent: str, own: set[str]) -> bool:

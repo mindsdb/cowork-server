@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import Annotated, BinaryIO, NamedTuple
 
@@ -87,6 +87,7 @@ from cowork.services.skills import (
     VisibleSkill,
     builtin_skill_refusal,
     is_builtin_skill,
+    one_local_save,
 )
 from cowork.services.skill_access import (
     stage_delete as stage_access_delete,
@@ -184,7 +185,7 @@ def _require_skill_change(
 def _project_reference_lock(access: SharedResourceAccess):
     if access.org_mode:
         return access.coordination_lock(SKILL_PROJECT_REFERENCES, "all")
-    return nullcontext()
+    return one_local_save(access.session.scope)
 
 
 def _require_known_projects(scoped: ScopedSessionDep, project_names: list[str]) -> None:
@@ -1035,7 +1036,9 @@ def _refuse_factory_skill_edit(
     didn't record: 409, and the person adapts it or saves theirs under another name. Its
     per-person switch (PUT /{skill_id}/me) is another route and stays free. A thin
     version's new body must keep its first line, and list a change unless the version
-    changes one of Factory's keys (skill_adaptation.thin_body_refusal): 422. Where
+    changes one of Factory's keys (skill_adaptation.thin_body_refusal): 422. An edit that
+    changes neither its text nor a key, such as its switch, isn't held to that, since the
+    version was saved as it is. Where
     builtins are immutable, the route has refused every change to a built-in's name
     before this runs."""
     # A person who may not change the skill at all gets that refusal, not Adapt's.
@@ -1045,7 +1048,8 @@ def _refuse_factory_skill_edit(
     if as_shipped:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=builtin_edit_refusal(current.name))
     metadata = dict(current.metadata)
-    edit.apply_to(metadata)
+    if not edit.apply_to(metadata) and edit.instructions is None:
+        return
     body = current.instructions if edit.instructions is None else edit.instructions
     settings_only = changes_settings_only(metadata=metadata, body=body)
     if metadata.get(ADAPTED_FORM) != AdaptedForm.THIN or (edit.instructions is None and not settings_only):
@@ -1280,7 +1284,7 @@ def _change_adaptation(
     unpartitioned store, which is never org mode's, so there is no attribution row to lock
     or record (SharedResourceAccess.mutation_lock, record_updates)."""
     service = _adaptation_service(scoped, viewer)
-    with adaptation_refusals():
+    with adaptation_refusals(), one_local_save(scoped.scope):
         skill = change(
             service=service, folders=SkillStoreFolders.for_scope(scoped.scope),
             slug=skill_id.removeprefix(FACTORY_CATALOG_PREFIX),

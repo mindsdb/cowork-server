@@ -72,6 +72,12 @@ REPLACED_BUILT_IN = f"{REPLACED_FOLDER}/built-in.md"
 #: such as ``references/lint.md``, sits under ``REPLACED_TEAM_FOLDER`` rather than beside it or the winner's own files,
 #: so a thin override of a team skill says "Follow `replaced/team.md`; the files it names are under `replaced/team/`".
 REPLACED_TEAM = f"{REPLACED_FOLDER}/team.md"
+#: The first line of a thin version's body (``AdaptedForm.THIN``). It names the shipped text as ``REPLACED_BUILT_IN``,
+#: which the bundle puts beside the person's version. mindsdb/cowork mirrors both lines in
+#: src/renderer/cowork/lib/skillAdaptContract.ts, and its test src/shared/factory-contract.test.ts checks that they match.
+THIN_HEADER = f"Follow `{REPLACED_BUILT_IN}`, with these changes:"
+#: The first line of a thin version of a team's skill, which names the team's ``SKILL.md`` as ``REPLACED_TEAM``.
+TEAM_THIN_HEADER = f"Follow `{REPLACED_TEAM}`, with these changes:"
 #: The other files of the team's skill a winner above the team layer replaced, in the winner's bundled folder, so a
 #: path the team's ``SKILL.md`` names, such as ``references/lint.md``, is at ``replaced/team/references/lint.md``.
 REPLACED_TEAM_FOLDER = f"{REPLACED_FOLDER}/team"
@@ -476,9 +482,10 @@ def layer_candidates(
 
 
 def changes_settings_only(*, metadata: Mapping[str, str], body: str) -> bool:
-    """Whether a thin version (``AdaptedForm.THIN``) lists no change under its first line, so all it changes is its
-    ``CASCADED_KEYS``."""
-    return metadata.get(ADAPTED_FORM) == AdaptedForm.THIN and len(body.lstrip("\ufeff").strip().splitlines()) <= 1
+    """Whether a thin version (``AdaptedForm.THIN``) holds nothing but its first line, so all it changes is its
+    ``CASCADED_KEYS``. Any other text is the person's, a single line included, and reaches the agent."""
+    return metadata.get(ADAPTED_FORM) == AdaptedForm.THIN and body.lstrip("\ufeff").strip() in (
+        "", THIN_HEADER, TEAM_THIN_HEADER)
 
 
 def agent_pairs(value: str) -> dict[str, str]:

@@ -2,7 +2,7 @@
 name: review-own-pr
 description: Verify the Factory work item's changes, obtain the fix-plan decision and update its existing PRs.
 metadata:
-  version: "16"
+  version: "17"
   cowork.builtin: "review-own-pr"
   cowork.requires: "cowork-review, findings-format, work-item-format"
 ---

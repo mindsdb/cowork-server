@@ -3,7 +3,8 @@
 A small Starlette app served on a port of its own (cowork/draft_host/listener.py),
 so ``TrustedHeaderMiddleware``, the bearer layer, CORS and every ``X-User-*``
 header of the API app are not on this code path at all. The only route is
-``GET/HEAD /_t/{token}/{rel_path}``, and only for a ``Host`` in
+``GET/HEAD /_t/{token}/{rel_path}`` (and ``/_v/{token}/clip.mp4``, a generated
+video clip's content, ENG-6075), and only for a ``Host`` in
 COWORK_DRAFT_HOSTS. User, organization, project and artifact come from the
 signed token alone, and the file is found by the same code the authenticated
 ``/drafts`` route uses, so the review grant is checked again on every request.
@@ -40,7 +41,7 @@ from cowork.db.scoped import scope_for_identity
 from cowork.preview_policy import connect_hosts
 from cowork.db.units import FilesystemBusy, busy_retry_seconds
 from cowork.services import pdf_viewer
-from cowork.draft_host.token import DraftTokenError, verify_draft_token
+from cowork.draft_host.token import DraftTokenError, verify_clip_token, verify_draft_token
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,8 @@ _REMOVED_RESPONSE_HEADERS = (
 )
 # The route template the request log names; the path itself carries the token.
 DRAFT_ROUTE = "/_t/{token}/{rel_path:path}"
+# A generated video clip's content (ENG-6075), for a <video> on the web.
+CLIP_ROUTE = "/_v/{token}/{name}"
 
 
 def draft_csp(frame_origin: str) -> str:
@@ -227,6 +230,8 @@ async def _draft_response(request: Request, grant: _DraftGrant) -> Response:
             # location.origin, which still names this host.
             pdf_assets=f"/_t/{request.path_params['token']}/{pdf_viewer.ASSET_PREFIX}",
             dest=request.headers.get("sec-fetch-dest", "").strip().lower(),
+            http_range=request.headers.get("range", ""),
+            if_range=request.headers.get("if-range", ""),
         ),
     )
     return response
@@ -277,6 +282,59 @@ async def _serve_draft(request: Request) -> Response:
         return PlainTextResponse("Internal Server Error", status_code=500)
 
 
+def _clip_from_request(request: Request) -> tuple[str, str, str] | None:
+    """(user id, org id, video id) a clip token carries, or None when it counts
+    as absent. As for a draft, only on a request with Fetch Metadata."""
+    if "sec-fetch-site" not in request.headers:
+        _refuse(request, "clip_no_fetch_metadata")
+        return None
+    settings = get_app_settings()
+    try:
+        claims = verify_clip_token(
+            request.path_params["token"], env=default_draft_env_label(), keys=settings.draft_link_keyring(),
+        )
+        return str(UUID(claims["sub"])), str(UUID(claims["org"])), claims["vid"]
+    except DraftTokenError as exc:
+        _refuse(request, f"clip_token_{exc.reason}")
+    except (ValueError, TypeError, AttributeError):
+        _refuse(request, "clip_token_identity")
+    return None
+
+
+async def _serve_clip(request: Request) -> Response:
+    """``GET/HEAD /_v/{token}/clip.mp4``: the clip the token names, as its user
+    (videos.stream_clip_for checks the org switch and zero data retention
+    again and streams it with Range passed through)."""
+    from cowork.api.v1.endpoints.videos import CLIP_MEDIA_NAME, stream_clip_for
+
+    settings = get_app_settings()
+    if not settings.draft_links_enabled():
+        _refuse(request, "draft_links_disabled")
+        return PlainTextResponse("Not Found", status_code=404)
+    if request_host(request.scope) not in settings.draft_host_names():
+        _refuse(request, "draft_host_unknown")
+        return PlainTextResponse("Not Found", status_code=404)
+    if request.path_params["name"] != CLIP_MEDIA_NAME:
+        return PlainTextResponse("Not Found", status_code=404)
+    grant = _clip_from_request(request)
+    if grant is None:
+        return _unauthorized(request)
+    user_id, org_id, video_id = grant
+    try:
+        return await stream_clip_for(
+            org_id=org_id, user_id=user_id, video_id=video_id,
+            range_header=request.headers.get("range", ""), head=request.method == "HEAD",
+        )
+    except HTTPException as exc:
+        return PlainTextResponse(_status_phrase(exc.status_code), status_code=exc.status_code)
+    except Exception as exc:  # noqa: BLE001 - FastAPI's HTTPException and the video refusal too
+        status_code = getattr(exc, "status_code", None)
+        if isinstance(status_code, int) and 400 <= status_code < 600:
+            return PlainTextResponse(_status_phrase(status_code), status_code=status_code)
+        logger.exception("Clip failed", extra={"event": "draft_host_clip_failed"})
+        return PlainTextResponse("Internal Server Error", status_code=500)
+
+
 class _NamedRoute(Route):
     """A route that puts itself on the scope, as FastAPI's APIRoute does.
 
@@ -300,9 +358,13 @@ class _DraftApp(Starlette):
 
 
 def create_draft_app() -> Starlette:
-    """The draft host: ``GET/HEAD /_t/{token}/{rel_path}``, 404 for anything else."""
+    """The draft host: ``GET/HEAD /_t/{token}/{rel_path}`` and ``GET/HEAD
+    /_v/{token}/clip.mp4``, 404 for anything else."""
     app = _DraftApp(
-        routes=[_NamedRoute(DRAFT_ROUTE, _serve_draft, methods=["GET", "HEAD"])],
+        routes=[
+            _NamedRoute(DRAFT_ROUTE, _serve_draft, methods=["GET", "HEAD"]),
+            _NamedRoute(CLIP_ROUTE, _serve_clip, methods=["GET", "HEAD"]),
+        ],
         middleware=[Middleware(_DraftHeadersMiddleware)],
     )
     # No slash redirects: the router would answer ``/_t/<token>`` with a 307

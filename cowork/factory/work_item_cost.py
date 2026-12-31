@@ -36,7 +36,7 @@ from cowork.factory.cost_line_contracts import (
 from cowork.factory.dialect import in_byte_order, on_postgresql
 from cowork.factory.events import LaunchPick, ModelEffort
 from cowork.factory.measurement_contracts import Tokens
-from cowork.factory.measurement_rollups import get_work_item_rollup
+from cowork.factory.measurement_rollups import get_work_item_rollup, sub_session_hours
 from cowork.factory.models import (
     FactoryPullRequestRow,
     FactoryRequestRecordRow,
@@ -258,6 +258,7 @@ def build_cost_line(*, session: Session, work_item_id: str) -> WorkItemCost | No
             low_hours=estimate.low_hours, high_hours=estimate.high_hours, basis=estimate.basis,
         ) if estimate else None,
         took_hours=rollup.took_hours,
+        sub_session_hours=sub_session_hours(session=session, work_item_id=work_item_id),
     )
 
 

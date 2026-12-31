@@ -3,7 +3,9 @@
 import itertools
 import json
 import re
+import unicodedata
 from collections.abc import Collection, Sequence
+from hashlib import sha256
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -44,7 +46,8 @@ _RESERVED = FACTORY_STOPS | {"picks", "ask_for_reviews", "draft_pr", "pr_create_
     step for stage in CUSTOMIZABLE_STAGES for step in DEFAULT_STEP_IDS[stage]
 }
 _ID = re.compile(r"[a-z][a-z0-9_-]{0,47}")
-#: The label that takes one of Factory's work steps out of a stage, in a kind's key.
+#: The label that takes a step out of a stage, in a kind's key: one of Factory's work steps, or a stop that the
+#: declaration the key replaces has. Such a stop would be missing without a word otherwise (``skill_stop_replaced``).
 _REMOVED = "(removed)"
 _REMOVES = re.compile(r"\(\s*removed\s*\)", re.IGNORECASE)
 _MARKER = re.compile(r"\(\s*(?:(?P<stop>stop)|work)\s*\)\Z", re.IGNORECASE)
@@ -127,7 +130,7 @@ def parse_declaration(value: str) -> list[StageStep]:
         marker = _MARKER.search(label)
         if marker is not None:
             label = label[:marker.start()].rstrip()
-        if _BROKEN_MARKER.search(label):
+        if any(_BROKEN_MARKER.search(text) for text in (label, unicodedata.normalize("NFKC", label))):
             raise StepsError("marker", f"Write the marker of {step_id} as (stop) or (work), at the end of its label.")
         if not label or len(label) > 80:
             raise StepsError("label", f"Use a single-line label of 1 to 80 characters for {step_id}.")
@@ -144,15 +147,29 @@ def check_declaration(value: str, *, flow_agent: FlowAgent | None = None) -> Non
             continue
         if entry.id in _RESERVED:
             raise StepsError("reserved", f"Use another id for {entry.id}, which is one of Factory's own steps.")
-        if _removes(entry):
-            raise StepsError("marker", f"Leave {entry.id} out to remove it. Only a step of Factory's takes {_REMOVED}.")
+        if _removes(entry) and (flow_agent is None or entry.kind == "stop"):
+            raise StepsError("marker", f"Leave {entry.id} out to remove it. Only a kind's skill takes {_REMOVED}.")
     # A saved skill can run any of the stages, and only a launch knows which.
     for stage in CUSTOMIZABLE_STAGES if flow_agent is None else (flow_agent,):
-        resolve_steps(declaration=value, flow_agent=stage, work_kind=None, edits=flow_agent is not None)
+        resolve_steps(declaration=value, flow_agent=stage, work_kind=None, edits=flow_agent is not None,
+                      from_kind=flow_agent is not None)
 
 
 def _removes(entry: StageStep) -> bool:
     return entry.label is not None and _REMOVES.fullmatch(entry.label) is not None
+
+
+def _takes_out(entry: StageStep) -> bool:
+    """Whether an entry of a kind's key says that a stop of the declaration it replaces is left out on purpose."""
+    return entry.id not in _RESERVED and entry.kind == "work" and _removes(entry)
+
+
+def taken_out(declaration: str) -> list[str]:
+    """The ids of the stops a kind's key leaves out on purpose. None for a declaration that can't be used."""
+    try:
+        return [entry.id for entry in parse_declaration(declaration) if _takes_out(entry)]
+    except StepsError:
+        return []
 
 
 def _is_edit(*, entry: StageStep, flow_agent: FlowAgent) -> bool:
@@ -198,7 +215,7 @@ def removable_steps(flow_agent: FlowAgent, work_kind: WorkKind | None) -> list[s
 
 
 def resolve_steps(
-    *, declaration: str, flow_agent: FlowAgent, work_kind: WorkKind | None, edits: bool,
+    *, declaration: str, flow_agent: FlowAgent, work_kind: WorkKind | None, edits: bool, from_kind: bool = False,
 ) -> tuple[list[StageStep] | None, list[StageStep]]:
     """Merge the declaration into the role's defaults. Also return the entries that tried to redeclare a Factory step
     and are left out of the steps, so the caller can tell which of them asked for a stop.
@@ -211,6 +228,9 @@ def resolve_steps(
     lacks its step, so a declaration gives every kind the same order. A labeled anchor places additions as the bare id
     does, also when its edit is left out, so an ignored edit never moves a stop. A bare id of any other Factory
     step places nothing. A declaration cannot reorder Factory's steps.
+
+    With ``from_kind`` the declaration is a kind's key (``KIND_STEP_KEYS``). It can also list a stop as ``(removed)``
+    (``taken_out``), and each of its steps must run on the side of Factory's stops where it is written.
     """
     if flow_agent not in CUSTOMIZABLE_STAGES:
         return None, []
@@ -221,7 +241,8 @@ def resolve_steps(
     edited: dict[str, StageStep] = {}
     reserved: list[StageStep] = []
     previous = -1
-    for entry in parse_declaration(declaration):
+    entries = [entry for entry in parse_declaration(declaration) if not (from_kind and _takes_out(entry))]
+    for entry in entries:
         if entry.id not in _RESERVED:
             pending.append(entry)
             continue
@@ -239,6 +260,12 @@ def resolve_steps(
             previous = index
     index = previous + 1 if previous >= 0 else next(i for i, step in enumerate(order) if step.id == "sign_off")
     additions.setdefault(index, []).extend(pending)
+    if from_kind:
+        places = {step.id: place for place, step in enumerate(
+            step for index, own in enumerate(order) for step in (*additions.get(index, ()), own))}
+        written = [places[entry.id] for entry in entries if entry.id in places]
+        if written != sorted(written):
+            raise StepsError("order", "Write each step on the side of Factory's approvals where it runs.")
     steps: list[StageStep] = []
     for index, step in enumerate(order):
         steps.extend(additions.get(index, ()))
@@ -249,18 +276,21 @@ def resolve_steps(
 
 
 def stage_steps(
-    *, declaration: str, flow_agent: FlowAgent, work_kind: WorkKind | None, edits: bool,
+    *, declaration: str, flow_agent: FlowAgent, work_kind: WorkKind | None, edits: bool, from_kind: bool = False,
 ) -> list[StageStep]:
     """Every step the stage runs with ``declaration``, Factory's own list where it changes nothing."""
-    steps, _ = resolve_steps(declaration=declaration, flow_agent=flow_agent, work_kind=work_kind, edits=edits)
+    steps, _ = resolve_steps(declaration=declaration, flow_agent=flow_agent, work_kind=work_kind, edits=edits,
+                             from_kind=from_kind)
     return steps if steps is not None else default_steps(flow_agent, work_kind)
 
 
 def declaration_for(
     *, steps: Sequence[StageStep], flow_agent: FlowAgent, work_kind: WorkKind, edits: bool,
+    without: Sequence[str] = (),
 ) -> str:
-    """The declaration that resolves to exactly ``steps``, Factory's own included, with the fewest anchors. Empty when
-    they are Factory's own steps alone. With ``edits``, a label on a Factory work step renames it and leaving one out
+    """The kind's key that resolves to exactly ``steps``, Factory's own included, with the fewest anchors, and says
+    that the stops ``without`` names are left out (``taken_out``). Empty when they are Factory's own steps alone and
+    it leaves out none. With ``edits``, a label on a Factory work step renames it and leaving one out
     removes it. Raises ``StepsError``: ``reserved`` for such a change the stage doesn't take, ``order`` when no
     declaration gives that order, since additions sit beside Factory's work steps and never move a Factory step, and
     the parser's own codes for a label it wouldn't read back."""
@@ -276,8 +306,9 @@ def declaration_for(
         if step.id in _RESERVED and not (edits and step.kind == "work" and step.id in renamable):
             raise StepsError("reserved", f"Use another id for {step.id}, which is one of Factory's own steps.")
     wanted = list(steps)
+    left_out = [_entry(StageStep(id=step_id, label=_REMOVED, kind="work")) for step_id in without]
     if wanted == default_steps(flow_agent, work_kind):
-        return ""
+        return ", ".join(left_out)
     present = {step.id for step in wanted}
     removed = [step_id for step_id in renamable if step_id not in present]
     removable = removable_steps(flow_agent, work_kind) if edits else []
@@ -295,8 +326,9 @@ def declaration_for(
     anchors = [step.id for step in order if step.kind == "work"]
     for size in range(len(anchors) + 1):
         for named in itertools.combinations(anchors, size):
-            text = ", ".join(_entry(step) for step in laid if step.label is not None or step.id in named)
-            if stage_steps(declaration=text, flow_agent=flow_agent, work_kind=work_kind, edits=edits) == wanted:
+            text = ", ".join([*(_entry(step) for step in laid if step.label is not None or step.id in named), *left_out])
+            if stage_steps(declaration=text, flow_agent=flow_agent, work_kind=work_kind, edits=edits,
+                           from_kind=True) == wanted:
                 return text
     raise StepsError("order", "A step can't go there beside the stage's other steps.")
 
@@ -327,12 +359,16 @@ def step_slots(
 
 
 def step_id_for(*, label: str, taken: Collection[str]) -> str:
-    """A new step's id, from its label's ASCII letters and digits, or ``step`` where it has none. A step keeps its id
-    when its label changes."""
-    words = re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
-    base = words[:40].rstrip("_") if words[:1].isalpha() else "step"
+    """A new step's id, from its label's ASCII letters and digits. A step keeps its id when its label changes. An id
+    that can't hold the whole label ends in a digest of it: a person's approval is stored under the id, so a new stop
+    never takes the id, and with it the approval, of another one."""
+    plain = "".join(char for char in unicodedata.normalize("NFKD", label) if not unicodedata.combining(char)).lower()
+    words = re.sub(r"[^a-z0-9]+", "_", plain).strip("_")
+    base = words if words[:1].isalpha() else "step"
+    if words != base or len(words) > 40 or any(char.isalnum() and not char.isascii() for char in plain):
+        base = f"{base[:31].rstrip('_')}_{sha256(label.encode()).hexdigest()[:8]}"
     blocked = {*taken, *_RESERVED}
-    if base != "step" and base not in blocked:
+    if base not in blocked:
         return base
     return next(name for n in itertools.count(1) if (name := f"{base}_{n}") not in blocked)
 
@@ -352,7 +388,7 @@ def steps_for_session(*, session: "Session", session_id: str | None, flow_agent:
 
 def _step_text(step: StageStep) -> str:
     """A step's id, and for a step a skill or a kind declares or renames, its label as a quoted one-line string. An id
-    made from the label can say nothing, as ``step_1`` for a Japanese one, so the agent reads the label too."""
+    made from the label can say nothing, as ``step_4d5e6f70`` for a Japanese one, so the agent reads the label too."""
     if step.label is None:
         return step.id
     stop = ", skill stop" if step.kind == "stop" else ""

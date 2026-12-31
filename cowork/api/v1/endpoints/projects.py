@@ -1718,7 +1718,7 @@ async def remove_project_artifact(
     ref = _artifact_delete_ref(slug)
     await run_db(partial(_require_project_owner, project_id=project_id), scope=scope)
     source, folder = await resolve_artifact_for_request(
-        scope, ref, project_id=project_id, hide_owner_only=False
+        scope, ref, project_id=project_id, hide_unshared=False
     )
     folder_name = folder.name
     owner_id = await run_db(

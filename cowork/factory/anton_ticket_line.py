@@ -21,9 +21,10 @@ deleted. It stays due while a Stop is still under way.
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -59,13 +60,17 @@ _RETRY_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
-class _Delivery:
+class Delivery:
     session_id: str
     line: str
     launch_seq: int
     #: The Plan's own picks. A turn runs on the account's default for a pick its request leaves out.
     model: str | None
     effort: str | None
+
+
+#: Reads the line due now and its chat, or None when none is due.
+ReadDelivery = Callable[[], "Delivery | None"]
 
 
 class _Changed(Exception):
@@ -106,7 +111,7 @@ def _can_never_go(*, db: Session, row: AskRow, item: WorkItem) -> bool:
     ).limit(1)).first() is not None
 
 
-def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
+def _recipient(*, db_uri: str, owner: str, ask_id: str) -> Delivery | None:
     """The chat that takes the line now, or None while it can't take it but may again. Raises ``_Gone`` for a line
     that can never go."""
     if owner != factory_owner_user_id():
@@ -140,7 +145,7 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
             if not skill_line_due(db=db, row=row):
                 return None
             # Each stop has its own receipt even if the same stage later runs another one.
-            return _Delivery(session_id=row.session_id, launch_seq=launch.launch_seq,
+            return Delivery(session_id=row.session_id, launch_seq=launch.launch_seq,
                              line=f"{SKILL_STEP_LINE} (record {row.opened_seq})",
                              model=agent.pick.model, effort=agent.pick.effort)
         if not _ticket_line_due(db=db, row=row, item=item):
@@ -148,7 +153,7 @@ def _recipient(*, db_uri: str, owner: str, ask_id: str) -> _Delivery | None:
         # The sequence identifies this signed draft even if the same chat later signs off a revised draft.
         line = (f"The ticket draft is signed off (record {row.opened_seq}). Read sign_off with work_item_get "
                 "and call linear_issue_create to show the ticket for approval.")
-        return _Delivery(session_id=row.session_id, launch_seq=launch.launch_seq, line=line,
+        return Delivery(session_id=row.session_id, launch_seq=launch.launch_seq, line=line,
                          model=agent.pick.model, effort=agent.pick.effort)
 
 
@@ -187,7 +192,7 @@ def line_due(*, db: Session, owner: str, session_id: str) -> bool:
     return False
 
 
-def _settle_saved(*, db_uri: str, owner: str, ask_id: str, delivery: _Delivery) -> bool:
+def _settle_saved(db_uri: str, owner: str, ask_id: str, delivery: Delivery) -> bool:
     with write_transaction(db_uri=db_uri) as db:
         ask = db.exec(select(AskRow).where(*_due(owner), AskRow.ask_id == ask_id, AskRow.session_id == delivery.session_id)).first()
         if ask is None:
@@ -213,13 +218,13 @@ def _retire(*, db_uri: str, owner: str, ask_id: str) -> None:
             db.add(ask)
 
 
-async def _start_turn(*, db_uri: str, owner: str, ask_id: str, recipient: _Delivery) -> RunHandle | None:
+async def _start_turn(*, read: ReadDelivery, recipient: Delivery) -> RunHandle | None:
     """Start the chat's turn on the line, as the person's own send there would run. Raises ``_Changed`` when the
     recipient changed, or a send of the person's arrived, while the turn started."""
     from cowork.handlers.responses import ResponsesHandler
 
     async def confirm() -> None:
-        if (await asyncio.to_thread(_recipient, db_uri=db_uri, owner=owner, ask_id=ask_id) != recipient
+        if (await asyncio.to_thread(read) != recipient
                 or registry.pending_start_count(conversation_id=recipient.session_id)):
             raise _Changed
 
@@ -235,14 +240,15 @@ async def _start_turn(*, db_uri: str, owner: str, ask_id: str, recipient: _Deliv
     return handler.last_run_handle
 
 
-async def _send(*, db_uri: str, owner: str, ask_id: str, agent_warmup: asyncio.Task | None) -> None:
-    """Send the line once the chat is free. Every try reads the recipient and the saved question again, since the
-    turn it waited for may have created the ticket, stopped the agent or revised the draft."""
+async def send_when_free(*, read: ReadDelivery, settle: Callable[[Delivery], bool],
+                         agent_warmup: asyncio.Task | None) -> bool:
+    """Send the line ``read`` returns once its chat is free. Every try reads it again, and stops when it returns none
+    or ``settle`` finds the line already in the chat, since the turn it waited for may have created the ticket,
+    stopped the agent or revised the draft. False when the chat stayed busy."""
     for _ in range(_MAX_TRIES):
-        recipient = await asyncio.to_thread(_recipient, db_uri=db_uri, owner=owner, ask_id=ask_id)
-        if recipient is None or await asyncio.to_thread(_settle_saved, db_uri=db_uri, owner=owner,
-                                                       ask_id=ask_id, delivery=recipient):
-            return
+        recipient = await asyncio.to_thread(read)
+        if recipient is None or await asyncio.to_thread(settle, recipient):
+            return True
         current = registry.get(recipient.session_id)
         if current is not None and current.is_answering:
             # wait() leaves the turn running when this delivery is cancelled.
@@ -253,15 +259,24 @@ async def _send(*, db_uri: str, owner: str, ask_id: str, agent_warmup: asyncio.T
             continue
         await wait_for_agent_runtime(agent_warmup)
         try:
-            handle = await _start_turn(db_uri=db_uri, owner=owner, ask_id=ask_id, recipient=recipient)
+            handle = await _start_turn(read=read, recipient=recipient)
         except (TurnInProgress, _Changed):
             await asyncio.sleep(_RETRY_SECONDS)
             continue
         if handle is not None and await handle.wait_for_saved_question():
-            await asyncio.to_thread(_settle_saved, db_uri=db_uri, owner=owner, ask_id=ask_id, delivery=recipient)
-        return
-    logger.warning("An Anton agent's chat stayed busy, so the line of its answered ask stays due",
-                   extra={"ask_id": ask_id})
+            await asyncio.to_thread(settle, recipient)
+        return True
+    return False
+
+
+async def _send(*, db_uri: str, owner: str, ask_id: str, agent_warmup: asyncio.Task | None) -> None:
+    sent = await send_when_free(
+        read=partial(_recipient, db_uri=db_uri, owner=owner, ask_id=ask_id),
+        settle=partial(_settle_saved, db_uri, owner, ask_id), agent_warmup=agent_warmup,
+    )
+    if not sent:
+        logger.warning("An Anton agent's chat stayed busy, so the line of its answered ask stays due",
+                       extra={"ask_id": ask_id})
 
 
 # The asks whose line a delivery holds now. The answer and the ready polls run on the server's single event loop, and

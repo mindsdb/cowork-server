@@ -64,7 +64,8 @@ from cowork.common.paths import (
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
 from cowork.factory.stage_steps import (
-    CUSTOMIZABLE_STAGES, KIND_STEP_KEYS, STEPS_KEY, StageStep, StepsError, StepsErrorCode, declaration_text, resolve_steps,
+    CUSTOMIZABLE_STAGES, KIND_STEP_KEYS, STEPS_KEY, StageStep, StepsError, StepsErrorCode, built_in_step,
+    declaration_text, parse_declaration, resolve_steps,
 )
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind, flow_agents
@@ -104,9 +105,10 @@ class FactorySkillNode(BaseModel):
 
 class FactorySkillWarning(BaseModel):
     code: Literal["skill_disabled", "skill_depth", "skill_entry_budget", "skill_catalog_budget",
-                  "skill_step_invalid", "skill_stop_reserved", "skill_step_reserved", "skill_steps_unused",
-                  "stage_skill_disabled"]
+                  "skill_step_invalid", "skill_stop_reserved", "skill_stop_replaced", "skill_step_reserved",
+                  "skill_steps_unused", "stage_skill_disabled"]
     name: str
+    #: The skill or the step the warning is about. ``skill_stop_replaced`` gives the stop's label, for a person to read.
     parent: str | None = None
     #: Why a skill's step declaration can't be used, for ``skill_step_invalid`` alone.
     reason: StepsErrorCode | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -193,12 +195,27 @@ class SkillReader:
             winner=winner.metadata, below=[candidate.metadata for candidate in sources],
         )
 
+    def without_mine(self, name: str) -> "SkillReader":
+        """The same skills with the person's own version of ``name`` left out."""
+        below = SkillReader(self.layers)
+        below.candidates = dict(self.candidates)
+        below.disabled = self.disabled
+        below.candidates[name] = [candidate for candidate in self.lookup(name) if candidate.layer != "yours"]
+        return below
+
     def is_disabled(self, name: str) -> bool:
         """Whether a missing ``name`` is switched off rather than gone."""
         if name not in self.disabled and self._disabled_team_names is not None:
             self.disabled.update(self._disabled_team_names())
             self._disabled_team_names = None
         return name in self.disabled
+
+
+class Declared(NamedTuple):
+    """A step declaration and the skill that holds it."""
+
+    skill: str
+    declaration: str
 
 
 @dataclass(frozen=True)
@@ -209,7 +226,8 @@ class StageSkills:
     #: The skill that declares the steps: the kind's where it holds the stage's key, and otherwise ``agent``.
     steps_skill: str
     declaration: str
-    #: The operator's managed skill of the stage declares steps, so no lower layer's kind runs another skill there.
+    #: The stage runs the operator's managed skill, which declares steps, by Factory's default or because the kind picks
+    #: it without the person's version, so that version runs no other skill there.
     skill_locked: bool
     #: ``agent`` is a managed skill that declares steps, so no lower layer's kind replaces them.
     steps_locked: bool
@@ -218,6 +236,9 @@ class StageSkills:
     #: The person wrote the text ``agent`` gives: their own skill or their full copy of a built-in, never a thin version,
     #: which adds to the text below it, nor a skill someone shared with them.
     own_text: bool = False
+    #: What the kind's key replaces, or would replace: the declaration of the stage's skill, and the key in each lower
+    #: layer's version of the kind.
+    replaces: tuple[Declared, ...] = ()
 
     @property
     def edits_steps(self) -> bool:
@@ -237,28 +258,76 @@ def _managed_steps(*, name: str, layers: SkillLayers) -> bool:
     return managed is not None and bool(declaration_text(managed.metadata.get(STEPS_KEY, "")))
 
 
+def _picked(*, reader: SkillReader, kind: str, flow_agent: FlowAgent) -> str:
+    """The skill the kind's skill picks for the stage, or Factory's own."""
+    return agent_pairs(reader.metadata(kind).get(AGENTS_KEY, "")).get(
+        flow_agent.replace("_", "-"), AGENT_SKILLS[flow_agent])
+
+
 def stage_skills(*, reader: SkillReader, work_kind: WorkKind | None, flow_agent: FlowAgent) -> StageSkills:
     """What ``flow_agent`` runs on ``work_kind``. The kind's skill picks the stage's skill (``cowork.agents``) and can
     replace its steps (``KIND_STEP_KEYS``), for that kind alone. A managed skill's steps can hold stops the operator
-    added, so only a managed kind's skill changes them."""
+    added, so only a managed kind's skill changes them, and the person's version of the kind can't pick its way out of
+    such a skill."""
     default = AGENT_SKILLS[flow_agent]
     key = KIND_STEP_KEYS.get(flow_agent)
-    if work_kind is None or flow_agent == "coordinator":
+    if work_kind is None or flow_agent in ("coordinator", "sub_session"):
         return StageSkills(agent=default, steps_skill=default, declaration=reader.metadata(default).get(STEPS_KEY, ""),
                            skill_locked=False, steps_locked=False)
     kind = KIND_SKILLS[work_kind]
     metadata = reader.metadata(kind)
-    held = key is not None and not any(match.layer == "managed" for match in reader.lookup(kind)[:1])
-    skill_locked = held and _managed_steps(name=default, layers=reader.layers)
-    agent = default if skill_locked else agent_pairs(metadata.get(AGENTS_KEY, "")).get(
-        flow_agent.replace("_", "-"), default)
-    steps_locked = skill_locked or (held and agent != default and _managed_steps(name=agent, layers=reader.layers))
+    matches = reader.lookup(kind)
+    held = key is not None and not any(match.layer == "managed" for match in matches[:1])
+    given = (default, _picked(reader=reader.without_mine(kind), kind=kind, flow_agent=flow_agent)) if held else ()
+    fixed = next((name for name in given if _managed_steps(name=name, layers=reader.layers)), None)
+    agent = fixed or _picked(reader=reader, kind=kind, flow_agent=flow_agent)
+    steps_locked = held and _managed_steps(name=agent, layers=reader.layers)
     own_text = _own_text(reader=reader, name=agent)
+    declared = reader.metadata(agent).get(STEPS_KEY, "")
+    replaces = () if key is None else (Declared(skill=agent, declaration=declared), *(
+        Declared(skill=kind, declaration=layer.metadata[key])
+        for layer in (inherited_layers(winner=matches[0], below=matches[1:]) if matches else ())
+        if key in layer.metadata
+    ))
     if key is not None and key in metadata and not steps_locked:
-        return StageSkills(agent=agent, steps_skill=kind, declaration=metadata[key], skill_locked=skill_locked,
-                           steps_locked=False, steps_from_kind=True, own_text=own_text)
-    return StageSkills(agent=agent, steps_skill=agent, declaration=reader.metadata(agent).get(STEPS_KEY, ""),
-                       skill_locked=skill_locked, steps_locked=steps_locked, own_text=own_text)
+        return StageSkills(agent=agent, steps_skill=kind, declaration=metadata[key], skill_locked=fixed is not None,
+                           steps_locked=False, steps_from_kind=True, own_text=own_text, replaces=replaces)
+    return StageSkills(agent=agent, steps_skill=agent, declaration=declared, skill_locked=fixed is not None,
+                       steps_locked=steps_locked, own_text=own_text, replaces=replaces)
+
+
+def declared_stops(declaration: str) -> list[StageStep]:
+    """The stops of a skill's own in ``declaration``. Raises ``StepsError``."""
+    return [step for step in parse_declaration(declaration)
+            if step.label is not None and step.kind == "stop" and built_in_step(step.id) is None]
+
+
+def covers_stop(*, stop: StageStep, steps: Sequence[StageStep]) -> bool:
+    """Whether ``steps`` has the stop: a step of its id, also one its author turned into a work step, or another stop
+    of its label, as a person gets who adds it back by its name."""
+    label = (stop.label or "").casefold()
+    return any(step.id == stop.id or step.kind == "stop" and (step.label or "").casefold() == label for step in steps)
+
+
+def _replaced_stops(*, stage: StageSkills) -> list[FactorySkillWarning]:
+    """The stops that go missing because the kind's key replaces the declaration that has them. A stop the key names,
+    ``(removed)`` included, is left out on purpose. A declaration that can't be read could hold a stop as well."""
+    if not stage.steps_from_kind:
+        return []
+    try:
+        named = parse_declaration(stage.declaration)
+    except StepsError:
+        return []  # ``skill_step_invalid`` holds the start for the key itself.
+    warnings: dict[tuple[str, str | None], FactorySkillWarning] = {}
+    for skill, declaration in stage.replaces:
+        try:
+            missing = [stop for stop in declared_stops(declaration) if not covers_stop(stop=stop, steps=named)]
+        except StepsError as error:
+            warnings[skill, None] = FactorySkillWarning(code="skill_step_invalid", name=skill, reason=error.code)
+            continue
+        for stop in missing:
+            warnings[skill, stop.label] = FactorySkillWarning(code="skill_stop_replaced", name=skill, parent=stop.label)
+    return list(warnings.values())
 
 
 def _unused_steps(*, reader: SkillReader, roots: Sequence[str], work_kind: WorkKind | None, flow_agent: FlowAgent,
@@ -336,7 +405,7 @@ def resolve_factory_graph(
     roots: list[str] = []
     stage = stage_skills(reader=reader, work_kind=work_kind, flow_agent=flow_agent)
     agent = stage.agent
-    if work_kind is not None and flow_agent != "coordinator":
+    if work_kind is not None and flow_agent not in ("coordinator", "sub_session"):
         kind = KIND_SKILLS[work_kind]
         read(kind)
         roots.append(kind)
@@ -386,6 +455,7 @@ def resolve_factory_graph(
     try:
         stage_steps, reserved = resolve_steps(
             declaration=stage.declaration, flow_agent=flow_agent, work_kind=work_kind, edits=stage.edits_steps,
+            from_kind=stage.steps_from_kind,
         )
     except StepsError as error:
         stage_steps = None
@@ -396,10 +466,11 @@ def resolve_factory_graph(
                                 name=stage.steps_skill, parent=step.id)
             for step in reserved
         )
+    warnings.extend(_replaced_stops(stage=stage))
     warnings.extend(_unused_steps(reader=reader, roots=roots, work_kind=work_kind, flow_agent=flow_agent, stage=stage))
-    # A declaration that can't be used leaves only Factory's own steps, and a reserved id leaves its entry out. Either
-    # can drop a stop where the skill's author asked for a person, so the start waits until a person confirms the
-    # warning, in Auto too.
+    # A declaration that can't be used leaves only Factory's own steps, a reserved id leaves its entry out, and a kind's
+    # key leaves out what it doesn't repeat. Each can drop a stop where the skill's author asked for a person, so the
+    # start waits until a person confirms the warning, in Auto too.
     actionable = sorted((warning.code, warning.name, warning.parent or "", warning.reason or "") for warning in warnings
                         if warning.code not in _INFORMATIONAL_WARNINGS)
     warning_revision = hashlib.sha256(json.dumps(actionable).encode()).hexdigest() if actionable else None

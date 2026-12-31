@@ -17,7 +17,8 @@ FACTORY_KIND_STAGES_PATH = "/api/v1/factory/kind-stages"
 #: skill that isn't ``ready`` waits for the person or is refused.
 StageSkillState = Literal["ready", "disabled", "missing", "unavailable"]
 #: ``managed``: the organization's managed skill of the name wins over every other. ``own_skill``: Skills holds a skill
-#: of the person's under the name that doesn't replace the built-in. ``unavailable``: a layer's skill can't be read.
+#: of the person's under the name that doesn't replace the built-in, or a link in its place, which no start follows.
+#: ``unavailable``: a layer's skill can't be read.
 KindLock = Literal["managed", "own_skill", "unavailable"]
 #: ``factory``: only Factory sets the stage's steps. ``managed``: the organization's skill for the stage declares them.
 StageLock = Literal["factory", "managed"]
@@ -82,6 +83,8 @@ class KindStages(_Answer):
     skill: StageSkill
     #: None when the person has none.
     version: KindVersion | None
+    #: Whether Reset deletes the person's version, one that can't be read included.
+    reset_deletes: bool
     lock: KindLock | None
     stages: list[KindStage]
 
@@ -116,15 +119,17 @@ class StageStepWrite(BaseModel):
 
 class KindStageWrite(BaseModel):
     """One change to one stage: the skill it runs, or its steps. A null value takes what applies without the
-    person's version."""
+    person's version. Steps come with ``shown``, the stage's steps as the page had them, since they replace every step
+    there: a save from an older view would take out what another one added."""
 
     model_config = ConfigDict(extra="forbid")
 
     skill: str | None = Field(default=None, pattern=PLUGIN_SKILL_NAME_PATTERN)
     steps: list[StageStepWrite] | None = Field(default=None, max_length=48)
+    shown: list[StageStep] | None = Field(default=None, max_length=48)
 
     @model_validator(mode="after")
     def _one_change(self) -> Self:
-        if len(self.model_fields_set) != 1:
-            raise ValueError("send the stage's skill or its steps")
+        if self.model_fields_set not in ({"skill"}, {"steps", "shown"}) or "steps" in self.model_fields_set and self.shown is None:
+            raise ValueError("send the stage's skill, or its steps with the ones shown")
         return self

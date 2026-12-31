@@ -1498,6 +1498,9 @@ class ResponsesHandler:
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
                     is_computer=request.computer,
+                    scheduled_prompt=(
+                        request.input if self.schedule_id is not None and isinstance(request.input, str) else None
+                    ),
                 )
                 self.turn_zdr = await self._zdr_state_quietly(turn_llm)
             except BaseException:
@@ -1601,6 +1604,7 @@ class ResponsesHandler:
                         completed = await direct_answer.complete_answer(
                             self._grounded_binding(answer_binding) if grounded is not None else answer_binding,
                             history=answer_history, needs_search=route.needs_search, sources=grounded,
+                            unattended=self.schedule_id is not None,
                         )
                     finally:
                         reset_trace_context(token)
@@ -2199,6 +2203,7 @@ class ResponsesHandler:
         has_doc: bool = False,
         doc_open: bool = False,
         is_computer: bool = False,
+        scheduled_prompt: str | None = None,
     ) -> tuple[RouteDecision, dict | None]:
         """Run Cowork's narrow pre-Anton gate with only safe text context.
 
@@ -2261,8 +2266,11 @@ class ResponsesHandler:
             history = _routing_history(gate_rows, harness_input)
             # Kept for a direct answer, which reads the same scrubbed rows.
             self.routing_history = history
-            # What the turn's web search would look up: the prompt itself.
-            self._search_text = str(history[-1]["content"])
+            # What the turn's web search would look up: the prompt itself,
+            # without the clock note a scheduled run's history puts before it.
+            self._search_text = (
+                str(history[-1]["content"]) if scheduled_prompt is None else scrub_credentials(scheduled_prompt)
+            )
             # The gate's LLM call is the only one a direct turn makes, and it
             # is made outside any ChatSession — so without a trace context it
             # reaches MindsHub anonymous, and a direct turn leaves no trace to
@@ -2362,6 +2370,8 @@ class ResponsesHandler:
                             jev=None if doc_open else jev,
                             jev_may_fall_back=jev_may_fall_back,
                             ui_locale=self.ui_locale,
+                            scheduled_prompt=scheduled_prompt,
+                            unattended=self.schedule_id is not None,
                         )
                     if self._files_fallback and decision.reason == "jev_direct" and decision.needs_search:
                         # The note couldn't be read whole: the rule it replaced.
@@ -3286,9 +3296,11 @@ class ResponsesHandler:
         it. Nothing is shown until the answer starts with text
         (`direct_answer.start_answer`): a delegation, a timeout or a failure
         before then runs `delegate`, whose producer reuses that question
-        (`TurnLifecycle.question_id`). Once text has started the text streams,
-        and the answer is saved with the pending flag cleared in one commit
-        (`_save_answer`), before the completed frame reports it. A Stop saves
+        (`TurnLifecycle.question_id`). A scheduled run's answer is read whole
+        first (`direct_answer.complete_answer`), so a Stop meanwhile saves none.
+        Once text has started the text streams, and the answer is saved with the
+        pending flag cleared in one commit (`_save_answer`), before the
+        completed frame reports it. A Stop saves
         the answer as it stands; a failure saves it and reports the error.
         A Stop before the answer starts leaves the question with no answer,
         as an agent turn stopped before its first output does.
@@ -3436,11 +3448,18 @@ class ResponsesHandler:
                     tags=("cowork-direct",),
                     metadata={**trace_metadata, "correlation_id": corr},
                 ))
+                answer_with = self._grounded_binding(binding) if sources is not None else binding
                 try:
+                    if self.schedule_id is not None:
+                        # Nobody watches it stream, and a question at its end must still reach the agent.
+                        whole = await direct_answer.complete_answer(
+                            answer_with, history=history, needs_search=route.needs_search,
+                            ui_locale=self.ui_locale, sources=sources, unattended=True,
+                        )
+                        return None if whole is None else whole.as_opening()
                     return await direct_answer.start_answer(
-                        self._grounded_binding(binding) if sources is not None else binding,
-                        history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
-                        sources=sources,
+                        answer_with, history=history, needs_search=route.needs_search,
+                        ui_locale=self.ui_locale, sources=sources,
                     )
                 finally:
                     reset_trace_context(token)

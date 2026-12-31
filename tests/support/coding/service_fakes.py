@@ -118,7 +118,7 @@ def wait_for_steerable_turn(service: CodingService, session_id: str) -> None:
     its id. A steer sent in that gap is held for the turn instead of reaching
     the engine, so a test that needs the engine's answer waits here first.
     """
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + HANG_SECONDS
     while time.monotonic() < deadline:
         running = service._running.get(session_id)
         if running is not None and running.engine is not None and running.turn_id:
@@ -128,7 +128,7 @@ def wait_for_steerable_turn(service: CodingService, session_id: str) -> None:
 
 
 def wait_for_steers(engine: FakeEngine) -> None:
-    deadline = time.monotonic() + 1
+    deadline = time.monotonic() + HANG_SECONDS
     while time.monotonic() < deadline and not engine.steers:
         time.sleep(0.01)
 

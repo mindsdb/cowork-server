@@ -141,12 +141,25 @@ def test_each_engine_agent_starts_in_the_mode_its_work_needs():
     assert {agent: engine_launch.codex_task_mode(agent) for agent in get_args(FlowAgent)} == {
         "start_work": "build", "answer": "build", "pr_review": "build", "coordinator": "build",
         "build": "plan", "review": "plan", "debug": "plan",
+        # A sub-session follows no plan of its own.
+        "sub_session": "build",
     }
     for agent in NO_CODE_AGENTS:
         for mode in PermissionMode:
             for ask_first in (False, True):
                 pick = GoPick(flow_agent=agent, harness="codex_engine", mode="manual", engine_permission_mode=mode, ask_first=ask_first)
                 assert engine_task_mode(pick=pick, project_mode=mode) == PermissionMode.read_only
+
+
+@pytest.mark.parametrize("mode", list(PermissionMode))
+@pytest.mark.parametrize("ask_first", [False, True])
+def test_an_engine_sub_session_reads_only_unless_its_parent_may_write(mode, ask_first):
+    pick = GoPick(flow_agent="sub_session", harness="codex_engine", mode="manual", engine_permission_mode=mode,
+                  ask_first=ask_first)
+    assert engine_task_mode(pick=pick, project_mode=mode, may_write=False) == PermissionMode.read_only
+    writer = pick.model_copy(update={"flow_agent": "build"})
+    assert (engine_task_mode(pick=pick, project_mode=mode, may_write=True)
+            == engine_task_mode(pick=writer, project_mode=mode))
 
 
 async def _prepare(*, client, receipt, session_id, flow_agent="start_work"):

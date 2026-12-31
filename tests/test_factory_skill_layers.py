@@ -28,6 +28,7 @@ from cowork.coding.skill_layers import (
     SkillFrontmatterError,
     SkillLayers,
     SkillUnavailable,
+    THIN_HEADER,
     TeamLayerSource,
     adapt_skill_markdown,
     bundle_plugin_skills,
@@ -1950,9 +1951,6 @@ def test_steps_on_a_role_that_takes_no_declaration_are_named_as_unused(own, kind
         assert [(w.code, w.name) for w in graph.preview.warnings] == [(code, skill) for code in expected]
 
 
-KEYS_ONLY = "Follow `replaced/built-in.md`, with these changes."
-
-
 def test_a_version_that_changes_only_keys_runs_the_text_of_the_layer_below(resolver, own, managed, team_cache):
     """A person's version of a kind holds the one key they changed, so the team's text and files still reach the
     agent, and a later change to that text does too."""
@@ -1960,18 +1958,29 @@ def test_a_version_that_changes_only_keys_runs_the_text_of_the_layer_below(resol
     write(folder, text=skill_md(name=NAME, body="The team's way."))
     (folder / "notes.md").write_text("Team notes.\n", encoding="utf-8", newline="\n")
     write(own.root / NAME, text=skill_md(
-        name=NAME, body=KEYS_ONLY, metadata={**THIN_OF_BUILT_IN, "cowork.steps.review": "checks: Checks (stop)"}))
+        name=NAME, body=THIN_HEADER, metadata={**THIN_OF_BUILT_IN, "cowork.steps.review": "checks: Checks (stop)"}))
     layers = layers_of(managed=managed, own=own, team=team_of(team_cache, TEAM_PATH))
 
     _, bundle, snapshot = resolve(resolver, layers=layers)
     text = (snapshot / NAME / "SKILL.md").read_text(encoding="utf-8")
-    assert "The team's way." in text and KEYS_ONLY not in text and "cowork.steps.review" in text
+    assert "The team's way." in text and THIN_HEADER not in text and "cowork.steps.review" in text
     assert (snapshot / NAME / "notes.md").read_text(encoding="utf-8") == "Team notes.\n"
     assert (bundle.skills[0].layer, bundle.skills[0].replaced) == ("yours", ["team", "built_in"])
     # One line of its own makes it an ordinary thin version, whose text the agent reads.
-    write(own.root / NAME, text=skill_md(name=NAME, body=f"{KEYS_ONLY}\n- Read the logs.", metadata=THIN_OF_BUILT_IN))
+    write(own.root / NAME, text=skill_md(name=NAME, body=f"{THIN_HEADER}\n- Read the logs.", metadata=THIN_OF_BUILT_IN))
     _, _, mine = resolve(resolver, layers=layers, session_id="second")
     assert "- Read the logs." in (mine / NAME / "SKILL.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("body", [
+    "Always reproduce the bug first.", f"{THIN_HEADER} Always reproduce the bug first.",
+    "Follow `replaced/built-in.md`, with these changes.",
+])
+def test_a_thin_version_of_one_line_keeps_that_line(resolver, own, managed, body):
+    """Only the first line Cowork writes says nothing. Any other single line is the person's."""
+    write(own.root / NAME, text=skill_md(name=NAME, body=body, metadata=THIN_OF_BUILT_IN))
+    _, _, snapshot = resolve(resolver, layers=layers_of(managed=managed, own=own))
+    assert body in (snapshot / NAME / "SKILL.md").read_text(encoding="utf-8")
 
 
 def test_a_kind_that_names_one_role_keeps_the_roles_the_layer_below_names(own, team_cache):

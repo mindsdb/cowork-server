@@ -36,7 +36,7 @@ from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.stage_steps import BUILD_STEPS, StageStep
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent, WorkItem
+from cowork.factory.work_item_contracts import DETACHED_AGENTS, FlowAgent, WorkItem
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -104,23 +104,32 @@ def _plan_item(*, db: Session, plan: AskRow) -> WorkItem | None:
         return None
 
 
+class _WriterStage(NamedTuple):
+    """The steps of the writer that opened a plan, and the first stop before its build step that no person answered."""
+
+    steps: list[StageStep]
+    owed: StageStep | None
+
+
+def _writer_stage(*, db: Session, plan: AskRow, flow_agent: FlowAgent) -> _WriterStage:
+    item = _plan_item(db=db, plan=plan)
+    if item is None:
+        return _WriterStage(steps=[], owed=None)
+    steps = skill_stops.stage_steps(db=db, item=item, session_id=plan.session_id)
+    return _WriterStage(steps=steps, owed=skill_stops.owed(
+        db=db, item=item, session_id=plan.session_id, before=BUILD_STEPS[flow_agent], steps=steps))
+
+
 def owed_before_build(*, db: Session, plan: AskRow, flow_agent: FlowAgent) -> StageStep | None:
     """The first stop that the skill of ``plan``'s writer puts before its build step, and that no person has answered
     yet, or None. A plan on no work item owes none."""
-    item = _plan_item(db=db, plan=plan)
-    if item is None:
-        return None
-    return skill_stops.owed(
-        db=db, item=item, session_id=plan.session_id, before=BUILD_STEPS[flow_agent],
-        steps=skill_stops.stage_steps(db=db, item=item, session_id=plan.session_id),
-    )
+    return _writer_stage(db=db, plan=plan, flow_agent=flow_agent).owed
 
 
 def plan_go_line(*, db: Session, plan: AskRow, flow_agent: FlowAgent) -> str:
     """``build_line`` for the go on ``plan``, with the steps its writer's launch pinned."""
-    item = _plan_item(db=db, plan=plan)
-    steps = skill_stops.stage_steps(db=db, item=item, session_id=plan.session_id) if item is not None else []
-    return build_line(flow_agent, owed=owed_before_build(db=db, plan=plan, flow_agent=flow_agent), steps=steps)
+    stage = _writer_stage(db=db, plan=plan, flow_agent=flow_agent)
+    return build_line(flow_agent, owed=stage.owed, steps=stage.steps)
 
 
 def _flow_agent(launch: FactoryEventRow) -> FlowAgent | None:
@@ -231,7 +240,8 @@ def build_turn_allowed(*, db_uri: str | None, session_id: str) -> bool:
         flow_agent = _flow_agent(launch)
         if flow_agent is None:
             return False
-        if flow_agent in NO_CODE_AGENTS:
+        # A sub-session that may write works under its parent's approved plan, so it has none of its own.
+        if flow_agent in DETACHED_AGENTS:
             return True
         newest = _newest_plan_ask(db=db, session_id=session_id)
         return newest is not None and not _holds_the_build(newest)

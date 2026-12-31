@@ -1754,6 +1754,9 @@ def create_app() -> FastAPI:
         app.include_router(router, prefix=V1_PREFIX + prefix, tags=tags, dependencies=V1_DEPENDENCIES)
     # Beside the v1 routers: their bind_project_viewer takes a Request, which a WebSocket route cannot give.
     app.include_router(realtime_ws_router)
+    from cowork.api.v1.endpoints.voice import relay_ws_router
+
+    app.include_router(relay_ws_router)
     from cowork.docs import live as live_docs
 
     live_docs.install()

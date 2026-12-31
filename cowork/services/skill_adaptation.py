@@ -59,8 +59,9 @@ from cowork.coding.skill_layers import (
     ADAPTED_FORM,
     ADAPTED_FROM,
     CASCADED_KEYS,
-    REPLACED_TEAM,
     SOURCE_PREFIX,
+    TEAM_THIN_HEADER,
+    THIN_HEADER,
     FolderFile,
     SkillFolderTooLarge,
     _clone_head,
@@ -128,19 +129,6 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 #: SKILL.md: on or off, the projects it's linked into, and the write stamps. A
 #: built-in that differs from the package only in these is still the built-in.
 _SETTINGS_KEYS = frozenset({META_ENABLED, META_PROJECTS, META_UPDATED_AT, META_CREATED_AT, META_CREATED_BY})
-
-#: The first line of a thin version's body. It names the shipped text as
-#: ``replaced/built-in.md``, which Factory's skill-layer loader is to put beside
-#: the person's version when it loads that version in place of the built-in.
-#: The loader is a separate change that is not in this code, so nothing here
-#: loads the person's version. mindsdb/cowork mirrors the line as
-#: ADAPT_THIN_HEADER in src/renderer/cowork/lib/skillAdaptContract.ts, and its
-#: test src/shared/factory-contract.test.ts checks that the two match.
-THIN_HEADER = "Follow `replaced/built-in.md`, with these changes:"
-#: The first line of a thin version of a team's skill. It names the team's SKILL.md as ``replaced/team.md``
-#: (skill_layers.REPLACED_TEAM), which Factory's bundle puts beside the person's version when that version wins over
-#: the team's skill in a Project that switches the team's skill on (SkillRuntimeResolver._bundle_winner).
-TEAM_THIN_HEADER = f"Follow `{REPLACED_TEAM}`, with these changes:"
 
 ADAPT_UNAVAILABLE = "Adapting a built-in skill isn't available here."
 NOT_ADAPTED = "This skill doesn't replace a built-in."
@@ -550,7 +538,7 @@ def thin_body_refusal(body: str, *, team: bool = False, changes_keys: bool = Fal
     return None
 
 
-def _left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
+def left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
     """Whether the store's folder for ``slug`` holds only what SkillService._write leaves
     when a create stops before its rename: no SKILL.md, and at most that write's temp file.
     A link, and a folder holding anything else, are someone's and read as False."""
@@ -602,7 +590,7 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
           factory_fields: FactorySkillFields | None = None) -> Skill:
     """Write the person's version of the Factory built-in ``slug``: the package's
     frontmatter with ``body`` and the new version's metadata (_adapted_metadata), into the
-    store's folder for the name, creating it when absent. A folder a crashed create left (_left_by_a_crashed_create)
+    store's folder for the name, creating it when absent. A folder a crashed create left (left_by_a_crashed_create)
     goes first, as the store discards one (SkillService.discard_incomplete_skill), so it
     adapts as if absent. The person's own on or off and project links carry over. Refused
     when that folder already holds a skill that isn't the built-in as shipped
@@ -615,7 +603,7 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
         if refusal is not None:
             raise ThinHeaderMissing(refusal)
     exists = os.path.lexists(service._skill_entry(slug))
-    if exists and _left_by_a_crashed_create(folders, slug):
+    if exists and left_by_a_crashed_create(folders, slug):
         service.discard_incomplete_skill(slug)
         exists = False
     settings: dict[str, str] = {}
@@ -834,7 +822,7 @@ def adapt_team_skill(
         if refusal is not None:
             raise ThinHeaderMissing(refusal)
     exists = os.path.lexists(service._skill_entry(slug))
-    if exists and _left_by_a_crashed_create(folders, slug):
+    if exists and left_by_a_crashed_create(folders, slug):
         service.discard_incomplete_skill(slug)
         exists = False
     settings: dict[str, str] = {}

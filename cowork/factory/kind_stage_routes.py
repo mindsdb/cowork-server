@@ -13,16 +13,20 @@ from cowork.api.v1.endpoints.skills import adaptation_refusals
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.coding.skill_layers import SkillUnavailable
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import LOCAL_SCOPE
 from cowork.factory.kind_of_work import SHIPPED_PICKS, save_kind_of_work
 from cowork.factory.kind_of_work_routes import WindowOwner
 from cowork.factory.kind_stage_contract import FACTORY_KIND_STAGES_PATH, FactoryKindStages, KindStageWrite
-from cowork.factory.kind_stages import KindStageRefused, read_kind_stages, reset_kind_skill, save_kind_stage
+from cowork.factory.kind_stages import (
+    KindStageRefused, project_layers, read_kind_stages, reset_kind_skill, save_kind_stage,
+)
 from cowork.factory.launch_routes import factory_route
 from cowork.factory.launches import TeamSourcesUnreadable, skill_refusal_headers
 from cowork.factory.stage_steps import StepsError
 from cowork.factory.work_item_contracts import FlowAgent, WorkKind
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.services.projects import ProjectNotFoundError
+from cowork.services.skills import one_local_save
 
 router = APIRouter(dependencies=[Depends(require_single_user)])
 _STAGES = factory_route(FACTORY_KIND_STAGES_PATH)
@@ -73,7 +77,11 @@ def reset_kind_stages(work_kind: WorkKind, owner: WindowOwner, project_id: UUID 
     """Bring back Factory's kind: the picks of the row in ``project_id``, or of the person's own row, and the
     person's version of the kind's skill, which every Project shares."""
     with _refusals():
-        with write_transaction(db_uri=get_app_settings().database.uri) as session:
+        with read_transaction(db_uri=get_app_settings().database.uri) as session:
+            # The answer reads the Project's layers, so one whose sources can't be read refuses before the reset.
+            project_layers(session=session, project_id=project_id)
+        # The save's turn comes before the write lock, so a reset that waits for another save holds up no agent.
+        with one_local_save(LOCAL_SCOPE), write_transaction(db_uri=get_app_settings().database.uri) as session:
             save_kind_of_work(session=session, owner=owner, project_id=project_id, work_kind=work_kind,
                               pick=SHIPPED_PICKS[work_kind])
             # Inside the transaction, so a version that can't be removed leaves the picks as they were.

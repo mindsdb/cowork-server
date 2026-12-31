@@ -44,7 +44,7 @@ from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.work_item_contracts import (
-    CLOSED_WORK_ITEM_STATES, NO_CODE_AGENTS, PR_FIX, WRITERS, WorkItem, WorkItemRepository,
+    CLOSED_WORK_ITEM_STATES, PR_FIX, WRITERS, WorkItem, WorkItemRepository,
 )
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_item_repositories import (
@@ -242,7 +242,7 @@ def _add(*, session_id: str, scope: SessionScope, target: _Target, ask_id: str) 
 
     publish_auto_log(db_uri=db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
     repository = next(repo for repo in item.repositories if repo.resource_id == target.repository.resource_id)
-    writer = scope.flow_agent not in NO_CODE_AGENTS
+    writer = scope.flow_agent in WRITERS
     if item.branch is not None and repository.branch_created_at is None and item.work_kind != PR_FIX and (
         writer or any(repo.branch_created_at for repo in item.repositories)
     ):
