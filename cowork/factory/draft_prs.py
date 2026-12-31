@@ -1,11 +1,11 @@
 """``pr_create_draft``: push a work item's branch and open its draft PR, only on the user's Allow once in Cowork's window.
 
 One call shows one ask, or two in a Claude Code tab when the call adds Depends-On lines that the hook's ask came
-without. In a Claude Code tab, the tab's ask rule raises the draft PR ask first, through the PermissionRequest hook
-(``cowork.factory.claude_permission_asks``), and the call reuses it: it acts on a window answer that ask already
-holds, or takes the ask over and waits for one. Every other caller, such as a Build on
-Codex · MindsHub, whose engine approves Cowork's tools with no prompt, gets the call's own ask. An answer at a
-tab's own prompt only lets the call reach the tool, so it never pushes.
+without, or when the branch's open PR changed since the hook read it. In a Claude Code tab, the tab's ask rule
+raises the draft PR ask first, through the PermissionRequest hook (``cowork.factory.claude_permission_asks``), and
+the call reuses it: it acts on a window answer that ask already holds, or takes the ask over and waits for one.
+Every other caller, such as a Build on Codex · MindsHub, whose engine approves Cowork's tools with no prompt, gets
+the call's own ask. An answer at a tab's own prompt only lets the call reach the tool, so it never pushes.
 """
 
 from __future__ import annotations
@@ -181,12 +181,12 @@ class DraftPrInput(BaseModel):
             raise ValueError("the title is blank")
         return title
 
-    def draft(self, *, agent: FlowAgent, published_body_tail: str = "") -> DraftPr:
+    def draft(self, *, agent: FlowAgent, published_body_tail: str = "", open_pr: int | None = None) -> DraftPr:
         """The draft PR this call asks for. A ``DraftPr`` takes only ``DRAFT_PR_AGENTS``, so another agent raises
         ``ValidationError``."""
         return DraftPr(repo=self.repo, head=self.head, base=self.base, title=self.title, body=self.body,
                        merge_after=self.merge_after, agent=agent, test_result=self.test_result,
-                       published_body_tail=published_body_tail)
+                       published_body_tail=published_body_tail, open_pr=open_pr)
 
 
 #: A field name an agent may give in place of one of ``DraftPrInput``'s, and the field it means.
@@ -248,24 +248,29 @@ class PrRef(NamedTuple):
     number: int
 
 
-def hook_draft_pr(*, fields: dict[str, JsonValue], agent: FlowAgent) -> DraftPr | None:
+def hook_draft_pr(*, fields: dict[str, JsonValue], agent: FlowAgent, open_pr: int | None) -> DraftPr | None:
     """The draft PR a Claude Code tab's call asks for, read from its PermissionRequest's tool input as the tool reads
-    its arguments; None when the tool would refuse the input as it stands."""
+    its arguments; None when the tool would refuse the input as it stands. ``open_pr`` is the branch's open PR, as
+    ``check_draft_hook`` read it."""
     try:
-        return DraftPrInput.model_validate(fields).draft(agent=agent)
+        return DraftPrInput.model_validate(fields).draft(agent=agent, open_pr=open_pr)
     except ValidationError:
         return None
 
 
 def ask_summary(*, draft: DraftPr) -> str:
-    return f"Push {draft.head} and open a draft PR on {draft.repo} into {draft.base}?"
+    """The ask's question in English, which cowork's English ``asks.draftPr`` questions repeat word for word."""
+    if draft.open_pr is not None:
+        return f"Push to {draft.repo}#{draft.open_pr}?"
+    return f"Open a draft PR on {draft.repo}?"
 
 
 class DraftPrHookCheck(NamedTuple):
-    """The hook's decision, or the exact revision a window answer could cover."""
+    """The hook's decision, or the exact revision a window answer could cover and the open PR it would push to."""
 
     refused: HookAnswer | None = None
     revision: str | None = None
+    open_pr: int | None = None
 
 
 def check_draft_hook(*, session_id: str, scope: SessionScope, fields: dict[str, JsonValue]) -> DraftPrHookCheck:
@@ -288,13 +293,14 @@ def check_draft_hook(*, session_id: str, scope: SessionScope, fields: dict[str, 
         )
         place = _place(session_id=session_id, scope=scope, item=item, args=args)
         revision = _tip(folder=place.folder, head=args.head)
-        if len(item.repositories) > 1:
-            with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
-                provider = FactoryPRProvider(project=place.project, integrations=integrations)
+        with closing(DeveloperIntegrationService(LOCAL_SCOPE)) as integrations:
+            provider = FactoryPRProvider(project=place.project, integrations=integrations)
+            if len(item.repositories) > 1:
                 publication = _publication(item=item, place=place, args=args, provider=provider,
                                            own=provider.visibility(repo=place.binding))
                 publication.check_history(place=place, revision=revision, integrations=integrations)
-        return DraftPrHookCheck(revision=revision)
+            open_pr = _open_pr(provider=provider, item=item, place=place, head=args.head)
+        return DraftPrHookCheck(revision=revision, open_pr=open_pr)
     except DraftPrRefusal as refusal:
         return deny(str(refusal))
     except Exception:
@@ -451,8 +457,9 @@ def _published_body_tail(*, body: str, depends_on: list[str]) -> str:
 
 
 def _requested(*, draft: DraftPr) -> DraftPr:
-    """What the agent asked for: the draft without the tail Cowork adds, which a tab's hook can't know."""
-    return draft.model_copy(update={"published_body_tail": ""})
+    """What the agent asked for: the draft without what Cowork adds, the tail that a tab's hook can't know and the
+    branch's open PR, which can change between the hook and the call."""
+    return draft.model_copy(update={"published_body_tail": "", "open_pr": None})
 
 
 def _own_git(*, scope: SessionScope, item: WorkItem, args: DraftPrInput, origin: str, asks_hold: bool,
@@ -717,8 +724,11 @@ def _check(*, session_id: str, scope: SessionScope, item: WorkItem, args: DraftP
                 own=_own_git(scope=scope, item=item, args=args, origin=binding.origin, asks_hold=place.asks_hold),
             )
         publication = _publication(item=item, place=place, args=args, provider=provider, own=access.visibility)
+        # A connection that can't push gets its refusal below, so nothing asks which PR a push would update.
+        open_pr = (None if access.push is False else
+                   _open_pr(provider=provider, item=item, place=place, head=args.head))
     tail = _published_body_tail(body=args.body, depends_on=publication.depends_on)
-    draft = args.draft(agent=scope.flow_agent, published_body_tail=tail)
+    draft = args.draft(agent=scope.flow_agent, published_body_tail=tail, open_pr=open_pr)
     if access.push is False:
         # GitHub's read says the connection's account can't push, so no ask opens on the Codex harnesses. A Claude
         # Code tab's hook opened its card before the call, and ``create`` records this refusal on the allowed card. An
@@ -875,15 +885,18 @@ class DraftPrCalls:
                                           reason=_SUPERSEDED)
                     closed.append(older.ask_id)
                 decided: DraftPrDecision | None = None
-                changed = row is not None and (draft.published_body_tail != "" or
-                                               row.hook_match.get("draft_revision") != revision)
+                stored = draft_pr_of(row=row) if row is not None else None
+                changed = row is not None and (
+                    draft.published_body_tail != "" or row.hook_match.get("draft_revision") != revision
+                    or stored is None or stored.open_pr != draft.open_pr
+                )
                 if row is not None and row.sent_at is not None:
                     # The window answered the hook's ask, whose hook may or may not have carried it.
                     decided = _decision(value=row.decision)
                     finish_in_transaction(session=db, row=row, state="answered", source="window", at=row.sent_at)
                     closed.append(row.ask_id)
                     if decided == "allow_once" and changed:
-                        # The allow covers only the checked tip and the links the card showed.
+                        # The allow covers only the checked tip, and the links and the open PR the card showed.
                         row, decided = None, None
                 elif row is not None and changed:
                     # A late click on the old card must not answer the changed call.
@@ -1049,18 +1062,30 @@ def _branch_prs(*, item: WorkItem, repo: str) -> tuple[int, ...]:
     return tuple(sorted(found))
 
 
-def _branch_pr(*, provider: FactoryPRProvider, target: _Target) -> PRSnapshot | None:
+def _branch_pr(*, provider: FactoryPRProvider, item: WorkItem, place: _Place, head: str) -> PRSnapshot | None:
     """The oldest open or draft PR on the branch that the call returns: one of the work item's own PRs whatever its
     age, or another opened since the branch was made. A closed PR stays closed, and an open one from before the
     branch belongs to an earlier branch of the same name."""
-    own = _own_prs(item=target.item, repo=target.place.repository.repo)
-    created_after = target.place.repository.branch_created_at
+    own = _own_prs(item=item, repo=place.repository.repo)
+    created_after = place.repository.branch_created_at
     found = sorted(
-        (pr for pr in provider.list_branch(repo=target.place.binding, branch=target.draft.head, state="open")
+        (pr for pr in provider.list_branch(repo=place.binding, branch=head, state="open")
          if pr.number in own or created_after is None or pr.opened_at >= created_after),
         key=lambda pr: (pr.opened_at, pr.number),
     )
     return found[0] if found else None
+
+
+def _open_pr(*, provider: FactoryPRProvider, item: WorkItem, place: _Place, head: str) -> int | None:
+    """The number of the PR an allowed push would update, for the ask to name. None when the branch has no open PR or
+    GitHub's answer can't be read: the ask then shows the title and the body, which is everything the allow could
+    publish, and the push reads the branch's PRs again."""
+    try:
+        pr = _branch_pr(provider=provider, item=item, place=place, head=head)
+    except FactoryConnectorRefusal as refusal:
+        logger.warning("Couldn't read the branch's open PR before a draft PR ask: %s", refusal)
+        return None
+    return pr.number if pr is not None else None
 
 
 def _recheck(*, session_id: str, scope: SessionScope, target: _Target) -> _Target:
@@ -1153,8 +1178,16 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
         # Whether GitHub was opening the PR when it failed, as opposed to listing the branch's PRs.
         opening = False
         try:
-            pr = _branch_pr(provider=provider, target=target)
+            pr = _branch_pr(provider=provider, item=target.item, place=place, head=draft.head)
             existing = pr is not None
+            if pr is None and draft.open_pr is not None:
+                # The card named the open PR and showed no title or body, so its allow can't publish them.
+                raise DraftPrRefusal(
+                    f"pr_closed: the push of {draft.head} landed, but {draft.repo}#{draft.open_pr} closed while the ask"
+                    " was open, so no PR is open. Call the tool again to ask for a new draft PR",
+                    shown=(f"The push landed, but {draft.repo}#{draft.open_pr} closed while the ask was open, so no PR"
+                           " is open."),
+                )
             if pr is None:
                 opening = True
                 try:
@@ -1166,7 +1199,7 @@ def _push_and_open(*, session_id: str, scope: SessionScope, target: _Target) -> 
                     # GitHub refuses a second open PR on the same head and base, so a call that lost the race to
                     # open the branch's PR returns the one the other call opened.
                     opening = False
-                    pr = _branch_pr(provider=provider, target=target)
+                    pr = _branch_pr(provider=provider, item=target.item, place=place, head=draft.head)
                     if pr is None:
                         detail = _detail(refused)
                         raise DraftPrRefusal(f"pr_refused: {detail}", shown=(
