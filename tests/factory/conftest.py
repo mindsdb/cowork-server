@@ -533,10 +533,13 @@ def library_api(factory_home, monkeypatch):
 
 def _git(repository: Path, *args: str) -> str:
     """Run git in ``repository`` with no global or system config. Drop inherited Git variables so a hook
-    can't direct the fixture's writes to the developer's repository or index."""
+    can't direct the fixture's writes to the developer's repository or index. Turn off automatic
+    maintenance: after a commit, git can start it in the background, and its ``objects/maintenance.lock``
+    then shows up in a test's later read of the ``.git`` folder."""
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     return subprocess.run(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", *args],
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
+         "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
         cwd=repository, check=True, capture_output=True, text=True,
         env={**environment, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
     ).stdout
