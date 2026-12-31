@@ -49,7 +49,9 @@ class GoPick(BaseModel):
     model: ModelId | None = None
     effort: Effort | None = None
     ultracode: bool = False
-    #: The work item's mode when the go was recorded. The go never changes it.
+    #: The work item's mode when the go was recorded. The go never changes it. A coordinator holds no work item, so
+    #: the launch of its Claude Code go sets this, ``permission_mode`` and ``ask_first``
+    #: (``launches.coordinator_go_pick``).
     mode: WorkItemMode
     #: A permission pick for this agent only; None keeps the user's own Claude Code setting.
     permission_mode: PermissionModeFlag | None = None

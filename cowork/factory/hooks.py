@@ -60,6 +60,9 @@ class ReceivedHook:
     feedback_origin: Literal["native", "human", "unknown"] | None = None
 
     draft_check: DraftPrHookCheck | None = None
+    #: The ask rules this request's switch to auto mode adds (``claude_permission_asks.switch_asks``), or None when its
+    #: card offers no switch.
+    auto_mode_asks: tuple[str, ...] | None = None
 
     def check_draft(self) -> ReceivedHook:
         """Before the shared queue, with only this session's admission lock held."""
