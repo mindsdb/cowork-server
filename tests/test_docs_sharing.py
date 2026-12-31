@@ -249,8 +249,6 @@ def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_infere
 
 
 def test_old_publisher_keeps_desktop_shares_readable_and_rejects_network_operations(folder, private_inference_launch, monkeypatch):
-    import asyncio
-
     from anton import minds_client
     from fastapi import HTTPException
     from sqlmodel import Session, create_engine
@@ -282,7 +280,7 @@ def test_old_publisher_keeps_desktop_shares_readable_and_rejects_network_operati
     for operation in (
         lambda: routes.publish_artifact(routes._PublishBody(path=page), request, LOCAL_SCOPE, adopted=()),
         lambda: routes.update_artifact(routes._UpdateBody(path=page), request, LOCAL_SCOPE, adopted=()),
-        lambda: asyncio.run(routes.list_versions_endpoint(LOCAL_SCOPE, adopted=(), path=page)),
+        lambda: routes.list_versions_endpoint(LOCAL_SCOPE, adopted=(), path=page),
         lambda: routes.activate_version_endpoint(routes._ActivateBody(path=page, md5="test"), LOCAL_SCOPE, adopted=()),
         lambda: routes.artifact_stats_endpoint(LOCAL_SCOPE, adopted=(), path=page),
         lambda: routes.unpublish_artifact(LOCAL_SCOPE, adopted=(), path=page),

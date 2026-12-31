@@ -387,9 +387,10 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     # read as "publishing is the user's job" and never called action='publish'
     # even when explicitly asked. The wording below makes clear it CAN act.
     if action in ("ask", "preview"):
-        state = _published_state(abs_path, adopted)
+        # Off the event loop: the first look at a project's .anton walks it.
+        state = await asyncio.to_thread(_published_state, abs_path, adopted)
         # A website is kept live by saves; the tool never re-publishes it.
-        owner_state = _published_owner_state(abs_path, adopted)
+        owner_state = await asyncio.to_thread(_published_owner_state, abs_path, adopted)
         if owner_state.get("mode") == AccessMode.WEBSITE and owner_state.get("published", True) is not False:
             return _website_answer(title, str(state.get("url") or owner_state.get("url") or ""))
         if state.get("published") and state.get("url"):
@@ -422,7 +423,7 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     access_mode = tc_input.get("access_mode")
     # NOTE: _published_owner_state (not _published_state): the latter drops
     # mode/access_password, which would silently reset to public.
-    prev = _published_owner_state(abs_path, adopted)
+    prev = await asyncio.to_thread(_published_owner_state, abs_path, adopted)
     if prev.get("mode") == AccessMode.WEBSITE and prev.get("published", True) is not False:
         return _website_answer(title, str(prev.get("url") or ""))
     if access_mode == AccessMode.WEBSITE:

@@ -109,8 +109,9 @@ class _StatsTrackingBody(BaseModel):
         return self
 
 
+# Plain `def`: the first look at a project's .anton walks it.
 @router.get("/")
-async def list_publishable_endpoint(scope: ScopeDep, adopted: AdoptedRowsDep):
+def list_publishable_endpoint(scope: ScopeDep, adopted: AdoptedRowsDep):
     return list_publishable(scope=scope, adopted=adopted)
 
 
@@ -219,8 +220,9 @@ def unpublish_artifact(
         raise HTTPException(status_code=502, detail=str(e))
 
 
+# Plain `def`: it looks through project folders, then calls the publishing service.
 @router.get("/versions")
-async def list_versions_endpoint(
+def list_versions_endpoint(
     scope: ScopeDep,
     adopted: AdoptedRowsDep,
     path: str = Query(..., description="Absolute path to the published artifact"),

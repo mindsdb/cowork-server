@@ -45,6 +45,7 @@ from cowork.services.agent_share import CurrentAccess, SharePlan
 from cowork.services.artifact_identity import ensure_full_id
 from cowork.services.comments_scope import published_comments_route
 import cowork.services.artifact_roots as artifact_roots
+from tests._event_loop import on_the_event_loop
 
 ARTIFACT_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccc01"
 
@@ -576,6 +577,24 @@ def test_the_publishable_list_includes_a_chosen_folder(projects_root, tmp_path):
     assert (artifact / "index.html").resolve() in listed
 
 
+@pytest.mark.parametrize("route, reader", [("", "list_publishable"), ("versions", "_list_versions")])
+def test_the_publish_reads_look_through_projects_off_the_event_loop(projects_root, monkeypatch, route, reader):
+    """The first look at a chosen folder's .anton walks it, so on the event
+    loop a large or slow folder held up every other request."""
+    on_loop = []
+
+    def read(*_args, **_kwargs):
+        on_loop.append(on_the_event_loop())
+        return {}
+
+    monkeypatch.setattr(publish_ep, reader, read)
+
+    res = _client().get(f"/api/v1/publish/{route}", params={"path": "dash/index.html"})
+
+    assert res.status_code == 200, res.text
+    assert on_loop == [False]
+
+
 def test_the_project_path_list_is_not_empty_for_a_chosen_folder(projects_root, tmp_path):
     """Older desktop builds address the list by path. It answered 200 with an
     empty body, so the project read as having produced nothing."""
@@ -773,6 +792,32 @@ def test_the_agent_publish_tool_reads_the_publication_of_a_chosen_folder(
 
     assert "already published at https://4nton.ai/a/uuid-pw" in getattr(asked, "content", str(asked))
     assert seen["access"].mode == "password"
+
+
+@pytest.mark.parametrize("action, reads", [("ask", 2), ("publish", 1)])
+def test_the_agent_publish_tool_reads_the_publication_off_the_event_loop(
+    projects_root, tmp_path, monkeypatch, action, reads
+):
+    """The tool runs on the event loop, and each read may walk the chosen
+    folder's .anton."""
+    client = _client()
+    _project, folder, artifact = _adopted(client, tmp_path, f"routes-agent-loop-{action}")
+    on_loop = []
+
+    def read(raw_path, adopted):
+        on_loop.append(on_the_event_loop())
+        return {"mode": "website", "published": True, "url": "https://4nton.ai/a/site"}
+
+    monkeypatch.setattr(agent_tools, "_published_state", read)
+    monkeypatch.setattr(agent_tools, "_published_owner_state", read)
+
+    asyncio.run(
+        agent_tools._cowork_publish_or_preview(
+            _ToolSession(folder), {"file_path": str(artifact / "index.html"), "action": action, "title": "Dash"}
+        )
+    )
+
+    assert on_loop == [False] * reads
 
 
 def test_the_agent_share_tool_keeps_the_people_of_a_chosen_folders_page(projects_root, tmp_path):
