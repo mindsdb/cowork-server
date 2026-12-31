@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from cowork import app_secret
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.user_settings import UserSettings
 from cowork.factory import events, hook_listener, rule_proposals
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER, HostedTabExit
@@ -54,6 +55,7 @@ def state(scope):
 @pytest.fixture
 def enabled(monkeypatch, factory_home):
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(factory_home.home / "memory"))
+    get_app_settings.cache_clear()
     monkeypatch.setattr(rule_proposals, "get_user_settings", lambda scope: UserSettings(memory_mode="copilot"))
 
 

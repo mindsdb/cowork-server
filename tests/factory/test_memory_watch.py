@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import update
 from sqlmodel import SQLModel, Session, select
 
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as app_db
 from cowork.factory import repository_memory
 from cowork.factory.lineage import run_factory_migrations
@@ -28,6 +29,7 @@ from cowork.models.project import Project
 def slots(factory_home, factory_work_item_project, monkeypatch):
     run_factory_migrations(db_uri=factory_home.db_uri)
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(factory_home.home / "global-memory"))
+    get_app_settings.cache_clear()
     with read_transaction(db_uri=factory_home.db_uri) as db:
         project = db.get_one(Project, UUID(factory_work_item_project))
         project_tier = Path(project.path) / ".anton" / "memory"
