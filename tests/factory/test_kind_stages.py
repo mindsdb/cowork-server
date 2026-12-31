@@ -579,6 +579,18 @@ async def test_taking_out_the_stage_skills_only_stop_is_on_purpose_and_can_be_un
         assert ids(stage_of(back, "feature", "start_work")) == ["legal", *PLAN]
 
 
+async def test_taking_out_your_own_stop_hides_no_stop_that_the_skill_gains_later(store):  # noqa: F811
+    async with _client() as client:
+        legal = {"id": "legal", "label": "Legal check", "waits": True}
+        await save(client, "feature", "start_work", {"steps": [legal, DESIGN, *factory(*PLAN)]})
+        await save(client, "feature", "start_work", {"steps": [DESIGN, *factory(*PLAN)]})
+        assert "removed" not in kind_key("feature")
+        own_skill("my-plan", metadata=LEGAL)
+        await save(client, "feature", "start_work", {"skill": "my-plan"})
+        held = await started_steps(client, kind="feature", agent="start_work")
+        assert held["warnings"] == [LEGAL_WARNING]
+
+
 async def test_your_steps_that_leave_out_a_teams_stop_hold_the_start_in_its_project(
     store, projects, tmp_path, monkeypatch,  # noqa: F811
 ):

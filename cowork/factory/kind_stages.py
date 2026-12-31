@@ -247,17 +247,19 @@ def _change(*, reader: SkillReader, own: _Own, work_kind: WorkKind, flow_agent: 
     current = _steps(stage=fallback, flow_agent=flow_agent, work_kind=work_kind)
     if wanted == current.steps and not current.invalid:
         return FactorySkillFields.model_validate({field: None})
-    without = _left_out(stage=stage, shown=write.shown or [], wanted=wanted)
+    without = _left_out(stage=stage, mine=KIND_STEP_KEYS[flow_agent] in own.metadata, shown=write.shown or [],
+                        wanted=wanted)
     return FactorySkillFields.model_validate({field: declaration_for(
         steps=wanted, flow_agent=flow_agent, work_kind=work_kind, edits=stage.own_text, without=without)})
 
 
-def _left_out(*, stage: StageSkills, shown: Sequence[StageStep], wanted: Sequence[StageStep]) -> list[str]:
+def _left_out(*, stage: StageSkills, mine: bool, shown: Sequence[StageStep], wanted: Sequence[StageStep]) -> list[str]:
     """The ids of the stops of the replaced declarations that the person took out, now or in an earlier save. One the
-    page never showed them isn't theirs to take out, so a start still warns about it (``skill_stop_replaced``)."""
+    page never showed them isn't theirs to take out, so a start still warns about it (``skill_stop_replaced``). Neither
+    is one that only their own key (``mine``) declared: nothing else runs it, and a skill that gains it later must warn."""
     replaced = [declared.declaration for declared in stage.replaces]
     ids = [] if not stage.steps_from_kind else taken_out(stage.declaration)
-    if stage.steps_from_kind:
+    if stage.steps_from_kind and not mine:
         replaced.append(stage.declaration)
     for declaration in replaced:
         try:
