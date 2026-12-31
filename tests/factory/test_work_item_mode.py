@@ -56,13 +56,14 @@ def _remove_kind_row(home, work_kind: str) -> None:
 
 #: Each row: the kind of the new work item, "Mode for new work items" (None for nothing stored), whether the
 #: user removed the kind's row first, and the mode the work item starts in. The shipped Docs row starts in Auto
-#: and Small fix's in Manual; a work item with no kind, or whose kind has no row, starts in the setting.
+#: and Small fix's in Manual. The setting Auto wins over both; with Manual, the kind's row decides.
 NEW_ITEM_CASES = [
     ("no kind, nothing stored", None, None, False, "manual"),
     ("no kind, the setting Manual", None, "manual", False, "manual"),
     ("no kind, the setting Auto", None, "auto", False, "auto"),
     ("a kind whose row says Auto over the setting Manual", "docs", "manual", False, "auto"),
-    ("a kind whose row says Manual over the setting Auto", "small_fix", "auto", False, "manual"),
+    ("the setting Auto over a kind whose row says Manual", "small_fix", "auto", False, "auto"),
+    ("a kind whose row says Manual, nothing stored", "small_fix", None, False, "manual"),
     ("a kind whose row the user removed takes the setting Auto", "small_fix", "auto", True, "auto"),
     ("a kind whose row the user removed takes the setting Manual", "docs", "manual", True, "manual"),
 ]
@@ -70,7 +71,7 @@ NEW_ITEM_CASES = [
 
 @pytest.mark.parametrize(("case", "work_kind", "setting", "removed", "starts_in"), NEW_ITEM_CASES,
                          ids=[case[0] for case in NEW_ITEM_CASES])
-async def test_a_new_work_item_starts_in_its_kinds_mode_or_the_setting(
+async def test_a_new_work_item_starts_in_auto_by_the_setting_else_in_its_kinds_mode(
     api, body, factory_home, work_settings_store, case, work_kind, setting, removed, starts_in,
 ):
     async with api as client:

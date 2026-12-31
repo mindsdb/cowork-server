@@ -101,9 +101,8 @@ ENGINE_ROW = {"harness": "codex_engine", "model": None, "effort": None, "ultraco
 #: How long a remote that hangs holds a call, and when the wrapped runner ends that call.
 HANG_SECONDS = 5
 HANG_TIMEOUT_SECONDS = 1
-#: One host for every repository: how many calls it takes at once, and how long it holds each one, which outlasts the
-#: branch step's second ask of a remote that refused.
-HOST_CALLS = 10
+#: How long one host that serves every repository holds each call, which outlasts the wait before the branch step's
+#: second ask of a remote that refused.
 HOST_SECONDS = 3
 #: What a remote that refuses says: a dropped connection, a single sign-on refusal with the link that lifts it, and
 #: Git's own words for a remote whose URL holds an access token.
@@ -1254,19 +1253,28 @@ async def _sixteen_alive(world: World) -> None:
     await world.start()
 
 
-async def _sixteen_on_one_host(world: World) -> None:
-    """One host serves all sixteen repositories and refuses a call while it has ``HOST_CALLS`` open."""
-    world.add(*NAMES)
-    await world.at_next()
-    places, script = world.root / "places", world.root / "shared-upload-pack"
-    places.mkdir()
-    script.write_text(SHARED_UPLOAD_PACK.format(places=f"'{places}'", limit=HOST_CALLS, seconds=HOST_SECONDS,
-                                                words=DROPPED))
-    script.chmod(0o755)
-    for name in NAMES:
-        world[name].serve_with(script)
-    if not (await world.start()).passed:
-        await world.start()
+def _on_one_host(*names: str, calls: int) -> Scenario:
+    async def run(world: World) -> None:
+        """One host serves all of ``names`` and refuses a call while it has ``calls`` open."""
+        world.add(*names)
+        await world.at_next()
+        places, script = world.root / "places", world.root / "shared-upload-pack"
+        places.mkdir()
+        script.write_text(SHARED_UPLOAD_PACK.format(places=f"'{places}'", limit=calls, seconds=HOST_SECONDS,
+                                                    words=DROPPED))
+        script.chmod(0o755)
+        for name in names:
+            world[name].serve_with(script)
+        if not (await world.start()).passed:
+            await world.start()
+    return run
+
+
+async def _on_a_smaller_host(world: World) -> None:
+    """One host takes fewer calls than the branch step makes at once."""
+    await _on_one_host(*NAMES[:6], calls=4)(world)
+    # Which calls the host refuses differs from run to run, so how often it was asked says nothing.
+    world.steps[:] = [step.model_copy(update={"remote_calls": {}}) for step in world.steps]
 
 
 def _refuses_with(words: str) -> Scenario:
@@ -1317,7 +1325,8 @@ ALL_ALIVE = f"{REMOTES}: all alive"
 REMOTE_CELLS: list[Cell] = [
     Cell(REMOTES, "all alive", _all_alive),
     Cell(REMOTES, "sixteen, all alive", _sixteen_alive),
-    Cell(REMOTES, "sixteen on one host that takes ten calls at once", _sixteen_on_one_host),
+    Cell(REMOTES, "sixteen on one host that takes ten calls at once", _on_one_host(*NAMES, calls=10)),
+    Cell(REMOTES, "six on one host that takes four calls at once", _on_a_smaller_host),
     Cell(REMOTES, "one slow", _one_slow),
     Cell(REMOTES, "a dead one the work item doesn't hold", _dead_and_not_held),
     Cell(REMOTES, "one that refuses the check once", _refuses_once(1)),

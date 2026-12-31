@@ -13,7 +13,7 @@ from cowork.factory.branch_runs import branch_run, last_branch_run
 from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.work_item_contracts import WorkItemRepository
-from tests.factory.test_work_item_branch import api, branch_name, git  # noqa: F401
+from tests.factory.test_work_item_branch import api, branch_name, git, local_branches  # noqa: F401
 
 
 def _run(api, work_item_id: str) -> dict | None:  # noqa: F811
@@ -116,6 +116,41 @@ def test_a_partial_creation_leaves_the_recorded_repository_done_and_a_retry_star
         return make_one(git_, name=name, start=start)
 
     monkeypatch.setattr(work_item_branch, "_make_one", recorded_already)
+    assert api.create(item).status_code == 200
+
+
+@pytest.mark.parametrize("stops", [False, True], ids=["every-branch-made", "one-branch-fails-too"])
+def test_a_failed_record_is_failed_in_the_repositories_its_refusal_names(api, monkeypatch, stops):  # noqa: F811
+    """The second repository holds the branch from a Start that stopped before it recorded it, so this Start makes it
+    in the third and the fourth, and only there can it have been removed again."""
+    repositories = [api.repository(name) for name in ("first", "second", "third", "fourth")]
+    item = api.work_item()
+    name = branch_name(item)
+    locks = [repository.checkout / ".git" / "refs" / "heads" / f"{name}.lock" for repository in repositories]
+    for lock in locks[1:]:
+        lock.parent.mkdir(parents=True)
+    # Git holds this lock while it writes the ref, so the first Start makes and records the first branch only.
+    locks[1].touch()
+    assert api.create(item).status_code == 503
+    locks[1].unlink()
+    git(repositories[1].checkout, "branch", "--no-track", name, "origin/staging")
+    if stops:
+        locks[3].touch()
+
+    def locked(**_):
+        raise RuntimeError("database is locked")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(work_item_branch, "record_branch", locked)
+        failed = api.create(item)
+
+    named = ["third", "fourth"] if stops else ["third"]
+    assert [failure["resource_id"] for failure in failed.json()["failures"]] == named
+    assert _phases(_run(api, item)) == {
+        "first": "done", "second": "waiting", "third": "failed", "fourth": "failed" if stops else "waiting",
+    }
+    assert [name in local_branches(repository.checkout) for repository in repositories] == [True, True, False, False]
+    locks[3].unlink(missing_ok=True)
     assert api.create(item).status_code == 200
 
 

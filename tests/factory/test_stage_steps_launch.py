@@ -41,11 +41,13 @@ def recorded_steps(store: Store, session_id: str) -> list[str] | None:
     return None if steps is None else [step["id"] for step in steps]
 
 
-def declare(store: Store, *, session_id: str, steps: str) -> None:
-    """Record ``steps`` on the agent's launch and its row, as a go does for a skill that declares them."""
+def declare(store: Store, *, session_id: str, steps: str, edits: bool = False) -> None:
+    """Record ``steps`` on the agent's launch and its row, as a go does for a skill that declares them, or with
+    ``edits`` for a kind's key over the person's own text."""
     with write_transaction(db_uri=store.db_uri) as db:
         launch = active_launch_in_transaction(session=db, session_id=session_id)
-        resolved, _ = resolve_steps(declaration=steps, flow_agent=launch.data["flow_agent"], work_kind="feature")
+        resolved, _ = resolve_steps(declaration=steps, flow_agent=launch.data["flow_agent"], work_kind="feature",
+                                    edits=edits)
         stored = [step.model_dump() for step in resolved]
         launch.data = {**launch.data, "stage_steps": stored}
         row = db.get(FactorySessionRow, session_id)
@@ -119,7 +121,7 @@ async def test_claude_code_with_factorys_plugin_off_keeps_the_steps_its_skill_de
     assert go.status_code == 200, go.text
     assert recorded_steps(store, session_id) == DESIGN_STEPS
     memory = go.json()["memory_md"]
-    assert "- Skill stops: design. " in memory and "design (skill stop)" in memory
+    assert "- Skill stops: design. " in memory and 'design ("Design", skill stop)' in memory
 
 
 async def test_a_continued_agent_with_the_plugin_off_keeps_the_steps_its_stage_started_with(store, monkeypatch):
@@ -144,13 +146,20 @@ async def test_a_continued_agent_with_the_plugin_off_keeps_the_steps_its_stage_s
                          expected_opened_seq=opened.json()["opened_seq"])
     assert go.status_code == 200, go.text
     assert recorded_steps(store, old.session_id) == recorded_steps(store, session_id) == DESIGN_STEPS
-    assert "design (skill stop)" in go.json()["memory_md"]
+    assert 'design ("Design", skill stop)' in go.json()["memory_md"]
 
 
-async def test_a_held_plan_go_names_the_stop_that_comes_before_the_build_step(store, tmp_path):
+@pytest.mark.parametrize(("steps", "expected"), [
+    ("risks: Risks (stop), push_fixes",
+     build_line("review", owed=StageStep(id="risks", label="Risks", kind="stop"))),
+    ("risks: Risks (stop), push_fixes: Ship the fixes", 'Your plan is approved. Before "Ship the fixes", report risks with '
+     "step_done and a summary, end your turn and wait for the person's answer. Change no file until then."),
+    ("push_fixes: Ship the fixes", 'Your plan is approved. Go on to "Ship the fixes".'),
+])
+async def test_a_held_plan_go_names_the_build_step_and_the_stop_that_comes_before_it(store, tmp_path, steps, expected):
     async with _client() as client:
         writer = await launched_writer(client, store, tmp_path, flow_agent="review")
-        declare(store, session_id=writer.agent.session_id, steps="risks: Risks (stop), push_fixes")
+        declare(store, session_id=writer.agent.session_id, steps=steps, edits=True)
         writer.plan(at(3))
         held = await answer(client, newest_ask(writer).ask_id, HELD)
         assert held.status_code == 200, held.text
@@ -159,9 +168,15 @@ async def test_a_held_plan_go_names_the_stop_that_comes_before_the_build_step(st
         again = await relaunch(client=client, session_id=writer.agent.session_id, intent="restore",
                                seq=writer.agent.launch_seq)
     assert again.status_code == 200, again.text
-    line = again.json()["held_plan_go"]["line"]
-    assert line == build_line("review", owed=StageStep(id="risks", label="Risks", kind="stop"))
-    assert "Before Push fixes, report risks with step_done" in line
+    assert again.json()["held_plan_go"]["line"] == expected
+
+
+def test_the_build_line_names_the_step_as_the_session_does():
+    assert build_line("review", owed=StageStep(id="risks", label="Risks", kind="stop")).startswith(
+        "Your plan is approved. Before Push fixes, report risks with step_done")
+    for steps, name in (([], "Code"), ([StageStep(id="code", kind="work")], "Code"),
+                        ([StageStep(id="code", label="Implement", kind="work")], '"Implement"')):
+        assert build_line("build", steps=steps) == f"Your plan is approved. Go on to {name}."
 
 
 @pytest.mark.parametrize(("steps", "answered", "approves"), [

@@ -78,6 +78,7 @@ def _work_item(*, db_uri: str, project_id: str) -> str:
 @pytest.fixture
 def memory_on(monkeypatch, factory_home):
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(factory_home.home / "memory"))
+    get_app_settings.cache_clear()
     monkeypatch.setattr(rule_proposals, "get_user_settings", lambda scope: UserSettings(memory_mode="copilot"))
     return factory_home.home / "memory"
 

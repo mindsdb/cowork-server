@@ -56,6 +56,8 @@ from cowork.coding.processes import (
 )
 from cowork.coding.redaction import redact_text, sanitize
 from cowork.coding.service_questions import LocalEngineRequests
+from cowork.common.paths import create_exclusively
+from cowork.common.private_project import new_file_mode
 from cowork.common.settings import runtime_credential
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.contract import COWORK_TOOL_TIMEOUT_SECONDS
@@ -235,7 +237,9 @@ class CodexEngineSession:
             cowork_root = local_home(cowork_root)
         codex_home = codex_config.prepare_home(cowork_root=cowork_root, factory=self._factory_mcp is not None)
         self._config_path = codex_home / "config.toml"
-        self._config_path.touch(exist_ok=True)
+        # Exclusive, so a link at the name is never followed to make its
+        # target, with the mode a plain create gave it off the desktop.
+        create_exclusively(self._config_path, mode=new_file_mode())
         self._windows_local = config.windows_local
         self._full_access = config.permission_mode == PermissionMode.full_access
         endpoint = config.inference_base_url or codex_config.local_inference_base_url(get_app_settings().port)

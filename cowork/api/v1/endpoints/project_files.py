@@ -5,6 +5,7 @@ This is not necessarily final state — it was migrated to eliminate
 compat stubs and may be refactored later.
 """
 
+import asyncio
 import errno
 import io
 import logging
@@ -16,8 +17,8 @@ import stat
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -27,7 +28,7 @@ from typing import Annotated, Any, BinaryIO, NamedTuple
 from uuid import UUID
 
 from anton.core.artifacts import staging_contract as sc
-from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -60,7 +61,17 @@ from cowork.common.paths import (
     pinned_dir,
     read_bounded,
     safe_join,
+    validated_child_name,
+    write_all,
 )
+from cowork.common.private_project import (
+    PrivateFolderRefused,
+    check_before_reading,
+    private_project_folder,
+    set_file_mode,
+    set_private_file_mode,
+)
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import (
     ScopedSession,
@@ -68,7 +79,7 @@ from cowork.db.scoped import (
     TenantScope,
     get_tenant_scope,
 )
-from cowork.db.units import run_efs, run_efs_unit
+from cowork.db.units import FilesystemBusy, run_efs, run_efs_cleanup, run_efs_unit
 from cowork.models.project import Project
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, get_principal
@@ -98,6 +109,8 @@ from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifac
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
+    PROJECT_FILES_DIRNAME,
+    REMOVED_DIRNAME,
     SERVER_PROJECT_FOLDERS,
     ArtifactLocation,
     ProjectRow,
@@ -115,7 +128,16 @@ from cowork.services.connectors.sharepoint import (
     SharePointError,
     SharePointErrorKind,
 )
-from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
+from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES, _open_workspace_folder
+from cowork.services.project_file_copy import (
+    CopyComparison,
+    CopyLockBusy,
+    copy_matches_current_file,
+    copy_record_lock,
+    copy_record_path,
+    open_copy_workspace,
+)
+from cowork.services.project_file_view import ABSENT_ERRNOS, NOT_A_PROJECT_FILE_NAME, ordinary_path
 from cowork.services.upload_types import UnsupportedFileType, check_text, checked_upload
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
@@ -740,6 +762,9 @@ def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
     return candidate
 
 
+_COPY_DIRNAMES = frozenset({PROJECT_FILES_DIRNAME, REMOVED_DIRNAME})
+
+
 def _in_conversation_workspace(rel_posix: str) -> bool:
     """Whether a project path sits in a `conversations/<id>/` workspace: a
     conversation's uploads, its scratch output and the staged folders it kept.
@@ -801,8 +826,23 @@ def _require_workspace_access(target: Path, base: Path, scoped: ScopedSession) -
         rel = target.relative_to(base.resolve()).as_posix()
     except (ValueError, OSError):
         raise HTTPException(status_code=404, detail="File not found")
-    if not _conversation_workspace_ok(rel, scoped):
+    if _is_project_files_copy(rel, scoped.scope) or not _conversation_workspace_ok(rel, scoped):
         raise HTTPException(status_code=404, detail="File not found")
+
+
+def _is_project_files_copy(rel_posix: str, scope: TenantScope) -> bool:
+    """Whether a path below the project is in a conversation's copy of the
+    project's files, or in what that copy removed
+    (`conversations/<id>/project-files/…`,
+    `conversations/<id>/.project-files-removed/…`, stage_project_files), in
+    org mode, where cloud turns make them. The listing skips both folders
+    during traversal, and the user routes answer 404 for them as for a
+    missing file: they are the pod's, the user has the project file itself,
+    and a copy a delete has not reached yet is never served. Compared
+    case-folded, as a case-insensitive file system would open them."""
+    if not scope.org_mode:
+        return False
+    return _in_conversation_workspace(rel_posix) and rel_posix.split("/", 3)[2].casefold() in _COPY_DIRNAMES
 
 
 def _require_artifact_not_hidden_for_mutation(
@@ -1025,7 +1065,7 @@ def _require_workspace_path(path: _ValidatedProjectPath, scoped: ScopedSession) 
     Mutation helpers refuse symlinks in every component, so the lexical
     conversation id is the only workspace the operation can reach.
     """
-    if not _conversation_workspace_ok(path.value, scoped):
+    if _is_project_files_copy(path.value, scoped.scope) or not _conversation_workspace_ok(path.value, scoped):
         raise HTTPException(status_code=404, detail="File not found")
 
 
@@ -1202,8 +1242,8 @@ def _opened_pinned_descendant(
     with ExitStack() as descendants:
         current = root
         for depth, raw_name in enumerate(names, start=1):
-            name = os.path.basename(raw_name)
-            if not name or name != raw_name or name in {".", ".."}:
+            name = validated_child_name(raw_name)
+            if name is None:
                 raise ValueError("invalid path component")
             if create:
                 try:
@@ -1218,6 +1258,103 @@ def _opened_pinned_descendant(
         yield current
 
 
+def _another_spelling_of(name: str, folder: str) -> bool:
+    """Whether ``name`` isn't ``folder`` but a desktop volume opens it as ``folder``.
+
+    macOS and Windows volumes ignore case, and Windows drops a trailing dot or
+    space, so ``.ANTON`` or ``.anton.`` there is the project's .anton. A write
+    under such a name would miss the private folder's route. The caller
+    refuses the name rather than routing it to .anton: on a case-sensitive
+    Linux volume ``.ANTON`` is another folder, and routing would write
+    somewhere other than the folder asked for.
+    """
+    if name == folder:
+        return False
+    if os.name == "nt":
+        name = name.rstrip(". ")
+    return name.casefold() == folder
+
+
+def _same_entry(parent: PinnedDir, name: str, other: str) -> bool | None:
+    """Compare two names in a directory. None means the requested name or a reliable file ID is missing."""
+    try:
+        found = dir_lstat(parent, name)
+    except FileNotFoundError:
+        return None
+    try:
+        named = dir_lstat(parent, other)
+    except FileNotFoundError:
+        return False
+    if not found.st_ino or not named.st_ino:
+        return None
+    return os.path.samestat(found, named)
+
+
+def _could_open_as(parent: PinnedDir, name: str, folder: str) -> bool:
+    """Whether ``name`` in ``parent`` opens ``folder``, by _same_entry where it can tell (False where ``name`` is there and ``folder`` isn't), and else, where ``name`` isn't there or an entry has no file ID, by the spelling rule (_another_spelling_of)."""
+    same = _same_entry(parent, name, folder)
+    return _another_spelling_of(name, folder) if same is None else same
+
+
+def _refuse_another_name(parent: PinnedDir, name: str, folder: str, *, shown_as: str) -> None:
+    """Answer 400 for a desktop write under ``name`` when it opens ``folder`` in ``parent`` under another name.
+
+    The spelling rule covers a ``folder`` that doesn't exist yet, and the
+    identity check covers any other alias of one that does.
+    """
+    if name == folder:
+        return
+    if _could_open_as(parent, name, folder):
+        raise HTTPException(status_code=400, detail=f"Write under {shown_as} as it is spelled")
+
+
+def _check_anton_before_reading(base: Path, target: Path) -> None:
+    """On the desktop, check the project's .anton before a read of ``target`` below it (check_before_reading).
+
+    ``target`` is resolved, so a link into .anton reads as .anton, and so does
+    a Windows short name such as ANTON~1. Another spelling a desktop volume
+    opens as .anton counts too (_another_spelling_of).
+    """
+    try:
+        first = target.relative_to(base.resolve()).parts[:1]
+    except ValueError:
+        return
+    if not first or not get_app_settings().protect_desktop_project_dirs:
+        return
+    if first[0] == ".anton":
+        check_before_reading(base)
+        return
+    with pinned_dir(base) as parent:
+        if _could_open_as(parent, first[0], ".anton"):
+            check_before_reading(base)
+
+
+@contextmanager
+def _opened_private_descendant(root: PinnedDir, names: tuple[str, ...]) -> Iterator[PinnedDir]:
+    """Descend from the project's .anton, made private first, to ``names`` below it.
+
+    On the desktop every write under .anton comes here. A path under
+    .anton/memory makes the memory folder private too, and checks its entries
+    (private_project_folder). Folders this call makes below take the default
+    mode, inside the 0700 .anton.
+    """
+    if names and _another_spelling_of(names[0], "memory"):
+        # Check before creating .anton so an ambiguous write leaves no directory.
+        try:
+            with closing(open_pinned_child(root, ".anton")) as existing:
+                _refuse_another_name(existing, names[0], "memory", shown_as=".anton/memory")
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
+                raise
+            raise HTTPException(status_code=400, detail="Write under .anton/memory as it is spelled") from exc
+    memory = bool(names) and names[0] == "memory"
+    with private_project_folder(root, memory=memory) as folder:
+        if names and not memory:
+            _refuse_another_name(folder, names[0], "memory", shown_as=".anton/memory")
+        with _opened_pinned_descendant(folder, names[1:] if memory else names, create=True) as parent:
+            yield parent
+
+
 def _create_project_temp(parent: PinnedDir, prefix: str, mode: int) -> tuple[str, int]:
     """Create a new, empty temporary entry in ``parent`` and open it for writing.
 
@@ -1229,14 +1366,23 @@ def _create_project_temp(parent: PinnedDir, prefix: str, mode: int) -> tuple[str
     return temporary, fd
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    """Write every byte of ``data`` to ``fd``; a write that makes no progress is an error."""
-    remaining = memoryview(data)
-    while remaining:
-        written = os.write(fd, remaining)
-        if written == 0:
-            raise OSError("project file write made no progress")
-        remaining = remaining[written:]
+def _keep_the_replaced_files_mode(fd: int, mode: int, *, folder: Path, relative: str) -> None:
+    """Give the new file ``fd`` the mode of the file it replaces, ``relative`` in the project, outside .anton.
+
+    The chmod follows set_file_mode's rule: a filesystem that keeps no modes
+    writes the file with the mode it was made with, and any other error
+    refuses the save with a message that names the file and the cause.
+    """
+    try:
+        set_file_mode(fd, mode, folder=folder)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"Cowork couldn't save {relative} in the project: changing its permissions failed "
+                f"({exc.strerror or exc}). Check that the disk that holds the project is writable, and try again."
+            ),
+        ) from exc
 
 
 def _write_bytes_at_project_root(
@@ -1255,7 +1401,12 @@ def _write_bytes_at_project_root(
     if dirs != path.parts[:-1] or name != path.parts[-1]:
         raise ValueError("invalid path component")
 
-    with _opened_pinned_descendant(root, dirs, create=True) as parent:
+    protect = get_app_settings().protect_desktop_project_dirs
+    if protect and dirs:
+        _refuse_another_name(root, dirs[0], ".anton", shown_as=".anton")
+    private = protect and bool(dirs) and dirs[0] == ".anton"
+    folder = _opened_private_descendant(root, dirs[1:]) if private else _opened_pinned_descendant(root, dirs, create=True)
+    with folder as parent:
         try:
             existing = dir_lstat(parent, name)
         except FileNotFoundError:
@@ -1268,13 +1419,23 @@ def _write_bytes_at_project_root(
         # Replacing the entry detaches any pre-existing hardlink. Truncating
         # its inode could edit protected artifact bytes through an ordinary name.
         mode = stat.S_IMODE(existing.st_mode) if existing is not None else 0o644
+        if private:
+            # Only the owner's bits, and at least read and write: a new file
+            # is 0600, and an existing one keeps its owner's execute bit, as
+            # the walk's cut of a second name does (_cut_second_name).
+            mode = (mode & 0o700) | 0o600 if existing is not None else 0o600
         temporary, fd = _create_project_temp(parent, ".cowork-file-", mode)
         try:
             try:
                 if existing is not None and hasattr(os, "fchmod"):
-                    os.fchmod(fd, mode)
+                    # A mount that records no owner refuses this chmod with
+                    # EPERM, and the file is written all the same.
+                    if private:
+                        set_private_file_mode(fd, mode, folder=parent.path, relative="/".join(path.parts))
+                    else:
+                        _keep_the_replaced_files_mode(fd, mode, folder=parent.path, relative="/".join(path.parts))
                 while chunk := source.read(UPLOAD_COPY_CHUNK_BYTES):
-                    _write_all(fd, chunk)
+                    write_all(fd, chunk)
                 result = os.fstat(fd)
             finally:
                 os.close(fd)
@@ -1336,6 +1497,20 @@ class _ImportTarget:
     backup: str | None = None
     state: str = "untouched"
 
+    @classmethod
+    def from_parts(cls, parts: tuple[str, ...]) -> "_ImportTarget":
+        """Validate even the suffix that a missing parent hides from the disk check."""
+        if not parts:
+            raise _ImportConflict("A file name is required.", "")
+        names: list[str] = []
+        for part in parts:
+            name = validated_child_name(part)
+            if name is None:
+                shown = "/".join((*names, part))
+                raise _ImportConflict(f"{shown} isn't a valid name.", "/".join(parts))
+            names.append(name)
+        return cls(tuple(names))
+
     @property
     def path(self) -> str:
         """The target as a project-relative path."""
@@ -1384,7 +1559,7 @@ class _ProjectImport:
     ) -> None:
         """Hold the pinned project root and each target's path below it."""
         self._root = root
-        self._targets = [_ImportTarget(tuple(parts)) for parts in targets]
+        self._targets = [_ImportTarget.from_parts(parts) for parts in targets]
         self._windows = windows
         self._clock = clock
         self._sleep = sleep
@@ -1409,7 +1584,7 @@ class _ProjectImport:
         files: set[tuple[str, ...]] = set()
         folders: dict[tuple[str, ...], tuple[str, ...]] = {}
         for target in self._targets:
-            if not target.parts or len(target.parts) > _IMPORT_MAX_DEPTH:
+            if len(target.parts) > _IMPORT_MAX_DEPTH:
                 raise _ImportConflict(f"{target.path} is more than {_IMPORT_MAX_DEPTH} folders deep.", target.path)
             key = tuple(_folded(part) for part in target.parts)
             if key in files:
@@ -1453,7 +1628,7 @@ class _ProjectImport:
                 try:
                     if target.old_mode is not None and hasattr(os, "fchmod"):
                         os.fchmod(fd, mode)
-                    feed(lambda chunk: _write_all(fd, chunk))
+                    feed(lambda chunk: write_all(fd, chunk))
                 finally:
                     os.close(fd)
         except (OSError, ValueError) as exc:
@@ -1506,8 +1681,6 @@ class _ProjectImport:
             current = self._root
             for depth, name in enumerate(target.parts, start=1):
                 shown = "/".join(target.parts[:depth])
-                if not name or os.path.basename(name) != name or name in {".", ".."}:
-                    raise _ImportConflict(f"{shown} isn't a valid name.", target.path)
                 try:
                     found = dir_lstat(current, name)
                 except FileNotFoundError:
@@ -1515,7 +1688,7 @@ class _ProjectImport:
                 if stat.S_ISLNK(found.st_mode):
                     raise _ImportConflict(f"{shown} is a link, so the import won't write through it.", target.path)
                 try:
-                    _existing_entry_name(current, name)
+                    disk_name = _existing_entry_name(current, name)
                 except FileNotFoundError:
                     raise _ImportConflict(
                         f"{shown} matches an existing name that differs only in case or accents. Rename one of them.",
@@ -1524,7 +1697,7 @@ class _ProjectImport:
                 if depth < len(target.parts):
                     if not stat.S_ISDIR(found.st_mode):
                         raise _ImportConflict(f"{shown} is a file, but the import needs a folder there.", target.path)
-                    current = open_pinned_child(current, name)
+                    current = open_pinned_child(current, disk_name)
                     opened.callback(current.close)
                 elif stat.S_ISDIR(found.st_mode):
                     raise _ImportConflict(f"{shown} is a folder, so the file can't be saved there.", target.path)
@@ -1636,10 +1809,47 @@ def _write_project_bytes(
         return _write_bytes_at_project_root(root=directory, path=path, source=io.BytesIO(data))
 
 
+# The request and each background batch get a bounded slice of the same scan.
+COPY_PURGE_SECONDS = 2.0
+_COPY_PURGE_ENTRIES = 256
+_COPY_PURGE_ATTEMPTS = 3
+
+
+@dataclass
+class _CopyPurge:
+    """One deletion's cursor. The project handle is a duplicate of the one
+    used for the unlink. A rename cannot divert later batches to another
+    project. No database session, copy lock or file-store slot spans batches."""
+
+    held: ExitStack = field(default_factory=ExitStack)
+    project: PinnedDir | None = None
+    conversations: PinnedDir | None = None
+    entries: Iterator[os.DirEntry[str]] | None = None
+    pending: str | None = None
+    comparison: CopyComparison = field(default_factory=CopyComparison)
+    attempts: int = 0
+    scan_failures: int = 0
+
+    def pin(self, directory: PinnedDir) -> None:
+        self.project = _detached_root(directory)
+        self.held.callback(self.project.close)
+
+    def next_name(self) -> str | None:
+        if self.entries is None:
+            assert self.project is not None
+            self.conversations = open_pinned_child(self.project, CONVERSATIONS_DIRNAME)
+            self.held.callback(self.conversations.close)
+            self.entries = self.held.enter_context(dir_scandir(self.conversations))
+        entry = next(self.entries, None)
+        return None if entry is None else entry.name
+
+
 def _delete_project_entry(
     project_name: str,
     path: _ValidatedProjectPath,
     scoped: ScopedSession,
+    *,
+    purge: _CopyPurge | None = None,
 ) -> None:
     with _opened_selected_project_directory(project_name, scoped) as directory:
         with _opened_existing_project_entry(directory, path.parts) as (
@@ -1651,7 +1861,114 @@ def _delete_project_entry(
                 raise HTTPException(status_code=404, detail="File not found")
             if stat.S_ISDIR(target_stat.st_mode):
                 raise HTTPException(status_code=400, detail="Path is a directory")
+            if purge is not None:
+                purge.pin(directory)
             dir_unlink(parent, disk_name)
+
+
+def _remove_one_copy(
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope, deadline: float,
+) -> bool:
+    """True when this workspace is done. A long comparison may need another batch."""
+    assert purge.project is not None and purge.conversations is not None and purge.pending is not None
+    record = copy_record_path(scope, purge.pending)
+    with ExitStack() as opened:
+        opened.enter_context(copy_record_lock(record, deadline=deadline))
+        conversation = open_copy_workspace(record, purge.project, purge.conversations, purge.pending)
+        if conversation is None:
+            return True
+        opened.callback(conversation.close)
+        # Open only the path's own components. The pod can fill these folders
+        # or take away their owner's access between turns.
+        parent = conversation
+        for part in (PROJECT_FILES_DIRNAME, *path.parts[:-1]):
+            parent = _open_workspace_folder(parent, part)
+            opened.callback(parent.close)
+        name = os.path.basename(path.parts[-1])
+        current = copy_matches_current_file(
+            record, path.parts, project=purge.project, target=parent,
+            comparison=purge.comparison, deadline=deadline,
+        )
+        if current is None:
+            return False
+        if not current and not stat.S_ISDIR(dir_lstat(parent, name).st_mode):
+            dir_unlink(parent, name)
+    return True
+
+
+def _remove_project_file_copies(
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope,
+) -> bool:
+    """Return True for more work. Advance at least one entry per batch, even
+    if a slow listing spends the budget. Retain a busy or interrupted entry
+    for the next batch. Persistent errors are logged once, then skipped."""
+    deadline = time.monotonic() + COPY_PURGE_SECONDS
+    for reached in range(_COPY_PURGE_ENTRIES):
+        if reached and time.monotonic() >= deadline:
+            return True
+        if purge.pending is None:
+            try:
+                name = purge.next_name()
+            except OSError as error:
+                if error.errno in ABSENT_ERRNOS:
+                    return False
+                purge.scan_failures += 1
+                if purge.scan_failures < _COPY_PURGE_ATTEMPTS:
+                    # An interrupted directory stream may already be closed.
+                    # Start again from the same pinned project.
+                    purge.entries = None
+                    return True
+                logger.warning("Could not list conversations to remove a deleted file's copies", exc_info=True)
+                return False
+            if name is None:
+                return False
+            try:
+                if name != str(UUID(name)):
+                    continue
+            except ValueError:
+                continue
+            purge.pending = name
+            purge.comparison = CopyComparison()
+            purge.attempts = 0
+        try:
+            if not _remove_one_copy(purge, path, scope=scope, deadline=deadline):
+                return True
+        except CopyLockBusy:
+            return True
+        except (OSError, ValueError) as error:
+            if not isinstance(error, OSError) or error.errno not in ABSENT_ERRNOS:
+                purge.attempts += 1
+                if purge.attempts < _COPY_PURGE_ATTEMPTS:
+                    return True
+                logger.warning(
+                    "Could not remove a deleted project file's copy from a conversation",
+                    exc_info=True,
+                    extra={
+                        "event": "project_file_copy_not_removed",
+                        **log_context(conversation_id=purge.pending),
+                    },
+                )
+        purge.pending = None
+        purge.attempts = 0
+    return True
+
+
+async def _finish_removing_project_file_copies(
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope,
+) -> None:
+    """Finish the same cursor after the response, releasing its slot between batches."""
+    try:
+        while True:
+            if purge.attempts or (purge.scan_failures and purge.entries is None):
+                await asyncio.sleep(0.05)
+            if not await run_efs(
+                partial(_remove_project_file_copies, purge, path, scope=scope), scope=scope, deadline=False,
+            ):
+                return
+    except Exception:
+        logger.exception("could not finish removing a deleted project file's copies")
+    finally:
+        await run_efs_cleanup(purge.held.close, scope=scope)
 
 
 def _read_project_bytes(
@@ -1958,6 +2275,7 @@ def _read_project_file(
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
     _require_readable_artifact_file(target, base, scoped, project_name=project_name)
+    _check_anton_before_reading(base, target)
     try:
         resolved_parts = target.relative_to(base.resolve()).parts
     except ValueError as exc:
@@ -2381,7 +2699,7 @@ def _write_project_file(
     try:
         # The selector only chooses an already-pinned scoped project handle.
         st = _write_project_bytes(project_name, path, encoded, scoped)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
         if instructions_context is not None:
             _compensate_instruction_write(
                 instructions_context,
@@ -2389,6 +2707,9 @@ def _write_project_file(
                 path,
                 scoped,
             )
+        if isinstance(exc, PrivateFolderRefused):
+            # Its message names the entry and what to do; the app answers 409.
+            raise
         raise HTTPException(status_code=404, detail="File not found")
     except Exception:
         if instructions_context is not None:
@@ -2520,6 +2841,11 @@ def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[Up
             if not safe_name or safe_name.startswith("."):
                 results.append(ProjectUploadResult(name=upload.filename, ok=False, error="invalid filename"))
                 continue
+            # A cloud turn's agent reads ordinary files only, so a file it
+            # would never get is refused rather than left for no turn to read.
+            if scoped.scope.org_mode and not ordinary_path((safe_name,)):
+                results.append(ProjectUploadResult(name=safe_name, ok=False, error=NOT_A_PROJECT_FILE_NAME))
+                continue
             try:
                 written = _write_bytes_at_project_root(
                     root=directory,
@@ -2593,9 +2919,32 @@ def _sharepoint_import_request(body: Any) -> _SharePointImportRequest:
     return _SharePointImportRequest(item_ids=distinct, **text)
 
 
+_RESERVED_IMPORT_FOLDER = "This folder is reserved for Cowork."
+
+
 def _reserved_import_folder(name: str) -> bool:
     """Whether a top-level project folder is Cowork's own and closed to imports."""
     return name.casefold() in SERVER_PROJECT_FOLDERS
+
+
+def _opens_anton(root: PinnedDir, name: str) -> bool:
+    """Whether the top-level ``name`` opens the project's .anton under another name.
+
+    A Windows volume gives .anton an 8.3 short name such as ANTON~1, which
+    has no leading dot, so the import's dot rule lets it through. The import
+    refuses it as a folder reserved for Cowork before anything is written,
+    and again just before its files move into place (_refuse_an_anton_alias):
+    .anton is written only through private_project_folder, and the exact-name
+    check in _ProjectImport.check would otherwise refuse it later as a
+    variant in case or accents.
+    """
+    return name != ".anton" and _same_entry(root, name, ".anton") is True
+
+
+def _refuse_an_anton_alias(root: PinnedDir, tops: Iterable[str]) -> None:
+    """Answer 400 when a top-level folder the import writes opens the project's .anton (_opens_anton)."""
+    if any(_opens_anton(root, top) for top in tops):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESERVED_IMPORT_FOLDER)
 
 
 def _import_folder_parts(folder: str, scoped: ScopedSession) -> tuple[str, ...]:
@@ -2606,7 +2955,7 @@ def _import_folder_parts(folder: str, scoped: ScopedSession) -> tuple[str, ...]:
     if any(part.startswith(".") for part in path.parts):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid path")
     if _reserved_import_folder(path.parts[0]):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This folder is reserved for Cowork.")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESERVED_IMPORT_FOLDER)
     _require_workspace_path(path, scoped)
     return path.parts
 
@@ -2673,14 +3022,16 @@ def import_sharepoint_files(
             root = _detached_root(directory)
         held.callback(root.close)
         scoped.close()
+        _refuse_an_anton_alias(root, folder[:1])
         try:
             with SharePointClient(key) as client:
                 deadline = client.import_deadline()
                 plan = client.plan_import(site_url, request.drive_id, request.item_ids)
-                if not folder and any(_reserved_import_folder(f.parts[0]) for f in plan.files):
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST, detail="This folder is reserved for Cowork."
-                    )
+                # The top-level folders the import writes: the destination's, or each picked file's.
+                tops = folder[:1] or [f.parts[0] for f in plan.files]
+                if any(_reserved_import_folder(top) for top in tops):
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESERVED_IMPORT_FOLDER)
+                _refuse_an_anton_alias(root, tops)
                 budget = DownloadBudget()
                 sizes: list[int] = []
                 with _ProjectImport(root, [(*folder, *f.parts) for f in plan.files]) as writer:
@@ -2692,6 +3043,11 @@ def import_sharepoint_files(
                                 client.download(plan.site, plan.drive_id, item_id, sink, budget, deadline)
                             ),
                         )
+                    # A turn can make .anton while the files download, and a
+                    # Windows volume can give it a short name such as ANTON~1
+                    # that a top-level folder here then opens. The check runs
+                    # again, and a refusal here rolls the import back.
+                    _refuse_an_anton_alias(root, tops)
                     writer.commit()
         except SharePointError as exc:
             raise _sharepoint_import_error(exc) from exc
@@ -2715,11 +3071,32 @@ async def delete_project_file(
     project_name: str,
     path: ProjectMutationPathDep,
     scope: ScopeDep,
+    background_tasks: BackgroundTasks,
     principal: Principal | None = Depends(get_principal),
 ):
-    return await _run_sharing_unit(
-        partial(_delete_project_file, project_name=project_name, path=path, principal=principal), scope=scope
-    )
+    """Delete a project file. In org mode, once the delete is committed, its
+    copies leave every conversation's project-files folder: within
+    COPY_PURGE_SECONDS on the request, with no database session held, and
+    the conversations that call did not reach after the response."""
+    purge = _CopyPurge() if scope.org_mode and ordinary_path(path.parts) else None
+    try:
+        deleted = await _run_sharing_unit(
+            partial(_delete_project_file, project_name=project_name, path=path, principal=principal, purge=purge),
+            scope=scope,
+        )
+        response = ProjectFileDeleteResponse.model_validate(deleted)
+        if purge is not None:
+            try:
+                pending = await run_efs(partial(_remove_project_file_copies, purge, path, scope=scope), scope=scope)
+            except FilesystemBusy:
+                pending = True
+            if pending:
+                background_tasks.add_task(_finish_removing_project_file_copies, purge, path, scope=scope)
+                purge = None  # The background task owns the handles now.
+        return response
+    finally:
+        if purge is not None and purge.project is not None:
+            await run_efs_cleanup(purge.held.close, scope=scope)
 
 
 def _delete_project_file(
@@ -2728,6 +3105,7 @@ def _delete_project_file(
     project_name: str,
     path: ProjectMutationPathDep,
     principal: Principal | None,
+    purge: _CopyPurge | None = None,
 ):
     _require_project_editor(project_name, scoped)
     _require_workspace_path(path, scoped)
@@ -2794,7 +3172,7 @@ def _delete_project_file(
             coordination_context=coordination_context,
         )
     try:
-        _delete_project_entry(project_name, path, scoped)
+        _delete_project_entry(project_name, path, scoped, purge=purge)
     except HTTPException:
         if instructions_context is not None:
             _close_instruction_context(instructions_context)
@@ -2942,6 +3320,7 @@ def _preview_mount_file(
     target = _safe_relpath(req.path, base)
     _require_workspace_access(target, base, scoped)
     _require_readable_artifact_file(target, base, scoped, project_name=req.name)
+    _check_anton_before_reading(base, target)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     if target.suffix.lower() not in (".html", ".htm"):
@@ -3004,6 +3383,16 @@ def _preview_asset(
     # all of them. Same 404 as an unknown token: which it was is information.
     if not mount.serves(target):
         raise HTTPException(status_code=404, detail="Asset not found")
+    # Nor is a mount on a file in a conversation's folder a way into that
+    # conversation's copy of the project's files.
+    try:
+        rel = target.relative_to(mount.project_base).as_posix()
+    except ValueError:
+        # Inside the mounted directory, which is inside the project, so not
+        # reached; serves() above answers for a path outside the project.
+        rel = ""
+    if _is_project_files_copy(rel, scope):
+        raise HTTPException(status_code=404, detail="Asset not found")
     if only_file and target != (parent / only_file).resolve():
         raise HTTPException(status_code=404, detail="Asset not found")
     if refuse_service_files_for is not None:
@@ -3019,6 +3408,8 @@ def _preview_asset(
                 raise HTTPException(status_code=404, detail="Asset not found")
         except OSError as exc:
             raise HTTPException(status_code=404, detail="Asset not found") from exc
+    # A mount taken on an .html at the project root reaches .anton too.
+    _check_anton_before_reading(mount.project_base, target)
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     return _pinned_stream(
         target,
@@ -3048,6 +3439,7 @@ def _download_project_file(
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
     _require_readable_artifact_file(target, base, scoped, project_name=project_name)
+    _check_anton_before_reading(base, target)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"

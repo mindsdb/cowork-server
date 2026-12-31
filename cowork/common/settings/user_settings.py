@@ -32,6 +32,7 @@ from cowork.common.settings.app_settings import (
     LaunchEnvironmentSource,
     Settings,
     default_minds_url,
+    dotenv_sources,
     get_app_settings,
 )
 from cowork.common.settings.runtime_credential import get_minds_credential
@@ -642,7 +643,7 @@ class UserSettings(Settings):
                 SecretFileSettingsSource(settings_cls),
                 env_settings,
                 LaunchEnvironmentSource(settings_cls),
-                dotenv_settings,
+                *dotenv_sources(settings_cls, dotenv_settings),
                 file_secret_settings,
             )
         return (init_settings,)
@@ -872,7 +873,7 @@ class UserSettings(Settings):
     )
     factory_branch_prefix: str | None = Field(default=None, title="Branch Prefix", description="The Factory's branch prefix: null until filled once, empty when the person cleared it.")
     factory_suggest_picks: bool = Field(default=True, title="Suggest each agent's picks", description="The Factory opens a next-agent ask on the picks the agent that hands off suggests, and a plan ask on the effort and Ultracode its plan suggests.")
-    factory_new_work_item_mode: Literal["manual", "auto"] = Field(default="manual", title="Mode for new work items", description="The mode a Factory work item started with no kind of work starts in, unless its project's Start box kept a Mode pick.")
+    factory_new_work_item_mode: Literal["manual", "auto"] = Field(default="manual", title="Mode for new work items", description="Auto starts each new Factory work item and coordinator in Auto. Manual leaves the mode to the project's last Mode pick and the kind of work.")
     show_dots: bool = Field(
         default=True,
         title="Show Dots",

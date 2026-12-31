@@ -1552,8 +1552,9 @@ COWORK_WRITE_TOOLS = (DRAFT_PR_TOOL, *LINEAR_WRITE_TOOLS)
 
 #: The commands each Factory launch asks before, whatever the user's own allow rules say, each as its fixed words:
 #: ``git push``, every command of gh's groups in ``GH_ASK_GROUPS`` and gh's writes in ``GH_WRITE_COMMANDS``. A global
-#: option may come before each word. Mirrored in cowork's src/main/factory/ask-rules.ts, whose test checks the gh
-#: lists against gh's own reference and, with a paired sidecar, against these.
+#: option may come before each word. ``gh stack alias`` is among the writes since it installs a ``gs`` command that
+#: forwards to ``gh stack``, which no rule sees. Mirrored in cowork's src/main/factory/ask-rules.ts, whose test checks
+#: the gh lists against gh's own reference and, with a paired sidecar, against these.
 GIT_PUSH_COMMAND = ("git", "push")
 GH_ASK_GROUPS = (
     "api", "repo", "release", "label", "secret", "variable", "gist", "project", "codespace", "cs", "ssh-key", "gpg-key",
@@ -1571,6 +1572,9 @@ GH_WRITE_COMMANDS = (
     ("issue", "artifact", "edit"),
     ("workflow", "disable"), ("workflow", "enable"), ("workflow", "run"),
     ("run", "cancel"), ("run", "delete"), ("run", "rerun"),
+    ("event", "subscription", "create"), ("event", "subscription", "delete"),
+    ("stack", "submit"), ("stack", "push"), ("stack", "sync"), ("stack", "merge"), ("stack", "link"),
+    ("stack", "unstack"), ("stack", "delete"), ("stack", "alias"),
 )
 ASKED_COMMANDS = (
     GIT_PUSH_COMMAND, *(("gh", group) for group in GH_ASK_GROUPS), *(("gh", *words) for words in GH_WRITE_COMMANDS),
@@ -2234,8 +2238,10 @@ class GoCheckAnswer(BaseModel):
     #: None keeps the user's own Claude Code setting: no flag. Always None on Codex.
     permission_mode: PermissionModeFlag | None
     #: Ask in the Inbox. A Claude Code go takes it from its work item's Mode,
-    #: and every Codex go sets it (``go_records.codex_asks_first``). On a Codex
-    #: tab, desktop main then passes the agent's Codex recommendation flags.
+    #: and every Codex go sets it (``go_records.codex_asks_first``). A Claude
+    #: Code coordinator, which holds no work item, takes it from the Mode its
+    #: launch reads (``launches.coordinator_go_pick``). On a Codex tab, desktop
+    #: main then passes the agent's Codex recommendation flags.
     ask_first: bool = False
     #: A Claude Code Build part's go under Ask in the Inbox or auto mode
     #: (``launches.part_takes_worktree_rules``), when the user approved the
@@ -3055,6 +3061,7 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="DELETE", path="/api/v1/factory/kind-of-work/{work_kind}"),
     FactorySignedInRoute(method="PUT", path="/api/v1/factory/kind-of-work/{work_kind}"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/kind-of-work/{work_kind}/reset"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/kind-stages/{work_kind}/reset"),
     FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_PAGES_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_ATTACHMENT_PATH),
     FactorySignedInRoute(method="GET", path=FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH),

@@ -480,6 +480,7 @@ _IMPORT_TIME_PATHS = r"""
 import json, os
 from pathlib import Path, PureWindowsPath
 
+from cowork.common.settings import app_settings
 from cowork.common.settings.app_settings import Settings
 import cowork.migrations as migrations
 import cowork.api.v1.endpoints.settings as settings_api
@@ -492,10 +493,10 @@ from cowork.db.scoped import LOCAL_SCOPE
 paths = {
     # model_config, not _env_file_chain(): this is the value pydantic-settings
     # reads, so appending a shared path straight to model_config cannot slip
-    # past this probe.
+    # past this probe. On the desktop the files it reads checked count too.
     "dotenv_chain": [
         str(p) for p in (Settings.model_config.get("env_file") or ()) if os.path.isabs(str(p))
-    ],
+    ] + [str(p) for p in app_settings._SETTINGS_FILES_READ_CHECKED],
     "migrations_env": [str(migrations._ENV_PATH)],
     "settings_endpoint_env": [str(settings_api._ENV_PATH)],
     "memory_sources": [str(p) for p, _ in memory_migration._MIGRATION_SOURCES],
@@ -663,6 +664,20 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # Library folder may overlap any of Cowork's data, whichever
         # organization's stores sit under it.
         ("cowork/common/private_stores.py", "app_data_roots", "cowork_home()"),
+        # Not stores either: the desktop's start gate judges the whole home,
+        # whichever organization's stores sit under it, and its scratch
+        # folder, before anything reads them, and again where a .env file the
+        # start loads moved them.
+        (_APP_SETTINGS_PATH, "_start_gate", "cowork_home()"),
+        (_APP_SETTINGS_PATH, "_data_folders_read_afresh.home", "cowork_home()"),
+        # Also not a store: a project outside the whole home, whichever
+        # organization's stores sit under it, gets its skills/ checked, since
+        # the desktop's one-time pass covers only what is inside it.
+        (
+            "cowork/services/skill_links.py",
+            "checks_project_skills",
+            "not Path(os.path.realpath(base)).is_relative_to(os.path.realpath(cowork_home()))",
+        ),
         # The desktop sandbox denies the whole account root, every
         # organization's stores included, and keeps one person's temp files
         # and package caches in a folder under it.
@@ -682,6 +697,14 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
             "cowork/code_sandbox.py",
             "_sandbox_root",
             "scoped_storage_root(cowork_home() / 'sandbox', scope, store='sandbox')",
+        ),
+        # What a cloud turn's copy of its project's files holds. Only a cloud
+        # turn copies them, so the desktop never writes it, and an org
+        # deployment keys it per organization through scoped_storage_root.
+        (
+            "cowork/services/project_file_copy.py",
+            "copy_records_root",
+            "scoped_storage_root(cowork_home() / 'project-file-copies', scope, store='project-file-copies')",
         ),
         ("cowork/code_sandbox.py", "_forbidden_roots.forbidden", "cowork_home()"),
         ("cowork/code_sandbox.py", "_trusted_roots", "cowork_home()"),

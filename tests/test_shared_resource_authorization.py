@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import io
+import os
 from pathlib import Path
 import shutil
 from threading import Barrier, Event
@@ -3900,23 +3901,23 @@ def test_the_process_lock_registry_is_pruned_when_nobody_holds_a_key():
     assert identity not in registry, "a released key must not linger"
 
 
-def test_dir_unlink_refuses_a_name_that_is_not_a_direct_child(tmp_path):
-    """The destructive helpers all repeat this check beside their sink.
+@pytest.mark.parametrize("path_only", [True] if os.name == "nt" else [False, True])
+def test_dir_unlink_refuses_a_name_that_is_not_a_direct_child(tmp_path, path_only):
+    from cowork.common.paths import PinnedDir, dir_unlink, pinned_dir
 
-    `dir_unlink` skipped it, so a future caller passing a traversing name would
-    have escaped the pinned directory the other helpers cannot be talked out of.
-    """
-    from cowork.common.paths import dir_unlink, pinned_dir
-
-    victim = tmp_path / "inside.txt"
+    root = tmp_path / "project"
+    root.mkdir()
+    victim = root / "inside.txt"
     victim.write_text("keep me", encoding="utf-8")
-    outside = tmp_path.parent / "outside.txt"
+    outside = tmp_path / "outside.txt"
     outside.write_text("must survive", encoding="utf-8")
 
-    with pinned_dir(tmp_path) as pinned:
-        for bad in ("../outside.txt", "nested/inside.txt", "..", ".", ""):
+    with pinned_dir(root) as pinned:
+        parent = PinnedDir(None, root) if path_only else pinned
+        for bad in ("../outside.txt", "nested/inside.txt", r"nested\inside.txt", str(victim), "..", ".", ""):
             with pytest.raises(ValueError, match="direct-child"):
-                dir_unlink(pinned, bad)
+                dir_unlink(parent, bad)
         assert outside.exists()
-        dir_unlink(pinned, "inside.txt")
+        assert victim.exists()
+        dir_unlink(parent, "inside.txt")
     assert not victim.exists()

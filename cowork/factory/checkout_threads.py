@@ -6,19 +6,24 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol
 
 from cowork.coding.project_models import MAX_PROJECT_RESOURCES
 from cowork.coding.workspace import WorkspaceError, git_timed_out
+from cowork.factory.lineage import branches_folder
 from cowork.factory.work_item_contracts import WorkItemRepository
 
 logger = logging.getLogger(__name__)
 
 #: How long ``ask_remote`` waits before it asks a remote a second time, after the first ask failed.
 REMOTE_RETRY_PAUSE = 0.5
+#: How long the second asks of one step (``RemoteTurns``) may fail for, all together, before the step makes no more of
+#: them. They run one at a time, so many dead remotes would otherwise each add their own wait.
+SECOND_ASKS_FAIL_FOR = 20.0
 
 
 class InCheckout(Protocol):
@@ -32,15 +37,17 @@ class InCheckout(Protocol):
 
 
 def checkout_key(*, location: InCheckout) -> str:
-    """The repository checkout whose thread runs ``location``: its resolved path, or its repository's resource id when
-    the location has no checkout or its path doesn't resolve, as with a symlink loop. The repository's locations then
-    share a thread of their own, and each one's work reports the checkout's problem."""
+    """The repository checkout whose thread runs ``location``: the Git folder that holds its branches, which a clone and
+    its linked worktrees share, or its resolved path when it holds no Git folder that can be read. It is the
+    repository's resource id when the location has no checkout or its path doesn't resolve, as with a symlink loop. The
+    repository's locations then share a thread of their own, and each one's work reports the checkout's problem."""
     if location.source is None:
         return location.repository.resource_id
     try:
-        return str(location.source.resolve())
+        source = location.source.resolve()
     except (OSError, RuntimeError, ValueError):
         return location.repository.resource_id
+    return str(branches_folder(folder=source) or source)
 
 
 def by_checkout[L: InCheckout, T](locations: Sequence[L], work: Callable[[L], T],
@@ -87,20 +94,56 @@ def by_checkout[L: InCheckout, T](locations: Sequence[L], work: Callable[[L], T]
     return answers
 
 
-def ask_remote[T](ask: Callable[[], T]) -> T:
+class RemoteTurns:
+    """The turns that the checkouts of one step take at their remotes: a name check, or one round of fetches. First
+    asks run together. A second ask runs alone, once no other call of the step runs, since a host that the remotes
+    share may take fewer calls at once than the step makes."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._running = 0
+        self._one_alone = False
+        #: How long the second asks that failed took, all together. Only the call that runs alone reads or changes it.
+        self.failed_for = 0.0
+
+    @contextmanager
+    def call(self, *, alone: bool) -> Iterator[None]:
+        """Wait for the turn of one call, and hold it while the block runs."""
+        with self._changed:
+            self._changed.wait_for(lambda: not self._one_alone and not (alone and self._running))
+            self._running += 1
+            self._one_alone = alone
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._running -= 1
+                self._one_alone = False
+                self._changed.notify_all()
+
+
+def ask_remote[T](ask: Callable[[], T], turns: RemoteTurns | None = None) -> T:
     """What ``ask`` gets from a remote with ``git ls-remote`` or ``git fetch``. An ask that fails is asked once more
     after ``REMOTE_RETRY_PAUSE``, since a remote that many checkouts ask at once may refuse one of them for a moment.
-    An ask that ran past its timeout is not asked again, which would double the wait. When both fail, raises the
-    ``WorkspaceError`` of the first: Git drops a login that the remote refused, so the second ask can only say that it
-    has none."""
+    With ``turns``, the second ask also waits until the step's other calls have ended, and goes alone. An ask that ran
+    past its timeout is not asked again, which would double the wait, and neither is one whose turn comes after the
+    step's second asks failed for ``SECOND_ASKS_FAIL_FOR``. When both fail, raises the ``WorkspaceError`` of the first:
+    Git drops a login that the remote refused, so the second ask can only say that it has none."""
+    turns = turns or RemoteTurns()
     try:
-        return ask()
+        with turns.call(alone=False):
+            return ask()
     except WorkspaceError as error:
         if git_timed_out(error=error):
             raise
         refused = error
     time.sleep(REMOTE_RETRY_PAUSE)
-    try:
-        return ask()
-    except WorkspaceError:
-        raise refused from None
+    with turns.call(alone=True):
+        if turns.failed_for >= SECOND_ASKS_FAIL_FOR:
+            raise refused
+        begun = time.monotonic()
+        try:
+            return ask()
+        except WorkspaceError:
+            turns.failed_for += time.monotonic() - begun
+            raise refused from None

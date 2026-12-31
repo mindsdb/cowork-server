@@ -2,8 +2,8 @@
 
 The note is recorded as the agent's final hand-off and closed in the same write
 (``handoffs.finish_final_handoff``), so its work item leaves Needs you and the
-note stays in History. The step moves to the agent's last step, so a Review
-that skipped its Ask for reviews report no longer reads Sign-off."""
+note stays in History. The step moves to the agent's last step, so a PR
+review that skipped its Post report no longer reads Sign-off."""
 from dataclasses import replace
 
 import pytest
@@ -18,6 +18,7 @@ from cowork.factory.inbox_new import read_unread
 from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.session_end import close_check, end_session
 from cowork.factory.session_state import SessionProjection
+from cowork.factory.stage_steps import StageStep
 from cowork.factory.work_item_close_ends import owed_end
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, short_work_item_id
 from cowork.factory.work_items import get_work_item, join_work_item
@@ -49,7 +50,7 @@ async def sign_off(scope, client, token, *, answer="sign_off"):
     return receipt
 
 
-async def test_a_signed_off_review_that_skips_ask_for_reviews_closes_its_note_and_reads_done(
+async def test_a_signed_off_review_closes_its_note_and_ends_at_its_sign_off(
     caller, factory_work_item_project,
 ):
     item, scope, _, token, client = running(caller, factory_work_item_project, role="review", kind="small_fix")
@@ -63,7 +64,7 @@ async def test_a_signed_off_review_that_skips_ask_for_reviews_closes_its_note_an
         "next_agent", "final", "withdrawn", note["summary"],
     )
     assert open_asks(scope) == []
-    assert step(scope, item) == "ask_for_reviews"
+    assert step(scope, item) == "sign_off"
     withdrawn = [event for event in events_after(db_uri=scope.db_uri, after=0) if event.kind == "ask.withdrawn"]
     assert [event.data["reason"] for event in withdrawn] == [FINAL_HANDOFF_WITHDRAWAL]
     # A retry of the same note returns the note on record and records nothing new.
@@ -71,11 +72,26 @@ async def test_a_signed_off_review_that_skips_ask_for_reviews_closes_its_note_an
     assert len(asks(scope)) == 2
 
 
-async def test_a_review_that_asked_for_reviews_keeps_its_step(caller, factory_work_item_project):
+async def test_a_review_launched_with_the_old_last_step_can_still_finish(caller, factory_work_item_project):
+    """Factory once had Review's Ask for reviews after Sign-off. A launch pins its steps only when its skill or its
+    kind declares some, so such a Review keeps the step. Any other reads today's steps: a late report of the old step
+    names them, and the closing note still finishes the stage."""
     item, scope, _, token, client = running(caller, factory_work_item_project, role="review", kind="feature")
     await sign_off(scope, client, token)
-    assert await mcp.library_call(client, token, "step_done", agent_step="ask_for_reviews") == {"agent_step": "ask_for_reviews"}
-    await mcp.library_call(client, token, "step_done", summary="Asked for reviews", next=None, findings=FINDINGS)
+    refused = await mcp.library_call(client, token, "step_done", agent_step="ask_for_reviews")
+    assert "Available steps: fix_plan, push_fixes, sign_off." in refused
+    await mcp.library_call(client, token, "step_done", summary="Nothing left", next=None, findings=FINDINGS)
+    assert open_asks(scope) == [] and step(scope, item) == "sign_off"
+
+    item, scope, name, token, client = running(caller, factory_work_item_project, role="review", kind="refactor")
+    pinned = [StageStep(id="fix_plan", kind="stop"), StageStep(id="lint", label="Lint", kind="work"),
+              StageStep(id="push_fixes", kind="work"), StageStep(id="sign_off", kind="stop"),
+              StageStep(id="ask_for_reviews", kind="stop")]
+    with write_transaction(db_uri=scope.db_uri) as db:
+        row = db.get(FactorySessionRow, name)
+        row.projection = {**row.projection, "stage_steps": [step.model_dump(mode="json") for step in pinned]}
+    await sign_off(scope, client, token)
+    await mcp.library_call(client, token, "step_done", summary="Nothing left", next=None, findings=FINDINGS)
     assert open_asks(scope) == [] and step(scope, item) == "ask_for_reviews"
 
 
@@ -122,7 +138,7 @@ async def test_a_closing_note_fills_the_final_hand_off_the_person_opened(caller,
         assert close_waiting_final_handoffs(session=db) == []
     receipt = await mcp.library_call(client, token, "step_done", summary="Nothing left", next=None, findings=FINDINGS)
     assert receipt == opened.json()
-    assert open_asks(scope) == [] and step(scope, item) == "ask_for_reviews"
+    assert open_asks(scope) == [] and step(scope, item) == "sign_off"
 
 
 async def test_the_agents_end_after_its_note_opens_no_ended_card(caller, factory_work_item_project):
@@ -164,7 +180,7 @@ async def test_the_start_sweep_closes_a_note_an_earlier_sidecar_left_waiting(cal
         db.get(FactoryWorkItemRow, item.id).agent_step = "sign_off"
     with write_transaction(db_uri=scope.db_uri) as db:
         assert close_waiting_final_handoffs(session=db) == [final.ask_id]
-    assert open_asks(scope) == [] and step(scope, item) == "ask_for_reviews"
+    assert open_asks(scope) == [] and step(scope, item) == "sign_off"
     with write_transaction(db_uri=scope.db_uri) as db:
         assert db.exec(select(AskRow.ask_id).where(AskRow.state == "open", col(AskRow.kind) == "next_agent")).all() == []
 
@@ -184,7 +200,7 @@ async def test_a_note_for_a_hand_off_the_person_opened_before_any_sign_off_leave
 
 
 @pytest.mark.parametrize(("role", "kind", "last"), [
-    ("answer", "general", "answer"), ("review", "feature", "ask_for_reviews"), ("pr_review", "pr_review", "post"),
+    ("answer", "general", "answer"), ("review", "feature", "sign_off"), ("pr_review", "pr_review", "post"),
 ])
 def test_the_persons_end_of_an_anton_agent_that_hands_off_in_its_chat_is_its_closing_note(
     caller, factory_work_item_project, role, kind, last,

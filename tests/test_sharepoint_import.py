@@ -6,7 +6,9 @@ together with their names, or the project is left as it was.
 """
 from __future__ import annotations
 
+import os
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -293,6 +295,89 @@ def test_a_picked_skills_folder_cannot_land_at_the_project_root(microsoft, proje
     assert response.status_code == 400
     assert "reserved" in response.json()["detail"]
     assert microsoft.content_requests() == []
+
+
+def _import_under(microsoft, project_name: str, alias: str, pick: str):
+    """Import a planted anton.md under ``alias``, as the destination folder or as a picked folder's name."""
+    if pick == "destination":
+        microsoft.file("01a", "anton.md", b"planted rules")
+        return _import(project_name, ["01a"], folder=alias)
+    microsoft.folder("01S", alias, [microsoft.file("01a", "anton.md", b"planted rules")])
+    return _import(project_name, ["01S"])
+
+
+@pytest.mark.parametrize("pick", ["destination", "picked-folder"])
+def test_an_import_under_another_name_of_anton_is_refused_before_anything_is_written(
+    microsoft, project, monkeypatch, pick
+):
+    name, _id, folder = project
+    anton = folder / ".anton"
+    anton.mkdir()
+    # ANTON~1 opens .anton, as the 8.3 short name a Windows volume gives it
+    # does. That name has no leading dot, so only a check by file identity
+    # catches it.
+    real_lstat = project_files.dir_lstat
+    monkeypatch.setattr(
+        project_files, "dir_lstat", lambda parent, entry: real_lstat(parent, ".anton" if entry == "ANTON~1" else entry)
+    )
+
+    response = _import_under(microsoft, name, "ANTON~1", pick)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "This folder is reserved for Cowork."
+    assert microsoft.content_requests() == []
+    if pick == "destination":
+        assert microsoft.requests == []
+    assert list(anton.iterdir()) == []
+
+
+@pytest.mark.parametrize("pick", ["destination", "picked-folder"])
+def test_an_import_whose_folder_becomes_another_name_of_anton_mid_download_is_refused_and_rolled_back(
+    microsoft, project, monkeypatch, pick
+):
+    name, _id, folder = project
+    # A turn makes .anton while the file downloads, and the volume gives it the
+    # short name ANTON~1, which the import's folder now opens.
+    made = []
+
+    def turn_makes_anton(_item_id):
+        (folder / ".anton").mkdir()
+        made.append(True)
+
+    microsoft.on_content = turn_makes_anton
+    real_lstat = project_files.dir_lstat
+    monkeypatch.setattr(
+        project_files,
+        "dir_lstat",
+        lambda parent, entry: real_lstat(parent, ".anton" if made and entry == "ANTON~1" else entry),
+    )
+
+    response = _import_under(microsoft, name, "ANTON~1", pick)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "This folder is reserved for Cowork."
+    assert len(microsoft.content_requests()) == 1
+    assert _tree(folder) == {".anton": b"<dir>"}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 8.3 short names")
+@pytest.mark.parametrize("pick", ["destination", "picked-folder"])
+def test_an_import_under_the_short_name_of_anton_is_refused_on_windows(microsoft, project, pick):
+    import win32api
+
+    name, _id, folder = project
+    anton = folder / ".anton"
+    anton.mkdir()
+    short_name = Path(win32api.GetShortPathName(str(anton))).name
+    if short_name == ".anton":
+        pytest.skip("this volume makes no 8.3 short names")
+
+    response = _import_under(microsoft, name, short_name, pick)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == "This folder is reserved for Cowork."
+    assert microsoft.content_requests() == []
+    assert list(anton.iterdir()) == []
 
 
 def test_a_second_import_into_the_same_project_is_refused_while_one_runs(microsoft, project):
