@@ -5,8 +5,8 @@ The ingress `auth-url` points nginx at auth's forward-auth endpoint. The generic
 turn can read; `/v1/person/authenticate/` refuses it. Pointing the gate at the
 person endpoint stops cell code from calling this API as the turn's member.
 
-prod is switched in a follow-up PR, after staging proves it, so this test
-encodes the staged rollout the same way `test_chart_websocket.py` does.
+dev, staging and prod all use the person endpoint; the base `values.yaml` keeps
+the per-environment placeholder.
 """
 from __future__ import annotations
 
@@ -30,12 +30,8 @@ def test_dev_and_staging_authenticate_people_only():
         assert _auth_url(name).endswith(PERSON_SUFFIX), name
 
 
-def test_prod_switches_after_staging_proves_it():
-    url = _auth_url("values-prod.yaml")
-    # Until the follow-up PR, prod still uses the generic endpoint. Flip this
-    # assertion to PERSON_SUFFIX in the same change that updates values-prod.yaml.
-    assert url.endswith("/v1/authenticate/")
-    assert not url.endswith(PERSON_SUFFIX)
+def test_prod_authenticates_people_only():
+    assert _auth_url("values-prod.yaml").endswith(PERSON_SUFFIX)
 
 
 def test_the_base_keeps_the_per_environment_placeholder():
