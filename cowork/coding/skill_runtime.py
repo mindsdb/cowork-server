@@ -173,9 +173,12 @@ class SkillReader:
                 self.candidates[name] = []
             else:
                 packaged = None
-                if name in BUILTIN_SKILL_SLUGS:
+                # The set's own slug names the folder, not the caller's equal string: a path built from Cowork's
+                # constant can't carry a request's value, while CodeQL counts no membership test as a check.
+                slug = next((known for known in BUILTIN_SKILL_SLUGS if known == name), None)
+                if slug is not None:
                     try:
-                        packaged = shipped_candidate(name=name, folder=BUILTIN_SKILLS_DIR / name)
+                        packaged = shipped_candidate(name=slug, folder=BUILTIN_SKILLS_DIR / slug)
                     except ValueError as error:
                         if not isinstance(error.__cause__, FileNotFoundError):
                             raise
