@@ -590,7 +590,6 @@ def _warm_agent_runtime() -> None:
     # These implementations are required for turns. Keep imports ahead of
     # turn admission and let failures reach the caller waiting for the runtime.
     from cowork.handlers import responses  # noqa: F401
-    from cowork.turnqueue import remote_turn  # noqa: F401
 
     for name in AGENT_RUNTIME_MODULES:
         try:
