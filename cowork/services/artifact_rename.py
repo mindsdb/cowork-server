@@ -479,7 +479,7 @@ async def sync_turn_link_titles(
     itself), and what the budget leaves out the next rename, turn end or
     publish catches up.
 
-    A channel turn's scope names no person, so nothing is owned and nothing
+    A turn whose scope names no person owns nothing, so nothing
     syncs; its next owner's turn or publish catches up."""
     if not tracked:
         return

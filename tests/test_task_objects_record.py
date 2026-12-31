@@ -109,7 +109,7 @@ def _missing_owner_warnings(caplog) -> list[logging.LogRecord]:
 def test_a_conversation_with_no_creator_warns_only_when_a_created_folder_needs_an_owner(
     tmp_path, caplog, owned_logger,
 ):
-    """A channel conversation has no creator. Its turn end checks the folders
+    """For a conversation with no creator, a turn end checks the folders
     the diff listed even when it created none; that call leaves no artifact
     without an owner, so it logs nothing. A folder it created is left
     without one, so that call logs the missing owner once."""

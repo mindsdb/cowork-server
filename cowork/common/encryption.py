@@ -35,7 +35,7 @@ class KeyFileError(RuntimeError):
 
 
 class UnopenableSettingError(Exception):
-    """A stored secret, a setting or a channel credential, that the server's
+    """A stored secret, such as a setting, that the server's
     key doesn't open. The message names its settings key, never a value."""
 
     def __init__(self, *, key: str) -> None:

@@ -98,7 +98,7 @@ class ProjectResponse(BaseModel):
     # `access` (the app shows "Everyone at <org>" for an org-wide one).
     display_label: str | None = None
     # The caller's current default project for new tasks (ENG-5823): where a
-    # task started with no project goes (voice, Home, channels, schedules).
+    # task started with no project goes (voice, Home, schedules).
     # Their built-in project until they pick another private one (PUT
     # /api/v1/projects/{id}/default). Always private, so it can't be shared
     # while it is the default. Outside MindsHub mode, the one General.
