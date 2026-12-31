@@ -415,6 +415,28 @@ async def test_a_note_that_is_not_the_one_written_for_the_replace_starts_nothing
     assert listed.json()["replacements"] == []
 
 
+async def test_a_note_event_after_the_click_for_another_page_never_binds_a_head_written_before_it(window, store):
+    """The stopped coordinator's resume page holds a version written before the click, and the only note event after
+    the click names another page. The Replace reads as written, but the head isn't the note written for it."""
+    body = await accepted_replacement(window, store)
+    old_id = body["target_session_id"]
+    with write_transaction(db_uri=store.db_uri) as session:
+        ask = session.get(AskRow, body["replacement_ask_id"])
+        written = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.session_id == old_id, FactoryEventRow.kind == "resume_card.written",
+        )).one()
+        ask.replace_start = {**ask.replace_start, "sent_seq": written.seq}
+        session.add(ask)
+    await asyncio.to_thread(append_event, db_uri=store.db_uri, event=events.ResumeCardWritten(
+        user_id=OWNER, project_id=store.project_id, session_id=old_id, harness="claude_code", work_item_id=None,
+        data=events.ResumeCardWrittenData(page_id="pg_" + "0" * 32, version=1),
+    ))
+    assert (await panel(window, store))["lifecycle"]["stage"] == "starting"
+    shown = await preview(client=window, session_id=old_id)
+    refused = await post_review(window, {**body, "revision": shown.json()["revision"]})
+    assert (refused.status_code, refused.json()["detail"]) == (409, "note_changed")
+
+
 @pytest.mark.parametrize("order", ["clock_stepped_back", "written_before_the_click"])
 async def test_the_note_counts_as_written_for_the_replace_by_event_order_never_by_clock(window, store, order):
     """The note's ``resume_card.written`` event decides whether it came after the click, by the owner's seq. A clock
