@@ -483,7 +483,7 @@ def _producer_params(monkeypatch, **kwargs) -> dict:
 
     async def run():
         gen = producer.stream_remote_replies(
-            conversation_id="c", org_id=ORG_ID, user_id=USER_ID, input_text="hi", model="m",
+            conversation_id="c", org_id=ORG_ID, user_id=USER_ID, input_text="hi", model="m", memory_writable=True,
             llm=producer.TurnLlm(block={"api_key": "k"}, turn_key_id=None, ttl_seconds=1200), **kwargs,
         )
         with pytest.raises(RuntimeError):

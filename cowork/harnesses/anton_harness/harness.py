@@ -2633,19 +2633,22 @@ class AntonHarness:
                     connectors_total=len(vault_connections), plan=await desktop_plan(),
                 )
 
+            # The identity only where the operator set COWORK_DEPLOYMENT_KIND.
             deployment = identity_for_turn()
-            deployment_kwargs = {} if deployment is None else {
-                "deployment_identity": deployment,
-                "learned_memory_scope": learned_memory_scope(
-                    off=memory_off,
-                    learns=memory_layout.learns,
-                    shared=memory_state.shared,
-                ),
-            }
+            deployment_kwargs = {} if deployment is None else {"deployment_identity": deployment}
 
             config = ChatSessionConfig(
                 llm_client=llm_client,
                 **deployment_kwargs,
+                # Every turn, with or without an identity: anton's forget
+                # tool refuses where it is "shared", so one person's "forget"
+                # never removes a line everyone reads, as the memory API
+                # refuses that delete (SHARED_DELETE_REFUSED).
+                learned_memory_scope=learned_memory_scope(
+                    off=memory_off,
+                    learns=memory_layout.learns,
+                    shared=memory_state.shared,
+                ),
                 settings=anton_settings,
                 self_awareness=self_awareness,
                 cortex=cortex,

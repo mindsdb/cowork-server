@@ -554,7 +554,7 @@ async def test_without_sources_the_answer_keeps_the_models_web_search():
 
 
 @pytest.mark.asyncio
-async def test_a_grounded_answer_is_shown_after_a_shorter_hold():
+async def test_grounded_and_plain_answers_check_all_chunks_before_release():
     opening = "The first powered flight was in 1903 at Kitty Hawk, North Carolina. " * 3  # ~200 chars
     rest = "More words follow here. " * 20
     chunks = [_text(c) for c in (opening, rest)] + [_complete()]
@@ -566,9 +566,12 @@ async def test_a_grounded_answer_is_shown_after_a_shorter_hold():
         RouterBinding(provider=_Provider(chunks), model="m", label="x"), history=_HISTORY,
     )
 
-    # Released on the first chunk (past 150), where the plain answer waits for 300.
-    assert len(grounded.first_text) < 300 and not grounded.complete
-    assert len(plain.first_text) >= 300
+    assert grounded.chunks == plain.chunks == (opening, rest)
+    denied = await direct_answer.start_answer(
+        RouterBinding(provider=_Provider([_text(opening), _text("I can't save that."), _complete()]),
+                      model="m", label="x"), history=_HISTORY, sources=_found(),
+    )
+    assert denied == direct_answer.Delegated("router_answer_denied_capability")
 
 
 def test_the_grounded_answer_runs_at_the_least_effort_its_model_offers(monkeypatch):
@@ -667,16 +670,11 @@ async def _saved(conversation_id):
 async def _produce_grounded(monkeypatch, *, citations: bool, chunks):
     seen = {}
 
-    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None):
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         seen["sources"] = sources
         seen["effort"] = binding.reasoning_effort
 
-        async def events():
-            for chunk in chunks[1:]:
-                yield _text(chunk)
-            yield _complete()
-
-        return direct_answer.DirectAnswer(first_text=chunks[0], _events=events())
+        return direct_answer.DirectAnswer(tuple(chunks))
 
     monkeypatch.setattr(direct_answer, "start_answer", fake_start)
     monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: RouterBinding(
@@ -701,7 +699,7 @@ async def _produce_grounded(monkeypatch, *, citations: bool, chunks):
         history=_HISTORY,
         trace_metadata={},
         buffer=buffer,
-        delegate=lambda: pytest.fail("must not delegate"),
+        delegate=lambda why: pytest.fail("must not delegate"),
         web=web,
     )
     return conversation_id, buffer, seen
@@ -947,7 +945,7 @@ async def test_a_client_that_does_not_show_sources_fetches_no_icons(_icons):
 @pytest.mark.asyncio
 async def test_sources_shown_for_a_direct_answer_are_sent_again_for_the_agent(monkeypatch):
     async def delegates(*_args, **_kwargs):
-        return None
+        return direct_answer.Delegated("tool_call")
 
     monkeypatch.setattr(direct_answer, "start_answer", delegates)
     monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
@@ -957,7 +955,7 @@ async def test_sources_shown_for_a_direct_answer_are_sent_again_for_the_agent(mo
     buffer = _Buffer()
     handed = []
 
-    async def delegate():
+    async def delegate(why):
         handed.append(list(_names(buffer)))
         await buffer.close("completed")
 
@@ -987,7 +985,7 @@ async def test_sources_shown_for_a_direct_answer_are_sent_again_for_the_agent(mo
 @pytest.mark.asyncio
 async def test_an_older_client_gets_no_resent_sources_on_delegation(monkeypatch):
     async def delegates(*_args, **_kwargs):
-        return None
+        return direct_answer.Delegated("tool_call")
 
     monkeypatch.setattr(direct_answer, "start_answer", delegates)
     monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
@@ -996,7 +994,7 @@ async def test_an_older_client_gets_no_resent_sources_on_delegation(monkeypatch)
     handler.harness_name = "anton"
     buffer = _Buffer()
 
-    async def delegate():
+    async def delegate(why):
         await buffer.close("completed")
 
     from cowork.streaming.registry import TurnLifecycle
@@ -1143,7 +1141,7 @@ async def test_on_a_follow_up_the_grounded_answer_keeps_the_full_hold():
         RouterBinding(provider=_Provider(chunks), model="m", label="x"), history=history, sources=_found(),
     )
 
-    assert len(answer.first_text) >= 300
+    assert answer.chunks == (opening, rest)
 
 
 @pytest.mark.asyncio
@@ -1470,13 +1468,10 @@ async def test_a_grounded_answer_waits_briefly_for_the_screening_then_runs_as_be
     monkeypatch.setattr(responses, "_GROUNDED_SCREEN_WAIT_SECONDS", 0.05)
     seen = {}
 
-    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None):
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         seen["sources"] = sources
 
-        async def events():
-            yield _complete()
-
-        return direct_answer.DirectAnswer(first_text="An answer.", _events=events())
+        return direct_answer.DirectAnswer(("An answer.",))
 
     monkeypatch.setattr(direct_answer, "start_answer", fake_start)
     monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
@@ -1489,7 +1484,7 @@ async def test_a_grounded_answer_waits_briefly_for_the_screening_then_runs_as_be
         lifecycle=TurnLifecycle(), conv_id=await _conversation(), original_content="q", question="q",
         route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.9),
         binding=RouterBinding(provider=_Provider([]), model="m", label="x"), history=_HISTORY,
-        trace_metadata={}, buffer=_Buffer(), delegate=lambda: pytest.fail("must not delegate"),
+        trace_metadata={}, buffer=_Buffer(), delegate=lambda why: pytest.fail("must not delegate"),
         web=fast_search.WebHandoff(search=_found(), citations=True, screening=never),
     )
 
@@ -1506,17 +1501,12 @@ async def _fallback_answer(monkeypatch, *, citations: bool, chunks, delegate=Fal
     monkeypatch.setattr(responses, "_GROUNDED_SCREEN_WAIT_SECONDS", 0.01)
     seen = {}
 
-    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None):
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         seen["sources"] = sources
         if delegate:
-            return None
+            return direct_answer.Delegated("tool_call")
 
-        async def events():
-            for chunk in chunks[1:]:
-                yield _text(chunk)
-            yield _complete()
-
-        return direct_answer.DirectAnswer(first_text=chunks[0], _events=events())
+        return direct_answer.DirectAnswer(tuple(chunks))
 
     monkeypatch.setattr(direct_answer, "start_answer", fake_start)
     monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
@@ -1524,7 +1514,7 @@ async def _fallback_answer(monkeypatch, *, citations: bool, chunks, delegate=Fal
     handler.harness_name = "anton"
     buffer = _Buffer()
 
-    async def hand_over():
+    async def hand_over(why):
         await buffer.close("completed")
 
     await handler._produce_answer(
@@ -1642,13 +1632,10 @@ async def _parallel_answer(monkeypatch, *, screening_result, delay=0.0, wait=1.0
             screening.set_result(screening_result)
     resolver = asyncio.create_task(resolve())
 
-    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None):
+    async def fake_start(binding, *, history, needs_search=True, ui_locale=None, sources=None, has_files=False, unattended=False):
         calls.append(sources)
 
-        async def events():
-            yield _complete()
-
-        return direct_answer.DirectAnswer(first_text="Answer [2].", _events=events())
+        return direct_answer.DirectAnswer(("Answer [2].",))
 
     monkeypatch.setattr(direct_answer, "start_answer", fake_start)
     monkeypatch.setattr(ResponsesHandler, "_grounded_binding", lambda self, binding: binding)
@@ -1668,7 +1655,7 @@ async def _parallel_answer(monkeypatch, *, screening_result, delay=0.0, wait=1.0
         lifecycle=TurnLifecycle(), conv_id=await _conversation(), original_content="q", question="q",
         route=RouteDecision(route=DIRECT_CONTEXT, reason="jev_direct", provider="jev", p_direct=0.9),
         binding=RouterBinding(provider=_Provider([]), model="m", label="x"), history=_HISTORY,
-        trace_metadata={}, buffer=buffer, delegate=lambda: pytest.fail("must not delegate"),
+        trace_metadata={}, buffer=buffer, delegate=lambda why: pytest.fail("must not delegate"),
         web=fast_search.WebHandoff(search=_found(), citations=True, screening=screening),
     )
     await resolver
