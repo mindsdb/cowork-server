@@ -91,17 +91,8 @@ def _make_project(tmp: str):
 
 def test_serve_injects_only_with_flag():
     with tempfile.TemporaryDirectory() as tmp:
-        # Resolved because the stub must honour the contract of the function it
-        # replaces — see `_registered_project_dirs`. Without it this fails on
-        # macOS only, where tempfile's /var path is a symlink.
-        project_dir = _make_project(tmp).resolve()
-        with patch(
-            "cowork.services.artifacts._registered_project_dirs",
-            return_value=[project_dir],
-        ), patch(
-            "cowork.services.artifacts._projects_root",
-            return_value=project_dir.parent,
-        ):
+        project_dir = _make_project(tmp)
+        with patch("cowork.services.artifacts._projects_root", return_value=project_dir.parent):
             # Entry document with the flag → layer injected.
             r = client.get(f"/api/v1/artifacts/serve/proj/index.html?{ACTIVATION_PARAM}=1")
             assert r.status_code == 200
@@ -135,14 +126,8 @@ def test_serve_html_gets_sandbox_csp():
     whether the comment layer is active, and must not appear on non-HTML
     assets."""
     with tempfile.TemporaryDirectory() as tmp:
-        project_dir = _make_project(tmp).resolve()
-        with patch(
-            "cowork.services.artifacts._registered_project_dirs",
-            return_value=[project_dir],
-        ), patch(
-            "cowork.services.artifacts._projects_root",
-            return_value=project_dir.parent,
-        ):
+        project_dir = _make_project(tmp)
+        with patch("cowork.services.artifacts._projects_root", return_value=project_dir.parent):
             csp = "sandbox allow-scripts allow-popups allow-forms allow-modals"
 
             r = client.get(f"/api/v1/artifacts/serve/proj/index.html?{ACTIVATION_PARAM}=1")

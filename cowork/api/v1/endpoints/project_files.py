@@ -17,8 +17,8 @@ import stat
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -61,8 +61,17 @@ from cowork.common.paths import (
     pinned_dir,
     read_bounded,
     safe_join,
+    validated_child_name,
     write_all,
 )
+from cowork.common.private_project import (
+    PrivateFolderRefused,
+    check_before_reading,
+    private_project_folder,
+    set_file_mode,
+    set_private_file_mode,
+)
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import (
     ScopedSession,
@@ -1233,8 +1242,8 @@ def _opened_pinned_descendant(
     with ExitStack() as descendants:
         current = root
         for depth, raw_name in enumerate(names, start=1):
-            name = os.path.basename(raw_name)
-            if not name or name != raw_name or name in {".", ".."}:
+            name = validated_child_name(raw_name)
+            if name is None:
                 raise ValueError("invalid path component")
             if create:
                 try:
@@ -1249,6 +1258,103 @@ def _opened_pinned_descendant(
         yield current
 
 
+def _another_spelling_of(name: str, folder: str) -> bool:
+    """Whether ``name`` isn't ``folder`` but a desktop volume opens it as ``folder``.
+
+    macOS and Windows volumes ignore case, and Windows drops a trailing dot or
+    space, so ``.ANTON`` or ``.anton.`` there is the project's .anton. A write
+    under such a name would miss the private folder's route. The caller
+    refuses the name rather than routing it to .anton: on a case-sensitive
+    Linux volume ``.ANTON`` is another folder, and routing would write
+    somewhere other than the folder asked for.
+    """
+    if name == folder:
+        return False
+    if os.name == "nt":
+        name = name.rstrip(". ")
+    return name.casefold() == folder
+
+
+def _same_entry(parent: PinnedDir, name: str, other: str) -> bool | None:
+    """Compare two names in a directory. None means the requested name or a reliable file ID is missing."""
+    try:
+        found = dir_lstat(parent, name)
+    except FileNotFoundError:
+        return None
+    try:
+        named = dir_lstat(parent, other)
+    except FileNotFoundError:
+        return False
+    if not found.st_ino or not named.st_ino:
+        return None
+    return os.path.samestat(found, named)
+
+
+def _could_open_as(parent: PinnedDir, name: str, folder: str) -> bool:
+    """Whether ``name`` in ``parent`` opens ``folder``, by _same_entry where it can tell (False where ``name`` is there and ``folder`` isn't), and else, where ``name`` isn't there or an entry has no file ID, by the spelling rule (_another_spelling_of)."""
+    same = _same_entry(parent, name, folder)
+    return _another_spelling_of(name, folder) if same is None else same
+
+
+def _refuse_another_name(parent: PinnedDir, name: str, folder: str, *, shown_as: str) -> None:
+    """Answer 400 for a desktop write under ``name`` when it opens ``folder`` in ``parent`` under another name.
+
+    The spelling rule covers a ``folder`` that doesn't exist yet, and the
+    identity check covers any other alias of one that does.
+    """
+    if name == folder:
+        return
+    if _could_open_as(parent, name, folder):
+        raise HTTPException(status_code=400, detail=f"Write under {shown_as} as it is spelled")
+
+
+def _check_anton_before_reading(base: Path, target: Path) -> None:
+    """On the desktop, check the project's .anton before a read of ``target`` below it (check_before_reading).
+
+    ``target`` is resolved, so a link into .anton reads as .anton, and so does
+    a Windows short name such as ANTON~1. Another spelling a desktop volume
+    opens as .anton counts too (_another_spelling_of).
+    """
+    try:
+        first = target.relative_to(base.resolve()).parts[:1]
+    except ValueError:
+        return
+    if not first or not get_app_settings().protect_desktop_project_dirs:
+        return
+    if first[0] == ".anton":
+        check_before_reading(base)
+        return
+    with pinned_dir(base) as parent:
+        if _could_open_as(parent, first[0], ".anton"):
+            check_before_reading(base)
+
+
+@contextmanager
+def _opened_private_descendant(root: PinnedDir, names: tuple[str, ...]) -> Iterator[PinnedDir]:
+    """Descend from the project's .anton, made private first, to ``names`` below it.
+
+    On the desktop every write under .anton comes here. A path under
+    .anton/memory makes the memory folder private too, and checks its entries
+    (private_project_folder). Folders this call makes below take the default
+    mode, inside the 0700 .anton.
+    """
+    if names and _another_spelling_of(names[0], "memory"):
+        # Check before creating .anton so an ambiguous write leaves no directory.
+        try:
+            with closing(open_pinned_child(root, ".anton")) as existing:
+                _refuse_another_name(existing, names[0], "memory", shown_as=".anton/memory")
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
+                raise
+            raise HTTPException(status_code=400, detail="Write under .anton/memory as it is spelled") from exc
+    memory = bool(names) and names[0] == "memory"
+    with private_project_folder(root, memory=memory) as folder:
+        if names and not memory:
+            _refuse_another_name(folder, names[0], "memory", shown_as=".anton/memory")
+        with _opened_pinned_descendant(folder, names[1:] if memory else names, create=True) as parent:
+            yield parent
+
+
 def _create_project_temp(parent: PinnedDir, prefix: str, mode: int) -> tuple[str, int]:
     """Create a new, empty temporary entry in ``parent`` and open it for writing.
 
@@ -1258,6 +1364,25 @@ def _create_project_temp(parent: PinnedDir, prefix: str, mode: int) -> tuple[str
     temporary = f"{prefix}{secrets.token_hex(12)}.tmp"
     fd = dir_open(parent, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, mode)
     return temporary, fd
+
+
+def _keep_the_replaced_files_mode(fd: int, mode: int, *, folder: Path, relative: str) -> None:
+    """Give the new file ``fd`` the mode of the file it replaces, ``relative`` in the project, outside .anton.
+
+    The chmod follows set_file_mode's rule: a filesystem that keeps no modes
+    writes the file with the mode it was made with, and any other error
+    refuses the save with a message that names the file and the cause.
+    """
+    try:
+        set_file_mode(fd, mode, folder=folder)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"Cowork couldn't save {relative} in the project: changing its permissions failed "
+                f"({exc.strerror or exc}). Check that the disk that holds the project is writable, and try again."
+            ),
+        ) from exc
 
 
 def _write_bytes_at_project_root(
@@ -1276,7 +1401,12 @@ def _write_bytes_at_project_root(
     if dirs != path.parts[:-1] or name != path.parts[-1]:
         raise ValueError("invalid path component")
 
-    with _opened_pinned_descendant(root, dirs, create=True) as parent:
+    protect = get_app_settings().protect_desktop_project_dirs
+    if protect and dirs:
+        _refuse_another_name(root, dirs[0], ".anton", shown_as=".anton")
+    private = protect and bool(dirs) and dirs[0] == ".anton"
+    folder = _opened_private_descendant(root, dirs[1:]) if private else _opened_pinned_descendant(root, dirs, create=True)
+    with folder as parent:
         try:
             existing = dir_lstat(parent, name)
         except FileNotFoundError:
@@ -1289,11 +1419,21 @@ def _write_bytes_at_project_root(
         # Replacing the entry detaches any pre-existing hardlink. Truncating
         # its inode could edit protected artifact bytes through an ordinary name.
         mode = stat.S_IMODE(existing.st_mode) if existing is not None else 0o644
+        if private:
+            # Only the owner's bits, and at least read and write: a new file
+            # is 0600, and an existing one keeps its owner's execute bit, as
+            # the walk's cut of a second name does (_cut_second_name).
+            mode = (mode & 0o700) | 0o600 if existing is not None else 0o600
         temporary, fd = _create_project_temp(parent, ".cowork-file-", mode)
         try:
             try:
                 if existing is not None and hasattr(os, "fchmod"):
-                    os.fchmod(fd, mode)
+                    # A mount that records no owner refuses this chmod with
+                    # EPERM, and the file is written all the same.
+                    if private:
+                        set_private_file_mode(fd, mode, folder=parent.path, relative="/".join(path.parts))
+                    else:
+                        _keep_the_replaced_files_mode(fd, mode, folder=parent.path, relative="/".join(path.parts))
                 while chunk := source.read(UPLOAD_COPY_CHUNK_BYTES):
                     write_all(fd, chunk)
                 result = os.fstat(fd)
@@ -1357,6 +1497,20 @@ class _ImportTarget:
     backup: str | None = None
     state: str = "untouched"
 
+    @classmethod
+    def from_parts(cls, parts: tuple[str, ...]) -> "_ImportTarget":
+        """Validate even the suffix that a missing parent hides from the disk check."""
+        if not parts:
+            raise _ImportConflict("A file name is required.", "")
+        names: list[str] = []
+        for part in parts:
+            name = validated_child_name(part)
+            if name is None:
+                shown = "/".join((*names, part))
+                raise _ImportConflict(f"{shown} isn't a valid name.", "/".join(parts))
+            names.append(name)
+        return cls(tuple(names))
+
     @property
     def path(self) -> str:
         """The target as a project-relative path."""
@@ -1405,7 +1559,7 @@ class _ProjectImport:
     ) -> None:
         """Hold the pinned project root and each target's path below it."""
         self._root = root
-        self._targets = [_ImportTarget(tuple(parts)) for parts in targets]
+        self._targets = [_ImportTarget.from_parts(parts) for parts in targets]
         self._windows = windows
         self._clock = clock
         self._sleep = sleep
@@ -1430,7 +1584,7 @@ class _ProjectImport:
         files: set[tuple[str, ...]] = set()
         folders: dict[tuple[str, ...], tuple[str, ...]] = {}
         for target in self._targets:
-            if not target.parts or len(target.parts) > _IMPORT_MAX_DEPTH:
+            if len(target.parts) > _IMPORT_MAX_DEPTH:
                 raise _ImportConflict(f"{target.path} is more than {_IMPORT_MAX_DEPTH} folders deep.", target.path)
             key = tuple(_folded(part) for part in target.parts)
             if key in files:
@@ -1527,8 +1681,6 @@ class _ProjectImport:
             current = self._root
             for depth, name in enumerate(target.parts, start=1):
                 shown = "/".join(target.parts[:depth])
-                if not name or os.path.basename(name) != name or name in {".", ".."}:
-                    raise _ImportConflict(f"{shown} isn't a valid name.", target.path)
                 try:
                     found = dir_lstat(current, name)
                 except FileNotFoundError:
@@ -1536,7 +1688,7 @@ class _ProjectImport:
                 if stat.S_ISLNK(found.st_mode):
                     raise _ImportConflict(f"{shown} is a link, so the import won't write through it.", target.path)
                 try:
-                    _existing_entry_name(current, name)
+                    disk_name = _existing_entry_name(current, name)
                 except FileNotFoundError:
                     raise _ImportConflict(
                         f"{shown} matches an existing name that differs only in case or accents. Rename one of them.",
@@ -1545,7 +1697,7 @@ class _ProjectImport:
                 if depth < len(target.parts):
                     if not stat.S_ISDIR(found.st_mode):
                         raise _ImportConflict(f"{shown} is a file, but the import needs a folder there.", target.path)
-                    current = open_pinned_child(current, name)
+                    current = open_pinned_child(current, disk_name)
                     opened.callback(current.close)
                 elif stat.S_ISDIR(found.st_mode):
                     raise _ImportConflict(f"{shown} is a folder, so the file can't be saved there.", target.path)
@@ -2123,6 +2275,7 @@ def _read_project_file(
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
     _require_readable_artifact_file(target, base, scoped, project_name=project_name)
+    _check_anton_before_reading(base, target)
     try:
         resolved_parts = target.relative_to(base.resolve()).parts
     except ValueError as exc:
@@ -2546,7 +2699,7 @@ def _write_project_file(
     try:
         # The selector only chooses an already-pinned scoped project handle.
         st = _write_project_bytes(project_name, path, encoded, scoped)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
         if instructions_context is not None:
             _compensate_instruction_write(
                 instructions_context,
@@ -2554,6 +2707,9 @@ def _write_project_file(
                 path,
                 scoped,
             )
+        if isinstance(exc, PrivateFolderRefused):
+            # Its message names the entry and what to do; the app answers 409.
+            raise
         raise HTTPException(status_code=404, detail="File not found")
     except Exception:
         if instructions_context is not None:
@@ -2763,9 +2919,32 @@ def _sharepoint_import_request(body: Any) -> _SharePointImportRequest:
     return _SharePointImportRequest(item_ids=distinct, **text)
 
 
+_RESERVED_IMPORT_FOLDER = "This folder is reserved for Cowork."
+
+
 def _reserved_import_folder(name: str) -> bool:
     """Whether a top-level project folder is Cowork's own and closed to imports."""
     return name.casefold() in SERVER_PROJECT_FOLDERS
+
+
+def _opens_anton(root: PinnedDir, name: str) -> bool:
+    """Whether the top-level ``name`` opens the project's .anton under another name.
+
+    A Windows volume gives .anton an 8.3 short name such as ANTON~1, which
+    has no leading dot, so the import's dot rule lets it through. The import
+    refuses it as a folder reserved for Cowork before anything is written,
+    and again just before its files move into place (_refuse_an_anton_alias):
+    .anton is written only through private_project_folder, and the exact-name
+    check in _ProjectImport.check would otherwise refuse it later as a
+    variant in case or accents.
+    """
+    return name != ".anton" and _same_entry(root, name, ".anton") is True
+
+
+def _refuse_an_anton_alias(root: PinnedDir, tops: Iterable[str]) -> None:
+    """Answer 400 when a top-level folder the import writes opens the project's .anton (_opens_anton)."""
+    if any(_opens_anton(root, top) for top in tops):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESERVED_IMPORT_FOLDER)
 
 
 def _import_folder_parts(folder: str, scoped: ScopedSession) -> tuple[str, ...]:
@@ -2776,7 +2955,7 @@ def _import_folder_parts(folder: str, scoped: ScopedSession) -> tuple[str, ...]:
     if any(part.startswith(".") for part in path.parts):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid path")
     if _reserved_import_folder(path.parts[0]):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This folder is reserved for Cowork.")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESERVED_IMPORT_FOLDER)
     _require_workspace_path(path, scoped)
     return path.parts
 
@@ -2843,14 +3022,16 @@ def import_sharepoint_files(
             root = _detached_root(directory)
         held.callback(root.close)
         scoped.close()
+        _refuse_an_anton_alias(root, folder[:1])
         try:
             with SharePointClient(key) as client:
                 deadline = client.import_deadline()
                 plan = client.plan_import(site_url, request.drive_id, request.item_ids)
-                if not folder and any(_reserved_import_folder(f.parts[0]) for f in plan.files):
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST, detail="This folder is reserved for Cowork."
-                    )
+                # The top-level folders the import writes: the destination's, or each picked file's.
+                tops = folder[:1] or [f.parts[0] for f in plan.files]
+                if any(_reserved_import_folder(top) for top in tops):
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESERVED_IMPORT_FOLDER)
+                _refuse_an_anton_alias(root, tops)
                 budget = DownloadBudget()
                 sizes: list[int] = []
                 with _ProjectImport(root, [(*folder, *f.parts) for f in plan.files]) as writer:
@@ -2862,6 +3043,11 @@ def import_sharepoint_files(
                                 client.download(plan.site, plan.drive_id, item_id, sink, budget, deadline)
                             ),
                         )
+                    # A turn can make .anton while the files download, and a
+                    # Windows volume can give it a short name such as ANTON~1
+                    # that a top-level folder here then opens. The check runs
+                    # again, and a refusal here rolls the import back.
+                    _refuse_an_anton_alias(root, tops)
                     writer.commit()
         except SharePointError as exc:
             raise _sharepoint_import_error(exc) from exc
@@ -3134,6 +3320,7 @@ def _preview_mount_file(
     target = _safe_relpath(req.path, base)
     _require_workspace_access(target, base, scoped)
     _require_readable_artifact_file(target, base, scoped, project_name=req.name)
+    _check_anton_before_reading(base, target)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     if target.suffix.lower() not in (".html", ".htm"):
@@ -3221,6 +3408,8 @@ def _preview_asset(
                 raise HTTPException(status_code=404, detail="Asset not found")
         except OSError as exc:
             raise HTTPException(status_code=404, detail="Asset not found") from exc
+    # A mount taken on an .html at the project root reaches .anton too.
+    _check_anton_before_reading(mount.project_base, target)
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     return _pinned_stream(
         target,
@@ -3250,6 +3439,7 @@ def _download_project_file(
     target = _safe_relpath(path, base)
     _require_workspace_access(target, base, scoped)
     _require_readable_artifact_file(target, base, scoped, project_name=project_name)
+    _check_anton_before_reading(base, target)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
