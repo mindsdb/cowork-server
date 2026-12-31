@@ -144,6 +144,11 @@ class ConnectorSpecRegistry:
                 notes[engine] = text
         return notes
 
+    def turn_notes_for(self, engines: Iterable[str]) -> dict[str, str]:
+        """engine -> the notes an agent turn gets: usage_notes_for here, since a
+        built-in's notes already cover its fields. ConnectorCatalog adds to it."""
+        return self.usage_notes_for(engines)
+
     def mcp_engines(self) -> frozenset[str]:
         """Engines whose spec offers an ``mcp`` connect method."""
         return frozenset(
