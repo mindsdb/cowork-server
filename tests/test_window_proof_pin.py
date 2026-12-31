@@ -201,6 +201,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/library/pages/{page_id}/linear-sync/resolve", ("POST",)): (
         "choose which competing edit to the person's Library page and Linear document to keep"
     ),
+    ("/api/v1/factory/library/pages/{page_id}/passage-writer", ("POST",)): (
+        "read which agent wrote the passage the person selected"
+    ),
     ("/api/v1/factory/library/pages/{page_id}/threads", ("GET",)): "read private comments before the user shares them",
     ("/api/v1/factory/library/pages/{page_id}/threads", ("POST",)): "leave a local comment in the user's name",
     ("/api/v1/factory/library/pages/{page_id}/threads/{thread_id}", ("PATCH",)): (

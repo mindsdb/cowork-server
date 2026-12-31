@@ -2081,6 +2081,19 @@ class WorkspaceManager:
             ).stdout.strip()
         return index_commit, files_commit
 
+    def save_files(self, worktree: Path, head: str) -> str:
+        """Commit a worktree's uncommitted files, untracked ones included, without touching its index or branch.
+        Answers the commit, which ``put_back_files`` reads. The caller keeps a reference to it."""
+        with self._mutation_lock:
+            return self._save_worktree_state(worktree, head)[1]
+
+    def put_back_files(self, worktree: Path, files_commit: str) -> None:
+        """Give a clean worktree the files and the staged state that ``save_files`` committed."""
+        # Files first, then the index on its own, so staged and
+        # unstaged versions of a file both come back.
+        self.git.run(worktree, "read-tree", "-u", "--reset", f"{files_commit}^{{tree}}")
+        self.git.run(worktree, "read-tree", f"{files_commit}^1^{{tree}}")
+
     def restore(
         self,
         key: str,
@@ -2127,10 +2140,7 @@ class WorkspaceManager:
             target = branch or metadata["head"]
             self.git.run(source, "worktree", "add", *(() if branch else ("--detach",)), str(actual), target)
             try:
-                # Files first, then the index on its own, so staged and
-                # unstaged versions of a file both come back.
-                self.git.run(actual, "read-tree", "-u", "--reset", f"{metadata['files']}^{{tree}}")
-                self.git.run(actual, "read-tree", f"{metadata['index']}^{{tree}}")
+                self.put_back_files(actual, metadata["files"])
             except Exception:
                 self.git.run(source, "worktree", "remove", "--force", str(actual), check=False)
                 self.git.run(source, "worktree", "prune", check=False)

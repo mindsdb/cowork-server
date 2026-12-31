@@ -171,9 +171,20 @@ class SubSessionReport(BaseModel):
     to: Literal["parent", "findings"] = "parent"
     #: When its latest report arrived. A press clears it, so "Report, then end" waits for the report it asked for.
     arrived_at: AwareDatetime | None = None
-    #: The one message the latest press asked for, which may wake a parent in Bypass permissions
-    #: (``mail_wake._mailbox``). Every later message is ordinary mail.
-    mail_id: str | None = None
+
+
+class ReportAsk(BaseModel):
+    """Where the latest press of "Report to {agent}" stands, from the press to the one message it asks for. That message
+    may wake a parent in Bypass permissions, so only the turn that the press's line opened can send it."""
+
+    line: str
+    #: ``waiting`` until the line goes to the agent, ``given`` until its turn starts, ``open`` while that turn runs, and
+    #: ``over`` once it ended with no report.
+    stage: Literal["waiting", "given", "open", "over"] = "waiting"
+    #: The turn the line opened, or the running one it was typed into.
+    turn_index: int | None = None
+    #: The report as it stood before the press, which a line that never goes brings back.
+    before: SubSessionReport | None = None
 
 
 class SessionRow(BaseModel):
@@ -333,6 +344,10 @@ class SessionProjection(SessionRow):
     mail_holds: dict[str, MailWakeReason] = Field(default_factory=dict)
     mail_delivered_through: AwareDatetime | None = None
     mail_wake_offers: list[MailWakeOffer] = Field(default_factory=list)
+    #: The latest press for a sub-session's report, until the report it asked for arrives or its line is dropped.
+    report_ask: ReportAsk | None = None
+    #: The messages that presses asked for, which may wake a parent in Bypass permissions (``mail_wake._asked_report``).
+    asked_reports: list[str] = Field(default_factory=list)
 
     # Sequence survives lossy redaction and truncation of an ask's ID.
     blocking_asks: dict[int, BlockingAsk] = Field(default_factory=dict)
@@ -532,6 +547,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         return previous
     if previous and event.at < previous.launched_at:
         return previous
+    reports = without_waiting_report(previous) if previous else None
     # A crash can leave the row on the start prompt of a confirmed Resume. The restore after it keeps the agent
     # Stopped for the Resume that typed nothing.
     held = previous.held_stop if previous else None
@@ -602,7 +618,8 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         session_id=event.session_id, project_id=event.project_id, work_item_id=event.work_item_id,
         name=previous.name if previous is not None and launch.relaunch is None else launch.name,
         flow_agent=launch.flow_agent, sub_session=launch.sub_session, stage_steps=launch.stage_steps,
-        sub_session_report=previous.sub_session_report if previous else None,
+        sub_session_report=reports.sub_session_report if reports else None,
+        asked_reports=reports.asked_reports if reports else [],
         harness=event.harness, pick=pick, state="stopped" if stopped else "starting",
         state_since=previous.state_since if stopped else event.at, last_signal_at=event.at,
         line_code=line, action_code="resume" if stopped or offers_continue else None,
@@ -653,7 +670,7 @@ def without_deleted_turns(row: SessionProjection, *, at: datetime) -> SessionPro
     start is gone. The agent's next tool use or turn makes it Working again.
     """
     deleted = row.stop_turn_index if row.state in _TURN_STATES else row.deleted_turn_index
-    row = row.model_copy(update={"turn_index": None, "deleted_turn_index": deleted,
+    row = without_waiting_report(row).model_copy(update={"turn_index": None, "deleted_turn_index": deleted,
                                  "resume_after_seq": None, "resume_input_digest": None, "resume_confirmed_at": None})
     if row.state == "working":
         return _transition(row, "idle", "idle", at)
@@ -1033,22 +1050,74 @@ def _ran_late(event: FactoryEventRow) -> bool:
     return ran_late(data)
 
 
+def _report_ask_after(row: SessionProjection, ask: ReportAsk, event: FactoryEventRow) -> ReportAsk:
+    """``ask`` once ``event`` gave the agent its line, started a turn or ended one."""
+    if event.kind == "sub_session.report_line" and event.data["state"] == "given":
+        if row.harness not in HOSTED_HARNESSES:
+            # Code queues the line and an Anton chat starts a turn on it, so the next turn is the line's.
+            return ask.model_copy(update={"stage": "given"})
+        if ask.stage == "waiting":
+            # Typed into a running turn, the line reaches the agent at that turn's next step.
+            running = row.state in _TURN_STATES
+            return ask.model_copy(update={"stage": "open" if running else "given",
+                                          "turn_index": row.turn_index if running else None})
+    elif event.kind == "turn.started":
+        # The hook of a turn can land before desktop main says that it typed the line, and a line typed as a turn ended
+        # opens the next one. Both turns carry the line.
+        if ask.stage == "given" or ask.line in (event.data.get("prompt") or ""):
+            return ask.model_copy(update={"stage": "open", "turn_index": event.data["turn_index"]})
+    if ask.stage == "open" and (row.state not in _TURN_STATES or row.turn_index != ask.turn_index):
+        return ask.model_copy(update={"stage": "over"})
+    return ask
+
+
 def _reported(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
-    """The sub-session's row after a press of "Report to {agent}", or after a report of its own arrived."""
+    """The sub-session's row after a press of "Report to {agent}", after its line went or was dropped, or after a report
+    arrived. While the line still waits, what the agent sends is not the report the press asked for."""
     if row.sub_session is None:
         return row
-    report = row.sub_session_report or SubSessionReport()
-    data = event.data
+    report, ask, data = row.sub_session_report or SubSessionReport(), row.report_ask, event.data
     if event.kind == "sub_session.report_asked" and event.source == "window":
-        report = SubSessionReport(asked_at=event.at, to=data["to"])
-    elif event.kind == "mail.sent" and data.get("to_session_id") == row.sub_session.parent_session_id:
-        first = report.asked_at is not None and report.mail_id is None
-        report = report.model_copy(update={"arrived_at": event.at, "mail_id": data["mail_id"] if first else report.mail_id})
-    elif event.kind == "report.written" and data.get("report_kind") == "findings" and report.to == "findings":
-        report = report.model_copy(update={"arrived_at": event.at})
-    else:
+        return row.model_copy(update={
+            "sub_session_report": SubSessionReport(asked_at=event.at, to=data["to"]),
+            "report_ask": ReportAsk(line=data["line"], before=row.sub_session_report),
+        })
+    if ask is not None and event.kind == "sub_session.report_line" and data["state"] == "dropped":
+        return row.model_copy(update={"sub_session_report": ask.before, "report_ask": None})
+    if event.kind == "mail.sent" and data.get("to_session_id") == row.sub_session.parent_session_id:
+        if ask is not None and ask.stage in ("waiting", "given"):
+            return row
+        asked = ask is not None and ask.stage == "open"
+        return row.model_copy(update={
+            "sub_session_report": report.model_copy(update={"arrived_at": event.at, "to": "parent"}),
+            "report_ask": None,
+            "asked_reports": [*row.asked_reports, data["mail_id"]] if asked else row.asked_reports,
+        })
+    if event.kind == "report.written" and data.get("report_kind") == "findings":
+        # The parent may end after the press, so the report the press sent there lands in the findings instead.
+        if (report.asked_at is None or (ask is not None and ask.stage in ("waiting", "given"))
+                or (report.to == "parent" and report.arrived_at is not None)):
+            return row
+        return row.model_copy(update={
+            "sub_session_report": report.model_copy(update={"arrived_at": event.at, "to": "findings"}),
+        })
+    if event.kind == "turn.started" and data.get("opened_by") == "user" and report.arrived_at is not None:
+        # The person gave it more to do, which no report covers yet, so it waits on them again.
+        return row.model_copy(update={"sub_session_report": None, "report_ask": None})
+    if ask is None or (after := _report_ask_after(row, ask, event)) == ask:
         return row
-    return row.model_copy(update={"sub_session_report": report})
+    return row.model_copy(update={"report_ask": after})
+
+
+def without_waiting_report(row: SessionProjection) -> SessionProjection:
+    """The row once its process ends or its records go: a press whose line never went is taken back."""
+    ask = row.report_ask
+    if ask is None:
+        return row
+    return row.model_copy(update={
+        "report_ask": None,
+        "sub_session_report": ask.before if ask.stage in ("waiting", "given") else row.sub_session_report,
+    })
 
 
 def reduce_session(current: SessionProjection | None, event: FactoryEventRow) -> SessionProjection | None:
