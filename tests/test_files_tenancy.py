@@ -7,6 +7,7 @@ bound scope (never one derived from the conversation row).
 from __future__ import annotations
 
 import io
+import os
 from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
@@ -803,27 +804,149 @@ def test_stage_instructions_clears_removed_instructions_in_place(tmp_path):
     assert dest.stat().st_ino == inode   # same inode: cached pod handles stay valid
 
 
+@pytest.mark.skipif(os.name == "nt", reason="cloud staging uses descriptor-relative opens")
 def test_stage_instructions_clear_does_not_follow_a_symlink_planted_after_the_check(
     tmp_path, monkeypatch
 ):
-    """TOCTOU at the use site: safe_join resolves and checks, but is documented
-    as non-atomic — a symlink the pod swaps in after the check must fail the
-    truncate (O_NOFOLLOW → ELOOP), not empty the file it points at. unlink
-    didn't follow symlinks; the in-place clear must not either."""
+    """Swap the file after the directory has been pinned, just before the clear."""
     import cowork.services.files as files_mod
+
     conv = str(uuid4())
     proj = tmp_path / "proj"
     victim = tmp_path / "victim.md"
     victim.write_text("another tenant's data")
     link = proj / "conversations" / conv / ".anton" / "anton.md"
     link.parent.mkdir(parents=True)
-    link.symlink_to(victim)
-    # Simulate the swap landing after the containment check: hand the caller
-    # the unresolved path, as if the link appeared a moment later.
-    monkeypatch.setattr(files_mod, "safe_join", lambda base, *parts: link)
+    link.write_text("old instructions")
+    real_open = files_mod.dir_open
 
+    def swap(parent, name, flags, mode=0o777):
+        if parent.path == link.parent and name == link.name:
+            link.unlink()
+            link.symlink_to(victim)
+        return real_open(parent, name, flags, mode)
+
+    monkeypatch.setattr(files_mod, "dir_open", swap)
     assert files_mod.stage_project_instructions(proj, conv) is False
+    assert link.is_symlink()
     assert victim.read_text() == "another tenant's data"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="mode recovery is for POSIX cloud workers")
+@pytest.mark.parametrize("clear", [False, True])
+def test_strict_instruction_staging_restores_access_before_refresh_or_clear(tmp_path, clear):
+    from cowork.services.files import stage_project_instructions
+
+    conv = str(uuid4())
+    project = tmp_path / "project"
+    source = project / ".anton" / "anton.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("arranca means OLD COMMAND")
+    assert stage_project_instructions(project, conv, strict=True)
+    workspace = project / "conversations" / conv
+    staged = workspace / ".anton" / "anton.md"
+    inode = staged.stat().st_ino
+    if clear:
+        source.unlink()
+    else:
+        source.write_text("arranca means CAMPAIGN STARTED")
+    staged.parent.chmod(0)
+    workspace.chmod(0)
+    try:
+        assert stage_project_instructions(project, conv, strict=True) is (not clear)
+        assert staged.read_bytes() == (b"" if clear else b"arranca means CAMPAIGN STARTED")
+        assert staged.stat().st_ino == inode
+        for folder in (workspace, staged.parent):
+            assert folder.stat().st_mode & 0o700 == 0o700
+    finally:
+        workspace.chmod(0o700)
+        staged.parent.chmod(0o700)
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_failed_instruction_refresh_or_clear_raises_for_strict_callers(tmp_path, monkeypatch, clear):
+    from cowork.services import files
+
+    project, conv = tmp_path / "project", uuid4()
+    source = project / ".anton" / "anton.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("old command")
+    assert files.stage_project_instructions(project, conv)
+    staged = project / "conversations" / str(conv) / ".anton" / "anton.md"
+    if clear:
+        source.unlink()
+    else:
+        source.write_text("new command")
+
+    def denied(fd, size):
+        raise PermissionError("cannot clear stale content")
+
+    monkeypatch.setattr(files.os, "ftruncate", denied)
+    with pytest.raises(PermissionError, match="cannot clear stale content"):
+        files.stage_project_instructions(project, conv, strict=True)
+    assert files.stage_project_instructions(project, conv) is False
+    assert staged.read_text() == "old command"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="cloud staging uses descriptor-relative opens")
+@pytest.mark.parametrize("part", ["conversations", "workspace", ".anton", "anton.md", "hardlink"])
+def test_strict_instruction_staging_refuses_redirected_destinations(tmp_path, part):
+    from cowork.services.files import stage_project_instructions
+
+    project, conv = tmp_path / "project", str(uuid4())
+    source = project / ".anton" / "anton.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("new instructions")
+    segments = ("conversations", conv, ".anton", "anton.md")
+    index = {"conversations": 0, "workspace": 1, ".anton": 2, "anton.md": 3, "hardlink": 3}[part]
+    planted = project.joinpath(*segments[:index + 1])
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "unrelated"
+    victim = target.joinpath(*segments[index + 1:])
+    victim.parent.mkdir(parents=True, exist_ok=True)
+    victim.write_bytes(b"private")
+    if part == "hardlink":
+        os.link(victim, planted)
+    else:
+        planted.symlink_to(target, target_is_directory=index < 3)
+    with pytest.raises(OSError):
+        stage_project_instructions(project, conv, strict=True)
+    assert victim.read_bytes() == b"private"
+
+
+def test_strict_instruction_staging_detects_incomplete_writes(tmp_path, monkeypatch):
+    from cowork.services import files
+
+    project, conv = tmp_path / "project", uuid4()
+    source = project / ".anton" / "anton.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("use the current command")
+    real_write = files.write_all
+    monkeypatch.setattr(files, "write_all", lambda fd, data: real_write(fd, b"x" * len(data)))
+    with pytest.raises(OSError, match="instructions changed"):
+        files.stage_project_instructions(project, conv, strict=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="cloud staging uses descriptor-relative opens")
+def test_strict_instructions_refuse_a_replaced_workspace_folder(tmp_path, monkeypatch):
+    from cowork.services import files
+
+    project, conv = tmp_path / "project", uuid4()
+    source = project / ".anton" / "anton.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("new command")
+    staged = project / "conversations" / str(conv) / ".anton"
+    real_write = files.write_all
+
+    def swap(fd, data):
+        real_write(fd, data)
+        staged.rename(staged.with_name("previous"))
+        staged.mkdir()
+        (staged / "anton.md").write_text("stale command")
+
+    monkeypatch.setattr(files, "write_all", swap)
+    with pytest.raises(OSError, match="staged instructions changed"):
+        files.stage_project_instructions(project, conv, strict=True)
 
 
 def test_stage_instructions_removal_does_not_rewrite_an_empty_copy(tmp_path):
