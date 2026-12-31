@@ -314,12 +314,14 @@ def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:
     that path needs ``os.replace`` instead, pinned the same way so the
     destination cannot be swapped for a link between the check and the write.
     """
-    if not (is_child_name(source_name) and is_child_name(destination_name)):
+    source = validated_child_name(source_name)
+    destination = validated_child_name(destination_name)
+    if source is None or destination is None:
         raise ValueError("Replace paths must be direct-child names")
     if d.fd is not None:
-        os.replace(source_name, destination_name, src_dir_fd=d.fd, dst_dir_fd=d.fd)
+        os.replace(source, destination, src_dir_fd=d.fd, dst_dir_fd=d.fd)
     else:
-        os.replace(d.path / source_name, d.path / destination_name)
+        os.replace(d.path / source, d.path / destination)
 
 
 def retry_while_file_is_held(*, operation: Callable[[], None]) -> None:
@@ -347,12 +349,13 @@ def dir_mkdir(d: PinnedDir, name: str, mode: int = 0o777) -> None:
 
 
 def dir_rmdir(d: PinnedDir, name: str) -> None:
-    if not is_child_name(name):
+    child = validated_child_name(name)
+    if child is None:
         raise ValueError("Directory removal path must be a direct-child name")
     if d.fd is not None:
-        os.rmdir(name, dir_fd=d.fd)
+        os.rmdir(child, dir_fd=d.fd)
     else:
-        os.rmdir(d.path / name)
+        os.rmdir(d.path / child)
 
 
 def dir_rmtree(d: PinnedDir, name: str) -> None:
@@ -546,6 +549,16 @@ def pinned_dir(
     base = Path(base)
     if create:
         base.mkdir(parents=True, exist_ok=True)
+    with pinned_existing_dir(base, nofollow_base=nofollow_base) as directory:
+        yield directory
+
+
+@contextmanager
+def pinned_existing_dir(base: Path, *, nofollow_base: bool = False) -> Iterator[PinnedDir]:
+    """Pin a directory without creating it or any missing parent.
+
+    Windows callers hold a path and check it when opening the child.
+    """
     if _IS_WINDOWS:
         yield PinnedDir(None, base)
         return

@@ -2620,6 +2620,20 @@ def test_a_linked_anton_folder_is_refused_saying_it_is_a_link(project, tmp_path)
     assert list(elsewhere.iterdir()) == []
 
 
+def test_a_desktop_read_creates_neither_the_project_nor_its_private_folder(desktop, project, tmp_path):
+    private_project.check_before_reading(project)
+    assert not (project / ".anton").exists()
+
+    missing = tmp_path / "missing" / "project"
+    if os.name == "nt":
+        # The path-only pin first observes the missing folder at the .anton lookup.
+        private_project.check_before_reading(missing)
+    else:
+        with pytest.raises(FileNotFoundError):
+            private_project.check_before_reading(missing)
+    assert not missing.parent.exists()
+
+
 def test_a_linked_project_folder_is_refused_saying_it_is_a_link(tmp_path):
     real = tmp_path / "real"
     real.mkdir()

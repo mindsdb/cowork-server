@@ -108,6 +108,7 @@ from cowork.common.paths import (
     open_fd,
     open_pinned_child,
     pinned_dir,
+    pinned_existing_dir,
     read_bounded,
 )
 
@@ -562,7 +563,7 @@ def pinned_project(base: Path) -> Iterator[PinnedDir]:
     """
     with ExitStack() as opened:
         try:
-            project = opened.enter_context(pinned_dir(base, nofollow_base=True))
+            project = opened.enter_context(pinned_existing_dir(base, nofollow_base=True))
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR) and os.path.islink(base):
                 raise PrivateFolderRefused(_PROJECT_IS_A_LINK, reason="link") from exc
