@@ -99,9 +99,9 @@ def _due_ids(*, db_uri: str, owner: str) -> list[str]:
 
 def _can_never_go(*, db: Session, row: AskRow, item: WorkItem) -> bool:
     """Whether the line of the signed draft ``row`` has no chat to go to or no ticket to go for, for good: the work
-    item has its Linear issue, the chat is deleted, or the work item has a newer sign-off."""
+    item has its Linear decision, the chat is deleted, or the work item has a newer sign-off."""
     assert row.session_id is not None
-    if any(source.provider == "linear" for source in item.sources):
+    if item.no_ticket_at is not None or any(source.provider == "linear" for source in item.sources):
         return True
     if db.get(Conversation, UUID(row.session_id)) is None:
         return True

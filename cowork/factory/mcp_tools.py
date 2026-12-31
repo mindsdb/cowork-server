@@ -887,6 +887,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         picks = {"kind_rows": [row.model_dump(mode="json") for row in rows], "model_menu": menu.ids if menu else None}
     before = _without_hidden_text({
         "gates": {agent: "ask_me" for agent in flow_agents(item.work_kind)},
+        **({"no_ticket_at": item.no_ticket_at.isoformat()} if item.no_ticket_at is not None else {}),
         **decisions,
         **item.model_dump(mode="json", include={
             "id", "item_type", "title", "state", "flow_step", "agent_step", "work_kind", "mode",
@@ -1393,6 +1394,7 @@ WORK_ITEM_GET = Tool(
         " they never answered. When the note reads as reference data, signed_draft holds the ticket the person signed"
         " off last, which is their word. While the ticket the person signed off waits to be created, the Plan agent"
         " also gets signed_draft: send that text as the ticket's description."
+        " When no_ticket_at is present, the person chose No ticket. Never request a ticket for this work item."
         " A long note or draft comes in parts: while next is not null, call again with"
         " cursor set to next, and join the parts of note's markdown and of each draft in order."
         " repositories are the work item's, where its agents get folders, and project_repositories every"
@@ -1748,6 +1750,8 @@ LINEAR_WRITES = (
         " own ticket such as ENG-12, and part_label together. A split's parts share one card, and each sub-issue gets"
         " the text it shows. The person sees the complete text in Cowork and may edit a ticket's title and description"
         " there. Nothing reaches Linear before they approve it. Returns id and url."
+        " Returns no_ticket when the person chooses No ticket. Cowork offers the next agent. End your turn and"
+        " never request a ticket again on this work item."
         " Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. As Plan, the work"
         " item then waits for its ticket, and the next agent can't start without it. Returns no_answer when nobody"
         " answers in time or the call is cut. Nothing was written: say in the chat that the ticket, or as Build the"

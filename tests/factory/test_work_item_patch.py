@@ -13,12 +13,13 @@ from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import stream_position
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import FactoryWorkItemRepositoryRow, FactoryWorkItemRow
+from cowork.factory.models import FactoryEventRow, FactoryWorkItemRepositoryRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import (
     PR_FIX, RepositorySelection, WorkItemCreate, WorkItemRepository, new_work_item_id, short_work_item_id,
 )
 from cowork.factory.work_items import (
-    add_repository_in_transaction, create_work_item, get_work_item, record_branch, set_agent_kind_pick, start_work_item,
+    add_repository_in_transaction, create_work_item, get_work_item, record_branch, record_no_ticket_in_transaction,
+    set_agent_kind_pick, start_work_item,
 )
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
@@ -45,6 +46,35 @@ def work_item_api(factory_home, factory_work_item_project, monkeypatch):
         yield client, item
     finally:
         client.close()
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_no_ticket_survives_a_kind_change_and_a_restart_but_cannot_be_patched(work_item_api, factory_home):
+    client, item = work_item_api
+    path = f"/api/v1/factory/work-items/{item.id}"
+    proof = {app_secret.WINDOW_PROOF_HEADER: PROOF}
+    db_uri = factory_home.db_uri
+    assert item.no_ticket_by is None and item.no_ticket_at is None
+    for body in ({"no_ticket_by": "owner"}, {"no_ticket_at": "2026-12-20T12:00:00Z"}):
+        assert client.patch(path, headers=proof, json=body).status_code == 422
+    with write_transaction(db_uri=db_uri) as session:
+        choice = record_no_ticket_in_transaction(session=session, owner_user_id="owner", work_item_id=item.id)
+    assert choice.no_ticket_at is not None and choice.no_ticket_by == "owner"
+    with write_transaction(db_uri=db_uri) as session:
+        assert record_no_ticket_in_transaction(session=session, owner_user_id="owner", work_item_id=item.id) == choice
+    changed = client.patch(path, headers=proof, json={"work_kind": "feature"})
+    assert changed.status_code == 200 and changed.json()["work_kind"] == "feature"
+    run_factory_migrations(db_uri=db_uri)
+    reopened = get_work_item(db_uri=db_uri, owner_user_id="owner", work_item_id=item.id)
+    assert (reopened.no_ticket_at, reopened.no_ticket_by) == (choice.no_ticket_at, "owner")
+    with read_transaction(db_uri=db_uri) as session:
+        events = session.exec(select(FactoryEventRow).where(
+            FactoryEventRow.work_item_id == item.id, FactoryEventRow.kind == "work_item.changed",
+        )).all()
+        recorded, = [event for event in events if "no_ticket_at" in event.data]
+        assert recorded.user_id == "owner"
+        assert recorded.data["no_ticket_by"] == {"old": None, "new": "owner"}
+        assert recorded.data["no_ticket_at"] == {"old": None, "new": choice.model_dump(mode="json")["no_ticket_at"]}
 
 
 @pytest.mark.usefixtures("handoff_held")

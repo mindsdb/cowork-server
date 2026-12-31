@@ -14,6 +14,7 @@ from sqlmodel import select
 from cowork import capability_tokens
 from cowork.factory import codex_permission_asks, linear_permission_hooks, linear_provider, linear_writes, mcp_tools
 from cowork.factory.ask_answers import AskError
+from cowork.factory.handoff_answers import answer_gate
 from cowork.factory.ask_broker import settle_in_transaction
 from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_TEAM_MISSING
 from cowork.factory.contract import (
@@ -111,6 +112,35 @@ async def test_one_card_answers_the_hook_and_the_call_consumes_its_exact_draft(
         assert output["message"] == "ask_denied"
         assert not provider.created
     assert [ask.ask_id for ask in asks(scope) if ask.linear_write] == [row.ask_id]
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])
+async def test_no_ticket_stops_the_hook_and_direct_call(
+    caller, factory_work_item_project, provider, monkeypatch, harness,
+):
+    _, scope, sid, token, client = world(caller, factory_work_item_project, harness=harness)
+    _version(scope)
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=CREATE.description)
+    gate, = asks(scope)
+    answer_gate(db_uri=scope.db_uri, owner=scope.user_id, ask_id=gate.ask_id,
+                body={"decision": "sign_off", "opened_seq": gate.opened_seq})
+    monkeypatch.setattr(mcp_tools, "factory_owner_user_id", lambda: scope.user_id)
+    args = dict(scope=scope, sid=sid, name="linear_issue_create", arguments=CREATE.model_dump(mode="json"))
+    pending = asyncio.create_task(_native(client, **args))
+    card = await wait_for_ask(scope, pending)
+    ask_answer(scope, card.ask_id, decision="no_ticket")
+    denied = {"behavior": "deny", "message": "no_ticket"}
+    assert (await pending)["hookSpecificOutput"]["decision"] == denied
+    build, = [row for row in asks(scope) if row.kind == "next_agent"]
+    assert build.state == "open" and build.proposal["flow_agent"] == "build"
+    monkeypatch.setattr(linear_provider, "LinearProvider", lambda **_: pytest.fail("Unexpected Linear request"))
+    assert (await _native(client, **args, request_id=8))["hookSpecificOutput"]["decision"] == denied
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(Project, UUID(scope.project_id)).code_connections = []
+    reply = await _tool(client, **args)
+    assert reply["isError"] and reply["content"][0]["text"] == "no_ticket"
+    assert [row.ask_id for row in asks(scope) if row.linear_write] == [card.ask_id]
+    assert not provider.created
 
 
 @pytest.mark.parametrize("harness", ["claude_code", "codex_tab"])

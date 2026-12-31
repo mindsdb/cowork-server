@@ -493,7 +493,9 @@ def test_start_work_says_what_to_do_after_each_answer_that_creates_no_ticket():
     the step names each code the create call answers when no ticket exists, with what to do next."""
     body = prose("start-work")
     step = body[body.index("4. create the ticket."):]
-    in_order(step, "cowork offers no next agent before it exists",
+    in_order(step, "if it shows no_ticket_at, skip this step on every attempt",
+             "on no ticket, the call returns no_ticket", "offers the next agent without a linear issue",
+             "end your turn and never request the ticket again", "create it later in properties",
              "not now, the call returns ask_denied", "ask again only when the person asks for the ticket",
              "on no_answer, nothing was written", "say in the chat that the ticket still waits, end your turn, and call "
              "again when the person returns",
@@ -504,7 +506,8 @@ def test_start_work_says_what_to_do_after_each_answer_that_creates_no_ticket():
 
 def test_a_plan_that_runs_again_creates_the_ticket_from_the_draft_the_person_already_signed():
     body = prose("start-work")
-    in_order(body[body.index("4. create the ticket."):], "when you run again, work_item_get already shows your sign_off "
+    in_order(body[body.index("4. create the ticket."):], "when you run again with the ticket still due, "
+             "work_item_get already shows your sign_off "
              "answered with decision sign_off, and the work item has no linear issue", "write no new draft", "report create_ticket",
              "linear_issue_create with the signed_draft from work_item_get")
 
@@ -722,6 +725,13 @@ def test_claude_code_writers_report_after_the_go_and_keep_their_plan_whole(name,
     assert (split in text) == (name == "kickoff-ticket")
     # The plan-mode rule, Build's split, the ExitPlanMode plan and its bound, then the Codex sentence with its own.
     in_order(text, plan_mode, *([split] if name == "kickoff-ticket" else []), present, whole, "In a Codex session")
+
+
+def test_build_and_review_work_from_the_signed_plan_without_requesting_a_ticket():
+    in_order(prose("kickoff-ticket"), "without a linked linear issue", "skip sub-issues",
+             "never request a parent ticket", "with a linked linear issue", "linear_issue_create")
+    in_order(prose("review-own-pr"), "without a ticket", "review against the signed plan", "never request a ticket")
+    in_order(prose("work-item-format"), "no_ticket_at", "no linked linear issue", "skip filing", "properties")
 
 
 def test_builds_child_only_completes_its_part_and_the_parent_owns_combined_prs():

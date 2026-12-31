@@ -10,6 +10,11 @@ from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_provider import LinearProvider, _refuses_unexpected_replies
 
 
+class DocumentAccount(BaseModel):
+    workspace_id: str
+    viewer_id: str
+
+
 class DocumentIdentity(BaseModel):
     issue_id: str
     workspace_id: str
@@ -23,6 +28,8 @@ class DocumentBody(BaseModel):
 
 class DocumentProvider(LinearProvider):
     container_kind: Literal["issue", "project"] = "issue"
+    #: On the first sync after a ticket approval, the team's key might now belong to a different team.
+    approved_team_id: str | None = None
 
     @cached_property
     def _account_call(self):
@@ -32,12 +39,19 @@ class DocumentProvider(LinearProvider):
         return self._account_call(query=query, variables=variables)
 
     @_refuses_unexpected_replies
+    def account(self) -> DocumentAccount:
+        """Use the same pinned connection for the window's account check and the write it approves."""
+        viewer = self._query("query FactoryDocumentViewer { viewer { id organization { id } } }")["viewer"]
+        return DocumentAccount(workspace_id=viewer["organization"]["id"], viewer_id=viewer["id"])
+
+    @_refuses_unexpected_replies
     def identify(self, ref: str) -> DocumentIdentity:
         issue = self._linked_issue(ref)
         if issue.archived:
             raise LinearRefusal("out_of_scope")
-        viewer = self._query("query FactoryDocumentViewer { viewer { id organization { id } } }")["viewer"]
-        return DocumentIdentity(issue_id=issue.id, workspace_id=viewer["organization"]["id"], viewer_id=viewer["id"])
+        if self.approved_team_id is not None and issue.team.id != self.approved_team_id:
+            raise LinearRefusal("destination_changed")
+        return DocumentIdentity(issue_id=issue.id, **self.account().model_dump())
 
     @_refuses_unexpected_replies
     def read_document(self, *, issue_id: str, document_id: str) -> DocumentBody | None:

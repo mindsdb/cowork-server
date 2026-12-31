@@ -19,6 +19,7 @@ from cowork.factory.connector_reads import LINEAR_CONNECTION_MISSING, LINEAR_CON
 from cowork.factory.contract import LINEAR_CREATE_TOOL, LINEAR_UPDATE_TOOL
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import events_after
+from cowork.factory.handoffs import StepDoneInput, step_done
 from cowork.factory.linear_contracts import LinearCreateInput, LinearRefusal, LinearTextChange, LinearUpdateInput
 from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import AskRow, FactoryProjectLinearTeam, FactoryWorkItemRow, LinearWriteReceipt
@@ -127,7 +128,7 @@ def ask_answer(scope, ask_id, **body):
 
 def link_nothing(monkeypatch):
     """Leave out what follows a created ticket, which the hand-off's own tests cover."""
-    monkeypatch.setattr(handoff_answers, "after_linear_ticket_created", lambda **kwargs: None)
+    monkeypatch.setattr(handoff_answers, "after_linear_ticket_decision", lambda **kwargs: None)
 
 
 async def wait_for_asks(scope, tasks, count):
@@ -213,7 +214,8 @@ async def _refused_before_approval(caller, scope, sid, monkeypatch, *, issue, re
 async def test_only_window_approval_posts_edited_text_once(caller, factory_work_item_project, provider, monkeypatch):
     item, scope, sid = await signed(caller, factory_work_item_project)
     linked = []
-    monkeypatch.setattr(handoff_answers, "after_linear_ticket_created", lambda **kwargs: linked.append(kwargs["item"].sources))
+    monkeypatch.setattr(handoff_answers, "after_linear_ticket_decision",
+                        lambda **kwargs: linked.append(kwargs["item"].sources))
     task = call(scope, sid, CREATE)
     row = await wait_for_ask(scope, task)
     assert row.linear_write == {"kind": "ticket", "team": "ENG", "team_name": "Engineering", "priority": 0,
@@ -339,6 +341,9 @@ async def test_update_uses_shown_changes_and_rechecks_project(caller, factory_wo
     assert row.linear_write["changes"] == [{"label": "status", "before": "Backlog", "after": "Done"}]
     with pytest.raises(AskError):
         ask_answer(scope, row.ask_id, decision="allow_once", by_auto=True)
+    with pytest.raises(AskError) as refused:
+        ask_answer(scope, row.ask_id, decision="no_ticket")
+    assert refused.value.status_code == 422
     assert not provider.updated
     ask_answer(scope, row.ask_id, decision="deny")
     with pytest.raises(LinearRefusal, match="ask_denied"):
@@ -545,6 +550,9 @@ async def test_a_long_behavior_opens_the_card_with_the_whole_behavior(caller, fa
 
 async def test_a_denied_group_creates_no_sub_issue(caller, factory_work_item_project, provider):
     _, scope, sid, group = await approved_split(caller, factory_work_item_project, provider)
+    with pytest.raises(AskError) as refused:
+        ask_answer(scope, group.ask_id, decision="no_ticket")
+    assert refused.value.status_code == 422
     ask_answer(scope, group.ask_id, decision="deny")
     for n, label in enumerate(("a", "b"), 1):
         with pytest.raises(LinearRefusal, match="ask_denied"):
@@ -818,6 +826,95 @@ async def test_an_issue_moved_out_of_the_projects_team_refuses_the_create_by_nam
     with pytest.raises(LinearRefusal, match="go_changed: an earlier approval already created OPS-4 in team OPS"):
         await approve_ticket(scope, sid, 2)
     assert provider.created == []
+
+
+async def _signed_for_ticket(*, caller, factory_work_item_project):
+    item, scope, sid, token, client = world(caller, factory_work_item_project, harness="claude_code")
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=CREATE.description)
+    gate, = asks(scope)
+    handoff_answers.answer_gate(db_uri=scope.db_uri, owner=scope.user_id, ask_id=gate.ask_id,
+                                body={"decision": "sign_off", "opened_seq": gate.opened_seq})
+    return item, scope, sid
+
+
+async def test_a_new_signed_draft_retires_an_earlier_create_approval(caller, factory_work_item_project, provider):
+    """An approved hook can precede the tool call. A later signed Plan supersedes that earlier card."""
+    _, scope, sid = await _signed_for_ticket(caller=caller, factory_work_item_project=factory_work_item_project)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        hook = linear_writes.prepare_hook(db=db, scope=scope, session_id=sid, tool_name=LINEAR_CREATE_TOOL,
+                                          arguments=CREATE.model_dump(), ask_id="earlier")
+    ask_answer(scope, hook.ask_id, decision="allow_once", title=CREATE.title, description=CREATE.description)
+    revision = step_done(session_id=sid, scope=scope,
+                         args=StepDoneInput(agent_step="sign_off", summary="Revise the previous plan."))
+    gate = next(row for row in asks(scope) if row.ask_id == revision["gate_ask_id"])
+    handoff_answers.answer_gate(db_uri=scope.db_uri, owner=scope.user_id, ask_id=gate.ask_id,
+                                body={"decision": "sign_off", "opened_seq": gate.opened_seq})
+    with pytest.raises(LinearRefusal, match="go_changed"):
+        await asyncio.wait_for(call(scope, sid, CREATE), timeout=10)
+    assert not provider.created
+
+
+async def test_no_ticket_rechecks_the_open_cards_work_item(caller, factory_work_item_project, provider):
+    """A stale card must never mark an item with an existing issue as ticketless."""
+    item, scope, sid = await _signed_for_ticket(caller=caller, factory_work_item_project=factory_work_item_project)
+    task = call(scope, sid, CREATE)
+    row = await wait_for_ask(scope, task)
+    with write_transaction(db_uri=scope.db_uri) as db:
+        db.get(FactoryWorkItemRow, item.id).sources = [provider.issue("ENG-2").model_dump()]
+    with pytest.raises(AskError) as refused:
+        ask_answer(scope, row.ask_id, decision="no_ticket")
+    assert (refused.value.status_code, refused.value.body) == (409, {"reason": "linear_changed"})
+    ask_answer(scope, row.ask_id, decision="deny")
+    with pytest.raises(LinearRefusal, match="ask_denied"):
+        await task
+    saved = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
+    assert saved.no_ticket_at is None and saved.sources == [provider.issue("ENG-2")]
+    assert not provider.created
+
+
+@pytest.mark.parametrize("create", [False, True])
+async def test_a_ticket_decision_retires_competing_cards(
+    caller, factory_work_item_project, provider, monkeypatch, create,
+):
+    """The first choice settles the ticket even with a second request and an approved create still in flight."""
+    item, scope, sid = await _signed_for_ticket(caller=caller, factory_work_item_project=factory_work_item_project)
+    first = call(scope, sid, CREATE)
+    await wait_for_ask(scope, first)
+    second = call(scope, sid, CREATE.model_copy(update={"title": "Another title"}), 2)
+    old, new = await wait_for_asks(scope, [first, second], 2)
+    if create:
+        in_flight, release = threading.Event(), threading.Event()
+        send = provider.create
+
+        def delayed_create(**fields):
+            in_flight.set()
+            assert release.wait(timeout=10)
+            return send(**fields)
+
+        monkeypatch.setattr(provider, "create", delayed_create)
+        ask_answer(scope, old.ask_id, decision="allow_once", title=CREATE.title, description=CREATE.description)
+        assert await asyncio.to_thread(in_flight.wait, 10)
+        try:
+            click = asyncio.create_task(asyncio.to_thread(ask_answer, scope, new.ask_id, decision="no_ticket"))
+            done, _ = await asyncio.wait([click], timeout=0.25)
+            assert not done
+        finally:
+            release.set()
+        assert (await first)["id"] == "ENG-1"
+        with pytest.raises(AskError) as refused:
+            await click
+        assert refused.value.status_code == 409
+    else:
+        ask_answer(scope, old.ask_id, decision="no_ticket")
+        with pytest.raises(LinearRefusal, match="no_ticket"):
+            await first
+    with pytest.raises(LinearRefusal, match="no_answer"):
+        await asyncio.wait_for(second, timeout=10)
+    saved = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
+    assert (saved.no_ticket_at is None) == create
+    assert bool(provider.created) == bool(saved.sources) == create
+    successor, = [row for row in asks(scope) if row.state == "open"]
+    assert successor.proposal["flow_agent"] == "build"
 
 
 async def test_the_work_items_lock_stays_free_while_linear_answers(

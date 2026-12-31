@@ -118,6 +118,8 @@ def test_a_go_changed_that_names_an_earlier_issue_is_reported_not_retried():
 
 def test_only_plans_ticket_holds_the_work_item_back():
     """Not now or no answer on Build's sub-issues leaves the work item's ticket in place and the next agent free."""
+    assert "Returns no_ticket when the person chooses No ticket. Cowork offers the next agent." in CREATE
+    assert "no_ticket_at" in TOOLS["work_item_get"].description
     assert "The work item then waits for its ticket" not in CREATE
     assert ("Returns ask_denied when the person chooses Not now: don't ask again unless they ask for it. As Plan, the"
             " work item then waits for its ticket, and the next agent can't start without it.") in CREATE

@@ -397,21 +397,28 @@ def _ended_before_sign_off(*, session: Session, session_id: str) -> bool:
     return not running and not _starts_again(session=session, launch=launch)
 
 
-def after_linear_ticket_created(*, session: Session, item: WorkItem, session_id: str) -> None:
-    """Offer the successor using the signed draft and picks, in the write that attaches its Linear receipt. A Plan that
+def after_linear_ticket_decision(*, session: Session, item: WorkItem, session_id: str) -> None:
+    """Offer the successor using the signed draft and picks, in the same write as the ticket decision. A Plan that
     ended while Linear created the ticket has its ended card open by now. That card offers only a run again, since
     the ticket was still due, so the successor's ask takes its place."""
+    reason = "No ticket" if item.no_ticket_at is not None else "Linear ticket created"
+    # Simultaneous calls with different text can have separate cards for this one decision.
+    for other in session.exec(select(AskRow).where(
+        AskRow.work_item_id == item.id, AskRow.state == "open",
+        col(AskRow.linear_write)["kind"].as_string() == "ticket",
+    )).all():
+        withdraw_in_transaction(session=session, row=other, reason=reason)
     signed = handoffs.approved_start_draft(session=session, item=item, subject_session_id=session_id)
     if (item.state != "in_progress" or item.flow_step != "start_work" or signed is None
             or not signed.handoff.get("linear_ticket_due")
-            or not any(source.provider == "linear" for source in item.sources)
+            or (item.no_ticket_at is None and not any(source.provider == "linear" for source in item.sources))
             or handoffs.current_flow_session(session=session, item=item) != session_id):
         return
     held = handoffs.outstanding_handoff(session=session, item=item, subject_session_id=session_id)
     if held is not None:
         if held.state != "open" or held.proposal is not None or Handoff.model_validate(held.handoff).kind != "ended":
             return
-        withdraw_in_transaction(session=session, row=held, reason="Linear ticket created")
+        withdraw_in_transaction(session=session, row=held, reason=reason)
     handoffs.open_next_in_transaction(
         session=session, item=item, subject_session_id=session_id,
         next_agent=handoffs.following_agent(work_kind=item.work_kind, flow_agent="start_work"),

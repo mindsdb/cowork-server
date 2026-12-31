@@ -394,6 +394,9 @@ INPUTS: dict[Call, Inputs] = {
         "pick": _PICK, "memory_level": None,
     }),
     Call("/api/v1/factory/work-items/{work_item_id}", "PATCH"): Inputs(json={}),
+    Call("/api/v1/factory/work-items/{work_item_id}/linear-ticket", "POST"): Inputs(json={
+        "title": "Create an issue", "description": "Signed draft", "revision": "0" * 64, "sync_findings": True,
+    }),
     Call("/api/v1/factory/work-items/{work_item_id}/findings-sync", "PUT"): Inputs(json={"enabled": False}),
     Call("/api/v1/factory/work-items/{work_item_id}/findings-sync/resolve", "POST"): Inputs(json={
         "action": "discard", "conflict_version": 1, "common_version": 2,

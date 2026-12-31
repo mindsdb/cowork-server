@@ -817,6 +817,20 @@ def foreign_key_check_failed_line(*, step: str, tables: list[str]) -> str:
 #: The window creates a work item and approves its first agent. Mirrored in cowork src/shared/factory-contract.ts.
 FACTORY_WORK_ITEMS_PATH = "/api/v1/factory/work-items"
 
+#: Properties on an item whose owner chose No ticket. Mirrored in cowork's src/shared/factory-contract.ts.
+WORK_ITEM_LINEAR_TICKET_PATH = FACTORY_WORK_ITEMS_PATH + "/{work_item_id}/linear-ticket"
+LINEAR_TICKET_REFUSALS: dict[str, int] = {
+    "linear_changed": 409,
+    "not_allowed": 409,
+    "linear_failed": 409,
+    "linear_connection_missing": 409,
+    "linear_team_missing": 409,
+    "connection_ambiguous": 409,
+    "linear_connection_unusable": 409,
+    "linear_text_refused": 422,
+    "not_found": 404,
+}
+
 #: What a work item's page reads for its history: the item's stored events
 #: with ``seq`` above ``?after=<seq>``, up to ``?limit=`` of them, as
 #: ``cowork.factory.schemas.WorkItemEventsPage``
@@ -3140,6 +3154,8 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/first-start"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/gate"),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/work-items/{work_item_id}/launch-opening"),
+    FactorySignedInRoute(method="GET", path=WORK_ITEM_LINEAR_TICKET_PATH),
+    FactorySignedInRoute(method="POST", path=WORK_ITEM_LINEAR_TICKET_PATH),
     FactorySignedInRoute(method="POST", path=WORK_ITEM_NEXT_AGENT_PATH),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/read"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/work-items/{work_item_id}/reopen"),

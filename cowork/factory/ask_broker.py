@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from abc import ABC, abstractmethod
@@ -1244,7 +1245,17 @@ class AskBroker:
             })
 
     def answer(self, *, ask_id: str, body: object, owner_for_mcp: Callable[[], str] | None = None) -> Ask:
-        with writer_lock(db_uri=self.db_uri):
+        with ExitStack() as locks:
+            if isinstance(body, dict) and body.get("decision") == "no_ticket":
+                # A different card's approved create may already be in Linear. Let its receipt land before
+                # rechecking this choice. As in linear_writes._complete, take this lock outside the writer.
+                from cowork.factory.work_item_lock import linear_write_lock
+
+                with read_transaction(db_uri=self.db_uri) as reader:
+                    ticket = _require_row(session=reader, ask_id=ask_id)
+                if ticket.work_item_id and (ticket.linear_write or {}).get("kind") == "ticket":
+                    locks.enter_context(linear_write_lock(work_item_id=ticket.work_item_id, target="ticket"))
+            locks.enter_context(writer_lock(db_uri=self.db_uri))
             self._drain_stopped(ask_ids=[ask_id])
             self._keep_page_file(ask_id=ask_id)
             with write_transaction(db_uri=self.db_uri) as db:

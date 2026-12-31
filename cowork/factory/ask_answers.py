@@ -71,6 +71,12 @@ class ReachesPeopleAnswer(_Body):
     note: str | None = None
 
 
+class LinearNoTicketAnswer(_Body):
+    """Only a person answering Plan's main ticket can release its hand-off without creating an issue."""
+
+    decision: Literal["no_ticket"]
+
+
 class LinearTicketAnswer(ReachesPeopleAnswer):
     """The go on a Linear ticket's card: the whole text the person read, with their edits. The limits are on
     ``linear_contracts.LinearDraft``, so a text past them gets its own refusal (``linear_writes.answer_linear``)."""

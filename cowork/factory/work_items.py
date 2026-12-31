@@ -532,6 +532,16 @@ def _change_in_transaction(
     return record
 
 
+def record_no_ticket_in_transaction(*, session: Session, owner_user_id: str, work_item_id: str) -> WorkItem:
+    """Record the first choice and its activity event in the same transaction as the ticket answer."""
+    def choose(db: Session, row: FactoryWorkItemRow) -> None:
+        if row.no_ticket_at is None:
+            row.no_ticket_by = owner_user_id
+            row.no_ticket_at = datetime.now(UTC)
+
+    return _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=choose)
+
+
 def add_linear_source_in_transaction(
     *, session: Session, owner_user_id: str, work_item_id: str, source: SourceLink,
 ) -> WorkItem:

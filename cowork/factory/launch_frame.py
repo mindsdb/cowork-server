@@ -287,7 +287,8 @@ def _stop_text(*, flow_agent: FlowAgent, harness: FrameHarness, stop: Stop, in_c
         how = SIGN_OFF_STOP_TEXT
     elif stop.step == "create_ticket":
         how = ("This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
-               "Linear ticket. Read the signed draft in signed_draft from `work_item_get` and call "
+               "Linear ticket. Skip this step whenever no_ticket_at is set. On no_ticket, end your turn and never "
+               "request the ticket again. Read the signed draft in signed_draft from `work_item_get` and call "
                "`linear_issue_create` with a short title you write for it, the full draft as description, and parent "
                "and part_label null. Only the window's separate Create the ticket decision publishes it. Reuse an "
                "existing Linear source. When you run again and `work_item_get` already shows your sign_off answered "
@@ -309,8 +310,8 @@ def _hand_off_text(*, item: WorkItem, flow_agent: FlowAgent, harness: FrameHarne
     card = ("write your resume card with `resume_card_write`, naming what you checked, the latest page or commit and "
             "what remains, then " if "resume_card_write" in served else "")
     ticket = (" When Create the ticket is due, Cowork returns you to the signed draft after Sign off. Call "
-              "`linear_issue_create` and wait for the ticket before Cowork offers the next agent. Otherwise, as in a "
-              "Project with no Linear team, Cowork offers the next agent at Sign off."
+              "`linear_issue_create` and wait for the ticket decision before Cowork offers the next agent. "
+              "Otherwise, as in a Project with no Linear team, Cowork offers the next agent at Sign off."
               if flow_agent == "start_work" and item.work_kind != "general" and "linear_issue_create" in served else "")
     near_handoff = " On Sign off, Cowork offers the kind's next agent."
     if _picks_kind(item=item, flow_agent=flow_agent):

@@ -45,7 +45,7 @@ from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentBody, DocumentIdentity, DocumentProvider
 from cowork.factory.linear_library_provider import LibraryDocumentProvider, TargetKind
 from cowork.factory.linear_provider import LinearConnectionUnusable, LinearMutationRejected
-from cowork.factory.linear_writes import _connection
+from cowork.factory.linear_writes import linear_connection
 from cowork.factory.models import FindingsSyncRow, LibraryPageRow, PageVersionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.work_item_contracts import SourceLink
@@ -110,11 +110,12 @@ def _version(db: Session, page_id: str, version: int) -> str:
 
 
 def _provider_config(db: Session, scope: Scope) -> tuple[CodeProject, str, str]:
-    return _connection(db=db, project_id=scope.page.project_id)
+    return linear_connection(db=db, project_id=scope.page.project_id)
 
 
 @contextmanager
-def _destination(db_uri: str, owner: str, item_id: str) -> Iterator[tuple[SyncTarget, DocumentProvider]]:
+def _destination(db_uri: str, owner: str, item_id: str, *,
+                 approved_team_id: str | None = None) -> Iterator[tuple[SyncTarget, DocumentProvider]]:
     with read_transaction(db_uri=db_uri) as db:
         scope = _scope(db, owner, item_id)
         if scope.source is None:
@@ -123,6 +124,7 @@ def _destination(db_uri: str, owner: str, item_id: str) -> Iterator[tuple[SyncTa
         page_id, project_id = scope.page.page_id, scope.page.project_id
         project, name, team = _provider_config(db, scope)
     with DocumentProvider(project=project, connection=name, team=team, sources=[source]) as provider:
+        provider.approved_team_id = approved_team_id
         identity = provider.identify(source.ref)
         yield SyncTarget(**identity.model_dump(), owner_user_id=owner, work_item_id=item_id,
                          project_id=project_id, page_id=page_id, ticket=source.ref, ticket_url=source.url,
@@ -268,7 +270,7 @@ def _findings_document_id(target: SyncTarget) -> str:
 
 
 def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: bool,
-                shown: SyncTarget | None) -> SyncState:
+                shown: SyncTarget | None, approved_team_id: str | None = None) -> SyncState:
     with linear_write_lock(work_item_id=work_item_id, target="findings"):
         # Stopping an active publication must work even when the old connection has gone offline.
         if not enabled:
@@ -288,7 +290,7 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                 return stopped
         if shown is None:
             raise LinearRefusal("destination_changed")
-        with _destination(db_uri, owner_user_id, work_item_id) as (target, provider):
+        with _destination(db_uri, owner_user_id, work_item_id, approved_team_id=approved_team_id) as (target, provider):
             if target != shown:
                 raise LinearRefusal("destination_changed")
             with write_transaction(db_uri=db_uri) as db:

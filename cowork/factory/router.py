@@ -133,6 +133,7 @@ from cowork.factory.tray_routes import router as tray_router
 from cowork.factory.usage_summary_routes import router as usage_summary_router
 from cowork.factory.work_item_contracts import WorkItem, WorkItemPatch
 from cowork.factory.work_item_event_routes import router as work_item_event_router
+from cowork.factory.work_item_ticket import router as work_item_ticket_router
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
 from cowork.factory.work_items import (
     PrFixNeedsStart, RepositoriesFixed, WorkItemNotFound, WorkKindFixed, patch_work_item,
@@ -181,6 +182,7 @@ router.include_router(agent_view_router)
 router.include_router(records_delete_router)
 router.include_router(worktree_file_router)
 router.include_router(work_item_event_router)
+router.include_router(work_item_ticket_router)
 router.include_router(next_agent_router)
 router.include_router(repository_import_router)
 router.include_router(repository_memory_router)

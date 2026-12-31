@@ -16,7 +16,9 @@ from sqlmodel import Session, col, select
 from cowork.capability_tokens import SessionScope
 from cowork.coding.project_models import CodeProject
 from cowork.coding.redaction import redact_text
-from cowork.factory.ask_answers import AskError, LinearTicketAnswer, ReachesPeopleAnswer, invalid_answer
+from cowork.factory.ask_answers import (
+    AskError, LinearNoTicketAnswer, LinearTicketAnswer, ReachesPeopleAnswer, invalid_answer,
+)
 from cowork.factory.ask_broker import (
     HOLD_LOST, call_cancel_reason, get_ask_broker, record_opening_in_transaction, settle_in_transaction,
     withdraw_in_transaction,
@@ -28,7 +30,9 @@ from cowork.factory.contract import (
 )
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import AskReturned, AskReturnedData
-from cowork.factory.handoffs import approved_start_draft, current_flow_session, latest_writer_plan
+from cowork.factory.handoffs import (
+    approved_start_draft, current_flow_session, latest_writer_plan, linear_ticket_pending,
+)
 from cowork.factory.linear_contracts import (
     LINEAR_DECISIONS, LINEAR_TITLE_MAX_CHARS, LinearBinding, LinearCard, LinearChange, LinearCreateInput, LinearDraft,
     LinearPart, LinearPartsCard, LinearRefusal, LinearTextChange, LinearTicketCard, LinearUpdateCard, LinearUpdateInput,
@@ -69,7 +73,7 @@ def _same_write(*, row: AskRow, card: LinearCard) -> bool:
     return _CARD.validate_python(row.linear_write).model_dump(exclude=ignored) == card.model_dump(exclude=ignored)
 
 
-def _connection(*, db: Session, project_id: str) -> tuple[CodeProject, str, str]:
+def linear_connection(*, db: Session, project_id: str) -> tuple[CodeProject, str, str]:
     """The Project with the one Linear connection and team its writes go through."""
     try:
         project, team = connector_read_scope_in_session(session=db, project_id=project_id)
@@ -93,7 +97,7 @@ def _out_of_date(*, db: Session, row: AskRow) -> bool:
     binding = _binding(row)
     try:
         item = get_work_item_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=row.work_item_id)
-        _, connection, team = _connection(db=db, project_id=row.project_id)
+        _, connection, team = linear_connection(db=db, project_id=row.project_id)
     except (WorkItemNotFound, LinearRefusal):
         return True
     return (connection, team) != (binding.connection, binding.team) or (
@@ -106,9 +110,31 @@ def _edited(answer: LinearTicketAnswer) -> LinearDraft:
         draft = LinearDraft(title=answer.title, description=answer.description)
     except ValidationError:
         draft = None
-    if draft is None or _hidden_text(draft) is not None:
+    if draft is None or hidden_text(draft) is not None:
         raise AskError(status_code=422, body={"reason": "linear_text_refused"})
     return draft
+
+
+def _no_ticket(*, db: Session, row: AskRow) -> None:
+    """Settle the signed Plan and offer its successor atomically, even if the tool never runs after the hook."""
+    from cowork.factory.handoff_answers import after_linear_ticket_decision
+    from cowork.factory.work_items import record_no_ticket_in_transaction
+
+    if row.work_item_id is None or row.session_id is None:
+        raise invalid_answer()
+    try:
+        item = get_work_item_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=row.work_item_id)
+    except WorkItemNotFound:
+        raise AskError(status_code=409, body={"reason": "linear_changed"}) from None
+    signed = approved_start_draft(session=db, item=item, subject_session_id=row.session_id)
+    if (item.project_id != row.project_id or item.flow_step != "start_work" or item.agent_step != "create_ticket"
+            or current_flow_session(session=db, item=item) != row.session_id
+            or signed is None or signed.opened_seq >= row.opened_seq
+            or not linear_ticket_pending(session=db, item=item, signed=signed)):
+        raise AskError(status_code=409, body={"reason": "linear_changed"})
+    settle_in_transaction(session=db, row=row, decision="no_ticket", source="window", answered_in="inbox")
+    item = record_no_ticket_in_transaction(session=db, owner_user_id=row.user_id, work_item_id=item.id)
+    after_linear_ticket_decision(session=db, item=item, session_id=row.session_id)
 
 
 def answer_linear(*, db: Session, row: AskRow, body: object) -> None:
@@ -116,11 +142,18 @@ def answer_linear(*, db: Session, row: AskRow, body: object) -> None:
     if row.kind != "reaches_people" or not row.linear_binding or row.secret or "inbox" not in row.answerable_in:
         raise invalid_answer()
     kind = row.linear_write["kind"]
-    edits = kind == "ticket" and isinstance(body, dict) and body.get("decision") == "allow_once"
+    choice = body.get("decision") if isinstance(body, dict) else None
+    answer: LinearNoTicketAnswer | ReachesPeopleAnswer
+    edits = kind == "ticket" and choice == "allow_once"
     try:
-        answer = (LinearTicketAnswer if edits else ReachesPeopleAnswer).model_validate(body)
+        if kind == "ticket" and choice == "no_ticket":
+            answer = LinearNoTicketAnswer.model_validate(body)
+        else:
+            answer = (LinearTicketAnswer if edits else ReachesPeopleAnswer).model_validate(body)
     except ValidationError:
         raise invalid_answer() from None
+    if isinstance(answer, LinearNoTicketAnswer):
+        return _no_ticket(db=db, row=row)
     if answer.decision not in ("allow_once", "deny") or "note" in answer.model_fields_set:
         raise invalid_answer()
     if answer.decision == "allow_once":
@@ -169,7 +202,8 @@ class _Call:
     cancelled: Event
 
 
-def _target(*, db: Session, scope: SessionScope, session_id: str) -> _Target:
+def _target(*, db: Session, scope: SessionScope, session_id: str,
+            args: LinearCreateInput | LinearUpdateInput | None = None) -> _Target:
     # The permission hook opens a card without asking which tools the agent is offered, so a sub-session's write is
     # refused here too.
     if not scope.work_item_id or scope.flow_agent == "sub_session":
@@ -183,10 +217,15 @@ def _target(*, db: Session, scope: SessionScope, session_id: str) -> _Target:
             or item.project_id != scope.project_id or item.state != "in_progress"
             or session_id not in item.session_ids):
         raise LinearRefusal("not_allowed")
-    return _Target(item, *_connection(db=db, project_id=scope.project_id))
+    # The answer to a repeated create survives removal of the project's connection or team. A linked issue
+    # takes precedence after creation from Properties. Updates and sub-issues still use their own checks.
+    if (isinstance(args, LinearCreateInput) and args.parent is None
+            and item.no_ticket_at is not None and parent_ticket(item) is None):
+        raise LinearRefusal("no_ticket")
+    return _Target(item, *linear_connection(db=db, project_id=scope.project_id))
 
 
-def _parent(item: WorkItem) -> str | None:
+def parent_ticket(item: WorkItem) -> str | None:
     return next((source.ref for source in item.sources if source.provider == "linear"), None)
 
 
@@ -206,7 +245,7 @@ def preview_write(*, session_id: str, scope: SessionScope, tool_name: str, argum
     if isinstance(args, LinearCreateInput) and args.parent is not None:
         return None
     with read_transaction(db_uri=scope.db_uri) as db:
-        target = _target(db=db, scope=scope, session_id=session_id)
+        target = _target(db=db, scope=scope, session_id=session_id, args=args)
         if isinstance(args, LinearUpdateInput):
             _authorize_update(target=target, args=args)
         else:
@@ -230,14 +269,17 @@ def _arguments(*, tool_name: str, arguments: dict) -> LinearCreateInput | Linear
         raise LinearRefusal(invalid_argument_text(error=error)) from None
 
 
-def _authorize_ticket(*, db: Session, target: _Target, scope: SessionScope, session_id: str) -> None:
+def _authorize_ticket(*, db: Session, target: _Target, scope: SessionScope, session_id: str) -> AskRow:
     item = target.item
-    if (parent := _parent(item)) is not None:
+    if (parent := parent_ticket(item)) is not None:
         raise LinearRefusal(f"not_allowed: the work item already has {parent}")
     if (scope.flow_agent != "start_work" or item.flow_step != "start_work" or item.work_kind == "general"
-            or item.agent_step != "create_ticket" or current_flow_session(session=db, item=item) != session_id
-            or approved_start_draft(session=db, item=item, subject_session_id=session_id) is None):
+            or item.agent_step != "create_ticket" or current_flow_session(session=db, item=item) != session_id):
         raise LinearRefusal("not_allowed")
+    signed = approved_start_draft(session=db, item=item, subject_session_id=session_id)
+    if signed is None:
+        raise LinearRefusal("not_allowed")
+    return signed
 
 
 def _part(*, part: Part, parent: str, item: WorkItem) -> LinearPart:
@@ -257,7 +299,7 @@ def _parts_card(*, db: Session, target: _Target, scope: SessionScope, session_id
     from cowork.factory.launch_frame import builds_a_part
 
     item = target.item
-    parent = _parent(item)
+    parent = parent_ticket(item)
     if (scope.flow_agent != "build" or item.flow_step != "build" or not parent
             or builds_a_part(session=db, session_id=session_id, item=item)
             or current_flow_session(session=db, item=item, same_part_as=session_id) != session_id):
@@ -275,10 +317,10 @@ def _parts_card(*, db: Session, target: _Target, scope: SessionScope, session_id
             raise LinearRefusal("not_allowed")
         parts.append(_part(part=part, parent=parent, item=item))
     card = LinearPartsCard(team=target.team, priority=item.priority, parent=parent, parts=parts)
-    return card, _fingerprint(LINEAR_CREATE_TOOL, approval.opened_seq)
+    return card, write_fingerprint(LINEAR_CREATE_TOOL, approval.opened_seq)
 
 
-def _fingerprint(tool_name: str, data: object) -> str:
+def write_fingerprint(tool_name: str, data: object) -> str:
     return hashlib.sha256(json.dumps([tool_name, data], ensure_ascii=True, sort_keys=True).encode()).hexdigest()
 
 
@@ -295,7 +337,7 @@ def _texts(shown: LinearCard | LinearDraft) -> Iterator[tuple[str, str]]:
                 yield from (("description_patch.old", change.before), ("description_patch.new", change.after))
 
 
-def _hidden_text(shown: LinearCard | LinearDraft) -> str | None:
+def hidden_text(shown: LinearCard | LinearDraft) -> str | None:
     """Where the card would hide text that looks like a credential, which a person could then approve unread."""
     for name, text in _texts(shown):
         safe = redact_text(text)
@@ -349,7 +391,7 @@ def _open(*, db: Session, target: _Target, scope: SessionScope, session_id: str,
         elif call is not None and row.state == "open":
             # Two calls cannot race to spend the same proposed write.
             raise LinearRefusal("not_allowed")
-    if (hidden := _hidden_text(card)) is not None:
+    if (hidden := hidden_text(card)) is not None:
         raise LinearRefusal(f"invalid_argument: {hidden} holds text that looks like a credential, which the card can't "
                             "show in full. Leave it out, or pick a passage without it.")
     name = f"mcp__{COWORK_MCP_SERVER}__{tool_name}"
@@ -418,8 +460,8 @@ def _part_ask(*, db: Session, target: _Target, scope: SessionScope, session_id: 
 
 def _prepare(*, db: Session, session_id: str, scope: SessionScope, tool_name: str, arguments: dict, ask_id: str,
              preview: _Preview | None, hook: bool, call: _Call | None) -> Ask:
-    target = _target(db=db, scope=scope, session_id=session_id)
     args = _arguments(tool_name=tool_name, arguments=arguments)
+    target = _target(db=db, scope=scope, session_id=session_id, args=args)
     if isinstance(args, LinearCreateInput) and args.parent is not None:
         return _part_ask(db=db, target=target, scope=scope, session_id=session_id, args=args)
     current = preview is not None and (preview.connection, preview.team) == (target.connection, target.team)
@@ -435,7 +477,7 @@ def _prepare(*, db: Session, session_id: str, scope: SessionScope, tool_name: st
             raise LinearRefusal("go_changed")
         card = LinearUpdateCard(team=target.team, team_name=team_name, issue=args.issue, changes=preview.changes)
     return _open(db=db, target=target, scope=scope, session_id=session_id, ask_id=ask_id, tool_name=tool_name,
-                 card=card, fingerprint=_fingerprint(tool_name, args.model_dump()), hook=hook, call=call,
+                 card=card, fingerprint=write_fingerprint(tool_name, args.model_dump()), hook=hook, call=call,
                  description_digest=preview.description_digest if preview is not None else None)
 
 
@@ -519,6 +561,8 @@ def _answered(*, db_uri: str, ask_id: str) -> bool:
         if (row is None or row.state not in ("open", "answered")
                 or row.state == "answered" and row.answered_in != "inbox"):
             raise LinearRefusal("no_answer")
+        if row.state == "answered" and row.decision == "no_ticket":
+            raise LinearRefusal("no_ticket")
         if row.state == "answered" and row.decision == "not_now":
             raise LinearRefusal("ask_denied")
         return row.state == "answered"
@@ -548,7 +592,7 @@ class _Approved:
 def _approved(*, db: Session, scope: SessionScope, session_id: str, ask_id: str,
               args: LinearCreateInput | LinearUpdateInput, call: _Call) -> _Approved:
     """The person's approval of exactly this write, checked against everything it was given for."""
-    target = _target(db=db, scope=scope, session_id=session_id)
+    target = _target(db=db, scope=scope, session_id=session_id, args=args)
     row = db.get(AskRow, ask_id)
     if (row is None or row.user_id != scope.user_id or row.project_id != scope.project_id
             or row.session_id != session_id or row.work_item_id != target.item.id
@@ -569,8 +613,8 @@ def _approved(*, db: Session, scope: SessionScope, session_id: str, ask_id: str,
             raise LinearRefusal("go_changed")
         return _Approved(target, card, binding, None)
     if args.parent is None:
-        _authorize_ticket(db=db, target=target, scope=scope, session_id=session_id)
-        if (card.kind != "ticket" or card.published is None or target.item.priority != binding.priority
+        signed = _authorize_ticket(db=db, target=target, scope=scope, session_id=session_id)
+        if (signed.opened_seq >= row.opened_seq or card.kind != "ticket" or card.published is None or target.item.priority != binding.priority
                 or (card.title, card.description) != (args.title, args.description)):
             raise LinearRefusal("go_changed")
         return _Approved(target, card, binding, card.published)
@@ -592,7 +636,7 @@ def _receipt_key(*, ask_id: str, args: LinearCreateInput | LinearUpdateInput) ->
     return f"part:{args.part_label}" if args.parent is not None else "ticket"
 
 
-def _refuse_a_second_issue(receipt: LinearWriteReceipt | None) -> None:
+def refuse_a_second_issue(receipt: LinearWriteReceipt | None) -> None:
     """Refuse what the receipt already made: the ticket and each part get one issue, and an approval one update."""
     if receipt is not None and receipt.source:
         kind, _, label = receipt.target.partition(":")
@@ -628,6 +672,19 @@ def _needs_new_issue_id(*, approved: _Approved, earlier: LinearBinding, provider
                         "Archive it in Linear to create another, or select that team in the Project to link it.")
 
 
+def reserve_write_in_transaction(*, db: Session, work_item_id: str, key: str, ask_id: str, fresh: bool) -> str:
+    """Reuse the work item's reserved UUID across restarts and both ways of creating its ticket."""
+    receipt = db.get(LinearWriteReceipt, (work_item_id, key))
+    refuse_a_second_issue(receipt)
+    if receipt is None:
+        receipt = LinearWriteReceipt(work_item_id=work_item_id, target=key, ask_id=ask_id, provider_id=str(uuid4()))
+    elif fresh:
+        receipt.provider_id = str(uuid4())
+    receipt.ask_id = ask_id
+    db.add(receipt)
+    return receipt.provider_id
+
+
 def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call: _Call,
               args: LinearCreateInput | LinearUpdateInput) -> dict:
     """Make the approved write once. Its UUID is reserved before the first request, so a reply lost after Linear took
@@ -640,16 +697,8 @@ def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call: _Call,
     def reserve(*, fresh: bool) -> tuple[_Approved, str]:
         with work_item_lock(work_item_id), write_transaction(db_uri=scope.db_uri) as db:
             approved = _approved(db=db, scope=scope, session_id=session_id, ask_id=ask_id, args=args, call=call)
-            receipt = db.get(LinearWriteReceipt, (work_item_id, key))
-            _refuse_a_second_issue(receipt)
-            if receipt is None:
-                receipt = LinearWriteReceipt(work_item_id=work_item_id, target=key, ask_id=ask_id,
-                                             provider_id=str(uuid4()))
-            elif fresh:
-                receipt.provider_id = str(uuid4())
-            receipt.ask_id = ask_id
-            db.add(receipt)
-            return approved, receipt.provider_id
+            return approved, reserve_write_in_transaction(db=db, work_item_id=work_item_id, key=key,
+                                                          ask_id=ask_id, fresh=fresh)
 
     # Each update checks the issue as it reads it, then writes, and a description patch sends the whole description
     # built from that read. So the work item's updates take one lock, and the second reads what the first wrote.
@@ -658,7 +707,7 @@ def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call: _Call,
         with read_transaction(db_uri=scope.db_uri) as db:
             approved = _approved(db=db, scope=scope, session_id=session_id, ask_id=ask_id, args=args, call=call)
             receipt = db.get(LinearWriteReceipt, (work_item_id, key))
-            _refuse_a_second_issue(receipt)
+            refuse_a_second_issue(receipt)
             asked = db.get(AskRow, receipt.ask_id) if receipt is not None else None
             earlier = _binding(asked) if asked is not None and asked.linear_binding else None
         new_id = (receipt is not None and earlier is not None
@@ -690,24 +739,32 @@ def _result(source: SourceLink) -> dict:
     return {"id": source.ref, "url": source.url}
 
 
+def record_ticket_in_transaction(
+    *, db: Session, owner: str, work_item_id: str, source: SourceLink, title: str | None,
+) -> WorkItem:
+    """Link the ticket and use its title unless the person already chose one. Only Plan also offers a successor."""
+    from cowork.factory.source_titles import clean_title
+    from cowork.factory.work_items import add_linear_source_in_transaction, take_ticket_title_in_transaction
+
+    item = add_linear_source_in_transaction(session=db, owner_user_id=owner, work_item_id=work_item_id, source=source)
+    if (shown := clean_title(title)) is not None:
+        item = take_ticket_title_in_transaction(session=db, owner_user_id=owner, work_item_id=work_item_id, title=shown)
+    return item
+
+
 def _record(*, scope: SessionScope, session_id: str, key: str, source: SourceLink, title: str | None) -> None:
     """Keep what Linear created, and give the work item its ticket, the ticket's title and the next agent in the same
     write. A title that can't show leaves the work item's own, since the ticket exists either way."""
-    from cowork.factory.handoff_answers import after_linear_ticket_created
-    from cowork.factory.source_titles import clean_title
-    from cowork.factory.work_items import add_linear_source_in_transaction, take_ticket_title_in_transaction
+    from cowork.factory.handoff_answers import after_linear_ticket_decision
 
     with write_transaction(db_uri=scope.db_uri) as db:
         receipt = db.get(LinearWriteReceipt, (scope.work_item_id, key))
         receipt.source = source.model_dump(mode="json")
         db.add(receipt)
         if key == "ticket":
-            item = add_linear_source_in_transaction(session=db, owner_user_id=scope.user_id,
-                                                    work_item_id=scope.work_item_id, source=source)
-            if (shown := clean_title(title)) is not None:
-                item = take_ticket_title_in_transaction(session=db, owner_user_id=scope.user_id,
-                                                        work_item_id=scope.work_item_id, title=shown)
-            after_linear_ticket_created(session=db, item=item, session_id=session_id)
+            item = record_ticket_in_transaction(db=db, owner=scope.user_id, work_item_id=scope.work_item_id,
+                                                source=source, title=title)
+            after_linear_ticket_decision(session=db, item=item, session_id=session_id)
     notifier_for(db_uri=scope.db_uri).publish()
 
 

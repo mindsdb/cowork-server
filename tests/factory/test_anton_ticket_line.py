@@ -18,7 +18,7 @@ from cowork.factory.models import AskRow, FactoryProjectLinearTeam, FactorySessi
 from cowork.factory.send_record_contracts import SKILL_STEP_LINE
 from cowork.factory.work_item_contracts import SourceLink
 from cowork.factory.work_item_lifecycle import transition
-from cowork.factory.work_items import add_linear_source_in_transaction, get_work_item
+from cowork.factory.work_items import add_linear_source_in_transaction, get_work_item, record_no_ticket_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.handlers.responses import ResponsesHandler
 from cowork.models.conversation import Conversation
@@ -225,7 +225,7 @@ async def test_a_chat_that_stays_busy_leaves_the_line_due_for_a_later_poll(
 
 
 @pytest.mark.parametrize(("change", "used"), [
-    ("linear_source", True), ("chat_deleted", True), ("newer_sign_off", True),
+    ("linear_source", True), ("no_ticket", True), ("chat_deleted", True), ("newer_sign_off", True),
     ("team_removed", False), ("item_dropped", False),
 ])
 async def test_a_line_that_can_never_go_stops_being_due_and_any_other_waits(
@@ -245,7 +245,9 @@ async def test_a_line_that_can_never_go_stops_being_due_and_any_other_waits(
             _submit_draft(db_uri=uri, item=item, sid=session_id, draft="Title\n\nA revised scope.")
         else:
             with write_transaction(db_uri=uri) as db:
-                if change == "linear_source":
+                if change == "no_ticket":
+                    record_no_ticket_in_transaction(session=db, owner_user_id=OWNER, work_item_id=item.id)
+                elif change == "linear_source":
                     add_linear_source_in_transaction(
                         session=db, owner_user_id=OWNER, work_item_id=item.id,
                         source=SourceLink(provider="linear", ref="ENG-1", url="https://linear.app/example/issue/ENG-1"),

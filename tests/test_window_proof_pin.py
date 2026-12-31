@@ -340,6 +340,8 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/projects/{project_id}/shared-context", ("PATCH",)): (
         "open the Project's pages and each agent's note and findings to every agent in the Project"
     ),
+    ("/api/v1/factory/work-items/{work_item_id}/linear-ticket", ("GET",)): "read the signed draft and its Linear destination",
+    ("/api/v1/factory/work-items/{work_item_id}/linear-ticket", ("POST",)): "create a ticket and share the work item's Findings",
     ("/api/v1/factory/work-items/{work_item_id}/findings-sync", ("GET",)): "read the person's linked Linear destination and sync status",
     ("/api/v1/factory/work-items/{work_item_id}/findings-sync", ("PUT",)): "authorize or disable ongoing publication of the person's findings to Linear",
     ("/api/v1/factory/work-items/{work_item_id}/findings-sync/retry", ("POST",)): "retry a publication using the person's Linear connection",
