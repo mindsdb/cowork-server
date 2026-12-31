@@ -94,7 +94,9 @@ PLAN = {"plan": "# Plan\n\n1. Split the parser.", "planFilePath": "/plans/plan.m
 KINDS = ("small_fix", "general", "docs")
 PILLS = (None, "manual", "auto")
 #: Every flow agent of a work item: all but the project's coordinator, which runs on no work item.
-WRITERS_AND_READERS: tuple[FlowAgent, ...] = tuple(agent for agent in get_args(FlowAgent) if agent != "coordinator")
+#: The bases have no ``sub_session``, whose mode ``test_sub_sessions.py`` covers.
+WRITERS_AND_READERS: tuple[FlowAgent, ...] = tuple(
+    agent for agent in get_args(FlowAgent) if agent not in ("coordinator", "sub_session"))
 STARTS = (None, "default", "acceptEdits", "auto", "plan")
 #: A current model; Opus 4.6 and Sonnet 4.6, the oldest of their families that run Claude Code's auto mode; Haiku
 #: 4.5, older than Haiku 5.5, the oldest Haiku that runs it; and Claude Code's own model.

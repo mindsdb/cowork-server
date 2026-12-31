@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from cowork import app_secret
+from cowork.agent_warmup import request_agent_warmup
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
@@ -14,7 +15,7 @@ from cowork.factory.ask_answers import AskError
 from cowork.factory.contract import (
     FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, FACTORY_COORDINATOR_REPLACEMENT_HOLD_PATH,
     FACTORY_COORDINATOR_REPLACEMENTS_PATH, FACTORY_MODEL_MENU_PATH, FACTORY_SIGNED_IN_HEADER,
-    FACTORY_WORK_ITEMS_PATH,
+    FACTORY_SUB_SESSIONS_PATH, FACTORY_WORK_ITEMS_PATH, SESSION_SUB_SESSION_PATH, SESSION_SUB_SESSION_REPORT_PATH,
 )
 from cowork.factory.coordinator import FactoryCoordinator, read_coordinator
 from cowork.factory.coordinator_lifecycle import (
@@ -36,6 +37,10 @@ from cowork.factory.start_box import (
     get_launch_opening,
     start_coordinator,
     start_work_item,
+)
+from cowork.factory.sub_session_reports import ask_for_report
+from cowork.factory.sub_sessions import (
+    SubSessionOpening, SubSessionStartReceipt, SubSessionStartRequest, start_sub_session, sub_session_opening,
 )
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, WorkItemRepositoryError, refusal_detail
 
@@ -145,6 +150,53 @@ def read_coordinator_panel(*, project_id: UUID) -> FactoryCoordinator:
         return read_coordinator(db_uri=get_app_settings().database.uri, owner=owner, project_id=str(project_id))
     except WorkItemProjectNotFound:
         raise HTTPException(status_code=404, detail="project_not_found") from None
+
+
+@router.get(
+    SESSION_SUB_SESSION_PATH.removeprefix("/api/v1/factory"), dependencies=[Depends(require_single_user)],
+    response_model=SubSessionOpening,
+)
+def read_sub_session_opening(*, session_id: str) -> SubSessionOpening | JSONResponse:
+    """What the popover opens on. It writes nothing, so it needs no window proof."""
+    owner = factory_owner_user_id()
+    if owner is None:
+        raise HTTPException(status_code=401, detail="signed_in_account_required")
+    try:
+        return sub_session_opening(
+            db_uri=get_app_settings().database.uri, owner=owner, parent_session_id=session_id,
+        )
+    except AskError as error:
+        return JSONResponse(error.body, status_code=error.status_code)
+
+
+@router.post(
+    FACTORY_SUB_SESSIONS_PATH.removeprefix("/api/v1/factory"), dependencies=[Depends(require(WindowProof))],
+    response_model=SubSessionStartReceipt, status_code=201,
+)
+def start_sub_session_from_popover(
+    *, request: Request, body: SubSessionStartRequest,
+) -> SubSessionStartReceipt | JSONResponse:
+    try:
+        return start_sub_session(
+            db_uri=get_app_settings().database.uri, owner=start_owner(request=request), request=body,
+        )
+    except AskError as error:
+        return JSONResponse(error.body, status_code=error.status_code)
+
+
+@router.post(
+    SESSION_SUB_SESSION_REPORT_PATH.removeprefix("/api/v1/factory"), dependencies=[Depends(require(WindowProof))],
+    status_code=204,
+)
+async def ask_sub_session_for_its_report(*, request: Request, session_id: str) -> Response:
+    try:
+        await ask_for_report(
+            db_uri=get_app_settings().database.uri, owner=start_owner(request=request), session_id=session_id,
+            agent_warmup=request_agent_warmup(request=request),
+        )
+    except AskError as error:
+        return JSONResponse(error.body, status_code=error.status_code)
+    return Response(status_code=204)
 
 
 @router.post(

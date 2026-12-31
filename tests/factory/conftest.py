@@ -82,22 +82,27 @@ def rules_on(monkeypatch):
 
 
 _organization_id = caller.organization_id
+_person_id = caller.person_id
 _work_for_organization = write_path.work_for_organization
 
 
 @pytest.fixture(autouse=True)
 def test_organization(monkeypatch):
-    """Outside org mode, give the Factory's transactions on PostgreSQL ``TEST_ORGANIZATION``, in the test's own
-    threads too, and give it to a session of cowork's own that reaches the Factory's rows. In org mode a test gets
+    """Outside org mode, give the Factory's transactions on PostgreSQL ``TEST_ORGANIZATION`` and ``TEST_PERSON``, in
+    the test's own threads too, and give the first to a session of cowork's own that reaches the Factory's rows. In org mode a test gets
     no default, as the server doesn't, since one would hide product code that lost its caller."""
     def organization_or_default() -> str:
         return _organization_id() if caller.in_org_mode() else postgres_databases.TEST_ORGANIZATION
+
+    def person_or_default() -> str | None:
+        return _person_id() if caller.in_org_mode() else postgres_databases.TEST_PERSON
 
     def work_for_organization_or_default(*, session: Session, org_id: str | None) -> None:
         default = None if caller.in_org_mode() else postgres_databases.TEST_ORGANIZATION
         _work_for_organization(session=session, org_id=org_id or default)
 
     monkeypatch.setattr(caller, "organization_id", organization_or_default)
+    monkeypatch.setattr(caller, "person_id", person_or_default)
     monkeypatch.setattr(write_path, "work_for_organization", work_for_organization_or_default)
 
 
@@ -333,6 +338,18 @@ def add_work_item_project_resources(factory_home, factory_work_item_project):
                 service.add_resource(project, resource)
 
     return add
+
+
+@pytest.fixture
+def drop_work_item_project_resources(factory_home, factory_work_item_project):
+    def drop(*resource_ids: str) -> None:
+        with Session(db_session.get_engine(factory_home.db_uri)) as session:
+            scoped = ScopedSession(session, LOCAL_SCOPE)
+            project = ProjectService(scoped).get_project(UUID(factory_work_item_project))
+            for resource_id in resource_ids:
+                ProjectRepositoryService(scoped).remove_resource(project, resource_id=resource_id)
+
+    return drop
 
 
 @pytest.fixture

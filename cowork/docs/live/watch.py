@@ -25,6 +25,8 @@ from cowork.docs.hub import DOC_PUBLISHED, doc_topic, hub
 from cowork.docs.model import DocError
 from cowork.docs.store import LOG_BUDGET_S, doc_mtime, read_doc
 
+from .presence import Presence
+
 if TYPE_CHECKING:
     from .subscription import Subscription
 
@@ -52,10 +54,16 @@ class LiveDoc:
         self._doubt: tuple[str, str | None] | None = None  # the file's hash and the log's last, when a look found them apart
         self._log_down_until = 0.0
         self._queue = hub.subscribe(self._topic)
+        self.presence = Presence(folder, self._people_changed)
         self._task = asyncio.get_running_loop().create_task(self._run(), name=f"doc-live:{folder.name}")
 
     def add(self, sub: Subscription) -> None:
         self._subs.add(sub)
+        # The same editor on a new connection: the one before is lost, though it may take a while
+        # to show, and the others would see the person twice.
+        for old in [s for s in self._subs if s is not sub
+                    and (s.scope.user_id, s.client_id) == (sub.scope.user_id, sub.client_id)]:
+            old.stop()
 
     def remove(self, sub: Subscription) -> None:
         if sub not in self._subs:
@@ -64,7 +72,12 @@ class LiveDoc:
         if not self._subs:
             self._forget()
             self._task.cancel()
+            self.presence.stop()
             hub.unsubscribe(self._topic, self._queue)
+
+    def _people_changed(self) -> None:
+        for sub in list(self._subs):
+            sub.people_changed()
 
     async def after(self, state: State) -> list[Batch] | None:
         """The next batches after ``state``, perhaps not all of them; none when the log has

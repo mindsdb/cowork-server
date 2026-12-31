@@ -42,7 +42,7 @@ from cowork.factory.contract import (
     FACTORY_ASSERTION_REQUIRED, FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH,
     FACTORY_COORDINATOR_REPLACEMENT_HOLD_PATH, FACTORY_MODEL_MENU_PATH,
     FACTORY_PROJECT_CLAUDE_TRUST_PATH, FACTORY_PROJECT_EXTRA_FOLDERS_PATH, FACTORY_PROJECT_MESSAGE_SESSIONS_PATH,
-    FACTORY_SIGNED_IN_HEADER, FACTORY_SIGNED_IN_ROUTES,
+    FACTORY_SIGNED_IN_HEADER, FACTORY_SIGNED_IN_ROUTES, FACTORY_SUB_SESSIONS_PATH,
     FACTORY_TRAY_ANTON_RESPONSE_PATH, FACTORY_WORK_ITEMS_PATH, SIGNED_IN_ACCOUNT_REQUIRED, FactorySignedInRoute,
 )
 from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
@@ -364,6 +364,10 @@ INPUTS: dict[Call, Inputs] = {
     Call("/api/v1/factory/asks/{ask_id}/memory-change/diff", "GET"): Inputs(params={"external_version_id": "v1"}),
     Call(FACTORY_COORDINATOR_PATH, "POST"): Inputs(json={
         "request_id": str(uuid4()), "project_id": str(uuid4()), "pick": _PICK, "memory_level": None,
+    }),
+    Call(FACTORY_SUB_SESSIONS_PATH, "POST"): Inputs(json={
+        "request_id": str(uuid4()), "parent_session_id": "build-1", "passage": None, "note": None, "model": None,
+        "effort": None, "ultracode": False, "forks": True, "may_write": False, "memory_level": None,
     }),
     Call(FACTORY_COORDINATOR_LIFECYCLE_PATH, "POST"): Inputs(json={
         "project_id": str(uuid4()), "session_id": "coord-1", "ask_id": "ask-1", "action": "cancel",

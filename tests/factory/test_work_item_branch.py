@@ -22,7 +22,7 @@ from cowork.coding.project_models import RepositoryResource
 from cowork.coding.workspace import GitRunner
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
-from cowork.factory import branch_prefix, branch_routes, work_item_branch
+from cowork.factory import branch_prefix, branch_routes, checkout_threads, work_item_branch
 from cowork.factory.ask_broker import get_ask_broker
 from cowork.factory.ask_records import Ask, Proposal
 from cowork.factory.contract import GO_CHECK_PATH
@@ -119,6 +119,8 @@ def api(factory_home, factory_work_item_project, add_work_item_project_resources
     monkeypatch.setenv("COWORK_AUTH_TOKEN", TOKEN)
     monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
     monkeypatch.delenv("FACTORY_BRANCH_PREFIX", raising=False)
+    # A remote that refuses the check is asked again at once.
+    monkeypatch.setattr(checkout_threads, "REMOTE_RETRY_PAUSE", 0)
     get_app_settings.cache_clear()
     monkeypatch.setattr(db_session.settings.database, "uri", factory_home.db_uri)
     run_factory_migrations(db_uri=factory_home.db_uri)
@@ -291,8 +293,9 @@ def test_an_unreachable_remote_lets_start_retry_and_creation_answers_git_failed(
     failed = api.create(item)
     assert failed.status_code == 503
     body = failed.json()
-    assert (body["error"], body["resource_id"], body["repo"]) == ("git_failed", "server", "example/server")
-    assert body["git"]
+    [failure] = body["failures"]
+    assert (body["error"], failure["resource_id"], failure["repo"]) == ("git_failed", "server", "example/server")
+    assert failure["git"]
     assert local_branches(server.checkout) == before
     assert api.item(item).branch is None
     assert api.events_since(position) == []
@@ -359,7 +362,9 @@ def test_a_base_the_second_repository_cant_fetch_makes_no_branch_in_either(api):
     failed = api.create(item)
 
     assert failed.status_code == 503, failed.text
-    assert (failed.json()["error"], failed.json()["resource_id"]) == ("git_failed", "second")
+    assert (failed.json()["error"], [failure["resource_id"] for failure in failed.json()["failures"]]) == (
+        "git_failed", ["second"],
+    )
     assert branch_name(item) not in local_branches(first.checkout)
     assert branch_name(item) not in local_branches(second.checkout)
     assert api.item(item).branch is None
@@ -416,6 +421,55 @@ def test_a_work_item_with_no_repository_keeps_a_code_agent_from_starting(api):
     assert (refused.status_code, refused.json()) == (409, {"error": "no_repository"})
     started = api.check(item, flow_agent="start_work").json()
     assert (started["refusal"], started["startable"]) == (None, True)
+
+
+def test_a_work_item_with_no_repository_waits_for_a_pick_in_a_project_with_several(
+    api, add_work_item_project_resources, monkeypatch,
+):
+    item = api.work_item()
+    api.repository("server")
+    # A repository with no default branch counts, though no work item can take it as it is.
+    add_work_item_project_resources(RepositoryResource(
+        id="client", name="client", source_url="https://github.com/example/client",
+    ))
+
+    def no_git(*_, **__):
+        raise AssertionError("the refusal comes before any Git")
+
+    monkeypatch.setattr(GitRunner, "run", no_git)
+    checked = api.check(item).json()
+    assert (checked["refusal"], checked["startable"], checked["repositories"]) == ("no_repository_selected", False, [])
+    refused = api.create(item)
+    assert (refused.status_code, refused.json()) == (409, {"error": "no_repository_selected"})
+    assert api.check(item, flow_agent="answer").json()["startable"] is True
+
+
+def test_the_projects_only_repository_with_no_default_branch_reads_as_none(api, add_work_item_project_resources):
+    item = api.work_item()
+    add_work_item_project_resources(RepositoryResource(
+        id="client", name="client", source_url="https://github.com/example/client",
+    ))
+    assert api.check(item).json()["refusal"] == "no_repository"
+    assert api.create(item).json() == {"error": "no_repository"}
+
+
+def test_a_repository_added_while_git_ran_records_nothing_for_a_work_item_with_none(api, monkeypatch):
+    """The Project's only repository is the work item's until another one joins the Project, so the person picks."""
+    item = api.work_item()
+    server = api.repository("server")
+    make_one = work_item_branch._make_one
+
+    def joined_meanwhile(git_, *, name, start):
+        made = make_one(git_, name=name, start=start)
+        api.repository("client")
+        return made
+
+    monkeypatch.setattr(work_item_branch, "_make_one", joined_meanwhile)
+    failed = api.create(item)
+
+    assert [failure["git"] for failure in failed.json()["failures"]] == [NOT_RECORDED]
+    assert (api.item(item).branch, api.item(item).repositories) == (None, [])
+    assert branch_name(item) not in local_branches(server.checkout)
 
 
 def test_a_repository_added_to_the_project_later_lets_the_work_item_start(api):
@@ -727,7 +781,8 @@ def _failed_in_second(api) -> tuple[str, Repository, str]:
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text("")
     failed = api.create(item)
-    assert (failed.status_code, failed.json()["resource_id"]) == (503, "second"), failed.text
+    assert failed.status_code == 503, failed.text
+    assert [failure["resource_id"] for failure in failed.json()["failures"]] == ["second"]
     lock.unlink()
     return item, second, staging
 
@@ -770,6 +825,63 @@ def test_a_branch_with_the_work_items_name_that_it_did_not_make_stays_taken(api,
     assert api.events_since(position) == []
 
 
+@pytest.mark.parametrize("moved_on", [False, True])
+def test_a_branch_whose_log_cannot_be_read_is_removed_again_and_its_repository_is_named(api, moved_on, monkeypatch):
+    """Git writes through a link in its folder, and Cowork never follows one."""
+    api.repository("first")
+    second = api.repository("second")
+    item = api.work_item()
+    name = branch_name(item)
+    logs = second.checkout / ".git" / "logs"
+    logs.rename(second.checkout / ".git" / "moved-logs")
+    logs.symlink_to("moved-logs")
+    read = work_item_branch.branch_generation
+
+    def commit_first(common, branch, **options):
+        if moved_on and common == second.checkout / ".git":
+            # Another tool commits on the new branch before Cowork reads its log.
+            tree = git(second.checkout, "rev-parse", f"{branch}^{{tree}}")
+            git(second.checkout, "update-ref", f"refs/heads/{branch}",
+                git(second.checkout, "commit-tree", tree, "-p", branch, "-m", "work"))
+        return read(common, branch, **options)
+
+    monkeypatch.setattr(work_item_branch, "branch_generation", commit_first)
+    failed = api.create(item)
+
+    assert failed.status_code == 503, failed.text
+    [failure] = failed.json()["failures"]
+    assert failure["resource_id"] == "second" and failure["git"].startswith("Cowork could not read this checkout's Git folder")
+    # The branch made before it is recorded, and a retry makes the missing one.
+    assert [repository.branch_created_at is not None for repository in api.item(item).repositories] == [True, False]
+    assert (name in local_branches(second.checkout)) == moved_on
+    if not moved_on:
+        logs.unlink()
+        (second.checkout / ".git" / "moved-logs").rename(logs)
+        assert api.create(item).status_code == 200
+
+
+def test_a_checkout_whose_git_folder_cannot_be_read_gets_no_branch(api, monkeypatch):
+    server = api.repository("server")
+    item = api.work_item()
+    commands = []
+    run = GitRunner.run
+
+    def recorded(self, cwd, *args, **options):
+        commands.append(args[0])
+        return run(self, cwd, *args, **options)
+
+    def unreadable(common):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(GitRunner, "run", recorded)
+    monkeypatch.setattr(work_item_branch, "checkout_identity", unreadable)
+    failed = api.create(item)
+
+    assert [failure["git"] for failure in failed.json()["failures"]] == [
+        "Cowork could not read this checkout's Git folder: Permission denied"]
+    assert "update-ref" not in commands and branch_name(item) not in local_branches(server.checkout)
+
+
 def test_a_failed_record_answers_git_failed_after_git_made_the_branch(api, monkeypatch):
     server = api.repository("server")
     item = api.work_item()
@@ -782,7 +894,8 @@ def test_a_failed_record_answers_git_failed_after_git_made_the_branch(api, monke
     failed = api.create(item)
 
     assert (failed.status_code, failed.json()) == (503, {
-        "error": "git_failed", "resource_id": "server", "repo": "example/server", "git": NOT_RECORDED,
+        "error": "git_failed",
+        "failures": [{"resource_id": "server", "repo": "example/server", "git": NOT_RECORDED}],
     })
     assert branch_name(item) not in local_branches(server.checkout)
     assert api.item(item).branch is None
@@ -807,29 +920,29 @@ def test_a_failed_record_keeps_a_branch_that_moved_on_meanwhile(api, monkeypatch
     monkeypatch.setattr(work_item_branch, "record_branch", committed_meanwhile)
     failed = api.create(item)
 
-    assert (failed.status_code, failed.json()["git"]) == (503, NOT_RECORDED_KEPT)
+    assert (failed.status_code, [failure["git"] for failure in failed.json()["failures"]]) == (503, [NOT_RECORDED_KEPT])
     assert name in local_branches(server.checkout)
 
 
-def test_repositories_changed_while_git_ran_record_nothing(api, monkeypatch):
+def test_repositories_changed_as_the_run_starts_record_nothing(api, monkeypatch):
+    """A change is refused from the run's start on, so only one between the Start's read and its run gets here."""
     first = api.repository("first")
     api.repository("second")
     item = api.work_item()
-    make_one = work_item_branch._make_one
+    branch_run = work_item_branch.branch_run
 
-    def narrowed_meanwhile(git_, *, name, start):
-        made = make_one(git_, name=name, start=start)
-        if git_.checkout.repository.resource_id == "first":
-            patch_work_item(
-                db_uri=api.db_uri, owner_user_id="owner", work_item_id=item,
-                patch=WorkItemPatch(repositories=[RepositorySelection(resource_id="second")]),
-            )
-        return made
+    def narrowed_first(**run):
+        patch_work_item(
+            db_uri=api.db_uri, owner_user_id="owner", work_item_id=item,
+            patch=WorkItemPatch(repositories=[RepositorySelection(resource_id="second")]),
+        )
+        return branch_run(**run)
 
-    monkeypatch.setattr(work_item_branch, "_make_one", narrowed_meanwhile)
+    monkeypatch.setattr(work_item_branch, "branch_run", narrowed_first)
     failed = api.create(item)
 
-    assert (failed.status_code, failed.json()["error"], failed.json()["git"]) == (503, "git_failed", NOT_RECORDED)
+    assert (failed.status_code, failed.json()["error"]) == (503, "git_failed")
+    assert [failure["git"] for failure in failed.json()["failures"]] == [NOT_RECORDED]
     record = api.item(item)
     assert record.branch is None
     assert [repository.resource_id for repository in record.repositories] == ["second"]

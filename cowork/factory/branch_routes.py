@@ -8,7 +8,8 @@ the worktree routes, each takes desktop main's bearer token even on a server
 started with authentication off (cowork/factory/credentials.py), and the
 window's proof, and runs only on a server that holds a launch hand-off. Both
 run Git on the setup threads, so a remote that hangs holds none of the
-threads the other routes share.
+threads the other routes share. While a creation runs, the window reads where
+it stands in each repository from the run route, which runs no Git.
 """
 
 import asyncio
@@ -22,12 +23,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from cowork import app_secret
 from cowork.api.v1.endpoints.guards import require_single_user
 from cowork.api.v1.permissions import WindowProof, require
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.ask_answers import AskError
 from cowork.factory.auto_mode import AUTO_DECLINED
 from cowork.factory.branch_names import is_valid_prefix, normalize_prefix, proposed_name
 from cowork.factory.branch_prefix import read_branch_prefix, save_branch_prefix, stored_branch_prefix
+from cowork.factory.branch_runs import BranchRun, last_branch_run
 from cowork.factory.contract import ASK_ID_MAX_CHARS
-from cowork.factory.environment import factory_owner_user_id
+from cowork.factory.environment import factory_owner_user_id, require_factory_owner
 from cowork.factory.handoff_answers import HandoffStart
 from cowork.factory.setup_threads import off_the_shared_threads
 from cowork.factory.start_routes import start_owner
@@ -39,6 +42,7 @@ from cowork.factory.work_item_branch import (
     BranchCheck,
     BranchResult,
     GitFailed,
+    GitFailure,
     InvalidBranchName,
     NoRepository,
     NoRepositoryReason,
@@ -48,8 +52,9 @@ from cowork.factory.work_item_branch import (
     create_branch,
 )
 from cowork.factory.work_item_contracts import FlowAgent, makes_branch
-from cowork.factory.work_items import WorkItemNotFound, get_work_item
+from cowork.factory.work_items import WorkItemNotFound, get_work_item, owned_work_item_id
 from cowork.factory.worktree_routes import EnvironmentName, EnvironmentValue
+from cowork.factory.write_path import read_transaction
 
 router = APIRouter()
 _GIT_ROUTE = [Depends(require(WindowProof)), Depends(require_single_user)]
@@ -121,10 +126,17 @@ class BranchBlockedRefusal(BaseModel):
 
 
 class GitFailedRefusal(BaseModel):
+    """Git failed in each repository of ``failures``, in the work item's order: every one whose remote didn't answer
+    the check, every one whose base couldn't be fetched, or the one where the branch or its record failed."""
+
     error: Literal["git_failed"]
-    resource_id: str
-    repo: str
-    git: str
+    failures: list[GitFailure] = Field(min_length=1)
+
+
+class BranchRunAnswer(BaseModel):
+    #: Null while each Start of the work item since the sidecar started was refused for its ask, its branch name or
+    #: having no repository. One refused for a repository with no checkout here leaves a run.
+    run: BranchRun | None
 
 
 def _refusal(status: int, error: str) -> JSONResponse:
@@ -229,5 +241,19 @@ async def post_branch(
         ).model_dump())
     except GitFailed as failure:
         return JSONResponse(status_code=503, content=GitFailedRefusal(
-            error="git_failed", resource_id=failure.resource_id, repo=failure.repo, git=failure.git,
+            error="git_failed", failures=failure.failures,
         ).model_dump())
+
+
+@router.get(
+    "/work-items/{work_item_id}/branch-run", dependencies=[Depends(require_single_user)], response_model=BranchRunAnswer,
+)
+def get_branch_run(work_item_id: str, owner: str = Depends(require_factory_owner)) -> BranchRunAnswer:
+    """Where the newest branch creation of one of the signed-in person's work items stands. It writes nothing, so it
+    needs no window proof."""
+    db_uri = get_app_settings().database.uri
+    with read_transaction(db_uri=db_uri) as session:
+        owned = owned_work_item_id(session=session, owner_user_id=owner, work_item_id=work_item_id)
+    if owned is None:
+        raise HTTPException(status_code=404, detail="work_item_not_found")
+    return BranchRunAnswer(run=last_branch_run(work_item_id=owned))

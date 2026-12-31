@@ -82,7 +82,7 @@ class OwnerRequest:
 def artifact_resource_key(project_id, slug: str) -> str:
     """The attribution key of one project-root artifact.
 
-    Slugs may be 255 characters long (`TaskObjectService._unique_slug`), which
+    Slugs may be 255 characters long (`artifact_move.candidate_names`), which
     with the project id would overflow the column; a long slug is hashed so the
     claim never fails on length and silently leaves the artifact ownerless.
     """

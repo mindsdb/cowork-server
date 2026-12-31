@@ -31,6 +31,7 @@ from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 from sqlalchemy.orm.exc import StaleDataError
@@ -69,7 +70,7 @@ from test_artifact_roots import _count_hops
 from test_harness_scratchpad_teardown import _completes, _drain, turns  # noqa: F401  (turns is a fixture)
 from test_router_probe_lifespan import boot  # noqa: F401  (a fixture)
 
-pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "cleanup_tmp_projects")
 
 
 def _write(source, slug: str, artifact_id: str | None = None) -> tuple[str, Path]:
@@ -3164,7 +3165,8 @@ async def test_a_lookup_from_a_project_the_row_does_not_name_records_nothing(
     for _ in range(2):
         assert (await _review(org_id, user, b, artifact_id)).folder == b_folder
 
-    assert hops == ["run_db", "run_efs"] * 2
+    # The lookup, then the sharing check: no unit records a row.
+    assert hops == ["run_db", "run_efs", "run_db"] * 2
     assert _row(org_id, artifact_id) == Location(a.id, None, "brief-a")
 
 

@@ -80,6 +80,14 @@ def organization_id() -> str:
     return scope.org_id
 
 
+def person_id() -> str | None:
+    """The person a transaction on PostgreSQL works for, whose own settings it reads and writes
+    (``organization_schema.PERSON_TABLES``). None for a task of the server's own, which works for an organization
+    alone."""
+    scope = bound_caller()
+    return scope.user_id if scope is not None else None
+
+
 def no_organization() -> MissingTenantScopeError:
     """The error for work on the Factory's rows that names no organization.
     It is logged here, since many callers catch every exception to keep a side

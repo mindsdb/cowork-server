@@ -19,6 +19,10 @@ class ProjectCreateRequest(CamelRequest):
     # indistinguishable from a caller who really sent ".". One of those means
     # "no folder chosen" and the other is a relative path to refuse.
     path: str | None = None
+    #: MindsHub mode: start the project shared with everyone at the organization, as an editor, when the creator may
+    #: share that widely (``artifacts.share_org``). Else, and with this left out, it starts private. The response's
+    #: ``access`` says which. The Factory's New project sends it; a chat's project stays private.
+    share_with_organization: bool = False
 
     @field_validator("path")
     @classmethod

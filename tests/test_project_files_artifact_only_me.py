@@ -1,7 +1,8 @@
-"""An artifact kept "Only me", reached through the generic project-file routes.
+"""An artifact whose own sharing doesn't include the caller, reached through the generic
+project-file routes.
 
 In org mode one project's `.anton/artifacts` tree holds every member's
-artifacts. One its owner kept "Only me" is not found by co-members: read,
+artifacts. One never shared, kept "Only me" or put behind a password is not found by co-members: read,
 download, listing and preview answer as for a missing file, and write and
 delete as for a missing artifact folder. Who may change a visible artifact is
 test_project_files_artifact_owner's rule.
@@ -11,27 +12,31 @@ from __future__ import annotations
 import json
 import os
 import types
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import anyio
 import pytest
 from _project_sharing import projects_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from cowork.api.v1.endpoints import project_files, projects
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import ScopedSession, TenantScope
+from cowork.db.units import run_efs
 from cowork.models.artifact_identity import ArtifactIdentity
-from cowork.models.artifact_owner_choice import ArtifactOwnerChoice
+from cowork.models.artifact_owner_choice import AccessMode, ArtifactOwnerChoice
+from cowork.models.conversation import Conversation
 from cowork.principal import Principal
 from cowork.schemas.projects import ProjectCreateRequest
-from cowork.services import folder_listing
+from cowork.services import artifact_owner_choice, artifact_visibility, folder_listing
 from cowork.services.artifact_identity import ensure_full_id
 from cowork.services.artifact_ownership import record_artifact_owner
-from cowork.services.artifact_permissions import _OWNER_UNKNOWN
+from cowork.services.artifact_permissions import _OWNER_ONLY, _OWNER_UNKNOWN
 from tests.support.pinned_responses import served_body
 
 ORG = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
@@ -88,7 +93,11 @@ def _project_with_artifact(engine):
     return project, base, _artifact(engine, project, base, "report")
 
 
-def _keep_to_owner(engine, folder: Path, owner: str) -> None:
+def _keep_to_owner(engine, folder: Path, owner: str, mode: str = "restricted") -> None:
+    _record_choice(engine, folder, owner, mode=mode, owner_only=mode == "restricted")
+
+
+def _record_choice(engine, folder: Path, owner: str, *, mode: str, owner_only: bool = False) -> None:
     artifact_id, _metadata = ensure_full_id(folder)
     with Session(engine) as session:
         session.add(
@@ -103,10 +112,10 @@ def _keep_to_owner(engine, folder: Path, owner: str) -> None:
             ArtifactOwnerChoice(
                 org_id=UUID(ORG),
                 artifact_key=f"canonical-{folder.name}",
-                access_mode="restricted",
-                published=False,
+                access_mode=mode,
+                published=mode != "restricted",
                 owner_user_id=UUID(owner),
-                owner_only=True,
+                owner_only=owner_only,
             )
         )
         session.commit()
@@ -157,16 +166,36 @@ def _asset(engine, user_id, token, rel_path) -> bytes:
     return anyio.run(served_body, response)
 
 
+@pytest.fixture(autouse=True)
+def open_units(org_engine, monkeypatch) -> list[str]:
+    """The project-file routes' units, run on this test's database. Holds one
+    entry while a unit runs."""
+    running: list[str] = []
+
+    async def run_unit(fn, *, scope):
+        running.append("unit")
+        try:
+            return await run_efs(lambda: fn(ScopedSession(Session(org_engine), scope)), scope=scope)
+        finally:
+            running.pop()
+
+    monkeypatch.setattr(project_files, "run_efs_unit", run_unit)
+    return running
+
+
 def _listed(engine, user_id, project) -> set[str]:
-    listing = project_files._list_project_files(
-        _scoped(engine, user_id), project_name=project["name"], principal=_principal(user_id)
+    listing = anyio.run(
+        lambda: project_files.list_project_files(
+            project["name"], _scoped(engine, user_id).scope, _principal(user_id)
+        )
     )
     return {entry["path"] for entry in listing["files"]}
 
 
-def test_a_co_members_write_or_delete_of_an_only_me_artifact_answers_as_for_a_missing_one(org_engine):
+@pytest.mark.parametrize("mode", ["restricted", "password"])
+def test_a_co_members_write_or_delete_of_an_owner_only_artifact_answers_as_for_a_missing_one(org_engine, mode):
     project, _base, folder = _project_with_artifact(org_engine)
-    _keep_to_owner(org_engine, folder, ALICE)
+    _keep_to_owner(org_engine, folder, ALICE, mode)
 
     for attempt in (
         lambda: _write(org_engine, BOB, project),
@@ -184,17 +213,19 @@ def test_a_co_members_write_or_delete_of_an_only_me_artifact_answers_as_for_a_mi
 
 def test_a_co_members_write_of_a_visible_artifact_still_gets_the_owner_refusal(org_engine):
     project, _base, folder = _project_with_artifact(org_engine)
+    _record_choice(org_engine, folder, ALICE, mode="public")
 
     with pytest.raises(HTTPException) as refused:
         _write(org_engine, BOB, project)
 
-    assert refused.value.status_code == 403
+    assert (refused.value.status_code, refused.value.detail) == (403, _OWNER_ONLY)
     assert (folder / "index.html").read_text() == "<p>original</p>"
 
 
-def test_an_only_me_artifact_is_not_found_by_a_co_members_reads(org_engine):
+@pytest.mark.parametrize("mode", ["restricted", "password"])
+def test_an_owner_only_artifact_is_not_found_by_a_co_members_reads(org_engine, mode):
     project, _base, folder = _project_with_artifact(org_engine)
-    _keep_to_owner(org_engine, folder, ALICE)
+    _keep_to_owner(org_engine, folder, ALICE, mode)
 
     for read in (
         lambda: _read(org_engine, BOB, project),
@@ -210,6 +241,19 @@ def test_an_only_me_artifact_is_not_found_by_a_co_members_reads(org_engine):
             read()
         assert hidden.value.status_code == 404
     assert not any(p.startswith(".anton/artifacts/report") for p in _listed(org_engine, BOB, project))
+
+
+def test_an_artifact_never_shared_is_not_found_by_a_co_member(org_engine):
+    project, _base, folder = _project_with_artifact(org_engine)
+    ensure_full_id(folder)
+
+    with pytest.raises(HTTPException) as hidden:
+        _read(org_engine, BOB, project)
+
+    assert hidden.value.status_code == 404
+    assert ARTIFACT_FILE not in _listed(org_engine, BOB, project)
+    assert _read(org_engine, ALICE, project)["content"] == "<p>original</p>"
+    assert ARTIFACT_FILE in _listed(org_engine, ALICE, project)
 
 
 def test_hidden_artifact_files_do_not_use_up_the_listing_cap(org_engine, monkeypatch):
@@ -242,7 +286,7 @@ def test_a_failed_scan_of_the_artifacts_root_still_hides_only_me_folders(org_eng
     _keep_to_owner(org_engine, folder, ALICE)
     # Listed first (the walk is sorted), so a cache built from its row alone
     # would miss the hidden folder.
-    _artifact(org_engine, project, base, "a-public")
+    _record_choice(org_engine, _artifact(org_engine, project, base, "a-public"), ALICE, mode="public")
     root = base / ".anton" / "artifacts"
 
     def scandir(path="."):
@@ -260,18 +304,20 @@ def test_a_failed_scan_of_the_artifacts_root_still_hides_only_me_folders(org_eng
     assert not any(p.startswith(".anton/artifacts/report") for p in paths)
 
 
-def test_the_owner_still_reads_and_lists_their_only_me_artifact(org_engine):
+@pytest.mark.parametrize("mode", ["restricted", "password"])
+def test_the_owner_still_reads_and_lists_their_owner_only_artifact(org_engine, mode):
     project, _base, folder = _project_with_artifact(org_engine)
-    _keep_to_owner(org_engine, folder, ALICE)
+    _keep_to_owner(org_engine, folder, ALICE, mode)
 
     assert _read(org_engine, ALICE, project)["content"] == "<p>original</p>"
     assert ARTIFACT_FILE in _listed(org_engine, ALICE, project)
 
 
-def test_the_owner_downloads_previews_changes_and_deletes_their_only_me_artifact(org_engine):
+@pytest.mark.parametrize("mode", ["restricted", "password"])
+def test_the_owner_downloads_previews_changes_and_deletes_their_owner_only_artifact(org_engine, mode):
     project, _base, folder = _project_with_artifact(org_engine)
     (folder / "style.css").write_text("body{}")
-    _keep_to_owner(org_engine, folder, ALICE)
+    _keep_to_owner(org_engine, folder, ALICE, mode)
 
     assert _download(org_engine, ALICE, project) == b"<p>original</p>"
     token = _mount(org_engine, ALICE, project, ARTIFACT_FILE)
@@ -286,6 +332,7 @@ def test_the_owner_downloads_previews_changes_and_deletes_their_only_me_artifact
 def test_a_preview_mounted_inside_a_shared_artifact_serves_its_sibling_assets(org_engine):
     project, _base, folder = _project_with_artifact(org_engine)
     (folder / "chart.png").write_bytes(b"png")
+    _record_choice(org_engine, folder, ALICE, mode="public")
 
     token = _mount(org_engine, BOB, project, ARTIFACT_FILE)
 
@@ -295,17 +342,27 @@ def test_a_preview_mounted_inside_a_shared_artifact_serves_its_sibling_assets(or
 def test_a_shared_artifact_stays_readable_by_co_members(org_engine):
     project, base, folder = _project_with_artifact(org_engine)
     _keep_to_owner(org_engine, folder, ALICE)
-    _artifact(org_engine, project, base, "a-public")
+    _record_choice(org_engine, _artifact(org_engine, project, base, "a-public"), ALICE, mode="public")
     shared = ".anton/artifacts/a-public/index.html"
 
     assert _read(org_engine, BOB, project, path=shared)["content"] == "<p>original</p>"
     assert shared in _listed(org_engine, BOB, project)
 
 
-def test_a_root_preview_mount_serves_visible_artifacts_but_not_only_me_ones(org_engine):
+@pytest.mark.parametrize("mode", ["public", "website"])
+def test_a_public_artifact_stays_readable_by_co_members(org_engine, mode):
+    project, _base, folder = _project_with_artifact(org_engine)
+    _record_choice(org_engine, folder, ALICE, mode=mode)
+
+    assert _read(org_engine, BOB, project)["content"] == "<p>original</p>"
+    assert ARTIFACT_FILE in _listed(org_engine, BOB, project)
+
+
+@pytest.mark.parametrize("mode", ["restricted", "password"])
+def test_a_root_preview_mount_serves_visible_artifacts_but_not_owner_only_ones(org_engine, mode):
     project, base, folder = _project_with_artifact(org_engine)
-    _keep_to_owner(org_engine, folder, ALICE)
-    _artifact(org_engine, project, base, "chart")
+    _keep_to_owner(org_engine, folder, ALICE, mode)
+    _record_choice(org_engine, _artifact(org_engine, project, base, "chart"), ALICE, mode="public")
     (base / ".anton" / "artifacts" / "chart" / "plot.png").write_bytes(b"png")
     (base / "page.html").write_text("<p>page</p>")
 
@@ -362,3 +419,129 @@ def test_only_me_hides_nothing_outside_org_mode(tmp_path, monkeypatch):
         assert (folder / "index.html").read_text() == "<p>changed</p>"
     finally:
         get_app_settings.cache_clear()
+
+
+@pytest.fixture()
+def alices_save(org_engine, monkeypatch):
+    @contextmanager
+    def session_for(scope):
+        with Session(org_engine) as raw:
+            yield ScopedSession(raw, scope)
+
+    monkeypatch.setattr(artifact_owner_choice, "authorization_session", session_for)
+    return {"key": "canonical-report", "scope": _scoped(org_engine, ALICE).scope}
+
+
+@pytest.mark.parametrize("owner_only", [True, False], ids=["only-me", "specific-people"])
+def test_a_password_artifact_stays_hidden_until_its_narrower_choice_is_confirmed(
+    org_engine, alices_save, owner_only, monkeypatch
+):
+    project, _base, folder = _project_with_artifact(org_engine)
+    _keep_to_owner(org_engine, folder, ALICE, "password")
+    # MindsHub's rule names Bob from the moment the save writes it.
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", lambda keys, *, scope: set(keys))
+    chosen = artifact_owner_choice.OwnerChoice(AccessMode.RESTRICTED, published=True)
+
+    artifact_owner_choice.narrow_before_save(chosen=chosen, **alices_save)
+    assert ARTIFACT_FILE not in _listed(org_engine, BOB, project)
+    assert ARTIFACT_FILE in _listed(org_engine, ALICE, project)
+
+    artifact_owner_choice.record_owner_choice(choice=chosen, owner_only=owner_only, **alices_save)
+    assert (ARTIFACT_FILE not in _listed(org_engine, BOB, project)) is owner_only
+
+
+@pytest.mark.parametrize(("mode", "marked"), [("password", False), ("public", False), ("restricted", True)])
+def test_a_refused_save_puts_back_whether_the_artifact_was_only_me(org_engine, alices_save, mode, marked):
+    _project, _base, folder = _project_with_artifact(org_engine)
+    _record_choice(org_engine, folder, ALICE, mode=mode, owner_only=marked)
+    with Session(org_engine) as session:
+        session.exec(select(ArtifactOwnerChoice)).one().published = True
+        session.commit()
+
+    narrowing = artifact_owner_choice.narrow_before_save(
+        chosen=artifact_owner_choice.OwnerChoice(AccessMode.RESTRICTED, published=False), **alices_save
+    )
+    artifact_owner_choice.restore_after_refused_save(narrowing=narrowing, scope=alices_save["scope"])
+
+    with Session(org_engine) as session:
+        row = session.exec(select(ArtifactOwnerChoice)).one()
+    assert (row.access_mode, row.published, row.owner_only) == (mode, True, marked)
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_mindshub_is_asked_once_and_while_no_unit_runs(org_engine, open_units, monkeypatch, shared):
+    """A unit holds a database connection and a file store slot, which must
+    not wait on MindsHub."""
+    project, _base, folder = _project_with_artifact(org_engine)
+    _record_choice(org_engine, folder, ALICE, mode="restricted")
+    with Session(org_engine) as session:
+        session.exec(select(ArtifactOwnerChoice)).one().published = True
+        session.commit()
+    asked = []
+
+    def allowed(names, *, scope):
+        asked.append((set(names), list(open_units)))
+        return set(names) if shared else set()
+
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", allowed)
+    scope, path = _scoped(org_engine, BOB).scope, project_files._validated_project_path(ARTIFACT_FILE)
+    once = [({"canonical-report"}, [])]
+
+    def answer(route, *args):
+        asked.clear()
+        try:
+            response = anyio.run(partial(route, project["name"], *args))
+        except HTTPException as refused:
+            assert asked == once
+            return refused.status_code, refused.detail
+        assert asked == once
+        assert anyio.run(served_body, response) == b"<p>original</p>"
+        return 200, None
+
+    seen = (200, None) if shared else (404, "File not found")
+    assert answer(project_files.download_project_file, ARTIFACT_FILE, scope) == seen
+    body = project_files._FileWriteRequest(content="<p>changed</p>")
+    refusal = (403, _OWNER_ONLY if shared else _OWNER_UNKNOWN)
+    assert answer(project_files.write_project_file, path, body, scope, _principal(BOB)) == refusal
+    assert answer(project_files.delete_project_file, path, scope, _principal(BOB)) == refusal
+    asked.clear()
+    assert (ARTIFACT_FILE in _listed(org_engine, BOB, project)) is shared
+    assert asked == once
+    assert (folder / "index.html").read_text() == "<p>original</p>"
+
+
+def test_the_files_of_an_artifact_a_running_turn_makes_are_found_by_that_turns_person_only(org_engine):
+    project = projects._create_project(
+        _scoped(org_engine, ALICE), body=ProjectCreateRequest(name="shared"), principal=_principal(ALICE)
+    )
+    conversation = uuid4()
+    with Session(org_engine) as session:
+        session.add(
+            Conversation(
+                id=conversation, topic="t", project_id=UUID(str(project["id"])), org_id=ORG, created_by=BOB
+            )
+        )
+        session.commit()
+    folder = Path(project["path"]) / ".anton" / "artifacts" / "report"
+    folder.mkdir(parents=True)
+    (folder / "index.html").write_text("<p>original</p>")
+    (folder / "metadata.json").write_text(
+        json.dumps(
+            {"slug": "report", "provenance": [{"action": "create", "conversation": str(conversation)}]}
+        )
+    )
+    ensure_full_id(folder)
+
+    assert ARTIFACT_FILE in _listed(org_engine, BOB, project)
+    assert ARTIFACT_FILE not in _listed(org_engine, ALICE, project)
+
+
+def test_an_artifact_whose_metadata_no_longer_parses_is_its_owners_alone(org_engine):
+    project, _base, folder = _project_with_artifact(org_engine)
+    (folder / "metadata.json").write_text("{")
+
+    assert ARTIFACT_FILE in _listed(org_engine, ALICE, project)
+    assert ARTIFACT_FILE not in _listed(org_engine, BOB, project)
+    with pytest.raises(HTTPException) as refused:
+        _read(org_engine, BOB, project)
+    assert refused.value.status_code == 404

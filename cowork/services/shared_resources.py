@@ -38,6 +38,9 @@ PROJECT_MEMORY = "project_memory"
 PROJECT_INSTRUCTIONS = "project_instructions"
 SKILL_PROJECT_REFERENCES = "skill_project_references"
 ARTIFACT = "artifact"
+# One person's ``personal-<project>`` for one source project: its find-or-create
+# (project_give_back.personal_project_for), so two give-backs never make two.
+PERSONAL_PROJECT = "personal_project"
 # The audit action of a change to who a skill, a project or an artifact is
 # shared with, or with which roles.
 SHARE_ACTION = "share"

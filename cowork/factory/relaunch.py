@@ -110,6 +110,7 @@ from cowork.factory.contract import (
     RestorableTabs,
     SessionIdText,
     WorktreeResource,
+    claude_model_version,
 )
 from cowork.factory.coordinator import coordinator_project
 from cowork.factory.deleted_projects import stored_projects
@@ -158,6 +159,7 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import desktop_library_folders, effective_memory_folder
 from cowork.factory.starter_skills import AGENT_SKILLS
+from cowork.factory.sub_sessions import sub_session_launch, sub_session_start_of
 from cowork.factory.team_guidance import TeamGuidance, read_team_guidance, team_bindings
 from cowork.factory.tray import (
     TrayError, TrayStale, check_reopen_in_transaction, check_reopen_send, reopen_send_in_transaction,
@@ -388,8 +390,15 @@ def _model_picked_since_turn(
         FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "model.changed",
         col(FactoryEventRow.source).in_(_MODEL_CHANGE_SOURCES),
     ).order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
-    if model is None or changed is None or changed.data.get("to_model") != model:
+    if model is None or changed is None:
         return None
+    requested = changed.data.get("to_model")
+    if requested != model:
+        # The process may have reported the release for a saved family before it gave its first reply.
+        version = claude_model_version(model=model)
+        if changed.source != "window" or version is None or requested != version.family:
+            return None
+        model = version.family
     since = changed.seq
     if changed.source == "window":
         relaunched = session.exec(select(FactoryEventRow.seq).where(
@@ -663,6 +672,16 @@ def _relaunch_in_transaction(
             else:
                 claude_plan_check = True
     pick = projection.pick
+    resume_model = None
+    if not codex:
+        assert tab.harness_session_id is not None
+        resume_model = _known(adapter=_MODEL_ID, value=_model_picked_since_turn(
+            session=session, session_id=session_id, harness_session_id=tab.harness_session_id, model=pick.model,
+        ))
+        # Until a reply carries the saved family, every resume passes the alias again. The launch must
+        # name that alias so SessionStart can report a newer release without changing an explicit pin.
+        if launch_mode == "own_login" and resume_model and resume_model != pick.model:
+            pick = pick.model_copy(update={"model": resume_model})
     name = projection.name
     if item is not None and launch_name_held_in_transaction(
         session=session, user_id=launch.user_id, project_id=launch.project_id, name=name, session_id=session_id,
@@ -673,10 +692,9 @@ def _relaunch_in_transaction(
             session=session, user_id=launch.user_id, project_id=launch.project_id, flow_agent=started.flow_agent,
             work_item_id=item.id,
         )
-    mode = "manual" if request.launch_mode is not None else pick.mode
     launch_pick = started.launch
     if launch_pick is not None and (request.launch_mode is not None or launch_pick.launched.launch_mode != launch_mode):
-        selected = launch_pick.launched.model_copy(update={"launch_mode": launch_mode, "mode": mode})
+        selected = launch_pick.launched.model_copy(update={"launch_mode": launch_mode, "mode": pick.mode})
         launch_pick = launch_pick.model_copy(update={"launched": selected, "took": "own_pick"})
     event = SessionLaunching(
         user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
@@ -685,11 +703,12 @@ def _relaunch_in_transaction(
             name=name, flow_agent=started.flow_agent, launch_mode=launch_mode, model=pick.model,
             # The effort the user's shell exports overrides a Claude Code pick, as at the go.
             effort=(None if codex else request.shell_effort_override) or pick.effort, ultracode=pick.ultracode,
-            mode=mode,
+            mode=pick.mode,
             # An agent started to update a Library page keeps that page, as a run again of it does.
             launch=launch_pick, started_by=started.started_by, update_page_id=started.update_page_id,
             harness_version=request.harness_version,
             attempt=started.attempt, redo_of=started.redo_of, continues=started.continues, stage_steps=started.stage_steps,
+            sub_session=started.sub_session,
             telemetry=request.telemetry, relaunch=request.intent, trust_step=trust_step, reopen_send_id=reopen_send_id,
             first_run_setup=request.first_run_setup and not codex,
             prompt_follows=request.prompt_follows and not codex,
@@ -800,8 +819,13 @@ def _relaunch_in_transaction(
             # Start again reached Claude Code (``owes_start_line``, ``claude_line_unrun``), so no conversation of
             # this chain holds a turn, though the session's record may be missing.
             conversation_empty = True
+    if started.sub_session is not None and (start := sub_session_start_of(session=session, session_id=session_id)) is not None:
+        read_folders = [*read_folders, *start.read_folders]
     shared = RelaunchAnswerFields(
         session_id=session_id, launch_seq=launched.row.seq, name=name, flow_agent=started.flow_agent,
+        sub_session=sub_session_launch(
+            session=session, owner=launch.user_id, session_id=session_id, link=started.sub_session,
+        ) if started.sub_session is not None else None,
         work_item_id=launch.work_item_id, cwd=tab.cwd, worktree=tab.worktree, extra_dirs=folders.extra_dirs,
         model=_known(adapter=_MODEL_ID, value=pick.model),
         conversation_empty=conversation_empty,
@@ -839,9 +863,7 @@ def _relaunch_in_transaction(
             project_id=launch.project_id if "mindshub" in (launch_mode, tab.launch_mode) else None,
             effort=_known(adapter=_CLAUDE_EFFORT, value=pick.effort), ultracode=pick.ultracode,
             resume_effort=_known(adapter=_CLAUDE_EFFORT, value=tab.resume_effort),
-            resume_model=_known(adapter=_MODEL_ID, value=_model_picked_since_turn(
-                session=session, session_id=session_id, harness_session_id=tab.harness_session_id, model=pick.model,
-            )),
+            resume_model=resume_model,
             permission_pick="default" if left_auto else _known(adapter=_PERMISSION_FLAG, value=tab.permission_pick),
             permission_pick_holds=left_auto,
             ask_first=ask_first, plan_approved=plan_approved,

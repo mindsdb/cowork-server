@@ -131,6 +131,19 @@ def checkout_head(*, folder: Path = _CHECKOUT) -> CheckoutHead | None:
     raise CheckoutUnreadable("HEAD names a ref that no file holds")
 
 
+def branches_folder(*, folder: Path) -> Path | None:
+    """The git folder that holds the branches of the checkout at ``folder``, resolved, which a clone and its linked
+    worktrees share. It is read from the checkout's git files, as ``checkout_head`` reads them, and it is None when
+    ``folder`` holds no ``.git`` or its files can't be read."""
+    dot_git = folder / ".git"
+    try:
+        if not os.path.lexists(dot_git):
+            return None
+        return _common_dir(git_dir=_git_dir(dot_git=dot_git)).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def checkout_commit(*, folder: Path = _CHECKOUT) -> str:
     """The commit checked out in ``folder`` (``checkout_head``), or
     ``UNKNOWN_COMMIT`` when the folder holds no checkout or it can't be read."""

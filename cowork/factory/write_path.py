@@ -53,7 +53,8 @@ Every PostgreSQL transaction here also names its organization, which the
 policies on the Factory's tables compare with each row's ``org_id``
 (``cowork.factory.organization_schema``). A helper reads it from the caller
 (``caller.organization_id``) before it takes a lock or a connection, and
-raises when there is none. Code that reads a Factory table on another session,
+raises when there is none. It names the caller too, when there is one, for the
+few tables that hold a person's own settings. Code that reads a Factory table on another session,
 such as cowork's project delete, calls ``work_for_organization`` on it first,
 which raises in org mode for a session with none.
 
@@ -84,7 +85,7 @@ from cowork.db.units import DatabaseBusy
 from cowork.factory import caller
 from cowork.factory.connection_rules import APP_RULES, BUSY_TIMEOUT_MS, install_connection_rules
 from cowork.factory.dialect import is_postgresql_uri, on_postgresql
-from cowork.factory.organization_schema import ORGANIZATION_SETTING
+from cowork.factory.organization_schema import ORGANIZATION_SETTING, PERSON_SETTING
 from cowork.services.shared_resources import advisory_lock_key
 
 logger = logging.getLogger(__name__)
@@ -111,9 +112,15 @@ _POSTGRESQL_WRITER_BEGIN = (
     f"SELECT pg_advisory_xact_lock({FACTORY_WRITE_LOCK_KEY})",
 )
 _POSTGRESQL_READER_BEGIN = ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",)
-#: The engine option, and the ``Session.info`` key, that hold a PostgreSQL
-#: transaction's organization.
-_ORGANIZATION = "factory_organization"
+#: The engine option, and the ``Session.info`` key, that hold who a PostgreSQL
+#: transaction works for.
+_WORKS_FOR = "factory_works_for"
+
+
+class _WorksFor(NamedTuple):
+    organization: str
+    #: None for a task of the server's own.
+    person: str | None
 
 
 class WalCheckpoint(NamedTuple):
@@ -144,9 +151,11 @@ class _FactoryEngines:
         self.writer.dispose()
         self.readers.dispose()
 
-    def organization(self) -> str | None:
-        """The caller's organization, which a transaction on PostgreSQL works for; None on SQLite."""
-        return caller.organization_id() if self.postgresql else None
+    def works_for(self) -> _WorksFor | None:
+        """The caller, whom a transaction on PostgreSQL works for; None on SQLite."""
+        if not self.postgresql:
+            return None
+        return _WorksFor(organization=caller.organization_id(), person=caller.person_id())
 
     @contextmanager
     def writing(self) -> Iterator[None]:
@@ -159,12 +168,12 @@ class _FactoryEngines:
             self.write_lock.release()
 
 
-def _session(*, engine: Engine, organization: str | None, expire_on_commit: bool = False) -> Session:
-    """A session on ``engine`` whose every transaction works for ``organization``."""
-    if organization is None:
+def _session(*, engine: Engine, works_for: _WorksFor | None, expire_on_commit: bool = False) -> Session:
+    """A session on ``engine`` whose every transaction works for ``works_for``."""
+    if works_for is None:
         return Session(engine, expire_on_commit=expire_on_commit)
-    session = Session(engine.execution_options(**{_ORGANIZATION: organization}), expire_on_commit=expire_on_commit)
-    session.info[_ORGANIZATION] = organization
+    session = Session(engine.execution_options(**{_WORKS_FOR: works_for}), expire_on_commit=expire_on_commit)
+    session.info[_WORKS_FOR] = works_for
     return session
 
 
@@ -172,24 +181,30 @@ def organization_of(*, session: Session) -> str | None:
     """The organization a Factory ``session`` works for; None on SQLite. A
     process-wide map keyed by a value one organization counts, such as an
     event's ``seq``, adds this to its key."""
-    return session.info.get(_ORGANIZATION)
+    works_for: _WorksFor | None = session.info.get(_WORKS_FOR)
+    return works_for.organization if works_for is not None else None
 
 
-def _set_organization(*, connection: Connection, organization: str) -> None:
-    # SET LOCAL takes no parameter. set_config's third argument gives it the same life, one transaction.
-    connection.exec_driver_sql("SELECT set_config(%s, %s, true)", (ORGANIZATION_SETTING, organization))
+def _set_works_for(*, connection: Connection, works_for: _WorksFor) -> None:
+    # SET LOCAL takes no parameter. set_config's third argument gives it the same life, one transaction. An empty
+    # person reads as none.
+    connection.exec_driver_sql(
+        "SELECT set_config(%s, %s, true), set_config(%s, %s, true)",
+        (ORGANIZATION_SETTING, works_for.organization, PERSON_SETTING, works_for.person or ""),
+    )
 
 
 def work_for_organization(*, session: Session, org_id: str | None) -> None:
     """Let the open transaction of a session that isn't the Factory's read and
-    write the Factory's rows of the organization ``org_id``. It does nothing on
+    write the Factory's rows of the organization ``org_id``, except each
+    person's own (``organization_schema.PERSON_TABLES``). It does nothing on
     SQLite, whose rows name no organization. In org mode it raises for none,
     since the policies would hide every row and a delete would leave the
     Factory's rows behind and report success."""
     if not on_postgresql(session):
         return
     if org_id is not None:
-        _set_organization(connection=session.connection(), organization=org_id)
+        _set_works_for(connection=session.connection(), works_for=_WorksFor(organization=org_id, person=None))
     elif caller.in_org_mode():
         raise caller.no_organization()
 
@@ -237,7 +252,7 @@ def _engine(*, db_uri: str, begin: str, pool_size: int) -> Engine:
 
 def _postgresql_engine(*, db_uri: str, begin: tuple[str, ...], pool_size: int) -> Engine:
     """A PostgreSQL engine whose transactions run ``begin`` first and then set
-    their organization. The driver opens each transaction at its first
+    who they work for. The driver opens each transaction at its first
     statement, so ``begin``'s statements are that transaction's first, as
     ``SET TRANSACTION`` must be. The operator's limits for the server's own
     engine (``DatabaseSettings``) hold here too, except the pool's size."""
@@ -260,7 +275,7 @@ def _postgresql_engine(*, db_uri: str, begin: tuple[str, ...], pool_size: int) -
     def _begin(connection) -> None:
         for statement in begin:
             connection.exec_driver_sql(statement)
-        _set_organization(connection=connection, organization=connection.get_execution_options()[_ORGANIZATION])
+        _set_works_for(connection=connection, works_for=connection.get_execution_options()[_WORKS_FOR])
 
     return engine
 
@@ -309,9 +324,9 @@ def write_transaction(*, db_uri: str) -> Iterator[Session]:
     write, it waits ``busy_timeout`` and fails with "database is locked".
     """
     engines = _engines_for(db_uri=db_uri)
-    organization = engines.organization()
+    works_for = engines.works_for()
     with engines.writing():
-        with _session(engine=engines.writer, organization=organization) as session:
+        with _session(engine=engines.writer, works_for=works_for) as session:
             with session.begin():
                 yield session
             pages = session.info.pop("library_pages_to_publish", ())
@@ -352,7 +367,7 @@ def delete_transaction(*, db_uri: str) -> Iterator[Session]:
     """
     engines = _engines_for(db_uri=db_uri)
     # With no organization it raises here, before it waits for the lock.
-    engines.organization()
+    engines.works_for()
     with engines.writing():
         with write_transaction(db_uri=db_uri) as session:
             yield session
@@ -448,7 +463,7 @@ def read_transaction(*, db_uri: str) -> Iterator[Session]:
     here fails at once with "attempt to write a readonly database".
     """
     engines = _engines_for(db_uri=db_uri)
-    with _session(engine=engines.readers, organization=engines.organization()) as session:
+    with _session(engine=engines.readers, works_for=engines.works_for()) as session:
         with session.begin():
             yield session
 
@@ -462,10 +477,10 @@ def startup_sessions(*, db_uri: str) -> Iterator[tuple[Session, Session]]:
     """
     engines = _FactoryEngines(db_uri=db_uri)
     try:
-        organization = engines.organization()
+        works_for = engines.works_for()
         with (
-            _session(engine=engines.readers, organization=organization, expire_on_commit=True) as reader,
-            _session(engine=engines.writer, organization=organization, expire_on_commit=True) as writer,
+            _session(engine=engines.readers, works_for=works_for, expire_on_commit=True) as reader,
+            _session(engine=engines.writer, works_for=works_for, expire_on_commit=True) as writer,
         ):
             yield reader, writer
     finally:

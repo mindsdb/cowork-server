@@ -111,7 +111,7 @@ from cowork.factory.tray import (
 from cowork.factory.tray_message import tray_text
 from cowork.factory.work_item_contracts import (
     ORIGIN_URL_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth, RepositoriesFrom,
-    RepositoriesOutcome, SourceLink, TodoTitle, WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
+    RepositoriesOutcome, STAGE_AGENTS, SourceLink, TodoTitle, WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
@@ -1154,7 +1154,8 @@ def _mail_done(caller: Caller, args: MailDoneInput) -> dict:
 
 def _mail_who(caller: Caller, args: ToolInput) -> dict:
     return {"agents": [
-        {"name": agent.name, "flow_agent": agent.flow_agent, "state": agent.state}
+        {"name": agent.name, "flow_agent": agent.flow_agent, "state": agent.state,
+         **({"parent": agent.parent} if agent.parent is not None else {})}
         for agent in list_agents(scope=caller.scope)
     ]}
 
@@ -1446,8 +1447,9 @@ STEP_DONE = Tool(
         "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
         "changes nothing. When the Plan agent's plan names a repository the work item lacks, it also sends "
         "repositories with that sign-off, each named as work_item_get's project_repositories lists it: Cowork adds "
-        "them, so Build and every later agent get folders there too. Build and Debug also end their turn at sign-off "
-        "when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
+        "them, so Build and every later agent get folders there too. On a work item with no repositories, in a project "
+        "with several, it must name them when the next agent writes code, or the sign-off is refused. "
+        "Build and Debug also end their turn at sign-off when no draft PR request is due. Terminal agents can read their decision with work_item_get. "
         "To hand off, send summary and next, using explicit null after the last agent. "
         "With its Sign-off, Review also sends open_high_findings, how many high findings from the vulnerability pass are "
         "still open, zero included: in Auto, Cowork signs off only at zero, and otherwise the person answers. "
@@ -1464,7 +1466,7 @@ STEP_DONE = Tool(
         "follows before you report it again with the same agent_step. While you wait for it, "
         "a plan_review whose state is withdrawn, as after Cowork restores your tab, needs the same report again."
     ),
-    allowed_agents=frozenset(get_args(FlowAgent)) - {"coordinator"},
+    allowed_agents=STAGE_AGENTS,
     annotations={"destructiveHint": False, "openWorldHint": False}, handler=_step_done,
 )
 LIBRARY_READ = Tool(
@@ -1550,7 +1552,7 @@ WORK_ITEM_NOTE_APPEND = Tool(
         " same text again. A to-do refuses the append with not_your_work_item: the person alone keeps a to-do's note."
     ),
     input_model=WorkItemNoteAppendInput,
-    allowed_agents=frozenset(get_args(FlowAgent)),
+    allowed_agents=STAGE_AGENTS | {"coordinator"},
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=_work_item_note_append,
     needs_factory_context=True,
@@ -1777,7 +1779,7 @@ LINEAR_WRITES = (
         " asks. Returns not_allowed when the issue isn't this work item's ticket or a part's recorded sub-issue, or the"
         " work item isn't in progress: report it, and don't send the update again."
         f"{_LINEAR_REFUSALS}"
-    ), input_model=LinearUpdateInput, allowed_agents=_EVERY_AGENT, annotations={}, handler=_linear_write,
+    ), input_model=LinearUpdateInput, allowed_agents=STAGE_AGENTS | {"coordinator"}, annotations={}, handler=_linear_write,
          requires_work_item=True, scope_refusal="not_allowed", explains_invalid_arguments=True),
 )
 
@@ -1837,7 +1839,7 @@ REPOSITORY_ADD = Tool(
         " Returns claude_trust_declined to a Claude Code agent when the person declined that repository for the"
         " project's Claude Code agents: ask the person to trust it on the Repositories card, then call again."
     ),
-    input_model=RepositoryAddInput, allowed_agents=_EVERY_AGENT - {"coordinator"},
+    input_model=RepositoryAddInput, allowed_agents=STAGE_AGENTS,
     annotations={"destructiveHint": False, "openWorldHint": False}, handler=_repository_add,
     requires_work_item=True, scope_refusal="not_your_work_item", explains_invalid_arguments=True,
     # The call holds its MCP request while its ask waits, and an Anton agent's call carries none.

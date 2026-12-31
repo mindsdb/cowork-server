@@ -14,6 +14,7 @@ composer shows, and a null effort is the user's Default effort.
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import httpx
@@ -41,6 +42,7 @@ from cowork.factory.hosted_tabs import record_exit, record_spawned
 from cowork.factory.launches import use_go
 from cowork.factory.models import FactoryHostedTab
 from cowork.factory.notifier import notifier_for
+from cowork.factory.records import read_session_record
 from cowork.factory.relaunch import _model_picked_since_turn, relaunch
 from cowork.factory.session_end import end_session
 from cowork.factory.snapshot import read_factory_state
@@ -75,7 +77,8 @@ class Agent:
         return self.capability.session_id
 
 
-def launched(store: Store, *, pick: GoPick = PLAIN, resume_effort: str | None = "high", ask_id: str = ASK) -> Agent:
+def launched(store: Store, *, pick: GoPick = PLAIN, resume_effort: str | None = "high", ask_id: str = ASK,
+             reported_model: str | None = None) -> Agent:
     """A Start work agent from a real go, its process registered with the
     ``resume_effort`` desktop main passed it, and its conversation open."""
     recorded_go(store, pick=pick, ask_id=ask_id)
@@ -86,7 +89,7 @@ def launched(store: Store, *, pick: GoPick = PLAIN, resume_effort: str | None = 
     record_spawned(db_uri=store.db_uri, session_id=session_id, expected_seq=go.launch_seq,
                    spawned=_spawned(conversation=conversation, resume_effort=resume_effort))
     capability = _capability(store=store, session_id=session_id, launch_seq=go.launch_seq)
-    send(capability=capability, kind="SessionStart", conversation=conversation, source="startup")
+    send(capability=capability, kind="SessionStart", conversation=conversation, source="startup", model=reported_model)
     return Agent(capability=capability, conversation=conversation)
 
 
@@ -100,13 +103,13 @@ def quit_and_relaunch(store: Store, agent: Agent) -> RelaunchAnswer:
     )
 
 
-def respawned(store: Store, agent: Agent, answer: RelaunchAnswer) -> Agent:
+def respawned(store: Store, agent: Agent, answer: RelaunchAnswer, *, reported_model: str | None = None) -> Agent:
     """The relaunched process registers with the effort the answer passed, as desktop main's resume does, and opens
     the same conversation."""
     record_spawned(db_uri=store.db_uri, session_id=agent.session_id, expected_seq=answer.launch_seq,
                    spawned=_spawned(conversation=agent.conversation, resume_effort=answer.resume_effort))
     capability = _capability(store=store, session_id=agent.session_id, launch_seq=answer.launch_seq)
-    send(capability=capability, kind="SessionStart", conversation=agent.conversation, source="resume")
+    send(capability=capability, kind="SessionStart", conversation=agent.conversation, source="resume", model=reported_model)
     return Agent(capability=capability, conversation=agent.conversation)
 
 
@@ -624,8 +627,8 @@ async def test_a_turn_of_the_running_process_keeps_the_model_pick_until_a_resume
 
 
 async def test_a_model_pick_no_launch_took_yet_is_still_the_one_to_pass(store):
-    """The relaunch asks after it stores its own launch. Asked before any launch followed the pick, only the running
-    process's turns can have replied, and they ran on the older model."""
+    """Before any launch followed the pick, only the running process's turns can have replied, and they ran
+    on the older model."""
     agent = launched(store)
     await picked(store=store, agent=agent, model=SONNET, effort="high", ultracode=False)
     stop(agent, "high")
@@ -830,3 +833,56 @@ async def test_a_save_wakes_the_open_streams_and_a_write_that_changes_nothing_do
             saved = await put(client, agent.session_id, {"model": SONNET, "effort": "high", "ultracode": False})
             assert saved.status_code == 200, saved.text
             assert await stream.wait(timeout=2)
+
+
+@pytest.mark.parametrize(("requested", "reported", "shown"), [
+    ("sonnet", "claude-sonnet-5-6", "claude-sonnet-5-6"),
+    ("haiku", HAIKU, HAIKU),
+    ("opus", None, "opus"),
+    ("sonnet", OPUS, "sonnet"),
+    ("opus", "not-a-version", "opus"),
+    (OPUS, "claude-opus-5-6", OPUS),
+])
+def test_personal_claude_shows_its_reported_release_and_records_what_started(store, requested, reported, shown):
+    agent = launched(store, pick=PLAIN.model_copy(update={"model": requested}), reported_model=reported)
+    assert row_pick(store, agent.session_id) == (shown, "high", False)
+    record = read_session_record(db_uri=store.db_uri, session_id=agent.session_id)
+    assert record.launch.launched.model == shown
+    assert not window_events(store, agent.session_id)
+
+
+def test_a_resume_at_the_same_time_cannot_fill_in_a_missing_first_report(store, monkeypatch):
+    now = datetime.now(UTC)
+
+    class FrozenClock:
+        @staticmethod
+        def now(tz):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("cowork.factory.event_stream.datetime", FrozenClock)
+    agent = launched(store, pick=PLAIN.model_copy(update={"model": "opus"}))
+    resumed = respawned(store, agent, quit_and_relaunch(store, agent), reported_model=OPUS)
+    launches = [event for event in events_after(db_uri=store.db_uri, after=0) if event.kind == "session.launching"]
+    assert [event.at for event in launches] == [now, now]
+    assert row_pick(store, resumed.session_id) == (OPUS, "high", False)
+    assert read_session_record(db_uri=store.db_uri, session_id=agent.session_id).launch.launched.model == "opus"
+
+
+async def test_changing_family_passes_the_alias_on_resume_then_shows_the_release(store):
+    agent = launched(store, pick=PLAIN.model_copy(update={"model": "opus"}), reported_model=OPUS)
+    await picked(store=store, agent=agent, model="sonnet", effort="high", ultracode=False)
+    answer = quit_and_relaunch(store, agent)
+    assert answer.resume_model == "sonnet"
+    resumed = respawned(store, agent, answer, reported_model="claude-sonnet-5-6")
+    assert row_pick(store, agent.session_id) == ("claude-sonnet-5-6", "high", False)
+    record = read_session_record(db_uri=store.db_uri, session_id=agent.session_id)
+    assert record.launch.launched.model == OPUS
+
+    # Quit again before a reply. The conversation still remembers Opus, so Claude must get the saved alias.
+    second = quit_and_relaunch(store, resumed)
+    assert (second.model, second.resume_model) == ("sonnet", "sonnet")
+    resumed = respawned(store, resumed, second, reported_model="claude-sonnet-5-7")
+    assert row_pick(store, agent.session_id) == ("claude-sonnet-5-7", "high", False)
+    stop(resumed, "high")
+    third = quit_and_relaunch(store, resumed)
+    assert (third.model, third.resume_model) == ("claude-sonnet-5-7", None)

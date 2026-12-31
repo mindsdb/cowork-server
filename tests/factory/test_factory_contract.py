@@ -518,7 +518,7 @@ def test_the_send_record_literals_and_bodies():
     records = send_record_contracts
     assert get_args(records.SendBox) == (
         "chat_view", "dock", "mail_delivery", "sign_off_delivery", "plan_delivery", "coordinator_prepare",
-        "coordinator_suggest", "kept_ask",
+        "coordinator_suggest", "kept_ask", "sub_session_report",
     )
     assert records.SIGN_OFF_LINE == "Sign off is recorded. Read sign_off with work_item_get and go on."
     assert records.PLAN_APPROVED_LINE == "Your plan is approved. Read plan_review with work_item_get and go on."
@@ -1129,7 +1129,7 @@ def test_the_launch_routes_and_codes():
     assert get_args(contract.AnswerRefusal) == ("moved_on", "hold_lost")
     # The go check's flow_agent; cowork's FLOW_AGENTS mirrors it.
     assert get_args(contract.GoCheckAnswer.model_fields["flow_agent"].annotation) == (
-        "start_work", "build", "review", "debug", "answer", "pr_review", "coordinator",
+        "start_work", "build", "review", "debug", "answer", "pr_review", "coordinator", "sub_session",
     )
 
 
@@ -1178,7 +1178,7 @@ def test_the_launch_bodies():
         "harness", "allow_failed_setup", "shell_effort_override", "trust_step", "first_run_setup",
     ]
     assert list(contract.GoCheckAnswer.model_fields) == [
-        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "model",
+        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "launch_mode", "project_id", "sub_session", "model",
         "effort", "ultracode", "mode", "permission_mode", "ask_first", "plan_approved", "start_line", "memory_md",
         "auto_memory_directory", "extra_folders", "claude_trust", "library_folders", "read_folders", "plugin_skills",
         "plugin_skills_next", "sideload_locked", "hooks_locked", "start_line_without_plugin", "memory_without_plugin",
@@ -1345,7 +1345,7 @@ def test_the_relaunch_bodies():
     ]
     # Only Claude needs a billing path and the project owning its config.
     fields = sorted([
-        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "harness", "harness_session_id", "cwd",
+        "session_id", "launch_seq", "name", "flow_agent", "work_item_id", "sub_session", "harness", "harness_session_id", "cwd",
         "worktree", "extra_dirs", "model", "effort", "ultracode", "resume_effort", "resume_model", "permission_pick",
         "permission_mode", "conversation_empty", "memory_md", "auto_memory_directory", "extra_folders", "claude_trust",
         "library_folders", "read_folders", "plugin_skills", "plugin_skills_next", "tab_open", "ports",
@@ -1508,7 +1508,7 @@ def test_the_coordinator_values():
     assert contract.FACTORY_COORDINATOR_LIFECYCLE_PATH == "/api/v1/factory/coordinator/lifecycle"
     assert contract.COORDINATOR_RUNNING == "coordinator_running"
     assert NO_CODE_AGENTS == {"start_work", "answer", "pr_review", "coordinator"}
-    assert get_args(StartedBy) == ("user", "flow_step", "proposal", "library_update")
+    assert get_args(StartedBy) == ("user", "flow_step", "proposal", "library_update", "sub_session")
     assert list(FactoryCoordinatorStartRequest.model_fields) == ["request_id", "project_id", "pick", "memory_level"]
     assert list(FactoryCoordinatorStartReceipt.model_fields) == ["proposal_ask_id", "name"]
     assert list(FactoryCoordinator.model_fields) == ["project_id", "name", "coordinator", "lifecycle", "replies", "started"]

@@ -380,9 +380,11 @@ def servers(branch):
     Factory write waits on today."""
     engine = write_path._postgresql_engine(db_uri=branch.cloud.db_uri, begin=(), pool_size=2)
 
+    works_for = write_path._WorksFor(organization=str(ACME), person=None)
+
     @contextmanager
     def transaction() -> Iterator[Session]:
-        with write_path._session(engine=engine, organization=str(ACME)) as session, session.begin():
+        with write_path._session(engine=engine, works_for=works_for) as session, session.begin():
             yield session
 
     yield transaction

@@ -25,9 +25,10 @@ from cowork.factory.models import AskRow, FactorySendRecordRow, FactoryWorkItemR
 from cowork.factory.records import read_session_record
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import FactoryStartRequest
-from cowork.factory.work_settings import FactoryWorkSettings, write_work_settings
+from cowork.factory.work_settings import SUGGEST_PICKS_SETTING, FactoryWorkSettings, write_work_settings
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.factory import start_box
+from cowork.models.setting import Setting
 from tests.factory import test_start_box
 from tests.factory.test_pr_fix_start import TARGET as PR_TARGET
 from tests.factory.test_pr_fix_start import pr_body  # noqa: F401 - a fixture
@@ -38,9 +39,9 @@ from tests.factory.test_start_box import START
 api = test_start_box.api
 body = test_start_box.body
 
-OPUS = "claude-opus-5-5"
-SONNET = "claude-sonnet-5-5"
-HAIKU = "claude-haiku-5-5"
+OPUS = "opus"
+SONNET = "sonnet"
+HAIKU = "haiku"
 GPT = "gpt-sol-6-1"
 CLAUDE_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 COORDINATOR = "coord-session"
@@ -176,7 +177,7 @@ async def test_a_start_from_an_older_window_hashes_as_one_that_records_the_go(ap
 
 
 @pytest.mark.parametrize(("case", "suggestion", "sonnet_levels", "pick", "recommended", "ultracode", "took"), [
-    # Small fix's row is Sonnet 5.5 at medium. Lean opens it at low, and Start on that takes the suggestion.
+    # Small fix's row is Sonnet at medium. Lean opens it at low, and Start on that takes the suggestion.
     ("lean, unchanged", {"work_kind": "small_fix", "depth": "lean"}, CLAUDE_LEVELS, {"model": SONNET, "effort": "low"},
      {"model": SONNET, "effort": "low"}, False, "recommendation"),
     ("lean, model changed", {"work_kind": "small_fix", "depth": "lean"}, CLAUDE_LEVELS, {"model": OPUS, "effort": "low"},
@@ -229,6 +230,33 @@ async def test_a_todo_with_a_suggestion_starts_at_once_and_records_the_suggestio
     assert (record.launch.recommended_ultracode, record.launch.took) == (ultracode, took)
 
 
+@pytest.mark.parametrize("model", [None, "claude-sonnet-5-5"])
+async def test_a_coordinator_suggests_an_exact_catalog_release_or_keeps_the_personal_family(
+    api, body, factory_home, model,
+):
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    menu = _menu({"claude-sonnet-5-5": ["medium", "high"], "claude-opus-5-6": CLAUDE_LEVELS})
+    record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=menu)
+    # With only depth, the personal Sonnet alias offers Low independently of the versioned catalog.
+    selected = {"model": model or "sonnet", "effort": "medium" if model else "low"}
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        _suggest(factory_home, body["project_id"], todo["id"], model=model, depth="lean")
+        opening = await _opening(client, body["project_id"], "small_fix")
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_item_id": todo["id"], "text": todo["title"], "work_kind": "small_fix", "opening": opening,
+            "pick": {**selected, "ultracode": False},
+        })
+        assert posted.status_code == 201, posted.text
+        session_id = str(uuid4())
+        result = await check(client, session_id=session_id, ask_id=posted.json()["proposal_ask_id"])
+        assert result.status_code == 200, result.text
+    launch = read_session_record(db_uri=factory_home.db_uri, session_id=session_id).launch
+    assert (launch.prefill.launch_mode, launch.prefill.model) == ("own_login", "sonnet")
+    assert launch.recommended.model_dump() == selected
+    assert (launch.launched.launch_mode, launch.launched.model, launch.took) == ("own_login", selected["model"], "recommendation")
+
+
 async def test_with_suggestions_off_a_start_records_no_suggestion(api, body, factory_home):
     _launch_coordinator(factory_home.db_uri, body["project_id"])
     async with api as client:
@@ -246,6 +274,25 @@ async def test_with_suggestions_off_a_start_records_no_suggestion(api, body, fac
     record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id)
     assert (record.launch.recommended, record.launch.recommended_ultracode, record.launch.took) == (
         None, None, "own_pick")
+
+
+async def test_a_start_goes_on_with_no_suggestion_when_the_settings_refuse_a_value(api, body, factory_home):
+    """The window shows no suggestion then either (``window_suggestions``)."""
+    _launch_coordinator(factory_home.db_uri, body["project_id"])
+    async with api as client:
+        todo = await _todo(client, body["project_id"])
+        _suggest(factory_home, body["project_id"], todo["id"], work_kind="small_fix", depth="lean")
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.add(Setting(key=SUGGEST_PICKS_SETTING, value="sometimes"))
+        opening = await _opening(client, body["project_id"], "small_fix")
+        posted = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START, json={
+            **body, "work_item_id": todo["id"], "text": todo["title"], "work_kind": "small_fix", "opening": opening,
+            "pick": {"model": SONNET, "effort": "low", "ultracode": False},
+        })
+        assert posted.status_code == 201, posted.text
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        proposal = db.get(AskRow, posted.json()["proposal_ask_id"]).proposal
+    assert [proposal[f"recommended_{name}"] for name in ("harness", "model", "effort", "ultracode")] == [None] * 4
 
 
 async def test_the_cards_start_records_a_suggestion_that_arrived_after_the_box_start(api, body, factory_home):
@@ -395,7 +442,7 @@ def test_a_start_records_the_picks_the_window_opens_on(factory_home, factory_wor
     row = HarnessPick(**picks["row"], launch_mode="own_login" if picks["row"]["harness"] == "claude_code" else None,
                       mode="manual")
     suggested, opens = picks["suggested"], picks["opens"]
-    menu = {SONNET: CLAUDE_LEVELS}
+    menu = {suggested["model"] or SONNET: CLAUDE_LEVELS}
     if row.harness == "claude_code":
         menu[opens["model"]] = picks["levels"]
     record_model_menu(db_uri=factory_home.db_uri, owner=OWNER, menu=_menu(menu))
@@ -533,8 +580,7 @@ async def test_a_start_takes_the_suggestion_only_on_the_rows_harness(api, body, 
 
 @pytest.mark.parametrize("source", ["menu", "catalog"])
 @pytest.mark.parametrize(("levels", "row_effort", "depth", "expected"), [
-    # A Codex engine model that takes only minimal: Lean finds no level from low up, and Thorough lands on minimal,
-    # which a start's proposal can't keep as recommended, so each records the harness's own effort and never the row's.
+    # Lean finds no level from Low up. Thorough lands on Minimal. Both record the harness's own effort.
     (["minimal"], "minimal", "lean", None),
     (["minimal"], "minimal", "thorough", None),
     (["minimal"], "high", "lean", None),
@@ -545,7 +591,7 @@ async def test_a_start_takes_the_suggestion_only_on_the_rows_harness(api, body, 
     (["minimal", "low"], "high", "lean", "low"),
     (["minimal", "low"], "high", "thorough", "low"),
 ])
-def test_a_depth_never_records_an_effort_the_proposal_refuses(
+def test_a_coordinator_depth_never_records_an_effort_below_low(
     factory_home, factory_work_item_project, monkeypatch, source, levels, row_effort, depth, expected,
 ):
     """The model's levels come from the Codex engine's menu, or from its catalog where no menu names them."""

@@ -445,8 +445,8 @@ def _note_file(db_uri: str, page_id: str):
 
 
 def test_every_reader_of_work_items_and_their_events_reads_on_after_a_delete(work_item_api, factory_home):
-    """The to-do's earlier events stay in the stream, so each reader that keys on a work item's id meets an id the
-    store no longer holds."""
+    """Its ``work_item.deleted`` stays in the stream, so each reader that keys on a work item's id meets an id the store
+    no longer holds. Its earlier events, which hold its titles, go with it."""
     client, item = work_item_api
     db_uri = factory_home.db_uri
     todo = _capture(client, item.project_id, title="Zebra crossing to-do", note="Zebra words")
@@ -462,12 +462,13 @@ def test_every_reader_of_work_items_and_their_events_reads_on_after_a_delete(wor
         todo["notes_page_id"]]
     assert client.delete(f"{ITEMS}/{todo['id']}", headers=PROVED).status_code == 204
 
-    # The stream and its frames: every stale row still reads and frames.
-    rows = [row for row in events_after(db_uri=db_uri, after=0) if row.work_item_id == todo["id"]]
-    assert [row.kind for row in rows] == [
-        "work_item.created", "work_item.changed", "work_item.changed", "work_item.changed", "work_item.deleted"]
-    for row in rows:
-        assert json.loads(sse_frame(row=row, epoch=1, desktop_owner="owner").split("data: ", 1)[1])["kind"] == row.kind
+    # The stream and its frames: one row is left of it, which still frames, and no row holds its title.
+    events = events_after(db_uri=db_uri, after=0)
+    (row,) = [row for row in events if row.work_item_id == todo["id"]]
+    assert row.kind == "work_item.deleted"
+    assert json.loads(sse_frame(row=row, epoch=1, desktop_owner="owner").split("data: ", 1)[1])["kind"] == row.kind
+    assert "Zebra" not in json.dumps([row.data for row in events])
+    assert item.id in {row.work_item_id for row in events}
     # The snapshot and its New marks: the to-do is gone, the other item keeps its mark.
     state = read_factory_state(db_uri=db_uri, owner_user_id="owner")
     assert [(entry.id, entry.changed_seq > 0) for entry in state.work_items] == [(item.id, True)]

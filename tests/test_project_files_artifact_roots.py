@@ -28,6 +28,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from sqlalchemy import event
 from sqlmodel import Session, select
 
@@ -57,7 +58,7 @@ from test_org_list_scaling import (  # noqa: F401  (fixtures)
 from tests._artifact_rows import held_roots_of, no_self_heals_left  # noqa: F401  (no_self_heals_left is a fixture)
 from tests._logging_assertions import assert_log_fields
 
-pytestmark = pytest.mark.usefixtures("granted_product_permissions")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "granted_product_permissions")
 
 NOT_FOUND = {"detail": "File not found"}
 METADATA = '{"slug": "%s", "name": "%s", "type": "html-app"}'
@@ -714,8 +715,9 @@ def test_the_owner_still_reads_and_deletes_a_file_in_another_spelling_of_their_w
     client, org, spelling  # noqa: F811
 ):
     """Only the PUT is refused there, since only a write can make such a
-    folder: the owner still lists, reads and deletes what one already holds,
-    and a co-member still gets the 404 a workspace of another member gets."""
+    folder: the owner still reads and deletes what one already holds, and a
+    co-member still gets the 404 a workspace of another member gets. Neither
+    sees it in the project listing, which leaves every workspace out."""
     path = _project(client, org)
     conversation_id = _conversation(org, path, ALICE)
     rel = f"conversations/{spelling(str(conversation_id))}/notes.txt"
@@ -728,7 +730,7 @@ def test_the_owner_still_reads_and_deletes_a_file_in_another_spelling_of_their_w
         assert response.status_code == 200, response.text
         return [file["path"] for file in response.json()["files"]]
 
-    assert rel in listed(ALICE)
+    assert rel not in listed(ALICE)
     assert rel not in listed(BOB)
     read = client.get(f"{files_url}/{rel}", headers=_headers(org, ALICE))
     assert (read.status_code, read.json()["content"]) == (200, "kept")

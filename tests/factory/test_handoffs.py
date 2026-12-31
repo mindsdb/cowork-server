@@ -347,7 +347,7 @@ async def test_only_the_users_approval_of_the_newest_split_stands_for_its_parts_
         assert approved() is False
 
 
-async def test_later_gate_retains_user_default_independent_of_first_agent_override(api, body, factory_home):
+async def test_without_a_kind_row_the_later_gate_keeps_the_launch_over_the_user_default(api, body, factory_home):
     opening = {"prefill": {"harness": "claude_code", "launch_mode": "own_login", "mode": "manual",
                            "model": "sonnet", "effort": "low", "ultracode": False}, "prefill_source": "user_default"}
     async with api as client:
@@ -362,8 +362,8 @@ async def test_later_gate_retains_user_default_independent_of_first_agent_overri
         gate = await _gate(client, receipt["id"])
         with read_transaction(db_uri=factory_home.db_uri) as db:
             row = db.get(AskRow, gate)
-            assert row.start_opening == opening
-            assert (row.proposal["model"], row.proposal["effort"]) == ("sonnet", "low")
+            assert row.start_opening["prefill_source"] == "previous_launch"
+            assert (row.proposal["model"], row.proposal["effort"]) == (body["pick"]["model"], body["pick"]["effort"])
 
 
 async def test_sign_off_on_exit_and_delayed_reports_after_send_back(caller, factory_work_item_project):
@@ -474,9 +474,10 @@ async def test_sign_off_retries_return_the_human_decision_without_reopening(
     ("current-project-model", "current-project-model", "project_default"),
     (None, "personal-codex-model", "user_default"),
 ])
-async def test_later_gate_resolves_changed_project_model_using_original_harness(
+async def test_a_legacy_launch_without_picks_still_uses_the_original_harness_and_current_defaults(
     api, body, factory_home, project_model, expected_model, source,
 ):
+    from cowork.factory.models import FactoryEventRow
     from cowork.models.project import Project
 
     opening = {"prefill": {"harness": "codex_engine", "launch_mode": None, "mode": "manual",
@@ -489,12 +490,17 @@ async def test_later_gate_resolves_changed_project_model_using_original_harness(
         first = await client.post(path, headers=start_box.START, json={**body, "opening": opening, "work_kind": "general"})
         assert first.status_code == 201
         receipt = first.json()
-        assert (await start_box.check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])).status_code == 200
+        first_session = str(uuid4())
+        assert (await start_box.check(client, session_id=first_session, ask_id=receipt["proposal_ask_id"])).status_code == 200
         personal = await client.put(f"{FACTORY_DEFAULT_PICKS_PATH}/codex", headers=start_box.START,
                                     json={"model": "personal-codex-model"})
         assert personal.status_code == 200, personal.text
         with write_transaction(db_uri=factory_home.db_uri) as db:
             db.get(Project, UUID(body["project_id"])).code_default_model = project_model
+            launch = db.exec(select(FactoryEventRow).where(
+                FactoryEventRow.session_id == first_session, FactoryEventRow.kind == "session.launching",
+            )).one()
+            launch.data = {**launch.data, "launch": None, "model": None, "effort": None, "launch_mode": None}
         gate = await _gate(client, receipt["id"])
         with read_transaction(db_uri=factory_home.db_uri) as db:
             row = db.get(AskRow, gate)
@@ -502,9 +508,8 @@ async def test_later_gate_resolves_changed_project_model_using_original_harness(
             assert row.start_opening["prefill_source"] == source
 
 
-async def test_later_gate_keeps_the_harness_of_a_first_start_that_opened_on_its_recommendation(api, body, factory_home):
-    """The first agent opened on the Codex engine's recommended picks, which are no saved default. The next agent's
-    ask keeps that harness and reads its defaults as they stand, which is the recommendation again."""
+async def test_a_later_gate_keeps_the_actual_launch_over_the_first_starts_recommendation(api, body, factory_home):
+    """Plan opened on the Codex engine's recommended picks, then the user chose Claude Code."""
     opening = {"prefill": {"harness": "codex_engine", "launch_mode": None, "mode": "manual",
                            "model": "gpt-sol-6-1", "effort": "medium", "ultracode": False},
                "prefill_source": "recommended"}
@@ -524,9 +529,9 @@ async def test_later_gate_keeps_the_harness_of_a_first_start_that_opened_on_its_
         with read_transaction(db_uri=factory_home.db_uri) as db:
             row = db.get(AskRow, gate)
             assert (row.proposal["harness"], row.proposal["model"], row.proposal["effort"]) == (
-                "codex_engine", "gpt-sol-6-1", "medium",
+                "claude_code", body["pick"]["model"], body["pick"]["effort"],
             )
-            assert row.start_opening["prefill_source"] == "recommended"
+            assert row.start_opening["prefill_source"] == "previous_launch"
 
 
 @pytest.mark.parametrize(("kind", "successor"), [("general", "answer"), ("docs", "build"), ("small_fix", "build"), ("debug", "debug")])

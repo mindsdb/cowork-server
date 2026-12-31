@@ -30,7 +30,8 @@ from cowork.factory.models import (
     MailMessage,
 )
 from cowork.factory.stage_steps import steps_for_session
-from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, FlowAgent
+from cowork.factory.session_state import SessionProjection
+from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, FlowAgent, SubSessionLink
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ NEW_ASK_KINDS: frozenset[AskKind] = frozenset({
 #: The event kinds the rule reads; each one's transition decides whether it marks.
 INBOX_NEW_KINDS = frozenset({
     "ask.opened", "session.trust_pending", "waiting.user", "report.written", "limit.resume_needed", "failed",
-    "interrupted", "pr.state", "ci.state", "part.state", "mail.wake_blocked", "tray_send.changed",
+    "interrupted", "pr.state", "ci.state", "part.state", "mail.wake_blocked", "tray_send.changed", "stopped",
 })
 
 #: Mirrored in cowork's src/shared/factory-contract.ts (``InboxNewLineCode``),
@@ -56,7 +57,7 @@ NewLineCode = Literal[
     "trust_pending", "setup_pending", "waiting", "report.findings", "report.plan", "report.answer",
     "pr.opened", "pr.merged", "pr.closed", "ci.failing", "ci.passing_again", "part.done", "part.failed",
     "failed", "interrupted", "resume_needed", "mail.stopped", "mail.loop_stopped", "mail.permission_class",
-    "notes_answered", "reminder_due",
+    "notes_answered", "reminder_due", "stopped_by",
 ]
 _NEW_LINE_CODES: frozenset[str] = frozenset(get_args(NewLineCode))
 
@@ -70,6 +71,10 @@ class NewLineParams(BaseModel):
     agent: FlowAgent | None = None
     #: The agent a Next agent ask starts, or the other agent of a cut message chain.
     other_agent: FlowAgent | None = None
+    #: With ``agent`` a sub-session: its number on the work item, which people see as "Session 2". Left out when None.
+    agent_number: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+    #: With ``other_agent`` a sub-session: its number on the work item. Left out when None.
+    other_agent_number: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     #: A permission's command, path, host or tool, a Reaches other people ask's action, the branch a draft PR ask
     #: pushes, the Linear issue that a Linear ask changes or adds sub-issues to, or the name of the folder a Claude
     #: Code agent waits to trust (``trust_pending``).
@@ -102,6 +107,8 @@ class NewLineParams(BaseModel):
         default=None, min_length=1, max_length=CLAUDE_TRUST_WAIT_FOLDER_MAX_CHARS,
         exclude_if=lambda value: value is None,
     )
+    #: With ``stopped_by``: the person who stopped the agent (``StoppedData.stopped_by``). Left out when None.
+    stopped_by: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
 
 
 class NewLine(BaseModel):
@@ -112,6 +119,13 @@ class NewLine(BaseModel):
 def _flow_agent(*, session: Session, session_id: str | None) -> FlowAgent | None:
     row = session.get(FactorySessionRow, session_id) if session_id is not None else None
     return row.projection.get("flow_agent") if row is not None else None
+
+
+def _session_number(*, session: Session, session_id: str | None) -> int | None:
+    """A sub-session's number on its work item; None for any other agent."""
+    row = session.get(FactorySessionRow, session_id) if session_id is not None else None
+    link = row.projection.get("sub_session") if row is not None else None
+    return SubSessionLink.model_validate(link).numbers[-1] if link is not None else None
 
 
 def _declared_label(
@@ -165,8 +179,8 @@ def _holds_hand_off(*, session: Session, session_id: str | None) -> bool:
 
 
 def _waits_for_nothing(*, session: Session, session_id: str | None, work_item_id: str) -> bool:
-    """Whether the agent's wait holds up nothing: its work item has closed, or another launch now runs the work item's
-    flow, as Answer does once Plan has signed off. A Build part's own launch runs its part's step
+    """Whether the agent's wait holds up nothing: its work item has closed, it is a sub-session that sent its report, or
+    another launch now runs the work item's flow, as Answer does once Plan has signed off. A Build part's own launch runs its part's step
     (``handoffs.current_flow_session``)."""
     from cowork.factory.handoffs import current_flow_session
     from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -180,6 +194,11 @@ def _waits_for_nothing(*, session: Session, session_id: str | None, work_item_id
         return False
     if item.state in CLOSED_WORK_ITEM_STATES:
         return True
+    if agent.projection["flow_agent"] == "sub_session":
+        # It runs beside the work item's flow, so it waits on the person whichever agent runs the flow, until its
+        # report arrived. The window then shows it as Done.
+        report = SessionProjection.model_validate(agent.projection).sub_session_report
+        return report is not None and report.arrived_at is not None
     current = current_flow_session(session=session, item=item, same_part_as=session_id)
     return current is not None and current != session_id
 
@@ -261,8 +280,11 @@ def _mail_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
         from cowork.factory.mail_wake import CHAIN_PASSES
 
         mail = session.get(MailMessage, row.data["mail_id"])
-        other = _flow_agent(session=session, session_id=mail.from_session if mail is not None else None)
-        return NewLine(code="mail.loop_stopped", params=NewLineParams(agent=agent, other_agent=other, count=CHAIN_PASSES))
+        sender = mail.from_session if mail is not None else None
+        return NewLine(code="mail.loop_stopped", params=NewLineParams(
+            agent=agent, other_agent=_flow_agent(session=session, session_id=sender),
+            other_agent_number=_session_number(session=session, session_id=sender), count=CHAIN_PASSES,
+        ))
     if reason not in ("stopped", "permission_class"):
         return None
     # ``mail_wake._apply_mailbox`` stores the refresh's holds before it appends a blocked wake for each new one.
@@ -273,8 +295,28 @@ def _mail_line(*, session: Session, row: FactoryEventRow) -> NewLine | None:
     return NewLine(code=f"mail.{reason}", params=NewLineParams(agent=agent, count=count))  # type: ignore[arg-type]
 
 
+def _names_who_stopped(
+    *, session: Session, user_id: str, work_item_id: str, agent: FlowAgent | None, number: int | None,
+) -> bool:
+    """Whether the entry's unread line says who stopped ``agent``, a sub-session by its ``number``."""
+    state = session.get(FactoryInboxReadState, (user_id, work_item_id))
+    return (state is not None and state.marked_seq > state.last_read_seq and state.unread_reason == "stopped_by"
+            and (state.unread_params or {}).get("agent") == agent
+            and (state.unread_params or {}).get("agent_number") == number)
+
+
 def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> NewLine | None:
-    """The New line a stored event sets on its work item's entry, or None when it marks nothing."""
+    """The New line a stored event sets on its work item's entry, or None when it marks nothing. A line about a
+    sub-session carries its number, since a work item can have several."""
+    line = _event_line(session=session, row=row, work_item_id=work_item_id)
+    if line is None or line.params.agent != "sub_session":
+        return line
+    number = _session_number(session=session, session_id=row.data.get("session_id") or row.session_id)
+    return line.model_copy(update={"params": line.params.model_copy(update={"agent_number": number})})
+
+
+def _event_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> NewLine | None:
+    """The event's line, before a sub-session's number."""
     kind, data = row.kind, row.data
     agent = _flow_agent(session=session, session_id=row.session_id)
     match kind:
@@ -334,8 +376,17 @@ def new_line(*, session: Session, row: FactoryEventRow, work_item_id: str) -> Ne
             return None
         case "part.state" if data.get("state") in ("done", "failed"):
             return NewLine(code=f"part.{data['state']}", params=NewLineParams(part=data["label"]))  # type: ignore[arg-type]
+        case "stopped" if data.get("stopped_by") is not None:
+            return NewLine(code="stopped_by", params=NewLineParams(agent=agent, stopped_by=data["stopped_by"]))
         case "mail.wake_blocked":
-            return _mail_line(session=session, row=row)
+            line = _mail_line(session=session, row=row)
+            if line is not None and line.code == "mail.stopped" and _names_who_stopped(
+                session=session, user_id=row.user_id, work_item_id=work_item_id, agent=agent,
+                number=_session_number(session=session, session_id=row.session_id),
+            ):
+                # The entry already says why the agent holds its messages, and who to ask.
+                return None
+            return line
         case "tray_send.changed" if data.get("state") == "answered":
             return NewLine(code="notes_answered", params=NewLineParams(agent=agent))
     return None

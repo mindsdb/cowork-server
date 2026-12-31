@@ -39,14 +39,17 @@ from pydantic import (
 
 from cowork.factory.ask_records import AskKind, AskOpenedData, Harness
 from cowork.factory.contract import LaunchMode as LaunchMode
-from cowork.factory.contract import ClaudeTrustWaitFolder, RelaunchIntent, StopHow
+from cowork.factory.contract import (
+    CLAUDE_MODEL_ALIASES, ClaudeTrustWaitFolder, RelaunchIntent, StopHow, claude_model_version,
+)
 from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
 from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
 from cowork.factory.stage_steps import StageStep
 from cowork.factory.tray_contracts import TrayReason, TraySendState
 from cowork.factory.work_item_contracts import (
-    FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, TitleFrom, WorkItem, WorkItemMode, WorkKind,
+    FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, SubSessionLink, TitleFrom, WorkItem, WorkItemMode,
+    WorkKind,
 )
 
 #: The kinds whose event may have no session: a work item's own changes, and
@@ -73,17 +76,19 @@ MemoryLevel = Literal["normal", "warning", "critical"]
 #: or the coordinator's start card; any other next-agent ask of the flow; a
 #: coordinator's ``session_propose``, which the user's Start answered; or the
 #: user, to update one Library page, from the Start box or with a hand-off's run
-#: again of that agent (``cowork.factory.library_update``).
+#: again of that agent (``cowork.factory.library_update``); or the user, from an
+#: agent's page or a selection in its work (``cowork.factory.sub_sessions``).
 #: A launch whose producer doesn't fill it yet writes no session record.
-StartedBy = Literal["user", "flow_step", "proposal", "library_update"]
+StartedBy = Literal["user", "flow_step", "proposal", "library_update", "sub_session"]
 
 #: Where a start's prefilled pick came from. ``recommended`` is the harness's recommended model and effort
 #: (``cowork.factory.kind_of_work.RECOMMENDED_PICKS``), below the saved default pick and above the harness's own.
+#: ``previous_launch`` is the last agent’s pick when the kind has no row on that harness.
 #: ``sent_back_attempt`` is the pick the attempt a Send back sent back launched on, which the next-agent ask of its
 #: new attempt opens on (``cowork.factory.handoffs``). Mirrored in cowork's PREFILL_SOURCES
 #: (src/shared/factory-contract.ts).
 PrefillSource = Literal[
-    "kind_of_work_table", "project_default", "user_default", "recommended", "harness_default", "sent_back_attempt",
+    "kind_of_work_table", "project_default", "user_default", "recommended", "harness_default", "sent_back_attempt", "previous_launch",
 ]
 
 #: What opened a conversation: the session's start, or a ``/clear``, ``/resume`` or fork.
@@ -125,9 +130,18 @@ class HarnessPick(EventData):
     launch_mode: LaunchMode | None = None
     #: Claude Code only.
     ultracode: bool = False
-    #: The work item's mode at the start.
+    #: The work item's mode at the start. A coordinator holds no work item, so on Claude Code this is the mode its
+    #: launch read (``launches.coordinator_go_pick``).
     mode: WorkItemMode
     effort: Effort | None = None
+
+    def with_reported_model(self, *, model: str | None) -> "HarnessPick":
+        """A personal Claude launch names a family. Its SessionStart can tell us which release it started."""
+        if self.harness == "claude_code" and self.launch_mode == "own_login" and self.model in CLAUDE_MODEL_ALIASES:
+            version = claude_model_version(model=model)
+            if version is not None and version.family == self.model:
+                return self.model_copy(update={"model": model})
+        return self
 
 
 class LaunchPick(EventData):
@@ -170,6 +184,8 @@ class SessionLaunchingData(EventData):
     redo_of: str | None = None
     #: The session this one continues from its resume card.
     continues: str | None = None
+    #: Set exactly when ``flow_agent`` is ``sub_session``: the agent the user started it from.
+    sub_session: SubSessionLink | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The previous coordinator's immutable session ID on a user-approved replacement launch.
     replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Hosted tabs only: whether the launcher wrote Cowork's telemetry block
@@ -206,6 +222,12 @@ class SessionLaunchingData(EventData):
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:
         if (self.started_by == "library_update") != (self.update_page_id is not None):
             raise ValueError("a library_update launch names its page, and no other launch names one")
+        return self
+
+    @model_validator(mode="after")
+    def _only_a_sub_session_names_its_parent(self) -> SessionLaunchingData:
+        if (self.flow_agent == "sub_session") != (self.sub_session is not None):
+            raise ValueError("a sub-session's launch names its parent, and no other launch names one")
         return self
 
 
@@ -814,8 +836,8 @@ class WorkItemDeletedData(EventData):
 
 
 class WorkItemDeleted(_Envelope):
-    """The person deleted a to-do that never started, which has no comments. Its row, the rows that belong to it
-    and its note are gone; its earlier events stay in the stream."""
+    """The person deleted a to-do that never started, which has no comments. Its row, the rows that belong to it,
+    its note and its earlier events are gone."""
 
     kind: Literal["work_item.deleted"] = "work_item.deleted"
     source: Literal["sidecar"] = "sidecar"
@@ -870,6 +892,9 @@ class StopRequestedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
     how: StopHow = "now"
     interrupt_pending: bool = False
+    #: The person who stopped another person's agent (``cowork.factory.cloud_stops``). The event's ``user_id`` stays the
+    #: agent's author. Left out for the author's own Stop, and for one Cowork makes, whose source is the sidecar.
+    stopped_by: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
 
 
 #: ``typed_not_sent`` is a Stop's wrap-up's alone: some of its text may sit in the agent's box without Enter.
@@ -911,6 +936,10 @@ class StoppedData(EventData):
     #: it as it stores the event, for a Claude Code coordinator whose process still runs
     #: (``session_rows.project_session_event``).
     ends_process: bool = False
+    #: No process runs the agent, so it stops with no key sent, whatever its state (``cowork.factory.cloud_stops``).
+    no_process: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: As on ``StopRequestedData``.
+    stopped_by: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
 
 
 class StopRequested(_Envelope):
@@ -1096,6 +1125,20 @@ class MailSent(_Envelope):
     data: MailSentData
 
 
+class SubSessionReportAskedData(EventData):
+    #: Where the report goes: the parent's Messages, or the sub-session's own section of the findings page once the
+    #: parent no longer takes mail.
+    to: Literal["parent", "findings"]
+
+
+class SubSessionReportAsked(_Envelope):
+    """The person pressed "Report to {agent}" on a sub-session (``cowork.factory.sub_session_reports``)."""
+
+    kind: Literal["sub_session.report_asked"] = "sub_session.report_asked"
+    source: Literal["window"] = "window"
+    data: SubSessionReportAskedData
+
+
 class MailWakeBlocked(_Envelope):
     kind: Literal["mail.wake_blocked"] = "mail.wake_blocked"
     data: MailWakeBlockedData
@@ -1256,6 +1299,7 @@ FactoryEvent = Annotated[
     | MailSent
     | MailRead
     | MailWakeBlocked
+    | SubSessionReportAsked
     | MailWakeObserved
     | MemoryProposed
     | MemoryDecision

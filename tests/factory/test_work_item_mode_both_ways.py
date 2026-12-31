@@ -14,8 +14,9 @@ The head's rule, per cell:
   is the base's mode with no pick (``project_pick`` where that differs from the base).
 - A Codex tab and the Codex engine start with Ask in the Inbox in both modes, whatever the window sent
   (``codex_asks`` where that differs from the base). The project's coordinator runs on no work item
-  and starts as Manual starts an agent, whatever the window sent. So does a coordinator's replacement, whatever go
-  it copies, and its go keeps Manual's pick for its relaunches (``coordinator_manual`` where that differs from the
+  and starts in its project's Mode, which is Manual in each cell here (``test_mode_coordinator`` holds Auto),
+  whatever the window sent. So does a coordinator's replacement, whatever go it copies, and its go keeps that pick
+  for its relaunches (``coordinator_manual`` where that differs from the
   base).
 - Approve plan sends an agent that started in ``auto`` back to ``auto`` while its work item holds Auto, or holds
   no work item (``auto_after_plan``), and sets what it set at the base in every other ``plan_go`` cell.
@@ -141,7 +142,7 @@ REASONS = {
                     "the Inbox, and the person's approval of a writer's plan adds its worktree rules."),
     "auto_mode": "Auto starts a Claude Code agent in Claude Code's auto mode, with no Ask in the Inbox.",
     "codex_asks": "Every Codex go starts its agent with Ask in the Inbox, in Manual and in Auto.",
-    "coordinator_manual": "The coordinator and its replacements start as Manual starts an agent.",
+    "coordinator_manual": "The coordinator and its replacements of a project in Manual start as Manual starts an agent.",
     "auto_after_plan": ("Approve plan sends an agent that started in auto mode back to it while its work item holds "
                         "Auto."),
     "switched_at_plan": ("The work item went to Manual while the plan's card was open, so the approval sends the agent "
@@ -432,10 +433,12 @@ def table(base: list[ModeOutcome], head: ModeCapture) -> str:
 
 
 def test_the_cells_run_every_flow_agent_of_a_work_item():
-    """The later go cells take each flow agent but the coordinator, which runs on no work item, from ``FlowAgent``
-    itself, so a new flow agent gets its cells."""
-    assert set(WRITERS_AND_READERS) == set(get_args(FlowAgent)) - {"coordinator"}
-    assert {cell.flow_agent for cell in CELLS if isinstance(cell, LaterGoCell)} == set(get_args(FlowAgent))
+    """The later go cells take each flow agent from ``FlowAgent`` itself, so a new flow agent gets its cells. The
+    coordinator runs on no work item and has its own cells. The bases have no ``sub_session``, whose mode
+    ``test_sub_sessions.py`` covers."""
+    assert set(WRITERS_AND_READERS) == set(get_args(FlowAgent)) - {"coordinator", "sub_session"}
+    assert {cell.flow_agent for cell in CELLS if isinstance(cell, LaterGoCell)} == (
+        set(get_args(FlowAgent)) - {"sub_session"})
 
 
 def test_each_reason_names_a_change_and_each_cell_label_is_its_own():

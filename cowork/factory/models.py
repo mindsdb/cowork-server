@@ -178,8 +178,9 @@ class FactorySessionSendDecision(FactoryModel, table=True):
 
 
 class FactoryProjectMode(FactoryModel, table=True):
-    """The Mode the Start box's Mode pill last picked in the Project, which the Project's next work item starts in
-    (``cowork.factory.project_modes``). A Project with no row never had a pick."""
+    """The Mode the Start box's Mode pill last picked in the Project, which the Project's next work item and
+    coordinator start in while the person's mode for new work items is Manual (``cowork.factory.project_modes``).
+    A Project with no row never had a pick."""
 
     __tablename__ = "factory_project_modes"
 
@@ -1157,6 +1158,8 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     attempt: int
     redo_of: str | None = None
     continues: str | None = None
+    #: The agent a sub-session was started from; NULL for every other agent.
+    parent_session_id: str | None = None
     launch: dict[str, Any] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     agent: str
     harness_version: str | None = None

@@ -346,6 +346,26 @@ def test_an_agent_that_does_not_wait_on_the_user_leaves_its_work_item_out_of_nee
 
 
 @pytest.mark.usefixtures("handoff_held")
+@pytest.mark.parametrize("wait", ["trust_prompt", "permission_ask"])
+def test_a_sub_session_that_waits_on_the_user_leaves_its_work_item_out_of_needs_you(
+    factory_home, factory_work_item_project, write_report, library_api, wait,
+):
+    uri, project = factory_home.db_uri, factory_work_item_project
+    item = _item_with_agent(uri=uri, project=project, item_state="in_progress")
+    if wait == "permission_ask":
+        get_ask_broker(db_uri=uri).open(ask=Ask(
+            ask_id="permission", kind="permission", summary="Run the tests?", grant=Grant(type="command", command="make test"),
+            session_id="agent", harness="claude_code", work_item_id=item.id, answerable_in=["inbox", "tab"],
+        ), user_id="owner", project_id=project, source="hook", tool_name="Bash")
+    with write_transaction(db_uri=uri) as db:
+        row = db.get(FactorySessionRow, "agent")
+        row.projection = {**row.projection, "flow_agent": "sub_session",
+                          "state": "waiting_on_trust" if wait == "trust_prompt" else row.projection["state"]}
+    work = _search(client=library_api, q="Agent standing")[0]
+    assert (work["id"], work["needs_you"], work["running"]) == (item.id, False, True)
+
+
+@pytest.mark.usefixtures("handoff_held")
 @pytest.mark.parametrize("item_state", ["done", "dropped", "combined"])
 def test_a_closed_work_item_with_a_waiting_agent_is_not_needs_you(
     factory_home, factory_work_item_project, write_report, library_api, item_state,
@@ -552,8 +572,8 @@ def test_search_looks_up_item_labels_by_primary_key_and_avoids_per_item_subqueri
             queries.append((statement, parameters))
         event.listen(connection, "before_cursor_execute", capture)
         try:
-            _agents(session=db, owner="owner", needle="match")
-            _work_items(session=db, owner="owner", needle="match")
+            _agents(session=db, owner="owner", audience=None, needle="match")
+            _work_items(session=db, owner="owner", audience=None, needle="match")
         finally:
             event.remove(connection, "before_cursor_execute", capture)
         # The agent search first reads the owner's coordinators, to leave out a deleted project's.
@@ -621,7 +641,7 @@ def test_the_step_labels_take_one_read_for_every_hit_and_none_at_built_in_steps(
             connection = db.connection()
             event.listen(connection, "before_cursor_execute", count)
             try:
-                hits = _work_items(session=db, owner="owner", needle=needle)
+                hits = _work_items(session=db, owner="owner", audience=None, needle=needle)
             finally:
                 event.remove(connection, "before_cursor_execute", count)
         return len(hits), len(sent)

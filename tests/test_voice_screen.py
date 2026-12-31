@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -10,6 +12,8 @@ from fastapi.testclient import TestClient
 from cowork.api.v1.router import api_router
 from cowork.principal import get_principal
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.db.session import get_open_session
+from cowork.models.conversation import Conversation
 from cowork.services import voice_screen
 
 
@@ -24,6 +28,10 @@ def test_the_work_is_the_persons_latest_task_read_by_the_server(monkeypatch):
     created = client.post("/api/v1/conversations/", json={"title": "Voice screen work probe"})
     assert created.status_code in (200, 201), created.text
     try:
+        # SQLite's creation time is in whole seconds: a task another test made in the same second would tie.
+        with get_open_session() as db:
+            db.get(Conversation, UUID(created.json()["id"])).created_at = datetime.now(timezone.utc) + timedelta(minutes=1)
+            db.commit()
         work = asyncio.run(voice_screen.work_now(LOCAL_SCOPE))
         assert work is not None
         assert work.task == "Voice screen work probe" and work.status == "idle"
