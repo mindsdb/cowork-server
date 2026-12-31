@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from typing import Annotated, BinaryIO, NamedTuple
 
@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from cowork.api.body_limits import UploadFormRoute
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
+from cowork.coding.skill_layers import changes_settings_only
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import (
     ScopedSession,
@@ -18,7 +19,7 @@ from cowork.db.scoped import (
 )
 from cowork.db.units import run_efs_unit
 from cowork.factory.contract import ERROR_CODE_HEADER
-from cowork.factory.starter_skills import FACTORY_SKILL_SLUGS
+from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.models.skill import Skill, is_factory_skill
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, caller_bearer, get_principal
@@ -62,6 +63,7 @@ from cowork.services.skill_adaptation import (
     adaptation_of,
     builtin_edit_refusal,
     builtin_update,
+    changes_factory_keys,
     is_builtin_as_shipped,
     is_team_adaptation,
     keep_mine,
@@ -85,6 +87,7 @@ from cowork.services.skills import (
     VisibleSkill,
     builtin_skill_refusal,
     is_builtin_skill,
+    one_local_save,
 )
 from cowork.services.skill_access import (
     stage_delete as stage_access_delete,
@@ -182,7 +185,7 @@ def _require_skill_change(
 def _project_reference_lock(access: SharedResourceAccess):
     if access.org_mode:
         return access.coordination_lock(SKILL_PROJECT_REFERENCES, "all")
-    return nullcontext()
+    return one_local_save(access.session.scope)
 
 
 def _require_known_projects(scoped: ScopedSessionDep, project_names: list[str]) -> None:
@@ -288,9 +291,7 @@ def _skill_response(
         name=skill.display_name,
         description=skill.description,
         instructions=skill.instructions,
-        factory_agents=skill.metadata.get("cowork.agents"),
-        factory_steps=skill.metadata.get("cowork.steps"),
-        factory_requires=skill.metadata.get("cowork.requires"),
+        **{field: skill.metadata.get(key) for field, key in FACTORY_METADATA_FIELDS.items()},
         created_at=skill.created_at,
         updated_at=skill.updated_at,
         enabled=skill.enabled,
@@ -912,7 +913,7 @@ def _update_skill(
                         detail="Only the skill creator or an organization admin can edit this skill",
                     )
                 _refuse_factory_skill_edit(
-                    service, current, folders=SkillStoreFolders.for_scope(scoped.scope), instructions=body.instructions,
+                    service, current, folders=SkillStoreFolders.for_scope(scoped.scope), edit=body,
                 )
                 original_skill_bytes = (
                     service._skill_dir(current.name) / "SKILL.md"
@@ -1025,7 +1026,7 @@ def _update_skill(
 
 
 def _refuse_factory_skill_edit(
-    service: SkillService, current: Skill, *, folders: SkillStoreFolders, instructions: str | None,
+    service: SkillService, current: Skill, *, folders: SkillStoreFolders, edit: SkillUpdateRequest,
 ) -> None:
     """The edit refusals a Factory built-in's name adds, judged on the copy the mutation
     lock covers, before anything is written.
@@ -1034,19 +1035,32 @@ def _refuse_factory_skill_edit(
     all, its text, settings and name included, so an edit never makes a copy that Adapt
     didn't record: 409, and the person adapts it or saves theirs under another name. Its
     per-person switch (PUT /{skill_id}/me) is another route and stays free. A thin
-    version's new body must keep its first line and list a change
-    (skill_adaptation.thin_body_refusal): 422. Where builtins are immutable, the route has
-    refused every change to a built-in's name before this runs."""
+    version's new body must keep its first line, and list a change unless the version
+    changes one of Factory's keys (skill_adaptation.thin_body_refusal): 422. An edit that
+    changes neither its text nor a key, such as its switch, isn't held to that, since the
+    version was saved as it is. Where
+    builtins are immutable, the route has refused every change to a built-in's name
+    before this runs."""
     # A person who may not change the skill at all gets that refusal, not Adapt's.
     service._refuse_unless_changeable(current)
-    with _adaptation_refusals():
+    with adaptation_refusals():
         as_shipped = is_builtin_as_shipped(service, current, folders=folders)
     if as_shipped:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=builtin_edit_refusal(current.name))
-    if instructions is not None and current.metadata.get(ADAPTED_FORM) == AdaptedForm.THIN:
-        refusal = thin_body_refusal(instructions, team=is_team_adaptation(current.metadata))
-        if refusal is not None:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=refusal)
+    metadata = dict(current.metadata)
+    if not edit.apply_to(metadata) and edit.instructions is None:
+        return
+    body = current.instructions if edit.instructions is None else edit.instructions
+    settings_only = changes_settings_only(metadata=metadata, body=body)
+    if metadata.get(ADAPTED_FORM) != AdaptedForm.THIN or (edit.instructions is None and not settings_only):
+        return
+    with adaptation_refusals():
+        changes_keys = settings_only and changes_factory_keys(
+            folders=folders, slug=metadata.get(FACTORY_BUILTIN_ORIGIN) or current.name, metadata=metadata,
+        )
+    refusal = thin_body_refusal(body, team=is_team_adaptation(metadata), changes_keys=changes_keys)
+    if refusal is not None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=refusal)
 
 
 def _set_enabled_for_me_or_log(scoped: ScopedSession, slug: str, enabled: bool) -> None:
@@ -1168,7 +1182,7 @@ def _delete_skill(
         elif _replaces_a_builtin(service, skill, folders):
             # The caller's version of a Factory built-in: deleting it puts the
             # built-in back. Builtins are mutable here, or the check above refused.
-            with _adaptation_refusals():
+            with adaptation_refusals():
                 reset(service=service, folders=folders, slug=skill.name)
             found = True
         else:
@@ -1202,11 +1216,11 @@ def _replaces_a_builtin(service: SkillService, skill: Skill, folders: SkillStore
     (skill_adaptation.adaptation_of), a copy of a team's skill under a Factory name
     included. A copy of a team's skill under any other name holds no built-in to put back,
     so DELETE removes it. A package or store it can't read answers as the adaptation routes
-    answer it (_adaptation_refusals), so DELETE never picks removal on a read it couldn't
+    answer it (adaptation_refusals), so DELETE never picks removal on a read it couldn't
     make."""
     if skill.name not in FACTORY_SKILL_SLUGS:
         return False
-    with _adaptation_refusals():
+    with adaptation_refusals():
         return adaptation_of(service, skill, folders=folders) is not None
 
 
@@ -1218,7 +1232,7 @@ def _refused(status_code: int, detail: str, code: AdaptRefusal | None = None) ->
 
 
 @contextmanager
-def _adaptation_refusals() -> Iterator[None]:
+def adaptation_refusals() -> Iterator[None]:
     """The adaptation routes' answers to each refusal of cowork.services.skill_adaptation. Each refusal of a copy of
     a team's skill carries its AdaptRefusal code, which the desktop turns into its own sentence."""
     try:
@@ -1270,7 +1284,7 @@ def _change_adaptation(
     unpartitioned store, which is never org mode's, so there is no attribution row to lock
     or record (SharedResourceAccess.mutation_lock, record_updates)."""
     service = _adaptation_service(scoped, viewer)
-    with _adaptation_refusals():
+    with adaptation_refusals(), one_local_save(scoped.scope):
         skill = change(
             service=service, folders=SkillStoreFolders.for_scope(scoped.scope),
             slug=skill_id.removeprefix(FACTORY_CATALOG_PREFIX),
@@ -1354,7 +1368,7 @@ async def get_builtin_update(skill_id: str, scope: ScopeDep, viewer: SkillViewer
 
 def _builtin_update(scoped: ScopedSession, *, skill_id: str, viewer: SkillViewer | None) -> dict:
     service = _adaptation_service(scoped, viewer)
-    with _adaptation_refusals():
+    with adaptation_refusals():
         update = builtin_update(
             service=service, folders=SkillStoreFolders.for_scope(scoped.scope),
             slug=skill_id.removeprefix(FACTORY_CATALOG_PREFIX),

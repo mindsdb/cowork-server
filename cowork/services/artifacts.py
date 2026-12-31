@@ -50,7 +50,9 @@ from cowork.common.paths import (
     open_pinned_child,
     opened_subdir_nofollow,
     pinned_dir,
+    validated_child_name,
 )
+from cowork.common.private_project import new_file_mode
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.services.connectors.sealed_vault import SealedRecordError
 from cowork.db.personal_resources import PersonalResource
@@ -301,18 +303,11 @@ def _projects_root(*, scope: TenantScope | None) -> Path:
     return projects_root(scope=scope)
 
 
-def _registered_project_dirs(*, scope: TenantScope | None) -> list[Path]:
-    """All project directories under ``scope``'s projects root, **resolved**.
+def _registered_project_entries(*, scope: TenantScope | None) -> list[tuple[str, Path]]:
+    """Each name in the scoped projects root and the directory it resolves to inside that root.
 
-    The resolution is part of the contract, not an implementation detail.
-    ``_artifact_root_for_project`` matches these against a resolved candidate
-    with bare set membership, so an unresolved path here simply fails to match
-    and the caller 404s.
-
-    **A test that patches this function must return resolved paths too.** On
-    macOS ``tempfile`` hands back ``/var/folders/...``, a symlink to
-    ``/private/var/folders/...``; a stub returning the raw temp path passes on
-    Linux and fails on a Mac, which is how that state went unnoticed.
+    Keep the name as listed. An alias can point at a nested directory whose
+    basename belongs to a different project at the root.
     """
     raw_root = _projects_root(scope=scope)
     if scope is not None and scope.partitioned_for(PersonalResource.PROJECTS):
@@ -329,7 +324,7 @@ def _registered_project_dirs(*, scope: TenantScope | None) -> list[Path]:
     root = raw_root.resolve(strict=False)
     if not root.is_dir():
         return []
-    out: list[Path] = []
+    out: list[tuple[str, Path]] = []
     try:
         for child in root.iterdir():
             if not child.is_dir():
@@ -337,12 +332,17 @@ def _registered_project_dirs(*, scope: TenantScope | None) -> list[Path]:
             try:
                 candidate = child.resolve(strict=False)
                 candidate.relative_to(root)
-                out.append(candidate)
+                out.append((child.name, candidate))
             except (ValueError, OSError):
                 continue
     except OSError:
         pass
     return out
+
+
+def _registered_project_dirs(*, scope: TenantScope | None) -> list[Path]:
+    """Resolved directories for callers that compare canonical paths across filesystem aliases."""
+    return [directory for _, directory in _registered_project_entries(scope=scope)]
 
 
 def _scan_artifact_dirs(*, scope: TenantScope | None) -> list[Path]:
@@ -501,8 +501,11 @@ def _load_object_pinned(folder: PinnedDir, name: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _write_published_map_pinned(folder: PinnedDir, payload: dict) -> None:
-    """Best-effort atomic publish-record update relative to a pinned folder."""
+def _write_published_map_pinned(folder: PinnedDir, payload: dict, *, create_mode: int = 0o600) -> None:
+    """Best-effort atomic publish-record update relative to a pinned folder.
+
+    The new record is created with ``create_mode`` before the umask.
+    """
     name = ".published.json"
     temporary = f".{name}.{uuid.uuid4().hex}.tmp"
     try:
@@ -510,7 +513,7 @@ def _write_published_map_pinned(folder: PinnedDir, payload: dict) -> None:
             folder,
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
-            0o600,
+            create_mode,
         )
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(json.dumps(payload, indent=2) + "\n")
@@ -863,9 +866,10 @@ def _is_modified(
             with _pinned_page_dir(primary, folder=folder, pinned_folder=pinned_folder) as page_dir:
                 _write_published_map_pinned(page_dir, published_map)
         else:
-            (primary.parent / ".published.json").write_text(
-                json.dumps(published_map, indent=2) + "\n", encoding="utf-8"
-            )
+            # Replace the record beside the page without writing through a link.
+            # Outside the desktop, keep the mode a plain write would have used.
+            with opened_subdir_nofollow(folder, *primary.parent.relative_to(folder).parts) as page_dir:
+                _write_published_map_pinned(page_dir, published_map, create_mode=new_file_mode())
     except Exception:
         pass
     return False
@@ -1053,38 +1057,22 @@ def _project_artifacts_base(
     nor `.anton/artifacts` is a link. Returns None for unknown projects,
     path-traversal attempts and linked folders.
 
-    The scan below derives the directory as `<root>/<name>`, which is only true
-    for a project the scan can see. A project pointed at a folder the user
-    chose is resolved from its row instead. A row whose folder is gone, such
-    as one created before the projects root moved, is resolved by the scan.
+    The URL name selects a scoped project row for an adopted folder. For
+    ordinary projects and stale rows whose folder is gone, it selects an
+    exact name from the scan. Both sources supply their own directory.
     """
-    if (not project_name or "\x00" in project_name
-            or "/" in project_name or "\\" in project_name
-            or project_name in (".", "..")):
+    selected_name = validated_child_name(project_name)
+    if selected_name is None:
         return None
-    external = _external_project_dir(project_name, session)
+    external = _external_project_dir(selected_name, session)
     if external is not None:
         # Final: the scan lists every folder in the projects root, so falling
         # through would serve a same-named folder there instead.
-        return _served_artifacts_dir(external, project_name=project_name, session=session)
-    # Compare canonical paths on both sides. On macOS, temporary and user
-    # paths commonly cross aliases such as /var -> /private/var; comparing a
-    # resolved candidate with raw registry entries incorrectly rejects a
-    # genuinely registered project in that case.
-    registered: set[Path] = set()
-    for project_dir in _registered_project_dirs(scope=session.scope):
-        try:
-            registered.add(project_dir.resolve(strict=False))
-        except (OSError, ValueError):
-            continue
-    root = _projects_root(scope=session.scope).resolve(strict=False)
-    try:
-        candidate = (root / project_name).resolve(strict=False)
-    except (OSError, ValueError):
-        return None
-    if candidate not in registered:
-        return None
-    return _served_artifacts_dir(candidate, project_name=project_name, session=session)
+        return _served_artifacts_dir(external, project_name=selected_name, session=session)
+    for name, directory in _registered_project_entries(scope=session.scope):
+        if name == selected_name:
+            return _served_artifacts_dir(directory, project_name=name, session=session)
+    return None
 
 
 def serve_url_for(
@@ -2300,9 +2288,9 @@ def list_candidates(sources: list[ProjectArtifacts], *, indexes: Iterable[int]) 
     return candidates
 
 
-def cards_for_candidates(candidates: Iterable[ListCandidate]) -> ListedCards:
+def cards_for_candidates(candidates: Iterable[ListCandidate], *, limit: int = LIST_CARDS) -> ListedCards:
     """The cards of `candidates`, newest first, then by root and name, capped
-    at LIST_CARDS: each folder opened without following a link, and one
+    at `limit`: each folder opened without following a link, and one
     that fails to open or builds no card skipped. Each candidate whose
     folder opened and built no card comes back in ListedCards.no_card,
     which says when that happens."""
@@ -2331,7 +2319,7 @@ def cards_for_candidates(candidates: Iterable[ListCandidate]) -> ListedCards:
             return opened_roots[source_idx]
 
         for candidate in ordered:
-            if len(cards) >= LIST_CARDS:
+            if len(cards) >= limit:
                 break
             _mtime, source_idx, child_name, source = candidate
             root = _root_for(source_idx, source)

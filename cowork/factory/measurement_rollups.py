@@ -197,7 +197,7 @@ def rebuild_work_item_rollup(*, session: Session, work_item_id: str, deleted_run
         first = min((Estimate.model_validate(raw) for raw in first_estimates),
                     key=lambda estimate: (estimate.at, estimate.session_id), default=None)
         values["first_estimate"] = first.model_dump(mode="json") if first else None
-    values["estimate_ratio"] = _ratio(first, took)
+    values["estimate_ratio"] = _ratio(session, work_item_id, first, took)
 
     slices = tables.slices
     session.execute(sa.delete(slices).filter_by(**_scope("item", work_item_id)))
@@ -251,7 +251,8 @@ def attach_run_to_work_item(*, session: Session, session_id: str, item: FactoryW
         values["first_estimate"] = session.scalar(sa.select(tables.estimates.c.value).filter_by(session_id=session_id)
                                                  .order_by(tables.estimates.c.id).limit(1))
         if values["first_estimate"] is not None:
-            values["estimate_ratio"] = _ratio(Estimate.model_validate(values["first_estimate"]), totals.took_hours)
+            values["estimate_ratio"] = _ratio(
+                session, item.id, Estimate.model_validate(values["first_estimate"]), totals.took_hours)
 
     slice_counts = _slice_counters()
     dimensions = ("maker", "model", "effort")
@@ -309,9 +310,21 @@ def measurement_work_item_id(*, session: Session, session_id: str) -> str | None
     return session.scalar(sa.select(tables.runs.c.work_item_id).where(tables.runs.c.session_id == session_id))
 
 
-def _ratio(first: Estimate | None, took: float | None) -> float | None:
+def sub_session_hours(*, session: Session, work_item_id: str) -> float:
+    """The part of the closed work item's Took that its sub-sessions ran, which no estimate covered."""
+    runs, records = tables.runs, FactorySessionRecordRow.__table__
+    seconds = session.scalar(
+        sa.select(sa.func.sum(runs.c.work_item_close_seconds))
+        .select_from(runs.join(records, records.c.session_id == runs.c.session_id))
+        .where(runs.c.work_item_id == work_item_id, records.c.flow_agent == "sub_session"))
+    return (seconds or 0.0) / 3600
+
+
+def _ratio(session: Session, work_item_id: str, first: Estimate | None, took: float | None) -> float | None:
     if first is None:
         return None
+    if took is not None:
+        took = max(0.0, took - sub_session_hours(session=session, work_item_id=work_item_id))
     return estimate_ratio(basis=first.basis, high_hours=first.high_hours, took_hours=took)
 
 
@@ -354,7 +367,7 @@ def set_work_item_outcome(
             session.execute(sa.update(tables.runs).filter_by(work_item_id=work_item_id)
                             .values(work_item_close_seconds=None))
         first = Estimate.model_validate(row.first_estimate) if row.first_estimate else None
-        values.update(took_hours=took, estimate_ratio=_ratio(first, took))
+        values.update(took_hours=took, estimate_ratio=_ratio(session, work_item_id, first, took))
     update_work_item_rollup(session=session, work_item_id=work_item_id, values=values)
 
 

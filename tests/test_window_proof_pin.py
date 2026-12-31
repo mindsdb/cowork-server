@@ -156,6 +156,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/kind-of-work/{work_kind}", ("PUT",)): "change the harness, model and starting mode for future work",
     ("/api/v1/factory/kind-of-work/{work_kind}", ("DELETE",)): "remove the user's picks for this kind of work",
     ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
+    ("/api/v1/factory/kind-stages/{work_kind}/{flow_agent}", ("PUT",)): (
+        "change the skill a stage runs, or take away the stops at which its agent waits for the person"
+    ),
+    ("/api/v1/factory/kind-stages/{work_kind}/reset", ("POST",)): (
+        "delete the user's version of a kind, and the stops it gives the kind's stages"
+    ),
     ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
     ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
     ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "archive another session's Library page, out of every list and agent read",
@@ -366,6 +372,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/inbox/in-view", ("PUT",)): "report which agent pages the person has in view",
     ("/api/v1/factory/work-items/{work_item_id}/snooze", ("PUT",)): "remind the person about a work item later",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
+    ("/api/v1/factory/sub-sessions", ("POST",)):
+        "start a sub-session under any of the person's agents, with a first message of the caller's choosing",
+    ("/api/v1/factory/sessions/{session_id}/sub-session/report", ("POST",)): (
+        "ask a sub-session for its report as the person, and let that report wake a parent in Bypass permissions"
+    ),
     ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item, change which repositories and base branches its agents use, and switch it to"
@@ -529,6 +540,10 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/coding/project-resources/inspect", ("POST",)): (
         "learn whether any path on this computer is a folder or a Git repository"
+    ),
+    ("/api/v1/coding/project-resources/branches", ("POST",)): (
+        "learn the branches of any repository on this computer, or of any remote the person's own Git sign-in or a "
+        "GitHub account they connected can read"
     ),
     ("/api/v1/coding/project-resources/clone", ("POST",)): (
         "clone any repository into a new folder anywhere on this computer, with the person's own Git sign-in "
@@ -855,6 +870,22 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/pins/{item_id}/visit", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/pins/{item_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/docs/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    # A generated clip bills the person per second, and keeping one writes an artifact (ENG-6075).
+    ("/api/v1/videos/", ("POST",)): (
+        "start a video clip in the person's name, billed to them per generated second"
+    ),
+    ("/api/v1/videos/{video_id}/artifact", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/videos/{video_id}/media-link", ("POST",)): (
+        "hand out a link that plays the person's clip to whoever holds it, as a draft link does"
+    ),
+    # A relay ticket opens a socket that speaks in the person's name, billed per character (ENG-6109).
+    ("/api/v1/voice/relay/tickets", ("POST",)): (
+        "open the speech relay in the person's name, billed to them per character spoken"
+    ),
+    # A spoken preview bills the person per character (ENG-6108).
+    ("/api/v1/audio/voices/{voice_id}/preview", ("POST",)): (
+        "speak a line in the person's name, billed to them per character"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
@@ -963,6 +994,10 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
         "desktop main registers its capability hashes using the loopback bearer for an existing "
         "hosted launch in this store; adding an inference hash also requires the window proof"
     ),
+    ("/api/v1/factory/sessions/{session_id}/stop", ("POST",)): (
+        "MindsHub mode only: the desktop answers it 404, and the write itself checks that the signed-in person is the "
+        "agent's author, its project's owner or an organization admin (cloud_stops._stoppable)"
+    ),
     ("/api/v1/factory/sessions/{session_id}/tokens", ("DELETE",)): (
         "desktop main revokes the session's capabilities when its process exits"
     ),
@@ -1054,6 +1089,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/settings/validate", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-providers", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-decision-model", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/settings/test-web-search", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/validate-provider", ("POST",)): CHANGES_NOTHING,
     # Skills: sharing needs a signed-in person. The rest ask for the proof.
     ("/api/v1/skills/{skill_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,

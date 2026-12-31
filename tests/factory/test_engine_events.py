@@ -227,6 +227,7 @@ def test_fast_proposal_projects_its_persisted_engine_turn(db, code, factory_work
 
     monkeypatch.setattr(rule_proposals, "memory_mode", lambda: "copilot")
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(db.home / "memory"))
+    get_app_settings.cache_clear()
     agent = task(code=code, project=factory_work_item_project)
     adapter = EngineEventAdapter(db_uri=db.db_uri, store=code)
     adapter.start()

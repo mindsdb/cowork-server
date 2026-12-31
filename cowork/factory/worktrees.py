@@ -61,26 +61,29 @@ from cowork.common.paths import (
     opened_subdir_nofollow,
 )
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
+from cowork.factory.ask_records import proposal_of
 from cowork.factory.events import SessionLaunchingData
-from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryWorkItemRow, FactoryWorktree, WorktreeKind
+from cowork.factory.models import AskRow, FactoryBranchLease, FactoryBranchWorktree, FactoryWorkItemRow, FactoryWorktree, WorktreeKind
 from cowork.factory.permission_contracts import AgentFolder
 from cowork.factory.session_launches import (
     LaunchSequenceError,
     active_launch,
     active_launch_in_transaction,
     ended_by_user_in_transaction,
+    is_sub_session_in_transaction,
     last_launch_state_in_transaction,
     launch_for_sequence,
 )
 from cowork.factory.work_item_contracts import (
-    CODE_FIRST_AGENTS, NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItem, WorkItemRepository, WorkKind,
+    CODE_FIRST_AGENTS, DETACHED_AGENTS, WRITERS, FlowAgent, SubSessionStart, WorkItem, WorkItemRepository, WorkKind,
 )
 from cowork.factory.work_item_repositories import (
+    NoRepositorySelected,
     WorkItemProjectNotFound,
     WorkItemRepositoryError,
     in_place_folder,
     local_project_in_transaction,
-    resolve_work_item_repositories,
+    only_repository,
     runs_as_folder,
 )
 from cowork.factory.work_items import WorkItemNotFound, get_work_item, retired_branch_tips
@@ -372,12 +375,21 @@ class _FactoryGit(GitRunner):
         return result
 
 
-def git_failure(result: CompletedProcess[str]) -> str:
-    """Git's words for a failed command, capped at 4,000 characters."""
+#: The most characters of Git's words for a failed command that a refusal shows.
+GIT_FAILURE_MAX_CHARS = 4_000
+
+
+def git_words(result: CompletedProcess[str]) -> str:
+    """Git's words for a failed command, whole, for a caller that removes text from them before it caps them."""
     text = (result.stderr or result.stdout or "").strip()
     if all(line.startswith("Preparing worktree") for line in text.splitlines()):
         return f"{text}\nGit exited with status {result.returncode}".strip()
-    return text[:4_000]
+    return text
+
+
+def git_failure(result: CompletedProcess[str]) -> str:
+    """Git's words for a failed command, capped at ``GIT_FAILURE_MAX_CHARS``."""
+    return git_words(result)[:GIT_FAILURE_MAX_CHARS]
 
 
 _managers: dict[Path, WorkspaceManager] = {}
@@ -609,8 +621,9 @@ def _missing_branch(
 
 def _make(
     manager: WorkspaceManager, *, session_id: str, position: int, resource: RepositoryResource, base_branch: str,
-    fallback_branch: str | None = None, base_remote: str | None = None,
+    fallback_branch: str | None = None, base_remote: str | None = None, at_commit: bool = False,
 ) -> _Made:
+    """One worktree of the repository at ``base_branch``, or with ``at_commit`` at the commit ``base_branch`` names."""
     problem = checkout_problem(resource)
     if problem is not None:
         raise WorktreeRefused("checkout_failed", problem)
@@ -619,7 +632,11 @@ def _make(
         raise WorktreeRefused("base_branch_missing", f"Repository {resource.name} has no base branch")
     try:
         key = f"{session_id}/{resource.id}"
-        if fallback_branch is None:
+        if at_commit:
+            prepared = manager.prepare(key, checkout, preferred_commit=base_branch)
+            if prepared.base_revision != base_branch:
+                raise WorkspaceError(f"Repository {resource.name} no longer has commit {base_branch}")
+        elif fallback_branch is None:
             prepared = manager.prepare(key, checkout, base_branch, base_remote=base_remote)
         else:
             prepared = manager.prepare(key, checkout, fallback_branch, preferred_commit=base_branch, base_remote=base_remote)
@@ -628,7 +645,7 @@ def _make(
             raise WorktreeRefused("checkout_failed", f"{checkout} is not a Git repository") from error
         path = _managed_path(manager, session_id=session_id, name=resource.id)
         _undo(manager, session_id=session_id, made=[_MadeFolder(name=resource.id, checkout=checkout, path=str(path))])
-        missing = _missing_branch(
+        missing = None if at_commit else _missing_branch(
             manager, resource=resource, checkout=checkout, base_branch=fallback_branch or base_branch, remote=base_remote,
         )
         raise (missing or WorktreeRefused("checkout_failed", str(error))) from error
@@ -796,14 +813,17 @@ def _run_setup(
 
 def _prepare(
     *, db_uri: str, code: CodeProject, targets: list[_Target], environment: dict[str, str],
-    deadline: float, ports: dict[str, int] | None = None,
+    deadline: float, ports: dict[str, int] | None = None, runs_setup: bool = True,
 ) -> SetupResult | None:
-    """Copy the include files into each target and run its setup, then mark the rows prepared."""
+    """Copy the include files into each target and run its setup, then mark the rows prepared. A sub-session's setup
+    never runs (``runs_setup``): its first message names the commands instead."""
     notes = [
         note for target in targets for note in _copy_included(
             _manager(_row_root(target.row)).git, repository=target.resource.name, source_path=str(target.row.source_path), path=target.row.path,
         )
     ]
+    if not runs_setup:
+        targets = [target._replace(resource=target.resource.model_copy(update={"commands": []})) for target in targets]
     setup = _run_setup(code=code, targets=targets, environment=environment, notes=notes, deadline=deadline, ports=ports)
     _mark_prepared(db_uri=db_uri, rows=[target.row for target in targets], setup=setup)
     return setup
@@ -875,8 +895,9 @@ def _at_revision(*, row: FactoryWorktree, path: Path) -> bool:
             and git.run(path, "symbolic-ref", "--quiet", "HEAD", check=False).returncode == 1)
 
 
-def followup_folder_available(*, row: FactoryWorktree) -> bool:
-    """Recheck a recorded reader checkout before a Library follow-up, after releasing the database snapshot."""
+def followup_folder_available(*, row: FactoryWorktree, commits_freely: bool = False) -> bool:
+    """Recheck a recorded reader checkout before a Library follow-up, after releasing the database snapshot. A
+    sub-session's checkout moves with its commits (``commits_freely``), so only its place is checked."""
     if row.removed_at is not None:
         return False
     path = Path(row.path)
@@ -889,14 +910,18 @@ def followup_folder_available(*, row: FactoryWorktree) -> bool:
         if name is None:
             return False
         expected = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{name}")
-        return path.resolve() == expected and (row.kind != "worktree" or _at_revision(row=row, path=expected))
+        return path.resolve() == expected and (
+            row.kind != "worktree" or commits_freely or _at_revision(row=row, path=expected))
     except (WorktreeRefused, WorkspaceError, OSError, ValueError):
         return False
 
 
 def reader_left_revision(*, session: Session, owner: str, session_id: str) -> bool:
     """Whether one of a reader's detached checkouts now holds another revision or a branch. A checkout Git can't
-    read here is left to ``checkout_gone`` when its folder is gone, and to the turn's own check otherwise."""
+    read here is left to ``checkout_gone`` when its folder is gone, and to the turn's own check otherwise. A
+    sub-session commits in its folder, so its checkout may stand anywhere."""
+    if is_sub_session_in_transaction(session=session, session_id=session_id):
+        return False
     for row in _session_rows(session, owner_user_id=owner, session_id=session_id):
         if row.kind != "worktree" or row.removed_at is not None or row.resource_id is None:
             continue
@@ -945,7 +970,7 @@ def engine_workspaces(
         raise WorktreeRefused("checkout_failed", "The prepared Factory workspace does not match the agent's role")
     rows = [entry.folder for entry in branch_rows] if branch_rows else _session_rows(session, owner_user_id=owner, session_id=session_id)
     setup = _last_setup(rows)
-    selection_changed = not branch_rows and not resumed_reader and not _same_selection(
+    selection_changed = flow_agent != "sub_session" and not branch_rows and not resumed_reader and not _same_selection(
         rows, item, retired_branch_tips(session=session, work_item_id=item.id),
     )
     if selection_changed or (setup and not setup.ok and not allow_failed_setup):
@@ -965,7 +990,8 @@ def engine_workspaces(
             expected_path = _workspaces_root(_manager(_row_root(row)).root) / managed_key(f"{row.session_id}/{name}")
         if not path.is_dir() or path.resolve() != expected_path:
             raise WorktreeRefused("checkout_failed", "The prepared Factory folder has moved")
-        if resumed_reader and not branch_rows and row.kind == "worktree" and not _at_revision(row=row, path=expected_path):
+        if (resumed_reader and flow_agent != "sub_session" and not branch_rows and row.kind == "worktree"
+                and not _at_revision(row=row, path=expected_path)):
             raise ReaderMoved()
         # Factory owns removal of its detached worktrees. Code runs in place
         # inside those folders and never uses the user's original checkout.
@@ -1047,7 +1073,19 @@ def _setup_deadline() -> float:
 
 def worktree_role_supported(*, flow_agent: FlowAgent) -> bool:
     """Whether this build can supply the working folders this role needs."""
-    return flow_agent in NO_CODE_AGENTS or flow_agent in WRITERS
+    return flow_agent in DETACHED_AGENTS or flow_agent in WRITERS
+
+
+def _sub_session_opening(
+    *, session: Session, owner: str, item: WorkItem, ask_id: str | None, opened_seq: int | None,
+) -> SubSessionStart:
+    """What the start a sub-session's launch names fixed, read from its ask with the person's go on it."""
+    row = session.get(AskRow, ask_id) if ask_id is not None else None
+    proposal = proposal_of(row=row) if row is not None else None
+    if (row is None or row.user_id != owner or row.work_item_id != item.id or row.opened_seq != opened_seq
+            or row.go_recorded_at is None or proposal is None or proposal.sub_session is None):
+        raise WorktreeRefused("checkout_failed", "A session needs its approved Start")
+    return proposal.sub_session
 
 
 def prepare_worktrees(
@@ -1063,7 +1101,7 @@ def prepare_worktrees(
     _check_session_id(session_id)
     if not worktree_role_supported(flow_agent=flow_agent):
         raise WorktreeRefused("agent_writes_code", f"{flow_agent} needs a worktree on the work item's branch")
-    if flow_agent not in NO_CODE_AGENTS:
+    if flow_agent not in DETACHED_AGENTS:
         from cowork.factory.branch_worktrees import prepare
         if work_item_id is None or ask_id is None or opened_seq is None:
             raise WorktreeRefused("checkout_failed", "A writing agent needs its approved Start")
@@ -1083,17 +1121,32 @@ def prepare_worktrees(
             existing = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
             retired = retired_branch_tips(session=session, work_item_id=item.id)
             project = _project(session, project_id=item.project_id)
+            sub_session = _sub_session_opening(
+                session=session, owner=owner_user_id, item=item, ask_id=ask_id, opened_seq=opened_seq,
+            ) if flow_agent == "sub_session" else None
         root = preparation.enter_context(folder_at_start(db_uri=db_uri, owner=owner_user_id, project_id=item.project_id))
         if existing:
             if any(row.work_item_id != item.id for row in existing):
                 raise WorktreeRefused("checkout_failed", _OTHER_OWNER)
-            if _reuse_preparation(db_uri=db_uri, session_id=session_id, rows=existing, item=item, project=project, retired=retired):
+            # A sub-session's folders are its start's, whatever the work item's branch and repositories became since.
+            if sub_session is not None or _reuse_preparation(
+                db_uri=db_uri, session_id=session_id, rows=existing, item=item, project=project, retired=retired,
+            ):
                 return _restore_locked(
                     db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, environment=environment,
-                    deadline=deadline, retry_setup=retry_setup,
+                    deadline=deadline, retry_setup=retry_setup, sub_session=sub_session is not None,
                 )
         repositories = _repositories(project.code)
-        if item.repositories:
+        if sub_session is not None and sub_session.commits:
+            picked = [repositories.get(resource_id) for resource_id in sub_session.commits]
+            if None in picked:
+                raise WorktreeRefused("checkout_failed", "A repository of the work item is no longer in this Project")
+            return _make_worktrees(
+                db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=_RowOwner.of_work_item(item),
+                root=root, code=project.code, selected=[(resource, sub_session.commits[resource.id]) for resource in picked],
+                environment=environment, deadline=deadline, at_commits=True, runs_setup=False,
+            )
+        if item.repositories and sub_session is None:
             selected: list[tuple[RepositoryResource, str]] = []
             base_remotes = {}
             for repository in item.repositories:
@@ -1116,7 +1169,7 @@ def prepare_worktrees(
                 db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=_RowOwner.of_work_item(item),
                 folders=folders,
             )
-        if project.needs_repository(work_kind=item.work_kind):
+        if sub_session is None and project.needs_repository(work_kind=item.work_kind):
             raise WorktreeRefused(
                 "no_repository_selected", None,
                 message="Select a repository for this work item: its kind changes code, so its agent needs one",
@@ -1124,6 +1177,144 @@ def prepare_worktrees(
         return _private_folder(
             db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=_RowOwner.of_work_item(item), root=root,
         )
+
+
+#: What a sub-session works in, from its parent's work item: worktrees of its own, the Project's own folders its parent
+#: works in too, or an empty private folder of its own.
+ParentFolders = Literal["worktrees", "project_folders", "private_folder"]
+
+
+class SubSessionSource(NamedTuple):
+    """Where a sub-session's folders come from, and what its first message says about them."""
+
+    folders: ParentFolders
+    #: The commit of each repository's folder, by resource id.
+    commits: dict[str, str]
+    names: dict[str, str]
+    #: The repositories' setup commands, which don't run in a sub-session's folder.
+    setup: list[list[str]]
+    parent_paths: list[str]
+
+
+def _folders_kind(*, item: WorkItem, project: _ProjectFolders) -> ParentFolders:
+    if item.repositories:
+        return "worktrees"
+    return "project_folders" if project.no_repository_folders(log=False) else "private_folder"
+
+
+def parent_folders(*, session: Session, item: WorkItem) -> ParentFolders:
+    """What a sub-session on ``item`` would work in."""
+    return _folders_kind(item=item, project=_project(session, project_id=item.project_id))
+
+
+def _worktree_head(manager: WorkspaceManager, *, source_path: str | None, path: str) -> str | None:
+    """The commit a worktree stands at, as its repository records it, which it still does for a folder that was
+    deleted by hand. None when the repository is gone or no longer knows the worktree."""
+    if source_path is None or not Path(source_path).expanduser().is_dir():
+        return None
+    listed = manager.git.run(Path(source_path), "worktree", "list", "--porcelain", "-z", check=False)
+    if listed.returncode != 0:
+        return None
+    # Git records a worktree's path with its links resolved, and a deleted folder's parent still resolves.
+    at = str(Path(path).parent.resolve() / Path(path).name)
+    for entry in listed.stdout.split("\0\0"):
+        fields = dict(line.partition(" ")[::2] for line in entry.strip("\0").split("\0"))
+        if fields.get("worktree") == at:
+            head = fields.get("HEAD", "")
+            return head if _COMMIT.fullmatch(head) and set(head) != {"0"} else None
+    return None
+
+
+def sub_session_commits(
+    *, db_uri: str, owner: str, item: WorkItem, parent_session_id: str, own_commits: bool,
+) -> SubSessionSource:
+    """The commit each of a sub-session's folders is made at: where the parent's own folder stands when it holds
+    commits of its own (``own_commits``: a part of a split Build, or a sub-session), else the work item's branch, or
+    the base branch before there is one. Runs Git, so call it outside a transaction. Raises ``WorktreeRefused``."""
+    with read_transaction(db_uri=db_uri) as session:
+        project = _project(session, project_id=item.project_id)
+        retired = retired_branch_tips(session=session, work_item_id=item.id)
+        rows = session_folder_rows(session=session, owner=owner, session_id=parent_session_id)
+        session.expunge_all()
+    folders = _folders_kind(item=item, project=project)
+    parent_paths = [row.path for row in rows if row.removed_at is None]
+    if folders != "worktrees":
+        return SubSessionSource(folders=folders, commits={}, names={}, setup=[], parent_paths=parent_paths)
+    repositories = _repositories(project.code)
+    held = {row.resource_id: row for row in rows if row.kind == "worktree"} if own_commits else {}
+    commits: dict[str, str] = {}
+    names: dict[str, str] = {}
+    setup: list[list[str]] = []
+    for repository in item.repositories:
+        resource = repositories.get(repository.resource_id)
+        if resource is None:
+            raise WorktreeRefused("checkout_failed", f"Repository {repository.resource_id} is no longer in this Project")
+        if (problem := checkout_problem(resource)) is not None:
+            raise WorktreeRefused("checkout_failed", problem)
+        manager = _manager(legacy_root())
+        checkout = str(Path(resource.local_path).expanduser())
+        commit = None
+        if (row := held.get(resource.id)) is not None:
+            commit = _worktree_head(manager, source_path=row.source_path, path=row.path) or row.commit
+        if commit is None:
+            ref = reader_revision(item=item, repository=repository, retired=retired)
+            remote = None
+            if resource.id in retired or not (item.branch and repository.branch_created_at):
+                remote = resource.remote_for_branch(repository.base_branch)
+            # A retired branch reads at its recorded tip, a commit. Everything else names a branch.
+            commit = ref if _COMMIT.fullmatch(ref) else manager.branch_revision(checkout, ref, remote=remote)
+            if commit is None:
+                refused = _missing_branch(manager, resource=resource, checkout=checkout, base_branch=ref, remote=remote)
+                raise refused or WorktreeRefused("checkout_failed", f"Repository {resource.name} has no commit at {ref}")
+        commits[resource.id] = commit
+        names[resource.id] = resource.name
+        setup += [command.argv for command in _setup_commands(resource)]
+    return SubSessionSource(folders=folders, commits=commits, names=names, setup=setup, parent_paths=parent_paths)
+
+
+#: The most uncommitted files End agent's confirm lists.
+UNCOMMITTED_FILES_MAX = 20
+
+
+def uncommitted_files(*, rows: Sequence[FactoryWorktree]) -> tuple[list[str], int]:
+    """The uncommitted files of these worktrees, the first ``UNCOMMITTED_FILES_MAX`` by path, and how many there are.
+    Runs Git, so call it outside a transaction. A folder Git can't read counts none."""
+    files: list[str] = []
+    for row in rows:
+        if row.kind != "worktree" or row.removed_at is not None or not Path(row.path).is_dir():
+            continue
+        status = _manager(_row_root(row)).git.run(
+            Path(row.path), "status", "--porcelain", "--no-renames", "--untracked-files=all", "-z", check=False)
+        if status.returncode == 0:
+            files += [entry[3:] for entry in status.stdout.split("\0") if entry]
+    return files[:UNCOMMITTED_FILES_MAX], len(files)
+
+
+def _sub_session_ref(row: FactoryWorktree) -> str:
+    """The Git ref that keeps a sub-session's commits once its folder goes. No branch holds them, so without it Git
+    could delete them before the parent takes them or the sub-session comes back."""
+    return f"refs/cowork/sub-sessions/{managed_key(f'{row.session_id}/{row.resource_id}')}"
+
+
+def _keep_commits(manager: WorkspaceManager, *, db_uri: str, row: FactoryWorktree) -> None:
+    """Before a sub-session's folder goes, keep its last commit under ``_sub_session_ref`` and record it on the row,
+    so a restore brings the folder back there. A commit that can't be read or kept stops the removal."""
+    if row.kind != "worktree" or row.source_path is None:
+        return
+    head = _worktree_head(manager, source_path=row.source_path, path=row.path)
+    if head is None:
+        return
+    try:
+        manager.git.run(Path(row.source_path), "update-ref", _sub_session_ref(row), head)
+    except WorkspaceError as error:
+        raise WorktreeRefused("checkout_failed", str(error)) from error
+    if head == row.commit:
+        return
+    with write_transaction(db_uri=db_uri) as session:
+        stored = session.get(FactoryWorktree, row.id)
+        if stored is not None:
+            stored.commit = head
+    row.commit = head
 
 
 class AddedFolder(BaseModel):
@@ -1199,9 +1390,9 @@ class AgentFolders:
         ``reader_revision``. On a work item with no repository, it works in the Project's first plain folder in
         place, or else in a private folder. A writer inherits its branch's folder in its first repository as it
         is, once that folder is there, and otherwise gets a new worktree of the checkout made where
-        ``branch_worktrees.writer_start`` says. A writer on a work item with none works in the repositories its
-        branch step takes (``branch_repositories``). This runs no Git and doesn't check that a folder exists, so
-        preparing can still refuse a folder named here.
+        ``branch_worktrees.writer_start`` says. A writer on a work item with none works in the Project's
+        only repository, which its branch step takes (``only_repository``). This runs no Git and doesn't check that
+        a folder exists, so preparing can still refuse a folder named here.
 
         None when preparing would refuse for want of a repository, a base branch or the work item's branch, or
         when the repository has no checkout on this computer.
@@ -1209,7 +1400,7 @@ class AgentFolders:
         project = self._projects.get(item.project_id)
         if project is None:
             project = self._projects[item.project_id] = _project(self._session, project_id=item.project_id)
-        if flow_agent in NO_CODE_AGENTS:
+        if flow_agent in DETACHED_AGENTS:
             return self._reader_folder(item=item, project=project)
         return self._writer_folder(item=item, flow_agent=flow_agent, part_label=part_label, project=project)
 
@@ -1232,12 +1423,11 @@ class AgentFolders:
 
         repositories = item.repositories
         if not repositories and flow_agent in CODE_FIRST_AGENTS:
-            # Build's and Debug's branch step writes the Project's repositories into a work item with none.
+            # Build's and Debug's branch step writes the Project's only repository into a work item with none, and
+            # refuses one in a Project with several.
             try:
-                repositories = resolve_work_item_repositories(
-                    session=self._session, project_id=item.project_id, selection=None,
-                )
-            except WorkItemRepositoryError:
+                repositories = only_repository(session=self._session, project_id=item.project_id)
+            except (NoRepositorySelected, WorkItemRepositoryError):
                 return None
         start = writer_start(
             session=self._session, item=item.model_copy(update={"repositories": repositories}),
@@ -1309,11 +1499,12 @@ def _make_worktrees(
     *, db_uri: str, owner_user_id: str, session_id: str, owner: _RowOwner, root: Path, code: CodeProject,
     selected: list[tuple[RepositoryResource, str]], environment: dict[str, str], deadline: float,
     fallback_branches: dict[str, str] | None = None,
-    base_remotes: dict[str, str | None] | None = None,
+    base_remotes: dict[str, str | None] | None = None, at_commits: bool = False, runs_setup: bool = True,
 ) -> PreparedFolders:
-    """Make a worktree of each selected repository at its base branch. A work
-    item's worktrees then get their include copy and setup; the coordinator's
-    get neither."""
+    """Make a worktree of each selected repository at its base branch, or with
+    ``at_commits`` at the commit named in its place. A work item's worktrees
+    then get their include copy and setup; the coordinator's get neither, and
+    a sub-session's get only the copy (``runs_setup``)."""
     manager = _manager(root)
     _private_folders(root, "workspaces", session_id)
     _clear_leftovers(
@@ -1325,7 +1516,7 @@ def _make_worktrees(
             made.append(_make(
                 manager, session_id=session_id, position=position, resource=resource, base_branch=base_branch,
                 fallback_branch=fallback_branches.get(resource.id) if fallback_branches else None,
-                base_remote=base_remotes.get(resource.id) if base_remotes else None,
+                base_remote=base_remotes.get(resource.id) if base_remotes else None, at_commit=at_commits,
             ))
         rows = _record(db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, owner=owner, made=made, root=root)
     except BaseException:
@@ -1339,7 +1530,7 @@ def _make_worktrees(
         setup = _prepare(
             db_uri=db_uri, code=code,
             targets=[_Target(row=row, resource=entry.resource) for row, entry in zip(rows, made, strict=True)],
-            environment=environment, deadline=deadline,
+            environment=environment, deadline=deadline, runs_setup=runs_setup,
         )
     return PreparedFolders(
         worktrees=[
@@ -1513,8 +1704,9 @@ def _clear_left_folder(manager: WorkspaceManager, *, session_id: str, name: str,
 
 def _restore_locked(
     *, db_uri: str, owner_user_id: str, session_id: str, environment: dict[str, str], deadline: float,
-    retry_setup: bool = False,
+    retry_setup: bool = False, sub_session: bool = False,
 ) -> PreparedFolders:
+    """``sub_session`` says so for one that hasn't launched yet; a launched one's launch does."""
     with read_transaction(db_uri=db_uri) as session:
         rows = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
         if not rows:
@@ -1527,6 +1719,7 @@ def _restore_locked(
             project_id = item.project_id
         assert project_id is not None
         project = _project(session, project_id=project_id)
+        sub_session = sub_session or is_sub_session_in_transaction(session=session, session_id=session_id)
         session.expunge_all()
     # A coordinator's worktrees get no include copy and no setup.
     sets_up = rows[0].work_item_id is not None
@@ -1573,6 +1766,9 @@ def _restore_locked(
                 entries.append(_entry(row, source_dirty=False, reused=False))
                 continue
             resource = _resource(repositories, row)
+            if sub_session and row.removed_at is None:
+                # The person deleted the folder by hand. Its repository still knows where it stood.
+                _keep_commits(manager, db_uri=db_uri, row=row)
             _clear_left_folder(manager, session_id=session_id, name=resource.id, source_path=row.source_path)
             checkout = _readd(manager, row=row, resource=resource)
             row.source_path = checkout.root
@@ -1591,7 +1787,7 @@ def _restore_locked(
     if targets:
         setup = _prepare(
             db_uri=db_uri, code=project.code, targets=targets, environment=environment,
-            deadline=deadline,
+            deadline=deadline, runs_setup=not sub_session,
         )
     else:
         setup = _last_setup(rows)
@@ -1691,9 +1887,12 @@ def remove_worktree(*, db_uri: str, owner_user_id: str, worktree_id: str) -> boo
             if (row is None or row.owner_user_id != owner_user_id or row.work_item_id != item_id
                     or row.session_id != session_id):
                 raise WorktreeNotFound
+            sub_session = is_sub_session_in_transaction(session=session, session_id=session_id)
             session.expunge(row)
         manager = _manager(_row_root(row))
         if row.removed_at is None:
+            if sub_session:
+                _keep_commits(manager, db_uri=db_uri, row=row)
             _remove(manager, row)
             assert row.id is not None
             _mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner_user_id, work_item_id=item_id)
@@ -1741,6 +1940,7 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
                 return []
             if not rows:
                 raise SessionNotFound
+            sub_session = is_sub_session_in_transaction(session=session, session_id=session_id)
             session.expunge_all()
         managers_to_prune: set[WorkspaceManager] = set()
         removed: list[str] = []
@@ -1752,6 +1952,8 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
                 if _clear_removed(manager, row):
                     managers_to_prune.add(manager)
                 continue
+            if sub_session:
+                _keep_commits(manager, db_uri=db_uri, row=row)
             _remove(manager, row)
             assert row.id is not None
             _mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner_user_id, work_item_id=row.work_item_id)

@@ -4,6 +4,7 @@ import asyncio
 from uuid import uuid4
 
 import pytest
+from sqlmodel import select
 
 from cowork.capability_tokens import SessionScope
 from cowork.coding.contracts import PermissionMode
@@ -17,7 +18,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.event_stream import events_after
 from cowork.factory.handoffs import StepDoneInput, current_flow_session, latest_sign_off, step_done
-from cowork.factory.models import AskRow
+from cowork.factory.models import AskRow, FactoryWorkItemRepositoryRow
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
 from cowork.factory.records import read_session_record
 from cowork.factory.session_launches import active_launch_in_transaction, latest_findings_page_id
@@ -636,24 +637,40 @@ async def test_refusal_and_two_consecutive_redos_then_a_fresh_review(
     ]
 
 
+async def _debug_card_on_two_repositories(client, body, home, tmp_path, add_resources):
+    """A debug work item on two repositories that the person picked, Debug's open card, and the two checkouts."""
+    item_id, _ = await _start_item(client, body, "debug")
+    await _gate(client, item_id)
+    checkouts = [make_repository(tmp_path, name) for name in ("parser", "client")]
+    add_resources(*(RepositoryResource(
+        id=repo.name, name=repo.name, source_url=f"https://github.com/example/{repo.name}",
+        local_path=str(repo), default_branch="staging",
+    ) for repo in checkouts))
+    selected = await _select_repositories(client, item_id, *(repo.name for repo in checkouts))
+    assert selected.status_code == 200, selected.text
+    return item_id, _only_card(home), checkouts
+
+
+async def _select_repositories(client, item_id, *names):
+    return await client.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=START,
+                              json={"repositories": [{"resource_id": name} for name in names]})
+
+
 async def test_partial_branch_creation_keeps_the_hand_off_open_and_resumes_only_missing_refs(
     api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
 ):
     async with api as client:
-        item_id, _ = await _start_item(client, body, "debug")
-        await _gate(client, item_id)
-        card = _only_card(factory_home)
-        checkouts = [make_repository(tmp_path, name) for name in ("parser", "client")]
-        add_work_item_project_resources(*(RepositoryResource(
-            id=repo.name, name=repo.name, source_url=f"https://github.com/example/{repo.name}",
-            local_path=str(repo), default_branch="staging",
-        ) for repo in checkouts))
+        item_id, card, checkouts = await _debug_card_on_two_repositories(
+            client, body, factory_home, tmp_path, add_work_item_project_resources,
+        )
         make_one = work_item_branch._make_one
         calls = []
         def fail_second(repo, *, name, start):
             calls.append(repo.checkout.repository.resource_id)
             if len(calls) == 2:
-                raise work_item_branch.GitFailed(resource_id=calls[-1], repo=calls[-1], git="fixture failure")
+                raise work_item_branch.GitFailed([work_item_branch.GitFailure(
+                    resource_id=calls[-1], repo=calls[-1], git="fixture failure",
+                )])
             return make_one(repo, name=name, start=start)
         monkeypatch.setattr(work_item_branch, "_make_one", fail_second)
         refused = await _branch_start(client, card, pick=PICK)
@@ -665,6 +682,70 @@ async def test_partial_branch_creation_keeps_the_hand_off_open_and_resumes_only_
         assert len(calls) == 3 and calls[0] != calls[1] == calls[2]
         assert all(git(repo, "branch", "--list", "work-item-fixture") for repo in checkouts)
         assert read_factory_state(db_uri=factory_home.db_uri).open_asks == []
+
+
+async def test_a_retry_without_the_repository_that_failed_records_the_go_and_starts(
+    api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+):
+    """A start that made the branch in one repository only goes on without the other: the person takes it off, and the
+    retry finds nothing left to make, records the go and launches the agent in the repository that has the branch."""
+    async with api as client:
+        item_id, card, checkouts = await _debug_card_on_two_repositories(
+            client, body, factory_home, tmp_path, add_work_item_project_resources,
+        )
+        make_one = work_item_branch._make_one
+
+        def fail_second(repo, *, name, start):
+            repository = repo.checkout.repository
+            if repository.resource_id == "client":
+                raise work_item_branch.GitFailed([work_item_branch.GitFailure(
+                    resource_id=repository.resource_id, repo=repository.repo, git="fixture failure",
+                )])
+            return make_one(repo, name=name, start=start)
+
+        monkeypatch.setattr(work_item_branch, "_make_one", fail_second)
+        assert (await _branch_start(client, card, pick=PICK)).status_code == 503
+        assert (await _select_repositories(client, item_id, "client")).json() == {"error": "repositories_fixed"}
+
+        removed = await _select_repositories(client, item_id, "parser")
+        assert removed.status_code == 200, removed.text
+        fresh = _only_card(factory_home)
+        assert fresh.opened_seq != card.opened_seq
+        assert [repository.resource_id for repository in fresh.proposal.repositories] == ["parser"]
+        assert (await _branch_start(client, card, pick=PICK)).status_code == 409
+
+        def no_git(*_, **__):
+            raise AssertionError("the retry has no branch left to make")
+
+        monkeypatch.setattr(work_item_branch._Git, "run", no_git)
+        retried = await _branch_start(client, fresh, pick=PICK)
+        assert retried.status_code == 200, retried.text
+        assert [(entry["resource_id"], entry["state"]) for entry in retried.json()["repositories"]] == [("parser", "own")]
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, fresh.ask_id)
+            assert (row.state, row.decision, row.go_recorded_at is not None) == ("answered", "start", True)
+        await _launch(client, fresh.ask_id, confirm=False)
+    assert not git(checkouts[1], "branch", "--list", "work-item-fixture")
+
+
+async def test_an_opening_a_launch_claimed_keeps_a_repository_without_the_branch(
+    api, body, factory_home, tmp_path, add_work_item_project_resources,
+):
+    async with api as client:
+        item_id, card, _ = await _debug_card_on_two_repositories(
+            client, body, factory_home, tmp_path, add_work_item_project_resources,
+        )
+        assert (await _branch_start(client, card, pick=PICK)).status_code == 200
+        await _launch(client, card.ask_id, confirm=False)
+        # Leave one repository without its branch, as one added while the launch prepares the folders.
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.exec(select(FactoryWorkItemRepositoryRow).where(
+                FactoryWorkItemRepositoryRow.work_item_id == item_id, FactoryWorkItemRepositoryRow.resource_id == "client",
+            )).one()
+            row.branch_created_at = None
+            db.add(row)
+        refused = await _select_repositories(client, item_id, "parser")
+        assert (refused.status_code, refused.json()) == (409, {"error": "repositories_fixed"})
 
 
 @pytest.mark.parametrize("pick", [PICK, {"harness": "codex_engine", "model": "gpt", "effort": None, "ultracode": False}])

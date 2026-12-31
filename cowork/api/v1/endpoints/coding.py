@@ -111,6 +111,7 @@ from cowork.coding.project_models import (
     PublishRequest,
     PullRequestActionRequest,
     RepositoryClone,
+    RepositoryResource,
     ReviewFileActionRequest,
     SourceActionRequest,
     SourceContextRequest,
@@ -124,6 +125,7 @@ from cowork.coding.reasoning import advertised_levels, check_reasoning_effort
 from cowork.coding.redaction import redact_text
 from cowork.coding.repository_discovery import GitHubRepositoryPage
 from cowork.coding.repository_setup import RepositorySetupService
+from cowork.coding.repository_setup_models import ProjectBranchPage
 from cowork.coding.runtime_protocol import (
     ComputerUpdateRequest,
     RegistrationTokenResponse,
@@ -151,6 +153,7 @@ from cowork.coding.workspace_models import (
     WorkspaceResourcePage,
     WorkspaceSearchPage,
 )
+from cowork.common.private_project import PrivateFolderRefused
 from cowork.common.settings.user_settings import (
     Provider,
     inference_api_key_str,
@@ -305,6 +308,12 @@ def _http_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=409, detail=redact_text(str(exc))[:4_000], headers=_reason_headers(exc))
     if isinstance(exc, ValueError):
         return HTTPException(status_code=400, detail=redact_text(str(exc))[:4_000], headers=_reason_headers(exc))
+    if isinstance(exc, PrivateFolderRefused):
+        # A task's folder in the Cowork home that is a link or another
+        # account's (CodingStore, the_users_folder). The message names the
+        # folder from ~ and says what to do, as the app's own handler for
+        # this refusal answers it.
+        return HTTPException(status_code=409, detail=redact_text(str(exc))[:4_000])
     return HTTPException(status_code=500, detail="Coding operation failed")
 
 
@@ -328,7 +337,9 @@ def _call[Result](operation: Callable[..., Result], *args, **kwargs) -> Result:
     try:
         return operation(*args, **kwargs)
     except Exception as exc:
-        if not isinstance(exc, (KeyError, ValueError, WorkspaceError, RuntimeError, SkillFolderRefused)):
+        if not isinstance(
+            exc, (KeyError, ValueError, WorkspaceError, RuntimeError, SkillFolderRefused, PrivateFolderRefused)
+        ):
             logger.exception(
                 "Unexpected coding operation failure in %s",
                 getattr(operation, "__qualname__", type(operation).__name__),
@@ -647,6 +658,28 @@ def inspect_code_project_folders(project_id: str):
 @router.post("/project-resources/inspect", dependencies=[Depends(require(WindowProof))])
 def inspect_local_project_resource(body: ProjectFolder):
     return _call(_service().projects.resolve_local_resource, body)
+
+
+@router.post(
+    "/project-resources/branches",
+    response_model=ProjectBranchPage,
+    dependencies=[Depends(require(WindowProof))],
+)
+def list_project_resource_branches(body: RepositoryResource, integrations: IntegrationsDep):
+    """The branches a repository's row can take as its base branch. The row
+    comes as project settings hold it, so one that isn't saved yet lists too.
+    A row that clones through a GitHub account lists through that account
+    when it has no checkout on this computer."""
+    def clone_credentials():
+        if not body.use_connector_for_clone:
+            return None
+        return integrations.git_clone_credentials(
+            repository_url=body.source_url, connection_name=body.connector_name,
+        )
+
+    service = _service()
+    setup = RepositorySetupService(service.workspaces, service.control.local_computer.id)
+    return ProjectBranchPage(items=_call(setup.base_branches, body, clone_credentials=clone_credentials))
 
 
 @router.post(

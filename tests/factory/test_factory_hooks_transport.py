@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 
 import httpx
@@ -27,9 +28,9 @@ from cowork.factory.hook_listener import SOCKET_NAME, SOCKET_POINTER, serve_hook
 from cowork.factory.hooks import MAX_HOOK_BYTES, HookReceiver, create_hook_app
 from cowork.factory.lineage import run_factory_migrations
 from cowork.factory.go_records import GoPick
-from cowork.factory.models import AskRow, FactoryHostedTab
+from cowork.factory.models import AskRow, FactoryHostedTab, FactoryWorktree
 from cowork.factory.records import launch_pick
-from cowork.factory.write_path import write_transaction
+from cowork.factory.write_path import write_transaction, writer_lock
 from cowork.models.setting import Setting
 from cowork.server import create_app
 
@@ -1153,10 +1154,6 @@ async def test_normal_observational_hook_commits_without_ask_queries(sidecar, fa
 TEAMMATE = {"agent_id": "aworker-1", "agent_type": "worker"}
 
 
-#: A prompt whose relay started the moment its dialog opened: inside the grace however slowly the test runs.
-AT_OPENING = "at_opening"
-
-
 def _relayed_at_opening(body: dict, *, factory_home) -> dict:
     """``body`` relayed with its shim started when the one open ask's dialog opened.
 
@@ -1170,23 +1167,15 @@ def _relayed_at_opening(body: dict, *, factory_home) -> dict:
     return {**body, "started_at": started.isoformat()}
 
 
-def _relayed(body: dict, *, lead: float | None) -> dict:
-    """``body`` as desktop main's relay posts it, its shim started ``lead``
-    seconds before the sidecar receives it; with no ``lead``, no start."""
-    if lead is None:
-        return body
-    return {**body, "started_at": (datetime.now(UTC) - timedelta(seconds=lead)).isoformat()}
-
-
-@pytest.mark.parametrize(("dialog_agent", "prompt_agent", "on_screen", "relay_lead", "closes"), [
-    (False, False, DIALOG_PROMPT_GRACE_SECONDS, None, True),
-    (False, False, 0, AT_OPENING, False),
-    (True, False, DIALOG_PROMPT_GRACE_SECONDS, None, False),
-    (False, True, DIALOG_PROMPT_GRACE_SECONDS, None, False),
-    (False, False, DIALOG_PROMPT_GRACE_SECONDS + 1, DIALOG_PROMPT_GRACE_SECONDS + 2, False),
+@pytest.mark.parametrize(("dialog_agent", "prompt_agent", "on_screen", "at_opening", "closes"), [
+    (False, False, DIALOG_PROMPT_GRACE_SECONDS, False, True),
+    (False, False, 0, True, False),
+    (True, False, DIALOG_PROMPT_GRACE_SECONDS, False, False),
+    (False, True, DIALOG_PROMPT_GRACE_SECONDS, False, False),
+    (False, False, DIALOG_PROMPT_GRACE_SECONDS + 1, True, False),
 ], ids=["own", "own-within-grace", "teammate", "agents-prompt", "relayed-late"])
 async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_hook_closed(
-    sidecar, factory_home, dialog_agent, prompt_agent, on_screen, relay_lead, closes,
+    sidecar, factory_home, dialog_agent, prompt_agent, on_screen, at_opening, closes,
 ):
     """No prompt can be submitted while the writer's own dialog has focus,
     so its next prompt closes the dialog's ask as answered in the tab. A
@@ -1207,8 +1196,7 @@ async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_h
         _opened_earlier(factory_home=factory_home, seconds=on_screen)
         prompt = {**STOP, "hook_event_name": "UserPromptSubmit", "prompt": "Never mind.", "prompt_id": "next",
                   **(TEAMMATE if prompt_agent else {})}
-        relayed = _relayed_at_opening(prompt, factory_home=factory_home) if relay_lead == AT_OPENING else _relayed(
-            prompt, lead=relay_lead)
+        relayed = _relayed_at_opening(prompt, factory_home=factory_home) if at_opening else prompt
         assert (await server.hooks.post(HOOKS_PATH, json=relayed)).json() == {}
         await _open_asks(server, 0 if closes else 1)
     assert factory_home.rows(sql="SELECT state, answered_in FROM asks") == [
@@ -1216,15 +1204,15 @@ async def test_a_later_prompt_closes_a_permission_dialog_of_the_writers_own_no_h
     ]
 
 
-@pytest.mark.parametrize(("relay_lead", "closes"), [
-    (None, True), (DIALOG_PROMPT_GRACE_SECONDS + 2, False),
+@pytest.mark.parametrize(("at_opening", "closes"), [
+    (False, True), (True, False),
 ], ids=["on-time", "relayed-late"])
 async def test_the_idle_reminder_closes_a_pane_teammates_dialog_opened_the_grace_before_its_relay_started(
-    sidecar, factory_home, relay_lead, closes,
+    sidecar, factory_home, at_opening, closes,
 ):
     """Claude Code sends its idle reminder only while no dialog is on
     screen, so a reminder whose relay started the grace after a pane
-    teammate's dialog opened closes it. One whose relay started before the
+    teammate's dialog opened closes it. One whose relay started as the
     dialog opened says nothing about it, though its hook arrives well after
     the dialog's."""
     worker = {**STOP, "hook_event_name": "Notification", "notification_type": "worker_permission_prompt",
@@ -1236,7 +1224,8 @@ async def test_the_idle_reminder_closes_a_pane_teammates_dialog_opened_the_grace
         assert (await server.hooks.post(HOOKS_PATH, json=worker)).json() == {}
         await _open_asks(server, 1)
         _opened_earlier(factory_home=factory_home, seconds=DIALOG_PROMPT_GRACE_SECONDS + 1)
-        assert (await server.hooks.post(HOOKS_PATH, json=_relayed(idle, lead=relay_lead))).json() == {}
+        relayed = _relayed_at_opening(idle, factory_home=factory_home) if at_opening else idle
+        assert (await server.hooks.post(HOOKS_PATH, json=relayed)).json() == {}
         await _open_asks(server, 0 if closes else 1)
     assert factory_home.rows(sql="SELECT state, answered_in FROM asks") == [
         ("answered_in_tab", "tab") if closes else ("open", None),
@@ -1595,13 +1584,13 @@ def _ask_first_go(factory_home, *, ask_first: bool) -> None:
         ))
 
 
-def _worktree_tab(factory_home, *, cwd: Path, extra: Path, worktree: str | None) -> None:
+def _worktree_tab(factory_home, *, cwd: Path, extra: Path, worktree: str | None, earlier_launch: bool = False) -> None:
     (seq,), = factory_home.rows(sql="SELECT seq FROM factory_events WHERE kind = 'session.launching'")
     with write_transaction(db_uri=factory_home.db_uri) as db:
         db.add(FactoryHostedTab(
-            tab_id=SESSION, launch_seq=seq, user_id="owner", project_id="project", harness="claude_code",
-            name="Hooks integration", flow_agent="build", work_item_id="item", cwd=str(cwd), worktree=worktree,
-            extra_dirs=[str(extra)], launch_mode="own_login", ultracode=False, permission_pick="default",
+            tab_id=SESSION, launch_seq=seq - 1 if earlier_launch else seq, user_id="owner", project_id="project",
+            harness="claude_code", name="Hooks integration", flow_agent="build", work_item_id="item", cwd=str(cwd),
+            worktree=worktree, extra_dirs=[str(extra)], launch_mode="own_login", ultracode=False, permission_pick="default",
             harness_session_id="harness-id", state="running", opened_at=datetime.now(UTC), tab_open=True,
         ))
 
@@ -1662,3 +1651,88 @@ async def test_the_users_plan_approval_adds_the_writers_worktree_rules_and_recor
     (recorded,), = factory_home.rows(sql="SELECT approved_plan_seq FROM factory_hosted_tabs")
     (opened,), = factory_home.rows(sql="SELECT opened_seq FROM asks WHERE kind = 'plan_review'")
     assert recorded == (opened if adds else None)
+
+
+@pytest.mark.parametrize("worktree", [pytest.param(None, id="in-place"), pytest.param("wt-1", id="in-a-worktree")])
+async def test_a_switch_to_auto_mode_reaches_its_hook_after_the_asks_for_the_agents_folders(
+    sidecar, factory_home, monkeypatch, tmp_path, worktree,
+):
+    """The Inbox's switch to auto mode on a Bash card adds the ask rules of the agent's folders before its ``setMode``:
+    every edit inside each folder an agent works in in place, and the four paths inside each folder Cowork made, one
+    that ``repository_add`` gave it since its spawn included. The folders' real paths, which can sit on a slow disk,
+    are read while another thread can take the writer."""
+    from cowork.factory import claude_permission_asks
+
+    monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    resolve = claude_permission_asks.auto_mode_edit_asks
+    writer_free: list[bool] = []
+
+    def resolved(**folders) -> tuple[str, ...]:
+        def take_writer() -> None:
+            with writer_lock(db_uri=factory_home.db_uri):
+                pass
+
+        taker = Thread(target=take_writer, daemon=True)
+        taker.start()
+        taker.join(timeout=5)
+        writer_free.append(not taker.is_alive())
+        return resolve(**folders)
+
+    monkeypatch.setattr(claude_permission_asks, "auto_mode_edit_asks", resolved)
+    cwd, extra, added = folders = [tmp_path / name for name in ("wt", "other", "added")]
+    for folder in folders:
+        folder.mkdir()
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        _worktree_tab(factory_home, cwd=cwd, extra=extra, worktree=worktree)
+        if worktree is not None:
+            with write_transaction(db_uri=factory_home.db_uri) as db:
+                db.add(FactoryWorktree(
+                    public_id="wt-2", owner_user_id="owner", session_id=SESSION, project_id="project", position=2,
+                    kind="worktree", resource_id="added", source_path=str(added), path=str(added), commit="0" * 40,
+                    created_at=datetime.now(UTC),
+                ))
+        for hook in ({**STOP, "hook_event_name": "SessionStart", "source": "startup"},
+                     {**STOP, "hook_event_name": "UserPromptSubmit", "prompt_id": "prompt", "prompt": "Build it",
+                      "permission_mode": "default"}):
+            assert (await server.hooks.post(HOOKS_PATH, json=hook)).json() == {}
+        assert writer_free == []
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", permission_suggestions=MAKE_TEST_RULE, permission_mode="default",
+                model="claude-opus-5-5")))
+            ask, = await _open_asks(server, 1)
+            assert writer_free == [True]
+            assert [choice["decision"] for choice in ask["grant"]["choices"]] == ["allow_rule", "allow_auto"]
+            await _answer(server, ask, "allow_auto")
+            decision = (await request).json()["hookSpecificOutput"]["decision"]
+    _, carve_outs = _edit_rules(cwd, extra, added)
+    every_edit = {**carve_outs, "rules": [
+        {"toolName": "Edit", "ruleContent": f"/{os.path.realpath(folder)}/**"} for folder in (cwd, extra)]}
+    assert decision == {"behavior": "allow", "updatedPermissions": [
+        every_edit if worktree is None else carve_outs,
+        {"type": "setMode", "mode": "auto", "destination": "session"},
+    ]}
+
+
+@pytest.mark.parametrize("earlier_launch", [pytest.param(False, id="no-tab"), pytest.param(True, id="earlier-launch")])
+async def test_a_card_offers_no_auto_mode_until_the_agents_process_registers_its_tab(
+    sidecar, factory_home, monkeypatch, tmp_path, earlier_launch,
+):
+    """Until then no row, or only an earlier launch's, holds the agent's folders, so a switch could add no asks for
+    them."""
+    from cowork.factory import claude_permission_asks
+
+    monkeypatch.setattr(claude_permission_asks, "CLAUDE_CODE_INBOX_ANSWERS_VERSION", "2.1.322")
+    async with sidecar() as server, asyncio.timeout(TEST_LIMIT):
+        assert (await server.api.put(REGISTER, headers=BEARER, json=HASHES)).status_code == 204
+        if earlier_launch:
+            _worktree_tab(factory_home, cwd=tmp_path, extra=tmp_path, worktree="wt-1", earlier_launch=True)
+        async with asyncio.TaskGroup() as group:
+            request = group.create_task(server.hooks.post(HOOKS_PATH, json=_tool_hook(
+                "PermissionRequest", permission_suggestions=MAKE_TEST_RULE, permission_mode="default",
+                model="claude-opus-5-5")))
+            ask, = await _open_asks(server, 1)
+            assert [choice["decision"] for choice in ask["grant"]["choices"]] == ["allow_rule"]
+            await _answer(server, ask)
+            assert (await request).json()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}

@@ -1,6 +1,8 @@
 """Work-item progress and the asks that hand control from one Factory agent to the next."""
 
+import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -22,20 +24,23 @@ from cowork.factory.ask_records import (
     SuggestedPicks, ask_from_row, proposal_of,
 )
 from cowork.factory.contract import (
-    DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS, ClaudeStartEffort, CodexEffort, LaunchFailedReason,
-    ModelId, StartHarness,
+    CLAUDE_MODEL_ALIASES, DRAFT_PR_TOOL, FINAL_HANDOFF_WITHDRAWAL, LINEAR_CREATE_TOOL, START_DRAFT_MAX_CHARS,
+    ClaudeStartEffort, CodexEffort, LaunchFailedReason, ModelId, StartHarness, claude_model_version,
 )
 from cowork.factory.events import END_AGENT_REASON, EventSource, HarnessPick, LaunchPick, SessionEnded
 from cowork.factory.findings_document import item_findings_id
 from cowork.factory.findings_section import page_lines
 from cowork.factory.first_start import PICK_KIND_INSTRUCTION, first_start_row, kind_words, update_page_instruction
 from cowork.factory.kind_of_work import EngineStartEfforts, resolve_start_prefill, startable_pick
-from cowork.factory.kind_pick_contract import StartPrefill
+from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS, ResolvedKindPick, StartPrefill
 from cowork.factory.library_update import update_page_of
 from cowork.factory.mail import notify_coordinator_in_transaction
 from cowork.factory.measurement_contracts import FindingCounts
 from cowork.factory.measurement_rollups import sync_session_findings
 from cowork.factory.mindshub_reads import mark_read_due
+from cowork.factory.model_menu import (
+    ClaudeSuggestionUnavailable, claude_handoff_pick, model_menu_in_transaction, resolve_suggested_claude_model,
+)
 from cowork.factory.models import (
     AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow, FactorySessionRow, FactoryWorkItemRow,
     LibraryPageRow, PageVersionRow,
@@ -47,19 +52,23 @@ from cowork.factory.session_launches import (
     active_launch_in_transaction, last_launch_state_in_transaction, session_boundary, started_no_agent,
 )
 from cowork.factory.session_state import SessionProjection
-from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, StageStep, default_steps
+from cowork.factory.stage_steps import (
+    BUILD_STEPS, CUSTOMIZABLE_STAGES, DEFAULT_STEP_IDS, StageStep, StepsError, default_steps,
+)
 from cowork.factory.starter_skills import approval_instruction, review_facts_instruction, skills_instruction
 from cowork.factory.suggested_picks import SuggestionRefused, runs_on_mindshub, suggested_pick
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, CODE_FIRST_AGENTS, FLOW_AGENT_LABELS, PR_FIX, WRITERS, CloseHandoff, FlowAgent,
-    RepositorySelection, WorkItem, WorkItemPatch, WorkKind, short_work_item_id,
+    RepositorySelection, WorkItem, WorkItemPatch, WorkKind, flow_agents, makes_branch, short_work_item_id,
 )
-from cowork.factory.work_item_repositories import UnknownRepositoryName, resources_by_name
+from cowork.factory.work_item_repositories import (
+    UnknownRepositoryName, WorkItemProjectNotFound, WorkItemRepositoryError, repository_choices, resources_by_name,
+)
 from cowork.factory.work_items import (
     RepositoriesFixed, WorkItemNotFound, WorkKindFixed, get_work_item_in_transaction, patch_work_item_in_transaction,
     report_agent_step, set_agent_kind_pick,
 )
-from cowork.factory.work_settings import work_settings_in_transaction
+from cowork.factory.work_settings import keeps_suggestions_in_transaction
 from cowork.factory.write_path import read_transaction, startup_sessions, write_transaction
 
 
@@ -138,17 +147,11 @@ class GateRequest(BaseModel):
     kind: Literal["next_agent", "sign_off"] = "next_agent"
 
 
-def flow_agents(work_kind: WorkKind | None) -> tuple[FlowAgent, ...]:
-    if work_kind is None:
-        # Until its kind arrives, a work item's flow is Start work alone, which picks the kind.
-        return ("start_work",)
-    if work_kind == "pr_review":
-        return ("pr_review",)
-    if work_kind == PR_FIX:
-        return ("review",)
-    if work_kind == "general":
-        return ("start_work", "answer")
-    return ("start_work", "debug" if work_kind == "debug" else "build", "review")
+def may_make_branch(work_kind: WorkKind | None) -> bool:
+    """Whether an agent of the kind's flow makes the work item's branch, or could once Start work picks a kind."""
+    return work_kind is None or any(
+        makes_branch(flow_agent=agent, work_kind=work_kind) for agent in flow_agents(work_kind)
+    )
 
 
 def first_writer(work_kind: WorkKind | None) -> FlowAgent:
@@ -187,14 +190,14 @@ AGENT_STEPS: dict[FlowAgent, frozenset[str]] = {
     agent: frozenset(ids) for agent, ids in DEFAULT_STEP_IDS.items()
 }
 
-#: The last step of each agent that can end its kind's flow. Its closing note moves the work item's step there
-#: (``finish_final_handoff``), since a weaker model can skip the step report before it.
-LAST_STEPS: dict[FlowAgent, str] = {"review": "ask_for_reviews", "pr_review": "post", "answer": "answer"}
+#: The agents that can end their kind's flow. The closing note of one moves the work item's step to the last of its
+#: session's steps (``finish_final_handoff``), since a weaker model can skip the step report before it.
+FLOW_ENDING_AGENTS: frozenset[FlowAgent] = frozenset({"review", "pr_review", "answer"})
 
 
 @dataclass(frozen=True)
 class WriterPlan:
-    """A writer's plan step, and the label of the step its build turn goes on to, as its skill names them."""
+    """A writer's plan step, and Factory's label of the step its build turn goes on to (``build_step_label``)."""
 
     plan_step: str
     build_step_label: str
@@ -210,30 +213,28 @@ WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
 PLAN_STEPS: dict[FlowAgent, str] = {writer: plan.plan_step for writer, plan in WRITER_PLANS.items()}
 
 
+def build_step_label(*, flow_agent: FlowAgent, steps: Sequence[StageStep] | None) -> str:
+    """The name of the step the writer's build turn goes on to: Factory's, or the one that ``steps``, the agent's own,
+    gives it. A given name is quoted, so the line it stands in can't read it as Cowork's own words."""
+    renamed = next((step.label for step in steps or () if step.id == BUILD_STEPS[flow_agent]), None)
+    return json.dumps(renamed, ensure_ascii=False) if renamed else WRITER_PLANS[flow_agent].build_step_label
+
+
 def step_allowed(*, work_kind: WorkKind | None, flow_agent: FlowAgent, step: str) -> bool:
     """Whether this step is one of the agent's built-in steps on this kind of work."""
     return any(built_in.id == step for built_in in default_steps(flow_agent, work_kind))
 
 
-#: Each work-item agent's first step, as its skill numbers it. Review's is ``verify`` where it takes that step
-#: (``step_allowed``).
-FIRST_STEPS: dict[FlowAgent, str] = {
-    "start_work": "draft", "build": "plan", "review": "fix_plan", "debug": "reproduce", "pr_review": "read_ask",
-    "answer": "answer",
-}
 #: A step no agent takes. An agent that reports it reads which step to report instead (``_step_hint``).
 PICKS_STEP = "picks"
 
 
-def _step_hint(*, item: WorkItem, step: str) -> str | None:
-    """Which step an agent that reports the Picks step reports instead: its first step. None for any other step
-    the agent can't take."""
-    if step != PICKS_STEP or item.flow_step not in flow_agents(item.work_kind):
+def _step_hint(*, steps: Sequence[StageStep], step: str) -> str | None:
+    """Which step an agent that reports the Picks step reports instead: the first of ``steps``, its session's own. None
+    for any other step the agent can't take."""
+    if step != PICKS_STEP:
         return None
-    first = FIRST_STEPS[item.flow_step]
-    if item.flow_step == "review" and step_allowed(work_kind=item.work_kind, flow_agent="review", step="verify"):
-        first = "verify"
-    return f'Cowork has no picks step. Go on to your next step and report it with step_done(agent_step="{first}").'
+    return f'Cowork has no picks step. Go on to your next step and report it with step_done(agent_step="{steps[0].id}").'
 
 
 def current_flow_session(*, session: Session, item: WorkItem, same_part_as: str | None = None) -> str | None:
@@ -463,6 +464,11 @@ def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id
     return signed
 
 
+def _starts_a_stage():
+    """The condition that leaves out a sub-session's go, which holds no stage and answers no hand-off."""
+    return col(AskRow.go_pick)["flow_agent"].as_string().is_distinct_from("sub_session")
+
+
 def _start_unused():
     """The condition that picks a Start whose go is recorded and not used yet: its launch hasn't claimed it."""
     return (AskRow.decision == "start") & col(AskRow.go_recorded_at).is_not(None) & col(AskRow.go_used_at).is_(None)
@@ -513,7 +519,7 @@ def denied_draft_pr(*, session: Session, item: WorkItem, stage: StageSignOff | N
     competing = session.exec(select(AskRow.ask_id).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
         ((AskRow.state == "open") & (col(AskRow.draft_pr).is_not(None) | col(AskRow.handoff).is_not(None)))
-        | ((AskRow.kind == "next_agent") & _start_unused())
+        | ((AskRow.kind == "next_agent") & _start_unused() & _starts_a_stage())
         | ((AskRow.session_id == stage.subject) & col(AskRow.handoff).is_not(None)
            & (AskRow.opened_seq > stage.signed.opened_seq)),
     ).limit(1)).first()
@@ -574,7 +580,7 @@ def starts_on_their_way(*, session: Session, owner_user_id: str) -> set[str]:
     (``ask_broker.reopen_launch_ask``), so the item waits on the person then."""
     return {item_id for item_id in session.exec(select(AskRow.work_item_id).where(
         AskRow.user_id == owner_user_id, AskRow.kind == "next_agent", col(AskRow.work_item_id).is_not(None),
-        _start_unused(),
+        _start_unused(), _starts_a_stage(),
         col(AskRow.launch_session_id).is_(None)
         | col(AskRow.launch_session_id).not_in(select(FactoryLaunchCancellation.session_id)),
     )).all() if item_id is not None}
@@ -662,6 +668,8 @@ class Suggestion(NamedTuple):
 
     pick: HarnessPick
     by: FlowAgent
+    model_alias: str | None = None
+    unavailable_suggested_model: bool = False
 
 
 def _proposal(
@@ -678,23 +686,26 @@ def _proposal(
     if note:
         start_line += "\n" + note
     heads = _start_line_heads(item=item, next_agent=next_agent, update_page_id=update_page_id)
-    recommended = {} if suggestion is None else {
-        "recommended_harness": pick.harness, "recommended_model": pick.model, "recommended_effort": pick.effort,
-        "recommended_ultracode": pick.ultracode, "suggested_by": suggestion.by,
+    unavailable = suggestion is not None and suggestion.unavailable_suggested_model
+    recommended = {} if suggestion is None or unavailable else {
+        "recommended_harness": pick.harness, "recommended_model": pick.model,
+        "recommended_effort": pick.effort, "recommended_ultracode": pick.ultracode,
+        "suggested_by": suggestion.by,
     }
     # Validated with extra keys forbidden, so a key ``Proposal`` lacks fails here rather than being dropped. Built
     # with ``dict(...)`` keywords, so a key the pick or the suggestion repeats raises rather than overwriting.
     return Proposal.model_validate(dict(
         flow_agent=next_agent, work_item_id=item.id, work_kind=kind, start_line=start_line,
         repositories=item.repositories, branch=item.branch, working_folder="", start_line_heads=heads,
-        **pick.model_dump(exclude={"mode"}), **recommended,
+        model_alias=suggestion.model_alias if suggestion else opening.model_alias,
+        unavailable_suggested_model=unavailable, **pick.model_dump(exclude={"mode"}), **recommended,
     ), extra="forbid")
 
 
 def kept_suggestion(*, session: Session, suggested: SuggestedPicks | None) -> SuggestedPicks | None:
     """``suggested`` while the person's "Suggest each agent's picks" is on, and None while it is off, so a
     suggestion that arrives then is dropped."""
-    if suggested is None or not work_settings_in_transaction(session=session).suggest_picks:
+    if suggested is None or not keeps_suggestions_in_transaction(session=session):
         return None
     return suggested
 
@@ -707,8 +718,10 @@ def _suggestion(
     is ``launch``. Refuses, with a hint for that agent, picks no start on the landing harness takes.
     ``signed_off`` marks the suggestion of a sign-off the person just signed: the agent's call checked it against
     the kind's picks of that moment, so one that no longer fits them is dropped, and the person's Sign off stands."""
-    suggested = kept_suggestion(session=session, suggested=suggested)
-    if suggested is None:
+    enabled = kept_suggestion(session=session, suggested=suggested) is not None
+    # A click can still carry the original preview after suggestions were turned off. Check that the
+    # preview can run, but do not put a disabled suggestion on the new card.
+    if suggested is None or (not enabled and not signed_off):
         return None
     try:
         pick = suggested_pick(
@@ -717,15 +730,30 @@ def _suggestion(
                 session=session, harness=launch.harness, launch_mode=launch.data.get("launch_mode"),
             ),
         )
+        model_alias = opening.model_alias if suggested.model is None and pick.harness == opening.prefill.harness else None
+        if pick.harness == "claude_code":
+            assert pick.launch_mode is not None
+            menu = model_menu_in_transaction(session=session, owner=launch.user_id)
+            if suggested.model is not None:
+                model = resolve_suggested_claude_model(menu=menu, launch_mode=pick.launch_mode, model=suggested.model)
+                version = claude_model_version(model=model)
+                model_alias = version.family if version else None
+                pick = pick.model_copy(update={"model": model})
+            pick = claude_handoff_pick(session=session, menu=menu, pick=pick, suggested=suggested)
+        if not enabled:
+            return None
         if pick.harness == "codex_engine" and not EngineStartEfforts(session).offers(pick.model, pick.effort):
             raise SuggestionRefused(
                 "Codex · MindsHub offers no such effort for that model. Suggest a lower effort, or leave it out."
             )
     except SuggestionRefused as refused:
         if signed_off:
+            if isinstance(refused, ClaudeSuggestionUnavailable):
+                return Suggestion(pick=opening.prefill, by=flow_agent, model_alias=opening.model_alias,
+                                  unavailable_suggested_model=True)
             return None
         raise HandoffError("invalid_argument", hint=str(refused)) from None
-    return Suggestion(pick=pick, by=flow_agent)
+    return Suggestion(pick=pick, by=flow_agent, model_alias=model_alias)
 
 
 def _sign_off_suggestion(
@@ -737,28 +765,71 @@ def _sign_off_suggestion(
     if kept is not None:
         assert item.flow_step is not None
         _suggestion(session=session, launch=launch, flow_agent=item.flow_step,
-                    opening=_handoff_opening(session=session, item=item), suggested=kept)
+                    opening=_handoff_opening(session=session, item=item, launch=launch), suggested=kept)
     return kept
 
 
-def _handoff_opening(*, session: Session, item: WorkItem) -> StartPrefill:
-    """The picks a hand-off's next agent opens on, from the work item's kind as it stands now."""
-    # A gate opened by the agent has no window to supply the user's defaults.
-    # Keep the original default available below any current kind or project setting.
-    first = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id)
+def _previous_launch_pick(*, session: Session, item: WorkItem, launch: FactoryEventRow | None) -> HarnessPick | None:
+    """The current agent's newest usable launch picks. A relaunch writes these at the top level and keeps
+    the original start in launch.launched. Early agents can have neither a start record nor any picks."""
+    if launch is None or (launch.user_id, launch.project_id, launch.work_item_id) != (
+        item.owner_user_id, item.project_id, item.id,
+    ):
+        return None
+    if not any(launch.data.get(key) for key in ("launch", "launch_mode", "model", "effort")):
+        return None
+    try:
+        pick = HarnessPick.model_validate({**launch.data, "harness": launch.harness, "mode": item.mode})
+    except ValidationError:
+        return None
+    # A catalog that went offline since an engine launch cannot change which harness the user chose.
+    # Keep the level the engine ran on. Auto still needs a current offer for it before starting.
+    check = pick
+    if pick.harness == "codex_engine" and pick.effort in CODEX_START_EFFORTS:
+        check = pick.model_copy(update={"effort": None})
+    return pick if startable_pick(session=session, pick=check) else None
+
+
+def _handoff_opening(*, session: Session, item: WorkItem, launch: FactoryEventRow | None) -> StartPrefill:
+    """A forward hand-off keeps the previous agent's harness and sign-in. The effective kind row supplies
+    the other picks only on that harness. A run again or a launch with no usable picks keeps the usual order."""
+    previous = _previous_launch_pick(session=session, item=item, launch=launch)
+    # A gate opened by the agent has no window to supply the user's defaults. Keep the original default
+    # available for a run again or a hand-off without a usable launch.
+    first = first_start_row(session=session, owner=item.owner_user_id, work_item_id=item.id) if previous is None else None
     default = None
     fallback_harness = None
     if first and first.start_opening:
         original = StartPrefill.model_validate(first.start_opening)
         if original.prefill_source == "user_default":
-            default = original.prefill
+            default = original.prefill.model_copy(update={"model": original.model_alias or original.prefill.model})
         elif original.prefill_source in ("project_default", "recommended", "harness_default"):
             # None of these is a pick the user saved, so the hand-off keeps only the harness and reads its
             # defaults as they stand now.
             fallback_harness = original.prefill.harness
-    return resolve_start_prefill(session=session, owner=item.owner_user_id, project_id=item.project_id,
-                                 work_kind=item.work_kind, mode=item.mode, user_default=default,
-                                 fallback_harness=fallback_harness, record_handoff_scope=True)
+    # Resolve the project override before comparing harnesses. A matching personal row cannot displace it.
+    opening = resolve_start_prefill(
+        session=session, owner=item.owner_user_id, project_id=item.project_id, work_kind=item.work_kind, mode=item.mode,
+        user_default=default, fallback_harness=fallback_harness, record_handoff_scope=True,
+        claude_launch_mode=previous.launch_mode if previous is not None else None,
+    )
+    # A family can now resolve to a release with fewer levels than the original pick.
+    if opening.prefill.harness == "claude_code" and (opening.model_alias or opening.prefill.model in CLAUDE_MODEL_ALIASES):
+        menu = model_menu_in_transaction(session=session, owner=item.owner_user_id)
+        shown = claude_handoff_pick(session=session, menu=menu, pick=opening.prefill)
+        opening = opening.model_copy(update={"prefill": shown})
+    if previous is None:
+        return opening
+    kind = opening.prefill
+    if not isinstance(kind, ResolvedKindPick):
+        return StartPrefill(prefill=previous, prefill_source="previous_launch")
+    if kind.harness == previous.harness:
+        if kind.launch_mode == previous.launch_mode:
+            return opening
+        shown = kind.model_copy(update={"launch_mode": previous.launch_mode, "kind_pick": kind})
+        return opening.model_copy(update={"prefill": shown})
+    shown = kind.model_copy(update={**previous.model_dump(), "kind_pick": kind})
+    return StartPrefill(prefill=shown, prefill_source="previous_launch")
 
 
 def _sent_back_opening(*, session: Session, item: WorkItem, redo_of: str) -> StartPrefill | None:
@@ -807,7 +878,12 @@ def reopen_handoffs_for_kind(*, session: Session, item: WorkItem) -> None:
             next_agent, note = following_agent(work_kind=item.work_kind, flow_agent=subject), None
         if next_agent is None:
             continue
-        opening = _handoff_opening(session=session, item=item)
+        launch = None
+        if next_agent != subject and row.session_id is not None:
+            state = last_launch_state_in_transaction(session=session, session_id=row.session_id)
+            if state is not None:
+                launch = state[0]
+        opening = _handoff_opening(session=session, item=item, launch=launch)
         row.start_opening = opening.for_handoff_storage()
         reopen_launch_ask(session=session, row=row, reason="work_kind_changed", proposal=_proposal(
             item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=row.update_page_id,
@@ -869,7 +945,7 @@ def _open(
         opening = _sent_back_opening(session=session, item=item, redo_of=redo_of)
         sent_back_mark = "waits" if opening is None else "starts"
     if next_agent:
-        opening = opening or _handoff_opening(session=session, item=item)
+        opening = opening or _handoff_opening(session=session, item=item, launch=launch if redo_of is None else None)
         proposal = _proposal(
             item=item, next_agent=next_agent, note=note, opening=opening, update_page_id=update_page_id,
             suggestion=_suggestion(session=session, launch=launch, flow_agent=item.flow_step, opening=opening,
@@ -953,12 +1029,16 @@ def _offers_linear_ticket(*, session: Session, item: WorkItem, harness: Harness 
             and takes_linear_ticket(session=session, item=item))
 
 
-def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | None:
+def send_back_agent(*, work_kind: WorkKind | None, flow_agent: FlowAgent) -> FlowAgent | None:
     """The agent a sign-off's Send back runs again: Plan its own draft, and a writer the kind's first writer
     (``first_writer``). None where a sign-off takes no Send back."""
     if flow_agent == "start_work":
         return "start_work"
-    return first_writer(item.work_kind) if flow_agent in WRITERS else None
+    return first_writer(work_kind) if flow_agent in WRITERS else None
+
+
+def send_back_target(*, item: WorkItem, flow_agent: FlowAgent) -> FlowAgent | None:
+    return send_back_agent(work_kind=item.work_kind, flow_agent=flow_agent)
 
 
 def sign_off_then(
@@ -988,11 +1068,14 @@ def sign_off_then(
     if not _offers_draft_pr(item=item, flow_agent=flow_agent, harness=launch.harness):
         next_agent = following_agent(work_kind=item.work_kind, flow_agent=flow_agent)
         if next_agent is not None:
-            opening = _handoff_opening(session=session, item=item)
+            opening = _handoff_opening(session=session, item=item, launch=launch)
             suggestion = _suggestion(session=session, launch=launch, flow_agent=flow_agent, opening=opening,
                                      suggested=suggested, signed_off=True)
             pick = suggestion.pick if suggestion else opening.prefill
-            next_pick = NextStagePick.model_validate(pick.model_dump(include=set(NextStagePick.model_fields)))
+            next_pick = NextStagePick(
+                **pick.model_dump(include=set(NextStagePick.model_fields)),
+                model_alias=suggestion.model_alias if suggestion else opening.model_alias,
+            )
             return SignOffThen(
                 next_agent=next_agent, send_back_to=send_back_to, next_pick=next_pick,
                 next_start_line_heads=_start_line_heads(item=item, next_agent=next_agent, update_page_id=None),
@@ -1272,15 +1355,17 @@ def finish_final_handoff(*, session: Session, item: WorkItem, row: AskRow) -> Wo
     No agent follows, so nothing is left to answer: the note closes as ``withdrawn`` with ``FINAL_HANDOFF_WITHDRAWAL``
     and stays in History, so the work item leaves Needs you. Every reader of a final hand-off reads it whatever its
     state (``hand_off_due_after_sign_off``, ``carried_start_draft``, and the window's ``externalWriteDue``). The step
-    moves to the agent's last step (``LAST_STEPS``) when the agent has no Sign-off step or its newest sign-off was
-    answered Sign off, so a Review that skipped its Ask for reviews report no longer reads Sign-off."""
+    moves to the last of the session's own steps when the agent has no Sign-off step or its newest sign-off was
+    answered Sign off, so a PR review that skipped its Post report no longer reads Sign-off."""
     finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
     handoff = Handoff.model_validate(row.handoff)
     assert row.session_id is not None
     record_document_handoff(session=session, item=item, stage=handoff.flow_agent, session_id=row.session_id,
                             summary=row.summary)
-    last = LAST_STEPS.get(handoff.flow_agent)
-    if last is None or item.agent_step == last or item.flow_step != handoff.flow_agent:
+    if handoff.flow_agent not in FLOW_ENDING_AGENTS or item.flow_step != handoff.flow_agent:
+        return item
+    last = skill_stops.stage_steps(db=session, item=item, session_id=row.session_id)[-1].id
+    if item.agent_step == last:
         return item
     if handoff.flow_agent in _SIGN_OFF_AGENTS:
         assert row.session_id is not None
@@ -1357,10 +1442,43 @@ def _take_kind_pick(*, session: Session, item: WorkItem, args: StepDoneInput) ->
     return set_agent_kind_pick(session=session, item=item, work_kind=args.work_kind)
 
 
+class _PickedKindStop(HandoffError):
+    """The refusal of the sign-off that picked a kind whose Plan has a stop. The pick and the kind's steps stay saved,
+    so the agent can report the stop next."""
+
+
+def _require_picked_kinds_stops(*, session: Session, item: WorkItem, session_id: str) -> None:
+    """Hold the sign-off that just picked ``item``'s kind for the stops that this kind's Plan has. A Plan that starts
+    with no kind pins none of them, since the kind isn't known until this pick. Settings says that such a stop needs
+    the person's approval, also in Auto, so the running Plan takes the kind's steps and owes the first one."""
+    from cowork.coding.skill_layers import SkillUnavailable
+    from cowork.factory.launches import TeamSourcesUnreadable, kind_stage_steps
+
+    assert item.work_kind is not None and item.flow_step is not None
+    try:
+        steps = kind_stage_steps(session=session, project_id=item.project_id, work_kind=item.work_kind,
+                                 flow_agent=item.flow_step)
+    except (SkillUnavailable, TeamSourcesUnreadable, StepsError):
+        raise HandoffError("invalid_argument", hint=(
+            f"Cowork can't read the steps of the kind {item.work_kind}, so it can't tell what the person must approve. "
+            "Tell the person to check that kind in Settings, Factory, Kinds of work, then sign off again."
+        )) from None
+    missed = skill_stops.owed(db=session, item=item, session_id=session_id, steps=steps, before="sign_off")
+    if missed is None:
+        return
+    skill_stops.pin(db=session, session_id=session_id, steps=steps)
+    raise _PickedKindStop("gate_open", hint=(
+        f"The kind {item.work_kind} adds the stop {missed.id} ({json.dumps(missed.label, ensure_ascii=False)}) to your "
+        f"stage. Report {missed.id} with a summary and wait for the person, then sign off again."
+    ))
+
+
 def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput) -> WorkItem:
     """Add the repositories Start work's plan names, sent with its sign-off, to the work item's, after its own, and
     return the work item as the rest of the call reads it. Names the work item already has change nothing. The list
-    is fixed once the work item's branch exists, as for the person's own change (``work_items.RepositoriesFixed``)."""
+    is fixed once the work item's branch exists, as for the person's own change (``work_items.RepositoriesFixed``).
+    A repository no work item can take, such as one with no default branch, is refused with the reason, and so is any
+    name in a Project that is gone."""
     if args.repositories is None:
         return item
     if args.agent_step != "sign_off" or args.summary is None or item.flow_step != "start_work":
@@ -1372,6 +1490,10 @@ def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput)
         named = resources_by_name(session=session, project_id=item.project_id, names=args.repositories)
     except UnknownRepositoryName as unknown:
         raise HandoffError("invalid_argument", hint=str(unknown)) from None
+    except WorkItemProjectNotFound:
+        raise HandoffError("invalid_argument", hint=(
+            "The work item's project is gone, so it has no repository to name. Sign off without repositories."
+        )) from None
     held = {repository.resource_id for repository in item.repositories}
     added = [resource for resource in named if resource.id not in held]
     if not added:
@@ -1390,6 +1512,39 @@ def _take_repositories(*, session: Session, item: WorkItem, args: StepDoneInput)
             "The work item's repositories are fixed now. Sign off without repositories, and ask for another"
             " repository with repository_add when an agent needs it."
         )) from None
+    except WorkItemRepositoryError as error:
+        raise _unusable_repository(str(error)) from None
+
+
+def _unusable_repository(*problems: str) -> HandoffError:
+    """The refusal of a sign-off that waits for the person to fix a repository no work item can take."""
+    return HandoffError("invalid_argument", hint=(
+        f"{'. '.join(problems)}. Tell the person to fix it in Project settings, then sign off again."
+    ))
+
+
+def _require_repository(*, session: Session, item: WorkItem) -> None:
+    """Refuse a sign-off, which is Start work's, while the work item has no repository, the next agent makes its
+    branch and the Project has several repositories, so that agent's Start doesn't stop for one
+    (``work_item_repositories.repositories_to_pick_from``). The hint lists the ones a sign-off can name, as owner/name
+    since two can share a name, or, when no work item can take any of them, what the person must fix. In a Project
+    that is gone there is nothing to name, so the sign-off goes through."""
+    if item.repositories:
+        return
+    following = following_agent(work_kind=item.work_kind, flow_agent=item.flow_step)
+    if following is None or not makes_branch(flow_agent=following, work_kind=item.work_kind):
+        return
+    try:
+        choices = repository_choices(session=session, project_id=item.project_id)
+    except WorkItemProjectNotFound:
+        return
+    if choices.usable:
+        raise HandoffError("invalid_argument", hint=(
+            f"This work item has no repository yet, and {FLOW_AGENT_LABELS[following]} needs one for its branch. Send"
+            f" repositories with your sign-off, one or more of: {', '.join(entry.repo for entry in choices.usable)}."
+        ))
+    if choices.problems:
+        raise _unusable_repository(*choices.problems)
 
 
 def _refuse_owed_stop(
@@ -1419,7 +1574,7 @@ def _submit(
     steps = skill_stops.stage_steps(db=session, item=item, session_id=session_id)
     reported = next((step for step in steps if step.id == args.agent_step), None)
     if args.agent_step is not None and reported is None:
-        hint = _step_hint(item=item, step=args.agent_step)
+        hint = _step_hint(steps=steps, step=args.agent_step)
         if item.flow_step in CUSTOMIZABLE_STAGES:
             available = "Available steps: " + ", ".join(step.id for step in steps) + "."
             hint = f"{hint} {available}" if hint else available
@@ -1439,7 +1594,10 @@ def _submit(
             "your sign-off or your hand-off: they suggest the next agent's picks."
         ))
     _check_open_high_findings(item=item, args=args)
+    had_kind = item.work_kind is not None
     item = _take_kind_pick(session=session, item=item, args=args)
+    if not had_kind and item.work_kind is not None:
+        _require_picked_kinds_stops(session=session, item=item, session_id=session_id)
     item = _take_repositories(session=session, item=item, args=args)
     if args.next and args.agent_step is None and args.next == following_agent(work_kind=item.work_kind, flow_agent=item.flow_step):
         _require_start_draft(session=session, item=item, subject_session_id=session_id)
@@ -1456,6 +1614,7 @@ def _submit(
             ).limit(1)).first()
             if previous:
                 return {"gate_ask_id": previous.ask_id}, None
+        _require_repository(session=session, item=item)
         if (existing and existing.handoff["kind"] == "next" and not existing.handoff.get("redo_of")
                 and (existing.state == "open" or (item.flow_step == "start_work" and existing.launch_session_id is None
                                                    and not approved_start_draft(session=session, item=item, subject_session_id=session_id)))):
@@ -1665,6 +1824,9 @@ def draft_refusal_hint(*, draft: str) -> str:
 def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> dict:
     if scope.work_item_id is None:
         raise HandoffError("wrong_agent")
+    picked_kind_stop: _PickedKindStop | None = None
+    result: dict = {}
+    notification: Literal["event", "refresh"] | None = None
     with write_transaction(db_uri=scope.db_uri) as db:
         try:
             item = get_work_item_in_transaction(session=db, owner_user_id=scope.user_id, work_item_id=scope.work_item_id)
@@ -1689,8 +1851,11 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
                               steps=skill_stops.stage_steps(db=db, item=item, session_id=session_id))
             saved = _record_findings(session=db, session_id=session_id, findings=args.findings, new_handoff=False)
             return {"findings": saved}
-        result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],
-                                       scope=scope, args=args)
+        try:
+            result, notification = _submit(session=db, item=item, session_id=session_id, launch_name=launch.data["name"],
+                                           scope=scope, args=args)
+        except _PickedKindStop as stop:
+            picked_kind_stop = stop  # Raised after the commit, which saves the pick and the steps.
         if args.agent_step is None and reviewer:
             if notification and args.findings is None:
                 raise HandoffError("invalid_argument", hint="Include findings with raised, confirmed and refuted counts, even when zero.")
@@ -1701,6 +1866,9 @@ def step_done(*, session_id: str, scope: SessionScope, args: StepDoneInput) -> d
             ask = db.get(AskRow, result["gate_ask_id"])
             if ask.summary != args.summary:
                 raise HandoffError("draft_not_shown_in_full", hint=draft_refusal_hint(draft=args.summary))
+    if picked_kind_stop is not None:
+        notifier_for(db_uri=scope.db_uri).publish()
+        raise picked_kind_stop
     # A late agent summary enriches the window's existing opening without a second ask.opened event.
     if notification == "refresh":
         notifier_for(db_uri=scope.db_uri).publish_state_change()
@@ -1829,7 +1997,7 @@ def _hands_off_in_chat(*, item: WorkItem, harness: Harness) -> bool:
     (``launch_frame.signs_off_in_chat``): an Anton agent that ends its work item's flow."""
     from cowork.factory.launch_frame import signs_off_in_chat
 
-    return (harness == "anton" and item.flow_step in LAST_STEPS
+    return (harness == "anton" and item.flow_step in FLOW_ENDING_AGENTS
             and signs_off_in_chat(item=item, flow_agent=item.flow_step, harness=harness))
 
 
@@ -1851,8 +2019,9 @@ def close_chat_handoff(*, session: Session, item: WorkItem, subject_session_id: 
     record_document_handoff(session=session, item=item, stage=item.flow_step, session_id=subject_session_id,
                             summary=row.summary)
     finish_in_transaction(session=session, row=row, state="withdrawn", reason=FINAL_HANDOFF_WITHDRAWAL, source="sidecar")
-    if item.agent_step != LAST_STEPS[item.flow_step]:
-        report_agent_step(session=session, item=item, agent_step=LAST_STEPS[item.flow_step])
+    last = skill_stops.stage_steps(db=session, item=item, session_id=subject_session_id)[-1].id
+    if item.agent_step != last:
+        report_agent_step(session=session, item=item, agent_step=last)
 
 
 def end_leaves_answer(*, session: Session, item: WorkItem, session_id: str, flow_agent: FlowAgent, harness: Harness) -> bool:

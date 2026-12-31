@@ -72,7 +72,8 @@ from cowork.factory.work_item_contracts import (
     WorkItemCreate, WorkItemMode, WorkItemPatch, WorkKind,
 )
 from cowork.factory.work_item_repositories import (
-    CLONE_REPOSITORY, check_coordinator_repositories, resolve_work_item_repositories, uncloned_repositories,
+    CLONE_REPOSITORY, NoRepositorySelected, check_coordinator_repositories, resolve_work_item_repositories,
+    uncloned_repositories,
 )
 from cowork.factory.work_items import (
     NoRepositoryLeft,
@@ -85,6 +86,7 @@ from cowork.factory.work_items import (
     patch_work_item_in_transaction,
     start_todo_in_transaction,
 )
+from cowork.factory.work_settings import new_work_item_mode_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
 #: The agents a window's Start launches from a sidecar proposal: the first
@@ -142,17 +144,18 @@ class FactoryStartRequest(BaseModel):
     note_base_version: Annotated[int, Field(strict=True, ge=1)] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
-    #: The mode the Start box's Mode pill picked, which the project keeps for its next work items
-    #: (``project_modes.remember_mode``). None starts the work item in the mode ``kind_of_work.starting_mode``
-    #: reads: the project's last pick, else its kind's row's, else the person's mode for new work items. Only the
-    #: window sends it: the route takes the window proof, so an agent's call can't turn Auto on. A to-do that waits
-    #: on its card starts in its own mode instead (``_unpicked_mode``).
+    #: The mode the Start box's Mode pill picked. The project keeps it for its next work items and coordinator only
+    #: while the person's mode for new work items is Manual (``project_modes.remember_mode``). None starts the work
+    #: item in the mode ``kind_of_work.starting_mode`` reads, in this order: Auto when the person's mode for new work
+    #: items is Auto, the project's last pick, its kind's row's mode, then Manual. Only the window sends it: the route
+    #: takes the window proof, so an agent's call can't turn Auto on. A to-do that waits on its card starts in its own
+    #: mode instead (``_unpicked_mode``).
     mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The mode the Mode pill showed, sent when the person picked none. When the work item would start in another
-    #: mode (``_unpicked_mode``), as after a pick in another Start box of the project, the Start
-    #: answers 409 ``START_MODE_CHANGED`` with that mode and writes nothing, so the box shows it before a Start.
-    #: A request that sends ``mode`` starts in ``mode`` and ignores this, and the project keeps only ``mode``.
-    #: Left out when None, so a retry from an older window still hashes to its stored digest.
+    #: mode (``_unpicked_mode``), as after a pick in another Start box of the project or a change of the person's mode
+    #: for new work items, the Start answers 409 ``START_MODE_CHANGED`` with that mode and writes nothing, so the box
+    #: shows it before a Start. A request that sends ``mode`` starts in ``mode`` and ignores this, and the project
+    #: never keeps this one. Left out when None, so a retry from an older window still hashes to its stored digest.
     shown_mode: WorkItemMode | None = Field(default=None, exclude_if=lambda value: value is None)
     #: True creates the work item with its first agent's card open and no go, for every kind of work and whether or
     #: not the project has a coordinator: no agent starts until the user's Start on that card. False records the
@@ -323,6 +326,8 @@ class AgentProposal(BaseModel):
 
     @model_validator(mode="after")
     def _check_proposal(self) -> Self:
+        if self.flow_agent == "sub_session":
+            raise ValueError("Only the person starts a sub-session, from an agent's own page")
         if self.flow_agent == "coordinator":
             if self.work_item_id is not None or self.replaces is None:
                 raise ValueError("A coordinator replacement names its predecessor and takes no work item")
@@ -463,7 +468,8 @@ def _open_proposal(*, session: Session, ask_id: str, owner: str, project_id: str
     """Open a sidecar next-agent ask that no session holds, so it never blocks one."""
     ask = Ask(
         ask_id=ask_id, work_item_id=proposal.work_item_id, kind="next_agent",
-        summary=FLOW_AGENT_LABELS[proposal.flow_agent], proposal=proposal, answerable_in=["inbox"],
+        summary=proposal.sub_session.link.title if proposal.sub_session is not None else FLOW_AGENT_LABELS[proposal.flow_agent],
+        proposal=proposal, answerable_in=["inbox"],
     )
     record_opening_in_transaction(db=session, ask=ask, user_id=owner, project_id=project_id, source="sidecar")
     row = session.get(AskRow, ask_id)
@@ -486,6 +492,7 @@ def _open_start(
     proposal = first_proposal(
         item=item, pick=proposal_pick, images=note_image_files(session=session, page_id=item.notes_page_id),
         update_page_id=request.update_page_id, own_picks=own_picks, own_effort=own_effort,
+        model_alias=opening.model_alias if opening and not (own_picks and own_picks.model) else None,
     )
     row = _open_proposal(
         session=session, ask_id=ask_id, owner=item.owner_user_id, project_id=item.project_id, proposal=proposal,
@@ -572,22 +579,9 @@ def _record_click(
         session=session, owner=row.user_id, project_id=row.project_id,
     ) is not None:
         raise AskError(status_code=409, body={"reason": COORDINATOR_RUNNING})
-    # Check the current library inside the same transaction as the click, including the first
-    # work item's creation. The launch checks it again before pinning to cover intervening edits.
-    from cowork.coding.skill_layers import SkillUnavailable
-    from cowork.factory.launches import GoRefused, TeamSourcesUnreadable, checked_skill_graph, dependency_layers
-
-    try:
-        checked_skill_graph(
-            work_kind=proposal.work_kind, flow_agent=proposal.flow_agent, harness=pick.harness,
-            layers=dependency_layers(session=session, project_id=row.project_id),
-        )
-    except GoRefused as error:
-        raise AskError(status_code=error.status_code, body={"reason": error.detail}) from error
-    except SkillUnavailable as error:
-        raise AskError(status_code=409, body={"reason": "skill_unavailable", "skill": error.name}) from error
-    except TeamSourcesUnreadable as error:
-        raise AskError(status_code=409, body={"reason": "team_sources_unreadable"}) from error
+    # The first work item's creation is in this transaction too.
+    check_click_skills(session=session, project_id=row.project_id, work_kind=proposal.work_kind,
+                       flow_agent=proposal.flow_agent, harness=pick.harness)
     start_line = proposal.start_line
     item = _proposal_item(session=session, row=row)
     if item is not None:
@@ -620,6 +614,27 @@ def _record_click(
     except GoPickInvalid:
         # A stored start line Start can't record, such as a blank one.
         raise AskError(status_code=422, body={"detail": "invalid_start_proposal"}) from None
+
+
+def check_click_skills(
+    *, session: Session, project_id: str, work_kind: WorkKind | None, flow_agent: FlowAgent, harness: StartHarness,
+) -> None:
+    """Check the current library inside the same transaction as the click. The launch checks it again before pinning,
+    to cover intervening edits. Raises ``AskError`` with the skill's refusal."""
+    from cowork.coding.skill_layers import SkillUnavailable
+    from cowork.factory.launches import GoRefused, TeamSourcesUnreadable, checked_skill_graph, dependency_layers
+
+    try:
+        checked_skill_graph(
+            work_kind=work_kind, flow_agent=flow_agent, harness=harness,
+            layers=dependency_layers(session=session, project_id=project_id),
+        )
+    except GoRefused as error:
+        raise AskError(status_code=error.status_code, body={"reason": error.detail}) from error
+    except SkillUnavailable as error:
+        raise AskError(status_code=409, body={"reason": "skill_unavailable", "skill": error.name}) from error
+    except TeamSourcesUnreadable as error:
+        raise AskError(status_code=409, body={"reason": "team_sources_unreadable"}) from error
 
 
 def _check_clones(*, session: Session, item: WorkItem) -> None:
@@ -676,8 +691,10 @@ def _start_todo(
     changed it, or record their word on the text the box showed when it holds an outside edit
     (``save_note_text_in_transaction``).
 
-    Raises ``AskError``: 404 ``work_item_not_found``, 409 ``not_a_draft_todo``, and 409 with a code from
-    ``work_item_contracts.TODO_NOTE_REFUSALS`` when the note can't be saved. Each rolls the whole Start back."""
+    Raises ``AskError``: 404 ``work_item_not_found``, 409 ``not_a_draft_todo``, 422 ``no_repository_selected`` when
+    the person must select a repository first, and 409 with a code from ``work_item_contracts.TODO_NOTE_REFUSALS`` when
+    the note can't be saved. Raises ``WorkItemRepositoryError`` when they must fix one first. Each rolls the whole Start
+    back."""
     assert request.work_item_id is not None
     try:
         item = start_todo_in_transaction(
@@ -688,6 +705,11 @@ def _start_todo(
         raise AskError(status_code=404, body={"detail": "work_item_not_found"}) from None
     except NotADraftTodo:
         raise AskError(status_code=409, body={"reason": "not_a_draft_todo"}) from None
+    except NoRepositorySelected:
+        raise AskError(status_code=422, body={
+            "detail": "This to-do has no repository, and its project has several. Select one, then start it.",
+            "reason": "no_repository_selected",
+        }) from None
     assert item.notes_page_id is not None
     try:
         save_note_text_in_transaction(
@@ -781,8 +803,10 @@ def start_work_item(*, db_uri: str, owner: str, request: FactoryStartRequest) ->
                 item = patch_work_item_in_transaction(
                     session=session, owner_user_id=owner, work_item_id=item.id, patch=WorkItemPatch(mode=request.mode),
                 )
-                # The project's next work item starts in this pick.
-                remember_mode(session=session, project_id=request.project_id, mode=request.mode)
+                # The project's next work item starts in this pick, unless the person's mode for new work items is
+                # Auto: a pick is then for its own work item, so the project keeps the one it had.
+                if new_work_item_mode_in_transaction(session=session) != "auto":
+                    remember_mode(session=session, project_id=request.project_id, mode=request.mode)
             row, proposal = _open_start(session=session, item=item, ask_id=ask_id, request=request, digest=digest)
             if not request.coordinator_prepares:
                 _record_click(

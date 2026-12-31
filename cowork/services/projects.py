@@ -789,6 +789,17 @@ class ProjectService:
             return
         if safe.resolve() != Path(project.path).resolve():
             return
+        if self.session.scope.org_mode:
+            # A file upload may have inventoried a new personal project
+            # just before a failed return removed it. Never recreate a
+            # retired path from that snapshot. Hold the row through mkdir.
+            current = self.session.select(Project).where(
+                Project.id == project.id,
+                Project.name == project.name,
+                Project.path == project.path,
+            ).with_for_update()
+            if self.session.exec(current).first() is None:
+                return
         self._mkdir_in_root(safe, exist_ok=True)
         logger.info("provisioned missing project directory: %s", safe)
 

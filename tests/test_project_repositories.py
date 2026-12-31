@@ -232,10 +232,35 @@ def test_imported_branch_remote_survives_older_settings_saves_and_clears_on_manu
     changed = apply_patch(kept, ProjectResourcePatch(default_branch="develop"))
     assert changed.default_branch_remote is None
 
-    service.stage_resources(project, [kept.model_copy(update={"default_branch": "develop"})])
+    service.stage_resources(project, [kept.model_copy(update={"default_branch": "develop", "default_branch_remote": None})])
     service.session.flush()
     [changed] = service.list_resources(project)
     assert changed.default_branch_remote is None
+
+
+@pytest.mark.parametrize("branch", ["develop", "release"])
+def test_a_picked_branch_keeps_the_remote_the_pick_names(db, branch):
+    project = _project_row(db)
+    service = _service(db)
+    typed = RepositoryResource(**_remote(), default_branch="release")
+    service.add_resource(project, typed)
+    service.stage_resources(
+        project, [typed.model_copy(update={"default_branch": branch, "default_branch_remote": "origin"})],
+    )
+    service.session.flush()
+    [picked] = service.list_resources(project)
+    assert (picked.default_branch, picked.default_branch_remote) == (branch, "origin")
+
+
+def test_a_row_moved_to_another_checkout_drops_the_remote_it_carried(db):
+    project = _project_row(db)
+    service = _service(db)
+    imported = RepositoryResource(**_remote(), default_branch="release", default_branch_remote="origin")
+    service.add_resource(project, imported)
+    service.stage_resources(project, [imported.model_copy(update={"local_path": "/work/other", "computer_id": "local"})])
+    service.session.flush()
+    [moved] = service.list_resources(project)
+    assert moved.default_branch_remote is None
 
 
 def test_the_code_project_preserves_the_full_display_name(db):

@@ -58,11 +58,14 @@ from cowork.coding.guidance_items import discover_guidance_items
 from cowork.coding.skill_layers import (
     ADAPTED_FORM,
     ADAPTED_FROM,
-    REPLACED_TEAM,
+    CASCADED_KEYS,
     SOURCE_PREFIX,
+    TEAM_THIN_HEADER,
+    THIN_HEADER,
     FolderFile,
     SkillFolderTooLarge,
     _clone_head,
+    changes_settings_only,
     skill_folder_files,
 )
 from cowork.coding.workspace import WorkspaceError
@@ -83,6 +86,7 @@ from cowork.common.paths import (
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
 from cowork.factory.contract import PLUGIN_SKILL_FILES_MAX
 from cowork.factory.lineage import CheckoutUnreadable
+from cowork.factory.stage_steps import KIND_STEP_KEYS, STEPS_KEY
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
 from cowork.factory.watched_files import named_folder, valid_parts
 from cowork.models.skill import (
@@ -125,19 +129,6 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 #: SKILL.md: on or off, the projects it's linked into, and the write stamps. A
 #: built-in that differs from the package only in these is still the built-in.
 _SETTINGS_KEYS = frozenset({META_ENABLED, META_PROJECTS, META_UPDATED_AT, META_CREATED_AT, META_CREATED_BY})
-
-#: The first line of a thin version's body. It names the shipped text as
-#: ``replaced/built-in.md``, which Factory's skill-layer loader is to put beside
-#: the person's version when it loads that version in place of the built-in.
-#: The loader is a separate change that is not in this code, so nothing here
-#: loads the person's version. mindsdb/cowork mirrors the line as
-#: ADAPT_THIN_HEADER in src/renderer/cowork/lib/skillAdaptContract.ts, and its
-#: test src/shared/factory-contract.test.ts checks that the two match.
-THIN_HEADER = "Follow `replaced/built-in.md`, with these changes:"
-#: The first line of a thin version of a team's skill. It names the team's SKILL.md as ``replaced/team.md``
-#: (skill_layers.REPLACED_TEAM), which Factory's bundle puts beside the person's version when that version wins over
-#: the team's skill in a Project that switches the team's skill on (SkillRuntimeResolver._bundle_winner).
-TEAM_THIN_HEADER = f"Follow `{REPLACED_TEAM}`, with these changes:"
 
 ADAPT_UNAVAILABLE = "Adapting a built-in skill isn't available here."
 NOT_ADAPTED = "This skill doesn't replace a built-in."
@@ -531,22 +522,23 @@ def _adapted(
     return skill, adaptation
 
 
-def thin_body_refusal(body: str, *, team: bool = False) -> str | None:
+def thin_body_refusal(body: str, *, team: bool = False, changes_keys: bool = False) -> str | None:
     """Why a thin version's ``body`` is refused, or None when it is fine. Its first line,
     after a byte order mark and leading whitespace, must be THIN_HEADER, or TEAM_THIN_HEADER
     for a version of a team's skill (``team``), trailing whitespace and a carriage return
     aside (THIN_HEADER_MISSING), and a line that isn't blank must follow it
-    (THIN_CHANGES_MISSING)."""
+    (THIN_CHANGES_MISSING), unless the version changes one of Factory's keys
+    (``changes_keys``, skill_layers.changes_settings_only)."""
     header = TEAM_THIN_HEADER if team else THIN_HEADER
     first, _, changes = body.lstrip("\ufeff").lstrip().partition("\n")
     if first.rstrip() != header:
         return TEAM_THIN_HEADER_MISSING if team else THIN_HEADER_MISSING
-    if not changes.strip():
+    if not changes.strip() and not changes_keys:
         return TEAM_THIN_CHANGES_MISSING if team else THIN_CHANGES_MISSING
     return None
 
 
-def _left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
+def left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
     """Whether the store's folder for ``slug`` holds only what SkillService._write leaves
     when a create stops before its rename: no SKILL.md, and at most that write's temp file.
     A link, and a folder holding anything else, are someone's and read as False."""
@@ -561,17 +553,34 @@ def _left_by_a_crashed_create(folders: SkillStoreFolders, slug: str) -> bool:
         raise
 
 
+def changes_factory_keys(*, folders: SkillStoreFolders, slug: str, metadata: Mapping[str, str]) -> bool:
+    """Whether a version of the built-in ``slug`` gives one of its CASCADED_KEYS another value than the shipped skill.
+    Adapt copies the shipped keys into a version with text of its own, and a copied key changes nothing. Raises
+    FactorySkillUnavailable."""
+    shipped = _package(folders=folders, slug=slug).skill.metadata
+    return any(key in metadata and metadata[key] != shipped.get(key) for key in CASCADED_KEYS)
+
+
+def _changes_keys(factory_fields: FactorySkillFields | None) -> bool:
+    return factory_fields is not None and any(
+        getattr(factory_fields, field) is not None for field in FACTORY_METADATA_FIELDS
+    )
+
+
 def _adapted_metadata(
-    *, skill: Skill, settings: Mapping[str, str], source: str, form: AdaptedForm,
+    *, skill: Skill, settings: Mapping[str, str], source: str, form: AdaptedForm, body: str,
     factory_fields: FactorySkillFields | None,
 ) -> dict[str, str]:
     """The metadata of a new version of ``skill``: the skill's own, the person's ``settings``, the two adaptation keys
     and the declarations the person sent. A thin version follows the text it adapts, so it holds stage steps only when
-    the person sent them. Otherwise it inherits them, and a stop that text gains later reaches it. A full copy keeps
-    the steps it copied."""
+    the person sent them. Otherwise it inherits them, and a stop that text gains later reaches it. One that changes
+    only Factory's keys holds just the keys the person sent. A full copy keeps the steps it copied."""
     metadata = {**skill.metadata, **settings, ADAPTED_FROM: source, ADAPTED_FORM: form.value}
     if form == AdaptedForm.THIN:
-        metadata.pop(FACTORY_METADATA_FIELDS["factory_steps"], None)
+        settings_only = changes_settings_only(metadata=metadata, body=body)
+        inherits = CASCADED_KEYS if settings_only else (STEPS_KEY, *KIND_STEP_KEYS.values())
+        for key in inherits:
+            metadata.pop(key, None)
     if factory_fields is not None:
         factory_fields.apply_to(metadata)
     return metadata
@@ -581,7 +590,7 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
           factory_fields: FactorySkillFields | None = None) -> Skill:
     """Write the person's version of the Factory built-in ``slug``: the package's
     frontmatter with ``body`` and the new version's metadata (_adapted_metadata), into the
-    store's folder for the name, creating it when absent. A folder a crashed create left (_left_by_a_crashed_create)
+    store's folder for the name, creating it when absent. A folder a crashed create left (left_by_a_crashed_create)
     goes first, as the store discards one (SkillService.discard_incomplete_skill), so it
     adapts as if absent. The person's own on or off and project links carry over. Refused
     when that folder already holds a skill that isn't the built-in as shipped
@@ -590,11 +599,11 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
     _require_factory_name(slug)
     service._refuse_if_reserved(slug)
     if form == AdaptedForm.THIN:
-        refusal = thin_body_refusal(body)
+        refusal = thin_body_refusal(body, changes_keys=_changes_keys(factory_fields))
         if refusal is not None:
             raise ThinHeaderMissing(refusal)
     exists = os.path.lexists(service._skill_entry(slug))
-    if exists and _left_by_a_crashed_create(folders, slug):
+    if exists and left_by_a_crashed_create(folders, slug):
         service.discard_incomplete_skill(slug)
         exists = False
     settings: dict[str, str] = {}
@@ -613,7 +622,8 @@ def adapt(*, service: SkillService, folders: SkillStoreFolders, slug: str, form:
     skill.name = slug
     skill.instructions = body
     skill.metadata = _adapted_metadata(
-        skill=skill, settings=settings, source=package.source, form=form, factory_fields=factory_fields,
+        skill=skill, settings=settings, source=package.source, form=form, body=body,
+        factory_fields=factory_fields,
     )
     service._stamp_creator(skill.metadata)
     try:
@@ -808,11 +818,11 @@ def adapt_team_skill(
     if form == AdaptedForm.THIN:
         if not factory_name or team.package.skill.metadata.get(FACTORY_BUILTIN_ORIGIN) != slug:
             raise AdaptFormUnavailable(ADAPT_FORM_UNAVAILABLE)
-        refusal = thin_body_refusal(body, team=True)
+        refusal = thin_body_refusal(body, team=True, changes_keys=_changes_keys(factory_fields))
         if refusal is not None:
             raise ThinHeaderMissing(refusal)
     exists = os.path.lexists(service._skill_entry(slug))
-    if exists and _left_by_a_crashed_create(folders, slug):
+    if exists and left_by_a_crashed_create(folders, slug):
         service.discard_incomplete_skill(slug)
         exists = False
     settings: dict[str, str] = {}
@@ -833,7 +843,8 @@ def adapt_team_skill(
     skill.name = slug
     skill.instructions = body
     skill.metadata = _adapted_metadata(
-        skill=skill, settings=settings, source=team.package.source, form=form, factory_fields=factory_fields,
+        skill=skill, settings=settings, source=team.package.source, form=form, body=body,
+        factory_fields=factory_fields,
     )
     service._stamp_creator(skill.metadata)
     try:

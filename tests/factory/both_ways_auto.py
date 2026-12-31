@@ -795,11 +795,8 @@ def _recommended(cell: AutoCell) -> dict:
 
 
 def _done(planted: Planted, args: StepDoneInput) -> str | None:
-    """The agent's ``step_done``, as its MCP call makes it; the ask it opened or filled."""
-    try:
-        receipt = step_done(session_id=planted.session_id, scope=planted.scope, args=args)
-    except Exception:  # noqa: BLE001 - a refusal opens no ask, which the outcome records
-        return None
+    """Return the ask the agent opened or filled. Let setup failures reach the test with their cause."""
+    receipt = step_done(session_id=planted.session_id, scope=planted.scope, args=args)
     return receipt.get("gate_ask_id") if isinstance(receipt, dict) else None
 
 

@@ -69,7 +69,7 @@ async def test_start_and_go_reject_the_same_graph_and_leave_the_approval_unused(
      ["draft", "ticket_draft", "sign_off", "create_ticket"]),
     ("draft: Draft it with me (stop), risks: Risks",
      {"code": "skill_stop_reserved", "name": "start-work", "parent": "draft"},
-     ["draft", "ticket_draft", "risks", "sign_off", "create_ticket"]),
+     ["draft", "risks", "ticket_draft", "sign_off", "create_ticket"]),
 ])
 async def test_a_stop_the_launch_would_drop_holds_the_go_until_a_person_confirms(
     store, monkeypatch, declaration, warning, steps,
@@ -266,7 +266,7 @@ async def test_feature_build_reads_the_kind_mapping_and_resume_keeps_its_six_ori
         assert set(files) == expected
         assert "cowork-factory:git-hygiene, cowork-factory:test-first" in files["build-lite"]
         assert files["build-lite"].endswith("Original build-lite.\n")
-        assert "design (skill stop)" in answer["memory_md"]
+        assert 'design ("Design", skill stop)' in answer["memory_md"]
         from cowork.factory.stage_steps import steps_for_session
         from cowork.factory.write_path import read_transaction
 

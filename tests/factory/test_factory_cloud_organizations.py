@@ -84,8 +84,10 @@ class Cloud:
             session.commit()
             return str(project.id)
 
-    def ask(self, method: str, path: str, *, organization: UUID, person: UUID, bearer: str = "", **body) -> httpx.Response:
-        headers = {"X-User-Id": str(person), "X-Organization-Id": str(organization)}
+    def ask(
+        self, method: str, path: str, *, organization: UUID, person: UUID, bearer: str = "", roles: str = "", **body,
+    ) -> httpx.Response:
+        headers = {"X-User-Id": str(person), "X-Organization-Id": str(organization), "X-User-Roles": roles}
         if bearer:
             headers["Authorization"] = f"Bearer {bearer}"
         return self.client.request(method, path, headers=headers, **({"json": body} if body else {}))
@@ -203,10 +205,11 @@ def test_a_project_admits_the_people_cowork_lets_run_tasks_in_it(factory_cloud):
 
     editor = factory_cloud.capture(organization=ACME, person=BEN, project=shared, title="Ben's")
     assert editor.status_code == 201
-    # A to-do is its maker's, whoever owns the project.
+    # A to-do is its maker's to change, whoever owns the project, and the owner's own list doesn't hold it.
     assert factory_cloud.titles(organization=ACME, person=ANA) == []
     path = f"/api/v1/factory/work-items/{editor.json()['id']}"
-    assert factory_cloud.ask("DELETE", path, organization=ACME, person=ANA).status_code == 404
+    refused = factory_cloud.ask("DELETE", path, organization=ACME, person=ANA)
+    assert (refused.status_code, refused.json()) == (403, {"detail": "not_author"})
     assert factory_cloud.titles(organization=ACME, person=BEN) == ["Ben's"]
 
 
@@ -429,7 +432,7 @@ def test_deleting_a_project_clears_its_factory_settings_and_no_other_organizatio
     # One table project_id has a foreign key in, and three the delete clears by hand.
     for organization, project in projects.items():
         factory_cloud.everything(f"""
-            INSERT INTO factory_project_modes (org_id, project_id, mode) VALUES ('{organization}', '{project}', 'auto');
+            INSERT INTO factory_project_modes (org_id, person_id, project_id, mode) VALUES ('{organization}', '{ANA}', '{project}', 'auto');
             INSERT INTO factory_memory_folders (org_id, owner_user_id, project_key, path)
                 VALUES ('{organization}', '{ANA}', '{project}', 'm');
             INSERT INTO library_unlisted_files (org_id, project_id, path_key, path, unlisted_at)

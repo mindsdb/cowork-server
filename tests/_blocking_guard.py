@@ -60,7 +60,9 @@ tenancy, so an org-tenancy test stats a file an org pod's chain leaves out
 
 Nothing is recorded for work a test arranged: a call whose innermost
 coroutine is a test's, such as a stub that runs a unit inline, a function a
-test handed to a thread, or a call a test's coroutine handed over.
+test handed to a thread, or a call a test's coroutine handed over. Nor is it
+for a call the garbage collector makes: a file an earlier test left open is
+closed in whatever runs when a collection starts.
 
 Each site is checked against ``ALLOWLIST``. An entry names a function's sites
 of one kind by their leaves, with its reason; ``(ANY_LEAF,)`` lists every
@@ -74,6 +76,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import gc
 import inspect
 import io
 import os
@@ -198,7 +201,6 @@ ALLOWLIST: tuple[Allowed, ...] = (
     Allowed('cowork/api/v1/endpoints/coding.py', 'inference_proxy', LOOP_POOL_CHECKOUT, (ANY_LEAF,), 'desktop only (LoopbackDesktopOnly on the router)'),
     Allowed('cowork/api/v1/endpoints/publish.py', 'list_publishable_endpoint', LOOP_POOL_CHECKOUT, (ANY_LEAF,), 'desktop only (DesktopOnly on the publish router)'),
     Allowed('cowork/api/v1/endpoints/publish.py', 'list_versions_endpoint', LOOP_POOL_CHECKOUT, (ANY_LEAF,), 'desktop only (DesktopOnly on the publish router)'),
-    Allowed('cowork/api/v1/endpoints/settings.py', 'write_raw_settings', LOOP_POOL_CHECKOUT, (ANY_LEAF,), 'desktop only (LoopbackDesktopOnly)'),
     Allowed('cowork/services/providers.py', 'warm_enabled_model_map', LOOP_POOL_CHECKOUT, (ANY_LEAF,), 'desktop only: the boot warm and POST /api/v1/settings/raw, which org tenancy skips and refuses'),
     Allowed('cowork/services/artifacts.py', 'mount_preview', LOOP_FILE_STORE, (ANY_LEAF,), 'desktop only (DesktopOnly on POST /api/v1/artifacts/preview-mount)'),
     Allowed('cowork/services/publish.py', 'publish_artifact', THREAD_FILE_STORE, (ANY_LEAF,), "the three publish uploads (live sync, publish after an access change, autopublish) run it on the loop's default executor threads through asyncio.to_thread: mostly network time, and a burst of turn-end uploads must not take the file store slots (EFS_SLOTS)"),
@@ -433,7 +435,14 @@ def _thread_site(frame: FrameType | None, *, roots: tuple[str, ...], kind: str) 
     return None
 
 
+def _note_collection(phase: str, _info: dict) -> None:
+    """A collection runs its finalizers on the thread that started it, between these two calls."""
+    _state.collecting = phase == "start"
+
+
 def _record(frame: FrameType, *, file_store: bool) -> None:
+    if getattr(_state, "collecting", False):
+        return
     if file_store and not _in_org_tenancy():
         return
     for watch in tuple(_watches):
@@ -589,6 +598,7 @@ def install() -> None:
         wrapper=_handing_to_the_executor(asyncio.BaseEventLoop.run_in_executor),
     )
     event.listen(Pool, "checkout", _on_checkout)
+    gc.callbacks.append(_note_collection)
 
 
 @contextmanager

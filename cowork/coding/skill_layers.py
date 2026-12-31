@@ -42,7 +42,7 @@ from cowork.common.paths import (
 )
 from cowork.factory.lineage import CheckoutUnreadable, checkout_head
 from cowork.factory.watched_files import is_link
-from cowork.factory.stage_steps import StageStep
+from cowork.factory.stage_steps import KIND_STEP_KEYS, STEPS_KEY, StageStep
 from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_PLUGIN_SKILL_PREFIX, FACTORY_SKILL_SLUGS
 from cowork.managed import ManagedSkills, readonly_skill_dirs
 from cowork.models.skill import Skill
@@ -72,11 +72,18 @@ REPLACED_BUILT_IN = f"{REPLACED_FOLDER}/built-in.md"
 #: such as ``references/lint.md``, sits under ``REPLACED_TEAM_FOLDER`` rather than beside it or the winner's own files,
 #: so a thin override of a team skill says "Follow `replaced/team.md`; the files it names are under `replaced/team/`".
 REPLACED_TEAM = f"{REPLACED_FOLDER}/team.md"
+#: The first line of a thin version's body (``AdaptedForm.THIN``). It names the shipped text as ``REPLACED_BUILT_IN``,
+#: which the bundle puts beside the person's version. mindsdb/cowork mirrors both lines in
+#: src/renderer/cowork/lib/skillAdaptContract.ts, and its test src/shared/factory-contract.test.ts checks that they match.
+THIN_HEADER = f"Follow `{REPLACED_BUILT_IN}`, with these changes:"
+#: The first line of a thin version of a team's skill, which names the team's ``SKILL.md`` as ``REPLACED_TEAM``.
+TEAM_THIN_HEADER = f"Follow `{REPLACED_TEAM}`, with these changes:"
 #: The other files of the team's skill a winner above the team layer replaced, in the winner's bundled folder, so a
 #: path the team's ``SKILL.md`` names, such as ``references/lint.md``, is at ``replaced/team/references/lint.md``.
 REPLACED_TEAM_FOLDER = f"{REPLACED_FOLDER}/team"
 #: The metadata keys a winner that leaves one out takes from the next layer below that has it.
-CASCADED_KEYS = ("cowork.agents", "cowork.requires", "cowork.steps")
+AGENTS_KEY = "cowork.agents"
+CASCADED_KEYS = (AGENTS_KEY, "cowork.requires", STEPS_KEY, *KIND_STEP_KEYS.values())
 #: Flat metadata keys an adapted skill's ``SKILL.md`` carries (``cowork.services.skill_adaptation``).
 ADAPTED_FROM = "cowork.adapted_from"
 ADAPTED_FORM = "cowork.adapted_form"
@@ -160,6 +167,9 @@ class LayerCandidate:
     #: The team source a team skill comes from; None in every other layer.
     team_source: TeamLayerSource | None = None
     shared_with_user: bool = False
+    #: The user's own version that changes only Factory's keys (``changes_settings_only``): its text and files are the
+    #: next layer's.
+    settings_only: bool = False
 
     def __post_init__(self) -> None:
         if (self.layer == "team") != (self.team_source is not None):
@@ -367,6 +377,7 @@ def _own_candidate(*, name: str, layers: SkillLayers, disabled: set[str], packag
         layer="yours", folder=folder, metadata=skill.metadata, description=skill.description,
         version=skill.updated_at.isoformat() if skill.updated_at else None, document=document.content,
         shared_with_user=shared,
+        settings_only=packaged and changes_settings_only(metadata=skill.metadata, body=skill.instructions),
     )
 
 
@@ -449,6 +460,12 @@ def _team_candidate(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
     return None
 
 
+def managed_winner(*, name: str, layers: SkillLayers) -> LayerCandidate | None:
+    """The operator's managed skill of ``name``, which wins over every other layer, or None. Raises
+    ``SkillUnavailable`` for one that can't be read."""
+    return _managed_candidate(name=name, layers=layers, disabled=set())
+
+
 def layer_candidates(
     *, name: str, layers: SkillLayers, built_in: LayerCandidate | None, disabled: set[str] | None = None,
 ) -> list[LayerCandidate]:
@@ -462,6 +479,45 @@ def layer_candidates(
         "built_in": built_in,
     }
     return [candidate for layer in SKILL_LAYERS if (candidate := found[layer]) is not None]
+
+
+def changes_settings_only(*, metadata: Mapping[str, str], body: str) -> bool:
+    """Whether a thin version (``AdaptedForm.THIN``) holds nothing but its first line, so all it changes is its
+    ``CASCADED_KEYS``. Any other text is the person's, a single line included, and reaches the agent."""
+    return metadata.get(ADAPTED_FORM) == AdaptedForm.THIN and body.lstrip("\ufeff").strip() in (
+        "", THIN_HEADER, TEAM_THIN_HEADER)
+
+
+def agent_pairs(value: str) -> dict[str, str]:
+    """Each role ``cowork.agents`` names, with its skill. A declaration can repeat a role: the first skill counts."""
+    pairs: dict[str, str] = {}
+    for pair in value.split(","):
+        role, separator, name = pair.partition(":")
+        if separator and name.strip():
+            pairs.setdefault(role.strip(), name.strip())
+    return pairs
+
+
+def agents_text(pairs: Mapping[str, str]) -> str:
+    return ", ".join(f"{role}: {name}" for role, name in pairs.items())
+
+
+def _inherited_agents(*, own: str, below: Sequence[Mapping[str, str]]) -> str | None:
+    """The winner's ``cowork.agents`` with each role it leaves out from the next layer below that names one, so a
+    version that changes one stage's skill pins no other. None when it leaves out nothing, and when it is empty, which
+    clears it."""
+    pairs = agent_pairs(own)
+    if not pairs:
+        return None
+    merged = dict(pairs)
+    for metadata in below:
+        if AGENTS_KEY not in metadata:
+            continue
+        lower = agent_pairs(metadata[AGENTS_KEY])
+        if not lower:
+            break
+        merged = lower | merged
+    return agents_text(merged) if merged.keys() != pairs.keys() else None
 
 
 def _skill_names(value: str) -> list[str]:
@@ -485,11 +541,15 @@ def _thin_requires(*, winner: Mapping[str, str], below: Sequence[Mapping[str, st
 def inherited_metadata(*, winner: Mapping[str, str], below: Sequence[Mapping[str, str]]) -> dict[str, str]:
     """Each of ``CASCADED_KEYS`` the winner leaves out, with its value in the next layer below that has it. A key
     present with an empty value counts as present, so it clears the key for every layer under it. A thin version's
-    own requirements also gain what the text it follows requires (``_thin_requires``)."""
+    own requirements also gain what the text it follows requires (``_thin_requires``), and the agents a winner names gain
+    each role it leaves out (``_inherited_agents``)."""
     inherited: dict[str, str] = {}
     requires = _thin_requires(winner=winner, below=below)
     if requires is not None:
         inherited["cowork.requires"] = requires
+    agents = _inherited_agents(own=winner.get(AGENTS_KEY, ""), below=below)
+    if agents is not None:
+        inherited[AGENTS_KEY] = agents
     for key in CASCADED_KEYS:
         if key in winner:
             continue
@@ -504,6 +564,12 @@ def inherited_layers(*, winner: LayerCandidate, below: Sequence[LayerCandidate])
     return [layer for layer in below if winner.layer != "managed" or layer.layer == "built_in"]
 
 
+def text_layer(*, winner: LayerCandidate, below: Sequence[LayerCandidate]) -> LayerCandidate:
+    """The layer whose text and files an agent gets for ``winner``: the next one for a version that changes only
+    Factory's keys, and ``winner`` itself otherwise."""
+    return below[0] if winner.settings_only else winner
+
+
 def bundled_skill_markdown(*, name: str, winner: LayerCandidate, below: Sequence[LayerCandidate]) -> str:
     """The bundle's ``SKILL.md`` for ``winner``, the skill of ``name`` that won over ``below``: the text its layer's
     reader read, adapted (``adapt_skill_markdown``). Its frontmatter ``name`` is ``name``, which Claude Code and
@@ -511,9 +577,11 @@ def bundled_skill_markdown(*, name: str, winner: LayerCandidate, below: Sequence
     inherits from: every layer below, except that the operator's managed skill takes them from the built-in alone,
     so no person's layer changes the operator's policy. Raises ``UnicodeError`` and ``SkillFrontmatterError``."""
     sources = inherited_layers(winner=winner, below=below)
+    inherit = inherited_metadata(winner=winner.metadata, below=[layer.metadata for layer in sources])
+    if winner.settings_only:
+        inherit = {key: winner.metadata[key] for key in CASCADED_KEYS if key in winner.metadata} | inherit
     return adapt_skill_markdown(
-        text=winner.document.decode("utf-8"), name=name,
-        inherit=inherited_metadata(winner=winner.metadata, below=[layer.metadata for layer in sources]),
+        text=text_layer(winner=winner, below=below).document.decode("utf-8"), name=name, inherit=inherit,
         description=next((layer.description for layer in sources if layer.description.strip()), None),
     )
 

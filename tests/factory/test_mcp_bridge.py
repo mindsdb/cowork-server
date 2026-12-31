@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 
 from cowork.factory import contract, credentials, hook_listener, mcp_bridge
 from cowork.factory.work_item_branch import FETCH_TIMEOUT_SECONDS
+from tests.support.waits import HANG_SECONDS
 
 pytestmark = pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="desktop Unix socket")
 
@@ -165,7 +166,10 @@ async def test_one_bridge_forwards_bytes_recovers_and_preserves_notifications(tm
 
 async def test_dispatched_tool_can_outlive_the_connection_budget(tmp_path, monkeypatch):
     folder = session_folder(home=tmp_path)
-    monkeypatch.setattr(mcp_bridge, "CONNECT_SECONDS", 0.05)
+    # Both calls must connect within the budget, which a loaded runner can't do in 50 ms; the
+    # tool then answers well after the budget has run out.
+    budget = 1.0
+    monkeypatch.setattr(mcp_bridge, "CONNECT_SECONDS", budget)
     app = FastAPI()
     tool_waiting = asyncio.Event()
     ping_seen = asyncio.Event()
@@ -175,10 +179,10 @@ async def test_dispatched_tool_can_outlive_the_connection_budget(tmp_path, monke
         message = await request.json()
         if message["method"] == "tools/call":
             tool_waiting.set()
-            await asyncio.wait_for(ping_seen.wait(), timeout=3)
-            await asyncio.sleep(0.15)
+            await asyncio.wait_for(ping_seen.wait(), timeout=HANG_SECONDS)
+            await asyncio.sleep(budget * 1.5)
         else:
-            await asyncio.wait_for(tool_waiting.wait(), timeout=3)
+            await asyncio.wait_for(tool_waiting.wait(), timeout=HANG_SECONDS)
             ping_seen.set()
         return {"jsonrpc": "2.0", "id": message["id"], "result": {}}
 

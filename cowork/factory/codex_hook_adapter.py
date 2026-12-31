@@ -359,7 +359,8 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
                 opened_by = "wrap_up"
             event = events.TurnStarted(**envelope, source_event_id=key, data=events.TurnStartedData(
                 turn_index=turn_index, opened_by=opened_by, prompt=payload.prompt,
-                spans=start_line_spans(payload.prompt) if opened_by == "start_line" and payload.prompt else [],
+                spans=(start_line_spans(db=db, session_id=state.session_id, prompt=payload.prompt)
+                       if opened_by == "start_line" and payload.prompt else []),
             ))
         case inputs.Stop() | inputs.Interrupt():
             stop = isinstance(payload, inputs.Stop)

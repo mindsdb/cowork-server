@@ -243,13 +243,24 @@ def test_explicit_identity_requires_anton_memory_support(monkeypatch, tmp_path, 
         cowork_server.create_app()
 
 
-async def test_unset_builds_a_real_harness_config_with_an_older_anton(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        "anton.core.session.ChatSessionConfig", _older_config("deployment_identity", "learned_memory_scope")
-    )
-    async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=LOCAL_SCOPE) as turn:
-        assert not hasattr(turn.config, "deployment_identity")
-        assert not hasattr(turn.config, "learned_memory_scope")
+@pytest.mark.parametrize("kind_set", [False, True], ids=["no-identity", "identity"])
+async def test_shared_memory_reaches_anton_with_or_without_an_identity(
+    monkeypatch, tmp_path, personal_deployment, kind_set
+):
+    """The server passes the shared scope to Anton for branded and unbranded turns."""
+    resources = ALL_PERSONAL_RESOURCES - {PersonalResource.MEMORY}
+    monkeypatch.setenv("COWORK_PERSONAL_RESOURCES", ",".join(sorted(resources)))
+    if kind_set:
+        _enable(monkeypatch, _pack(tmp_path))
+    else:
+        get_app_settings.cache_clear()
+    cowork_server.create_app()
+    scope = TenantScope(personal=True, org_id=PARTITION, user_id=SUB, personal_resources=resources)
+
+    async with built_turn(monkeypatch=monkeypatch, tmp_path=tmp_path, scope=scope) as turn:
+        assert turn.config.learned_memory_scope == "shared"
+        assert turn.config.deployment_identity is identity_for_turn()
+        assert (turn.config.deployment_identity is not None) is kind_set
 
 
 @pytest.mark.parametrize("name", ["Cowork", PRODUCT])

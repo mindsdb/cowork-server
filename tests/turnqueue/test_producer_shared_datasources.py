@@ -36,6 +36,7 @@ async def _run(monkeypatch, *, listing, register):
     monkeypatch.setattr(prod, "list_verified_datasource_connections", listing)
     monkeypatch.setattr(prod, "register_datasource_grants", register)
     events = await _drain(prod.stream_remote_replies(
+        memory_writable=True,
         conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
         correlation_id="r", llm=prod.TurnLlm(block=_BLOCK, turn_key_id="mdb_prefix", ttl_seconds=1200),
     ))

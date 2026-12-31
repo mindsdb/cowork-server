@@ -178,7 +178,7 @@ async def test_a_sign_off_the_window_opened_takes_its_then_from_the_report_that_
         assert filled.ask_id == opened.ask_id
         then = filled.handoff.then
         assert sign_off_buttons(then) == SignOffThen(next_agent="build", send_back_to="start_work")
-        assert then.next_pick.model == SONNET
+        assert (then.next_pick.launch_mode, then.next_pick.model) == ("own_login", "sonnet")
         signed = await _answer(client, filled, "sign_off")
         assert signed.status_code == 200, signed.text
     assert _open_agents(db_uri, item_id) == ["build"]
@@ -291,7 +291,8 @@ async def test_a_suggestion_turned_off_after_the_sign_off_opened_signs_off_at_on
         item_id, first = await _start_item(client, {**body, "request_id": str(uuid4())}, "general")
         sign_off = _sign_off_ask(factory_home, item_id, first, **SUGGESTION)
         suggested = sign_off.handoff.then.next_pick
-        assert (sign_off.handoff.then.next_agent, suggested.model, suggested.effort) == ("answer", SONNET, "max")
+        assert suggested.launch_mode == "own_login"
+        assert (sign_off.handoff.then.next_agent, suggested.model, suggested.effort) == ("answer", "sonnet", "max")
         await put_work_settings(client, suggest_picks=False)
         signed = await _answer(client, _row(db_uri, sign_off.ask_id), "sign_off")
         assert signed.status_code == 200, signed.text

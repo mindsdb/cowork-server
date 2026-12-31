@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import cache, partial
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -26,6 +27,7 @@ from cowork.common.settings.app_settings import MINDS_FREE_MODEL, TurnQueueSetti
 from cowork.common.settings.user_settings import (
     Provider,
     UserSettings,
+    WebSearchProvider,
     get_user_settings,
     inference_api_key_str,
     provider_api_key,
@@ -41,13 +43,14 @@ from cowork.db.units import (
     note_turn_end_slugs,
     run_db,
     run_efs,
+    run_efs_copy,
     run_efs_unit,
     run_on_unit_threads,
     run_to_completion,
     run_turn_end_record,
 )
 from cowork.harnesses.base import available_harness_ids, get_harness, prompt_text
-from cowork.handlers import direct_answer, jev_route
+from cowork.handlers import direct_answer, fast_search, jev_route
 from cowork.services.providers import build_llm_client, minds_chat_base_url
 from cowork.handlers.first_take import FirstTake, clears_take as first_take_clears
 from cowork.handlers.response_routing import (
@@ -58,9 +61,13 @@ from cowork.handlers.response_routing import (
     DIRECT_HARNESS,
     _settings_binding,
     RouteDecision,
+    CONTEXT_FILES,
     RouterBinding,
+    context_note,
     decide_route,
+    fit_jev_history,
     ineligible_reason,
+    names_memory_request,
 )
 from cowork.harnesses.anton_harness.agent_files import AgentFiles
 from cowork.harnesses.anton_harness.figure_sources import has_figures
@@ -140,6 +147,7 @@ from cowork.handlers.turn_errors import (
     INTERRUPTED_TURN_MESSAGE,
     MODEL_NOT_IN_TIER_CODE,
     MODEL_UNAVAILABLE_CODES,
+    PROJECT_FILES_REFUSED_MESSAGE,
     PROVIDER_OVERLOADED_CODE,
     RATE_LIMITED_CODE,
     REMOTE_CANCEL_LITERAL,
@@ -184,10 +192,18 @@ from cowork.services.comparisons import (
     COMPARISON_HARNESS,
     ComparisonService,
     blocked_connections,
+    listed_connections,
 )
 from cowork.services.connectors.vault_secrets import register_vault_secrets
 from cowork.services.conversations import ConversationService, read_earlier_answers
-from cowork.services.files import FileService, attachment_purpose, project_holds_files
+from cowork.services.files import (
+    FileService,
+    attachment_purpose,
+    project_file_names,
+    ProjectContext,
+    read_project_context,
+    project_instructions_line,
+)
 from cowork.services.live_apps import use_live_app_launcher
 from cowork.services import product_permissions
 from cowork.services.product_permissions import (
@@ -196,7 +212,7 @@ from cowork.services.product_permissions import (
 from cowork.services import mindshub_zdr
 from cowork.services import model_list_refresh
 from cowork.services.mindshub_teams import ZdrState
-from cowork.services.memory import TurnMemoryWrite, apply_turn_memory, build_turn_memory, turn_memory_write
+from cowork.services.memory import TurnMemoryWrite, apply_turn_forget, apply_turn_memory, build_turn_memory, turn_memory_write
 from cowork.services.memory_compaction import start_compaction
 from cowork.services.org_branding import fetch_turn_brand
 from cowork.services.projects import ProjectNotFoundError, ProjectService, is_comparison_sandbox
@@ -213,8 +229,6 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-# Every block the server puts ahead of what the person typed: the doc ones
-# and a scheduled run's clock.
 # The label right before each image a turn carries (ENG-5498): the app puts
 # `[image 1]`, `[image 2]` in the text where the person pasted them, numbered
 # by the images' order in `attachment_ids`; this line tells the model which
@@ -233,7 +247,136 @@ def attached_image_label(n: int, filename: str, file_id: str) -> dict:
     }
 
 
-_TURN_CONTEXT_PREFIXES = (*CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>", f"<{ATTACHED_IMAGE_TAG}>")
+# Every block the server puts ahead of what the person typed: the doc ones,
+# a scheduled run's clock, an image's label and the web search the turn
+# already made (ENG-6076).
+_TURN_CONTEXT_PREFIXES = (
+    *CONTEXT_PREFIXES, f"<{RUN_CLOCK_TAG}>", f"<{ATTACHED_IMAGE_TAG}>", f"<{fast_search.RESULTS_TAG} ",
+)
+
+
+def _with_web_results(blocks: list[dict], web: fast_search.WebHandoff | None) -> list[dict]:
+    """The agent's input with the turn's screened search results
+    (``web.agent_search``) ahead of what the person typed, as a turn context
+    block: never saved with the question."""
+    found = web.agent_search if web is not None else None
+    return blocks if found is None else [fast_search.agent_block(found), *blocks]
+
+
+def _own_search_target(settings) -> fast_search.SearchTarget | None:
+    """The organization's own search provider (``web_search_provider`` exa
+    or brave, with its key) as the server's search target; None otherwise.
+    Brave has no endpoint of its own to choose."""
+    provider = settings.resolved_web_search_provider
+    key = settings.web_search_api_key
+    if provider not in (WebSearchProvider.EXA, WebSearchProvider.BRAVE) or key is None:
+        return None
+    base_url = (settings.web_search_base_url or "").strip() if provider is WebSearchProvider.EXA else ""
+    return fast_search.SearchTarget(base_url=base_url, api_key=key.get_secret_value(), kind=provider.value)
+
+
+# Strong references: asyncio keeps only a weak one to a task nothing else holds.
+_resend_tasks: set[asyncio.Task] = set()
+
+#: The frames that end a turn's stream: nothing may follow them.
+_TERMINAL_FRAMES = ("event: response.completed\n", "event: response.failed\n", "event: response.cancelled\n")
+
+
+class _FrameGate:
+    """A streamed turn's buffer, as its producer and the late frames beside it
+    (the sources' icons, `_resend_with_icons`) write to it: it notes when the
+    turn's terminal frame goes out, and a late frame never follows it. Its
+    appends take one lock, so a late frame's check and write can't straddle
+    the terminal frame. Everything else is the buffer's own."""
+
+    def __init__(self, buffer) -> None:
+        self._buffer = buffer
+        self._lock = asyncio.Lock()
+        self.ended = False
+
+    def __getattr__(self, name):
+        return getattr(self._buffer, name)
+
+    async def append(self, kind, record):
+        async with self._lock:
+            sse = record.get("sse") if isinstance(record, dict) else None
+            if isinstance(sse, str) and sse.startswith(_TERMINAL_FRAMES):
+                self.ended = True
+            return await self._buffer.append(kind, record)
+
+    async def append_late(self, kind, record) -> bool:
+        """Append ``record`` unless the turn's stream has ended; whether it did."""
+        async with self._lock:
+            if self.ended or self._buffer.is_closed:
+                return False
+            await self._buffer.append(kind, record)
+            return True
+
+
+async def _resend_with_icons(pending: fast_search.PendingSearch, web: fast_search.WebHandoff, buffer) -> None:
+    """Once the results' icon fetch has finished, within its budget, send each
+    ``response.web_sources`` already sent again with the icons that arrived
+    after it, when any did (`WebHandoff.add_icons`); the app replaces the
+    earlier one, and the turn saves the last. Never delays the first event,
+    never raises."""
+    try:
+        icons = await pending.icons_done(timeout=fast_search.ICONS_SECONDS + 0.2)
+        if getattr(buffer, "ended", False) or buffer.is_closed:
+            return
+        for event in web.add_icons(icons):
+            frame = {"sse": sse_frame(fast_search.SOURCES_EVENT, event)}
+            # Never after the turn's terminal frame (`_FrameGate`).
+            if not (await buffer.append_late("sse", frame) if isinstance(buffer, _FrameGate) else False):
+                return
+    except Exception:
+        logger.info("[responses] could not send the sources' icons", exc_info=True)
+
+
+def _strips_citations(web: fast_search.WebHandoff | None, *, grounded: bool) -> bool:
+    """Whether a direct answer's [n] markers for the turn's card numbers are
+    taken out. A grounded answer (given the numbered sources) keeps them only
+    for a client that shows the cards, which link them. An answer that fell
+    back to the model's own web search (the screening wasn't done) was given
+    no numbers: a client that shows the cards has them taken out, so none of
+    the model's own brackets reads as a link to a card it never saw; any
+    other client gets the text as the model wrote it."""
+    if web is None:
+        return False
+    return not web.citations if grounded else web.citations
+
+
+def _web_lead_events(web: fast_search.WebHandoff | None) -> list[dict]:
+    """An agent turn's saved events start with its search's
+    ``response.web_sources``, when the client shows sources, so a reload
+    shows them as the stream did."""
+    event = web.event(route="agent") if web is not None else None
+    return [event] if event is not None else []
+
+
+def _web_rows(found: fast_search.WebSearch | None, text: str, other_rows) -> list[dict]:
+    """The screened search's tool rows for a turn that saves an answer (text
+    or tool rows of its own), so a later turn sees what was found. None for a
+    turn that saves nothing else: the rows alone would save an empty answer.
+    Only screened results (`WebHandoff.screened`): later agent turns replay them."""
+    return fast_search.tool_rows(found) if found is not None and (text or other_rows) else []
+
+
+#: How long a turn waits for its search's screening (`WebHandoff.screened`)
+#: before the agent gets the results or the turn saves them. It started when
+#: the results landed, beside the route decision, so it is usually done.
+_SCREEN_WAIT_SECONDS = 0.8
+#: How long a grounded direct answer whose opening is ready waits for the
+#: screening before it is shown; past it the answer starts again on the
+#: model's own web search, as before the early search. The screening started
+#: when the results landed, so by then it has usually finished.
+_GROUNDED_SCREEN_WAIT_SECONDS = 0.5
+
+
+async def _for_agent(web: fast_search.WebHandoff | None) -> fast_search.WebHandoff | None:
+    """``web`` with the screened sources the agent may read (``agent_search``)."""
+    if web is None:
+        return None
+    return replace(web, agent_search=await web.screened(wait=_SCREEN_WAIT_SECONDS))
 
 
 def _typed_text(blocks: list[dict]) -> str:
@@ -330,13 +473,30 @@ class _RemoteTurnFailed(Exception):
 ASK_USER_EVENT = "response.ask_user"
 ASK_USER_ANSWERED_EVENT = "response.ask_user_answered"
 
-#: Trace metadata for a turn Jev routed direct that went to the agent after
-#: all: the user's model delegated, or could not be reached. Counting these
-#: is how a wrong direct route shows up in traces.
-_DIRECT_DELEGATED_METADATA = {
-    "response_route": DELEGATED_AGENTIC,
-    "response_route_reason": "direct_answer_delegated",
-}
+def _direct_delegated_metadata(why: str) -> dict[str, str]:
+    """Trace metadata for a turn Jev routed direct that went to the agent after
+    all: the user's model delegated, or could not be reached. Counting these
+    is how a wrong direct route shows up in traces, and `why`
+    (`direct_answer.Delegated.why`, or "no_answer_model") tells a denial or
+    a foreign-product drop from a timeout or a tool call."""
+    return {
+        "response_route": DELEGATED_AGENTIC,
+        "response_route_reason": "direct_answer_delegated",
+        "direct_answer_why": why,
+    }
+
+#: How long the caller's connections are kept for Jev's context note.
+_CONNECTIONS_CACHE_SECONDS = 60.0
+_CONNECTIONS_CACHE_ENTRIES = 1024
+_connections_cache: dict[tuple, tuple[float, list[dict]]] = {}
+
+#: How long Jev waits for its context note. Past this Jev decides without it,
+#: and the files rule the note replaced applies (`ResponsesHandler._jev_note`).
+_CONTEXT_NOTE_SECONDS = 0.3
+
+#: On a turn the agent takes, how long after Jev decided it waits for a search
+#: still running: the agent can search itself, so it never waits long.
+_AGENT_SEARCH_WAIT_SECONDS = 0.5
 
 #: A direct answer from the routing gate runs no agent, so it reads no learned
 #: memory. It sends and saves the record an agent turn does, in the same shape
@@ -584,9 +744,10 @@ class _TurnStart:
     # threads, and the gate's history after that
     # (ResponsesHandler._settle_always_on). gate_rows is unread until then.
     always_on_unread: bool = False
-    # Set when the gate could run: whether a file was attached on any turn,
-    # and the project's folder, which handle() checks for files after this unit.
-    attached_files: bool = False
+    # Set when the gate could run: the names of the files attached on any
+    # turn (None when that read failed), and the project's folder, whose
+    # files are listed after this unit, both for Jev's context note.
+    attached_files: tuple[str, ...] | None = ()
     project_path: str | None = None
     # Set when the conversation is a contained model-comparison side: what it
     # was set up with, read here because the side row stays in the unit.
@@ -595,6 +756,19 @@ class _TurnStart:
     # The model and effort the turn runs on as the chat saved them, which an
     # Anton agent's observer compares with the agent's recorded pick.
     picks: TurnPicks | None = None
+
+
+@dataclass(frozen=True)
+class _ContextNote:
+    """Jev's context note, and whether it may relax the files rule."""
+
+    text: str
+    # Every part was read, in time: only such a note lets Jev route a turn in a
+    # project with files to a direct answer that searches the web.
+    complete: bool
+    # When it is not complete: whether the turn may have files, an unread
+    # part counting as yes (the rule the note replaced).
+    may_have_files: bool
 
 
 @dataclass(frozen=True)
@@ -787,6 +961,33 @@ class _RemoteArtifactsDir:
 
 
 @dataclass(frozen=True)
+class _TurnMemoryTarget:
+    """The project seeded into this turn and its dispatch-time write policy."""
+
+    project_id: str | None
+    project_path: str | None
+    writable: bool
+
+
+@dataclass(frozen=True)
+class StagedWorkspace:
+    """The exact project and folder that supplied one conversation's files."""
+
+    project_id: str
+    path: str
+
+    def check(self, conv_id: UUID, workspace: RemoteWorkspace | None) -> None:
+        from cowork.services.project_file_copy import ProjectFilesRefusal, ProjectFilesRefused
+
+        # Only copies under the organization's projects directory reach this
+        # check. The job addresses that directory relative to the org root.
+        expected = Path(self.path).parts[-2:]
+        if (workspace is None or workspace.project_id != self.project_id
+                or workspace.workspace_rel_path != "/".join(expected)):
+            raise ProjectFilesRefused(conv_id, ProjectFilesRefusal.WORKSPACE_CHANGED)
+
+
+@dataclass(frozen=True)
 class _RemoteTurnInputs:
     """What a remote turn's pod is seeded with, read in one unit
     (ResponsesHandler._read_remote_turn_inputs)."""
@@ -806,6 +1007,21 @@ class _RemoteTurnInputs:
     # Where the pod's scratchpad works, as this server finds it in the
     # project, or None when it could not be resolved (_remote_agent_files).
     files: AgentFiles | None
+    memory_target: _TurnMemoryTarget
+
+
+def turn_memory_writable(settings: UserSettings, *, project_name: str | None) -> bool:
+    """Whether a remote turn's memory saves and removals are applied: memory
+    is enabled, its mode is not "off", and the project is not a
+    model-comparison side, which reads memory but never writes it, as the
+    in-process harness's Cortex runs in mode "off" there.
+
+    The one check both ends use: ResponsesHandler._change_turn_memory drops
+    every change the pod sends when this is False, and the producer sends it
+    to the pod as the job's memory_writable (_remote_memory_target)."""
+    if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode):
+        return False
+    return not is_comparison_sandbox(project_name)
 
 
 def remote_turn_skills(
@@ -1069,6 +1285,24 @@ class ResponsesHandler:
     # Also the class default, so a producer reached without __init__ reads
     # the common case: a person watching who can answer a card.
     interactive: bool = True
+    # The turn's web search (fast_search): started beside Jev's decision by
+    # `_start_search`, on the MindsHub target `_jev_gate` set, and kept for
+    # handle() by `_keep_search_for`. Same reason for the class defaults.
+    pending_search: fast_search.PendingSearch | None = None
+    _search_target: fast_search.SearchTarget | None = None
+    # Jev on MindsHub, which screens the results before an agent reads them.
+    _screen_with: jev_route.JevTarget | None = None
+    _search_text: str = ""
+    # The client shows web sources (client_features): the search fetches their
+    # site icons, and the agent's own search results reach it (_formatter_sources).
+    _shows_sources: bool = False
+    # Jev's context note being read once Jev decides the turn (_jev_note), what
+    # it is read from, and whether the files rule it replaced still applies
+    # because it couldn't be read whole.
+    _jev_note_task: asyncio.Task | None = None
+    _note_inputs: tuple[str | None, tuple[str, ...] | None] = (None, ())
+    _note_started: float = 0.0
+    _files_fallback: bool = False
     # Same reason: no language line unless a request named one.
     ui_locale: str | None = None
     # Same reason: a typed message unless the request said otherwise.
@@ -1234,9 +1468,10 @@ class ResponsesHandler:
         first_take = bool(request.stream) and self.interactive and start.settings.first_take_enabled
         if start.always_on_unread:
             start = await self._settle_always_on(start, read_history=first_take)
-        has_files = start.attached_files
-        if not has_files and start.project_path and start.gate_rows is not None and not start.always_on_skills:
-            has_files = await self._project_has_files(start.project_path)
+        files_known = start.attached_files is None or bool(start.attached_files)
+        project = ProjectContext(has_files=files_known, has_instructions=False)
+        if start.project_path and start.gate_rows is not None and (first_take or not start.always_on_skills):
+            project = await self._read_project_context(start.project_path, files_known=files_known)
         self.harness_name = start.harness_name
         self.last_conversation_id = str(start.conversation_id)
 
@@ -1292,6 +1527,8 @@ class ResponsesHandler:
         memory_off = memory_reads_off(
             memory_enabled=turn_settings.memory_enabled, memory_mode=turn_settings.memory_mode,
         )
+        # Only a client that shows the sources gets their icons.
+        self._shows_sources = fast_search.CLIENT_FEATURE in request.client_features
         with use_turn_settings(self.scope, turn_settings):
             # Never raises, and its read is bounded (fetch_turn_brand).
             self.turn_brand = asyncio.create_task(self._turn_brand())
@@ -1303,7 +1540,12 @@ class ResponsesHandler:
                     has_attachments=bool(request.attachment_ids),
                     has_disabled_connections=bool(disabled),
                     has_always_on_skills=start.always_on_skills,
-                    has_files=has_files,
+                    has_files=project.has_files,
+                    has_instructions=project.has_instructions,
+                    project_unread=project.unread,
+                    project_path=start.project_path,
+                    attached_files=start.attached_files,
+                    disabled=disabled,
                     is_comparison_side=start.comparison_pin is not None,
                     is_factory_anton=start.factory_anton,
                     is_pinned_schedule=self.schedule_id is not None and request.model is not None,
@@ -1313,6 +1555,9 @@ class ResponsesHandler:
                     has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
                     doc_open=_turn_has_doc(request, remote_docs=remote_docs),
                     is_computer=request.computer,
+                    scheduled_prompt=(
+                        request.input if self.schedule_id is not None and isinstance(request.input, str) else None
+                    ),
                 )
                 self.turn_zdr = await self._zdr_state_quietly(turn_llm)
             except BaseException:
@@ -1320,8 +1565,13 @@ class ResponsesHandler:
                 if getattr(self, "first_take", None) is not None:
                     self.first_take.cancel()
                     self.first_take = None
+                self._drop_pending_search()
                 raise
             first_take, self.first_take = getattr(self, "first_take", None), None
+            # The search Jev kept for the turn (_route_request), if any: the
+            # direct answer writes from it, the agent reads it as context.
+            pending_search, self.pending_search = self.pending_search, None
+            citations = self._shows_sources
             trace_metadata = {
                 **trace_metadata,
                 "response_route": route.route,
@@ -1372,13 +1622,24 @@ class ResponsesHandler:
             # path below stays ready. None when it routes to the agent.
             answer_binding: RouterBinding | None = None
             answer_history: list[dict] = []
+            # A turn that doesn't stream waits for its search here; a streamed
+            # one waits in its producer, where the wait can show a step.
+            web: fast_search.WebHandoff | None = None
+            if not request.stream and pending_search is not None:
+                web = await self._settle_search(
+                    pending_search, citations=citations,
+                    route="direct" if route.route == DIRECT_CONTEXT else "agent",
+                )
+                pending_search = None
             if route.route == DIRECT_CONTEXT:
-                # With files, the answer never comes from the web: the files may hold it.
+                # A context note that couldn't be read whole keeps the old rule:
+                # with files, the answer never comes from the web.
+                web_allowed = not self._files_fallback
                 answer_binding = self._answer_binding(
                     model=request.model, reasoning_effort=request.reasoning_effort, turn_llm=turn_llm,
-                    web=not has_files,
+                    web=web_allowed,
                     # Under ZDR MindsHub drops native web tools; only a known answer turns them off.
-                    zdr_on=not has_files and await self._direct_answer_zdr() is ZdrState.ON,
+                    zdr_on=web_allowed and await self._direct_answer_zdr() is ZdrState.ON,
                 )
                 answer_history = self.routing_history or _routing_history(
                     start.gate_rows or [], start.harness_input,
@@ -1394,12 +1655,20 @@ class ResponsesHandler:
                         metadata={**trace_metadata, **({"correlation_id": cid} if (cid := (turn_llm or {}).get("correlation_id")) else {})},
                     ))
                     try:
+                        grounded = (
+                            await web.screened(wait=_GROUNDED_SCREEN_WAIT_SECONDS) if web is not None else None
+                        )
                         completed = await direct_answer.complete_answer(
-                            answer_binding, history=answer_history, needs_search=route.needs_search,
+                            self._grounded_binding(answer_binding) if grounded is not None else answer_binding,
+                            history=answer_history, needs_search=route.needs_search, sources=grounded,
+                            has_files=route.has_files, unattended=self.schedule_id is not None,
                         )
                     finally:
                         reset_trace_context(token)
-                    if completed is not None:
+                    if isinstance(completed, direct_answer.CompletedAnswer):
+                        text = completed.text
+                        if _strips_citations(web, grounded=grounded is not None):
+                            text = fast_search.strip_citations(text, len(web.search.results))
                         try:
                             return await self._handle_direct_response(
                                 request=request,
@@ -1408,17 +1677,19 @@ class ResponsesHandler:
                                 original_content=original_content,
                                 question=prompt_text(start.harness_input),
                                 route=replace(
-                                    route, text=completed.text, model=answer_binding.model,
+                                    route, text=text, model=answer_binding.model,
                                     served_model=completed.served_model,
                                 ),
                                 picks=start.picks,
+                                web=web,
                             )
                         finally:
                             # Answered without the agent: no turn runs on the gate's key.
                             await _drop_gate_key(turn_llm)
                     answer_binding = None
-                if answer_binding is None:
-                    trace_metadata = {**trace_metadata, **_DIRECT_DELEGATED_METADATA}
+                    trace_metadata = {**trace_metadata, **_direct_delegated_metadata(completed.why)}
+                elif answer_binding is None:
+                    trace_metadata = {**trace_metadata, **_direct_delegated_metadata("no_answer_model")}
 
             # Built lazily on a direct answer: it may never need the agent.
             harness = None if answer_binding is not None else self._get_harness()
@@ -1455,11 +1726,13 @@ class ResponsesHandler:
                     wrap_up_attempt_id=self.wrap_up_attempt_id,
                 )
 
-                def delegated(buffer: StreamBuffer, metadata: dict[str, str]):
-                    return self._select_producer(
+                async def delegated(buffer: StreamBuffer, metadata: dict[str, str], web: fast_search.WebHandoff | None):
+                    # Only screened results reach the agent.
+                    web = await _for_agent(web)
+                    return await self._select_producer(
                         lifecycle=lifecycle,
                         conv_id=start.conversation_id,
-                        harness_input=start.harness_input,
+                        harness_input=_with_web_results(start.harness_input, web),
                         original_content=original_content,
                         model=request.model,
                         reasoning_effort=request.reasoning_effort,
@@ -1475,12 +1748,23 @@ class ResponsesHandler:
                         memory_off=memory_off,
                         docs=_client_shows_docs(request),
                         remote_docs=remote_docs,
+                        web=web,
                     )
 
-                def produce(buffer: StreamBuffer):
+                async def produce(buffer: StreamBuffer):
+                    # Late frames (the sources' icons) never follow the turn's end.
+                    buffer = _FrameGate(buffer) if pending_search is not None else buffer
+                    # The search first: its sources are the first thing the
+                    # turn shows, and the answer or the agent starts with them.
+                    web = await self._wait_for_search(
+                        pending_search, citations=citations,
+                        route="agent" if answer_binding is None else "direct", buffer=buffer,
+                        lifecycle=lifecycle, conv_id=start.conversation_id, original_content=original_content,
+                        first_take=first_take, gate_key=turn_llm,
+                    )
                     if answer_binding is None:
-                        return delegated(buffer, trace_metadata)
-                    return self._produce_answer(
+                        return await delegated(buffer, trace_metadata, web)
+                    return await self._produce_answer(
                         lifecycle=lifecycle,
                         conv_id=start.conversation_id,
                         original_content=original_content,
@@ -1490,9 +1774,10 @@ class ResponsesHandler:
                         history=answer_history,
                         trace_metadata=trace_metadata,
                         buffer=buffer,
-                        delegate=lambda: delegated(buffer, {**trace_metadata, **_DIRECT_DELEGATED_METADATA}),
+                        delegate=lambda why: delegated(buffer, {**trace_metadata, **_direct_delegated_metadata(why)}, web),
                         first_take=first_take,
                         gate_key=turn_llm,
+                        web=web,
                     )
 
                 try:
@@ -1508,6 +1793,8 @@ class ResponsesHandler:
                 except BaseException:
                     if first_take is not None:
                         first_take.cancel()
+                    if pending_search is not None:
+                        pending_search.cancel()
                     # A refused or cancelled start never runs the turn that would
                     # revoke the gate's key: start() launches the producer after
                     # its last await, so none is running on the key either way.
@@ -1554,10 +1841,11 @@ class ResponsesHandler:
                 partial(_conversation_for_harness, conversation_id=start.conversation_id),
                 scope=self.scope,
             )
+            web = await _for_agent(web)
             with use_settings_scope(self.scope), use_live_app_launcher(self.principal):
                 stream = harness.stream_response(
                     conversation=conversation,
-                    input=start.harness_input,
+                    input=_with_web_results(start.harness_input, web),
                     model=request.model,
                     reasoning_effort=request.reasoning_effort,
                     disabled_connections=disabled,
@@ -1578,8 +1866,10 @@ class ResponsesHandler:
                     )
                     async with observe_collected_turn(context=context) as observation:
                         return await self._collect(stream, start.conversation_id, request.model, original_content,
-                                                   observation=observation)
-                return await self._collect(stream, start.conversation_id, request.model, original_content)
+                                                   web=web, observation=observation)
+                return await self._collect(
+                    stream, start.conversation_id, request.model, original_content, web=web,
+                )
 
     def _read_turn_start(
         self, session: ScopedSession, *, request: ResponsesRequest, has_disabled_connections: bool,
@@ -1728,7 +2018,8 @@ class ResponsesHandler:
         gate_eligible = ineligible_reason(
             has_non_text_input=has_non_text_input,
             has_attachments=bool(request.attachment_ids),
-            has_disabled_connections=has_disabled_connections,
+            # As _route_request: only where no decision model decides the turn.
+            has_disabled_connections=has_disabled_connections and jev_route.gate_mode(settings) not in ("jev", "own"),
             is_comparison_side=comparison_pin is not None,
             is_factory_anton=factory_anton,
             is_pinned_schedule=self.schedule_id is not None and request.model is not None,
@@ -1736,7 +2027,7 @@ class ResponsesHandler:
             has_doc=_turn_needs_doc_agent(request, remote_docs=remote_docs),
             is_computer=request.computer,
         ) is None
-        attached_files = False
+        attached_files: tuple[str, ...] = ()
         project_path = None
         if gate_eligible:
             attached_files = self._reads_attached_files(session, conversation_id=conversation_id)
@@ -1835,11 +2126,13 @@ class ResponsesHandler:
             return None
 
     @staticmethod
-    def _reads_attached_files(session: ScopedSession, *, conversation_id: UUID) -> bool:
-        """Whether a file was attached to the conversation on any turn. True
-        when the read fails: the direct answer then only loses web search."""
+    def _reads_attached_files(session: ScopedSession, *, conversation_id: UUID) -> tuple[str, ...] | None:
+        """The names of the files attached to the conversation on any turn,
+        for Jev's context note (at most CONTEXT_FILES of them reach it). None
+        when the read fails: the note is then incomplete (`_ContextNote`)."""
         try:
-            return bool(FileService(session).list_file_rows(attachment_purpose(str(conversation_id))))
+            rows = FileService(session).list_file_rows(attachment_purpose(str(conversation_id)))
+            return tuple(str(row.filename) for row in rows if getattr(row, "filename", None))
         except PoolTimeoutError:
             raise
         except Exception:
@@ -1849,16 +2142,91 @@ class ResponsesHandler:
             )
             # Rolling back loses nothing: creating or relinking above committed already.
             session.rollback()
-            return True
+            return None
 
-    async def _project_has_files(self, project_path: str) -> bool:
-        """project_holds_files on the file store's threads, with no database
-        session held. True when the read fails, as _reads_attached_files."""
+    async def _turn_connections(self) -> list[dict]:
+        """The caller's connections for Jev's context note (`listed_connections`),
+        kept for `_CONNECTIONS_CACHE_SECONDS` per organization and person: every
+        routed turn reads them. On the web the read reuses the route gate's
+        long-lived client instead of opening one per turn."""
+        key = (self.scope.org_id, self.scope.user_id)
+        cached = _connections_cache.get(key)
+        if cached is not None and time.monotonic() - cached[0] < _CONNECTIONS_CACHE_SECONDS:
+            return cached[1]
+        listed = await listed_connections(self.scope, client=jev_route._http_client() if self.scope.org_mode else None)
+        _connections_cache[key] = (time.monotonic(), listed)
+        while len(_connections_cache) > _CONNECTIONS_CACHE_ENTRIES:
+            _connections_cache.pop(next(iter(_connections_cache)))
+        return listed
+
+    async def _read_project_context(self, project_path: str, *, files_known: bool) -> ProjectContext:
+        """read_project_context on the file store's threads, with no database
+        session held. When the read fails, the project is ``unread``: it
+        counts as having files, and _route_request sends the turn to the
+        agent as a router fallback, since routing failures fail open to the
+        agent."""
         try:
-            return await run_efs(partial(project_holds_files, project_path), scope=self.scope)
+            return await run_efs(
+                partial(
+                    read_project_context, project_path, files_known=files_known,
+                    cloud=TurnQueueSettings().is_remote,
+                ),
+                scope=self.scope,
+            )
         except Exception:
-            logger.warning("[responses] could not check the project's files", exc_info=True)
-            return True
+            logger.warning("[responses] could not read the project's files and instructions", exc_info=True)
+            return ProjectContext(has_files=True, has_instructions=False, unread=True)
+
+    async def _jev_context_note(
+        self, *, project_path: str | None, attached_files: tuple[str, ...] | None, disabled: list[dict] | None,
+    ) -> _ContextNote:
+        """The turn's context note for Jev (`response_routing.context_note`):
+        the connected connectors the turn may use, the project's files and the
+        first line of its instructions, read on the file store's threads with
+        no database session held, and the files attached earlier. A part that
+        can't be read is left out and makes the note incomplete; the note
+        never fails a turn."""
+
+        def read_project() -> tuple[list[str], str]:
+            if not project_path:
+                return [], ""
+            return project_file_names(project_path, limit=CONTEXT_FILES), project_instructions_line(project_path)
+
+        async def project() -> tuple[list[str], str, bool]:
+            try:
+                files, instructions = await run_efs(read_project, scope=self.scope)
+                return files, instructions, True
+            except Exception:
+                logger.warning("[responses] could not list the project's files for Jev", exc_info=True)
+                return [], "", False
+
+        async def connectors() -> tuple[list[str], bool]:
+            off = {(d.get("engine"), d.get("name")) for d in (disabled or [])}
+            try:
+                listed = await self._turn_connections()
+            except Exception:
+                logger.info("[responses] could not list the connections for Jev", exc_info=True)
+                return [], False
+            names = []
+            for item in listed:
+                engine, name = item.get("engine"), item.get("name")
+                if (engine, name) in off or not (name or engine):
+                    continue
+                names.append(f"{name} ({engine})" if name and engine and engine != name else str(name or engine))
+            return names, True
+
+        (files, instructions, project_read), (names, connections_read) = await asyncio.gather(
+            project(), connectors(),
+        )
+        text = context_note(
+            connectors=names, project_files=files, attached_files=list(attached_files or ()),
+            instructions=instructions,
+        )
+        return _ContextNote(
+            text=text,
+            complete=project_read and connections_read and attached_files is not None,
+            may_have_files=bool(files) or not project_read or attached_files is None or bool(attached_files),
+        )
 
     @staticmethod
     def _read_gate_rows(session: ScopedSession, *, conversation_id: UUID) -> list[Message] | None:
@@ -1888,9 +2256,14 @@ class ResponsesHandler:
         harness_input: list[dict],
         gate_rows: list[Message] | None,
         has_attachments: bool,
-        has_disabled_connections: bool,
+        has_disabled_connections: bool = False,
         has_always_on_skills: bool = False,
         has_files: bool = False,
+        has_instructions: bool = False,
+        project_unread: bool = False,
+        project_path: str | None = None,
+        attached_files: tuple[str, ...] | None = (),
+        disabled: list[dict] | None = None,
         is_comparison_side: bool = False,
         is_factory_anton: bool = False,
         is_pinned_schedule: bool = False,
@@ -1900,6 +2273,7 @@ class ResponsesHandler:
         has_doc: bool = False,
         doc_open: bool = False,
         is_computer: bool = False,
+        scheduled_prompt: str | None = None,
     ) -> tuple[RouteDecision, dict | None]:
         """Run Cowork's narrow pre-Anton gate with only safe text context.
 
@@ -1909,10 +2283,22 @@ class ResponsesHandler:
 
         `gate_rows` is the history handle()'s first unit read for the gate
         (see _TurnStart). `has_always_on_skills` delegates the turn without a
-        gate or Jev call: an always-on skill applies to every answer, and only
-        the agent's prompt carries it. With `first_take`, the take still
-        starts and the key is minted for the turn to reuse; without it,
-        nothing is minted. `has_files` goes to decide_route.
+        gate call: an always-on skill applies to every answer, and only the
+        agent's prompt carries it, and `has_instructions` does the same for
+        the project's instructions. `project_unread` (ProjectContext.unread)
+        does the same as a router fallback, since the project may hold
+        instructions nobody could read. `has_files` (read_project_context)
+        goes to decide_route.
+
+        `project_path`, `attached_files` and `disabled` make Jev's context
+        note (`_jev_context_note`): the project's files and instructions, the
+        files attached earlier and the connections the turn may use, read
+        when Jev decides the turn and handed to it with its question. A note
+        that can't be read whole keeps the old files rule (`_jev_note`).
+
+        When Jev decides, the turn's web search runs beside it
+        (`_start_search`). It stays on `self.pending_search` for handle()
+        only when Jev says the reply needs the web; otherwise it is dropped.
 
         The composer's per-conversation model pick (`request.model`) is
         deliberately not passed down: it drives Anton's turn, not the gate
@@ -1925,7 +2311,9 @@ class ResponsesHandler:
         reason = ineligible_reason(
             has_non_text_input=has_non_text_input,
             has_attachments=has_attachments,
-            has_disabled_connections=has_disabled_connections,
+            # Turned-off connections send the turn to the agent where no
+            # decision model decides it, as they always have there.
+            has_disabled_connections=has_disabled_connections and not await self._decision_model_may_decide(),
             is_comparison_side=is_comparison_side,
             is_factory_anton=is_factory_anton,
             is_pinned_schedule=is_pinned_schedule,
@@ -1937,6 +2325,17 @@ class ResponsesHandler:
             return RouteDecision(route=DELEGATED_AGENTIC, reason=reason), None
         if has_always_on_skills and not first_take:
             return RouteDecision(route=DELEGATED_AGENTIC, reason="always_on_skills"), None
+        if project_unread:
+            # The project's files and instructions could not be read. As with
+            # instructions, no gate key is minted and no first take written,
+            # and the turn counts as a router fallback, as a failed history
+            # read does.
+            return RouteDecision(route=DELEGATED_AGENTIC, reason="router_unavailable", fallback=True), None
+        if has_instructions:
+            # Like an always-on skill: the instructions apply to every answer
+            # and only the agent's prompt carries them, so no gate key is
+            # minted and no first take is written without them.
+            return RouteDecision(route=DELEGATED_AGENTIC, reason="project_instructions"), None
         if gate_rows is None:
             # The history read failed. Like any other gate failure, the turn
             # goes to the agent rather than failing.
@@ -1950,6 +2349,13 @@ class ResponsesHandler:
             history = _routing_history(gate_rows, harness_input)
             # Kept for a direct answer, which reads the same scrubbed rows.
             self.routing_history = history
+            # Search and memory routing use the prompt without the clock
+            # note that precedes it in a scheduled run's history.
+            self._search_text = (
+                str(history[-1]["content"]) if scheduled_prompt is None else scrub_credentials(scheduled_prompt)
+            )
+            if names_memory_request(self._search_text):
+                return RouteDecision(route=DELEGATED_AGENTIC, reason="memory_request"), None
             # The gate's LLM call is the only one a direct turn makes, and it
             # is made outside any ChatSession — so without a trace context it
             # reaches MindsHub anonymous, and a direct turn leaves no trace to
@@ -1973,6 +2379,11 @@ class ResponsesHandler:
                     # decision <-> turn an exact join. Never
                     # turn_id: the gateway renames harness+turn_id traces to
                     # "{harness}:turn-N", which would count these as user turns.
+                    # Jev's context note is read beside the mint when a
+                    # decision model may decide; dropped below when none does.
+                    self._files_fallback = has_files
+                    if not has_always_on_skills and not doc_open and await self._decision_model_may_decide():
+                        self._start_jev_note(project_path=project_path, attached_files=attached_files, disabled=disabled)
                     binding, turn_llm = await self._router_binding()
 
                     @cache
@@ -2011,6 +2422,15 @@ class ResponsesHandler:
                     ))
                     gate_started = time.monotonic()
                     jev, jev_may_fall_back = await self._turn_gate(turn_llm)
+                    if callable(jev) and not doc_open:
+                        # Only a decision model reads the note; it awaits it (_jev_note).
+                        if self._jev_note_task is None:
+                            self._start_jev_note(
+                                project_path=project_path, attached_files=attached_files, disabled=disabled,
+                            )
+                    elif self._jev_note_task is not None:
+                        self._jev_note_task.cancel()
+                        self._jev_note_task = None
                     if jev == "off":
                         # The organization opted out of Jev: no fast path on
                         # MindsHub, and no LLM gate in its place, so every
@@ -2028,16 +2448,25 @@ class ResponsesHandler:
                             has_non_text_input=has_non_text_input,
                             has_attachments=has_attachments,
                             has_disabled_connections=has_disabled_connections,
-                            after_router_answer=_last_answer_harness(gate_rows) == DIRECT_HARNESS,
                             has_files=has_files,
+                            after_router_answer=_last_answer_harness(gate_rows) == DIRECT_HARNESS,
                             binding=binding,
                             binding_factory=binding_for_turn,
                             # Jev cannot be told a doc is open; the LLM gate is.
                             jev=None if doc_open else jev,
                             jev_may_fall_back=jev_may_fall_back,
                             ui_locale=self.ui_locale,
+                            scheduled_prompt=scheduled_prompt,
+                            unattended=self.schedule_id is not None,
+                        )
+                    if self._files_fallback and decision.reason == "jev_direct" and decision.needs_search:
+                        # The note couldn't be read whole: the rule it replaced.
+                        decision = RouteDecision(
+                            route=DELEGATED_AGENTIC, reason="files_present", provider="jev",
+                            model=decision.model, p_direct=decision.p_direct,
                         )
                     gate_ms = round((time.monotonic() - gate_started) * 1000)
+                    search_fields = self._keep_search_for(decision)
                     # warning, not info: this deployment's LOG_LEVEL defaults to
                     # WARNING (app_settings.py's own default too), so an info-level
                     # line here is silently dropped everywhere it would actually
@@ -2054,25 +2483,33 @@ class ResponsesHandler:
                             "duration_ms": gate_ms,
                             # Jev's probability of a direct answer, when Jev decided.
                             "p_direct": decision.p_direct,
+                            # The turn's web search, when one was started (fast_search).
+                            **search_fields,
                             **log_context(conversation_id=conversation_id),
                         },
                     )
             finally:
                 if trace_token is not None:
                     reset_trace_context(trace_token)
+                if self._jev_note_task is not None:
+                    self._jev_note_task.cancel()
+                    self._jev_note_task = None
             return decision, turn_llm
         except (ProductPermissionDenied, ProductPermissionUnavailable):
+            self._drop_pending_search()
             await self._drop_gate_key_and_take(turn_llm)
             raise
         except PoolTimeoutError:
             # No database connection freed in time. The agent would meet the
             # same full pool, so the request is refused (503), not delegated.
+            self._drop_pending_search()
             await self._drop_gate_key_and_take(turn_llm)
             raise
         except Exception:
             # Non-authorization routing failures may delegate to the agent,
             # which mints its own key.
             logger.exception("[responses] routing gate failed — delegating")
+            self._drop_pending_search()
             await self._drop_gate_key_and_take(turn_llm)
             return RouteDecision(
                 route=DELEGATED_AGENTIC, reason="router_unavailable", fallback=True
@@ -2080,6 +2517,7 @@ class ResponsesHandler:
         except BaseException:
             # Cancelled (the client went away) after the mint: no turn runs on
             # the key. Shielded, so the same cancellation can't stop the revoke.
+            self._drop_pending_search()
             await asyncio.shield(self._drop_gate_key_and_take(turn_llm))
             raise
 
@@ -2229,6 +2667,8 @@ class ResponsesHandler:
         settings = settings or get_user_settings(self.scope)
         queue_settings = TurnQueueSettings()
         mode = jev_route.gate_mode(settings)
+        self._search_target = None
+        self._screen_with = None
         if mode == "llm":
             return None
         if mode == "off":
@@ -2239,26 +2679,293 @@ class ResponsesHandler:
         else:
             block = _gate_block(turn_llm)
             if block.get("base_url") and block.get("api_key"):
-                target = jev_route.JevTarget.mindshub(block["base_url"], block["api_key"])
+                base_url, key = block["base_url"], block["api_key"]
             else:
                 # The key turns bill with, so a desktop's decision bills its pinned organization.
                 key = inference_api_key_str(settings, Provider.MINDS_CLOUD)
                 if not key:
                     return None
-                target = jev_route.JevTarget.mindshub(minds_chat_base_url(settings.minds_url), key)
+                base_url = minds_chat_base_url(settings.minds_url)
+            target = jev_route.JevTarget.mindshub(base_url, key)
+            # Jev on MindsHub screens the results before an agent reads them.
+            self._screen_with = target
+            if settings.resolved_web_search_provider is WebSearchProvider.MINDSHUB:
+                # The turn answers on MindsHub: so does its search.
+                self._search_target = fast_search.SearchTarget(base_url=base_url, api_key=key)
             # The decisions model chosen in Settings, while MindsHub lists it; else Jev.
             model = jev_route.decision_model_for(settings, queue_settings)
+        own_search = _own_search_target(settings)
+        if own_search is not None:
+            # The organization's own provider: the server searches with it.
+            self._search_target = own_search
 
         async def ask(messages: list[dict]) -> jev_route.JevRoute:
+            # Only now has the turn passed the code checks: the search starts
+            # beside the decision, and Jev reads the context note with it.
+            self._start_search(speculative=True)
+            note = await self._jev_note()
             return await jev_route.decide(
                 target=target,
-                messages=messages,
+                messages=fit_jev_history(messages, reserve=len(note)) if note else messages,
                 model=model,
                 timeout_seconds=queue_settings.jev_route_timeout_seconds,
                 min_p_direct=queue_settings.jev_route_min_p_direct,
+                context=note,
             )
 
         return ask
+
+    def _start_jev_note(
+        self, *, project_path: str | None, attached_files: tuple[str, ...] | None, disabled: list[dict] | None,
+    ) -> None:
+        """Start reading Jev's context note (`_jev_context_note`)."""
+        self._note_inputs = (project_path, attached_files)
+        self._note_started = time.monotonic()
+        self._jev_note_task = asyncio.create_task(self._jev_context_note(
+            project_path=project_path, attached_files=attached_files, disabled=disabled,
+        ))
+
+    async def _decision_model_may_decide(self) -> bool:
+        """Whether a decision model (Jev, or the organization's own) gates
+        this turn by its settings, so its context note is worth starting
+        before the gate's key mint. Never raises: on doubt it says no, and
+        the note starts once the gate is known."""
+        try:
+            settings = await run_on_unit_threads(partial(get_user_settings, self.scope))
+            return jev_route.gate_mode(settings) in ("jev", "own")
+        except PoolTimeoutError:
+            raise
+        except Exception:
+            return False
+
+    async def _jev_note(self) -> str:
+        """The context note `_route_request` started reading, or "" when there
+        is none or it isn't read within `_CONTEXT_NOTE_SECONDS`. A note that
+        isn't complete keeps the rule it replaced (`_files_fallback`): a
+        direct route that would search the web goes to the agent when the
+        turn may have files, and a direct answer gets no web tools there."""
+        task, self._jev_note_task = self._jev_note_task, None
+        if task is None:
+            return ""
+        try:
+            # The cap runs from the read's own start, beside the key mint.
+            budget = max(0.0, self._note_started + _CONTEXT_NOTE_SECONDS - time.monotonic())
+            note = task.result() if task.done() else await asyncio.wait_for(task, budget)
+        except Exception:
+            logger.info("[responses] Jev's context note was not read in time", exc_info=True)
+            project_path, attached = self._note_inputs
+            # The read the note replaced, as before it: does the project hold a file?
+            has_files = attached is None or bool(attached) or (
+                bool(project_path) and (await self._read_project_context(project_path, files_known=False)).has_files
+            )
+            note = _ContextNote(text="", complete=False, may_have_files=has_files)
+        self._files_fallback |= not note.complete and note.may_have_files
+        return note.text
+
+    def _start_search(self, *, speculative: bool) -> None:
+        """Start the turn's web search on MindsHub, once: on a turn Jev decides
+        on MindsHub (`_jev_gate` set the target), with web search allowed for
+        the turn (the deployment's switches; ZDR keeps Jev from deciding at
+        all), for a message short enough to be a search, and with the search
+        settings on. ``speculative``: started before Jev answered."""
+        if self._files_fallback or self.pending_search is not None or self._search_target is None:
+            return
+        queue_settings = TurnQueueSettings()
+        if not queue_settings.fast_search_enabled or (
+            speculative and not queue_settings.speculative_search_enabled
+        ):
+            return
+        query = fast_search.search_query(self._search_text)
+        # The deployment's switches (ANTON_INTERNET_RESEARCH_ENABLED,
+        # ANTON_WEB_SEARCH_ENABLED); ZDR keeps Jev on MindsHub from deciding at all.
+        if query is None or "web_search" not in _allowed_web_tools(Provider.MINDS_CLOUD):
+            return
+        target, mode = self._search_target, fast_search.mode_for(query)
+        timeout = queue_settings.fast_search_timeout_seconds
+        # Jev screens the results for instructions aimed at the agent as soon
+        # as they land; without Jev on MindsHub no agent reads them.
+        screen = partial(
+            fast_search.screen, target=self._screen_with, model=queue_settings.jev_route_model,
+            timeout_seconds=queue_settings.jev_route_timeout_seconds,
+        ) if self._screen_with is not None else None
+        self.pending_search = fast_search.PendingSearch(
+            lambda: fast_search.search(target, query=query, mode=mode, timeout_seconds=timeout),
+            query=query, mode=mode, speculative=speculative, budget_seconds=timeout, icons=self._shows_sources,
+            screen=screen,
+        )
+
+    def _keep_search_for(self, decision: RouteDecision) -> dict:
+        """Keep the turn's web search only when Jev decided and says the reply
+        needs the web, starting it now when it wasn't started beside Jev;
+        otherwise drop it. The log fields that say what happened."""
+        jev_decided = decision.provider == "jev" and decision.reason in ("jev_direct", "jev_needs_agent")
+        search = self.pending_search
+        if jev_decided and decision.needs_search:
+            if search is None:
+                self._start_search(speculative=False)
+                search = self.pending_search
+            if search is None:
+                return {}
+            found = search.result_now()
+            return {
+                "search_mode": search.mode,
+                "speculative_search": "used" if search.speculative else None,
+                "search_ms": found.search_ms if found is not None else None,
+            }
+        self._drop_pending_search()
+        if search is None:
+            return {}
+        return {"search_mode": search.mode, "speculative_search": "dropped"}
+
+    def _drop_pending_search(self) -> None:
+        search, self.pending_search = self.pending_search, None
+        if search is not None:
+            search.cancel()
+
+    async def _settle_search(
+        self, pending: fast_search.PendingSearch | None, *, citations: bool,
+        route: Literal["direct", "agent"], buffer=None,
+    ) -> fast_search.WebHandoff | None:
+        """Wait for the turn's search, within its budget, and say what it found.
+
+        On a streamed turn (`buffer`) whose client shows sources, a search
+        still running puts up the "Searching the web" step first, and results
+        go out as one ``response.web_sources`` event: after Jev decided, so a
+        turn that needs no web never flashes sources. None when there is no
+        search or it found nothing in time; the turn then runs as before."""
+        if pending is None:
+            return None
+        started = time.monotonic()
+        waited = not pending.done()
+        if waited and buffer is not None and citations:
+            await buffer.append("sse", {"sse": sse_frame("response.in_progress", fast_search.searching_step(pending.query))})
+        found = await pending.result(max_wait=_AGENT_SEARCH_WAIT_SECONDS if route == "agent" else None)
+        # warning, not info: deployments log at WARNING, and this line is how
+        # the search's speed and use are measured. Fields, not template values.
+        logger.warning(
+            "Web search settled for the turn",
+            extra={
+                "event": "fast_search_settled",
+                "outcome": "results" if found is not None else "none",
+                "route": route,
+                "search_mode": pending.mode,
+                "speculative_search": "used" if pending.speculative else None,
+                "search_ms": found.search_ms if found is not None else None,
+                "wait_ms": round((time.monotonic() - started) * 1000) if waited else 0,
+                "results": len(found.results) if found is not None else 0,
+            },
+        )
+        if found is None:
+            return None
+        # The icons in by now; the sources never wait for the rest.
+        web = fast_search.WebHandoff(
+            search=found, citations=citations, icons=pending.take_icons(), screening=pending.screening(),
+        )
+        event = web.event(route=route)
+        if buffer is not None and event is not None:
+            await buffer.append("sse", {"sse": sse_frame(fast_search.SOURCES_EVENT, event)})
+            # Icons still on their way go out again with the same sources, once.
+            task = asyncio.create_task(_resend_with_icons(pending, web, buffer), name="cowork-fast-search-icons-resend")
+            _resend_tasks.add(task)
+            task.add_done_callback(_resend_tasks.discard)
+        return web
+
+    async def _wait_for_search(
+        self, pending: fast_search.PendingSearch | None, *, citations: bool, route: Literal["direct", "agent"],
+        buffer, lifecycle: TurnLifecycle, conv_id: UUID, original_content, first_take: FirstTake | None,
+        gate_key: dict | None,
+    ) -> fast_search.WebHandoff | None:
+        """A streamed turn's wait for its search (`_settle_search`), before its
+        producer runs. The question is saved (pending) first, so a Stop while
+        the turn waits keeps it, as a Stop before an agent turn's first output
+        does; the producer then reuses it (``lifecycle.question_id``). A Stop
+        or a failure here ends the turn: the search, the first take and the
+        gate's key go, and the question's pending flag is cleared."""
+        if pending is None:
+            return None
+        scope = scope_from_principal(self.principal)
+        try:
+            async def save_question() -> None:
+                async with conversation_writes(conv_id):
+                    saved = await run_db(
+                        partial(
+                            _save_remote_question, lifecycle=lifecycle, conversation_id=conv_id,
+                            content=original_content, origin=self.origin,
+                        ),
+                        scope=scope,
+                    )
+                if saved is not None:
+                    await mark_question_saved(lifecycle=lifecycle, conversation_id=str(conv_id))
+
+            await run_to_completion(save_question())
+            return await self._settle_search(pending, citations=citations, route=route, buffer=buffer)
+        except BaseException as exc:
+            pending.cancel()
+            if first_take is not None:
+                first_take.cancel()
+            await asyncio.shield(_drop_gate_key(gate_key))
+            if lifecycle.question_id is not None and not lifecycle.discarded:
+                # No answer to save: the unit only clears the question's pending flag.
+                try:
+                    async with conversation_writes(conv_id):
+                        await run_to_completion(run_db(partial(
+                            _save_answer, lifecycle=lifecycle, conversation_id=conv_id,
+                            question_id=lifecycle.question_id, text="", events=(), tool_rows=(), harness=None,
+                        ), scope=scope))
+                except Exception:
+                    logger.exception(
+                        "[responses] could not finish the question of a turn stopped during its search",
+                        extra=log_context(conversation_id=conv_id),
+                    )
+            if not lifecycle.discarded and not buffer.is_closed:
+                await buffer.close("cancelled" if isinstance(exc, asyncio.CancelledError) else "error")
+            await _seal_unterminated_buffer(buffer, lifecycle, conv_id)
+            raise
+
+    def _search_offered(self) -> bool:
+        """Whether this turn's search is one Cowork offers, so the agent's own
+        searches are shown: the organization's ``web_search_provider`` (unset:
+        MindsHub on MindsHub, else none) is MindsHub on a turn that answers
+        there, or its own provider with a key. With "none", or own keys and no
+        provider, nothing new is shown: the turn runs as before these existed.
+        Read from the turn's settings snapshot; False when it can't be read."""
+        try:
+            settings = get_user_settings(self.scope)
+        except Exception:
+            return False
+        provider = settings.resolved_web_search_provider
+        if provider is WebSearchProvider.MINDSHUB:
+            return settings.resolved_planning_provider is Provider.MINDS_CLOUD
+        return provider is not WebSearchProvider.NONE and settings.web_search_api_key is not None
+
+    def _formatter_sources(self, web: fast_search.WebHandoff | None) -> dict:
+        """The formatter's ``web_sources`` keyword for an agent turn whose
+        client shows sources and whose search Cowork offers (`_search_offered`):
+        the agent's own search results, numbered after the server's search's
+        (`web_sources.TurnSources`). Nothing otherwise, so a formatter without
+        the keyword keeps working and a turn with no offered search sends no
+        new event."""
+        if not self._shows_sources or not self._search_offered():
+            return {}
+        from cowork.harnesses.anton_harness.web_sources import TurnSources
+
+        return {"web_sources": TurnSources(web.search if web is not None else None)}
+
+    def _grounded_binding(self, binding: RouterBinding) -> RouterBinding:
+        """`binding` at the least reasoning effort its model offers, for the
+        grounded direct answer: its sources are in the prompt, so the call is
+        a short write-up, and the time to its first word is the point."""
+        from cowork.turnqueue.producer import lowest_offered_effort
+
+        try:
+            effort = lowest_offered_effort(
+                binding.model, get_user_settings(self.scope),
+                org_id=self.scope.org_id, user_id=self.scope.user_id, current=binding.reasoning_effort,
+            )
+        except Exception:
+            logger.info("[direct] could not read the model's efforts; keeping the turn's", exc_info=True)
+            return binding
+        return replace(binding, reasoning_effort=effort)
 
     async def _direct_served_events(
         self, model: str | None, served: str | None, **fields,
@@ -2379,12 +3086,14 @@ class ResponsesHandler:
         question: str,
         route: RouteDecision,
         picks: TurnPicks | None = None,
+        web: fast_search.WebHandoff | None = None,
     ) -> AsyncGenerator[str, None] | Response:
         """Return the router model's direct answer without initializing Anton.
 
         `question` is the text the turn was sent with (prompt_text), which a
         figure in the answer may repeat. `picks` goes to the turn's observers
-        (TurnLifecycle.picks)."""
+        (TurnLifecycle.picks). `web` is the search a grounded answer (one that
+        doesn't stream) was written from, saved with it."""
         # One id for the turn, not one per consumer: both halves quote it on a
         # failure. The streaming half also carries it on the turn's identity,
         # which registry.start records in the turn index on the Redis backend,
@@ -2398,7 +3107,8 @@ class ResponsesHandler:
             sources = await self._direct_figure_sources(
                 conversation_id=conversation_id, answer=text, question=question,
             )
-            events = [{
+            web_event = web.event(route="direct") if web is not None else None
+            events = [*([web_event] if web_event else []), {
                 "type": "response.output_text.delta",
                 "delta": text,
                 "response_route": route.route,
@@ -2409,12 +3119,14 @@ class ResponsesHandler:
                     **sources.model_dump(mode="json"),
                 }]
             ), {"type": "response.completed"}]
+            # Only screened results are saved: later agent turns replay them.
+            screened = await web.screened(wait=_SCREEN_WAIT_SECONDS) if web is not None else None
 
             def save_turn(session: ScopedSession) -> UUID:
                 service = ConversationService(session)
                 user_message = service.save_user_message(conversation_id, original_content, **_origin_kw(self.origin))
                 assistant_message = service.save_assistant_turn(
-                    conversation_id, text, events, harness=DIRECT_HARNESS,
+                    conversation_id, text, events, harness=DIRECT_HARNESS, tool_rows=_web_rows(screened, text, ()),
                 )
                 return _turn_anchor_id(user_message, assistant_message)
 
@@ -2643,12 +3355,21 @@ class ResponsesHandler:
         history: list[dict],
         trace_metadata: dict[str, str],
         buffer,
-        delegate: Callable[[], Awaitable[None]],
+        delegate: Callable[[str], Awaitable[None]],
         first_take: FirstTake | None = None,
         gate_key: dict | None = None,
+        web: fast_search.WebHandoff | None = None,
     ) -> None:
         """Stream the direct answer Jev routed, on the user's own model, or
-        hand the turn to the agent on this same buffer.
+        hand the turn to the agent on this same buffer, passing `delegate`
+        the reason (`direct_answer.Delegated.why`).
+
+        With `web` (the turn's search results) the answer is grounded
+        (`direct_answer.start_answer(sources=)`) at the least effort its model
+        offers, and saves the search as tool rows ahead of the answer so later
+        turns see it, with the ``response.web_sources`` event when the client
+        shows sources. A client that doesn't gets the answer without its [n]
+        citations, streamed and saved.
 
         `gate_key` is the turn key the gate minted. A delegated turn runs on
         it; otherwise it is revoked when this answer ends, however it ends.
@@ -2659,11 +3380,12 @@ class ResponsesHandler:
 
         The question is saved pending first (`_start_turn`, ENG-1231), as on
         the agent's producers, so a crash while the answer starts cannot lose
-        it. Nothing is shown until the answer starts with text
-        (`direct_answer.start_answer`): a delegation, a timeout or a failure
-        before then runs `delegate`, whose producer reuses that question
-        (`TurnLifecycle.question_id`). Once text has started the text streams,
-        and the answer is saved with the pending flag cleared in one commit
+        it. The complete candidate must pass validation before the server
+        replays any text. A scheduled answer must also finish the task
+        without asking a question. A delegation, timeout or failure
+        before release runs `delegate`, whose producer reuses that question
+        (`TurnLifecycle.question_id`). The server saves the answer and clears
+        the pending flag in one commit
         (`_save_answer`), before the completed frame reports it. A Stop saves
         the answer as it stands; a failure saves it and reports the error.
         A Stop before the answer starts leaves the question with no answer,
@@ -2686,6 +3408,32 @@ class ResponsesHandler:
         persisted = False
         delegated = False
         sequence = 1
+        # Saved ahead of the answer's own events and rows, when the turn has a search.
+        web_event = web.event(route="direct") if web is not None else None
+        lead_events = [web_event] if web_event is not None else []
+        # The saved search's rows: only screened results (later agent turns
+        # replay them), read once the answer is written (`screened_rows`).
+        web_rows: tuple[dict, ...] | None = None
+
+        async def screened_rows() -> tuple[dict, ...]:
+            nonlocal web_rows
+            if web_rows is None:
+                found = await web.screened(wait=_SCREEN_WAIT_SECONDS) if web is not None else None
+                web_rows = tuple(fast_search.tool_rows(found)) if found is not None else ()
+            return web_rows
+        # Set once the answer knows whether it is grounded (`_citation_stripper`).
+        stripper: fast_search.CitationStripper | None = None
+
+        async def without_citations(chunks):
+            """The answer's chunks with their [n] markers taken out, for a
+            client that doesn't show sources."""
+            async for chunk in chunks:
+                text = stripper.feed(chunk)
+                if text:
+                    yield text
+            tail = stripper.flush()
+            if tail:
+                yield tail
 
         def text_delta(text: str, *, sequence_number: int | None = None) -> dict:
             nonlocal sequence
@@ -2732,7 +3480,8 @@ class ResponsesHandler:
                 question_id=question_id,
                 text="".join(parts),
                 events=tuple(events),
-                tool_rows=(),
+                # Only with an answer: the rows alone would save an empty one.
+                tool_rows=await screened_rows() if parts else (),
                 harness=DIRECT_HARNESS,
             )
             try:
@@ -2755,7 +3504,9 @@ class ResponsesHandler:
             only until ``lifecycle.shutdown_frame_deadline``, so its frame
             reaches the open stream before Uvicorn's request drain cuts it."""
             # A turn stopped before its answer started saves no answer row.
-            events = [text_delta("".join(parts), sequence_number=2), _DIRECT_MEMORY_READ.payload()] if parts else []
+            events = [
+                *lead_events, text_delta("".join(parts), sequence_number=2), _DIRECT_MEMORY_READ.payload(),
+            ] if parts else []
             if reason == "cancelled":
                 events.extend(stopped_turn_events(events))
             if lifecycle.shutdown_frame_deadline is None:
@@ -2774,42 +3525,76 @@ class ResponsesHandler:
         try:
             if await run_to_completion(start()) is None:
                 return
-            # Attributes the answer's model call to the conversation, as the
-            # gate's is; without it the call reaches MindsHub anonymous.
-            token = set_trace_context(TraceContext(
-                session_id=str(conv_id),
-                harness=self.harness_name,
-                tags=("cowork-direct",),
-                metadata={**trace_metadata, "correlation_id": corr},
-            ))
-            try:
-                answer = await direct_answer.start_answer(
-                    binding, history=history, needs_search=route.needs_search, ui_locale=self.ui_locale,
-                )
-            finally:
-                reset_trace_context(token)
-            if answer is None:
+            async def begin(sources: fast_search.WebSearch | None):
+                # Attributes the answer's model call to the conversation, as
+                # the gate's is; without it the call reaches MindsHub anonymous.
+                token = set_trace_context(TraceContext(
+                    session_id=str(conv_id),
+                    harness=self.harness_name,
+                    tags=("cowork-direct",),
+                    metadata={**trace_metadata, "correlation_id": corr},
+                ))
+                answer_with = self._grounded_binding(binding) if sources is not None else binding
+                try:
+                    return await direct_answer.start_answer(
+                        answer_with, history=history, needs_search=route.needs_search,
+                        ui_locale=self.ui_locale, sources=sources, has_files=route.has_files,
+                        unattended=self.schedule_id is not None,
+                    )
+                finally:
+                    reset_trace_context(token)
+
+            # The grounded answer starts at once, beside the results' screening,
+            # and nothing of it is shown until the screening passed what it
+            # read: its text is saved and later turns replay it to the agent.
+            # A source flagged: the answer starts again on the sources that
+            # passed. No screening in time (or none at all): it starts again as
+            # before the early search, on the model's own web search.
+            grounded = web.search if web is not None and web.screening is not None else None
+            opening = await begin(grounded)
+            if isinstance(opening, direct_answer.Delegated):
+                # Delegated before anything was shown: nothing grounded reached the person.
+                grounded = None
+            elif grounded is not None:
+                screened = await web.screened(wait=_GROUNDED_SCREEN_WAIT_SECONDS)
+                if screened is None or len(screened.results) < len(grounded.results):
+                    await opening.close()
+                    grounded = screened
+                    opening = await begin(grounded)
+            if isinstance(opening, direct_answer.Delegated):
                 # Fields, not template values: the log formatter drops those. A
                 # delegation here is Jev's wrong direct route, or a failure before
-                # the answer started.
+                # the answer started; `why` tells them apart.
                 logger.warning(
                     "Direct answer handed the turn to the agent",
                     extra={
                         "event": "direct_answer_delegated",
+                        "why": opening.why,
                         "model": binding.model,
+                        "grounded": grounded is not None,
                         **log_context(request_id=corr, conversation_id=conv_id),
                     },
                 )
                 # The agent's producer ends this turn, a Stop during it included.
                 delegated = True
-                await delegate()
+                if web_event is not None:
+                    # The sources went out for a direct answer: the app gets
+                    # them again for the agent, and replaces the first ones.
+                    await buffer.append("sse", {"sse": sse_frame(fast_search.SOURCES_EVENT, web.event(route="agent"))})
+                await delegate(opening.why)
                 return
+            answer = opening
 
             if first_take is not None:
                 first_take.cancel()
             from cowork.services.content_safety import ContentSafetySettings, MAX_CONTENT_CHARS, check_content
             first_text = answer.first_text
             remaining_text = answer.rest()
+            if _strips_citations(web, grounded=grounded is not None):
+                stripper = fast_search.CitationStripper(len(web.search.results))
+            if stripper is not None:
+                first_text = stripper.feed(first_text)
+                remaining_text = without_citations(remaining_text)
             if ContentSafetySettings().required:
                 held = [first_text]
                 size = len(first_text)
@@ -2851,6 +3636,7 @@ class ResponsesHandler:
             # Saved as one delta holding the whole answer, as the gate's direct
             # answers are: a reload replays the text, not its chunking.
             saved_events = [
+                *lead_events,
                 text_delta(text, sequence_number=2),
                 memory_frame,
                 *served_frames,
@@ -2973,6 +3759,7 @@ class ResponsesHandler:
         memory_off: bool = False,
         docs: bool = False,
         remote_docs: bool = False,
+        web: fast_search.WebHandoff | None = None,
     ):
         """Choose the streaming producer coroutine.
 
@@ -2992,6 +3779,10 @@ class ResponsesHandler:
 
         `docs` reaches only the in-process turn. A remote turn's pod gets the
         doc tools when `remote_docs` says so (ResponsesHandler._remote_docs).
+
+        `web` is the turn's search, whose results the caller already put in
+        `harness_input`: either producer saves it with the turn (its event,
+        and its tool rows ahead of the agent's own).
         """
         lifecycle = lifecycle if lifecycle is not None else TurnLifecycle(identity=RunIdentity(
             correlation_id=(turn_llm or {}).get("correlation_id") or str(uuid4()),
@@ -3016,6 +3807,7 @@ class ResponsesHandler:
                 # the turn's question and its revision labels read this.
                 question_text=_typed_text(harness_input),
                 remote_docs=remote_docs,
+                web=web,
             )
         return self._produce(
             lifecycle=lifecycle,
@@ -3032,6 +3824,7 @@ class ResponsesHandler:
             trace_metadata=trace_metadata,
             first_take=first_take,
             docs=docs,
+            web=web,
         )
 
     async def _resolve_skill_viewer(self, scope) -> None:
@@ -3049,7 +3842,7 @@ class ResponsesHandler:
             self._skill_viewer = None
 
     @staticmethod
-    def _stage_remote_workspace_files(session: ScopedSession, conv_id: UUID) -> None:
+    def _stage_remote_workspace_files(session: ScopedSession, conv_id: UUID) -> StagedWorkspace | None:
         """Stage the project-level files the pod can't otherwise see (the
         conversation's attachments and the project's anton.md instructions)
         into the conversation workspace on the shared mount, and seed this
@@ -3058,26 +3851,43 @@ class ResponsesHandler:
         The seeding call belongs here, not just behind ``GET /skills``: this
         runs before every remote turn, web or channel, and catches an org that
         chats before it ever opens the skills menu, as the turn's skills block
-        (remote_turn_skills) seeds again. Never fails the turn: a
-        staging error degrades to a turn without the missing piece."""
-        try:
-            from cowork.services.artifact_roots import project_artifacts_base
-            from cowork.services.files import stage_project_instructions
+        (remote_turn_skills) seeds again. A staging error degrades to a turn
+        without the missing piece.
 
-            conversation = ConversationService(session).get_conversation(conv_id)
-            project_path = conversation.project.path
+        Returns the project's folder, whose files stage_remote_workspace
+        copies next with no database session held (stage_project_files), or
+        None for a conversation in no project. A conversation that can't be
+        read raises: without its project, the copy an earlier turn left can't
+        be checked or emptied."""
+        from cowork.common.paths import makedirs_below_nofollow
+        from cowork.services.artifact_roots import project_artifacts_base
+        from cowork.services.files import stage_project_instructions
+
+        conversation = ConversationService(session).get_conversation(conv_id)
+        if conversation.project is None:
+            return None
+        project_path: str = conversation.project.path
+        staged = StagedWorkspace(str(conversation.project.id), project_path)
+        try:
+            stage_project_instructions(project_path, conv_id, strict=True)
+        except OSError as exc:
+            from cowork.services.project_file_copy import ProjectFilesRefusal, ProjectFilesRefused
+
+            raise ProjectFilesRefused(conv_id, ProjectFilesRefusal.INSTRUCTIONS) from exc
+        try:
             # ENG-2056: the pod mounts the PROJECT-level artifacts base (subPath
             # `.anton/artifacts`) at /project-artifacts, and a subPath mount needs
             # the directory to exist before the pod starts. Project creation does
             # not make it, so make it here — this is the one place that runs
             # before every remote turn. First in the block: the pod needs it even
-            # when a later staging step degrades.
-            project_artifacts_base(project_path).mkdir(parents=True, exist_ok=True)
+            # when a later staging step degrades. A link at either component
+            # must not redirect creation outside this project.
+            makedirs_below_nofollow(Path(project_path), target=project_artifacts_base(project_path))
             FileService(session).stage_conversation_attachments(conv_id, project_path)
-            stage_project_instructions(project_path, conv_id)
             SkillService(session.scope).ensure_builtin_skills()
         except Exception:
             logger.exception("[responses] failed to stage workspace files", extra=log_context(conversation_id=conv_id))
+        return staged
 
     @staticmethod
     def _remote_started_at(session: ScopedSession, conv_id: UUID) -> str | None:
@@ -3202,7 +4012,7 @@ class ResponsesHandler:
             return None
 
     @staticmethod
-    def _remote_memory(session: ScopedSession, conv_id: UUID) -> dict:
+    def _remote_memory(session: ScopedSession, conv_id: UUID, project_path: str | None) -> dict:
         """This project's shared memory slots for the pod.
 
         Personal/global memory is already mounted read-only per (org, user).
@@ -3212,8 +4022,9 @@ class ResponsesHandler:
         project memory rather than failing the turn.
         """
         try:
-            conversation = ConversationService(session).get_conversation(conv_id)
-            resolved = build_turn_memory(session.scope, conversation.project.path)
+            if project_path is None:
+                return {}
+            resolved = build_turn_memory(session.scope, project_path)
             project = resolved.get("project")
             return {"project": project} if project else {}
         except Exception:
@@ -3226,6 +4037,7 @@ class ResponsesHandler:
         conv_id: UUID,
         entries: list,
         principal: Principal | None,
+        dispatch_project_id: str | None,
     ) -> TurnMemoryWrite | None:
         """Apply what the pod asked to remember, re-anchoring the conversation
         first (like persist(): one deleted mid-turn must not write memory).
@@ -3234,17 +4046,65 @@ class ResponsesHandler:
         Honours the user's memory settings the way the desktop harness does:
         memory disabled, or the mode "off", writes nothing. A settings read that
         fails writes nothing either, like every other error on this path.
+        Each turn uses the settings it started with. Turning memory off
+        takes effect on the next turn.
 
         Never fails the turn — a lost memory is recoverable, a lost reply isn't.
         """
+        applied = ResponsesHandler._change_turn_memory(
+            session, conv_id, entries, principal, dispatch_project_id, apply=apply_turn_memory,
+        )
+        if applied is None:
+            return None
+        project_id, count = applied
+        logger.info(
+            "[responses] applied the memory entries a remote turn sent",
+            extra={"count": count, **log_context(conversation_id=conv_id)},
+        )
+        return turn_memory_write(entries, project_id, applied=count)
+
+    @staticmethod
+    def _persist_turn_memory_forget(
+        session: ScopedSession,
+        conv_id: UUID,
+        entries: list,
+        principal: Principal | None,
+        dispatch_project_id: str | None,
+    ) -> None:
+        """Remove the saved memory entries the pod asked to forget
+        (apply_turn_forget). A removal is a memory write, so it passes every
+        check _persist_turn_memory's write passes: the re-anchored
+        conversation, the memory settings, and the comparison side that never
+        writes. It never fails the turn either."""
+        removed = ResponsesHandler._change_turn_memory(
+            session, conv_id, entries, principal, dispatch_project_id, apply=apply_turn_forget,
+        )
+        if removed is not None:
+            _, count = removed
+            logger.info(
+                "[responses] removed the memory entries a remote turn asked to forget",
+                extra={"count": count, **log_context(conversation_id=conv_id)},
+            )
+
+    @staticmethod
+    def _change_turn_memory(
+        session: ScopedSession,
+        conv_id: UUID,
+        entries: list,
+        principal: Principal | None,
+        dispatch_project_id: str | None,
+        *,
+        apply: Callable[..., int],
+    ) -> tuple[UUID, int] | None:
+        """The body _persist_turn_memory and _persist_turn_memory_forget share:
+        Project entries require the same project at dispatch and at writeback.
+        Returns the current project and number of changes, or None for
+        no entries, memory off or a comparison side (turn_memory_writable), or
+        a failure, which this logs."""
         if not entries:
             return None
         try:
             settings = get_user_settings(session.scope)
-            if memory_reads_off(memory_enabled=settings.memory_enabled, memory_mode=settings.memory_mode):
-                logger.info("[responses] memory is off; dropped %d memory entr(ies) for conversation %s",
-                            len(entries), conv_id, extra=log_context(conversation_id=conv_id))
-                return
             conversation = ConversationService(session).get_conversation(conv_id)
             from cowork.models.project import Project
             from cowork.services.shared_resources import (
@@ -3254,40 +4114,38 @@ class ResponsesHandler:
             )
 
             access = SharedResourceAccess(session, principal)
-            project_id = conversation.project_id
             with access.coordination_lock(
                 PROJECT,
-                project_resource_key(project_id),
+                project_resource_key(dispatch_project_id or conversation.project_id),
             ):
-                # The turn may have waited behind rename/delete. Re-anchor both
-                # rows while holding the project lock and use only that current
-                # path for the contained memory mutation.
+                # Serialize project memory with rename/delete on its dispatch
+                # project. Read the conversation again after any wait so a
+                # move can only leave the personal tier available.
                 conversation = ConversationService(session).get_conversation(conv_id)
                 session.refresh(conversation)
-                if conversation.project_id != project_id:
-                    raise RuntimeError("Conversation project changed during memory write")
-                project = session.get(Project, project_id)
+                project = session.get(Project, conversation.project_id)
                 if project is None:
                     raise ValueError("Project not found")
                 session.refresh(project)
-                if is_comparison_sandbox(getattr(project, "name", None)):
-                    # A comparison side reads memory but never writes it,
-                    # same as the in-process harness's Cortex in "off" mode.
+                if not turn_memory_writable(settings, project_name=getattr(project, "name", None)):
+                    # Fields, not template values: the log formatter drops those.
                     logger.info(
-                        "[responses] dropped %d memory entr(ies) from comparison side %s",
-                        len(entries), conv_id,
+                        "[responses] memory is read-only in this conversation; "
+                        "dropped what a remote turn asked to save or remove",
+                        extra={"count": len(entries), **log_context(conversation_id=conv_id)},
                     )
-                    return
-                applied = apply_turn_memory(
+                    return None
+                # A moved conversation keeps its owner's personal memory. Its
+                # old pod cannot write into either project's shared store.
+                same_project = str(project.id) == dispatch_project_id
+                count = apply(
                     session.scope,
-                    project.path,
+                    project.path if same_project else None,
                     entries,
                     access=access,
-                    project_id=project.id,
+                    project_id=project.id if same_project else None,
                 )
-            logger.info("[responses] applied %d memory entr(ies) for conversation %s",
-                        applied, conv_id)
-            return turn_memory_write(entries, project.id)
+                return (project.id, count) if count else None
         except Exception:
             logger.exception("[responses] failed to apply memory", extra=log_context(conversation_id=conv_id))
             return None
@@ -3299,7 +4157,8 @@ class ResponsesHandler:
         """What a remote turn's pod is seeded with, read as one unit once the
         question is saved: the scrubbed history, where the project's artifacts
         live and who created the conversation, the project's memory when
-        ``with_memory``, its workspace, and when the conversation started. A
+        ``with_memory``, its workspace, when the conversation started, and
+        whether this server applies the memory changes the pod sends. A
         browser turn reads memory, which lives on the file store, so it reads
         this on the file store's threads (run_efs_unit); a channel turn never
         sends memory, and reads only rows here. Its skills block reads skill
@@ -3307,15 +4166,42 @@ class ResponsesHandler:
         store's threads (_produce_remote, remote_turn_events)."""
         history, seed_info = ResponsesHandler._remote_seed_history(session, conv_id)
         workspace = ResponsesHandler._remote_workspace(session, conv_id)
+        target = ResponsesHandler._remote_memory_target(session, conv_id, workspace)
         return _RemoteTurnInputs(
             history=history,
             seed_info=seed_info,
             artifacts=ResponsesHandler._remote_artifacts_context(session, conv_id),
-            memory=ResponsesHandler._remote_memory(session, conv_id) if with_memory else None,
+            memory=ResponsesHandler._remote_memory(session, conv_id, target.project_path) if with_memory else None,
             workspace=workspace,
             started_at=ResponsesHandler._remote_started_at(session, conv_id),
             files=ResponsesHandler._remote_agent_files(session, conv_id, workspace=workspace),
+            memory_target=target,
         )
+
+    @staticmethod
+    def _remote_memory_target(
+        session: ScopedSession, conv_id: UUID, workspace: RemoteWorkspace | None,
+    ) -> _TurnMemoryTarget:
+        """Pin the project that supplied memory and whether this turn may change it."""
+        try:
+            project = ConversationService(session).get_conversation(conv_id).project
+            project_id = str(project.id)
+            if workspace is not None and workspace.project_id != project_id:
+                # A move between the workspace and policy reads leaves the
+                # actual dispatch project without a verified write policy.
+                return _TurnMemoryTarget(None, None, False)
+            writable = turn_memory_writable(get_user_settings(session.scope), project_name=project.name)
+            if workspace is not None and is_comparison_sandbox(workspace.project_name):
+                writable = False
+            if workspace is None and session.scope.org_mode:
+                # The pod uses the organization's default workspace. Its
+                # personal tier can still be addressed by the authenticated caller.
+                return _TurnMemoryTarget(None, None, writable)
+            return _TurnMemoryTarget(project_id, project.path, writable)
+        except Exception:
+            logger.exception("[responses] failed to resolve the remote turn's memory policy; memory is read-only",
+                             extra=log_context(conversation_id=conv_id))
+            return _TurnMemoryTarget(None, None, False)
 
     @staticmethod
     def _remote_seed_history(session, conv_id) -> tuple[list[dict], dict | None]:
@@ -3452,6 +4338,7 @@ class ResponsesHandler:
         memory_off: bool = False,
         remote_docs: bool = False,
         question_text: str | None = None,
+        web: fast_search.WebHandoff | None = None,
     ) -> None:
         """Remote-backend counterpart of _run_turn: pipe the pod's replies
         through the same SSE formatter as the in-process path (full step /
@@ -3459,9 +4346,10 @@ class ResponsesHandler:
 
         Its database work runs as units (cowork.db.units), so it holds no
         pooled connection while the pod answers, and a wait for one never
-        stalls the event loop. Staging the workspace is the first unit. The
-        next saves the question (pending) under the conversation's
-        write lock. What the pod is seeded with is read in one unit when the
+        stalls the event loop. The first unit saves the question (pending)
+        under the conversation's write lock, so a turn that ends while its
+        workspace is staged, the next unit, still keeps its question. What
+        the pod is seeded with is read in one unit when the
         reply stream starts (get_ordered_messages leaves the pending row out,
         so the current input isn't replayed). Memory and compaction the pod
         reports are saved as they arrive, the artifacts it created are
@@ -3477,7 +4365,8 @@ class ResponsesHandler:
         # construction, never from request state.
         scope = scope_from_principal(self.principal)
         collected_text: list[str] = []
-        collected_events: list[dict] = []
+        # The turn's search results event first, as the stream sent it (handle()).
+        collected_events: list[dict] = _web_lead_events(web)
         # This turn's tool block-rows, for LLM-history persistence only. Kept
         # out of collected_events: the client rebuilds its UI from those, and
         # tool rows are hidden from the UI (mirrors _run_turn's event_sink).
@@ -3827,7 +4716,11 @@ class ResponsesHandler:
                 events=tuple(_with_moved_paths(
                     collected_events, turn_artifacts.moved_folders if turn_artifacts is not None else {},
                 )),
-                tool_rows=tuple(turn_rows) if clean else (),
+                # The search's rows are whole pairs, so they are kept on any ending.
+                tool_rows=(
+                    *_web_rows(web.agent_search if web else None, "".join(collected_text), turn_rows if clean else ()),
+                    *(tuple(turn_rows) if clean else ()),
+                ),
                 harness=harness_id,
             )
             try:
@@ -3949,6 +4842,8 @@ class ResponsesHandler:
             seed = await run_efs_unit(
                 partial(self._read_remote_turn_inputs, conv_id=conv_id, with_memory=not memory_off), scope=scope
             )
+            if staged_workspace is not None:
+                staged_workspace.check(conv_id, seed.workspace)
             # The skills the caller sees, the pod's whole recallable set
             # (remote_turn_skills). It seeds the built-in skills and reads
             # each selected skill's folder, so it runs on the file store's
@@ -4148,6 +5043,7 @@ class ResponsesHandler:
                 # a bounded, sheddable wire block. Skills travel as the
                 # caller's whole recallable set (remote_turn_skills).
                 memory=seed.memory,
+                memory_writable=seed.memory_target.writable and not memory_off,
                 memory_off=memory_off,
                 skills=with_docs_skill(skills) if doc_tools is not None else skills,
                 workspace=seed.workspace,
@@ -4260,13 +5156,17 @@ class ResponsesHandler:
                         continue
                     for event in step_stream_events(data):
                         yield event
-                elif kind == "turn_memory":
+                elif kind in ("turn_memory", "turn_memory_forget"):
+                    if memory_off or not seed.memory_target.writable:
+                        continue
                     await save_turn_memory(
+                        dispatch_project_id=seed.memory_target.project_id,
                         conv_id=conv_id,
                         entries=data.get("entries") or [],
                         principal=self.principal,
                         scope=scope,
                         request_id=corr,
+                        forget=kind == "turn_memory_forget",
                     )
                 elif kind == "turn_history":
                     # Sanitized at the boundary (remote_turn_history): the pod
@@ -4380,17 +5280,21 @@ class ResponsesHandler:
                 )
 
         try:
-            # Stage attachments + project instructions before the pod runs.
-            await stage_remote_workspace(conv_id=conv_id, scope=scope)
             # Save the question (pending) as this producer's first write
             # (ENG-1231); see the note in handle(). Committed before
             # streaming, so a refresh/reconnect mid-turn shows the question
-            # via /items.
+            # via /items. Before staging too: the first copy of a project's
+            # files can take seconds, and a Stop or a refusal during it then
+            # ends a turn whose question is saved.
             await run_to_completion(start())
+            # Stage attachments, project instructions and the project's files
+            # before the pod runs.
+            staged_workspace = await stage_remote_workspace(conv_id=conv_id, scope=scope)
             first = True
             completed_frame: str | None = None
             async for sse in format_responses_stream(
                 replies_as_stream_events(), model or "", event_sink, routers=await self._router_ids(bound_scope=True),
+                **self._formatter_sources(web),
             ):
                 event_type = self._sse_event_type(sse)
                 if first_take is not None and first_take_clears(event_type, sse):
@@ -4517,17 +5421,38 @@ class ResponsesHandler:
             collected_events.extend(stopped_turn_events(collected_events))
             await run_to_completion(end_turn("cancelled"))
         except Exception as exc:
-            if isinstance(exc, PoolTimeoutError):
-                # No database connection freed in time. The frame says so with
-                # the wait, as a refused request's 503 does. friendly_turn_error
-                # answers a pool timeout at its first check, from the cached
-                # POOL_TIMEOUT alone, so it runs inline.
+            from cowork.services.project_file_copy import ProjectFilesRefused
+
+            if isinstance(exc, (PoolTimeoutError, FilesystemBusy)):
+                # No database connection or file store slot freed in time.
+                # The frame says so with the wait, as a refused request's 503
+                # does. friendly_turn_error answers either at its first
+                # check, from the cached POOL_TIMEOUT alone, so it runs
+                # inline.
                 code, message = friendly_turn_error(exc)
                 retry_after = busy_retry_seconds()
                 extra: dict = {"retry_after": retry_after, "retry_at": retry_at_instant(retry_after)}
                 logger.warning(
-                    "[responses] remote turn for conversation %s correlation_id=%s found no free "
-                    "database connection", conv_id, corr, extra={"request_id": corr},
+                    "[responses] remote turn found no free database connection or file store slot",
+                    extra={
+                        "event": "remote_turn_busy",
+                        # A file store refusal names the limit and the share
+                        # (FilesystemBusy); a pool timeout has neither.
+                        "limiter": getattr(exc, "limiter", None),
+                        "share": getattr(exc, "share", None),
+                        **log_context(request_id=corr, conversation_id=conv_id),
+                    },
+                )
+            elif isinstance(exc, ProjectFilesRefused):
+                # The copy logged why at ERROR or WARNING already.
+                code, message, extra = GENERIC_TURN_ERROR_CODE, PROJECT_FILES_REFUSED_MESSAGE, {}
+                logger.warning(
+                    "[responses] remote turn refused: its copy of the project's files was refused",
+                    extra={
+                        "event": "remote_turn_refused",
+                        "refusal": exc.refusal.value,
+                        **log_context(request_id=corr, conversation_id=conv_id),
+                    },
                 )
             else:
                 code, message, extra = GENERIC_TURN_ERROR_CODE, GENERIC_TURN_ERROR_MESSAGE, {}
@@ -4582,6 +5507,7 @@ class ResponsesHandler:
         lifecycle: TurnLifecycle | None = None,
         first_take: FirstTake | None = None,
         docs: bool = False,
+        web: fast_search.WebHandoff | None = None,
     ) -> None:
         """Detached producer: run the turn and write events to the buffer.
 
@@ -4600,7 +5526,8 @@ class ResponsesHandler:
         # construction, never from request state.
         scope = scope_from_principal(self.principal)
         collected_text: list[str] = []
-        collected_events: list[dict] = []
+        # The turn's search results event first, as the stream sent it (handle()).
+        collected_events: list[dict] = _web_lead_events(web)
         turn_rows: list[dict] = []
         persisted = False
         # Send time captured before the turn
@@ -4645,7 +5572,7 @@ class ResponsesHandler:
                 question_id=question_id,
                 text="".join(collected_text),
                 events=tuple(collected_events),
-                tool_rows=tuple(turn_rows),
+                tool_rows=(*_web_rows(web.agent_search if web else None, "".join(collected_text), turn_rows), *turn_rows),
                 harness=harness_id,
             )
             try:
@@ -4758,6 +5685,7 @@ class ResponsesHandler:
             async with model_wait.running(buffer=buffer):
                 async for sse_string in harness.formatter(
                     stream, model, event_sink, form_blocks=True, routers=await self._router_ids(),
+                    **self._formatter_sources(web),
                 ):
                     if lifecycle.discarded:
                         # A frame sent after a turn delete's cancel landed, such
@@ -5137,10 +6065,12 @@ class ResponsesHandler:
         conversation_id: UUID,
         model: str,
         original_content,
+        web: fast_search.WebHandoff | None = None,
         *, observation: TurnObservation | None = None,
     ) -> Response:
         collected_text: list[str] = []
-        collected_events: list[dict] = []
+        # The turn's search results event first, as the streamed producers save it.
+        collected_events: list[dict] = _web_lead_events(web)
         turn_rows: list[dict] = []
         # The answer's figure_sources event, which the response carries too.
         figure_sources: FigureSources | None = None
@@ -5162,7 +6092,9 @@ class ResponsesHandler:
 
         try:
             routers = await self._router_ids()
-            async for frame in self._get_harness().formatter(stream, model, event_sink, routers=routers):
+            async for frame in self._get_harness().formatter(
+                stream, model, event_sink, routers=routers, **self._formatter_sources(web),
+            ):
                 if observation is not None:
                     frame = self._inject_created(frame, conversation_id, observation.context.harness,
                                                  run_id=observation.context.run_id)
@@ -5254,7 +6186,9 @@ class ResponsesHandler:
             )
             assistant_message = service.save_assistant_turn(
                 conversation_id, assistant_text, collected_events,
-                harness=harness_id, tool_rows=turn_rows,
+                harness=harness_id, tool_rows=[
+                    *_web_rows(web.agent_search if web else None, assistant_text, turn_rows), *turn_rows,
+                ],
             )
             return _turn_anchor_id(user_message, assistant_message)
 
@@ -5426,7 +6360,7 @@ class ResponsesHandler:
         )
 
 
-async def stage_remote_workspace(*, conv_id: UUID, scope: TenantScope) -> None:
+async def stage_remote_workspace(*, conv_id: UUID, scope: TenantScope) -> StagedWorkspace | None:
     """Stage what a remote turn's pod reads from the shared mount
     (ResponsesHandler._stage_remote_workspace_files), in a unit on the file
     store's threads (run_efs_unit), before the pod runs. The browser and the
@@ -5435,36 +6369,184 @@ async def stage_remote_workspace(*, conv_id: UUID, scope: TenantScope) -> None:
     hold at most EFS_UNIT_SLOTS of the database unit slots, so database units
     keep the rest.
 
+    Then it copies the project's files into the conversation's project-files
+    folder (stage_project_files) on the file store's threads with no database
+    session held, since a first copy can take seconds. The copy first takes
+    one of the event loop's copy slots (run_efs_copy), so copies never hold
+    every file store slot. The walk and the copying stop at the time budget
+    (TurnQueueSettings.project_files_copy_seconds); removing stale copies and
+    saving the copy's record run after it. It logs one
+    ``project_files_staged`` line per turn, worded by the copy's outcome. A
+    project whose folder is outside the organization's projects store copies
+    nothing, and its turn runs (ProjectFilesOutcome.SKIPPED).
+
+    Once the copy ends, cancelled or not, it reads the conversation's row
+    again, and that check and its removal run to their end even when the turn
+    is cancelled meanwhile. A conversation deleted since the staging unit
+    read it gets its folder and the copy's record removed, and one moved to
+    another project gets its copy removed from the project it left
+    (_remove_copy_if_conversation_gone); the line then says
+    CONVERSATION_GONE.
+
     A full pool or a busy file store is not a missing file: PoolTimeoutError
     and FilesystemBusy propagate, so the turn is refused rather than run
     without what the user sent. Staging itself degrades on its own, so any
-    other failure is the unit's own connect or commit; it is logged, and the
-    turn runs without the staged files.
+    other failure is the unit's own connect or commit, or a conversation
+    that can't be read. Once the project's folder is known, that is logged
+    and the copy still runs. When it is not known, the copy an earlier turn
+    left can't be checked or emptied, so the error propagates and the turn is
+    refused, as it is when the copy is refused (ProjectFilesRefused).
     """
+    from cowork.services.project_file_copy import (
+        OUTCOME_LOG_MESSAGES,
+        ProjectFilesOutcome,
+        ProjectFilesRefused,
+        stage_project_files,
+    )
+
+    resolved: list[StagedWorkspace | None] = []
+
+    def staging(session: ScopedSession) -> None:
+        # Kept outside the unit, so a commit that fails after staging ran
+        # still leaves the copy its project's folder.
+        resolved.append(ResponsesHandler._stage_remote_workspace_files(session, conv_id))
+
     try:
-        await run_efs_unit(
-            partial(ResponsesHandler._stage_remote_workspace_files, conv_id=conv_id), scope=scope,
-        )
+        await run_efs_unit(staging, scope=scope)
     except (PoolTimeoutError, FilesystemBusy):
         raise
     except Exception:
         logger.exception(
             "[responses] failed to stage workspace files", extra=log_context(conversation_id=conv_id),
         )
+        if not resolved:
+            raise
+    workspace = resolved[0]
+    if workspace is None:
+        return None
+    project_path = workspace.path
+    try:
+        staged = await run_efs_copy(partial(stage_project_files, project_path, conv_id, scope=scope), scope=scope)
+    except asyncio.CancelledError:
+        # A conversation delete cancels its turn (registry.discard), and a
+        # copy that started runs to its end first (run_efs_copy), so it may
+        # have made the deleted conversation's folder again.
+        await run_to_completion(_remove_copy_if_conversation_gone(project_path, conv_id, scope=scope))
+        raise
+    if (
+        # A cancel while the removal waits for its file store slot would
+        # otherwise leave the copy for good (run_efs).
+        await run_to_completion(_remove_copy_if_conversation_gone(project_path, conv_id, scope=scope))
+        # A refused copy still refuses the turn, below.
+        and staged.outcome is not ProjectFilesOutcome.REFUSED
+    ):
+        # What this turn wrote stays its cost; none of it is kept.
+        staged = staged._replace(outcome=ProjectFilesOutcome.CONVERSATION_GONE, files=0, bytes=0)
+    # WARNING, not INFO: the hosted LOG_LEVEL is WARNING, and this line is
+    # the per-turn cost of the copy. Fields, not template values: the log
+    # formatter drops those.
+    logger.warning(
+        OUTCOME_LOG_MESSAGES[staged.outcome],
+        extra={
+            "event": "project_files_staged",
+            "outcome": staged.outcome.value,
+            "files": staged.files,
+            "bytes": staged.bytes,
+            "copied": staged.copied,
+            "copied_bytes": staged.copied_bytes,
+            "not_copied": staged.not_copied,
+            "duration_ms": staged.elapsed_ms,
+            **({"refusal": staged.refusal.value} if staged.refusal is not None else {}),
+            **log_context(conversation_id=conv_id),
+        },
+    )
+    if staged.outcome is ProjectFilesOutcome.REFUSED:
+        raise ProjectFilesRefused(conv_id, staged.refusal)
+    return None if staged.outcome is ProjectFilesOutcome.SKIPPED else workspace
+
+
+@dataclass(frozen=True)
+class _ConversationAfterCopy:
+    """A conversation's row as its staging reads it again once the copy of
+    its project's files ends."""
+
+    exists: bool
+    #: The folder of the project it is in now; None when it is in none.
+    project_path: str | None
+
+
+async def _remove_copy_if_conversation_gone(project_path: str, conv_id: UUID, *, scope: TenantScope) -> bool:
+    """Remove the copy a turn just made of the project's files at
+    ``project_path`` when its conversation is no longer in that project once
+    the copy ends, and say whether it did.
+
+    A delete or a move that lands after the staging unit read the
+    conversation and before the copy opened its folder removes what is there
+    then, and the copy makes the folder, its copies and its record again. A
+    conversation deleted since then gets its folder and the copy's record
+    removed (remove_deleted_conversations_copy). One moved to another project
+    gets its copy removed from the project it left (remove_project_files_copy),
+    since the turn's pod mounts the new project's folder, which the turn's
+    inputs read after staging (ResponsesHandler._read_remote_turn_inputs). A
+    project renamed since then took the copy with its folder, so nothing is
+    found to remove.
+
+    The removal waits for its file store slot as long as it takes
+    (``run_efs`` with no deadline): nothing else removes them. A read or a
+    removal that fails, a busy pool's included, is logged and answers False,
+    and the turn goes on, as it does when staging's own unit fails."""
+    from cowork.services.project_file_copy import remove_deleted_conversations_copy, remove_project_files_copy
+
+    def read_row(session: ScopedSession) -> _ConversationAfterCopy:
+        conversation = ConversationService(session)._owned(conv_id)
+        if conversation is None:
+            return _ConversationAfterCopy(exists=False, project_path=None)
+        project = conversation.project
+        return _ConversationAfterCopy(exists=True, project_path=None if project is None else project.path)
+
+    try:
+        row = await run_db(read_row, scope=scope)
+        if row.exists:
+            if row.project_path == project_path:
+                return False
+            return await run_efs(
+                partial(remove_project_files_copy, project_path, conv_id, scope=scope), scope=scope, deadline=False,
+            )
+        await run_efs(
+            partial(remove_deleted_conversations_copy, project_path, conv_id, scope=scope),
+            scope=scope, deadline=False,
+        )
+    except Exception:
+        logger.warning(
+            "[responses] could not check a conversation is still there after its project files copy",
+            exc_info=True,
+            extra={"event": "project_files_gone_check_failed", **log_context(conversation_id=conv_id)},
+        )
+        return False
+    return True
 
 
 async def save_turn_memory(
     *,
     conv_id: UUID,
     entries: list,
+    dispatch_project_id: str | None,
     principal: Principal | None,
     scope: TenantScope,
     request_id: str | None,
+    forget: bool = False,
 ) -> None:
     """Apply what a remote turn's pod asked to remember, in a unit on the
     file store's threads (run_efs_unit), as it arrives: the memory store
     lives on the file store. The browser and the channel producers both save
-    memory here. A save that wrote starts compaction of the tiers it wrote to,
+    memory here. The dispatch project ID pins the shared store for this
+    pod even if its conversation moves. With ``forget`` the entries are the saved entries the pod
+    asked to remove (_persist_turn_memory_forget). Both producers await this
+    before they read the next reply, so a removal and a write apply in the
+    order the pod sent them: anton sends memory_forget before memory
+    (anton/cloud_turn/contract.py), so a removal never takes a line the turn
+    saves again.
+    A save that wrote starts compaction of the tiers it wrote to,
     when COWORK_TURN_MEMORY_COMPACTION_ENABLED is on.
 
     Never fails the turn: a lost memory is recoverable, a lost reply isn't.
@@ -5474,11 +6556,12 @@ async def save_turn_memory(
     """
     if not entries:
         return
+    persist = ResponsesHandler._persist_turn_memory_forget if forget else ResponsesHandler._persist_turn_memory
     try:
         written = await run_efs_unit(
             partial(
-                ResponsesHandler._persist_turn_memory,
-                conv_id=conv_id, entries=entries, principal=principal,
+                persist,
+                conv_id=conv_id, entries=entries, principal=principal, dispatch_project_id=dispatch_project_id,
             ),
             scope=scope,
         )

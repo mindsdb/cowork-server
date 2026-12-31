@@ -15,7 +15,7 @@ from cowork.factory.measurement_contracts import EventSource
 from cowork.factory.models import AskRow
 from cowork.factory.permission_choices import PermissionChoice
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission
-from cowork.factory.work_item_contracts import FlowAgent, WorkItemMode, WorkItemRepository, WorkKind
+from cowork.factory.work_item_contracts import FlowAgent, SubSessionStart, WorkItemMode, WorkItemRepository, WorkKind
 from cowork.harnesses.memory.registry import StandardSlot
 
 Harness = Literal["claude_code", "codex_tab", "codex_engine", "anton"]
@@ -198,6 +198,10 @@ class Proposal(BaseModel):
     flow_agent: FlowAgent
     work_item_id: str | None = None
     work_kind: WorkKind | None = None
+    # A resolved family follows the active sign-in until the user chooses a model.
+    model_alias: ModelId | None = Field(default=None, exclude_if=lambda alias: alias is None)
+    # The signed preview can no longer start as shown. Wait for the person to confirm the new pick.
+    unavailable_suggested_model: bool = Field(default=False, exclude_if=lambda value: not value)
     start_line: str
     harness: Harness
     launch_mode: Literal["own_login", "mindshub"] | None = None
@@ -223,7 +227,8 @@ class Proposal(BaseModel):
     #: so no card shows them and no launch records them.
     recommended_harness: Harness | None = None
     recommended_model: ModelId | None = None
-    recommended_effort: ClaudeStartEffort | CodexEffort | None = None
+    #: An engine hand-off can inherit "none" or "minimal" even though agents cannot request those levels.
+    recommended_effort: ReasoningEffort | None = None
     recommended_ultracode: bool | None = None
     recommended_mode: WorkItemMode | None = None
     parts_requested: int | None = Field(default=None, ge=1)
@@ -255,6 +260,14 @@ class Proposal(BaseModel):
     #: where the kind's row can't take them, so a later kind may take them again. The sidecar's own: the window reads
     #: ``own_picks``.
     own_effort: OwnEffort | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: What a sub-session's start fixed; None on every other agent's proposal.
+    sub_session: SubSessionStart | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _only_a_sub_session_has_a_parent(self) -> Self:
+        if (self.sub_session is not None) != (self.flow_agent == "sub_session"):
+            raise ValueError("a sub-session's proposal, and no other, names its parent")
+        return self
 
     @model_validator(mode="after")
     def _effort_fits_the_harness(self) -> Self:
@@ -293,7 +306,7 @@ class SuggestedPicks(BaseModel):
 SentBack = Literal["starts", "waits"]
 
 #: The agent's own work that a Sign off leads to when it opens no next agent (``SignOffThen.goes_on``): its draft PR
-#: requests, Plan's Linear ticket, or the agent's own next step, such as Review's Ask for reviews. Mirrored in
+#: requests, Plan's Linear ticket, or the agent's own next step, such as PR review's Post or Review's closing note. Mirrored in
 #: cowork's ``src/renderer/cowork/factory/asks/types.ts``.
 SignOffGoesOn = Literal["draft_pr", "linear_ticket", "own_work"]
 
@@ -311,6 +324,7 @@ class NextStagePick(BaseModel):
     model: ModelId | None = None
     effort: ReasoningEffort | None = None
     ultracode: bool = False
+    model_alias: ModelId | None = Field(default=None, exclude_if=lambda alias: alias is None)
 
 
 class SignOffThen(BaseModel):
@@ -852,6 +866,11 @@ class OpenAsk(Ask):
     rule_publication_pending: bool = Field(default=False, exclude_if=lambda value: not value)
     opened_seq: int = 0
     project_id: str
+    #: In org mode, the person whose agent or window opened the ask; left out on the desktop.
+    author_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The ask is another person's, and the words that person typed were left out of it
+    #: (``hidden_prompts``). An ask that held none says nothing.
+    prompt_hidden: bool = Field(default=False, exclude_if=lambda value: not value)
     #: Who opened the ask: ``engine`` for a Codex engine's own approval or
     #: question, ``mcp`` for an agent's ``ask_user`` call, and so on.
     source: EventSource

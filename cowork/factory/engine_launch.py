@@ -16,6 +16,7 @@ from cowork.coding.contracts import CodingSession, SessionCreateRequest, TaskMod
 from cowork.coding.service_turns import FolderBusy
 from cowork.coding.session_factory import FactoryTaskWorkspace
 from cowork.coding.workspace import WorkspaceError
+from cowork.factory.ask_records import proposal_of
 from cowork.factory.branch_worktrees import WorktreeHeld, release_in_transaction
 from cowork.factory.contract import GoCheckAnswer, GoCheckRequest
 from cowork.factory.go_records import GoPick, engine_go_holds, engine_task_mode
@@ -29,7 +30,7 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.project_extra_folders import go_extra_folders
 from cowork.factory.session_launches import LaunchSequenceError, last_launch_state_in_transaction
 from cowork.factory.starter_skills import launch_skills_instruction
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
+from cowork.factory.work_item_contracts import DETACHED_AGENTS, NO_CODE_AGENTS, FlowAgent
 from cowork.factory.worktrees import SessionNotFound, WorktreeRefused, engine_workspaces, release_worktrees, session_worktree_lock
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
@@ -109,6 +110,8 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
             row, pick, item = approved_launch(session=session, request=request)
             # Only the coordinator launches on no work item, and it runs in a hosted tab.
             assert item is not None
+            proposal = proposal_of(row=row)
+            sub_session = proposal.sub_session.link if proposal is not None and proposal.sub_session is not None else None
             opening = (ask_id, row.opened_seq)
             release_preparation = partial(
                 _release_preparation, db_uri=db_uri, session_id=session_id, owner=row.user_id, opening=opening,
@@ -143,6 +146,7 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
                 task_mode=codex_task_mode(pick.flow_agent), workspace_mode=WorkspaceMode.in_place,
                 permission_mode=engine_task_mode(
                     pick=pick, project_mode=project_permission_mode(session=session, project_id=item.project_id),
+                    may_write=sub_session is None or sub_session.may_write,
                 ),
                 reasoning_effort=pick.effort,
                 # Code turns web search on for new tasks; a Factory agent starts with its network off
@@ -155,7 +159,9 @@ def launch_engine(*, db_uri: str, request: GoCheckRequest, create_task: EngineTa
                     session_id=session_id, folders=folders, skill_names=names,
                     skill_layers=skill_layers, skill_graph=graph, skill_snapshot_failed=release_preparation,
                     db_uri=db_uri, before_start=bind, start_failed=start_failed,
-                    permission_mode=body.permission_mode, writes_code=pick.flow_agent not in NO_CODE_AGENTS,
+                    permission_mode=body.permission_mode,
+                    writes_code=sub_session.may_write if sub_session is not None else pick.flow_agent not in NO_CODE_AGENTS,
+                    plans_first=sub_session is None,
                 ),
             )
         except GoRefused:
@@ -190,9 +196,10 @@ def codex_task_mode(flow_agent: FlowAgent) -> TaskMode:
     Codex's plan collaboration mode keeps the model from calling Cowork's tools,
     so an agent that writes no code runs in build mode, held to reading by its
     Read only sandbox and a permission setting nobody can change. An agent that
-    writes code plans first.
+    writes code plans first. A sub-session starts in build mode too: one that may
+    write works under the plan its parent's go approved.
     """
-    return "build" if flow_agent in NO_CODE_AGENTS else "plan"
+    return "build" if flow_agent in DETACHED_AGENTS else "plan"
 
 
 def _go_still_holds(*, db_uri: str, row: AskRow, pick: GoPick) -> bool:

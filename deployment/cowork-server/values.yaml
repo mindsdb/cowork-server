@@ -153,6 +153,12 @@ deployment:
   # off; an environment turns it on in its own file, last of the three custom
   # MCP switches, after auth's and the gateway's.
   customMcpTurnsEnabled: "false"
+  # Starts the turn's web search at the same time as Jev's decision
+  # (COWORK_TURN_SPECULATIVE_SEARCH_ENABLED), so every short message reaches the
+  # search provider before Jev says whether it needs the web. On in the base, so
+  # dev and PR environments measure it; staging and prod set "false" until the
+  # owner signs off on that privacy and billing trade. Off in the code.
+  speculativeSearchEnabled: "true"
   # The realtime WebSocket: COWORK_WS_ENABLED and the /api/v1/ws Ingress
   # (templates/ingress-websocket.yaml). On in the base because a PR
   # environment renders values.yaml alone.
@@ -537,6 +543,8 @@ deployment:
       value: '{{ $.Values.customApiTurnsEnabled }}'
     - name: COWORK_TURN_CUSTOM_MCP_ENABLED
       value: '{{ $.Values.customMcpTurnsEnabled }}'
+    - name: COWORK_TURN_SPECULATIVE_SEARCH_ENABLED
+      value: '{{ $.Values.speculativeSearchEnabled }}'
     - name: COWORK_WS_ENABLED
       value: '{{ $.Values.websocketEnabled }}'
     # The ids of the organizations the Factory is offered to, comma-separated.

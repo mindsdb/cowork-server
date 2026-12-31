@@ -43,11 +43,16 @@ _KEPT_TAIL_ONLY = re.compile(_KEPT_TAIL)
 #: key of its own, such as YAML's ``name:`` or an env file's ``NAME=value``,
 #: so a key with no value never takes the next key's line.
 _VALUE_GAP = r"[ \t]*(?:[\r\n]\s*(?![\w.-]+:(?:\s|\Z)|[\w.-]+=[^\s=]))?"
+#: The parameter of GitHub's single sign-on link, ``https://github.com/orgs/example/sso?authorization_request=...``. A
+#: person must open that link to lift the refusal it comes with, so the parameter stays. The host isn't checked, so the
+#: same link of a GitHub Enterprise host stays too. The scan goes on after the parameter's name, so a credential beside
+#: it is still removed.
+_SIGN_ON_REQUEST = r"(?<=/sso\?)authorization_request=(?!(?:bearer|basic|token)\s)\w"
 _SENSITIVE_TEXT = re.compile(
     # Every label starts with one of these letters, so the scan passes any
     # other position without trying each word. A new word's first letter
     # goes here too.
-    r"(?i)(?=[acdpst_])"
+    rf"(?i)(?=[acdpst_])(?!{_SIGN_ON_REQUEST})"
     r"(?P<label>(?P<name>(?:authorization|api[_-]?key|(?:access[_-]?)?token|password"
     r"|secret[_-]?(?:access[_-]?)?key|secret|private[_-]?key|cookie|dockerconfigjson|dockercfg"
     r"|client[_-]key[_-]data|tls\.key|smtppass)"

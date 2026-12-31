@@ -550,7 +550,7 @@ def _make_artifact(project_root: Path, slug: str, conversation_id: str) -> Path:
 
 
 def test_an_artifact_that_cannot_be_moved_keeps_the_sandbox_and_a_retry_moves_it(client, monkeypatch):
-    from cowork.services import task_objects
+    from cowork.services import artifact_move
 
     body = _create(client).json()
     a = body["sides"][0]
@@ -558,12 +558,12 @@ def test_an_artifact_that_cannot_be_moved_keeps_the_sandbox_and_a_retry_moves_it
     _make_artifact(sandbox, "report", a["conversationId"])
     target = _real_project(client, "artifact-target")
     url = f"/api/v1/comparisons/{body['id']}/sides/a/continue"
-    real_move = task_objects.shutil.move
+    real_move = artifact_move.dir_rename
 
-    def refuse(src, dst):
-        raise PermissionError(13, "Permission denied", src)
+    def refuse(source, source_name, *_destination):
+        raise PermissionError(13, "Permission denied", source_name)
 
-    monkeypatch.setattr(task_objects.shutil, "move", refuse)
+    monkeypatch.setattr(artifact_move, "dir_rename", refuse)
     first = client.post(url, json={"projectId": target["id"]})
 
     assert first.status_code == 200, first.text
@@ -572,13 +572,66 @@ def test_an_artifact_that_cannot_be_moved_keeps_the_sandbox_and_a_retry_moves_it
     assert _project(a["projectId"]) is not None
     assert client.get(f"/api/v1/comparisons/{body['id']}").json()["sides"][0]["carryIncomplete"] is True
 
-    monkeypatch.setattr(task_objects.shutil, "move", real_move)
+    monkeypatch.setattr(artifact_move, "dir_rename", real_move)
     again = client.post(url, json={"projectId": target["id"]})
 
     assert again.json()["carriedAll"] is True
     assert (Path(target["path"]) / ".anton" / "artifacts" / "report" / "index.html").is_file()
     assert _project(a["projectId"]) is None
     assert client.get(f"/api/v1/comparisons/{body['id']}").json()["sides"][0]["carryIncomplete"] is False
+
+
+@pytest.mark.parametrize("replacement", ["file", "link", "blocked-root"])
+def test_an_indexed_refusal_keeps_the_row_and_sandbox_until_retry(client, tmp_path, replacement):
+    from cowork.models.task_object import TaskObject
+    from cowork.services.task_objects import TaskObjectService
+
+    body = _create(client).json()
+    side = body["sides"][0]
+    conversation_id = UUID(side["conversationId"])
+    project_id = UUID(side["projectId"])
+    sandbox = Path(_project(project_id).path)
+    folder = _make_artifact(sandbox, "report", str(conversation_id))
+    target = _real_project(client, "retry-index")
+    url = f"/api/v1/comparisons/{body['id']}/sides/a/continue"
+
+    with get_open_session() as raw:
+        session = ScopedSession(raw, LOCAL_SCOPE)
+        TaskObjectService(session).index_artifact(conversation_id, project_id, "report")
+
+    def indexed_project():
+        with get_open_session() as raw:
+            session = ScopedSession(raw, LOCAL_SCOPE)
+            row = session.exec(session.select(TaskObject).where(TaskObject.conversation_id == conversation_id)).one()
+            return row.project_id
+
+    displaced = folder.parent if replacement == "blocked-root" else folder
+    saved = tmp_path / "saved"
+    displaced.rename(saved)
+    if replacement == "link":
+        displaced.symlink_to(saved, target_is_directory=True)
+    else:
+        displaced.write_text("blocked")
+
+    first = client.post(url, json={"projectId": target["id"]})
+    assert first.status_code == 200, first.text
+    assert first.json()["carriedAll"] is False
+    assert _project(project_id) is not None
+    assert indexed_project() == project_id
+
+    displaced.unlink()
+    saved.rename(displaced)
+    # An unindexed link beside it must not block cleanup on retry.
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (folder.parent / "unrelated").symlink_to(unrelated, target_is_directory=True)
+    again = client.post(url, json={"projectId": target["id"]})
+    assert again.status_code == 200, again.text
+    assert again.json()["carriedAll"] is True
+    assert indexed_project() == UUID(target["id"])
+    assert _project(project_id) is None
+    assert (Path(target["path"]) / ".anton" / "artifacts" / "report" / "index.html").is_file()
+    assert unrelated.is_dir()
 
 
 def _hosted_continue_with_artifact(hosted, tmp_path, *, indexed: bool):
@@ -1124,6 +1177,94 @@ def test_a_hosted_workspace_already_in_the_project_is_merged_without_overwriting
     assert (target / "out" / "chart.png").read_bytes() == b"side"
 
 
+@pytest.mark.parametrize("operation", ["_copy_file", "dir_lstat", "dir_link"])
+def test_a_failed_workspace_merge_does_not_win_over_a_source_edit_on_retry(hosted, monkeypatch, operation):
+    import errno
+
+    from cowork.services import comparisons
+    from cowork.services.conversations import ConversationService
+    from cowork.services.project_give_back import give_back_conversation
+
+    projects = ProjectService(hosted.session)
+    source = projects.create_project("team")
+    dest = projects.create_project("personal-team")
+    task = ConversationService(hosted.session).create_conversation(topic="report", project_id=source.id)
+    workspace = Path(source.path) / "conversations" / str(task.id)
+    target = Path(dest.path) / "conversations" / str(task.id)
+    (workspace / "out").mkdir(parents=True)
+    target.mkdir(parents=True)
+    (workspace / "keep.md").write_text("source")
+    (target / "keep.md").write_text("recipient")
+    first = workspace / "out" / "a.csv"
+    first.write_text("before")
+    (workspace / "out" / "b.csv").write_text("second")
+    actual = getattr(comparisons, operation)
+
+    def fail_second(*args, **kwargs):
+        if "b.csv" in args:
+            if operation != "dir_lstat":
+                assert (target / "out" / "a.csv").read_text() == "before"
+            raise OSError(errno.EIO, "file store unavailable")
+        return actual(*args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(comparisons, operation, fail_second)
+        with pytest.raises(OSError, match="file store unavailable"):
+            give_back_conversation(projects, task, source, dest)
+
+    assert task.project_id == source.id
+    assert not (target / "out").exists()
+    assert (target / "keep.md").read_text() == "recipient"
+    first.write_text("edited")
+    give_back_conversation(projects, task, source, dest)
+    assert task.project_id == dest.id
+    assert projects.delete_project(source.id)
+    assert not workspace.exists()
+    assert (target / "out" / "a.csv").read_text() == "edited"
+    assert (target / "out" / "b.csv").read_text() == "second"
+    assert (target / "keep.md").read_text() == "recipient"
+
+
+def test_a_failed_workspace_merge_leaves_a_recipient_edit_in_place(tmp_path, monkeypatch):
+    from cowork.services import comparisons
+
+    sandbox, destination = tmp_path / "sandbox", tmp_path / "project"
+    workspace = sandbox / "conversations" / "task"
+    target = destination / "conversations" / "task"
+    workspace.mkdir(parents=True)
+    target.mkdir(parents=True)
+    (workspace / "a").write_text("first")
+    (workspace / "b").write_text("second")
+    actual = comparisons._copy_file
+
+    def edit_then_fail(src, dst, name, *args, **kwargs):
+        if name == "b":
+            (target / "a").write_text("saved by recipient")
+            raise OSError("copy failed")
+        return actual(src, dst, name, *args, **kwargs)
+
+    monkeypatch.setattr(comparisons, "_copy_file", edit_then_fail)
+    assert not comparisons._carry_hosted_workspace("task", sandbox=sandbox, destination=destination)
+    assert (target / "a").read_text() == "saved by recipient"
+    assert (workspace / "a").read_text() == "first"
+
+
+def test_a_missing_destination_during_workspace_rename_keeps_the_sandbox(tmp_path, monkeypatch):
+    from cowork.services import comparisons
+
+    sandbox, destination = tmp_path / "sandbox", tmp_path / "project"
+    workspace = sandbox / "conversations" / "task"
+    workspace.mkdir(parents=True)
+    destination.mkdir()
+
+    def destination_gone(*args):
+        raise FileNotFoundError("destination gone")
+
+    monkeypatch.setattr(comparisons, "dir_rename", destination_gone)
+    assert not comparisons._carry_hosted_workspace("task", sandbox=sandbox, destination=destination)
+    assert workspace.is_dir()
+
+
 def test_a_hosted_merge_brings_the_sides_agent_state_but_not_its_scratchpad_environments(tmp_path):
     from cowork.services.comparisons import _carry_side_work
 
@@ -1475,7 +1616,7 @@ def test_a_turn_another_replica_finished_does_not_hold_continue_or_delete(client
 
 
 def test_retrying_a_partial_carry_refuses_while_the_task_runs_on_another_replica(client, shared_redis, monkeypatch):
-    from cowork.services import task_objects
+    from cowork.services import artifact_move
 
     body = _create(client).json()
     a = body["sides"][0]
@@ -1483,14 +1624,14 @@ def test_retrying_a_partial_carry_refuses_while_the_task_runs_on_another_replica
     _make_artifact(sandbox, "report", a["conversationId"])
     target = _real_project(client, "retry-elsewhere")
     url = f"/api/v1/comparisons/{body['id']}/sides/a/continue"
-    real_move = task_objects.shutil.move
+    real_move = artifact_move.dir_rename
 
-    def refuse(src, dst):
-        raise PermissionError(13, "Permission denied", src)
+    def refuse(source, source_name, *_destination):
+        raise PermissionError(13, "Permission denied", source_name)
 
-    monkeypatch.setattr(task_objects.shutil, "move", refuse)
+    monkeypatch.setattr(artifact_move, "dir_rename", refuse)
     assert client.post(url, json={"projectId": target["id"]}).json()["carriedAll"] is False
-    monkeypatch.setattr(task_objects.shutil, "move", real_move)
+    monkeypatch.setattr(artifact_move, "dir_rename", real_move)
     _running_elsewhere(a["conversationId"])
 
     r = client.post(url, json={"projectId": target["id"]})
@@ -1542,7 +1683,7 @@ def test_a_turn_this_replica_finished_does_not_hide_one_the_other_replica_runs(c
 
 
 def test_retrying_a_carry_refuses_when_only_this_replica_finished_its_turn(client, shared_redis, monkeypatch, tmp_path):
-    from cowork.services import task_objects
+    from cowork.services import artifact_move
 
     body = _create(client).json()
     a = body["sides"][0]
@@ -1550,14 +1691,14 @@ def test_retrying_a_carry_refuses_when_only_this_replica_finished_its_turn(clien
     _make_artifact(sandbox, "report", a["conversationId"])
     target = _real_project(client, "retry-served-here")
     url = f"/api/v1/comparisons/{body['id']}/sides/a/continue"
-    real_move = task_objects.shutil.move
+    real_move = artifact_move.dir_rename
 
-    def refuse(src, dst):
-        raise PermissionError(13, "Permission denied", src)
+    def refuse(source, source_name, *_destination):
+        raise PermissionError(13, "Permission denied", source_name)
 
-    monkeypatch.setattr(task_objects.shutil, "move", refuse)
+    monkeypatch.setattr(artifact_move, "dir_rename", refuse)
     assert client.post(url, json={"projectId": target["id"]}).json()["carriedAll"] is False
-    monkeypatch.setattr(task_objects.shutil, "move", real_move)
+    monkeypatch.setattr(artifact_move, "dir_rename", real_move)
     _finished_here(a["conversationId"], tmp_path)
     _running_elsewhere(a["conversationId"], turn_id=2)
 
@@ -1816,9 +1957,9 @@ def test_a_side_never_writes_memory_remotely(canonical_client, monkeypatch):
     conv = canonical_client.post("/api/v1/conversations/", json={"title": "t", "projectId": project["id"]}).json()
     session = ScopedSession(get_open_session(), LOCAL_SCOPE)
     with patch("cowork.handlers.responses.apply_turn_memory", return_value=1) as apply:
-        ResponsesHandler._persist_turn_memory(session, UUID(side["conversationId"]), [{"x": 1}], None)
+        ResponsesHandler._persist_turn_memory(session, UUID(side["conversationId"]), [{"x": 1}], None, side["projectId"])
         apply.assert_not_called()
-        ResponsesHandler._persist_turn_memory(session, UUID(conv["id"]), [{"x": 1}], None)
+        ResponsesHandler._persist_turn_memory(session, UUID(conv["id"]), [{"x": 1}], None, project["id"])
         apply.assert_called_once()
 
 

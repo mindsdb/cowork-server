@@ -4,18 +4,22 @@ import hashlib
 import re
 import time
 from collections.abc import Callable
-from pathlib import Path
 
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import Session as SQLModelSession
 from starlette.exceptions import HTTPException
 
 from cowork.common.logger import get_logger, setup_logging
-from cowork.common.settings.app_settings import DatabaseSettings, get_app_settings
+from cowork.common.settings.app_settings import (
+    SQLITE_COMPANIONS,
+    DatabaseSettings,
+    get_app_settings,
+    sqlite_database_file,
+)
 from cowork.db.connection_rules import APP_RULES, install_connection_rules
 
 logger = setup_logging()
@@ -128,8 +132,113 @@ def log_http_error(exc: HTTPException) -> None:
     )
 
 
+def keep_the_database_to_the_users_files(db_uri: str) -> None:
+    """On the desktop, refuse a SQLite database file that isn't the user's, and remove a journal or log beside it that isn't.
+
+    An older build left the Cowork home open to other accounts where the
+    umask allowed it. SQLite plays a leftover rollback journal or
+    write-ahead log back into the database when it opens it, so one another
+    account planted beside it would write that account's rows into the
+    user's database, such as a provider's address or a tool's command. Such a
+    file is none of the user's data, so it is removed, with a warning that
+    names it: the folder that holds it is the user's own. A link another
+    account made there is removed the same way, without following it. The
+    user's own link to nothing at ``-shm`` is removed too, with a warning,
+    since that file only indexes the log and SQLite rebuilds it. The user's
+    own link to nothing at the database, its journal or its log stays, and
+    startup stops with a message that names it: the file it pointed to may
+    hold changes the database lacks, on a disk that isn't connected. A
+    database file another account owns, or a link to one, raises
+    PrivateFolderRefused naming it. Ownership that can't be read stops
+    startup and keeps the file (check_sqlite_file). On Linux, a database
+    whose folder sits on a FUSE mount another account made, or one whose
+    mount can't be checked, raises PrivateFolderRefused before anything is
+    opened (refuse_writing_on_others_fuse): SQLite would write every row,
+    the sealed settings among them, to that account's program. Any error
+    opening the folder for that check, an answer that it is missing
+    included, stops startup with reason ``unreadable``: SQLite makes no
+    folder, and such a program can give that answer for the folder it
+    serves while it answers SQLite's own look at the database as it likes.
+    The check runs once, at engine creation, and SQLite then opens the files
+    by path; the start gate judged the folder's mounts before anything read
+    or wrote it (StartGate). Elsewhere, where the operator's files stay as
+    they are (protect_desktop_project_dirs), and for a database that isn't a
+    SQLite file, it does nothing.
+    """
+    from cowork.common.paths import pinned_dir
+    from cowork.common.private_project import (
+        PrivateFolderRefused,
+        SqliteFileCheck,
+        check_sqlite_file,
+        refuse_writing_on_others_fuse,
+        shown_from_home,
+    )
+
+    if not get_app_settings().protect_desktop_project_dirs:
+        return
+    try:
+        database = sqlite_database_file(db_uri=db_uri)
+    except ArgumentError:
+        # create_engine reports a URI it can't parse, as it always has.
+        return
+    if database is None:
+        return
+    try:
+        with pinned_dir(database.parent) as folder:
+            refuse_writing_on_others_fuse(folder, path=database)
+    except PrivateFolderRefused:
+        raise
+    except OSError as exc:
+        raise PrivateFolderRefused(
+            f"Cowork couldn't verify {shown_from_home(database.parent)}, the folder that holds the database "
+            f"({exc}). Check its ownership and restart Cowork.",
+            reason="unreadable",
+        ) from exc
+    checked = check_sqlite_file(database)
+    if checked is SqliteFileCheck.NOT_THE_USERS:
+        raise PrivateFolderRefused(
+            f"{shown_from_home(database)} belongs to another account on this computer, or is a link to a file "
+            "that isn't yours, so Cowork won't open it. Remove it, or ask an administrator to, and restart Cowork.",
+            reason="another_account",
+        )
+    if checked is SqliteFileCheck.LINK_TO_NOTHING:
+        raise PrivateFolderRefused(
+            f"{shown_from_home(database)} is a link to a file Cowork can't find, so Cowork won't open it. If the "
+            "file it points to is on a disk that isn't connected, connect it; otherwise remove the link. Then "
+            "restart Cowork.",
+            reason="link_to_nothing",
+        )
+    for suffix in SQLITE_COMPANIONS:
+        companion = database.with_name(database.name + suffix)
+        checked = check_sqlite_file(companion, remove_foreign=True, remove_link_to_nothing=suffix == "-shm")
+        if checked is SqliteFileCheck.LINK_TO_NOTHING:
+            raise PrivateFolderRefused(
+                f"{shown_from_home(companion)} is a link to a file Cowork can't find, and that file may hold "
+                "changes the database doesn't have yet, so Cowork won't open the database. SQLite won't use a "
+                f"linked file beside the database, so move the file it points to into "
+                f"{shown_from_home(database.parent)} in place of the link, or remove the link if you don't need "
+                "those changes. Then restart Cowork.",
+                reason="link_to_nothing",
+            )
+        if checked is SqliteFileCheck.REMOVED_NOT_THE_USERS:
+            logger.warning(
+                "Removed %s from beside the database: another account owns it, or it is a link to a file that isn't yours",
+                shown_from_home(companion),
+                extra={"event": "database_companion_removed", "reason": "not_the_users"},
+            )
+        elif checked is SqliteFileCheck.REMOVED_LINK_TO_NOTHING:
+            logger.warning(
+                "Removed %s from beside the database: it was a link to a file that doesn't exist, and SQLite "
+                "rebuilds it",
+                shown_from_home(companion),
+                extra={"event": "database_companion_removed", "reason": "link_to_nothing"},
+            )
+
+
 def _create_engine(db_uri: str):
     is_sqlite = db_uri.startswith("sqlite")
+    if is_sqlite:
+        keep_the_database_to_the_users_files(db_uri)
     try:
         if is_sqlite:
             engine = create_engine(
@@ -171,19 +280,6 @@ def get_engine(db_uri: str):
     if db_uri not in _engines:
         _engines[db_uri] = _create_engine(db_uri=db_uri)
     return _engines[db_uri]
-
-
-def sqlite_database_file(*, db_uri: str) -> Path | None:
-    """The file a SQLite ``db_uri`` names, or None for an in-memory SQLite
-    database or another kind of database."""
-    parsed = make_url(db_uri)
-    if (
-        parsed.drivername.startswith("sqlite")
-        and parsed.database
-        and parsed.database != ":memory:"
-    ):
-        return Path(parsed.database)
-    return None
 
 
 def get_session_factory(engine):

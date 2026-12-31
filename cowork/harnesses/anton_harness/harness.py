@@ -3,13 +3,13 @@ from collections.abc import AsyncIterator
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import partial
+from functools import cache, partial
 import inspect
 import os
 from pathlib import Path
 import shutil
 import tempfile
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import UUID
 
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -30,6 +30,23 @@ from cowork.common.chat_session import build_chat_session, close_session_scratch
 from cowork.common.history_scrub import scrub_credentials, scrubbed_openai_dump
 from cowork.common.logger import get_logger, log_context
 from cowork.common.paths import cowork_home, makedirs_below_nofollow, pod_local_only
+from cowork.common.private_project import (
+    SKILL_COPY_FILE_MAX_BYTES,
+    SKILL_COPY_SKILL_MAX_BYTES,
+    SKILL_COPY_SKILL_MAX_ENTRIES,
+    SKILL_COPY_TURN_MAX_BYTES,
+    SKILL_COPY_TURN_MAX_ENTRIES,
+    PrivateFolderRefused,
+    SkillCopyOutcome,
+    SkillCopySkip,
+    check_the_users_folder,
+    copy_project_skills,
+    make_folder_following_no_link,
+    pinned_project,
+    private_project_folder,
+    shown_from_home,
+    warn_of_folders_others_can_change,
+)
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.factory.environment import factory_desktop_owner, factory_owner_user_id
 from cowork.factory.work_item_contracts import WRITERS
@@ -41,9 +58,9 @@ from cowork.common.settings.user_settings import (
 )
 from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
-from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, tenant_scope_required
+from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, scoped_user_storage_root, tenant_scope_required
 from cowork.db.units import DatabaseBusy, run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
-from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, prompt_text, register
+from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, question_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
 from cowork.harnesses.memory.policy import memory_policy, memory_reads_off
@@ -80,7 +97,12 @@ from cowork.services.live_apps import (
     turn_live_apps,
 )
 from cowork.services.projects import display_label, is_comparison_sandbox
-from cowork.services.skill_links import links_apply_to, ordinary_project_skill_dirs, sync_turn_skill_links
+from cowork.services.skill_links import (
+    checks_project_skills,
+    links_apply_to,
+    ordinary_project_skill_dirs,
+    sync_turn_skill_links,
+)
 from cowork.services.skills import artifact_skill_dirs, link_turn_skills, managed_turn_skill_dirs, reads_shared_skills
 from cowork.streaming.addons import AddonChannel, addons
 from cowork.streaming.liveness import ModelWaitTicker
@@ -238,6 +260,19 @@ def _overlay_user_settings(anton_settings, user, *, zdr: ZdrState = ZdrState.OFF
     # None where no image model can be served, so anton offers no image tool
     # (UserSettings.image_model_for_agent).
     values.append(("image_model", getattr(user, "image_model_for_agent", None)))
+    # The video model (ENG-6075), the same way. Video models are not covered
+    # by zero data retention, so none goes while ZDR is on or unknown. A clip's
+    # duration, shape and the rest are generate_video's own arguments.
+    video_model = getattr(user, "video_model_for_agent", None) if zdr is ZdrState.OFF else None
+    if video_model is not None:
+        values.append(("video_model", video_model))
+    # The audio models and the remembered voice (ENG-6108), the same way:
+    # none while zero data retention is on or unknown.
+    audio_models = getattr(user, "audio_models_for_agent", None) if zdr is ZdrState.OFF else None
+    if audio_models:
+        values.extend((f"{role}_model", model) for role, model in audio_models.items())
+        values.append(("voiceover_voice", getattr(user, "voiceover_voice_id", None) or None))
+        values.append(("voiceover_voice_name", getattr(user, "voiceover_voice_name", None) or None))
     for attr, db_val in values:
         if db_val is None:
             continue
@@ -334,6 +369,59 @@ def _apply_user_credentials(anton_settings, user) -> None:
     if router_model is not None and hasattr(anton_settings, "router_model"):
         anton_settings.router_model = router_model
 
+    _apply_web_search_provider(anton_settings, user)
+
+
+def _apply_web_search_provider(anton_settings, user) -> None:
+    """The organization's own web search (``web_search_provider``, ENG-6076)
+    onto anton's fallback ``web_search`` tool settings, which anton uses only
+    when the turn's model has no native web search. Applied only when a
+    provider and its key are both set: otherwise anton's settings are left
+    exactly as they were. A search endpoint that can't be used
+    (`_search_endpoint_refusal`) leaves them as they were too, with a warning."""
+    from pydantic import SecretStr
+
+    from cowork.common.settings.user_settings import WebSearchProvider
+
+    provider = getattr(user, "web_search_provider", None)
+    key = getattr(user, "web_search_api_key", None)
+    key = key.get_secret_value() if isinstance(key, SecretStr) else (key or "")
+    if provider not in (WebSearchProvider.EXA, WebSearchProvider.BRAVE) or not key:
+        return
+    base_url = (getattr(user, "web_search_base_url", "") or "").strip() if provider is WebSearchProvider.EXA else ""
+    refusal = _search_endpoint_refusal(base_url, anton_settings) if base_url else None
+    if refusal is not None:
+        # The key was saved for that endpoint: it never goes to another one.
+        logger.warning(
+            "The organization's web search endpoint can't be used; the turn has no web search provider",
+            extra={"event": "web_search_provider_skipped", "reason": refusal},
+        )
+        return
+    anton_settings.external_search_provider = provider.value
+    if provider is WebSearchProvider.EXA:
+        anton_settings.exa_api_key = key
+        if base_url:
+            anton_settings.exa_base_url = base_url
+    else:
+        anton_settings.brave_api_key = key
+
+
+def _search_endpoint_refusal(base_url: str, anton_settings) -> str | None:
+    """Why the organization's search endpoint can't go to this turn's anton,
+    or None. The installed anton must take one (``exa_base_url``). On a
+    server with organization tenancy it never does: anton's own client isn't
+    pinned to a vetted address, so a name that resolves elsewhere later
+    (DNS rebinding) would reach an internal address. The server's own early
+    search keeps using it, through the pinned egress (`fast_search`). A
+    desktop's own machine may name any address."""
+    from cowork.handlers.jev_route import _hosted
+
+    if "exa_base_url" not in type(anton_settings).model_fields:
+        return "anton_without_exa_base_url"
+    if _hosted():
+        return "org_tenancy"
+    return None
+
 
 def anton_settings_for_user(user):
     """``AntonSettings`` for *user* (their ``UserSettings``) the way a turn of
@@ -424,6 +512,39 @@ def _apply_overlay_fallback(workspace, overlay: dict[str, str], overlay_kwargs: 
     return True
 
 
+def _initialize_workspace(workspace, *, base: Path, protect: bool, sandboxed: bool) -> None:
+    """Run anton's ``Workspace.initialize`` for the project at ``base``.
+
+    Under the code sandbox, .anton, .anton/memory, anton.md and .env never
+    follow a link. refuse_links is passed directly, never through
+    supported_kwargs: create_app refuses the sandbox on an anton without it
+    (_anton_sandbox_gap). Off the sandbox a project may link them on purpose,
+    such as anton.md to ../AGENTS.md, and they are followed.
+
+    With ``protect`` (the desktop), .anton and its memory folder are made
+    private and their entries checked first (private_project_folder), since the
+    installed anton may predate project privacy, and both stay pinned through
+    the call. A link the user made to the user's own file passes those checks.
+    A project folder or .anton that is itself a link is refused, saying so.
+    Those checks hold through the turn only while no other account can
+    change the project folder or a folder above it. Such a folder is the
+    user's sharing model: the turn goes on, and on POSIX one warning names
+    it (warn_of_folders_others_can_change).
+
+    The harness runs it on run_efs: on Windows, the first list applied to an
+    existing .anton passes down to every file below it before returning.
+    """
+    with ExitStack() as held:
+        if protect:
+            project = held.enter_context(pinned_project(base))
+            warn_of_folders_others_can_change(base)
+            held.enter_context(private_project_folder(project, memory=True))
+        if sandboxed:
+            workspace.initialize(refuse_links=True)
+        else:
+            workspace.initialize()
+
+
 def _make_project_folder(base: Path, folder: Path, *, sandboxed: bool) -> None:
     """Create ``folder``, one of the server's own folders in the project at
     ``base`` (its ``skills/`` and ``.anton/*``).
@@ -438,6 +559,162 @@ def _make_project_folder(base: Path, folder: Path, *, sandboxed: bool) -> None:
         makedirs_below_nofollow(base, target=folder)
     else:
         folder.mkdir(parents=True, exist_ok=True)
+
+
+#: The warning for a project skill a turn leaves out (copy_project_skills),
+#: by the reason. Each names the skill, then the entry at or below it that
+#: left it out, both as arguments, so the log's fixed message holds no path.
+_SKILL_LEFT_OUT = {
+    SkillCopySkip.ANOTHER_ACCOUNT: (
+        "Left %s out of the project's skills: %s belongs to another account on this computer. "
+        "Remove it, or ask an administrator to"
+    ),
+    SkillCopySkip.UNREADABLE: (
+        "Left %s out of the project's skills: Cowork can't read %s to check it. "
+        "Give your account read access to it, or remove it"
+    ),
+    SkillCopySkip.CHANGED: (
+        "Left %s out of the project's skills: %s changed while Cowork copied it. The next turn copies it again"
+    ),
+    # A link the copy leaves out may be one a library root installed holds,
+    # which the user can't remove, so the three link warnings say what to do
+    # with a link in the user's own folders.
+    SkillCopySkip.LINK_TO_NOTHING: (
+        "Left %s out of the project's skills: %s is a link to nothing. If the link is in a folder of yours, "
+        "remove it, or point it at a file of yours"
+    ),
+    SkillCopySkip.LOOP: (
+        "Left %s out of the project's skills: %s leads back into a folder Cowork is already copying. If the link "
+        "is in a folder of yours, remove it"
+    ),
+    SkillCopySkip.LINK_TARGET_NOT_THE_USERS: (
+        "Left %s out of the project's skills: %s is a link, and another account owns what it leads to or can "
+        "change it, or your account can't read it. If the link is in a folder of yours, remove it, or point it at "
+        "a file or folder of yours"
+    ),
+    # A second name of a skill entry may be outside the user's folders.
+    SkillCopySkip.ROOT_OWNED: (
+        "Left %s out of the project's skills: root, or an account that can act as root, owns %s, as a run with "
+        "sudo can leave it. Ask an administrator to verify this entry and all its names before repairing it. "
+        "For an unsafe link, have them remove only the link and leave its target unchanged"
+    ),
+    # The two below are entries of a library a link leads to, which the user
+    # can't change.
+    SkillCopySkip.ROOTS_WRITABLE: (
+        "Left %s out of the project's skills: %s belongs to root, or to an account that can act as root, in a "
+        "library a link leads to, and its group or others can write it, so another account may have changed it. "
+        "Whoever owns it can take that access away with chmod go-w"
+    ),
+    SkillCopySkip.ROOTS_UNREADABLE: (
+        "Left %s out of the project's skills: %s belongs to root, or to an account that can act as root, in a "
+        "library a link leads to, and your account can't read it"
+    ),
+    SkillCopySkip.NOT_A_FILE_OR_FOLDER: (
+        "Left %s out of the project's skills: %s is neither a file nor a folder"
+    ),
+    SkillCopySkip.NOT_A_FOLDER: (
+        "Left %s out of the project's skills: %s is a file, or a link to a file, not a folder. Make it a folder "
+        "of yours, or a link to one"
+    ),
+    SkillCopySkip.VIRTUAL_ENVIRONMENT: (
+        "Left %s out of the project's skills: %s is a Python virtual environment, as its pyvenv.cfg shows, "
+        "and Cowork doesn't copy one. Make the environment in a folder of its own, such as .venv in the skill"
+    ),
+    SkillCopySkip.OTHER_DEVICE: (
+        "Left %s out of the project's skills: %s is a folder another disk is mounted on, which Cowork doesn't copy"
+    ),
+    SkillCopySkip.OVER_SIZE_CAP: (
+        f"Left %s out of the project's skills: %s is larger than the {SKILL_COPY_FILE_MAX_BYTES:,} bytes "
+        "a turn copies of one file"
+    ),
+    # Logged once per run (_warn_project_skill_past_the_totals).
+    SkillCopySkip.OVER_TOTAL: (
+        "Left %s out of the project's skills: %s comes past the totals a turn copies, in name order: "
+        f"{SKILL_COPY_SKILL_MAX_BYTES:,} bytes and {SKILL_COPY_SKILL_MAX_ENTRIES:,} files and folders of one "
+        f"skill, and {SKILL_COPY_TURN_MAX_BYTES:,} bytes and {SKILL_COPY_TURN_MAX_ENTRIES:,} files and folders "
+        "of all the project's skills"
+    ),
+}
+
+#: The warning for a skill a turn has without some of its files, past the
+#: copy's limits. anton reads a skill's SKILL.md, stats.json and the files at
+#: its top, so the skill still works, and the line is logged once per run.
+_SKILL_COPIED_IN_PART = (
+    "Copied %s without some of its files: a turn copies at most "
+    f"{SKILL_COPY_FILE_MAX_BYTES:,} bytes of one file, {SKILL_COPY_SKILL_MAX_BYTES:,} bytes and "
+    f"{SKILL_COPY_SKILL_MAX_ENTRIES:,} files and folders of one skill, and {SKILL_COPY_TURN_MAX_BYTES:,} bytes "
+    f"and {SKILL_COPY_TURN_MAX_ENTRIES:,} files and folders of all the project's skills, in name order. "
+    "The skill's SKILL.md and stats.json count toward neither total"
+)
+
+
+#: The reasons an entry is past the copy's limits (_SKILL_COPIED_IN_PART).
+_PAST_THE_LIMITS = frozenset({SkillCopySkip.OVER_SIZE_CAP, SkillCopySkip.OVER_TOTAL})
+
+
+@cache
+def _warn_project_skill_copied_in_part(shown: str) -> None:
+    """Warn once per run that the turn copied the skill named ``shown`` from ``~`` without the files past the copy's limits."""
+    logger.warning(
+        _SKILL_COPIED_IN_PART, shown, extra={"event": "project_skill_copied_in_part", "reason": "over_size_cap"}
+    )
+
+
+@cache
+def _warn_project_skill_past_the_totals(skill: str, entry: str) -> None:
+    """Warn once per run that the turn left out the entry at the top of skills/, ``skill``, named from ``~``, past the copy's totals; ``entry`` is the same entry.
+
+    The totals cut the same entries at each turn, so the line is logged once
+    per run, as for a skill copied in part.
+    """
+    logger.warning(
+        _SKILL_LEFT_OUT[SkillCopySkip.OVER_TOTAL],
+        skill,
+        entry,
+        extra={"event": "project_skill_left_out", "reason": SkillCopySkip.OVER_TOTAL.value},
+    )
+
+
+def _report_project_skills(outcomes: list[SkillCopyOutcome]) -> None:
+    """Log what the turn's copy of the project's skills left out.
+
+    A skill left out whole gets a warning that says why (_SKILL_LEFT_OUT),
+    a skill folder that is itself a Python virtual environment included,
+    except an entry the copy leaves out by its name, such as .git, which is
+    no skill, and an entry past the copy's totals, which gets one warning
+    per run that names the totals (_warn_project_skill_past_the_totals). A
+    skill the turn has without the files past the copy's limits gets one
+    warning per run (_warn_project_skill_copied_in_part), and one without
+    some other entries, such as a link to nothing, one debug line.
+    """
+    for outcome in outcomes:
+        if outcome.left_out is not None and outcome.left_out.reason is SkillCopySkip.EXCLUDED:
+            logger.debug(
+                "Left %s out of the project's skills by its name",
+                shown_from_home(outcome.skill),
+                extra={"event": "project_skill_entries_left_out", "reason": SkillCopySkip.EXCLUDED.value},
+            )
+        elif outcome.left_out is not None and outcome.left_out.reason is SkillCopySkip.OVER_TOTAL:
+            _warn_project_skill_past_the_totals(shown_from_home(outcome.skill), shown_from_home(outcome.left_out.path))
+        elif outcome.left_out is not None:
+            logger.warning(
+                _SKILL_LEFT_OUT[outcome.left_out.reason],
+                shown_from_home(outcome.skill),
+                shown_from_home(outcome.left_out.path),
+                extra={"event": "project_skill_left_out", "reason": outcome.left_out.reason.value},
+            )
+        elif outcome.skipped:
+            if any(skipped.reason in _PAST_THE_LIMITS for skipped in outcome.skipped):
+                _warn_project_skill_copied_in_part(shown_from_home(outcome.skill))
+            first = outcome.skipped[0]
+            logger.debug(
+                "Copied %s without %s of its entries, among them %s (%s)",
+                shown_from_home(outcome.skill),
+                len(outcome.skipped),
+                shown_from_home(first.path),
+                first.reason.value,
+                extra={"event": "project_skill_entries_left_out", "reason": first.reason.value},
+            )
 
 
 def _inside_project(base: Path, *, folder: Path) -> Path:
@@ -1576,6 +1853,10 @@ class AntonHarness:
         # go back unless the turn finishes, so the person's next turn tells them.
         built: BuiltChatSession | None = None
         turn_finished = False
+        # True when the turn's checks refused a folder it would use
+        # (PrivateFolderRefused), such as the project's .anton: the turn end
+        # then reads nothing in .anton, where the refused entry may be.
+        folders_refused = False
         # Where this turn's part of session.history starts, once known: the
         # turn end reads its edits and reply there for the revision labels.
         turn_seed_len: int | None = None
@@ -1611,8 +1892,12 @@ class AntonHarness:
                         "[anton_harness] failed to persist history compaction",
                         extra=log_context(conversation_id=conv_id),
                     )
+            if folders_refused:
+                # No turn ran, so it made no artifact and no skill draft, and
+                # the listing below would read the refused .anton.
+                return
             try:
-                summaries = _turn_revision_summaries(session, turn_seed_len, prompt_text(input))
+                summaries = _turn_revision_summaries(session, turn_seed_len, question_text(input))
                 # It waits on each touched artifact's lock and parses its
                 # journal, so it runs off the event loop the server shares.
                 changes = await run_efs(
@@ -1678,21 +1963,25 @@ class AntonHarness:
             if observer is not None and not await run_on_unit_threads(observer.wait_for_opener):
                 raise DatabaseBusy("Factory could not commit this agent's turn records")
             with observer.usage_context() if observer is not None else nullcontext():
-                built = await self._build_chat_session(
-                    conversation,
-                    **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    disabled_connections=disabled_connections or [],
-                    channel_context=channel_context,
-                    tool_messages=tool_messages,
-                    interactive=interactive,
-                    ui_locale=ui_locale,
-                    docs=docs,
-                    zdr=zdr,
-                    brand=brand,
-                    **({"scheduled": True} if schedule_id is not None else {}),
-                )
+                try:
+                    built = await self._build_chat_session(
+                        conversation,
+                        **({"factory_workspace": factory_workspace} if factory_workspace is not None else {}),
+                        model=model,
+                        reasoning_effort=reasoning_effort,
+                        disabled_connections=disabled_connections or [],
+                        channel_context=channel_context,
+                        tool_messages=tool_messages,
+                        interactive=interactive,
+                        ui_locale=ui_locale,
+                        docs=docs,
+                        zdr=zdr,
+                        brand=brand,
+                        **({"scheduled": True} if schedule_id is not None else {}),
+                    )
+                except PrivateFolderRefused:
+                    folders_refused = True
+                    raise
             session, turn_scratch_dir, seed_info = built.session, built.turn_scratch_dir, built.seed_info
             if model_wait is not None:
                 model_wait.attach(session=session)
@@ -1708,7 +1997,7 @@ class AntonHarness:
             compacted = False  # set if anton compacts or hard-truncates history mid-turn
             addon_channel = addons.open(
                 str(conv_id), session,
-                task=prompt_text(input),
+                task=question_text(input),
                 progress=partial(_turn_progress, session=session, seed_len=seed_len),
                 **({"usage_observer": observer} if observer is not None else {}),
             )
@@ -1730,7 +2019,7 @@ class AntonHarness:
             if factory_workspace is not None and (owner := factory_owner_user_id()):
                 working_folders = SessionWorkingFolders(db_uri=factory_store, owner=owner, session_id=str(conv_id))
             yield TurnContext(
-                question=prompt_text(input),
+                question=question_text(input),
                 files=AgentFiles.on_this_server(
                     project_path,
                     project_id=conv_project_id,
@@ -2216,9 +2505,16 @@ class AntonHarness:
                 ignore_anton_folder(root=root)
             ignore_conversation_folder(root=base, conversation_id=conversation.id)
 
-        # Per-project skills
+        # Adopted desktop projects keep their sharing permissions.
         project_skills_dir = base / "skills"
-        _make_project_folder(base, project_skills_dir, sandboxed=sandboxed)
+        skills_checked = checks_project_skills(base)
+        if skills_checked and not sandboxed:
+            # A link at skills/, even one to nothing, is left for the turn's
+            # copy, which follows the user's own link or says why not
+            # (copy_project_skills).
+            make_folder_following_no_link(project_skills_dir)
+        else:
+            _make_project_folder(base, project_skills_dir, sandboxed=sandboxed)
         anton_settings.skills_root = project_skills_dir
 
         # Host skills: read-only, they back
@@ -2287,13 +2583,16 @@ class AntonHarness:
         _apply_user_credentials(anton_settings, user)
 
         workspace = Workspace(base)
-        if sandboxed:
-            # .anton, .anton/memory, anton.md and .env never follow a link.
-            # Passed directly, never through supported_kwargs: create_app
-            # refuses the sandbox on an anton without it (_anton_sandbox_gap).
-            workspace.initialize(refuse_links=True)
-        else:
-            workspace.initialize()
+        await run_efs(
+            partial(
+                _initialize_workspace,
+                workspace,
+                base=base,
+                protect=get_app_settings().protect_desktop_project_dirs,
+                sandboxed=sandboxed,
+            ),
+            scope=_units_scope(),
+        )
         workspace_env_overlay = _load_workspace_env_if_safe(workspace)
         if factory_workspace is not None:
             workspace_env_overlay.update({name: str(port) for name, port in factory_workspace.ports.items()})
@@ -2449,6 +2748,8 @@ class AntonHarness:
             else _factory_file_access_rules(folders=factory_workspace.folders, folder_paths=folder_paths,
                                             sandboxed=sandboxed, read_folders=factory_workspace.read_folders)
         )
+        turn_lessons = _site_lessons_config(user, turn_browser, write=not comparison_side)
+        lessons_kwargs = supported_kwargs(ChatSessionConfig, site_lessons=turn_lessons) if turn_lessons is not None else {}
         # The desktop app's computer bridge, for a turn the floating widget
         # sent with `computer: true` (ENG-5748): anton registers its
         # `computer` tool only then. Dropped, with its prompt note, by an
@@ -2706,6 +3007,15 @@ class AntonHarness:
                 # empty tiers in its scratch folder and uses no stored tier.
                 for tier in (memory_layout.global_dir, memory_layout.project_dir):
                     refuse_planted_links(tier)
+                if get_app_settings().protect_desktop_project_dirs:
+                    # anton reads every file in the global tier into the
+                    # prompt. On the desktop it is a folder from before the
+                    # upgrade, so a file another account planted there while
+                    # it was open refuses the turn, naming it. The project
+                    # tier passed its checks in _initialize_workspace.
+                    await run_efs(
+                        partial(check_the_users_folder, memory_layout.global_dir), scope=_units_scope()
+                    )
             memory_layout.global_dir.mkdir(parents=True, exist_ok=True)
             memory_layout.project_dir.mkdir(parents=True, exist_ok=True)
             cortex = _turn_cortex(
@@ -2806,16 +3116,48 @@ class AntonHarness:
                 if turn_skills_dir != project_skills_dir:
                     read_only_dirs.append(turn_skills_dir)
                 anton_settings.skills_root = turn_skills_dir
-            if anton_settings.skills_root == project_skills_dir or pinned:
+            # The asker's own skills in the store that an artifact build
+            # follows without a recall (anton's SkillStore.list_for_artifacts).
+            own_artifact_skill_dirs = artifact_skill_dirs(
+                scope=turn_scope,
+                project_name=conversation.project.name,
+                off_for_me=off_for_me,
+            )
+            kept_skills_dir: Path | None = None
+            if skills_checked and anton_settings.skills_root == project_skills_dir:
+                if turn_scratch_dir is None:
+                    turn_scratch_dir = _new_turn_scratch_dir()
+                kept_skills_dir = turn_scratch_dir / "project-skills"
+                copied = await run_efs(
+                    partial(
+                        copy_project_skills,
+                        project_skills_dir,
+                        kept_skills_dir,
+                        store_skills=own_artifact_skill_dirs,
+                    ),
+                    scope=_units_scope(),
+                )
+                _report_project_skills(copied)
+                # A project skill that links to one of those store folders
+                # is read there, through a link in the turn's own folder, not
+                # copied: an artifact build still follows it, and anton's
+                # stats.json updates stay with it.
+                in_store = {outcome.skill.name: outcome.in_store for outcome in copied if outcome.in_store}
+                sync_turn_skill_links(skills_dir=kept_skills_dir, wanted=in_store)
+                read_only_dirs += [kept_skills_dir, *in_store.values()]
+                anton_settings.skills_root = kept_skills_dir
+            if anton_settings.skills_root in (project_skills_dir, kept_skills_dir) or pinned:
                 # Adopted folders can contain their own skills, outside the
                 # catalog. Anton also ranks its writable root ahead of pins.
+                # The checked copy above is filtered the same way, after the
+                # copy, so no skill is read before its check.
                 ordinary_dirs = await asyncio.to_thread(
                     ordinary_project_skill_dirs, anton_settings.skills_root, excluded=frozenset(pinned),
                 )
                 if ordinary_dirs is not None:
                     if turn_scratch_dir is None:
                         turn_scratch_dir = _new_turn_scratch_dir()
-                    view = turn_scratch_dir / "project-skills"
+                    view = turn_scratch_dir / "ordinary-project-skills"
                     sync_turn_skill_links(skills_dir=view, wanted=ordinary_dirs)
                     anton_settings.skills_root = view
                     read_only_dirs.append(view)
@@ -2829,18 +3171,14 @@ class AntonHarness:
                 sync_turn_skill_links(skills_dir=root, wanted={"anton-git-pr": shipped})
                 anton_settings.skills_extra_roots.insert(0, root)
                 read_only_dirs.append(shipped)
-            # The skills an artifact build follows without a recall (anton's
-            # SkillStore.list_for_artifacts): the host's, the managed folder's
-            # and the asker's own, never one another person shares, whose text
-            # would otherwise steer every build the asker runs.
+            # The skills an artifact build follows without a recall: the
+            # host's, the managed folder's and the asker's own, never one
+            # another person shares, whose text would otherwise steer every
+            # build the asker runs.
             anton_settings.skills_artifact_roots = [
                 HOST_SKILLS_DIR,
                 *managed_skill_dirs.values(),
-                *artifact_skill_dirs(
-                    scope=turn_scope,
-                    project_name=conversation.project.name,
-                    off_for_me=off_for_me,
-                ),
+                *own_artifact_skill_dirs,
             ]
             read_only_dirs += anton_settings.skills_extra_roots
             if factory_workspace is not None:
@@ -2879,19 +3217,22 @@ class AntonHarness:
                     connectors_total=len(vault_connections), plan=await desktop_plan(),
                 )
 
+            # The identity only where the operator set COWORK_DEPLOYMENT_KIND.
             deployment = identity_for_turn()
-            deployment_kwargs = {} if deployment is None else {
-                "deployment_identity": deployment,
-                "learned_memory_scope": learned_memory_scope(
-                    off=memory_off,
-                    learns=memory_layout.learns,
-                    shared=memory_state.shared,
-                ),
-            }
+            deployment_kwargs = {} if deployment is None else {"deployment_identity": deployment}
 
             config = ChatSessionConfig(
                 llm_client=llm_client,
                 **deployment_kwargs,
+                # Every turn, with or without an identity: anton's forget
+                # tool refuses where it is "shared", so one person's "forget"
+                # never removes a line everyone reads, as the memory API
+                # refuses that delete (SHARED_DELETE_REFUSED).
+                learned_memory_scope=learned_memory_scope(
+                    off=memory_off,
+                    learns=memory_layout.learns,
+                    shared=memory_state.shared,
+                ),
                 settings=anton_settings,
                 self_awareness=self_awareness,
                 cortex=cortex,
@@ -2984,6 +3325,8 @@ class AntonHarness:
                 # Read above, with the prompt line it brings. Passed directly:
                 # every anton the floor admits has the field.
                 browser=turn_browser,
+                # The person's site lessons, read above; {} without them.
+                **lessons_kwargs,
                 # The Mac's computer bridge (ENG-5748), read above with the
                 # prompt note it brings; {} for most turns.
                 **computer_kwargs,
@@ -3133,6 +3476,23 @@ async def _desktop_tool_offered(
 
     reason, _zdr = await computer_reason(user, read_zdr=read_zdr, agent=False)
     return reason is None
+
+
+def _site_lessons_config(user, turn_browser, *, write: bool) -> Any | None:
+    """anton's site lessons for a turn with the desktop app's browser and
+    ``learn_from_sites`` on, in the person's own folder. A model-comparison
+    side reads them but never writes, as it does memory. None otherwise, and
+    on an anton without them."""
+    from cowork.services.browser import site_lessons_config_class
+
+    if turn_browser is None or not user.learn_from_sites:
+        return None
+    config_class = site_lessons_config_class()
+    if config_class is None:
+        return None
+    base = Path(get_app_settings().site_lessons_dir).expanduser()
+    folder = scoped_user_storage_root(base, current_settings_scope(), store="site_lessons")
+    return config_class(dir=folder, write=write)
 
 
 async def _browser_config(

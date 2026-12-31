@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
@@ -12,7 +13,9 @@ from sqlmodel import Session, col, select
 
 from cowork.coding.redaction import redact_text
 from cowork.factory import events, hook_inputs
-from cowork.factory.claude_permission_asks import ClaudePermissions, HookReply, PermissionChanges, opens_dialog
+from cowork.factory.claude_permission_asks import (
+    ClaudePermissions, HookReply, PermissionChanges, opens_dialog, switch_asks,
+)
 from cowork.factory.claude_hook_mapping import HookObservation, hook_envelope, map_observation
 from cowork.factory.claude_mail_feedback import admitted_feedback, feedback_tab, feedback_transcript, retain_unmatched_feedback, settled_feedback
 from cowork.factory.claude_transcript import mail_prompt_origin
@@ -440,6 +443,7 @@ def store_hook_with_permissions(
     changes = PermissionChanges()
     # The receiver supplies this before queuing. Direct adapter callers also check before taking the writer.
     hook = hook.check_draft()
+    hook = replace(hook, auto_mode_asks=switch_asks(hook=hook))
     with writer_lock(db_uri=scope.db_uri):
         with write_transaction(db_uri=scope.db_uri) as db:
             if line is not None:
@@ -510,7 +514,7 @@ def _store_in_transaction(
     observed_at = answered if _answered_hook(hook=hook) else hook.received_at
     if (exit_receipt is not None and exited and exit_receipt.quitting and not exit_receipt.sequence_supplied and exit_receipt.pid is not None
             and hook.received_at >= exit_receipt.at and isinstance(payload, hook_inputs.SessionStart)
-            and payload.source in ("startup", "resume") and re.fullmatch(SESSION_ID_PATTERN, payload.session_id)):
+            and payload.source in ("startup", "resume", "fork") and re.fullmatch(SESSION_ID_PATTERN, payload.session_id)):
         # A late hook alone cannot revive a quit process. Keep only the bounded Start
         # metadata until an unsequenced spawn confirms a different PID and the same ID.
         start = _session_started(hook, None, legacy_restore=True)
@@ -523,7 +527,7 @@ def _store_in_transaction(
     # Older hooks still refresh the receipt. Completed tools also keep their history.
     switching = isinstance(payload, hook_inputs.SessionStart) and payload.source in ("clear", "resume", "fork")
     awaiting_restore = state.expected_restore_id is not None and not (
-        isinstance(payload, hook_inputs.SessionStart) and payload.source in ("startup", "resume")
+        isinstance(payload, hook_inputs.SessionStart) and payload.source in ("startup", "resume", "fork")
         and payload.session_id == state.expected_restore_id
     )
     stale_conversation = awaiting_restore or (not switching and (
@@ -642,7 +646,7 @@ def _store_in_transaction(
             if payload.agent_id or payload.agent_type:
                 spans = []
             if opened_by == "start_line" and event.data.prompt:
-                spans = start_line_spans(event.data.prompt)
+                spans = start_line_spans(db=db, session_id=session_id, prompt=event.data.prompt)
             event = event.model_copy(update={"data": event.data.model_copy(update={
                 "spans": spans, "hook_started_at": hook.relay_started_at(),
             })})

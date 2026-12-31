@@ -292,6 +292,9 @@ class SettingService:
         field_val = getattr(settings, key)
 
         value = None
+        if key == "web_search_provider" and field_val is None:
+            # Unset: the provider turns use (MindsHub on MindsHub, else none).
+            field_val = settings.resolved_web_search_provider
         if not is_sensitive and field_val is not None:
             value = field_val.value if isinstance(field_val, Enum) else str(field_val)
             if key == "providers_json":
@@ -353,6 +356,15 @@ class SettingService:
         set_keys = {row.key} if row is not None else set()
         return self._to_response(key, settings, self._is_set(key, settings, set_keys))
 
+    def stored_value(self, key: str) -> str | None:
+        """The winning row's text for a setting that isn't sensitive, or None with no row. It loads no
+        ``UserSettings``, so no other setting and no line in the environment or a .env file can change or fail it."""
+        self._validate_key(key)
+        if UserSettings.field_is_sensitive(key):
+            raise ValueError(f"A sensitive setting is stored encrypted: '{key}'")
+        row = self._fetch_row(key)
+        return None if row is None else row.value
+
     def _encode_for_store(self, key: str, value: str) -> tuple[str, UserSettings]:
         """Validate ``value`` for ``key``; return (stored-string, model).
 
@@ -404,11 +416,35 @@ class SettingService:
         if writes.get("browser_approve_steps") == "False":
             self._write_row("browser_approve_steps_off_at", str(approvals_off_ms()))
 
+    def _search_key_redirected(self, writes: dict[str, str]) -> bool:
+        """Whether ``writes`` (stored strings) change the web search provider
+        or its endpoint without a key of their own: the stored key must not go
+        to a provider or an address it wasn't saved for, so it is cleared."""
+        targets = [k for k in ("web_search_provider", "web_search_base_url") if k in writes]
+        if not targets or "web_search_api_key" in writes:
+            return False
+        current = self.load()
+        for key in targets:
+            old = current.resolved_web_search_provider if key == "web_search_provider" else getattr(current, key)
+            old = old.value if isinstance(old, Enum) else str(old or "")
+            if writes[key].strip() != old.strip():
+                return True
+        return False
+
+    def _clear_search_key(self) -> None:
+        """Stage the removal of the stored web search key (see `_search_key_redirected`)."""
+        row = self._own_row("web_search_api_key")
+        if row is not None:
+            self.session.delete(row)
+
     def upsert_setting(self, key: str, value: str) -> SettingResponse:
         self._require_writable()
         store_val, validated = self._encode_for_store(key, value)
         self._require_write_target(key)
+        redirected = self._search_key_redirected({key: store_val})
         try:
+            if redirected:
+                self._clear_search_key()
             self._write_row(key, store_val)
             self._opt_in_with_budgets({key: store_val})
             self._stamp_approvals_off(writes={key: store_val})
@@ -442,7 +478,10 @@ class SettingService:
         self._require_writable()
         for key in encoded:
             self._require_write_target(key)
+        redirected = self._search_key_redirected(encoded)
         try:
+            if redirected:
+                self._clear_search_key()
             for key, store_val in encoded.items():
                 self._write_row(key, store_val)
             self._opt_in_with_budgets(encoded)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import gc
 import io
 import json
 import os
@@ -81,6 +82,17 @@ def _list_it_by_descriptor(fd: int) -> list[str]:
         return [entry.name for entry in entries]
 
 
+class _LeftOpen:
+    """Holds a descriptor only the garbage collector will close."""
+
+    def __init__(self, *, closed: list[int]) -> None:
+        self.fd, self.closed, self.itself = os.open(os.devnull, os.O_RDONLY), closed, self
+
+    def __del__(self) -> None:
+        os.close(self.fd)
+        self.closed.append(self.fd)
+
+
 def _app(*, folder_fd: int | None = None) -> FastAPI:
     """The test routes. ``folder_fd`` is the descriptor the directory route
     lists, bound here rather than read from the request."""
@@ -93,6 +105,19 @@ def _app(*, folder_fd: int | None = None) -> FastAPI:
     @app.get("/scandir-a-descriptor-on-the-loop")
     async def scandir_a_descriptor_on_the_loop():
         return {"names": _list_it_by_descriptor(folder_fd)}
+
+    @app.get("/collect-on-the-loop")
+    async def collect_on_the_loop():
+        return {"found": gc.collect()}
+
+    @app.get("/collect-in-a-sync-route")
+    def collect_in_a_sync_route():
+        return {"found": gc.collect()}
+
+    @app.get("/collect-then-stat-on-the-loop")
+    async def collect_then_stat_on_the_loop():
+        gc.collect()
+        return {"exists": _stat_it(_note())}
 
     @app.get("/read-in-a-sync-route")
     def read_in_a_sync_route():
@@ -180,6 +205,26 @@ async def test_a_sync_route_that_reads_under_cowork_home_is_found(org_deployment
 
 async def test_work_run_through_run_efs_is_not_found(org_deployment, note):
     assert await _sites_of("/stat-through-run-efs") == set()
+
+
+@pytest.mark.parametrize("route", ["/collect-on-the-loop", "/collect-in-a-sync-route"])
+async def test_a_file_the_garbage_collector_closes_is_not_blamed_on_the_route(org_deployment, route):
+    closed: list[int] = []
+    gc.collect()
+    gc.disable()
+    try:
+        _LeftOpen(closed=closed)
+        assert await _sites_of(route) == set()
+    finally:
+        gc.enable()
+    assert len(closed) == 1
+
+
+async def test_a_routes_own_call_after_a_collection_is_found(org_deployment, note):
+    route = "_app.<locals>.collect_then_stat_on_the_loop"
+    assert await _sites_of("/collect-then-stat-on-the-loop") == {
+        guard.Site(_THIS_PATH, route, guard.LOOP_FILE_STORE, _leaf("_stat_it"))
+    }
 
 
 async def test_a_pool_checkout_in_a_coroutine_route_is_found():

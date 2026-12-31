@@ -10,16 +10,19 @@
 - POST /test-providers — ping provider APIs to check connectivity
 - POST /validate-provider — validate credentials for a specific provider
 - POST /test-decision-model — send one decision to the organization's decision model
+- POST /test-web-search — run one search on the organization's web search provider
 """
 from __future__ import annotations
 
 import json
 import logging
+import threading
 from functools import partial
 from typing import Annotated, Any, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlmodel import Session
+from starlette.concurrency import run_in_threadpool
 
 from cowork.app_secret import desktop_minds_api_origin
 from cowork.api.v1.endpoints.guards import require_local_in_desktop_mode
@@ -32,6 +35,7 @@ from cowork.api.v1.permissions import (
 )
 from cowork.coding.project_models import canonical_model_id, refuse_router_model
 from cowork.common.paths import cowork_home
+from cowork.common.private_project import PrivateFolderRefused, shown_from_home
 from cowork.common.urls import url_origin
 from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.session import get_session
@@ -76,6 +80,9 @@ from cowork.common.settings.app_settings import (
     RECOMMENDED_PAIR,
     default_minds_api_host,
     get_app_settings,
+    read_settings_text,
+    settings_file_may_be_read,
+    write_settings_file,
 )
 from cowork.common.settings.user_settings import (
     Provider,
@@ -297,6 +304,35 @@ async def _reject_router_for_code(scope: TenantScope, updates: dict[str, Any]) -
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
 
+_SEARCH_URL_UNSUPPORTED = (
+    "A custom web search endpoint needs a newer agent than this server runs. Leave the endpoint "
+    "blank to use the provider's own."
+)
+
+
+def _web_search_url_refusal(url: str) -> str | None:
+    """Why a ``web_search_base_url`` can't be used, or None. Blank is fine:
+    the provider's own. Otherwise an http(s) address with a host and no user
+    name, as for the decision model's endpoint, on an anton that takes one."""
+    if not url.strip():
+        return None
+    if not is_web_address(url=url.strip()):
+        return "The web search endpoint must be a full web address, starting with https://, with no user name in it."
+    from cowork.common.settings.user_settings import search_base_url_supported
+
+    return None if search_base_url_supported() else _SEARCH_URL_UNSUPPORTED
+
+
+def _reject_unusable_web_search_url(*, updates: dict[str, Any]) -> None:
+    """400 on saving a ``web_search_base_url`` that can't be used
+    (`_web_search_url_refusal`). Clearing it is always fine."""
+    updates = updates or {}
+    raw = updates.get("web_search_base_url")
+    refusal = _web_search_url_refusal(raw) if isinstance(raw, str) else None
+    if refusal is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refusal)
+
+
 def _reject_decision_model_url_without_host(*, updates: dict[str, Any]) -> None:
     """400 on saving a ``decision_model_url`` that isn't an http(s) URL with a
     host and no user, such as ``decisions.example.com/v1`` typed without its
@@ -428,6 +464,7 @@ async def bulk_upsert_settings(
     _reject_approvals_off_stamp(keys=live_keys)
     _reject_malformed_role_defaults(body.values or {})
     _reject_decision_model_url_without_host(updates=body.values or {})
+    _reject_unusable_web_search_url(updates=body.values or {})
     await _reject_unservable_models(scope, body.values or {}, request)
     await _reject_router_for_code(scope, body.values or {})
     await _reject_browser_that_cant_run(scope, body.values or {}, request)
@@ -460,6 +497,7 @@ async def upsert_setting(
     _reject_approvals_off_stamp(keys=[key])
     _reject_malformed_role_defaults({key: body.value})
     _reject_decision_model_url_without_host(updates={key: body.value})
+    _reject_unusable_web_search_url(updates={key: body.value})
     await _reject_unservable_models(scope, {key: body.value}, request)
     await _reject_router_for_code(scope, {key: body.value})
     await _reject_browser_that_cant_run(scope, {key: body.value}, request)
@@ -864,6 +902,88 @@ async def check_decision_model(body: _TestDecisionModelBody, scope: ScopeDep, pr
     return {"ok": not result.error, "error": result.error or None, "ms": result.ms}
 
 
+class _TestWebSearchBody(CamelRequest):
+    provider: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+
+
+# AuthenticatedInOrgMode, admin-only in org mode, and the stored key only to
+# the stored endpoint, as /test-decision-model: the route makes the server send
+# a request to a URL the body may name. On the hosted server it goes out
+# through the vetted egress (https, public addresses only).
+@router.post("/test-web-search", dependencies=[Depends(require(AuthenticatedInOrgMode))])
+async def check_web_search_provider(body: _TestWebSearchBody, scope: ScopeDep, principal: PrincipalDep):
+    """Run one tiny search where the organization's web searches run, the
+    provider in the body over the stored one, so Settings can tell whether it
+    works. 200 either way: ``{"ok", "error", "ms"}``, ``error`` a short
+    message that never carries a key. "mindshub" takes no key: it searches
+    on MindsHub with the caller's own MindsHub access; "none" has nothing to test."""
+    _require_org_admin_for(["web_search_provider"], scope, principal)
+    from cowork.common.settings.user_settings import WebSearchProvider
+    from cowork.handlers import fast_search
+
+    stored = await run_db(lambda session: unit_setting_service(session).load(), scope=scope)
+    stored_provider = stored.resolved_web_search_provider.value
+    provider = (body.provider or "").strip() or stored_provider
+    if provider == WebSearchProvider.MINDSHUB.value:
+        return await _probe_mindshub_search(stored, scope)
+    if provider not in (WebSearchProvider.EXA.value, WebSearchProvider.BRAVE.value):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="There is no web search to test.")
+    stored_url = (stored.web_search_base_url or "").strip()
+    url = stored_url if body.base_url is None else body.base_url.strip()
+    if provider == WebSearchProvider.BRAVE.value:
+        url = ""
+    refusal = _web_search_url_refusal(url)
+    if refusal is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refusal)
+    key = (body.api_key or "").strip()
+    if not key or key == "***":
+        if provider != stored_provider or (provider == WebSearchProvider.EXA.value and url != stored_url):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter the API key for this search provider.")
+        key = stored.web_search_api_key.get_secret_value() if stored.web_search_api_key else ""
+    if not key:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter the API key for this search provider.")
+    return await fast_search.probe(fast_search.SearchTarget(base_url=url, api_key=key, kind=provider))
+
+
+async def _probe_mindshub_search(stored, scope: TenantScope) -> dict:
+    """One MindsHub search, on a key minted for it and revoked after on the
+    web (as content safety's check does), else on the stored MindsHub key.
+    400 when this deployment has no MindsHub access to search with."""
+    import asyncio
+    from uuid import uuid4
+
+    from cowork.common.settings.app_settings import TurnQueueSettings
+    from cowork.common.settings.user_settings import Provider, inference_api_key_str
+    from cowork.handlers import fast_search
+    from cowork.services.providers import minds_chat_base_url
+
+    if scope.org_mode and scope.org_id and scope.user_id and TurnQueueSettings().is_remote:
+        from cowork.turnqueue.producer import mint_llm_block, revoke_turn_key_quietly
+
+        correlation_id = f"search-check-{uuid4()}"
+        try:
+            block = await mint_llm_block(
+                org_id=scope.org_id, user_id=scope.user_id, correlation_id=correlation_id,
+                settings=TurnQueueSettings(), workspace_id=getattr(stored, "hub_workspace_id", "") or None,
+                ttl_seconds=60,
+            )
+            return await fast_search.probe(fast_search.SearchTarget(base_url=block["base_url"], api_key=block["api_key"]))
+        finally:
+            try:
+                async with asyncio.timeout(2):
+                    await revoke_turn_key_quietly(correlation_id)
+            except Exception:
+                pass
+    key = inference_api_key_str(stored, Provider.MINDS_CLOUD)
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="MindsHub search needs this server signed in to MindsHub.",
+        )
+    return await fast_search.probe(fast_search.SearchTarget(base_url=minds_chat_base_url(stored.minds_url), api_key=key))
+
+
 class _ValidateProviderBody(CamelRequest):
     provider: str
     api_key: str
@@ -1006,6 +1126,14 @@ async def recommended_models(
     # ride the id-keyed maps above with the chat models'. Empty with no MindsHub
     # key, or from a MindsHub that predates `kind`.
     image_models: list[str] = []
+    # `videoModels` (ENG-6075): MindsHub's video models (`kind: "video"`), kept
+    # like `imageModels`. Empty from a MindsHub without the video API.
+    video_models: list[str] = []
+    # `audioModels` (ENG-6108): MindsHub's audio models (`kind: "audio"`:
+    # music, sound effects, voice-over), kept like `videoModels`.
+    audio_models: list[str] = []
+    # `musicModels`: the audio models that make music, for the music picker.
+    music_models: list[str] = []
 
     # `decisionModels` is MindsHub's decisions models (`kind: "decision"`: Jev,
     # and Liquid's d1 models once the catalog publishes them), in its order: the
@@ -1134,6 +1262,13 @@ async def recommended_models(
         minds_ids.update(live or ())
         minds_ids.update(listing.image_models)
         image_models = list(listing.image_models)
+        model_enabled.update(listing.video_models)
+        minds_ids.update(listing.video_models)
+        video_models = list(listing.video_models)
+        model_enabled.update(listing.audio_models)
+        minds_ids.update(listing.audio_models)
+        audio_models = list(listing.audio_models)
+        music_models = [m for m in audio_models if "music" in listing.audio_roles.get(m, ())]
         model_enabled.update(listing.decision_models)
         minds_ids.update(listing.decision_models)
         decision_models = list(listing.decision_models)
@@ -1184,6 +1319,19 @@ async def recommended_models(
             # Same for the ids zero data retention rules out, so credits aren't offered for them either.
             zdr_blocked = {mid for mid in s._minds_zdr_blocked_ids() if model_enabled.get(mid) is False}
             model_disabled_reasons.update(dict.fromkeys(zdr_blocked - restricted, ZDR_RESTRICTED_REASON))
+        if not video_models and (not live or not listing.videos_known):
+            # The listing failed, or only its video fetch did: the stored map.
+            stored_videos = s._minds_video_enabled_map()
+            video_models = list(stored_videos)
+            model_enabled.update(stored_videos)
+            minds_ids.update(stored_videos)
+        if not audio_models and (not live or not listing.audios_known):
+            stored_audio = s._minds_audio_enabled_map()
+            audio_models = list(stored_audio)
+            # The stored map keeps no roles: the music default and the pick are what's known.
+            music_models = [m for m in dict.fromkeys((s._audio_model_default("music"), s.music_model)) if m in stored_audio]
+            model_enabled.update(stored_audio)
+            minds_ids.update(stored_audio)
 
     # Overlay a configured custom OpenAI-compatible endpoint the same way as
     # minds-cloud. The provider card's own baseUrl is authoritative — the
@@ -1332,6 +1480,21 @@ async def recommended_models(
     # No image picker where Anton's images won't go to MindsHub: a pick there does nothing.
     if not gate_settings._images_go_to_mindshub():
         image_models = []
+        video_models = []
+        audio_models = []
+        music_models = []
+    from cowork.services.audio_generation import audio_availability
+    from cowork.services.video_generation import video_availability
+
+    video = await video_availability(
+        gate_settings, scope=scope, org_bearer=caller_bearer(request), listed=bool(video_models),
+        # The answer read above when it was read, else video reads its own.
+        zdr_state=zdr_state if on_mindshub else None,
+    )
+    audio = await audio_availability(
+        gate_settings, scope=scope, org_bearer=caller_bearer(request), listed=bool(audio_models),
+        zdr_state=zdr_state if on_mindshub else None,
+    )
 
     return {
         "recommendedModels": recommended,
@@ -1343,6 +1506,18 @@ async def recommended_models(
         # Left out while MindsHub lists no image model (a gateway that has not
         # published them yet), so the picker has nothing to show.
         **({"imageModelDefault": gate_settings._image_model_default()} if image_models else {}),
+        "videoModels": video_models,
+        **({"videoModelDefault": default} if video_models and (default := gate_settings._video_model_default()) else {}),
+        # Whether video can be generated now and, when not, why (ENG-6075):
+        # {"available", "reason", "message"?, "model", "choices"}.
+        "video": video,
+        "audioModels": audio_models,
+        "musicModels": music_models,
+        **({"musicModelDefault": default} if audio_models and (default := gate_settings._audio_model_default("music")) else {}),
+        # Whether music, sound effects and voice-overs can be generated now
+        # and, when not, why (ENG-6108): {"available", "reason", "message"?,
+        # "models": {music, sound_effects, voiceover}, "voice": {id, name}|null}.
+        "audio": audio,
         "decisionModels": decision_models,
         # What an unset or unlisted `decision_model` resolves to (Jev), left out
         # while MindsHub lists no decisions model.
@@ -1386,14 +1561,15 @@ def _parse_dotenv_content(content: str) -> dict[str, str]:
     return result
 
 
-def _read_env_dict() -> dict[str, str]:
-    if not _ENV_PATH.exists():
-        return {}
+def _read_env_dict(*, for_update: bool = False) -> dict[str, str]:
+    """Return the settings for display, or require a successful read before a partial update."""
     try:
-        return _parse_dotenv_content(_ENV_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    return {}
+        text = read_settings_text(_ENV_PATH, for_update=for_update)
+    except (OSError, UnicodeError):
+        if for_update:
+            raise
+        return {}
+    return {} if text is None else _parse_dotenv_content(text)
 
 
 # LoopbackDesktopOnly: /raw dumps the dotenv verbatim, every provider secret
@@ -1410,6 +1586,70 @@ class _RawSettingsBody(BaseModel):
     content: str
 
 
+#: One raw settings merge at a time in this process: each reads .env, merges
+#: and writes it back, so two at once would drop one's keys.
+_RAW_SETTINGS_LOCK = threading.Lock()
+
+
+def _merge_raw_settings(*, content: str, session: Session) -> None:
+    """Merge the dotenv ``content`` into the Cowork home's .env, and sync its recognised keys to the database first.
+
+    write_raw_settings runs it on a worker thread, under _RAW_SETTINGS_LOCK,
+    so two saves never interleave their read and write. A value the database
+    sync refuses (ValueError) answers 400 and leaves .env untouched; any
+    other failure answers 500. A .env the server may not read or change
+    (settings_file_may_be_read) answers 409, and so does one whose folder
+    sits on a FUSE mount another account made, or one whose mount can't be
+    checked, which write_settings_file refuses with a message that says
+    which, after the database sync.
+    """
+    from cowork.migrations import sync_env_vars_to_db
+
+    with _RAW_SETTINGS_LOCK:
+        try:
+            may_read = settings_file_may_be_read(_ENV_PATH)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="The existing settings could not be checked.") from exc
+        if not may_read:
+            # Another account's file, or a link to one, that an older build let
+            # it plant in the desktop's Cowork home. The merge would read its keys
+            # into the database and write the file back as the user's own, which
+            # the settings chain then reads from the next start on.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"{shown_from_home(_ENV_PATH)} belongs to another account on this computer, or is a link "
+                    "to a file that isn't yours, so Cowork won't change it. Remove it, or ask an "
+                    "administrator to, and try again."
+                ),
+            )
+        incoming = _parse_dotenv_content(content)
+
+        try:
+            existing = _read_env_dict(for_update=True)
+            existing.update(incoming)
+
+            # Sync recognised ANTON_* vars to the DB first. If validation fails,
+            # leave the legacy .env untouched so the DB remains authoritative.
+            sync_env_vars_to_db(session, existing)
+
+            _ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+            lines = [f"{k}={v}" for k, v in existing.items()]
+            # A 0600 file. On the desktop a new one is renamed over the name, so
+            # a link or a second name at .env is replaced, never written through;
+            # a managed server's file is written in place, as before
+            # (write_settings_file).
+            write_settings_file(_ENV_PATH, text="\n".join(lines) + "\n")
+        except UnicodeDecodeError as e:
+            raise HTTPException(status_code=500, detail="The existing settings could not be read.") from e
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        except PrivateFolderRefused as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
+        except Exception as e:
+            raise HTTPException(status_code=500, detail="Settings could not be saved.") from e
+
+
 # LoopbackDesktopOnly: same reasoning as GET /raw above, and this one writes.
 @router.post("/raw", dependencies=[Depends(require(LoopbackDesktopOnly)), Depends(require(WindowProof))])
 async def write_raw_settings(body: _RawSettingsBody, session: SessionDep):
@@ -1424,31 +1664,10 @@ async def write_raw_settings(body: _RawSettingsBody, session: SessionDep):
     to both we keep them consistent regardless of which frontend code
     path writes settings (onboarding, OAuth token refresh, etc.)."""
     # Writing the dotenv lands provider secrets on disk and syncs them into
-    # global settings rows — loopback-only, and desktop-only.
-
-    from cowork.migrations import sync_env_vars_to_db
-
-    incoming = _parse_dotenv_content(body.content)
-
-    try:
-        existing = _read_env_dict()
-        existing.update(incoming)
-
-        # Sync recognised ANTON_* vars to the DB first. If validation fails,
-        # leave the legacy .env untouched so the DB remains authoritative.
-        sync_env_vars_to_db(session, existing)
-
-        _ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
-        lines = [f"{k}={v}" for k, v in existing.items()]
-        _ENV_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        try:
-            _ENV_PATH.chmod(0o600)
-        except OSError:
-            pass
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except Exception as e:
-        raise HTTPException(status_code=500, detail="Settings could not be saved.") from e
+    # global settings rows — loopback-only, and desktop-only. The merge reads
+    # and writes the file and the database, and on the desktop the write
+    # syncs the file and its folder to disk, so it runs on a worker thread.
+    await run_in_threadpool(_merge_raw_settings, content=body.content, session=session)
 
     # If this write lands a MindsHub key, warm the availability map now — before
     # any first turn — so a free-tier default resolves to an affordable model

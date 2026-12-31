@@ -383,6 +383,8 @@ def test_go_mode_reads_the_mode_the_agent_started_in(home):
         assert (tab.start_permission_mode, tab.permission_mode) == ("acceptEdits", "plan")
         assert go_mode(db=session, session_id=SESSION, flow_agent="build") == "acceptEdits"
         assert go_mode(db=session, session_id=SESSION, flow_agent="start_work") == "default"
+        # A sub-session starts in acceptEdits only when it may change files, so it goes on in it.
+        assert go_mode(db=session, session_id=SESSION, flow_agent="sub_session") == "acceptEdits"
 
 
 def test_a_tab_that_already_holds_its_first_reported_mode_still_records_it_as_the_start(home):

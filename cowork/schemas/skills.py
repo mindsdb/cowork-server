@@ -3,10 +3,10 @@ from enum import StrEnum
 from typing import get_args
 
 from anton.core.tools.skill_format import validate_name
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, ValidationInfo, field_validator
 from pydantic_core import PydanticCustomError
 
-from cowork.factory.stage_steps import StepsError, check_declaration
+from cowork.factory.stage_steps import KIND_STEP_KEYS, STEPS_KEY, StepsError, check_declaration
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.schemas.base import CamelRequest, CamelResponse
 from cowork.schemas.shared_resources import ResourceAttribution, SkillCapabilities
@@ -48,8 +48,9 @@ class AdaptationState(StrEnum):
 
 
 FACTORY_METADATA_FIELDS = {"factory_agents": "cowork.agents", "factory_requires": "cowork.requires",
-                           "factory_steps": "cowork.steps"}
-_FACTORY_ROLES = {role.replace("_", "-") for role in get_args(FlowAgent)}
+                           "factory_steps": STEPS_KEY,
+                           **{f"factory_steps_{stage}": key for stage, key in KIND_STEP_KEYS.items()}}
+_FACTORY_ROLES = {role.replace("_", "-") for role in get_args(FlowAgent) if role != "sub_session"}
 
 
 class StoredFactorySkillFields(BaseModel):
@@ -58,18 +59,23 @@ class StoredFactorySkillFields(BaseModel):
     factory_agents: str | None = Field(default=None, exclude_if=lambda value: value is None)
     factory_requires: str | None = Field(default=None, exclude_if=lambda value: value is None)
     factory_steps: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # On a kind of work's skill, the steps of each of its stages, in place of the stage skill's own.
+    factory_steps_start_work: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    factory_steps_build: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    factory_steps_review: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FactorySkillFields(StoredFactorySkillFields, CamelRequest):
     """An omitted field keeps the stored value, null restores inheritance, and an empty
     string clears the declaration. Validate edits, leaving earlier stored text readable."""
 
-    @field_validator("factory_steps")
+    @field_validator("factory_steps", *(f"factory_steps_{stage}" for stage in KIND_STEP_KEYS))
     @classmethod
-    def _stage_steps(cls, value: str | None) -> str | None:
+    def _stage_steps(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is not None:
+            stage = (info.field_name or "").removeprefix("factory_steps").removeprefix("_")
             try:
-                check_declaration(value)
+                check_declaration(value, flow_agent=stage or None)
             except StepsError as error:
                 # The type tells the editor which reason to show.
                 raise PydanticCustomError(f"stage_steps_{error.code}", "{reason}", {"reason": str(error)}) from error
@@ -109,7 +115,7 @@ class FactorySkillFields(StoredFactorySkillFields, CamelRequest):
                 continue
             changed = True
             if value is None:
-                metadata.pop(key)
+                metadata.pop(key, None)
             else:
                 metadata[key] = value
         return changed

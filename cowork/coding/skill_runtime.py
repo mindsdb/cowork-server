@@ -23,6 +23,8 @@ from cowork.coding.contracts import CodingSession, ResolvedSkill
 from cowork.coding.guidance_items import discover_guidance_items, factory_document, is_factory_guidance, read_guidance_text
 from cowork.coding.project_models import CodeProject
 from cowork.coding.skill_layers import (
+    ADAPTED_FORM,
+    AGENTS_KEY,
     BUNDLE_FILE,
     BUNDLED_FOLDER_MAX_BYTES,
     EXHAUSTED_ERRNOS,
@@ -37,6 +39,7 @@ from cowork.coding.skill_layers import (
     SkillFrontmatterError,
     SkillLayer,
     SkillLayers,
+    agent_pairs,
     bundle_leaves_out_folder,
     bundle_skips_name,
     bundled_skill_markdown,
@@ -45,9 +48,11 @@ from cowork.coding.skill_layers import (
     inherited_layers,
     inherited_metadata,
     layer_candidates,
+    managed_winner,
     plugin_files,
     read_bundle,
     shipped_candidate,
+    text_layer,
 )
 from cowork.coding.skill_library import SkillLibraryService
 from cowork.coding.skill_models import SKILL_LIBRARY_FOLDER, SNAPSHOTS_FOLDER, SkillResolution
@@ -59,11 +64,13 @@ from cowork.common.paths import (
 from cowork.factory.ask_records import Harness
 from cowork.factory.contract import GUIDANCE_MAX_BYTES, PLUGIN_SKILL_NAME_PATTERN
 from cowork.factory.stage_steps import (
-    CUSTOMIZABLE_STAGES, StageStep, StepsError, StepsErrorCode, declaration_text, resolve_steps,
+    CUSTOMIZABLE_STAGES, KIND_STEP_KEYS, STEPS_KEY, StageStep, StepsError, StepsErrorCode, built_in_step,
+    declaration_text, parse_declaration, resolve_steps,
 )
 from cowork.factory.starter_skills import AGENT_SKILLS, FACTORY_PLUGIN_SKILL_PREFIX, KIND_SKILLS
-from cowork.factory.work_item_contracts import FlowAgent, WorkKind
+from cowork.factory.work_item_contracts import FlowAgent, WorkKind, flow_agents
 from cowork.models.skill import is_factory_skill
+from cowork.schemas.skills import AdaptedForm
 from cowork.services.skill_adaptation import adapted_team_copy, team_copy_store
 from cowork.services.skills import BUILTIN_RUNTIME_SIDECAR, BUILTIN_SKILLS_DIR, BUILTIN_SKILL_SLUGS, CodeSkillService
 
@@ -98,8 +105,10 @@ class FactorySkillNode(BaseModel):
 
 class FactorySkillWarning(BaseModel):
     code: Literal["skill_disabled", "skill_depth", "skill_entry_budget", "skill_catalog_budget",
-                  "skill_step_invalid", "skill_stop_reserved", "skill_step_reserved", "skill_steps_unused"]
+                  "skill_step_invalid", "skill_stop_reserved", "skill_stop_replaced", "skill_step_reserved",
+                  "skill_steps_unused", "stage_skill_disabled"]
     name: str
+    #: The skill or the step the warning is about. ``skill_stop_replaced`` gives the stop's label, for a person to read.
     parent: str | None = None
     #: Why a skill's step declaration can't be used, for ``skill_step_invalid`` alone.
     reason: StepsErrorCode | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -143,14 +152,203 @@ def _dependencies(value: str) -> list[str]:
     return list(dict.fromkeys(text for part in value.split(",") if (text := part.strip())))
 
 
-def _configured_agent(value: str, role: FlowAgent) -> str:
-    """Legacy declarations can repeat a role. The first nonempty skill is the effective one."""
-    wanted = role.replace("_", "-")
-    for pair in value.split(","):
-        agent, separator, name = pair.partition(":")
-        if separator and agent.strip() == wanted and name.strip():
-            return name.strip()
-    return AGENT_SKILLS[role]
+class SkillReader:
+    """The skills of one set of layers by name, each read once, for every graph and stage read through it."""
+
+    def __init__(self, layers: SkillLayers) -> None:
+        self.layers = layers
+        self.candidates: dict[str, list[LayerCandidate]] = {}
+        #: The names a layer holds but has switched off.
+        self.disabled: set[str] = set()
+        for source in layers.team:
+            self.disabled.update(Path(path).parent.name for path in source.available_paths - source.enabled_paths
+                                 if Path(path).name == SKILL_FILE)
+        self._disabled_team_names: Callable[[], frozenset[str]] | None = layers.disabled_team_names
+
+    def lookup(self, name: str) -> list[LayerCandidate]:
+        """Every layer's skill of ``name``, highest first, or none."""
+        if name not in self.candidates:
+            # A metadata reference is an untrusted slug, never a path to join to a library root.
+            if not re.fullmatch(PLUGIN_SKILL_NAME_PATTERN, name):
+                self.candidates[name] = []
+            else:
+                packaged = None
+                if name in BUILTIN_SKILL_SLUGS:
+                    try:
+                        packaged = shipped_candidate(name=name, folder=BUILTIN_SKILLS_DIR / name)
+                    except ValueError as error:
+                        if not isinstance(error.__cause__, FileNotFoundError):
+                            raise
+                self.candidates[name] = layer_candidates(
+                    name=name, layers=self.layers, built_in=packaged, disabled=self.disabled,
+                )
+        return self.candidates[name]
+
+    def metadata(self, name: str) -> dict[str, str]:
+        """The winner's metadata with what it inherits (``inherited_metadata``), empty when no layer holds ``name``."""
+        matches = self.lookup(name)
+        if not matches:
+            return {}
+        winner, *below = matches
+        sources = inherited_layers(winner=winner, below=below)
+        return dict(winner.metadata) | inherited_metadata(
+            winner=winner.metadata, below=[candidate.metadata for candidate in sources],
+        )
+
+    def without_mine(self, name: str) -> "SkillReader":
+        """The same skills with the person's own version of ``name`` left out."""
+        below = SkillReader(self.layers)
+        below.candidates = dict(self.candidates)
+        below.disabled = self.disabled
+        below.candidates[name] = [candidate for candidate in self.lookup(name) if candidate.layer != "yours"]
+        return below
+
+    def is_disabled(self, name: str) -> bool:
+        """Whether a missing ``name`` is switched off rather than gone."""
+        if name not in self.disabled and self._disabled_team_names is not None:
+            self.disabled.update(self._disabled_team_names())
+            self._disabled_team_names = None
+        return name in self.disabled
+
+
+class Declared(NamedTuple):
+    """A step declaration and the skill that holds it."""
+
+    skill: str
+    declaration: str
+
+
+@dataclass(frozen=True)
+class StageSkills:
+    """The skill one stage of a kind runs, and the declaration its steps come from."""
+
+    agent: str
+    #: The skill that declares the steps: the kind's where it holds the stage's key, and otherwise ``agent``.
+    steps_skill: str
+    declaration: str
+    #: The stage runs the operator's managed skill, which declares steps, by Factory's default or because the kind picks
+    #: it without the person's version, so that version runs no other skill there.
+    skill_locked: bool
+    #: ``agent`` is a managed skill that declares steps, so no lower layer's kind replaces them.
+    steps_locked: bool
+    #: The kind's skill declares the steps. A kind of one stage can share its skill's name with that stage.
+    steps_from_kind: bool = False
+    #: The person wrote the text ``agent`` gives: their own skill or their full copy of a built-in, never a thin version,
+    #: which adds to the text below it, nor a skill someone shared with them.
+    own_text: bool = False
+    #: What the kind's key replaces, or would replace: the declaration of the stage's skill, and the key in each lower
+    #: layer's version of the kind.
+    replaces: tuple[Declared, ...] = ()
+
+    @property
+    def edits_steps(self) -> bool:
+        """Whether the declaration can rename and remove Factory's work steps."""
+        return self.steps_from_kind and self.own_text
+
+
+def _own_text(*, reader: SkillReader, name: str) -> bool:
+    return any(
+        winner.layer == "yours" and not winner.shared_with_user and winner.metadata.get(ADAPTED_FORM) != AdaptedForm.THIN
+        for winner in reader.lookup(name)[:1]
+    )
+
+
+def _managed_steps(*, name: str, layers: SkillLayers) -> bool:
+    managed = managed_winner(name=name, layers=layers) if layers.managed is not None else None
+    return managed is not None and bool(declaration_text(managed.metadata.get(STEPS_KEY, "")))
+
+
+def _picked(*, reader: SkillReader, kind: str, flow_agent: FlowAgent) -> str:
+    """The skill the kind's skill picks for the stage, or Factory's own."""
+    return agent_pairs(reader.metadata(kind).get(AGENTS_KEY, "")).get(
+        flow_agent.replace("_", "-"), AGENT_SKILLS[flow_agent])
+
+
+def stage_skills(*, reader: SkillReader, work_kind: WorkKind | None, flow_agent: FlowAgent) -> StageSkills:
+    """What ``flow_agent`` runs on ``work_kind``. The kind's skill picks the stage's skill (``cowork.agents``) and can
+    replace its steps (``KIND_STEP_KEYS``), for that kind alone. A managed skill's steps can hold stops the operator
+    added, so only a managed kind's skill changes them, and the person's version of the kind can't pick its way out of
+    such a skill."""
+    default = AGENT_SKILLS[flow_agent]
+    key = KIND_STEP_KEYS.get(flow_agent)
+    if work_kind is None or flow_agent in ("coordinator", "sub_session"):
+        return StageSkills(agent=default, steps_skill=default, declaration=reader.metadata(default).get(STEPS_KEY, ""),
+                           skill_locked=False, steps_locked=False)
+    kind = KIND_SKILLS[work_kind]
+    metadata = reader.metadata(kind)
+    matches = reader.lookup(kind)
+    held = key is not None and not any(match.layer == "managed" for match in matches[:1])
+    given = (default, _picked(reader=reader.without_mine(kind), kind=kind, flow_agent=flow_agent)) if held else ()
+    fixed = next((name for name in given if _managed_steps(name=name, layers=reader.layers)), None)
+    agent = fixed or _picked(reader=reader, kind=kind, flow_agent=flow_agent)
+    steps_locked = held and _managed_steps(name=agent, layers=reader.layers)
+    own_text = _own_text(reader=reader, name=agent)
+    declared = reader.metadata(agent).get(STEPS_KEY, "")
+    replaces = () if key is None else (Declared(skill=agent, declaration=declared), *(
+        Declared(skill=kind, declaration=layer.metadata[key])
+        for layer in (inherited_layers(winner=matches[0], below=matches[1:]) if matches else ())
+        if key in layer.metadata
+    ))
+    if key is not None and key in metadata and not steps_locked:
+        return StageSkills(agent=agent, steps_skill=kind, declaration=metadata[key], skill_locked=fixed is not None,
+                           steps_locked=False, steps_from_kind=True, own_text=own_text, replaces=replaces)
+    return StageSkills(agent=agent, steps_skill=agent, declaration=declared, skill_locked=fixed is not None,
+                       steps_locked=steps_locked, own_text=own_text, replaces=replaces)
+
+
+def declared_stops(declaration: str) -> list[StageStep]:
+    """The stops of a skill's own in ``declaration``. Raises ``StepsError``."""
+    return [step for step in parse_declaration(declaration)
+            if step.label is not None and step.kind == "stop" and built_in_step(step.id) is None]
+
+
+def covers_stop(*, stop: StageStep, steps: Sequence[StageStep]) -> bool:
+    """Whether ``steps`` has the stop: a step of its id, also one its author turned into a work step, or another stop
+    of its label, as a person gets who adds it back by its name."""
+    label = (stop.label or "").casefold()
+    return any(step.id == stop.id or step.kind == "stop" and (step.label or "").casefold() == label for step in steps)
+
+
+def _replaced_stops(*, stage: StageSkills) -> list[FactorySkillWarning]:
+    """The stops that go missing because the kind's key replaces the declaration that has them. A stop the key names,
+    ``(removed)`` included, is left out on purpose. A declaration that can't be read could hold a stop as well."""
+    if not stage.steps_from_kind:
+        return []
+    try:
+        named = parse_declaration(stage.declaration)
+    except StepsError:
+        return []  # ``skill_step_invalid`` holds the start for the key itself.
+    warnings: dict[tuple[str, str | None], FactorySkillWarning] = {}
+    for skill, declaration in stage.replaces:
+        try:
+            missing = [stop for stop in declared_stops(declaration) if not covers_stop(stop=stop, steps=named)]
+        except StepsError as error:
+            warnings[skill, None] = FactorySkillWarning(code="skill_step_invalid", name=skill, reason=error.code)
+            continue
+        for stop in missing:
+            warnings[skill, stop.label] = FactorySkillWarning(code="skill_stop_replaced", name=skill, parent=stop.label)
+    return list(warnings.values())
+
+
+def _unused_steps(*, reader: SkillReader, roots: Sequence[str], work_kind: WorkKind | None, flow_agent: FlowAgent,
+                  stage: StageSkills) -> list[FactorySkillWarning]:
+    """The step declarations of the kind's skill and the stage's that no agent of the kind reads."""
+    warnings: list[FactorySkillWarning] = []
+    flow = flow_agents(work_kind)
+    for name in roots:
+        metadata = reader.metadata(name)
+        is_kind = work_kind is not None and name == KIND_SKILLS[work_kind]
+        # Only the role skill of a stage that takes a declaration has its steps read.
+        if (name != stage.agent or flow_agent not in CUSTOMIZABLE_STAGES) and declaration_text(metadata.get(STEPS_KEY, "")):
+            warnings.append(FactorySkillWarning(code="skill_steps_unused", name=name))
+        read = {KIND_STEP_KEYS[agent] for agent in flow if agent in KIND_STEP_KEYS} if is_kind else set()
+        if is_kind and stage.steps_locked:
+            read.discard(KIND_STEP_KEYS[flow_agent])
+        warnings.extend(
+            FactorySkillWarning(code="skill_steps_unused", name=name, parent=key.removeprefix(f"{STEPS_KEY}."))
+            for key in sorted(metadata) if key.startswith(f"{STEPS_KEY}.") and key not in read
+        )
+    return warnings
 
 
 def _walk_skills(
@@ -186,56 +384,30 @@ def resolve_factory_graph(
     *, work_kind: WorkKind | None, flow_agent: FlowAgent, harness: Harness, layers: SkillLayers,
 ) -> FactorySkillGraph:
     """Read a launch or Settings preview without writing a session, snapshot, or library skill."""
-    candidates: dict[str, list[LayerCandidate]] = {}
-    disabled: set[str] = set()
-    read_disabled_team_names: Callable[[], frozenset[str]] | None = layers.disabled_team_names
-    for source in layers.team:
-        disabled.update(Path(path).parent.name for path in source.available_paths - source.enabled_paths
-                        if Path(path).name == SKILL_FILE)
-
-    def lookup(name: str) -> list[LayerCandidate]:
-        if name not in candidates:
-            # A metadata reference is an untrusted slug, never a path to join to a library root.
-            if not re.fullmatch(PLUGIN_SKILL_NAME_PATTERN, name):
-                candidates[name] = []
-            else:
-                packaged = None
-                if name in BUILTIN_SKILL_SLUGS:
-                    try:
-                        packaged = shipped_candidate(name=name, folder=BUILTIN_SKILLS_DIR / name)
-                    except ValueError as error:
-                        if not isinstance(error.__cause__, FileNotFoundError):
-                            raise
-                candidates[name] = layer_candidates(name=name, layers=layers, built_in=packaged, disabled=disabled)
-        return candidates[name]
-
+    reader = SkillReader(layers)
     nodes: dict[str, FactorySkillNode] = {}
     descriptions: dict[str, str] = {}
-    metadata: dict[str, dict[str, str]] = {}
 
     def read(name: str) -> None:
         if name in nodes:
             return
-        matches = lookup(name)
+        matches = reader.lookup(name)
         if not matches:
             return
         winner, *below = matches
         sources = inherited_layers(winner=winner, below=below)
-        metadata[name] = dict(winner.metadata) | inherited_metadata(
-            winner=winner.metadata, below=[candidate.metadata for candidate in sources],
-        )
-        descriptions[name] = winner.description or next((source.description for source in sources if source.description.strip()), "")
+        descriptions[name] = text_layer(winner=winner, below=below).description or next((source.description for source in sources if source.description.strip()), "")
         nodes[name] = FactorySkillNode(
             name=name, layer=winner.layer, source_name=winner.source_name, version=winner.version,
-            replaced=[candidate.layer for candidate in below], requires=_dependencies(metadata[name].get("cowork.requires", "")),
+            replaced=[candidate.layer for candidate in below], requires=_dependencies(reader.metadata(name).get("cowork.requires", "")),
         )
 
     roots: list[str] = []
-    agent = AGENT_SKILLS[flow_agent]
-    if work_kind is not None and flow_agent != "coordinator":
+    stage = stage_skills(reader=reader, work_kind=work_kind, flow_agent=flow_agent)
+    agent = stage.agent
+    if work_kind is not None and flow_agent not in ("coordinator", "sub_session"):
         kind = KIND_SKILLS[work_kind]
         read(kind)
-        agent = _configured_agent(metadata.get(kind, {}).get("cowork.agents", ""), flow_agent)
         roots.append(kind)
     if agent not in roots:
         roots.append(agent)
@@ -252,11 +424,10 @@ def resolve_factory_graph(
         name = chain[-1]
         read(name)
         if name not in nodes:
-            if name not in disabled and read_disabled_team_names is not None:
-                disabled.update(read_disabled_team_names())
-                read_disabled_team_names = None
-            if name in disabled:
-                warnings.append(FactorySkillWarning(code="skill_disabled", name=name, parent=chain[-2] if len(chain) > 1 else None))
+            if reader.is_disabled(name):
+                # Without the stage's own skill the agent would run with none of its stops, so the start waits.
+                code = "stage_skill_disabled" if name == agent else "skill_disabled"
+                warnings.append(FactorySkillWarning(code=code, name=name, parent=chain[-2] if len(chain) > 1 else None))
             elif refusal is None:
                 refusal = FactorySkillRefusal(code="skill_missing", name=name, chain=list(chain))
             continue
@@ -281,35 +452,31 @@ def resolve_factory_graph(
         budget = 4000 if harness == "claude_code" else 8000
         if len("\n".join(listing)) > budget:
             warnings.append(FactorySkillWarning(code="skill_catalog_budget", name=agent))
-    declarations = {name: metadata.get(name, {}).get("cowork.steps", "") for name in roots}
     try:
         stage_steps, reserved = resolve_steps(
-            declaration=declarations[agent], flow_agent=flow_agent, work_kind=work_kind,
+            declaration=stage.declaration, flow_agent=flow_agent, work_kind=work_kind, edits=stage.edits_steps,
+            from_kind=stage.steps_from_kind,
         )
     except StepsError as error:
         stage_steps = None
-        warnings.append(FactorySkillWarning(code="skill_step_invalid", name=agent, reason=error.code))
+        warnings.append(FactorySkillWarning(code="skill_step_invalid", name=stage.steps_skill, reason=error.code))
     else:
         warnings.extend(
             FactorySkillWarning(code="skill_stop_reserved" if step.kind == "stop" else "skill_step_reserved",
-                                name=agent, parent=step.id)
+                                name=stage.steps_skill, parent=step.id)
             for step in reserved
         )
-    # Only the role skill of a stage that takes a declaration has its steps read.
-    read_from = agent if flow_agent in CUSTOMIZABLE_STAGES else None
-    warnings.extend(
-        FactorySkillWarning(code="skill_steps_unused", name=name) for name, declaration in declarations.items()
-        if name != read_from and declaration_text(declaration)
-    )
-    # A declaration that can't be used leaves only Factory's own steps, and a reserved id leaves its entry out. Either
-    # can drop a stop where the skill's author asked for a person, so the start waits until a person confirms the
-    # warning, in Auto too.
+    warnings.extend(_replaced_stops(stage=stage))
+    warnings.extend(_unused_steps(reader=reader, roots=roots, work_kind=work_kind, flow_agent=flow_agent, stage=stage))
+    # A declaration that can't be used leaves only Factory's own steps, a reserved id leaves its entry out, and a kind's
+    # key leaves out what it doesn't repeat. Each can drop a stop where the skill's author asked for a person, so the
+    # start waits until a person confirms the warning, in Auto too.
     actionable = sorted((warning.code, warning.name, warning.parent or "", warning.reason or "") for warning in warnings
                         if warning.code not in _INFORMATIONAL_WARNINGS)
     warning_revision = hashlib.sha256(json.dumps(actionable).encode()).hexdigest() if actionable else None
     preview = FactorySkillPreview(warning_revision=warning_revision, roots=roots, skills=[nodes[name] for name in names], warnings=warnings,
                                   refusal=refusal or cycle)
-    return FactorySkillGraph(agent_skill=agent, preview=preview, candidates=candidates, stage_steps=stage_steps)
+    return FactorySkillGraph(agent_skill=agent, preview=preview, candidates=reader.candidates, stage_steps=stage_steps)
 
 
 class SnapshotTooLarge(ValueError):
@@ -813,9 +980,10 @@ class SkillRuntimeResolver:
                 slug=slug, staging=staging, used_names=used_names, winner=winner, below=below, hash_version=hash_version,
             )
         except (SnapshotTooLarge, SkillFrontmatterError, UnicodeError) as error:
-            if winner.layer == "built_in":
+            text = text_layer(winner=winner, below=below)
+            if text.layer == "built_in":
                 raise
-            raise winner.unavailable(name=slug) from error
+            raise text.unavailable(name=slug) from error
         except OSError as error:
             failed = _failed_read_of(error=error, candidates=[winner, *below])
             if failed is None:
@@ -829,19 +997,21 @@ class SkillRuntimeResolver:
         identity = f"factory:{slug}"
         snapshot = staging / slug
         used_names.add(slug.casefold())
-        copied = _copy_folder(source=winner.folder, destination=snapshot, name=slug, factory=True)
+        text = text_layer(winner=winner, below=below)
+        copied = _copy_folder(source=text.folder, destination=snapshot, name=slug, factory=True)
         # The bundle writes the copy's SKILL.md itself below, so a linked one the copy left out is no file it misses.
         left_out = [path for path in copied.left_out if path != SKILL_FILE]
-        if winner.layer == "yours":
+        if text.layer == "yours":
             # Anton's usage counters, which the store writes beside the skill, are no file of the skill's.
             (snapshot / BUILTIN_RUNTIME_SIDECAR).unlink(missing_ok=True)
-        if below:
+        replaced_layers = [layer for layer in below if layer is not text]
+        if replaced_layers:
             # The bundle's files and folders win at their paths over anything of the winner's there.
             if not (snapshot / REPLACED_FOLDER).is_dir():
                 _clear(path=snapshot / REPLACED_FOLDER)
                 (snapshot / REPLACED_FOLDER).mkdir()
-            replaced = {REPLACED_BUILT_IN: layer.document for layer in below if layer.layer == "built_in"}
-            team = next((layer for layer in below if layer.layer == "team"), None)
+            replaced = {REPLACED_BUILT_IN: layer.document for layer in replaced_layers if layer.layer == "built_in"}
+            team = next((layer for layer in replaced_layers if layer.layer == "team"), None)
             if team is not None:
                 # The team's skill travels whole, so the paths its SKILL.md names reach the agent too. It is a skill of
                 # its own, so its SKILL.md and its other files count toward its own 8 MB, and a refusal names it.
@@ -876,7 +1046,7 @@ class SkillRuntimeResolver:
             skipped_files=sorted([*left_out, *plugin_files(folder=snapshot).skipped]), content_hash=digest,
         )
         item = ResolvedSkill(
-            id=identity, kind="skill", name=slug, description=winner.description,
+            id=identity, kind="skill", name=slug, description=text.description,
             origin=_RESOLVED_ORIGINS[winner.layer], source_id=source_id, source_name=source_name, source_path=slug,
             version=bundled.version, content_hash=digest,
         )
