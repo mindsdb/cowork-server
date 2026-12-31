@@ -64,7 +64,7 @@ async def test_missing_transcript_uses_reviewed_note_once_and_preserves_lineage(
         fresh = str(uuid4())
         go = await check(client, session_id=fresh, ask_id=opening["ask_id"], expected_opened_seq=opening["opened_seq"])
         assert go.status_code == 200, go.text
-        assert "design (skill stop)" in go.json()["memory_md"]
+        assert 'design ("Design", skill stop)' in go.json()["memory_md"]
         assert "risks" not in go.json()["memory_md"]
         assert go.json()["start_line"] == "Reviewed start line"
         assert (await check(client, session_id=str(uuid4()), ask_id=opening["ask_id"])).status_code == 409
@@ -116,7 +116,7 @@ async def test_a_broken_declaration_never_holds_an_agent_that_keeps_its_stages_s
         go = await check(client, session_id=str(uuid4()), ask_id=opened.json()["ask_id"],
                          expected_opened_seq=opened.json()["opened_seq"])
     assert go.status_code == 200, go.text
-    assert "design (skill stop)" in go.json()["memory_md"]
+    assert 'design ("Design", skill stop)' in go.json()["memory_md"]
 
 
 async def test_note_changed_after_opening_holds_the_go_and_preserves_the_stopped_agent(store):

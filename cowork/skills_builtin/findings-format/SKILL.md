@@ -2,7 +2,7 @@
 name: findings-format
 description: Record stage findings and decisions on the work item's shared Library page. Use when reporting findings, asking the user's open questions or replying to notes.
 metadata:
-  version: "9"
+  version: "10"
   cowork.builtin: "findings-format"
 ---
 

@@ -1040,6 +1040,7 @@ def test_confirmed_stop_opens_pending_rule_card(store, claude_stop_events, monke
 
     monkeypatch.setattr(rule_proposals, "memory_mode", lambda: "copilot")
     monkeypatch.setenv("COWORK_MEMORY_DIR", str(store.home / "memory"))
+    get_app_settings.cache_clear()
     launch = active_launch(db_uri=store.db_uri, session_id="tab")
     scope = SessionScope(db_uri=store.db_uri, launch_seq=launch.seq, harness=launch.harness, user_id=launch.user_id,
                          project_id=launch.project_id, work_item_id=launch.work_item_id, flow_agent="start_work", launch_mode=None)

@@ -47,7 +47,7 @@ from sqlmodel import Session, col, select
 from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_records import HookMatch, PlanPicks, PlanRestart
 from cowork.factory.contract import ClaudeStartEffort, GoMode, HeldPlanGo
-from cowork.factory.engine_plan_go import build_line, owed_before_build
+from cowork.factory.engine_plan_go import plan_go_line
 from cowork.factory.event_stream import UnknownSession
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.handoffs import WRITER_PLANS
@@ -284,7 +284,7 @@ def held_plan_go(
         return None
     return HeldPlanGo(
         permission_mode=go_mode,
-        line=build_line(flow_agent, owed=owed_before_build(db=session, plan=held, flow_agent=flow_agent)),
+        line=plan_go_line(db=session, plan=held, flow_agent=flow_agent),
         note=HookMatch.model_validate(held.hook_match).held_note,
     )
 

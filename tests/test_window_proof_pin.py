@@ -156,6 +156,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/kind-of-work/{work_kind}", ("PUT",)): "change the harness, model and starting mode for future work",
     ("/api/v1/factory/kind-of-work/{work_kind}", ("DELETE",)): "remove the user's picks for this kind of work",
     ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
+    ("/api/v1/factory/kind-stages/{work_kind}/{flow_agent}", ("PUT",)): (
+        "change the skill a stage runs, or take away the stops at which its agent waits for the person"
+    ),
+    ("/api/v1/factory/kind-stages/{work_kind}/reset", ("POST",)): (
+        "delete the user's version of a kind, and the stops it gives the kind's stages"
+    ),
     ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
     ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
     ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "archive another session's Library page, out of every list and agent read",

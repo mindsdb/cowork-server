@@ -7,7 +7,8 @@ frame's sentence on its update, which the head's sidecar serves and the base's d
 (both_ways_frame.with_head_user_story), and Start work's hand-off summary, which carries the ticket draft only
 (both_ways_frame.with_head_plan_hand_off). Start work's frame names no update.
 Build's and Review's frames gained the sentence that has them load the shared review skill
-(both_ways_frame.with_head_shared_review). A title's own double quotes read as single ones inside the frame's
+(both_ways_frame.with_head_shared_review). Review's frame lost its last stop, Ask for reviews, and gained a line on
+the PR's threads (both_ways_frame.with_head_review_end). A title's own double quotes read as single ones inside the frame's
 (both_ways_frame.with_head_title_quotes).
 
 The fixture predates repository facts, so each base launch first gains their memory line and instruction
@@ -49,7 +50,7 @@ from tests.factory.both_ways_extra_folders import (
 )
 from tests.factory.both_ways_frame import (
     with_default_factory_instructions,
-    with_head_names, with_head_plan_hand_off, with_head_send_back, with_head_shared_review,
+    with_head_names, with_head_plan_hand_off, with_head_review_end, with_head_send_back, with_head_shared_review,
     with_head_sign_off_and_ticket, with_head_title_quotes, with_head_user_story,
 )
 from tests.factory.test_standards_both_ways import with_review_findings
@@ -97,6 +98,15 @@ def _with_head_user_story(launch: EngineLaunch) -> EngineLaunch:
     return launch.model_copy(update={
         "developer_instructions": updated(launch.developer_instructions),
         "thread_params": {**launch.thread_params, "developerInstructions": updated(launch.thread_params["developerInstructions"])},
+    })
+
+
+def _with_head_review_end(launch: EngineLaunch) -> EngineLaunch:
+    """Review's frame in the config and the thread, ending at the sign-off stop as the head's does."""
+    return launch.model_copy(update={
+        "developer_instructions": with_head_review_end(launch.developer_instructions, agent=launch.agent),
+        "thread_params": {**launch.thread_params, "developerInstructions": with_head_review_end(
+            launch.thread_params["developerInstructions"], agent=launch.agent)},
     })
 
 
@@ -268,7 +278,8 @@ def _base(mode: PermissionMode) -> EngineLaunches:
     run, = (run for run in BASE.runs if run.project_mode == launched_as)
     return run.model_copy(update={"launches": [
         _with_question_wait(_with_plan_tool_and_command_approvals(_with_task_model_header(
-            _with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(_with_head_user_story(launch)))),
+            _with_head_review_end(_with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(
+                _with_head_user_story(launch))))),
         )))
         for launch in run.launches
     ]})

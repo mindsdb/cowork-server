@@ -568,7 +568,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         row.handoff = handoff.model_copy(update={"note": choice.note}).model_dump(mode="json")
     if (handoff.kind == "sign_off" and choice.decision == "sign_off" and next_agent is None
             and row.harness in LINE_HARNESSES):
-        # The agent's own work goes on after this sign-off, such as Review's Ask for reviews or PR review's Post, and
+        # The agent's own work goes on after this sign-off, such as PR review's Post or Review's closing note, and
         # Cowork has a sender of its line (cowork.factory.sign_off_line).
         row.handoff = handoff.model_copy(update={"continue_line": True}).model_dump(mode="json")
     if row.kind == "next_agent":

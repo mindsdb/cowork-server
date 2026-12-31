@@ -42,7 +42,9 @@ from tests.factory.test_start_box import START
 
 BASE_COMMIT = "8193cee86ba6f727f9d8ddd3e1effb58eb5e7e4f"
 FIXTURE = Path(__file__).parent / "fixtures" / f"sub_sessions_both_ways_{BASE_COMMIT[:9]}.json"
-BASE = Walks.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
+#: Review ends at its sign-off at the head, where the base went on to Ask for reviews.
+REVIEW_ENDS = ('"agent_step": "ask_for_reviews"', '"agent_step": "sign_off"')
+BASE = Walks.model_validate_json(FIXTURE.read_text(encoding="utf-8").replace(*REVIEW_ENDS))
 
 
 def _with_the_user_storys_tools(base: Walk) -> Walk:

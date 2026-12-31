@@ -4,6 +4,7 @@ import pytest
 
 from tests.factory.test_factory_mcp import caller, library_call  # noqa: F401 - the agent's MCP fixture.
 from tests.factory.test_handoffs import asks, running
+from tests.factory.test_skill_stops import set_row
 
 
 @pytest.mark.parametrize(("role", "kind", "first_step"), [
@@ -22,6 +23,14 @@ async def test_the_picks_step_is_refused_with_the_agents_first_step(
         f' step_done(agent_step="{first_step}").'
     )
     assert asks(scope) == []
+
+
+async def test_the_picks_step_names_the_first_step_the_session_still_has(caller, factory_work_item_project):
+    _, scope, session_id, token, client = running(caller, factory_work_item_project)
+    set_row(scope, session_id, stage_steps=[
+        {"id": "ticket_draft", "label": "Write it", "kind": "work"}, {"id": "sign_off", "label": None, "kind": "stop"}])
+    refused = await library_call(client, token, "step_done", agent_step="picks")
+    assert 'step_done(agent_step="ticket_draft")' in refused
 
 
 async def test_another_step_the_agent_cant_take_names_the_available_steps(caller, factory_work_item_project):

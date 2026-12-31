@@ -8,7 +8,7 @@ import json
 import re
 
 from cowork.factory.launch_frame import (
-    CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, SIGN_OFF_STOP_TEXT, served_tools, user_story_text,
+    CLAUDE_CODE_READS_APART, FACTORY_SAFETY_RULES, REVIEW_THREADS_TEXT, SIGN_OFF_STOP_TEXT, served_tools, user_story_text,
 )
 from cowork.factory.shared_context import PLAN_SHARED_CONTEXT_INSTRUCTION, SHARED_CONTEXT_INSTRUCTION
 from cowork.factory.starter_skills import (
@@ -120,6 +120,21 @@ def with_head_shared_review(text: str, *, agent: str) -> str:
             assert text.count(job) == 1
             return text.replace(job, f"{job} Load {prefix}{SHARED_REVIEW_SKILL} with it.")
     return text
+
+
+#: What opens the base's stop after Review's sign-off, which the head no longer has.
+ASK_FOR_REVIEWS_STOP = "- Ask for reviews (ask_for_reviews): "
+
+
+def with_head_review_end(text: str, *, agent: str) -> str:
+    """A Review frame ``text`` that ends at the sign-off stop, as the head's does: without the base's Ask for reviews
+    stop, and with the head's line on the PR's threads right before the hand-off. Apply it after
+    ``with_draft_pr_hand_off``, whose line comes first."""
+    if agent != "review" or ASK_FOR_REVIEWS_STOP not in text:
+        return text
+    lines = [line for line in text.split("\n") if not line.startswith(ASK_FOR_REVIEWS_STOP)]
+    at, = (index for index, line in enumerate(lines) if line.startswith("To hand off:"))
+    return "\n".join([*lines[:at], REVIEW_THREADS_TEXT, *lines[at:]])
 
 
 def with_head_plan_hand_off(fixture: str) -> str:

@@ -213,7 +213,7 @@ def test_an_anton_frame_names_only_tools_its_turn_registers_even_unquoted(kind, 
 
 def declared(*, flow_agent: FlowAgent, steps: str) -> list[StageStep]:
     """The steps a launch on a feature records for a skill that declares ``steps``."""
-    resolved, _ = resolve_steps(declaration=steps, flow_agent=flow_agent, work_kind="feature")
+    resolved, _ = resolve_steps(declaration=steps, flow_agent=flow_agent, work_kind="feature", edits=False)
     assert resolved is not None
     return resolved
 
@@ -244,6 +244,15 @@ def test_a_skill_that_declares_no_stop_leaves_the_frame_as_it_is(kind, agent, ha
     plain = agent_frame(item=item, flow_agent=agent, harness=harness)
     for steps in (None, default_steps(agent, kind), [StageStep(id="lint", label="Lint", kind="work")]):
         assert agent_frame(item=item, flow_agent=agent, harness=harness, stage_steps=steps) == plain
+
+
+def test_reviews_frame_names_push_fixes_as_the_person_renamed_it():
+    item = work_item(kind="feature")
+    plain = agent_frame(item=item, flow_agent="review", harness="claude_code")
+    renamed = agent_frame(item=item, flow_agent="review", harness="claude_code",
+                          stage_steps=[StageStep(id="push_fixes", label="Ship the fixes", kind="work")])
+    assert "At Push fixes, after the fix plan approval" in plain
+    assert renamed == plain.replace("At Push fixes, ", 'At "Ship the fixes", ')
 
 
 @pytest.mark.parametrize("agent", ["start_work", "build", "review"])

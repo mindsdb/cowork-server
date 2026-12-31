@@ -3066,6 +3066,7 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="DELETE", path="/api/v1/factory/kind-of-work/{work_kind}"),
     FactorySignedInRoute(method="PUT", path="/api/v1/factory/kind-of-work/{work_kind}"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/kind-of-work/{work_kind}/reset"),
+    FactorySignedInRoute(method="POST", path="/api/v1/factory/kind-stages/{work_kind}/reset"),
     FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_PAGES_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_LIBRARY_ATTACHMENT_PATH),
     FactorySignedInRoute(method="GET", path=FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH),
