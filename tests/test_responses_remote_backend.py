@@ -1520,6 +1520,153 @@ async def test_a_record_whose_diff_a_stall_holds_at_shutdowns_last_wait_names_th
     )
 
 
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+def test_a_shutdown_waits_at_its_end_for_a_turn_record_a_stall_held_and_keeps_its_rows(monkeypatch, tmp_path):
+    """The member's file store share is held by calls stuck on a stalled
+    mount, so a web turn's end waits for a slot. The pod shuts down: the turn
+    is cancelled, and the stall clears 0.5 s into the teardown's last wait.
+    The event loop then closes, as uvicorn's asyncio.run closes it, and the
+    turn's task_objects and owner rows exist."""
+    import threading
+
+    import cowork.db.session as db_session
+    from cowork.db import units
+    from cowork.db.scoped import TenantScope
+    from cowork.models.task_object import TaskObject
+    from cowork.services import artifact_ownership as ownership
+    from cowork.services import task_objects
+    from test_artifact_ownership import make_conversation, make_project, project_root, write_artifact
+
+    org_id, creator = str(uuid4()), str(uuid4())
+    scope = TenantScope(org_mode=True, org_id=org_id, user_id=creator)
+    project = make_project(tmp_path, org_id)
+    conversation_id = make_conversation(project, creator)
+    source = project_root(project)
+    slug = "sales-report"
+    handler = _remote_handler(monkeypatch, {})
+    _units_on_the_test_database(monkeypatch, scope=scope)
+    monkeypatch.setattr(
+        ResponsesHandler, "_remote_artifacts_context",
+        staticmethod(lambda session, conv_id: _RemoteArtifactsDir(
+            base=source.base, project_id=str(project.id), project_name=project.name, creator=creator,
+        )),
+    )
+
+    async def no_publish(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(task_objects, "publish_and_card_turn_artifacts", no_publish)
+    stall = threading.Event()
+    held: list[asyncio.Task] = []
+
+    async def fake_replies(**kwargs):
+        yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+        write_artifact(source.base, slug, conversation=conversation_id)
+        held.extend(await _hold_a_share(scope=scope, share=db_session.settings.storage.efs_share, stall=stall))
+        yield "turn_completed", {}
+
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+
+    async def shut_down_during_a_stall():
+        turn = asyncio.create_task(handler._produce_remote(
+            conv_id=conversation_id, input_text="hi", original_content="hi",
+            model="anton", harness_id="anton", buffer=_RecBuffer(),
+        ))
+        try:
+            await _until_the_turn_end_waits_for_the_share(scope=scope)
+            turn.cancel()
+            _, unfinished = await asyncio.wait([turn], timeout=0.1)
+            assert unfinished, "the turn ended before its record had a slot"
+            asyncio.get_running_loop().call_later(0.5, stall.set)
+            await units.drain_turn_end_records(timeout=units.TURN_END_RECORD_DRAIN_SECONDS)
+        finally:
+            stall.set()
+
+    asyncio.run(shut_down_during_a_stall())
+
+    with units.unit_session(scope=scope) as session:
+        indexed = session.exec(
+            session.select(TaskObject).where(TaskObject.conversation_id == conversation_id, TaskObject.ref == slug)
+        ).all()
+        owner = ownership.resolve_artifact_owner(session, source, slug)
+    assert (len(indexed), owner) == (1, ownership.OwnerResolution(creator, "recorded"))
+
+
+def _encoded_size(text: str) -> int:
+    """How many bytes the console writes for ``text``: UTF-8, with a lone
+    surrogate, such as a folder name's byte that is not UTF-8, escaped."""
+    return len(text.encode("utf-8", "backslashreplace"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fill", ["x", "漢", "😀", "\x01", "\udcff"], ids=["ascii", "cjk", "emoji", "control", "not_utf8"],
+)
+async def test_the_line_for_a_cut_record_stays_bounded_whatever_the_pod_named(caplog, owned_logger, fill):
+    """A record holds 1,000 names of 255 characters, the most a pod's list
+    may carry (TurnCompleted), and one 5 MB name besides. Past its 4-digit
+    prefix each name repeats one character: ASCII, a 3-byte CJK one, a
+    4-byte emoji, a control character JSON escapes to 6 bytes, or a byte
+    that is not UTF-8, as a folder name the diff found may hold, which the
+    console writes escaped. The shutdown cuts the record at its last wait.
+    The record and the line the console prints keep the conversation and
+    the project, `count`, how many names the record held, and the first
+    names in sorted order, none longer than 255 characters: at most
+    TURN_END_RECORD_NAMES_LOGGED, and only as many as fit in
+    TURN_END_RECORD_TOUCHED_BYTES as the line encodes them. The line stays
+    under the 16 KiB a container runtime splits a line at."""
+    from cowork.db import units
+    from cowork.turnqueue.models import MAX_ARTIFACT_NAME_CHARS, MAX_ARTIFACTS_TOUCHED
+
+    logged = owned_logger(units.logger.name)
+    names = [f"{n:04d}".ljust(MAX_ARTIFACT_NAME_CHARS, fill) for n in range(MAX_ARTIFACTS_TOUCHED)]
+    huge = "0" * 5_000_000
+    conv_id, project_id = uuid4(), str(uuid4())
+    release = asyncio.Event()
+
+    async def stuck() -> None:
+        await release.wait()
+
+    turn = asyncio.create_task(units.run_turn_end_record(
+        work=stuck(),
+        record=units.TurnEndRecord(
+            conversation_id=conv_id, project_id=project_id, touched=tuple(sorted([*names, huge])),
+        ),
+    ))
+    try:
+        await asyncio.sleep(0)
+        await units.drain_turn_end_records(timeout=0.1)
+    finally:
+        release.set()
+        await turn
+
+    [lost] = [
+        record for record in caplog.records
+        if record.name == units.logger.name and getattr(record, "event", None) == "shutdown_turn_record_lost"
+    ]
+    [line] = [line for line in logged.output().splitlines() if "shutdown_turn_record_lost" in line]
+    assert _encoded_size(line) < 16 * 1024
+    assert lost.levelno == logging.ERROR
+    assert (lost.conversation_id, lost.project_id, lost.count) == (str(conv_id), project_id, len(names) + 1)
+
+    def logged_size(kept: list[str]) -> int:
+        return sum(_encoded_size(json.dumps(name, ensure_ascii=False)) + 1 for name in kept)
+
+    ordered = sorted(names)
+    kept = lost.touched
+    assert 0 < len(kept) <= units.TURN_END_RECORD_NAMES_LOGGED
+    assert kept == ordered[:len(kept)]
+    assert logged_size(kept) <= units.TURN_END_RECORD_TOUCHED_BYTES
+    assert (
+        len(kept) == units.TURN_END_RECORD_NAMES_LOGGED
+        or logged_size(ordered[:len(kept) + 1]) > units.TURN_END_RECORD_TOUCHED_BYTES
+    )
+    assert_log_fields(
+        line, event="shutdown_turn_record_lost", conversation_id=str(conv_id), project_id=project_id,
+        touched=kept, count=len(names) + 1,
+    )
+
+
 @pytest.mark.asyncio
 async def test_the_remote_turns_settings_reads_resolve_its_org_from_the_turn_snapshot(monkeypatch):
     """handle() binds the turn's settings snapshot around the producer's
