@@ -981,6 +981,85 @@ def test_upgrade_removes_only_overrides_for_deleted_projects(factory_home, facto
         engine.dispose()
 
 
+def test_upgrade_follows_claude_families_only_for_exact_shipped_picks(factory_home, factory_work_item_project):
+    import json
+
+    from cowork.factory.kind_of_work import seed_kind_of_work
+
+    _upgrade_store(store=factory_home, revisions=("feac0d64feaf",))
+    opus, sonnet, sol = "claude-opus-5-5", "claude-sonnet-5-5", "gpt-sol-6-1"
+    claude = "claude_code", "own_login"
+    # An existing owner received all thirteen rows before the upgrade.
+    shipped = {
+        "feature": (*claude, opus, "high", 0, "manual"),
+        "small_fix": (*claude, sonnet, "medium", 0, "manual"),
+        "debug": (*claude, opus, "xhigh", 0, "manual"),
+        "pr_review": ("codex_engine", None, sol, "high", 0, "manual"),
+        "pr_fix": (*claude, opus, "high", 0, "manual"),
+        "refactor": (*claude, opus, "high", 0, "manual"),
+        "tests": ("codex_engine", None, sol, "medium", 0, "auto"),
+        "docs": (*claude, sonnet, "low", 0, "auto"),
+        "dependency_update": ("codex_engine", None, sol, "low", 0, "auto"),
+        "security": (*claude, opus, "max", 0, "manual"),
+        "ops": (*claude, sonnet, "medium", 0, "manual"),
+        "architecture": (*claude, opus, "xhigh", 1, "manual"),
+        "general": ("anton", None, sonnet, "medium", 0, "manual"),
+    }
+    rows = [(kind, "alex", None, kind, *pick) for kind, pick in shipped.items()]
+    rows.extend([
+        ("edited", "alex", factory_work_item_project, "feature", *claude, opus, "max", 0, "manual"),
+        ("reset", "alex", factory_work_item_project, "docs", *shipped["docs"]),
+        ("other", "blair", None, "debug", *shipped["debug"]),
+        # A single differing field must protect a row, even one from an older or unsupported harness.
+        ("harness", "blair", None, "feature", "other", "own_login", opus, "high", 0, "manual"),
+        ("path", "blair", None, "refactor", "claude_code", "mindshub", opus, "high", 0, "manual"),
+        ("model", "blair", None, "pr_fix", *claude, "claude-opus-5-4", "high", 0, "manual"),
+        ("family", "blair", None, "security", *claude, sonnet, "max", 0, "manual"),
+        ("cleared", "blair", None, "small_fix", *claude, sonnet, None, 0, "manual"),
+        ("mode", "blair", None, "docs", *claude, sonnet, "low", 0, "manual"),
+        ("ultracode", "blair", None, "architecture", *claude, opus, "xhigh", 0, "manual"),
+        ("kind", "blair", None, "tests", *shipped["feature"]),
+    ])
+    columns = "id, owner_user_id, project_id, work_kind, harness, launch_mode, model, effort, ultracode, mode"
+    for row in rows:
+        factory_home.execute(sql=f"INSERT INTO factory_kind_of_work_picks ({columns}) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             parameters=row)
+    # Blair also removed some rows. The seed prevents them from reappearing.
+    kinds = json.dumps(list(shipped))
+    for owner in ("alex", "blair"):
+        factory_home.execute(sql="INSERT INTO factory_kind_of_work_seeds (owner_user_id, kinds) VALUES (?, ?)",
+                             parameters=(owner, kinds))
+    factory_home.execute(
+        sql="INSERT INTO factory_user_default_picks (owner_user_id, harness, model, effort, ultracode) "
+            "VALUES ('alex', 'claude_code', ?, 'high', 0)", parameters=(opus,),
+    )
+
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+
+    aliases = {
+        "feature": "opus", "debug": "opus", "pr_fix": "opus", "refactor": "opus", "security": "opus",
+        "architecture": "opus", "small_fix": "sonnet", "docs": "sonnet", "ops": "sonnet", "reset": "sonnet",
+        "other": "opus",
+    }
+    expected = sorted((key, *scope, aliases.get(key, model), effort, ultra, mode)
+                      for key, *scope, model, effort, ultra, mode in rows)
+    read = f"SELECT {columns} FROM factory_kind_of_work_picks ORDER BY id"
+    assert factory_home.rows(sql=read) == expected
+    assert factory_home.rows(sql="SELECT owner_user_id, kinds FROM factory_kind_of_work_seeds ORDER BY owner_user_id") == [
+        ("alex", kinds), ("blair", kinds),
+    ]
+    defaults = "SELECT owner_user_id, harness, model, effort, ultracode FROM factory_user_default_picks"
+    assert factory_home.rows(sql=defaults) == [("alex", "claude_code", opus, "high", 0)]
+
+    # A later save that matches the old default exactly must survive the next startup.
+    factory_home.execute(sql="UPDATE factory_kind_of_work_picks SET model = ? WHERE id = 'feature'", parameters=(opus,))
+    saved = factory_home.rows(sql=read)
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    for owner in ("alex", "blair"):
+        seed_kind_of_work(db_uri=factory_home.db_uri, owner=owner)
+    assert factory_home.rows(sql=read) == saved
+
+
 def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(factory_home, factory_work_item_project):
     from alembic import command
     from sqlalchemy import MetaData, Table, inspect, select
@@ -1013,6 +1092,7 @@ def test_notifier_rollback_preserves_start_hook_engine_and_telemetry_state(facto
                             ("factory_mail", "original_to_session", "VARCHAR"),
                             ("factory_mail", "prior_wake_session", "VARCHAR"),
                             ("factory_session_records", "update_page_id", "VARCHAR"),
+                            ("factory_session_records", "parent_session_id", "VARCHAR"),
                             ("factory_session_records", "finished_at", "DATETIME"),
                             ("factory_session_records", "anton_mindshub_used", "BOOLEAN NOT NULL DEFAULT 0"),
                             ("factory_session_records", "anton_usage_after", "DATETIME"),
@@ -1656,12 +1736,13 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
                 ("factory_events", "turn_index"), ("factory_work_items", "title_from"),
+                ("factory_session_records", "parent_session_id"),
             }
             command.downgrade(config, "f9385735928f@-1")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
                 ("factory_hosted_tabs", "trust_folders"), ("factory_events", "turn_index"),
-                ("factory_work_items", "title_from"),
+                ("factory_work_items", "title_from"), ("factory_session_records", "parent_session_id"),
             }
     finally:
         engine.dispose()
@@ -1722,7 +1803,7 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             } - MESSAGE_SESSION_MAIL_COLUMNS - {
                 ("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
                 ("asks", "launch_failure_folder"), ("asks", "skill_step_id"), ("factory_events", "turn_index"),
-                ("factory_work_items", "title_from"),
+                ("factory_work_items", "title_from"), ("factory_session_records", "parent_session_id"),
             } | {("factory_session_rows", "coordinator_first_started_at")}
             assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
             assert connection.exec_driver_sql(
@@ -1761,9 +1842,11 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
             head_columns = all_columns(connection)
             command.downgrade(config, rollback)
             before = all_columns(connection)
-            # The revisions of the turn index, of who a title came from and of the branch volumes sit above this one, so
-            # what they add goes and comes back with it.
-            dropped = MESSAGE_SESSION_MAIL_COLUMNS | {("factory_events", "turn_index"), ("factory_work_items", "title_from")}
+            # The revisions of the turn index, of who a title came from, of the branch volumes and of a sub-session's
+            # parent sit above this one, so what they add goes and comes back with it.
+            dropped = MESSAGE_SESSION_MAIL_COLUMNS | {
+                ("factory_events", "turn_index"), ("factory_work_items", "title_from"), ("factory_session_records", "parent_session_id"),
+            }
             assert before == {col for col in head_columns
                               if col[0] not in MESSAGE_SESSION_TABLES | {"factory_branch_volumes"}} - dropped
             connection.exec_driver_sql(

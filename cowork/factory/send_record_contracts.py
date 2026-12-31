@@ -25,12 +25,15 @@ from cowork.factory.work_item_contracts import canonical_work_item_id, short_wor
 #: Sign off whose agent's own work goes on after it (``cowork.factory.sign_off_line``), the answer to a Codex tab
 #: writer's plan (``cowork.factory.plan_line``), the Start box's Start and Capture's Add or Start work, which ask the
 #: project's coordinator to prepare a new work item or to suggest picks for a new to-do
-#: (``cowork.factory.coordinator_suggestions``), or a kept card's Ask again or Answer, whose line the sidecar builds
-#: (``cowork.factory.kept_asks``).
+#: (``cowork.factory.coordinator_suggestions``), a kept card's Ask again or Answer, whose line the sidecar builds
+#: (``cowork.factory.kept_asks``), or "Report to {agent}" on a sub-session, whose line the sidecar builds too
+#: (``cowork.factory.sub_session_reports``).
 SendBox = Literal[
     "chat_view", "dock", "mail_delivery", "sign_off_delivery", "plan_delivery", "coordinator_prepare",
-    "coordinator_suggest", "kept_ask",
+    "coordinator_suggest", "kept_ask", "sub_session_report",
 ]
+#: The boxes whose line the sidecar builds, so their writes carry no text.
+SIDECAR_LINE_BOXES = ("kept_ask", "sub_session_report")
 #: The boxes whose fixed line names a work item or a to-do by its short id (``coordinator_line``).
 COORDINATOR_LINE_BOXES = ("coordinator_prepare", "coordinator_suggest")
 #: Mirrors the fixed manual delivery text in the desktop send queue.
@@ -208,8 +211,8 @@ class SendRecordWrite(BaseModel):
     #: The work item or to-do whose short id a ``COORDINATOR_LINE_BOXES`` record's fixed line names, as a canonical
     #: UUID: required with a queued write of those boxes, and refused otherwise.
     work_item_id: str | None = None
-    #: The text to type, required with ``queued`` and refused otherwise. A ``kept_ask`` write carries none, since the
-    #: sidecar builds that line.
+    #: The text to type, required with ``queued`` and refused otherwise. A write of a ``SIDECAR_LINE_BOXES`` box
+    #: carries none, since the sidecar builds that line.
     text: str | None = Field(default=None, min_length=1, max_length=SEND_RECORD_TEXT_MAX_CHARS)
     #: Why desktop main took the record out of its queue: required with
     #: ``removed``, and refused otherwise.
@@ -246,8 +249,8 @@ class SendRecordWrite(BaseModel):
     def _fields_match_the_state(self) -> Self:
         if self.mail_batch_id is not None and (self.state, self.box) != ("queued", "mail_delivery"):
             raise ValueError("a mail batch identifies a queued mail delivery")
-        if (self.state == "queued" and self.box != "kept_ask") != (self.text is not None):
-            raise ValueError("text comes with a queued write of a box other than kept_ask, and only with it")
+        if (self.state == "queued" and self.box not in SIDECAR_LINE_BOXES) != (self.text is not None):
+            raise ValueError("text comes with a queued write of a box whose line desktop main has, and only with it")
         if self.box == "mail_delivery" and self.state == "queued" and self.text != FACTORY_MAIL_DELIVERY_TEXT:
             raise ValueError("manual mail delivery requires its fixed text")
         if (self.ask_id is not None) != (self.state == "queued" and self.box in _ASK_LINE_BOXES):

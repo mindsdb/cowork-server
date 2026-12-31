@@ -14,6 +14,7 @@ from cowork.handlers.response_routing import DELEGATED_AGENTIC, RouteDecision, R
 from cowork.handlers.responses import ResponsesHandler
 from cowork.models.message import Message
 from cowork.schemas.responses import Role
+from cowork.turnqueue.producer import TurnLlm
 
 
 class _Buffer:
@@ -120,22 +121,22 @@ async def test_frames_wait_for_the_turn_then_stream_into_its_buffer():
 @pytest.mark.asyncio
 async def test_clear_takes_it_off_screen_and_stops_it():
     gate = asyncio.Event()
-    provider = _Provider(["Looking ", "into ", "it."], gate=gate)
+    provider = _Provider(["Looking into it."], gate=gate)
     take = _take(provider).start()
     buffer = _Buffer()
     take.attach(buffer)
     gate.set()
     await _settle()
-    assert [e for e, _ in buffer.events()] == [ft.DELTA]
+    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.DONE]
 
     await take.clear(buffer)
     gate.set()
     await _settle()
-    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.DONE, ft.CLEARED]
     assert provider.closed
 
     await take.clear(buffer)  # every way out of the turn calls it again
-    assert len(buffer.frames) == 2
+    assert len(buffer.frames) == 3
 
 
 @pytest.mark.asyncio
@@ -151,12 +152,19 @@ async def test_a_take_never_shown_needs_no_clearing():
 
 
 @pytest.mark.asyncio
-async def test_the_gate_guards_withdraw_it():
+@pytest.mark.parametrize("pieces", [
+    ["I'll check that, ", "as ChatGPT would."],
+    ["I can't ", "save your preferences."],
+    ["I've ", "saved your preference."],
+    ["No puedo ", "buscar en la web."],
+    ["Vou lembrar ", "disso na próxima vez."],
+])
+async def test_the_gate_guards_withdraw_it_before_any_text_is_shown(pieces):
     buffer = _Buffer()
-    take = _take(_Provider(["I'll check that, ", "as ChatGPT would."])).start()
+    take = _take(_Provider(pieces)).start()
     take.attach(buffer)
     await _settle()
-    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+    assert [e for e, _ in buffer.events()] == [ft.CLEARED]
 
 
 @pytest.mark.asyncio
@@ -229,14 +237,21 @@ def test_where_the_first_sentence_ends():
 
 
 @pytest.mark.asyncio
-async def test_it_logs_its_outcome_and_time_to_first_word(caplog):
+async def test_it_logs_its_outcome_and_time_to_first_word(owned_logger):
+    """As the hosted JSON log prints it: the formatter keeps only allowlisted
+    fields, and a WARNING with no event of its own reads as a failure."""
+    import logging
+
+    logged = owned_logger(ft.__name__, level=logging.WARNING)
     buffer = _Buffer()
     take = _take(_Provider(["On it."])).start()
     take.attach(buffer)
-    with caplog.at_level("WARNING", logger=ft.__name__):
-        await _settle()
-    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("[first-take]"))
-    assert "model=fast outcome=shown first_word_ms=" in line and "first_word_ms=None" not in line
+    await _settle()
+    (line,) = [json.loads(row) for row in logged.output().splitlines()]
+    assert (line["event"], line["log_level"], line["model_alias"], line["outcome"]) == (
+        "first_take_finished", "WARNING", "fast", "shown",
+    )
+    assert type(line["first_word_ms"]) is int and type(line["duration_ms"]) is int
 
 
 class _ReasoningProvider:
@@ -259,11 +274,11 @@ async def test_reasoning_events_do_not_push_the_first_word_back(monkeypatch, cap
     with caplog.at_level("WARNING", logger=ft.__name__):
         await asyncio.sleep(0.1)
     assert buffer.frames == []
-    assert any("outcome=timeout" in r.getMessage() for r in caplog.records)
+    assert any(getattr(r, "outcome", None) == "timeout" for r in caplog.records)
 
 
 @pytest.mark.asyncio
-async def test_a_take_cut_off_mid_stream_comes_off_screen(monkeypatch):
+async def test_a_take_cut_off_mid_stream_is_never_shown(monkeypatch):
     monkeypatch.setattr(ft, "_IDLE_SECONDS", 0.02)
     gate = asyncio.Event()
     provider = _Provider(["I'll pull ", "your sales."], gate=gate)
@@ -272,11 +287,11 @@ async def test_a_take_cut_off_mid_stream_comes_off_screen(monkeypatch):
     take.attach(buffer)
     gate.set()  # the first piece only; the second never comes
     await asyncio.sleep(0.1)
-    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+    assert buffer.events() == []
 
 
 @pytest.mark.asyncio
-async def test_a_model_error_after_words_takes_them_off_screen():
+async def test_a_model_error_after_words_releases_no_text():
     class _Failing:
         async def stream(self, **_kwargs):
             from anton.core.llm.provider import StreamTextDelta
@@ -288,7 +303,7 @@ async def test_a_model_error_after_words_takes_them_off_screen():
     take = _take(_Failing()).start()
     take.attach(buffer)
     await _settle()
-    assert [e for e, _ in buffer.events()] == [ft.DELTA, ft.CLEARED]
+    assert buffer.events() == []
 
 
 @pytest.mark.asyncio
@@ -298,7 +313,7 @@ async def test_a_cancelled_take_is_logged(caplog):
     with caplog.at_level("WARNING", logger=ft.__name__):
         take.cancel()
         await _settle()
-    assert any("outcome=cancelled" in r.getMessage() for r in caplog.records)
+    assert any(getattr(r, "outcome", None) == "cancelled" for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -656,7 +671,10 @@ async def test_an_always_on_skill_starts_one_without_the_gate(monkeypatch):
     import cowork.handlers.responses as responses
 
     provider = _Provider(["Checking monthly sales."])
-    minted = {"correlation_id": "c", "llm": {"api_key": "turn-key"}}
+    minted = {
+        "correlation_id": "c",
+        "llm": TurnLlm(block={"api_key": "turn-key"}, turn_key_id=None, ttl_seconds=1200),
+    }
 
     async def router_binding():
         return None, minted

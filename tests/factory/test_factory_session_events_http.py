@@ -299,7 +299,7 @@ async def test_the_read_seeks_the_session_seq_index_in_seq_order(events_server, 
 
     sa.event.listen(engine, "before_cursor_execute", trace)
     try:
-        read_session_events(db_uri=events_server.db_uri, session_id=session_id, owner=owner, after=0, limit=10)
+        read_session_events(db_uri=events_server.db_uri, session_id=session_id, reader=owner, after=0, limit=10)
     finally:
         sa.event.remove(engine, "before_cursor_execute", trace)
 
@@ -382,7 +382,7 @@ async def test_a_page_stops_before_the_item_that_would_pass_its_byte_cap(events_
         ))
 
     session_id, seqs = await events_server.seed(seed)
-    whole = read_session_events(db_uri=events_server.db_uri, session_id=session_id, owner=OWNER, after=0, limit=10)
+    whole = read_session_events(db_uri=events_server.db_uri, session_id=session_id, reader=OWNER, after=0, limit=10)
     first, second = (len(item.model_dump_json().encode()) for item in whole.items[:2])
 
     monkeypatch.setattr(event_stream, "SESSION_EVENTS_PAGE_BYTES", first + second)

@@ -14,22 +14,25 @@ from cowork.docs.theme import BUILTIN_THEMES
 
 from tests.test_docs_page_typography import _parse
 
-# PAGE_CSS's palettes as they were written by hand before PAGE_PALETTES
-# generated them.
+# PAGE_CSS's palettes, written out by hand to check what PAGE_PALETTES
+# generates.
 _LIGHT_AS_WRITTEN = (
     "color-scheme:light dark;--bg:#fafafa;--surface:#fff;--surface-2:#f4f4f4;--line:#e4e4e1;--ink:#0e0f10;"
     "--ink-2:#3a3d40;--ink-3:#6b6f73;--accent:#1f9cb0;--accent-ink:#115562;--gray-bg:#eeeff0;--gray:#4a4f55;"
     "--blue-bg:#e3eefb;--blue:#1c5296;--green-bg:#e1f3e6;--green:#1c6236;--yellow-bg:#fbf0d5;--yellow:#6e5010;"
     "--red-bg:#fbe5e2;--red:#922b20;--purple-bg:#eee7fa;--purple:#553789;--ink-4:#9b9fa3;"
     "--accent-glow:rgba(31,156,176,.3);--hover:color-mix(in srgb,var(--ink) 7%,transparent);"
-    "--press:color-mix(in srgb,var(--ink) 11%,transparent);--ease:cubic-bezier(.22,1,.36,1)"
+    "--press:color-mix(in srgb,var(--ink) 11%,transparent);--series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;"
+    "--series-4:#eda100;--series-5:#e87ba4;--series-6:#008300;--series-7:#4a3aa7;--series-8:#e34948;--ease:cubic-bezier(.22,1,.36,1)"
 )
 _DARK_AS_WRITTEN = (
     "--bg:#0f1113;--surface:#16191c;--surface-2:#1d2125;--line:#2a2f34;--ink:#f2f4f5;--ink-2:#c9cdd2;"
     "--ink-3:#8f969d;--accent:#22d3ee;--accent-ink:#7fe3f3;--gray-bg:#2c2f33;--gray:#c9cdd2;--blue-bg:#18304d;"
     "--blue:#a9cbf5;--green-bg:#173826;--green:#9fdcb2;--yellow-bg:#3b3014;--yellow:#f0d08a;--red-bg:#45201c;"
     "--red:#f4ada4;--purple-bg:#2e2346;--purple:#cdb8f3;--ink-4:#6f777f;--accent-glow:rgba(34,211,238,.45);"
-    "--hover:color-mix(in srgb,var(--ink) 8%,transparent);--press:color-mix(in srgb,var(--ink) 12%,transparent)"
+    "--hover:color-mix(in srgb,var(--ink) 8%,transparent);--press:color-mix(in srgb,var(--ink) 12%,transparent);"
+    "--series-1:#3987e5;--series-2:#d95926;--series-3:#199e70;--series-4:#c98500;--series-5:#d55181;"
+    "--series-6:#008300;--series-7:#9085e9;--series-8:#e66767"
 )
 
 

@@ -2,28 +2,35 @@
 
 import uuid
 from datetime import date
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Literal, Self, get_args
 from urllib.parse import urlsplit
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from cowork.factory.library_links import is_storable
 from cowork.factory.source_text import strip_hidden_characters
 
 
-FlowAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_review", "coordinator"]
+FlowAgent = Literal["start_work", "build", "review", "debug", "answer", "pr_review", "coordinator", "sub_session"]
 #: Each flow agent's label, as the Inbox shows it. Mirrored in cowork's
 #: factoryInbox ``agents.<flow_agent>`` strings.
 FLOW_AGENT_LABELS: dict[FlowAgent, str] = {
     "start_work": "Plan", "build": "Build", "review": "Review", "debug": "Debug", "answer": "Answer",
-    "pr_review": "PR review", "coordinator": "Coordinator",
+    "pr_review": "PR review", "coordinator": "Coordinator", "sub_session": "Session",
 }
 #: The agents that write no code: each starts in a detached worktree, so its session has no branch.
 #: Mirrored as NO_CODE_FLOW_AGENTS in cowork's src/shared/factory-contract.ts.
 NO_CODE_AGENTS: frozenset[FlowAgent] = frozenset({"start_work", "answer", "pr_review", "coordinator"})
-#: The agents that write code on the work item's branch: every flow agent outside NO_CODE_AGENTS. Each plans
-#: before it builds. cowork's writesCode (src/shared/factory-worktree.ts) takes the same three.
+#: The agents that write code on the work item's branch. Each plans before it builds. cowork's writesCode
+#: (src/shared/factory-worktree.ts) takes the same three.
 WRITERS: frozenset[FlowAgent] = frozenset({"build", "debug", "review"})
+#: The agents that work in a detached worktree of their own and never hold the branch's folder. A sub-session is
+#: one, though it may commit there for its parent to cherry-pick, so it is in neither NO_CODE_AGENTS nor WRITERS.
+#: Mirrored as DETACHED_FLOW_AGENTS in cowork's src/shared/factory-contract.ts.
+DETACHED_AGENTS: frozenset[FlowAgent] = NO_CODE_AGENTS | {"sub_session"}
+#: The agents that can run a stage of a work item. The coordinator works on none, and a sub-session works beside
+#: the agent the user started it from.
+STAGE_AGENTS: frozenset[FlowAgent] = frozenset(get_args(FlowAgent)) - {"coordinator", "sub_session"}
 #: The agents whose first start makes the work item's branch. cowork's
 #: CODE_FIRST_FLOW_AGENTS (src/shared/factory-contract.ts) holds the same two.
 CODE_FIRST_AGENTS: frozenset[FlowAgent] = frozenset({"build", "debug"})
@@ -65,6 +72,65 @@ CalendarDate = Annotated[date, BeforeValidator(_calendar_date)]
 
 class WorkItemFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+#: How many levels of sub-sessions nest under an agent. Mirrored in cowork's src/shared/factory-contract.ts.
+SUB_SESSION_MAX_DEPTH = 10
+
+
+class SubSessionLink(WorkItemFields):
+    """Where a sub-session came from, fixed at its start. People see it as "Session 1". It names the agent at the top
+    of its tree and the numbers down to it, so its names read the same once a parent is hidden or its records are deleted. Mirrored in cowork's
+    src/shared/factory-contract.ts."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    parent_session_id: NonemptyText
+    #: The agent at the top, however deep this one is: ``build`` for a session under a session of Build's.
+    root_agent: FlowAgent
+    #: The numbers from the top down to it: ``[1, 3]`` for Session 3, started from Session 1. A work item numbers its
+    #: sessions once, in start order, so no two share a number.
+    numbers: Annotated[tuple[Annotated[int, Field(ge=1)], ...], Field(min_length=1, max_length=SUB_SESSION_MAX_DEPTH)]
+    #: Claude Code only: the parent's conversation this one starts as a copy of. None starts a new conversation.
+    fork_of: str | None = None
+    #: Whether it may change files in its own folder: only when its parent may write the work item's branch.
+    may_write: bool
+
+    @model_validator(mode="after")
+    def _starts_under_a_stage(self) -> Self:
+        if self.root_agent not in STAGE_AGENTS:
+            raise ValueError("a sub-session starts under a stage's agent")
+        return self
+
+    @property
+    def title(self) -> str:
+        """Its English name, as the findings page's heading and the agents' own text use it. The window translates."""
+        return f"Session {self.numbers[-1]}"
+
+    @property
+    def parent_title(self) -> str:
+        """The parent's English name, from the link alone, since the parent may be gone."""
+        return f"Session {self.numbers[-2]}" if len(self.numbers) > 1 else FLOW_AGENT_LABELS[self.root_agent]
+
+
+class SubSessionStart(WorkItemFields):
+    """What the start of a sub-session fixed, stored on its next-agent ask's proposal (``cowork.factory.sub_sessions``).
+    The sidecar's own: the window reads ``link``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    link: SubSessionLink
+    #: The commit its folder of each repository is made at, by the repository's resource id. Empty when the work item
+    #: selects no repository.
+    commits: dict[str, NonemptyText]
+    #: Where the quoted passage starts and ends in the first prompt, both counted back from the prompt's end.
+    passage_from_end: tuple[int, int] | None = None
+    #: The length of the user's note, which ends the first prompt.
+    note_chars: int = Field(default=0, ge=0)
+    #: The digest of the window's request, so a second send of the same request answers this start.
+    request_digest: NonemptyText
+    #: The parent's private folder, which a sub-session with an empty one of its own reads. Empty in every other case.
+    read_folders: list[NonemptyText] = Field(default_factory=list)
 
 
 class CloseHandoff(WorkItemFields):

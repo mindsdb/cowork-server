@@ -179,6 +179,7 @@ from cowork.factory.start import (
 )
 from cowork.factory.send_records import close_send_records_at_records_delete
 from cowork.factory.store_folders import store_folders
+from cowork.factory.sub_sessions import forget_passage
 from cowork.factory.tray_joins import close_sends_at_records_delete
 from cowork.factory.write_path import (
     ScrubFailed,
@@ -320,7 +321,8 @@ LAUNCH_TABLES: Mapping[str, LaunchTable] = MappingProxyType({
 #: go's ask (``go_start_line`` and ``go_start_line_without_plugin``, and the
 #: proposal's ``start_line`` with its ``ask.opened`` events). A delete never
 #: removes a secret typed into a start line, so such a secret is rotated
-#: instead.
+#: instead. Only the text a sub-session quotes from its parent goes from each of
+#: them (``sub_sessions.forget_passage``).
 KEPT_TABLES: Mapping[str, str] = MappingProxyType({
     "factory_session_rows": (
         "the agent's row in Agents, which shows that its records were deleted and keeps the branch facts its "
@@ -687,6 +689,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
             turn_at_own_level = may_run_at_its_own_level(
                 db=session, session_id=session_id, launch_seq=kept_launch.seq, turn_index=row.stop_turn_index,
             )
+    forget_passage(session=session, session_id=session_id, user_id=user_id)
     # The tray's open sends to the agent would wait for prompts and turns that go below.
     close_sends_at_records_delete(session=session, session_id=session_id, user_id=user_id)
     # Desktop main may still type a queued text send, so its record stays, closed and without its text.

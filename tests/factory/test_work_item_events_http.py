@@ -175,7 +175,7 @@ def test_a_page_stops_before_the_item_that_would_pass_its_byte_cap(factory_home,
     seqs = _item_seqs(db_uri=db_uri, work_item_id=items["mine"])
     seqs += [_failed(db_uri=db_uri, session_id=MEMBER) for _ in range(2)]
     whole = work_item_events.read_work_item_events(
-        db_uri=db_uri, owner_user_id=OWNER, work_item_id=items["mine"], after=0, limit=10, epoch=None,
+        db_uri=db_uri, reader=OWNER, work_item_id=items["mine"], after=0, limit=10, epoch=None,
     )
     assert [item.seq for item in whole.items] == seqs
     first, second = (len(item.model_dump_json().encode()) for item in whole.items[:2])

@@ -104,7 +104,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_page_answer_in_transaction
-from cowork.factory.session_launches import active_agent_launch_in_transaction
+from cowork.factory.session_launches import active_agent_launch_in_transaction, stored_projection
 from cowork.factory.session_rows import agents_row_name
 from cowork.factory.shared_context import SHARED_PAGE_KINDS, shared_context_enabled
 from cowork.factory.source_page_body import inline_text
@@ -2304,8 +2304,9 @@ def _keep_other_stages(*, original: str, proposed: str, stage: str) -> str:
     return proposed
 
 
-def _standalone_report(*, head: str, markdown: str, stage: str, same_writer: bool) -> str:
-    """Replace only the writer's stage when an older agent resubmits its own report."""
+def _standalone_report(*, head: str, markdown: str, stage: str, after: str | None, same_writer: bool) -> str:
+    """Replace only the writer's stage when an older agent resubmits its own report. A new stage goes under ``after``,
+    and under the sessions that already follow it, or on top."""
     if not markdown.strip():
         return head
     # A report title must not end the shared Findings section.
@@ -2324,14 +2325,32 @@ def _standalone_report(*, head: str, markdown: str, stage: str, same_writer: boo
         elif in_findings and name == f"### {stage}":
             matches.append(index)
     if not matches:
-        return _insert_findings_text(body=head, heading="## Findings", text=report)
+        place = next((index for index, (name, _) in enumerate(parts) if after is not None and name == f"### {after}"), None)
+        while place is not None and place + 1 < len(parts) and re.fullmatch(r"### Session \d+", parts[place + 1][0]):
+            place += 1
+        if place is None or unclosed_block_end(parts[place][1]) is not None:
+            return _insert_findings_text(body=head, heading="## Findings", text=report)
+        name, text = parts[place]
+        parts[place] = (name, text + _line_ends_before_an_append(head=text) + report + "\n\n")
+        return "".join(text for _, text in parts)
     if len(matches) != 1 or not same_writer:
         raise LibraryError("invalid_argument", action="Read the full findings page and edit only your contribution.")
     parts[matches[0]] = ("", report + _line_ends_before_an_append(head=report))
     return "".join(text for _, text in parts)
 
 
-def _agent_findings_markdown(*, head: str, markdown: str, stage: str, same_writer: bool, blank: bool) -> str:
+def _findings_place(*, session: Session, session_id: str, flow_agent: FlowAgent) -> tuple[str, str | None]:
+    """The heading of an agent's part of the shared findings, and the one it follows. A sub-session has its own name,
+    such as "Session 1", so its report never replaces its parent's, and it follows its parent's part."""
+    link = None
+    if flow_agent == "sub_session" and (row := stored_projection(session=session, session_id=session_id)) is not None:
+        link = row.sub_session
+    return (link.title, link.parent_title) if link is not None else (FLOW_AGENT_LABELS[flow_agent], None)
+
+
+def _agent_findings_markdown(
+    *, head: str, markdown: str, stage: str, after: str | None, same_writer: bool, blank: bool,
+) -> str:
     """Keep other stages and human edits when a report supplies only part of the shared page."""
     saved: dict[str, deque[str]] = {}
     before = list(sections(markdown=head))
@@ -2342,7 +2361,7 @@ def _agent_findings_markdown(*, head: str, markdown: str, stage: str, same_write
     if not any(name.startswith("## ") for name, _ in incoming):
         if (blank or same_writer and not saved) and markdown.strip():
             return markdown
-        return _standalone_report(head=head, markdown=markdown, stage=stage, same_writer=same_writer)
+        return _standalone_report(head=head, markdown=markdown, stage=stage, after=after, same_writer=same_writer)
     result = []
     appended = ""
     for heading, text in incoming:
@@ -2900,8 +2919,10 @@ def write_page(
                 head = _markdown(body=previous)
                 # A plain report can replace the untouched template, then the
                 # writer's own plain text. Once shared, it updates just its stage.
+                stage, after = _findings_place(session=session, session_id=session_id, flow_agent=flow_agent)
                 markdown = _agent_findings_markdown(
-                    head=head, markdown=markdown, stage=FLOW_AGENT_LABELS[flow_agent], blank=head == _findings_template(page.title),
+                    head=head, markdown=markdown, stage=stage, after=after,
+                    blank=head == _findings_template(page.title),
                     same_writer=_head_actor(session=session, page=page) == PageActor(kind="session", id=session_id),
                 )
                 body = _body_bytes(markdown=markdown)

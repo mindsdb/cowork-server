@@ -83,6 +83,7 @@ from tests.factory.test_launch_go import (  # noqa: F401 - store is the capture'
     DESKTOP, HANDOFF, OWNER, PICK, Store, _client, check, recorded_go, store,
 )
 from tests.factory.test_start_box import START
+from tests.support.waits import HANG_SECONDS
 
 #: The cowork-mcp bridge's client id, which names each call with its request id.
 BRIDGE = "5" * 32
@@ -341,7 +342,7 @@ class World:
         task = asyncio.create_task(self.rpc(tab, {"id": request_id, "method": "tools/call", "params": {
             "name": tool, "arguments": arguments}}, retry=retry))
         self.calls[name] = (tab, request_id, task)
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(HANG_SECONDS):
             while True:
                 opened = [row for row in await asyncio.to_thread(self.rows, session_id=tab.session_id, kind=kind)
                           if row.ask_id not in before]
@@ -373,7 +374,7 @@ class World:
         """What the call returned: an answer, or its refusal. The bridge confirms a delivered answer unless
         ``confirm`` is false, as when the process died before it could."""
         tab, request_id, task = self.calls.pop(name)
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(HANG_SECONDS):
             response = await task
         if response.status_code != 200:
             return f"{name}: HTTP {response.status_code}"

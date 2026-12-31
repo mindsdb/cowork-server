@@ -18,6 +18,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from sqlmodel import Session, select
 
 from cowork import scheduler, server
@@ -48,7 +49,7 @@ from test_org_list_scaling import (  # noqa: F401  (fixtures)
 )
 from tests._logging_assertions import assert_log_fields
 
-pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "cleanup_tmp_projects")
 
 OWNER = "11111111-1111-4111-8111-111111111111"
 

@@ -36,7 +36,8 @@ from cowork.coding.local_copy import LocalCopyError, LocalCopyManager, force_rem
 from cowork.coding.pending_removals import PendingRemovals
 from cowork.coding.processes import terminate_descendants
 from cowork.coding.workspace_key import managed_key
-from cowork.common.paths import O_NOFOLLOW, open_fd
+from cowork.common.paths import O_NOFOLLOW, atomic_write_file, open_fd
+from cowork.common.private_project import new_file_mode
 from cowork.common.settings.app_settings import get_app_settings
 
 if TYPE_CHECKING:
@@ -132,12 +133,6 @@ _SELF_REBUILDING_CACHES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cach
 
 class ReleaseRefused(WorkspaceError):
     """A workspace cannot be released without losing something."""
-
-
-def _write_atomically(path: Path, text: str) -> None:
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
 
 
 def _org_mode() -> bool:
@@ -2016,7 +2011,11 @@ class WorkspaceManager:
             "files": files_commit,
         }
         try:
-            _write_atomically(release_dir / _RELEASE_METADATA, json.dumps(metadata))
+            atomic_write_file(
+                release_dir / _RELEASE_METADATA,
+                content=json.dumps(metadata).encode("utf-8"),
+                create_mode=new_file_mode(),
+            )
         except OSError as exc:
             self.git.run(source, "update-ref", "-d", self._release_ref(key), check=False)
             raise ReleaseRefused(f"the saved state could not be written: {exc}") from exc
@@ -2295,7 +2294,11 @@ class WorkspaceManager:
                 return None
             if truncate and size > MAX_TOTAL_DIFF_BYTES:
                 size = _truncate_at_file_boundary(patch, MAX_TOTAL_DIFF_BYTES)
-                snapshot.with_name(f"{filename}.truncated").write_text(SNAPSHOT_TRUNCATED_MARKER, encoding="utf-8")
+                atomic_write_file(
+                    snapshot.with_name(f"{filename}.truncated"),
+                    content=SNAPSHOT_TRUNCATED_MARKER.encode("utf-8"),
+                    create_mode=new_file_mode(),
+                )
                 if not size:
                     return None
             os.replace(patch, snapshot)

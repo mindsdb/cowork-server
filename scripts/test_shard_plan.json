@@ -1208,7 +1208,6 @@
     "tests/test_view_artifact_tool.py": 0.2,
     "tests/test_voice.py": 194.84,
     "tests/test_voice_apps.py": 0.07,
-    "tests/test_voice_consult.py": 66.48,
     "tests/test_voice_desktop.py": 22.32,
     "tests/test_voice_eval.py": 12.3,
     "tests/test_voice_memory.py": 0.75,

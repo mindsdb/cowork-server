@@ -42,7 +42,7 @@ NEXT_AFTER_START_WORK: dict[WorkKind, FlowAgent] = {
     "general": "answer",
 }
 #: Small fix's shipped picks, from the kind-of-work table.
-SMALL_FIX_PICK = ("kind_of_work_table", "claude_code", "claude-sonnet-5-5", "medium")
+SMALL_FIX_PICK = ("kind_of_work_table", "claude_code", "sonnet", "medium")
 
 
 def _store_default(db_uri):

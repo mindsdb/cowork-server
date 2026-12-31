@@ -42,7 +42,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.stage_steps import StageStep
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.work_item_contracts import SubSessionLink, WorkItemCreate
 from cowork.factory.work_items import create_work_item, join_work_item, set_snooze
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
@@ -78,11 +78,12 @@ class Store:
     def changed_seq(self) -> int:
         return next(item.changed_seq for item in self.state().work_items if item.id == self.item_id)
 
-    def launch(self, *, session_id: str, flow_agent: str, harness: str = "claude_code") -> None:
+    def launch(self, *, session_id: str, flow_agent: str, harness: str = "claude_code",
+               sub_session: SubSessionLink | None = None) -> None:
         self.append(ev.SessionLaunching(
             **self.scope(session_id=session_id, harness=harness), work_item_id=self.item_id, source="launcher",
             data=ev.SessionLaunchingData(name=f"{flow_agent}-1", flow_agent=flow_agent, mode="manual",
-                                         launch_mode="own_login"),
+                                         launch_mode="own_login", sub_session=sub_session),
         ))
         join_work_item(db_uri=self.db_uri, owner_user_id=OWNER, work_item_id=self.item_id, session_id=session_id)
 
@@ -401,6 +402,30 @@ def test_a_blocked_wake_names_its_reason(store, reason, line):
     assert store.unread() == {store.item_id: line}
 
 
+def _session_of_build(store: Store, *, number: int) -> str:
+    session_id = f"s-session-{number}"
+    store.launch(session_id=session_id, flow_agent="sub_session", sub_session=SubSessionLink(
+        parent_session_id="s-build", root_agent="build", numbers=(number,), may_write=False,
+    ))
+    return session_id
+
+
+def test_a_sessions_line_carries_its_number(store):
+    """A work item can have several sessions, so "Session needs you" wouldn't say which."""
+    _session_of_build(store, number=1)
+    store.ask(kind="question", session_id=_session_of_build(store, number=2), questions=[AskQuestion(text="Which suite?")])
+
+    assert store.unread() == {store.item_id: ("ask.question", {"agent": "sub_session", "agent_number": 2})}
+
+
+def test_a_cut_message_chain_names_the_session_that_sent_the_last_one(store):
+    _mail(store, reason="loop_stopped", sender=_session_of_build(store, number=3))
+
+    assert store.unread() == {store.item_id: ("mail.loop_stopped", {
+        "agent": "build", "other_agent": "sub_session", "other_agent_number": 3, "count": 3,
+    })}
+
+
 def test_a_stopped_agent_counts_every_message_one_refresh_holds(store):
     with write_transaction(db_uri=store.db_uri) as session:
         row = session.get(FactorySessionRow, "s-build")
@@ -521,7 +546,7 @@ def test_every_kind_the_rule_matches_passes_its_gate():
     # mark_new reads an event only when its kind is in INBOX_NEW_KINDS, so an arm without its entry never marks.
     matched = {
         pattern.value.value
-        for case in ast.walk(ast.parse(inspect.getsource(inbox_new.new_line))) if isinstance(case, ast.match_case)
+        for case in ast.walk(ast.parse(inspect.getsource(inbox_new._event_line))) if isinstance(case, ast.match_case)
         for pattern in ast.walk(case.pattern) if isinstance(pattern, ast.MatchValue)
     }
 

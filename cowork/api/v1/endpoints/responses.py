@@ -540,8 +540,8 @@ async def cancel_response(req: CancelRequest, scope: TenantScopeDep):
 # user, and the payload is the user answering their own agent — but the values
 # subset check is set-based, so an unbounded list would be built and hashed
 # before anything rejected it. Sized so no legitimate GUI answer can hit them:
-# anton caps a choice question at MAX_OPTIONS=10 options and the broker now
-# rejects duplicates, so a well-formed `values` is at most 10 entries;
+# anton caps a choice question at MAX_OPTIONS=20 options and the broker now
+# rejects duplicates, so a well-formed `values` is at most 20 entries;
 # _MAX_VALUE_LENGTH clears any plausible option value (they are model-authored
 # short tokens); _MAX_TEXT_LENGTH is well past what someone types into a
 # free-form answer box. Exceeding these is a 422 from Pydantic rather than one

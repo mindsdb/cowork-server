@@ -17,6 +17,7 @@ from cowork.factory.contract import LIBRARY_MAX_FILE_BYTES
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.library import LibraryError
 from cowork.services import artifact_files
+from tests.support.waits import HANG_SECONDS
 
 PAGES = "/api/v1/factory/library/pages"
 SANDBOX = "default-src 'none'; sandbox"
@@ -232,7 +233,7 @@ async def test_a_real_server_hands_the_handler_the_same_decoded_paths(
     with _recorded_paths(monkeypatch=monkeypatch) as seen:
         async with loopback_server(library_api.app) as url:
             async with httpx.AsyncClient(
-                base_url=url, headers=dict(library_api.headers)
+                base_url=url, headers=dict(library_api.headers), timeout=HANG_SECONDS,
             ) as client:
                 for case in cases:
                     encoded, _ = case.values

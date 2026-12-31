@@ -49,7 +49,7 @@ Block types:
 
 - `table`: columns of kind `text`, `number`, `status` or `date`, and rows whose cells are keyed by column id. A date column's cells are ISO (`YYYY-MM-DD`): a whole date written out ("November 4, 2026") is stored as ISO wherever it comes from (`model.to_iso_date`, the editor's `toIsoDate`), so the column sorts by date and the editor's date picker reads it.
 - `chart`: `bar`, `hbar`, `stacked`, `line`, `area` or `donut`, drawn from a table `source` or from inline `x`/`series`.
-- `code` in the `mermaid` language shows as a diagram. The app draws it itself; the page fetches Mermaid from jsDelivr, pinned by version and hash, after its `load` event and only when the doc has a diagram, and runs it in a sandboxed frame of its own (no `allow-same-origin`, a policy that runs only that exact file and fetches nothing), one frame per drawing pass; it gets each SVG back as text and shows it as an image. Word, PDF and Markdown keep the source. The page and the app draw with the same settings (`cowork.docs.diagram` and cowork's `components/markdown/drawMermaid.js`); `tests/fixtures/docs_diagram/contract.json` pins both.
+- `code` in the `mermaid` language shows as a diagram. The app draws it itself; the page fetches Mermaid from jsDelivr, pinned by version and hash, after its `load` event and only when the doc has a diagram, and runs it in a sandboxed frame of its own (no `allow-same-origin`, a policy that runs only that exact file and fetches nothing), one frame per drawing pass; it gets each SVG back as text and shows it as an image. Word, PDF and Markdown keep the source. The page and the app draw with the same settings (`cowork.docs.diagram` and cowork's `components/markdown/drawMermaid.js`); `tests/fixtures/docs_diagram/contract.json` pins both. A source sets its own colours with Mermaid's syntax; `green`, `red`, `yellow`, `blue`, `purple` and `gray` used as a class get the page's tones, through `classDef` lines added when it is drawn and never stored.
 - `image`: `src` is a web address, a `data:` image or a file beside the doc (`images/…`), never a path elsewhere on the machine.
 - `pending`: a placeholder the agent fills later.
 - Inline text is the Markdown subset the agent writes, plus the chips `{{date:YYYY-MM-DD}}` and `{{status:Label}}`.
@@ -114,14 +114,16 @@ With `COWORK_DOC_COEDIT` on, several people edit one doc at once:
 Editors that edit together do it over the realtime WebSocket (`cowork.docs.live`), one connection for all their docs:
 
 - `POST …/live` checks the caller's rights and answers a token. It opens this doc, once, within 60 seconds, on a connection of the same person.
-- The connection sends `doc.open` `{doc, clientId, rev, hash, token}` with the state the editor has and hears `doc.opened` `{projectId, clientId, canEdit, expiresIn, lastSeq, batches}`, or `reload: true` in place of `batches`. A subscription lasts five minutes, and `doc.open` with a new token renews it. A right taken away may so work for six minutes more: the token's one and these five. An edit is sent only after `doc.opened`; before it there is no subscription.
+- The connection sends `doc.open` `{doc, clientId, rev, hash, token}` with the state the editor has and hears `doc.opened` `{projectId, clientId, canEdit, expiresIn, lastSeq, batches}`, or `reload: true` in place of `batches`. A subscription lasts two minutes, and `doc.open` with a new token renews it. A right taken away may so work for three minutes more: the token's one and these two. Edits go to the doc's owner and, in an organization, to whoever its sharing gives the `editor` role, as long as they see its project (`cowork.docs.access`); the history stays the owner's. An edit is sent only after `doc.opened`; before it there is no subscription.
 - An edit is `doc.ops` `{doc, seq, baseRev, baseHash, tab, ops}`. A saved one comes back in `doc.changes` `{batches}` with `own`, `seq` and `undo`; a refused one as `doc.refused` `{seq, code, message}`; besides the codes below, `forbidden`, `rate_limited` and `failed` (the server's own trouble: send it again). One that was taken is saved even when the connection ends before the answer: the next `doc.opened` names it in `lastSeq`.
 - Each subscription reads the log on from the state its editor has, so everyone hears every batch once and in order, whichever replica wrote it. The hub and the relay only say that there is something new; the file's mtime, looked at every 2 s, makes up for a signal that was lost. A file that two looks in a row find elsewhere than where the log ends is the doc: the log's batches count no more until a new one comes.
 - A client that reads slowly holds up its own subscription only: `cowork.realtime.protocol` makes a send wait for it, and the subscription reads the log on afterwards.
 - A batch may come twice, in `doc.changes` and again in the `doc.opened` of a renewal: the editor passes over one that is not newer than what it has. Only the first carries `undo`.
 - When the log can't tell how the doc got where it is, the editor hears `doc.reload` once and nothing more until it has read the doc and sent `doc.open` with the new state; that needs no token while the subscription lasts. An edit too long for the log is `{"reload": true}` in its batch: the editor reads the doc again too, but the batches after it keep coming.
 - After `doc.closed` `{reason}` nothing more comes of that doc until it is opened again, a renewal that fails included: `expired`, `gone`, `token`, `off`, `busy`, `failed`, `rate_limited`, `too_many`, `bad_message`, or the code of a doc that can't be read (`bad_doc`, `too_big`). `doc.published` says the shared page changed. `doc.close` leaves a doc.
-- A connection may send 20 doc messages a second and have 16 docs open. One doc has one subscription on a connection, so one `clientId`: opening it with another one takes the first one's place.
+- `doc.cursor` `{doc, cursor}` says where the editor's caret is: `{rev, block, field, anchor, head}`, offsets in the text `field` (`text` or `title`) had in the doc of `rev`, without a field the block as a whole, or null. `doc.lock` `{doc, blocks}` names all the blocks its agent has in hand (`Edit with agent`), none to let go of them. Neither is answered, and 20 a second are taken. Everyone in the doc hears `doc.presence` `{people}`, at most ten times a second: each `{id, userId, cursor, locked}` who may edit, but the person themselves, and `name` where no directory has it. Readers hear it and aren't named in it. Whoever leaves goes with their caret and locks, and an editor (`clientId`) that comes back on another connection takes the place of the one before; the locks only tell the editors' pages, and `if_rev` is what keeps the agent off a person's text.
+- Presence (`cowork.docs.live.presence`) is kept in memory. Each replica tells the others the whole of its own over the hub's `live:` topic and the relay, after a change and every 15 s, and is forgotten after 40 to 55 s of silence.
+- A connection may send 20 doc messages a second besides and have 16 docs open. One doc has one subscription on a connection, so one `clientId`: opening it with another one takes the first one's place.
 
 With it off there is no log, and an edit that names its base is taken only when that base is the newest doc.
 
@@ -135,7 +137,7 @@ Every write lands at once, like a Google Doc's: there is no save step and no ver
 
 ## HTTP API
 
-Everything is under `/api/v1/docs` and addressed like the artifact workspace routes. Reads need review access; writes need `artifact.manage` and ownership.
+Everything is under `/api/v1/docs` and addressed like the artifact workspace routes. Reads need review access. Edits and images need `artifact.manage` and the doc to be yours or shared with you as an editor.
 
 | Method | Path | What |
 | --- | --- | --- |
@@ -192,9 +194,9 @@ A shared doc that something else changed keeps its last page online. The person'
 
 ## Version history
 
-The editor's clock button lists the doc's versions, newest first and the doc as it is now on top, and restores one. All three routes are the owner's alone, like writing, because a version can hold what was later taken out:
+The editor's clock button lists the doc's versions, newest first and the doc as it is now on top, and restores one. All three routes are the owner's alone, an editor's not, because a version can hold what was later taken out:
 
-- `GET /{project}/{artifact}/history?limit=30` returns `current` and `versions`, each with `rev`, `at` (the session's last write), `by` (`agent` or `user`), `summary` and, for a restore, `restoredFrom` (`{rev, at}`).
+- `GET /{project}/{artifact}/history?limit=30` returns `current` and `versions`, each with `rev`, `at` (the session's last write), `by` (`agent` or `user`), `summary` and, for a restore, `restoredFrom` (`{rev, at}`). A session people wrote has `people` (`{id, own}`, `own` for whoever asks) and `agent: true` when the agent wrote in it too.
 - `GET /{project}/{artifact}/history/{rev}` returns that version's doc, for the read-only preview.
 - `POST /{project}/{artifact}/history/{rev}/restore` brings it back and returns `replacedRev`.
 

@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from sqlmodel import Session, select
 
@@ -575,7 +576,8 @@ async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_on
     wait for a slot can refuse the request, so a lookup that waited again
     after its file store work could be refused with that work done. A lookup
     that scanned records what it found in one more unit, and a refusal there
-    is only logged."""
+    is only logged. Unless the row names the caller as the owner, one last
+    unit settles whether they see the artifact."""
     from cowork.api.v1 import artifact_scope
     from cowork.db.units import DatabaseBusy
 
@@ -596,7 +598,7 @@ async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_on
     with monkeypatch.context() as busy:
         busy.setattr(artifact_scope, "run_db", busy_record)
         assert (await _review(row, org_id=ORG_A, user_id=USER_A)).is_own is True
-    assert hops == ["run_db", "run_efs", "record"]
+    assert hops == ["run_db", "run_efs", "record", "run_db"]
     [logged] = [
         record for record in caplog.records
         if record.name == artifact_scope.logger.name and record.levelno == logging.WARNING
@@ -605,9 +607,9 @@ async def test_a_review_lookup_waits_for_the_database_once_and_the_file_store_on
 
     for user_id, is_own, waits in (
         # No row yet: the scan, then the unit that records its folder.
-        (USER_A, True, ["run_db", "run_efs", "record"]),
+        (USER_A, True, ["run_db", "run_efs", "record", "run_db"]),
         # The row that lookup recorded: its folder alone.
-        (USER_A2, False, ["run_db", "run_efs"]),
+        (USER_A2, False, ["run_db", "run_efs", "run_db"]),
     ):
         hops.clear()
         assert (await _review(row, org_id=ORG_A, user_id=user_id)).is_own is is_own
@@ -679,3 +681,6 @@ async def test_a_plan_leaves_out_a_project_in_another_partition_with_no_file_sto
     assert mine.name in names
     assert planted.name not in names
     assert by_id.projects == ()
+
+
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org")
