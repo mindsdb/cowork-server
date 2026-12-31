@@ -471,8 +471,11 @@ _APPROVAL_WORDS = (
 _CHANGE_OR_APPROVAL_RE = _whole_words(_CHANGE_WORDS + _APPROVAL_WORDS)
 # Match requests addressed to the assistant. The same words in a general
 # question, a quote, or a description of somebody else's memory are common.
+# Consume the sentence boundary. Indentation and repeated greetings cannot
+# cross into the next line, so a search never retries the same long prefix
+# from every newline. Only the request itself is returned.
 _MEMORY_REQUEST_RE = re.compile(
-    r"""(?ix)(?:^|(?<=[.!?。！？\n]))\s*[¿¡]?
+    r"""(?ix)(?:^|[.!?。！？\n])[^\S\n]*(?P<request>[¿¡]?
     (?:(?:hi|hello|hey|hola|oi|olá|great|thanks|ok(?:ay)?)[\s,!.-]+)?
     (?:(?:please|por\s+favor)[,\s]+)?
     (?:i(?:['’]d|\s+would)\s+like\s+you\s+to\s+)?
@@ -485,7 +488,7 @@ _MEMORY_REQUEST_RE = re.compile(
         \s+(?:my|our|that|this|what\s+(?:i|we|you)\b|everything\s+about\s+(?:me|my|our))
       | remember\s+to\s+(?:call\s+me|use\s+my|address\s+me)\b
       | forget\s+everything\s+you\s+know\s+about\s+(?:me|us)\b
-      | forget\s+the\s+[^.?!\n]{1,100}?\s+(?:i|we)\s+(?:told|gave|showed)\s+you
+      | forget\s+the\s+[^\s.?!][^.?!\n]{0,99}?\s+(?:i|we)\s+(?:told|gave|showed)\s+you
       | (?:remember|forget)\s+(?:i|we)\b
       | (?:remember|memori[sz]e)\s*[:,]\s*(?=\w)
       | make\s+a\s+note\s+of\s+(?:it|this|that)
@@ -512,16 +515,17 @@ _MEMORY_REQUEST_RE = re.compile(
       | (?:salve|salvar|guarde|guardar|registre|registrar|anote|anotar)
         \s+(?:(?:na|em\s+sua)\s+memória|(?:isto|isso)|
                 que\s+(?:prefiro|minha?|meu)|(?:a\s+)?minhas?|(?:o\s+)?meus?)\b
-    )\b"""
+    )\b)"""
 )
 # A continuing instruction can name its lifetime after the requested action.
 # Without that anchor, "use this" applies to the current task.
 _CONTINUING_INSTRUCTION_RE = re.compile(
-    r"""(?ix)(?:^|(?<=[.!?。！？\n]))\s*(?:(?:great|thanks|please|hi)[,\s]+)*
+    r"""(?ix)(?:^|[.!?。！？\n])[^\S\n]*(?P<request>
+    (?:(?:great|thanks|please|hi)(?:,|[^\S\n])+)*
     (?:(?:can|could|would)\s+you\s+)?(?:use|keep|bear|remember|prefer|call|answer|reply)\b
     [^?!.\n]{0,160}\b(?:from\s+now\s+on|next\s+time|
         (?:in|for|across)\s+(?:(?:my|our|all|every|later|future|next)\s+)*(?:chats?|conversations?|sessions?))\b
-    """
+    )"""
 )
 # A message that is only a yes or a no answers a question someone asked, and
 # the router can only act the answer out.
@@ -602,7 +606,7 @@ def names_memory_request(text: str) -> str | None:
         # context for this question. The model can decide ambiguous cases.
         match = None
     match = match or _CONTINUING_INSTRUCTION_RE.search(text or "")
-    return " ".join(match.group(0).lower().split()) if match else None
+    return " ".join(match["request"].lower().split()) if match else None
 
 
 def imitates_approval(text: str) -> str | None:

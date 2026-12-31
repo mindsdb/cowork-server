@@ -3702,6 +3702,15 @@ def test_plain_questions_are_not_memory_requests(prompt):
     assert names_memory_request(prompt) is None
 
 
+def test_memory_request_search_keeps_late_instructions_and_excludes_the_boundary():
+    from cowork.handlers.response_routing import names_memory_request
+
+    prefix = "Here is the report.\n" + " \n" * 500
+    assert names_memory_request(prefix + "  Forget the chart color I told you.") == "forget the chart color i told you"
+    assert names_memory_request(prefix + "  Thanks, please use EUR in future chats.") == "thanks, please use eur in future chats"
+    assert names_memory_request(prefix + "Great, thanks.\nWhat is the exchange rate?") is None
+
+
 @pytest.mark.asyncio
 async def test_a_change_word_keeps_its_reason_beside_a_memory_word(monkeypatch):
     _no_gate(monkeypatch)
