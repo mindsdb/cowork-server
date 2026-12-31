@@ -249,14 +249,98 @@ def shared_build(store):
         library.save_page_version(**scope, page_id=page_id, base_version=read().version,
                                   markdown=markdown, summary=None, save_id=str(uuid4()))
 
-    def save(markdown, version=None):
+    def save(markdown, version=None, *, stage="build"):
         return library.write_page(
-            **scope, project_id=project, session_id="build", work_item_id=item.id, flow_agent="build", harness="anton",
+            **scope, project_id=project, session_id=stage, work_item_id=item.id, flow_agent=stage, harness="anton",
             kind="findings", title="Build report", page_id=page_id if version else None,
             base_version=version, markdown=markdown,
         )
 
     return item, read, edit, save
+
+
+@pytest.mark.parametrize("stage", ["build", "review"])
+@pytest.mark.parametrize("omit_decisions", [False, True])
+def test_agent_save_replaces_the_findings_summary(store, shared_build, stage, omit_decisions):
+    scope, _ = store
+    item, read, _, save = shared_build
+    if stage == "review":
+        join_work_item(**scope, work_item_id=item.id, session_id=stage)
+    old = "# Export draft\n\nTLDR; Checking the export.\n\n- **For you:** 2 steps"
+    new = "# Export ready\n\nTLDR; The export passed.\n\n- **For you:** nothing"
+    findings = "## Findings\n\n### Build\n\nExported the sample."
+    decisions = "## Decisions\n\n- Keep the old field."
+    first = save(f"{old}\n\n{findings}\n\n{decisions}")
+    update = f"{new}\n\n{findings}"
+    if not omit_decisions:
+        update += f"\n\n{decisions}"
+    save(update, first.version, stage=stage)
+    text = read().body_markdown
+    assert text.partition("## ")[0].strip() == new
+    assert text.count("TLDR;") == text.count("**For you:**") == 1
+    assert text.count(findings) == text.count(decisions) == 1
+
+
+def test_agent_can_save_the_summary_and_findings_separately(shared_build):
+    _, read, _, save = shared_build
+    first = save("TLDR; Checking.\n\n## Findings\n\n### Build\n\nStarted.")
+    checks = "## Findings\n\n### Build\n\nTests passed."
+    second = save(checks, first.version)
+    assert read().body_markdown.strip() == f"TLDR; Checking.\n\n{checks}"
+    save("TLDR; Verified.", second.version)
+    assert read().body_markdown.strip() == f"TLDR; Verified.\n\n{checks}"
+
+
+def test_replacing_the_summary_keeps_a_plain_report_above_the_first_section(shared_build):
+    _, read, edit, save = shared_build
+    report = "Evidence: build 42 passed."
+    edit(f"{report}\n\n## Change log\n\nLogged.")
+    for summary in ("TLDR; Checking.", "TLDR; Verified."):
+        save(f"{summary}\n\n## Findings\n\n### Build\n\nNew checks.", read().version)
+        text = read().body_markdown
+        assert text.startswith(summary) and text.count("TLDR;") == 1
+        assert text.partition("## ")[0].count(report) == 1
+        assert text.count("Logged.") == 1
+
+
+def test_summary_omission_keeps_one_title_and_saving_the_same_update_twice_is_a_noop(shared_build):
+    _, read, _, save = shared_build
+    first = save("# Export\n\nTLDR; Finished.\n\n## Findings\n\n### Build\n\nDone.")
+    update = "# Export\n\n## Findings\n\n### Build\n\nChecked."
+    saved = save(update, first.version)
+    assert read().body_markdown == "# Export\n\nTLDR; Finished.\n\n## Findings\n\n### Build\n\nChecked."
+    assert save(update, saved.version).version == saved.version
+
+
+@pytest.mark.parametrize("report", ["~~~md\nTLDR; Example.\n~~~", "<!--\nTLDR; Comment.\n-->", "    TLDR; Code."])
+def test_an_example_is_not_a_summary(shared_build, report):
+    _, read, edit, save = shared_build
+    edit(f"{report}\n\n## Findings\n\n### Build\n\nStarted.")
+    save("TLDR; Done.\n\n## Findings\n\n### Build\n\nPassed.", read().version)
+    assert read().body_markdown == f"TLDR; Done.\n\n{report}\n\n## Findings\n\n### Build\n\nPassed."
+
+
+def test_summary_before_the_first_section_keeps_markdown_boundaries(shared_build):
+    _, read, _, save = shared_build
+    first = save("TLDR; Checking.")
+    save("## Findings\n\n### Build\n\nStarted.", first.version)
+    assert read().body_markdown == "TLDR; Checking.\n\n## Findings\n\n### Build\n\nStarted."
+
+
+def test_revising_only_the_summary_title_keeps_the_new_title(shared_build):
+    _, read, _, save = shared_build
+    body = "TLDR; Checked.\n\n## Findings\n\n### Build\n\nReady."
+    first = save(f"# Draft\n\n{body}")
+    save(f"# Final\n\n{body}", first.version)
+    assert read().body_markdown == f"# Final\n\n{body}"
+
+
+def test_unfinished_example_in_a_summary_update_cannot_hide_the_signed_plan(shared_build):
+    _, read, edit, save = shared_build
+    plan = "## Signed plan\n\n> Approved."
+    edit(f"TLDR; Started.\n\n{plan}")
+    save("TLDR; Done.\n\n~~~md\nsample", read().version)
+    assert read().body_markdown == f"TLDR; Done.\n\n~~~md\nsample\n~~~\n\n{plan}"
 
 
 def test_second_standalone_save_revises_only_build_and_keeps_answered_questions(shared_build):

@@ -2348,6 +2348,68 @@ def _findings_place(*, session: Session, session_id: str, flow_agent: FlowAgent)
     return (link.title, link.parent_title) if link is not None else (FLOW_AGENT_LABELS[flow_agent], None)
 
 
+_SUMMARY_LINE = re.compile(r" {0,3}(?:\*\*)?TLDR;(?:\*\*)?(?:[ \t]|$)")
+_SUMMARY_FIELD = re.compile(
+    r" {0,3}(?:[-+*][ \t]+(?:\*\*)?|\*\*)(?:Status|Work item|Agent|PRs|For you|Evidence)(?:\*\*)?:"
+)
+
+
+class _FindingsOpening(NamedTuple):
+    metadata: str
+    title: str
+    summary: str
+    report: str
+
+
+def _findings_opening(*, parts: list[tuple[str, str]]) -> _FindingsOpening:
+    """Separate the optional opening summary from plain reports before the first level-two heading."""
+    from cowork.factory.library_folder import front_matter_end
+
+    opening = []
+    for name, text in parts:
+        if name.startswith("## "):
+            break
+        opening.append(text)
+    lines = "".join(opening).splitlines(keepends=True)
+    start = front_matter_end(lines=lines)
+    index = start
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index < len(lines) and re.match(r" {0,3}#[ \t]", lines[index]):
+        index += 1
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+    end = index
+    # Only a marker at the opening counts. A quote, fence, comment, or ordinary report stops the scan.
+    if index < len(lines) and _SUMMARY_LINE.match(lines[index].rstrip("\r\n")):
+        end += 1
+        while end < len(lines) and (not lines[end].strip() or _SUMMARY_FIELD.match(lines[end])):
+            end += 1
+    return _FindingsOpening("".join(lines[:start]), "".join(lines[start:index]),
+                            "".join(lines[index:end]), "".join(lines[end:]))
+
+
+def _merge_findings_opening(*, old: _FindingsOpening, new: _FindingsOpening, rest: str) -> str:
+    """Keep any separate report below the summary, even if the summary quotes it."""
+    title = new.title if new.summary else new.title or old.title
+    summary = new.summary or old.summary
+    report = new.report
+    prior = old.report
+    if prior and not old.summary and old.title != title:
+        prior = old.title + prior
+    if prior and prior.rstrip() not in report:
+        prior = _appended_text(markdown=prior)
+        report = prior + _line_ends_before_an_append(head=prior) + report
+    if report and rest:
+        report = _appended_text(markdown=report)
+    opening = (new.metadata or old.metadata) + title
+    for part in (summary, report, rest):
+        if part and opening and not opening.endswith(("\r", "\n")):
+            opening += "\n\n"
+        opening += part
+    return opening
+
+
 def _agent_findings_markdown(
     *, head: str, markdown: str, stage: str, after: str | None, same_writer: bool, blank: bool,
 ) -> str:
@@ -2358,9 +2420,15 @@ def _agent_findings_markdown(
         if heading.startswith("## "):
             saved.setdefault(heading, deque()).append(text)
     incoming = list(sections(markdown=markdown))
+    old = _findings_opening(parts=before)
+    new = _findings_opening(parts=incoming)
     if not any(name.startswith("## ") for name, _ in incoming):
-        if (blank or same_writer and not saved) and markdown.strip():
+        if blank and markdown.strip():
             return markdown
+        if new.summary:
+            return _merge_findings_opening(old=old, new=new, rest=head.removeprefix("".join(old)))
+        if same_writer and not saved and markdown.strip():
+            return _merge_findings_opening(old=old, new=new, rest="") if old.summary else markdown
         return _standalone_report(head=head, markdown=markdown, stage=stage, after=after, same_writer=same_writer)
     result = []
     appended = ""
@@ -2399,13 +2467,16 @@ def _agent_findings_markdown(
 
     if not appended.strip():
         report = editable(incoming)
-        if not report or report == editable(before):
+        title_changed = bool(new.summary and new.title != old.title)
+        if not report or (not title_changed and report == editable(before)):
             return head
 
     body = "".join(result)
     # An older writer's original report may still precede the first H2,
     # even after a hand-off has added its own sections below the report.
-    if not same_writer or saved:
+    if old.summary or new.summary:
+        body = _merge_findings_opening(old=old, new=new, rest=body.removeprefix("".join(new)))
+    elif not same_writer or saved:
         preamble = []
         for name, text in before:
             if name.startswith("## "):
