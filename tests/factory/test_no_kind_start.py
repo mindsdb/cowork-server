@@ -139,7 +139,9 @@ async def test_one_start_with_no_kind_starts_one_start_work_that_picks_the_kind(
         "Pick its kind of work and send it as work_kind with your sign-off."
         f"{start_box.APPROVAL_LINE['small_fix']}"
     )
-    assert [skill["name"] for skill in launch.json()["plugin_skills"]] == ["start-work", "findings-format"]
+    assert [skill["name"] for skill in launch.json()["plugin_skills"]] == [
+        "start-work", "findings-format", "work-item-format",
+    ]
     item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
     assert (item.state, item.flow_step, item.work_kind, item.work_kind_fixed) == ("in_progress", "start_work", None, False)
     with read_transaction(db_uri=factory_home.db_uri) as db:
@@ -189,9 +191,10 @@ async def test_a_start_with_no_kind_on_codex_mindshub_starts_start_work_alone(ap
     )
     item = get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=receipt["id"])
     assert (item.state, item.flow_step, item.work_kind, item.work_kind_fixed) == ("in_progress", "start_work", None, False)
-    # engine_launch.launch_engine loads the skills of the work item's kind and the go's agent: with no kind, only
-    # start-work's own.
-    assert starter_skill_names(item.work_kind, launch.flow_agent) == ("start-work", "findings-format")
+    # With no kind the engine loads start-work and its two helpers.
+    assert starter_skill_names(item.work_kind, launch.flow_agent) == (
+        "start-work", "findings-format", "work-item-format",
+    )
     instructions = engine_memory_instructions(db_uri=factory_home.db_uri, session_id=session_id,
                                               project_id=body["project_id"], instructions="")
     assert instructions.startswith(f"You are the Plan agent on work item {short_id} (no kind), ")

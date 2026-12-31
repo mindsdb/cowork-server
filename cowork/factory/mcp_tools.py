@@ -1654,7 +1654,8 @@ CONNECTOR_READS = (
     _read_tool(name="github_pr_status", input_model=GitHubItemInput,
                description="Read a Project PR's author, status, CI, reviews and unresolved review threads."),
     _read_tool(name="linear_issue_get", input_model=LinearIssueInput,
-               description="Read an issue in the Project's Linear team."),
+               description="Read an issue in the Project's Linear team, including updated_at, parent and the related, "
+                           "blocks and blocked_by identifiers. Check relations_truncated before relying on the lists."),
     _read_tool(name="search_work", input_model=SearchWorkInput,
                description="Find Project work, with matching work-item links first."),
 )

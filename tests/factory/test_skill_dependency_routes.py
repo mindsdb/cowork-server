@@ -223,7 +223,7 @@ async def test_agent_page_shows_the_skills_the_last_process_actually_loaded(stor
         second = await client.put(url, headers=seq_headers(seq=again.json()["launch_seq"]), json=body)
         assert second.status_code == 204, second.text
         assert [s["name"] for s in (await client.get(pins, headers=BEARER)).json()["skills"]] == [
-            "start-work", "findings-format",
+            "start-work", "findings-format", "work-item-format",
         ]
 
 

@@ -103,8 +103,8 @@ def test_the_hosted_go_bundles_the_teams_skill_at_its_applied_revision(store, te
     first = launched(store, session_id="first")
     assert "The team's way, one." in first["start-work"].markdown
     assert [file.path for file in first["start-work"].files] == [REPLACED_BUILT_IN]
-    assert set(first) == {"start-work", "findings-format"}
-    [entry, _] = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / "first").skills
+    assert set(first) == {"start-work", "findings-format", "work-item-format"}
+    [entry, _, _] = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / "first").skills
     assert (entry.layer, entry.source_id, entry.source_name, entry.version, entry.replaced) == (
         "team", team.source_id, "Team standards", team.applied_revision(), ["built_in"],
     )
@@ -116,7 +116,7 @@ def test_the_hosted_go_bundles_the_teams_skill_at_its_applied_revision(store, te
 
     team.library.apply_update(team.source_id)
     assert "The team's way, two." in launched(store, session_id="applied")["start-work"].markdown
-    [entry, _] = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / "applied").skills
+    [entry, _, _] = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / "applied").skills
     assert entry.version == team.applied_revision() == git(team.repo, "rev-parse", "HEAD")
 
 
@@ -138,7 +138,7 @@ def test_your_skill_above_the_team_carries_the_teams_as_replaced(store, team):
     assert set(files) == {REPLACED_BUILT_IN, REPLACED_TEAM}
     assert "The team's way, one." in files[REPLACED_TEAM]
     assert files[REPLACED_BUILT_IN] == SHIPPED
-    [entry, _] = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / "session").skills
+    [entry, _, _] = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / "session").skills
     assert (entry.layer, entry.replaced) == ("yours", ["team", "built_in"])
 
 
@@ -208,7 +208,7 @@ def test_a_clone_in_the_reftable_format_bundles_the_teams_skill(store, team):
     git(cache, "refs", "migrate", "--ref-format=reftable")
     assert (cache / ".git" / "HEAD").read_text(encoding="utf-8").strip() == "ref: refs/heads/.invalid"
     assert "The team's way, one." in launched(store, session_id="session")["start-work"].markdown
-    [entry, _] = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / "session").skills
+    [entry, _, _] = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / "session").skills
     assert (entry.layer, entry.version) == ("team", team.applied_revision())
 
 

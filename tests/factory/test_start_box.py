@@ -84,7 +84,7 @@ APPROVAL_LINE = {
 
 
 @pytest.mark.parametrize(("kind", "agent", "label", "skills"), [
-    ("small_fix", "start_work", "Plan", ["small-fix", "start-work", "findings-format"]),
+    ("small_fix", "start_work", "Plan", ["small-fix", "start-work", "findings-format", "work-item-format"]),
     ("pr_review", "pr_review", "PR review", ["pr-review", "findings-format"]),
 ])
 async def test_one_click_records_the_source_and_launches_once(api, body, factory_home, kind, agent, label, skills):

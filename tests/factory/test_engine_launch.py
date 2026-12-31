@@ -379,7 +379,9 @@ async def test_engine_launch_runs_in_its_prepared_folders_and_direct_code_stays_
         assert all(path.is_dir() for path in paths)
         task = await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
         assert task.factory_owned and task.project_id == body["project_id"]
-        assert {item.name for item in task.resolved_skills} == {"small-fix", "start-work", "findings-format"}
+        assert {item.name for item in task.resolved_skills} == {
+            "small-fix", "start-work", "findings-format", "work-item-format",
+        }
         assert (task.task_mode, task.permission_mode.value, task.reasoning_effort, task.factory_reads_only) == (
             "build", "read_only", "ultra", True,
         )
@@ -516,7 +518,9 @@ async def test_missing_engine_starter_refuses_before_creation_and_allows_the_go_
         retried = await client.post(GO_CHECK_PATH, headers=DESKTOP, json=failed_go)
         assert retried.status_code == 200, retried.text
         task = await asyncio.to_thread(wait_for_status, service, failed_id, SessionStatus.completed)
-        assert {item.name for item in task.resolved_skills} == {"small-fix", "start-work", "findings-format"}
+        assert {item.name for item in task.resolved_skills} == {
+            "small-fix", "start-work", "findings-format", "work-item-format",
+        }
         assert engine.prompts == [retried.json()["start_line"]]
 
 
@@ -634,7 +638,7 @@ async def test_an_engine_agents_thin_skill_without_a_description_is_listed_under
         assert response.status_code == 200, response.text
         await asyncio.to_thread(wait_for_status, service, session_id, SessionStatus.completed)
     [root] = engine.configs[0].skill_roots
-    assert {"start-work", "findings-format"} <= _codex_lists(root=Path(root))
+    assert {"start-work", "findings-format", "work-item-format"} <= _codex_lists(root=Path(root))
     assert "say hello" in (Path(root) / "start-work" / "SKILL.md").read_text(encoding="utf-8")
 
 

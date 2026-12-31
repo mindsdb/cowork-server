@@ -9,7 +9,8 @@ import pytest
 from sqlmodel import select
 
 from cowork.coding.integrations import DeveloperIntegrationService
-from cowork.coding.project_models import CodeProject, ProjectConnection, RepositoryResource
+from cowork.coding.project_models import CodeProject, ProjectConnection, RepositoryResource, SourceContextRequest
+from cowork.coding.work_discovery import ProjectSourceOutOfScope
 from cowork.factory.connector_reads import (
     LINEAR_CONNECTION_UNUSABLE, LINEAR_TEAM_MISSING, FactoryConnectorReader, FactoryConnectorRefusal,
     linear_issue_team,
@@ -145,6 +146,19 @@ def test_linear_issue_team_reads_only_a_team_key_and_issue_number(identifier, te
     assert linear_issue_team(identifier=identifier) == team
 
 
+def _relation_page(*, nodes: list[dict] | None = None, more: bool = False) -> dict:
+    return {"nodes": nodes or [], "pageInfo": {"hasNextPage": more}}
+
+
+def _linear_issue_response(**fields) -> httpx.Response:
+    issue = {
+        "id": "item-id", "identifier": "ENG-4", "team": {"key": "ENG"},
+        "updatedAt": "2026-01-01T00:00:00.123Z", "parent": None,
+        "relations": _relation_page(), "inverseRelations": _relation_page(), **fields,
+    }
+    return httpx.Response(200, json={"data": {"issues": {"nodes": [issue]}}})
+
+
 @pytest.mark.parametrize("team,id,actual_team,actual_id,allow", [
     ("ENG", "ENG-4", "ENG", "ENG-4", True),
     ("ENG", "eng-4", "ENG", "ENG-4", True),
@@ -159,19 +173,123 @@ def test_linear_issue_is_filtered_at_the_provider_and_checked_on_return(reader_f
         assert request.headers["Authorization"] == "Bearer tracker-credential"
         body = json.loads(request.content)
         assert body["variables"]["filter"] == {"team": {"key": {"eq": "ENG"}}, "number": {"eq": int(id.split("-")[1])}}
-        issue = {"id": "item-id", "identifier": actual_id, "title": "Private title", "description": "Private description",
-                 "team": {"key": actual_team}, "url": f"https://linear.app/work/issue/{actual_id}", "state": {"name": "Todo"},
-                 "comments": {"nodes": [{"id": "abc", "body": "Private comment"}]}}
-        return httpx.Response(200, json={"data": {"issues": {"nodes": [issue]}}})
+        return _linear_issue_response(
+            identifier=actual_id, title="Private title", description="Private description", team={"key": actual_team},
+            url=f"https://linear.app/work/issue/{actual_id}", state={"name": "Todo"},
+            comments={"nodes": [{"id": "abc", "body": "Private comment"}]},
+        )
 
     reader = reader_for(handler=handler, team=team)
     if allow:
         result = reader.call(name="linear_issue_get", arguments={"id": id})
         assert result["trust"] == "untrusted_reference_data"
         assert (result["id"], result["description"], result["comments"][0]["body"]) == (actual_id, "Private description", "Private comment")
+        assert result["updated_at"] == "2026-01-01T00:00:00.123Z"
+        assert result["parent"] is None
+        assert result["related"] == result["blocks"] == result["blocked_by"] == []
+        assert "relations_truncated" not in result
     else:
         with pytest.raises(FactoryConnectorRefusal, match="^out_of_scope$"):
             reader.call(name="linear_issue_get", arguments={"id": id})
+
+
+def test_scoped_linear_lookup_only_requires_context_for_the_issue_tool(reader_for, monkeypatch):
+    queries = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        assert payload["variables"]["filter"] == {"team": {"key": {"eq": "ENG"}}, "number": {"eq": 4}}
+        queries.append(payload["query"])
+        issue = {"id": "item-id", "identifier": "ENG-4", "team": {"key": "ENG"}}
+        return httpx.Response(200, json={"data": {"issues": {"nodes": [issue]}}})
+
+    reader = reader_for(handler=handler)
+    request = SourceContextRequest(provider="linear", kind="issue", url="ENG-4", connection_name="tracker")
+    with pytest.raises(ProjectSourceOutOfScope):
+        reader.integrations.read(reader.project, request, include_linear_context=True)
+    assert not queries
+    item = reader.integrations.read(reader.project, request, linear_team="ENG")
+    assert item.external_id == "ENG-4" and item.linear_context is None
+    assert all(field not in queries[0] for field in ("updatedAt", "parent", "relations(", "inverseRelations("))
+    with pytest.raises(FactoryConnectorRefusal, match="^provider_unavailable$"):
+        reader.call(name="linear_issue_get", arguments={"id": "ENG-4"})
+    assert len(queries) == 2 and "updatedAt" in queries[1]
+
+    # An adapter that skipped the extra fields cannot answer for the tool.
+    monkeypatch.setattr(reader.integrations, "read", lambda *args, **kwargs: item)
+    with pytest.raises(FactoryConnectorRefusal, match="^provider_unavailable$"):
+        reader.call(name="linear_issue_get", arguments={"id": "ENG-4"})
+
+
+def test_linear_issue_reads_both_link_directions_once_and_only_returns_identifiers(reader_for):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        query = json.loads(request.content)["query"]
+        assert "updatedAt parent { identifier }" in query
+        assert "relations(first: 50) { pageInfo { hasNextPage } nodes { type relatedIssue { identifier } } }" in query
+        assert "inverseRelations(first: 50) { pageInfo { hasNextPage } nodes { type issue { identifier } } }" in query
+        return _linear_issue_response(
+            parent={"identifier": "ENG-1", "title": "hidden parent"},
+            relations=_relation_page(nodes=[
+                {"type": "blocks", "relatedIssue": {"identifier": "ENG-5"}},
+                {"type": "related", "relatedIssue": {"identifier": "OPS-1", "description": "hidden details"}},
+                {"type": "duplicate", "relatedIssue": {"identifier": "ENG-6"}},
+            ]),
+            inverseRelations=_relation_page(more=True, nodes=[
+                {"type": "blocks", "issue": {"identifier": "ENG-3"}},
+                {"type": "related", "issue": {"identifier": "OPS-1"}},
+                {"type": "related", "issue": {"identifier": "ENG-2"}},
+            ]),
+        )
+
+    reader = reader_for(handler=handler)
+    result = reader.call(name="linear_issue_get", arguments={"id": "ENG-4"})
+    assert result["parent"] == "ENG-1"
+    assert result["blocks"] == ["ENG-5"] and result["blocked_by"] == ["ENG-3"]
+    assert result["related"] == ["OPS-1", "ENG-2"]
+    assert result["relations_truncated"] is True and "comments_truncated" not in result
+    assert "hidden" not in json.dumps(result)
+    with pytest.raises(FactoryConnectorRefusal, match="^out_of_scope:"):
+        reader.call(name="linear_issue_get", arguments={"id": result["related"][0]})
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("fields", [
+    {"updatedAt": "yesterday"},
+    {"updatedAt": "2026-01-01T12:30:00"},
+    {"parent": {"identifier": "E" * 511 + "-1"}},
+    {"relations": {"nodes": "", "pageInfo": {"hasNextPage": False}}},
+    {"relations": _relation_page(nodes=[{"type": "unknown", "relatedIssue": {"identifier": "ENG-2"}}])},
+    {"parent": {"identifier": None}},
+    {"parent": {"identifier": "ENG-0"}},
+    {"relations": {"nodes": []}},
+    {"relations": _relation_page(nodes=[{"type": "related", "relatedIssue": {"identifier": "untrusted text"}}])},
+    {"inverseRelations": _relation_page(nodes=[{"type": "blocks", "issue": None}])},
+    {"inverseRelations": {"nodes": [], "pageInfo": {"hasNextPage": "false"}}},
+    {"inverseRelations": {"nodes": [], "pageInfo": {"hasNextPage": 0}}},
+])
+def test_malformed_linear_metadata_is_not_reported_as_an_empty_link_set(reader_for, fields):
+    reader = reader_for(handler=lambda request: _linear_issue_response(**fields))
+    with pytest.raises(FactoryConnectorRefusal, match="^provider_unavailable$"):
+        reader.call(name="linear_issue_get", arguments={"id": "ENG-4"})
+
+
+def test_linear_relation_limit_and_comment_budget_are_independent(reader_for):
+    refs = [f"{'E' * 508}-{n}" for n in range(1, 52)]
+
+    def handler(request):
+        return _linear_issue_response(
+            relations=_relation_page(nodes=[{"type": "related", "relatedIssue": {"identifier": ref}} for ref in refs]),
+            comments={"nodes": [{"body": "文" * 20_000} for _ in range(50)]},
+        )
+
+    result = reader_for(handler=handler).call(name="linear_issue_get", arguments={"id": "ENG-4"})
+    assert result["related"] == refs[:50] and result["relations_truncated"] is True
+    assert result["comments_truncated"] is True and 0 < len(result["comments"]) < 50
+    envelope = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(result)}]}}
+    assert len(json.dumps(envelope).encode()) < 4 * 1024 * 1024
 
 
 @pytest.mark.parametrize("accounts,team,identifier,refusal", [
@@ -512,9 +630,10 @@ def test_archived_linear_issue_returns_comment_link_and_truncation(reader_for):
         query = json.loads(request.content)["query"]
         assert "issues(first: 1, filter: $filter, includeArchived: true)" in query
         assert "pageInfo { hasNextPage }" in query and "body url createdAt" in query
-        issue = {"id": "archived", "identifier": "ENG-5", "team": {"key": "ENG"}, "description": "Details",
-                 "comments": {"nodes": [{"body": "Comment", "url": comment_url}], "pageInfo": {"hasNextPage": True}}}
-        return httpx.Response(200, json={"data": {"issues": {"nodes": [issue]}}})
+        return _linear_issue_response(
+            id="archived", identifier="ENG-5", description="Details",
+            comments={"nodes": [{"body": "Comment", "url": comment_url}], "pageInfo": {"hasNextPage": True}},
+        )
 
     result = reader_for(handler=handler).call(name="linear_issue_get", arguments={"id": "ENG-5"})
     assert result["id"] == "ENG-5" and result["comments"][0]["url"] == comment_url

@@ -6,8 +6,8 @@ calls. The base rows come from fixtures/skill_layers_both_ways_c65d15d95.json, w
 worktree of c65d15d95 from that commit's own code. Each test here runs one scenario at the head and holds every cell to
 its base row, except the cells ``CHANGES`` lists, each with the head's outcome and the reason it changed.
 For Claude's shipped skills the comparison expects each referenced slug in cowork.requires to acquire the plugin's
-namespace and every other byte to match the package. Codex snapshots keep the bare slugs. Build, Debug and Review also
-load ``work-item-format``, a built-in that shipped after the base commit (``DRAFT_PR_AGENTS``).
+namespace and every other byte to match the package. Codex snapshots keep the bare slugs. Plan, Build, Debug and Review
+also load ``work-item-format``, a built-in that shipped after the base commit.
 
 The numbers, over the 64 cells (``test_the_changes_and_their_numbers``):
 
@@ -173,14 +173,16 @@ def as_the_head_answers(*, outcome: CellOutcome) -> CellOutcome:
 
 
 def expected(*, cell: str) -> CellOutcome:
-    """The head's outcome for ``cell``: its base row with the PR shape's skill for an agent that opens PRs, changed as
-    ``CHANGES`` says."""
+    """Apply the newer skill requirements and the outcome in ``CHANGES`` to the base row."""
     row = BASE_ROWS[cell]
     base = as_the_head_answers(outcome=row.outcome)
-    # Each agent that opens a PR requires ``work-item-format``, which ships after the base commit.
-    if row.flow_agent in DRAFT_PR_AGENTS and base.skills:
+    # Plan uses the ticket guidance and agents opening PRs use the PR shape.
+    if row.flow_agent in {"start_work", *DRAFT_PR_AGENTS} and base.skills:
         shape = SkillAnswer(name="work-item-format", text="shipped", files=[])
-        base = base.model_copy(update={"skills": [*base.skills, shape]})
+        hidden = base.hidden
+        if hidden is not None:
+            hidden = {**hidden, "bundle:work-item-format": False}
+        base = base.model_copy(update={"skills": [*base.skills, shape], "hidden": hidden})
     change = CHANGES.get(cell)
     return base if change is None else change.head(base=base)
 

@@ -48,7 +48,7 @@ def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tu
     if flow_agent in SHARED_REVIEW_AGENTS:
         names.append(SHARED_REVIEW_SKILL)
     names.append("findings-format")
-    if flow_agent in ("build", "review", "debug"):
+    if flow_agent in ("start_work", "build", "review", "debug"):
         names.append("work-item-format")
     return tuple(dict.fromkeys(names))
 
