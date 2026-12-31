@@ -822,6 +822,17 @@ def _engine_state(*, db: Session, user_id: str, project_id: str, session_id: str
     return row.projection["state"] if row.projection["harness"] == "codex_engine" else None
 
 
+def _pause_ended_turn(*, session: Session, event: FactoryEvent) -> bool:
+    """Whether ``event`` is the end of the turn that a Pause just cancelled in this Code mode agent, whose row goes on
+    to its note (``wrap_up_interrupt.ended_turn``)."""
+    if event.kind != "turn.ended" or event.data.reason != "interrupt":
+        return False
+    row = SessionProjection.model_validate(session.get(FactorySessionRow, event.session_id).projection)
+    attempt = row.stop_attempt
+    return (attempt is not None and attempt.interrupt_turn and attempt.step == "note"
+            and row.turn_index == event.data.turn_index)
+
+
 def _session_done(*, session: Session, session_id: str | None) -> bool:
     """Whether the agent's row, which this write already reduced, reads Done."""
     stored = session.get(FactorySessionRow, session_id) if session_id is not None else None
@@ -854,7 +865,11 @@ def withdraw_for_session_event(*, session: Session, event: FactoryEvent, keeps_s
             # Projection ran before this hook in the same transaction. A delayed
             # end from a previous launch or turn cannot close a current hold.
             if state not in INACTIVE_SESSION_STATES:
-                return []
+                if not _pause_ended_turn(session=session, event=event):
+                    return []
+                # The cancelled turn's permission waits for nothing now. Its sign-off waits through the Pause, as a
+                # Claude Code or Codex tab's does.
+                keeps_sign_off = True
         elif event.kind == "turn.ended":
             # Broker-only sessions can predate any Factory launch.
             latest_turn = session.exec(select(FactoryEventRow).where(

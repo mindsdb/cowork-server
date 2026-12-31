@@ -6,10 +6,10 @@ from typing import Annotated, Literal, Self
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from sqlmodel import Session, col, select
+from sqlmodel import Session, and_, col, or_, select
 
-from cowork.factory import session_wrap_up, work_item_cleanup_stops, work_item_close_ends
-from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow
+from cowork.factory import session_wrap_up, work_item_cleanup_stops, work_item_close_ends, wrap_up_interrupt
+from cowork.factory.contract import STOP_SESSION_ID_MAX_CHARS, TRAY_RECENT_PROMPTS, StopHow, StopStep
 from cowork.factory.deleted_projects import deleted_project_coordinators
 from cowork.factory.dialect import on_postgresql
 from cowork.factory.event_stream import append_in_transaction
@@ -85,6 +85,8 @@ class StopObservation(BaseModel):
     watching: bool = False
     #: Why desktop main typed none of a wrap-up. Only an ``unconfirmed`` receipt for a wrap-up takes it.
     reason: StopReceiptReason | None = None
+    #: The step the receipt's command named (``StopCommand.step``). None on a wrap-up's receipt means ``note``.
+    step: StopStep | None = None
 
     @model_validator(mode="after")
     def _reason_only_unconfirmed(self) -> Self:
@@ -97,9 +99,11 @@ class StopCommand(BaseModel):
     session_id: SessionId
     attempt_id: AttemptId
     harness: StopHarness
-    #: ``wrap_up``: type WRAP_UP_TEXT once instead of a key. Desktop main never gets one for ``codex_engine`` or
-    #: ``anton``: the sidecar gives those agents the text itself.
+    #: ``wrap_up`` is a Pause's, whose ``step`` says what to send.
     how: StopHow = "now"
+    #: Only with ``wrap_up``. ``interrupt``: send the key a Stop sends. ``note``: type WRAP_UP_TEXT once. Desktop main
+    #: never gets a ``note`` for ``codex_engine`` or ``anton``: the sidecar gives those agents the text itself.
+    step: StopStep | None = None
     force: bool
     turn_index: int | None
     harness_session_id: str | None
@@ -157,10 +161,11 @@ class StaleObservation(Exception):
 
 
 class InvalidObservation(Exception):
-    """A receipt with a ``reason`` for an attempt that isn't a wrap-up."""
+    """A receipt with a ``reason`` for an attempt that isn't typing a wrap-up's text."""
 
 
 _PHASE = col(FactorySessionRow.projection)["stop_attempt"]["phase"].as_string()
+_HOW = col(FactorySessionRow.projection)["stop_attempt"]["how"].as_string()
 _STATE = col(FactorySessionRow.projection)["state"].as_string()
 _ENDING_PROCESS = col(FactorySessionRow.projection)["ending_process"]["attempt_id"].as_string().is_not(None)
 _ELIGIBLE = ("working", "needs_you", "limit_reached", "waiting_outside", "idle")
@@ -168,6 +173,9 @@ _UNAUTHORIZED = ("claimed", "force_claimed")
 _WATCHABLE = ("dispatched", "force_offered", "forced")
 # A wrap-up waiting for its turn's end, or for work outside its turn, keeps desktop main's ready poll going.
 _PENDING = ("pending_ask", "pending_tool", "pending_limit", "ready", *_UNAUTHORIZED, "awaiting_turn_end", "pending_outside")
+# So does a Pause whose key or text went: its turn's end makes the note ready, or this poll finds it past its limit
+# (``session_wrap_up.past_limit``). A Stop's key in these phases has its own watch.
+_WRAP_UP_UNDER_WAY = ("authorized", "dispatched", "wrap_up_running")
 # Only a reservation that has never authorized a write can expire safely. A coordinator's process that desktop main
 # hasn't settled in this time, such as one with a dialog open in its terminal, keeps running and its row reads Stopped.
 _CLAIM_TIMEOUT = timedelta(minutes=1)
@@ -233,7 +241,9 @@ def _claimable(row: SessionProjection, at: datetime) -> bool:
 
 
 def _batch(session: Session, owner: str, commands: list[StopCommand], *, ready_only: bool) -> StopBatch:
-    query = select(FactorySessionRow.session_id).where(FactorySessionRow.user_id == owner, _PHASE.in_(_PENDING))
+    query = select(FactorySessionRow.session_id).where(FactorySessionRow.user_id == owner, or_(
+        _PHASE.in_(_PENDING), and_(_HOW == "wrap_up", _PHASE.in_(_WRAP_UP_UNDER_WAY)),
+    ))
     pending = session.exec(query.limit(1)).first() is not None
     if not pending:
         # A Replace clicked during launch waits for the first prompt, then uses this same ready poll.
@@ -291,7 +301,11 @@ def _append(session: Session, record: FactorySessionRow, data: StopRequestedData
 
 def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequest | None, ready_only: bool,
                at: datetime, how: StopHow = "now", closed_item: FactoryWorkItemRow | None = None,
-               defer_command: bool = False, requested_by: StopRequester = "window") -> tuple[StopCommand | None, bool]:
+               defer_command: bool = False, requested_by: StopRequester = "window",
+               interrupt_turn: bool = False) -> tuple[StopCommand | None, bool]:
+    """Record a Stop or a Pause, or claim one that is ready, in the caller's transaction. ``interrupt_turn``: a Pause
+    stops the agent's running turn before it asks for the note, as the person's own does. A work item's close and a
+    coordinator's Replace leave it out, so the turn ends on its own."""
     row = SessionProjection.model_validate(record.projection)
     attempt = row.stop_attempt
     force = request is not None and request.force
@@ -320,9 +334,11 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
             how == "now" and request and request.interrupt_pending and attempt.phase in {"pending_ask", "pending_tool"}
         ):
             return None, False
-        attempt_id = attempt.id if attempt and not replaces else str(uuid4())
+        # A Pause's key that is on its way becomes this Stop's, so the agent gets one key.
+        takes_over = how == "now" and wrap_up_interrupt.key_went(row=row, at=at)
+        attempt_id = attempt.id if attempt and (takes_over or not replaces) else str(uuid4())
         row = _append(session, record, StopRequestedData(
-            attempt_id=attempt_id, how=how,
+            attempt_id=attempt_id, how=how, interrupt_turn=interrupt_turn and how == "wrap_up",
             interrupt_pending=bool(request and request.interrupt_pending),
         ), requested_by=requested_by, at=at)
         attempt = row.stop_attempt
@@ -350,10 +366,11 @@ def claim_stop(session: Session, record: FactorySessionRow, *, request: StopRequ
     _append(session, record, StopUpdatedData(attempt_id=attempt.id, outcome="force_claimed" if force else "claimed"),
             deferred=attempt.deferred, at=at)
     context = NO_TYPING_READS
-    if attempt.how == "wrap_up" and row.harness == "claude_code":
+    step = attempt.step if attempt.how == "wrap_up" else None
+    if step == "note" and row.harness == "claude_code":
         context = _prompt_context(session=session, session_id=record.session_id)
-    return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how, force=force,
-                       turn_index=attempt.turn_index, harness_session_id=attempt.harness_session_id,
+    return StopCommand(session_id=row.session_id, attempt_id=attempt.id, harness=row.harness, how=attempt.how, step=step,
+                       force=force, turn_index=attempt.turn_index, harness_session_id=attempt.harness_session_id,
                        # An Anton turn's id is its run_id, which its cancel names.
                        engine_turn_id=row.engine_turn_id if row.harness in STREAM_SOURCES else None,
                        asked_since_prompt=context.asked_since_prompt, recent_prompts=context.recent_prompts), True
@@ -379,11 +396,13 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
     """
     agents = select(FactorySessionRow).where(FactorySessionRow.user_id == owner)
     if ready_only:
-        agents = agents.where(_PHASE.in_(("ready", *_UNAUTHORIZED)))
+        agents = agents.where(or_(_PHASE.in_(("ready", *_UNAUTHORIZED)),
+                                  and_(_HOW == "wrap_up", _PHASE.in_(_WRAP_UP_UNDER_WAY))))
         with read_transaction(db_uri=db_uri) as reader:
             at = datetime.now(UTC)
             candidates = (SessionProjection.model_validate(record.projection) for record in reader.exec(agents))
-            if not any(_claimable(row, at) or _expired(row, at) for row in candidates):
+            if not any(_claimable(row, at) or _expired(row, at) or session_wrap_up.past_limit(row=row, at=at)
+                       for row in candidates):
                 return _batch(reader, owner, [], ready_only=True)
     elif request:
         agents = agents.where(FactorySessionRow.session_id == request.session_id)
@@ -401,6 +420,11 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
             launch_for_sequence(session=session, session_id=request.session_id, expected_seq=expected_seq)
         at = datetime.now(UTC)
         for record in rows:
+            row = SessionProjection.model_validate(record.projection)
+            if ready_only and session_wrap_up.past_limit(row=row, at=at):
+                _append(session, record, StopUpdatedData(attempt_id=row.stop_attempt.id, outcome="overdue"),
+                        deferred=True, at=at)
+                changed = True
             closed_item = None
             if request and request.close_work_item_id:
                 closed_item = work_item_cleanup_stops.selected_stop(
@@ -418,7 +442,7 @@ def request_stops(*, db_uri: str, owner: str, request: StopRequest | None = None
                 if capability is None or original != capability or request.force or request.interrupt_pending:
                     raise LaunchSequenceError(status_code=409, detail="this launch cannot accept the selected Stop")
             command, updated = claim_stop(session, record, request=request, ready_only=ready_only, at=at, how=how,
-                                          closed_item=closed_item)
+                                          closed_item=closed_item, interrupt_turn=closed_item is None)
             changed |= updated
             if command:
                 commands.append(command)
@@ -472,7 +496,10 @@ def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> No
         attempt = row.stop_by_id(observation.attempt_id)
         if attempt is None:
             raise StaleObservation
-        if observation.reason is not None and attempt.how != "wrap_up":
+        if attempt.how == "wrap_up" and (observation.step or "note") != attempt.step:
+            # The turn ended, or a new one started, before this receipt came.
+            raise StaleObservation
+        if observation.reason is not None and (attempt.how != "wrap_up" or attempt.step != "note"):
             raise InvalidObservation
         if attempt.how == "wrap_up" and (observation.outcome == "stopped" or observation.outcome.startswith("force")):
             # A wrap-up ends with the turn its text opened (``session_wrap_up``), never on a key's receipt.
@@ -504,7 +531,7 @@ def observe_stop(*, db_uri: str, owner: str, observation: StopObservation) -> No
             # Delivery receipts may be retried after their HTTP response was
             # lost. A receipt is read-only once accepted; an authorization is
             # always single use.
-            if observation.outcome == "dispatched" and attempt.sent_at == observed_at:
+            if observation.outcome == "dispatched" and observed_at in {attempt.sent_at, attempt.key_at}:
                 return
             if observation.outcome == "forced" and attempt.phase == "forced" and attempt.phase_at == observed_at:
                 return

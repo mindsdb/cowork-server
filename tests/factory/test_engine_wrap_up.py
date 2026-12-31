@@ -1,5 +1,5 @@
-"""Stop's wrap-up on a Code mode engine agent: the sidecar queues the fixed text into the engine at the click, the
-turn it opens reads as the wrap-up, and its end stops the row (cowork.factory.engine_wrap_up)."""
+"""A Pause's note on a Code mode engine agent. A Pause that waits for the running turn queues the fixed text into the
+engine at the click, the turn it opens reads as the wrap-up, and its end stops the row (cowork.factory.engine_wrap_up)."""
 
 import threading
 from datetime import timedelta
@@ -21,6 +21,7 @@ from cowork.factory.input_contracts import EngineSubmission
 from cowork.factory.models import EngineAdapterCursor, FactoryEventRow, FactorySessionRow
 from cowork.factory.stop_commands import StopCommand
 from tests.factory.test_stop_commands import HEADERS, agent, desktop  # noqa: F401  (fixture)
+from tests.factory.waiting_pause import waiting_pause
 
 CREDENTIALS = EngineCredentials(minds_url="https://minds.test", minds_api_key="key")
 
@@ -151,8 +152,7 @@ class _Engine:
 def test_stop_on_a_working_engine_agent_queues_the_text_once_and_gives_desktop_main_no_command(desktop, factory_home, code):
     uri = factory_home.db_uri
     agent(uri, "engine", harness="codex_engine")
-    reply = _stop(desktop, "engine")
-    assert reply["commands"] == []
+    assert waiting_pause(uri=uri, session_id="engine").commands == []
     (session_id, prompt, submission), = code.queued
     attempt = _row(uri, "engine")["stop_attempt"]
     assert (session_id, prompt) == ("engine", WRAP_UP_TEXT)
@@ -169,7 +169,7 @@ def test_stop_on_a_working_engine_agent_queues_the_text_once_and_gives_desktop_m
 def test_a_retried_delivery_finds_its_text_queued_and_queues_nothing(desktop, factory_home, code):
     uri = factory_home.db_uri
     agent(uri, "engine", harness="codex_engine")
-    _stop(desktop, "engine")
+    waiting_pause(uri=uri, session_id="engine")
     attempt = _row(uri, "engine")["stop_attempt"]
     engine_wrap_up._give_text(db_uri=uri, command=StopCommand(
         session_id="engine", attempt_id=attempt["id"], harness="codex_engine", how="wrap_up", force=False,
@@ -182,7 +182,7 @@ def test_with_no_turn_running_the_text_starts_one_new_turn(desktop, factory_home
     uri = factory_home.db_uri
     agent(uri, "engine", harness="codex_engine")
     code.turn_running = False
-    assert _stop(desktop, "engine")["commands"] == []
+    assert waiting_pause(uri=uri, session_id="engine").commands == []
     assert code.queued == []
     (session_id, prompt, credentials, submission), = code.turns
     assert (session_id, prompt, credentials) == ("engine", WRAP_UP_TEXT, CREDENTIALS)
@@ -195,7 +195,7 @@ def test_with_no_turn_running_the_text_starts_one_new_turn(desktop, factory_home
 def test_the_queued_text_opens_the_wrap_up_turn_and_its_end_stops_the_row(desktop, factory_home, code, card):
     uri = factory_home.db_uri
     scope = agent(uri, "engine", harness="codex_engine")
-    _stop(desktop, "engine")
+    waiting_pause(uri=uri, session_id="engine")
     instruction, = code.queue
     engine = _Engine(uri, "engine")
     engine.end_turn("native-1")
@@ -229,7 +229,7 @@ def test_the_text_goes_ahead_of_instructions_the_user_queued_before_the_stop(des
     uri = factory_home.db_uri
     agent(uri, "engine", harness="codex_engine")
     code.queue = [QueuedInstruction(id="mine", prompt="Then add its test")]
-    _stop(desktop, "engine")
+    waiting_pause(uri=uri, session_id="engine")
     assert [(item.prompt, item.wrap_up_attempt_id) for item in code.queue] == [
         (WRAP_UP_TEXT, _row(uri, "engine")["stop_attempt"]["id"]), ("Then add its test", None),
     ]
@@ -239,7 +239,7 @@ def test_a_refused_text_is_claimed_again_after_the_retry_wait(desktop, factory_h
     uri = factory_home.db_uri
     agent(uri, "engine", harness="codex_engine")
     code.refusal = "This coding task is being updated. Try again in a moment"
-    assert _stop(desktop, "engine")["commands"] == []
+    assert waiting_pause(uri=uri, session_id="engine").commands == []
     row = _row(uri, "engine")
     assert (row["state"], row["line_code"], row["stop_attempt"]["phase"]) == ("stopping", "stopping_wrap_up", "ready")
     assert _ready(desktop) == {"commands": [], "pending": True, "watches": []}
@@ -257,7 +257,7 @@ def test_stop_now_during_an_engine_wrap_up_withdraws_its_queued_text(desktop, fa
     uri = factory_home.db_uri
     agent(uri, "engine", harness="codex_engine")
     code.queue = [QueuedInstruction(id="mine", prompt="Then add its test")]
-    _stop(desktop, "engine")
+    waiting_pause(uri=uri, session_id="engine")
     instruction = code.queue[0]
     attempt = _row(uri, "engine")["stop_attempt"]["id"]
     assert engine_wrap_up.wrap_up_is_current(db_uri=uri, session_id="engine", attempt_id=attempt) is True
@@ -306,9 +306,10 @@ def test_stop_all_wraps_up_a_working_engine_agent_and_stops_an_idle_one(desktop,
     agent(uri, "rest", state="idle", harness="codex_engine")
     response = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"})
     assert response.status_code == 200, response.text
-    assert response.json()["commands"] == []
-    assert [(session_id, prompt) for session_id, prompt, _ in code.queued] == [("busy", WRAP_UP_TEXT)]
-    assert code.turns == []
+    assert [(c["session_id"], c["step"], c["engine_turn_id"]) for c in response.json()["commands"]] == [
+        ("busy", "interrupt", "native-1"),
+    ]
+    assert code.queued == [] and code.turns == []
     assert _row(uri, "busy")["state"] == "stopping"
     assert _row(uri, "rest")["state"] == "stopped"
     assert _stopped(uri) == [("rest", "wrap_up", False)]

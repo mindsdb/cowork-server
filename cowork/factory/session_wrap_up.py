@@ -1,6 +1,10 @@
-"""Stop's wrap-up: the agent writes its resume card, then stops.
+"""A Pause: the agent writes its resume card, then stops.
 
-Stop holds a Working row in Stopping until its running turn ends. Desktop main then claims a single-use grant,
+The person's own Pause first stops the running turn (``cowork.factory.wrap_up_interrupt``, the attempt's ``interrupt``
+step). This module is the ``note`` step, which every Pause ends in. A Pause that a work item's close or a coordinator's
+Replace asks for starts here and lets the running turn end on its own.
+
+The step holds a Working row in Stopping until its running turn ends. Desktop main then claims a single-use grant,
 types ``WRAP_UP_TEXT`` once, and reports the receipt, as it does for Stop now's key
 (``cowork.factory.stop_commands``). The turn that text opens carries ``opened_by`` "wrap_up". When it ends, the
 row reads Stopped, with "wrote its note" when the agent called ``resume_card_write`` during it.
@@ -23,7 +27,8 @@ The attempt's phases (``session_stops.StopPhase``):
   never types again: the row asks the user to press Enter or use Stop now. The next turn is the wrap-up's, unless
   another Claude Code session's message opened it: the text still sits in the box then, so the wrap-up waits on. Nor
   is a turn that such a message opened while the text was being typed.
-- ``wrap_up_running``: the turn the text opened runs.
+- ``wrap_up_running``: the turn the text opened runs. After ``NOTE_LIMIT`` the row reads "Pause not finished" and
+  keeps Stop. A note that lands later still ends in Paused.
 - ``wrap_up_done``: that turn ended. ``session_rows`` appends the ``stopped`` event that moves the row to Stopped.
 
 Once the text went in with its Enter, the end of the first turn after the one the wrap-up waited for ends the wrap-up,
@@ -40,6 +45,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
+from cowork.factory import wrap_up_interrupt
 from cowork.factory.events import STREAM_SOURCES, Stopped, StoppedData
 from cowork.factory.measurement_contracts import UNATTENDED_OPENERS
 from cowork.factory.models import FactoryEventRow, FactorySessionRow
@@ -63,6 +69,9 @@ WRAP_UP_RETRY_AFTER = timedelta(seconds=10)
 #: (``_overdue``), and a Stop now then stops an agent whose text opened no turn with no key (``_stale``). A restored
 #: Claude Code tab can show a dialog for tens of seconds, so a shorter limit would name a slow restore.
 WRAP_UP_LIMIT = timedelta(seconds=45)
+#: How long the turn that writes the note may run before the row reads "Pause not finished". Notes took 10 to 59
+#: seconds on every harness when this was set.
+NOTE_LIMIT = timedelta(minutes=2)
 #: The phases in which desktop main holds or used the grant to type the text. A Claude Code or Codex tab prompt of
 #: exactly ``WRAP_UP_TEXT`` in one of them opens the wrap-up's turn (``claude_hook_adapter``, ``codex_hook_adapter``).
 TYPING_PHASES = frozenset({"claimed", "authorized", "dispatched", "typed_not_sent"})
@@ -108,6 +117,8 @@ def outside_cause(*, row: SessionProjection) -> WrapUpCause:
 
 def _line(*, row: SessionProjection, attempt: StopAttempt) -> tuple[LineCode, LineArguments, str | None]:
     """The row's line, its arguments and its action while the wrap-up runs."""
+    if attempt.step == "interrupt":
+        return wrap_up_interrupt.line(row=row, attempt=attempt)
     if attempt.phase == "pending_outside":
         if attempt.sent_at is None:
             # The agent waits outside its turn before the text went: it writes its note once that wait ends.
@@ -122,8 +133,9 @@ def _line(*, row: SessionProjection, attempt: StopAttempt) -> tuple[LineCode, Li
         return "stop_wrap_up_typed_not_sent", _args(), "stop_now"
     if attempt.phase in _DRAFT_PHASES and row.line_code == "stop_wrap_up_waits_draft":
         return "stop_wrap_up_waits_draft", _args(), "stop_now"
-    if attempt.overdue is not None and not attempt.turn_open:
-        # The text didn't go within the limit. A turn that opened since is what the text waits for now.
+    if attempt.overdue is not None and (attempt.overdue == "note_running" or not attempt.turn_open):
+        # The text didn't go within the limit, or its turn ran past its own. A turn that opened before the text went is
+        # what the text waits for now.
         return "stop_wrap_up_unfinished", _args(cause=attempt.overdue), "stop_now"
     return "stopping_wrap_up", _args(), "stop_now"
 
@@ -205,7 +217,21 @@ def text_typed(*, db: Session, session_id: str) -> bool:
     if stored is None:
         return False
     attempt = SessionProjection.model_validate(stored.projection).stop_attempt
-    return attempt is not None and attempt.how == "wrap_up" and attempt.phase in TYPING_PHASES
+    return attempt is not None and attempt.how == "wrap_up" and attempt.step == "note" and attempt.phase in TYPING_PHASES
+
+
+def past_limit(*, row: SessionProjection, at: datetime) -> bool:
+    """Whether the row's Pause went past its limit at ``at`` with no receipt to say so: the turn it stops still runs, or
+    the turn that writes its note does. The stop-ready poll records that as ``overdue`` (``stop_commands``)."""
+    attempt = row.stop_attempt
+    if attempt is None or attempt.how != "wrap_up" or attempt.overdue is not None:
+        return False
+    if attempt.step == "interrupt":
+        since = wrap_up_interrupt.overdue_since(row=row, attempt=attempt)
+        return since is not None and at >= since + wrap_up_interrupt.INTERRUPT_LIMIT
+    # An ask in the note's turn moves the row to Needs you, so the time it waited doesn't count.
+    return (row.state == "stopping" and attempt.phase == "wrap_up_running"
+            and at >= max(attempt.phase_at or attempt.requested_at, row.state_since) + NOTE_LIMIT)
 
 
 def claimable(*, attempt: StopAttempt, at: datetime) -> bool:
@@ -219,7 +245,11 @@ def request(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtte
     wait for, so the claim stops it with nothing typed (``stop_commands.claim_stop``)."""
     # An idle tab at its sign-off still owes a note. Only an already idle row can keep its previous one.
     already_idle = row.state == "idle" and not any(ask.kind == "sign_off" for ask in row.released_asks.values())
-    row = row.for_stop(how="wrap_up", at=event.at)
+    interrupts = event.data.get("interrupt_turn") is True
+    row = row.for_stop(how="wrap_up", at=event.at, stops_turn=interrupts)
+    if interrupts and wrap_up_interrupt.in_a_turn(row=row):
+        return wrap_up_interrupt.request(row=row, event=event, attempt=attempt)
+    attempt = attempt.model_copy(update={"interrupt_turn": interrupts})
     if row.state == "idle":
         phase: StopPhase = "ready"
     elif row.state == "waiting_outside":
@@ -266,6 +296,8 @@ def feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtt
 
     if event.source not in {"window", "sidecar"}:
         return row
+    if attempt.step == "interrupt":
+        return row if event.kind == "stopped" else wrap_up_interrupt.feedback(row=row, event=event, attempt=attempt)
     if event.kind == "stopped":
         idle_stop = attempt.phase == "ready" and row.state == "idle"
         if attempt.phase != "wrap_up_done" and not idle_stop:
@@ -278,6 +310,8 @@ def feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtt
             "action_code": "resume", "last_signal_at": max(row.last_signal_at, event.at), "background_tasks": 0,
         })
     outcome = event.data.get("outcome")
+    if outcome == "overdue" and attempt.phase == "wrap_up_running" and attempt.overdue is None:
+        return show(row=row, attempt=attempt.model_copy(update={"overdue": "note_running"}), at=event.at)
     if outcome in _GRANT_STEPS and _PREVIOUS_PHASE.get(outcome) == attempt.phase:
         changes = {"sent_at": event.at} if outcome == "dispatched" else {}
         return show(row=row, attempt=_phase(attempt=attempt, phase=outcome, at=event.at, **changes), at=event.at)
@@ -295,6 +329,8 @@ def feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtt
         # the text ready at its end, and the next command names that turn.
         index = row.stop_turn_index
         if attempt.turn_open and index != attempt.turn_index:
+            if attempt.interrupt_turn and attempt.message_turn == index:
+                return wrap_up_interrupt.start_again(row=row, attempt=attempt, at=event.at)
             waiting = _phase(attempt=attempt, phase="awaiting_turn_end", at=event.at, turn_index=index)
         else:
             retried = _phase(attempt=attempt, phase="ready", at=event.at, turn_index=index, retry=True)
@@ -302,6 +338,16 @@ def feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtt
         line = "stop_wrap_up_waits_draft" if event.data.get("reason") == "draft" else "stopping_wrap_up"
         return show(row=row.model_copy(update={"line_code": line}), attempt=waiting, at=event.at)
     return row
+
+
+def begin_note(*, row: SessionProjection, attempt: StopAttempt, phase: StopPhase, turn_open: bool,
+               at: datetime) -> SessionProjection:
+    """The row with ``attempt`` in the ``note`` step, after its ``interrupt`` step: its text waits for the turn that
+    runs, or goes now."""
+    asks = attempt.model_copy(update={"step": "note", "deferred": True, "allowed_tool": False, "tool_name": None,
+                                      "tool_use_id": None, "awaits_continuation": False, "released_at": None})
+    readied = _phase(attempt=asks, phase=phase, at=at, turn_index=row.stop_turn_index, turn_open=turn_open)
+    return show(row=row, attempt=readied, at=at)
 
 
 def follow(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow,
@@ -313,6 +359,10 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
                   and event.data.get("turn_index") == attempt.turn_index)
     if event.at < attempt.requested_at and not waited_end:
         return reduced
+    if attempt.step == "interrupt":
+        ended = wrap_up_interrupt.ended_turn(current=current, reduced=reduced, event=event, attempt=attempt)
+        if ended is not None:
+            return ended
     if reduced.state in {"done", "interrupted", "failed", "stopped"}:
         return reduced.model_copy(update={"stop_attempt": None, "stop_pending": None})
     if event.kind == "conversation.started" and reduced.conversation_count != current.conversation_count:
@@ -321,8 +371,14 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
         line = state if state in {"working", "idle"} else reduced.line_code
         return reduced.model_copy(update={"state": state, "line_code": line, "action_code": None,
                                           "stop_attempt": None, "stop_pending": None})
+    if attempt.step == "interrupt":
+        return wrap_up_interrupt.follow(current=current, reduced=reduced, event=event, attempt=attempt)
     at = event.at
     typed = attempt.sent_at is not None
+    if (event.kind == "limit.resumed" and event.source == "hook" and attempt.interrupt_turn and attempt.turn_open
+            and attempt.phase == "awaiting_turn_end"):
+        # The turn that runs is Claude Code's own continuation after a limit, which its hook reported as the user's.
+        return wrap_up_interrupt.start_again(row=reduced, attempt=attempt, at=at)
     if event.kind == "resume_card.written" and event.source == "mcp":
         if typed or attempt.phase in {"authorized", "dispatched", "wrap_up_running"}:
             return show(row=reduced, attempt=attempt.model_copy(update={"wrote_note": True}), at=at)
@@ -349,6 +405,10 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
             # The user sent the typed text, with or without words of their own.
             running = _phase(attempt=attempt, phase="wrap_up_running", at=at, turn_index=index, turn_open=True)
             return show(row=reduced, attempt=running, at=at)
+        # Desktop main types only once it holds the grant, so a note that is only claimed typed nothing yet.
+        if (attempt.interrupt_turn and attempt.phase in {"ready", "claimed", "awaiting_turn_end"}
+                and wrap_up_interrupt.takes_the_key(row=reduced, event=event)):
+            return wrap_up_interrupt.start_again(row=reduced, attempt=attempt, at=at)
         if attempt.phase in {"ready", "pending_outside", "awaiting_turn_end"}:
             # The user's own prompt, or a background task's notice, opened a turn before the text went. The text
             # waits for this turn's end, and the command then names this turn.

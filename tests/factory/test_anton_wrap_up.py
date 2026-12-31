@@ -52,6 +52,7 @@ from tests.factory.test_anton_events import (  # noqa: F401  (fixtures)
     MODEL, USER, AntonTurnDriver, adapter, after_launch, launch_anton, store,
 )
 from tests.factory.test_stop_commands import HEADERS
+from tests.factory.waiting_pause import waiting_pause
 
 
 @dataclass
@@ -178,6 +179,11 @@ async def stops(store, **kwargs) -> StopBatch:
     return await anyio.to_thread.run_sync(partial(request_stops, db_uri=store.db_uri, owner=USER, **kwargs))
 
 
+async def waits(store, agent) -> StopBatch:
+    """A Pause that lets the agent's reply end."""
+    return await anyio.to_thread.run_sync(partial(waiting_pause, uri=store.db_uri, session_id=agent, owner=USER))
+
+
 async def ready(store) -> StopBatch:
     """Desktop main's stop-ready poll."""
     return await stops(store, ready_only=True)
@@ -235,7 +241,7 @@ def stopped(store, agent) -> list[tuple[str, bool]]:
 def claimed(store, agent) -> StopCommand:
     """The command a claim of the agent's wrap-up gives."""
     attempt = row(store, agent).stop_attempt
-    return StopCommand(session_id=agent, attempt_id=attempt.id, harness="anton", how="wrap_up", force=False,
+    return StopCommand(session_id=agent, attempt_id=attempt.id, harness="anton", how="wrap_up", step="note", force=False,
                        turn_index=attempt.turn_index, harness_session_id=agent, engine_turn_id=None)
 
 
@@ -294,8 +300,7 @@ async def test_stop_waits_for_the_reply_then_sends_the_text_once_as_the_wrap_up_
 ):
     project = factory_work_item_project
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=project)
-    batch = await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
-    assert (batch.commands, batch.pending) == ([], True)
+    assert (await waits(store, agent)).commands == []
     stopping = row(store, agent)
     assert (stopping.state, stopping.line_code, stopping.stop_attempt.how) == ("stopping", "stopping_wrap_up", "wrap_up")
     assert (await ready(store)).commands == []
@@ -334,7 +339,7 @@ async def test_the_wrap_up_turn_writes_its_card_with_the_bridged_tool_and_the_ag
     store, adapter, chat, factory_work_item_project,
 ):
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     await ready(store)
     wrap_up, = chat.wrap_ups()
@@ -360,7 +365,7 @@ async def test_a_message_the_person_sends_as_the_text_goes_opens_their_turn_and_
     """The person's next message holds the chat when the poll claims the wrap-up. The sidecar refuses its start
     before the handler reads anything, and their turn reads as theirs, not the wrap-up's."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     chat.hold_next = True
     theirs = await chat.start(conversation_id=agent)
@@ -391,7 +396,7 @@ async def test_a_start_refused_while_another_turn_holds_the_chat_is_claimed_agai
 ):
     """A send in the agent's chat that picked another harness holds the chat, and the adapter records none of it."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     other = await chat.start(conversation_id=agent, harness="claude")
     assert (await ready(store)).commands == []
@@ -417,7 +422,7 @@ async def test_the_text_waits_for_the_agent_runtime_to_start_as_every_turn_does(
     store, adapter, chat, factory_work_item_project, monkeypatch,
 ):
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     started = asyncio.Event()
     warmup = asyncio.ensure_future(started.wait())
@@ -435,7 +440,7 @@ async def test_the_text_waits_for_the_agent_runtime_to_start_as_every_turn_does(
 
 async def test_a_runtime_that_could_not_start_sends_nothing(store, adapter, chat, factory_work_item_project, caplog):
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
 
     async def refused():
@@ -456,7 +461,7 @@ async def test_a_wrap_up_the_registry_already_runs_is_never_started_again(
 ):
     """A start that answered, and whose receipt was then lost, gives the text again on the next claim."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     chat.hold_next = True
     await ready(store)
@@ -476,7 +481,7 @@ async def test_a_claim_whose_grant_was_used_sends_nothing_when_it_comes_again(
     """The grant is single use: a command given again after its start was refused starts nothing until the next
     claim."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     other = await chat.start(conversation_id=agent, harness="claude")
     await ready(store)
@@ -494,7 +499,7 @@ async def test_a_stop_now_between_the_grant_and_the_start_stops_the_agent_at_onc
     """No turn runs, so Stop now stops the agent with no key. A key would name the reply that already ended, whose
     cancel stops nothing."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     real = anton_wrap_up.observe_sidecar_delivery
     keys = []
@@ -520,7 +525,7 @@ async def test_a_stop_now_while_a_refused_start_is_in_flight_stops_the_agent_at_
 ):
     """The start fails after the Stop now replaced the wrap-up, so its receipt names an attempt that is gone."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     keys = []
 
@@ -540,7 +545,7 @@ async def test_a_sidecar_that_does_not_serve_the_desktop_s_store_sends_nothing(
 ):
     """Only the desktop's window sends as the local principal the turn would run as."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     monkeypatch.setattr(anton_wrap_up, "serves_desktop_store", lambda *, db_uri: False)
     assert (await ready(store)).commands == []
@@ -565,7 +570,7 @@ async def test_stop_now_leaves_a_turn_of_the_persons_its_key_does_not_name(
 async def test_stop_all_wraps_up_an_anton_agent(store, adapter, chat, factory_work_item_project):
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
     batch = await stops(store, how="wrap_up")
-    assert batch.commands == []
+    assert [(command.session_id, command.step) for command in batch.commands] == [(agent, "interrupt")]
     assert (row(store, agent).state, row(store, agent).stop_attempt.how) == ("stopping", "wrap_up")
     await ended(adapter, reply)
     await ready(store)
@@ -580,7 +585,7 @@ async def test_stop_now_while_the_reply_runs_replaces_the_wrap_up_and_nothing_is
     store, adapter, chat, factory_work_item_project,
 ):
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     command, = (await stops(store, request=StopRequest(session_id=agent))).commands
     # Desktop main cancels the reply its key names.
     assert (command.how, command.engine_turn_id) == ("now", reply.handle.run_id)
@@ -595,7 +600,7 @@ async def test_stop_now_after_the_reply_ended_stops_the_agent_at_once_and_nothin
     store, adapter, chat, factory_work_item_project,
 ):
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     assert row(store, agent).stop_attempt.phase == "ready"
     assert (await stops(store, request=StopRequest(session_id=agent))).commands == []
@@ -610,7 +615,7 @@ async def test_stop_now_while_the_turn_starts_stops_the_agent_and_the_turn_it_ca
     """The Stop now lands after the sidecar read the wrap-up as current and before the turn started. No turn ran, so
     it stopped the agent with no key. The turn then opens as the person's, and the sidecar cancels it."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     keys, states = [], []
 
@@ -640,7 +645,7 @@ async def test_a_wrap_up_turn_that_opens_after_a_stop_now_reopens_the_row_as_the
     with no key. The turn's start then reads as the person's and reopens the row, and the sidecar cancels the turn,
     whose end stops the row again."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     chat.hold_next = True
     real = anton_wrap_up.observe_sidecar_delivery
@@ -676,7 +681,7 @@ async def test_stop_now_cancels_a_wrap_up_turn_its_key_does_not_name_and_that_tu
     """The turn started and its start isn't recorded yet, so the row's last run is still the reply's. Desktop main's
     cancel of the reply stops nothing, and the end of the turn the sidecar cancelled stops the row."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     chat.hold_next = True
     await ready(store)
@@ -701,7 +706,7 @@ async def test_stop_now_leaves_desktop_main_the_wrap_up_turn_its_key_names(
     store, adapter, chat, factory_work_item_project,
 ):
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     await ready(store)
     started, = chat.wrap_ups()
@@ -718,7 +723,7 @@ async def test_a_turn_that_names_a_wrap_up_a_stop_now_replaced_is_the_persons(
     agent = launch_anton(store=store, project=factory_work_item_project)
     reply = AntonTurnDriver(adapter=adapter, conversation_id=agent)
     reply.feed(frames=(await reply.frames())[:1])
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     replaced = row(store, agent).stop_attempt.id
     await stops(store, request=StopRequest(session_id=agent))
     assert row(store, agent).stop_attempt.how == "now"
@@ -742,7 +747,7 @@ async def test_a_wrap_up_turn_that_fails_leaves_the_agent_failed_and_writes_no_s
     agent = launch_anton(store=store, project=factory_work_item_project)
     reply = AntonTurnDriver(adapter=adapter, conversation_id=agent)
     reply.feed(frames=(await reply.frames())[:1])
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     reply.end()
     attempt = row(store, agent).stop_attempt
     assert attempt.phase == "ready"
@@ -764,7 +769,7 @@ async def test_a_restart_before_the_wrap_up_turn_starts_keeps_the_stop_and_the_n
     """The previous process ended after the reply did and before it started the wrap-up turn, so no turn ran. A grant
     it held goes back to ready."""
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     if phase != "ready":
         def process_ends(*, db_uri, owner, command, agent_warmup):
@@ -800,7 +805,8 @@ async def test_desktop_main_s_stop_ready_poll_starts_the_wrap_up_turn_through_th
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
     stop = await routes.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": agent, "how": "wrap_up"})
     assert stop.status_code == 200, stop.text
-    assert stop.json()["commands"] == []
+    key, = stop.json()["commands"]
+    assert (key["step"], key["engine_turn_id"]) == ("interrupt", reply.handle.run_id)
     await ended(adapter, reply)
     poll = await routes.post(STOP_READY_PATH, headers=HEADERS)
     assert poll.status_code == 200, poll.text
@@ -808,7 +814,8 @@ async def test_desktop_main_s_stop_ready_poll_starts_the_wrap_up_turn_through_th
     wrap_up, = chat.wrap_ups()
     await opened(adapter, wrap_up)
     assert openers(store, agent) == [(1, "start_line"), (2, "wrap_up")]
-    assert receipts(store, agent) in STARTED_RECEIPTS
+    # The first claim is the key's, which the reply's own end outran.
+    assert receipts(store, agent)[1:] in STARTED_RECEIPTS
     await ended(adapter, wrap_up)
     assert row(store, agent).line_code == "stopped_no_note"
 
@@ -817,7 +824,7 @@ async def test_desktop_main_s_stop_now_cancels_a_wrap_up_turn_its_key_does_not_n
     store, adapter, chat, routes, factory_work_item_project,
 ):
     agent, reply = await working(store=store, adapter=adapter, chat=chat, project=factory_work_item_project)
-    await stops(store, request=StopRequest(session_id=agent, how="wrap_up"))
+    await waits(store, agent)
     await ended(adapter, reply)
     chat.hold_next = True
     await ready(store)

@@ -1955,7 +1955,8 @@ def test_the_wrap_up_causes_and_receipt_reasons_the_desktop_mirrors():
     from cowork.factory.session_state import LineArguments
     from cowork.factory.session_stops import StopAttempt
 
-    causes = ("background_tasks", "recurring_crons", "waiting_set", "dialog", "no_row", "not_typed")
+    causes = ("background_tasks", "recurring_crons", "waiting_set", "dialog", "no_row", "not_typed",
+              "turn_running", "turn_dialog", "turn_no_row", "note_running")
     assert get_args(contract.WrapUpCause) == causes
     assert LineArguments.model_fields["cause"].annotation == contract.WrapUpCause | None
     assert StopAttempt.model_fields["overdue"].annotation == contract.WrapUpCause | None

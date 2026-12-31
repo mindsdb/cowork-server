@@ -160,17 +160,17 @@ def _cancel_turn_the_key_misses(*, command: StopCommand) -> None:
 
 
 def _anton_wrap_up(*, command: StopCommand) -> bool:
-    return command.harness == _ANTON and command.how == "wrap_up"
+    return command.harness == _ANTON and command.how == "wrap_up" and command.step == "note"
 
 
 def deliver_anton_wrap_ups(*, db_uri: str, owner: str, batch: StopBatch,
                            agent_warmup: asyncio.Task | None = None) -> StopBatch:
     """Start the wrap-up turn of each Anton agent whose wrap-up the batch claimed, and return the batch desktop main
-    gets, which holds no Anton wrap-up. ``stop_commands.request_stops`` calls this after its transaction commits.
+    gets, which holds no Anton wrap-up's text. ``stop_commands.request_stops`` calls this after its transaction commits.
     ``agent_warmup`` is the server's agent runtime start, None where the server started it before serving."""
     for command in batch.commands:
         if _anton_wrap_up(command=command):
             _deliver(db_uri=db_uri, owner=owner, command=command, agent_warmup=agent_warmup)
-        elif command.harness == _ANTON:
+        elif command.harness == _ANTON and command.how == "now":
             _cancel_turn_the_key_misses(command=command)
     return batch.model_copy(update={"commands": [c for c in batch.commands if not _anton_wrap_up(command=c)]})
