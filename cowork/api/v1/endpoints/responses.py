@@ -167,6 +167,38 @@ async def _shared_turn(
     return SharedTurn(index=turn, buffer=buf, in_flight=(not buf.is_closed) or starting)
 
 
+async def _current_turn(
+    conversation_id: str | None, scope: TenantScope
+) -> tuple[RunHandle | None, SharedTurn | None]:
+    """The conversation's current turn, as this replica's handle or as the
+    shared Redis turn: exactly one of the two is set, or neither for a
+    conversation with no turn the caller may see.
+
+    A local handle is this replica's latest turn for the conversation, which
+    may not be the conversation's latest: registry handles stay after their
+    turn ends, and on the Redis backend a later turn may run on another
+    replica (ENG-6107). A running handle is the current turn (the claim
+    admits one running turn per conversation). A finished one is trusted
+    only when the shared turn index names that same turn (its correlation
+    id, as `cancel_response` matches them), or names none;
+    otherwise the shared turn is the current one, as when there is no local
+    handle at all. On the file backend there is one process, and the local
+    handle is the turn. The Redis read is bounded by ``REDIS_CALL_SECONDS``,
+    as the registry's are; a read that fails or runs out raises, as it does
+    with no local handle."""
+    handle = _authorized_handle(registry.get(conversation_id), scope) if conversation_id else None
+    if handle is not None and (handle.is_running or get_backend() != "redis"):
+        return handle, None
+    async with asyncio.timeout(REDIS_CALL_SECONDS):
+        found = await _shared_turn(conversation_id, scope)
+    if handle is None or found is None:
+        return handle, found
+    # As cancel_response tells them apart: a turn is its correlation id.
+    if found.index.correlation_id == handle.lifecycle.identity.correlation_id:
+        return handle, None
+    return None, found
+
+
 def _just_started(turn: TurnIndexEntry) -> bool:
     """Whether the turn was recorded too recently for an empty stream to mean
     anything. Enqueue to first record covers pod startup, so this is generous."""
@@ -353,10 +385,8 @@ async def in_flight(scope: TenantScopeDep, conversation_id: str | None = None):
     resume without re-rendering.
     """
     _require_streaming_scope(scope)
-    handle = registry.get(conversation_id) if conversation_id else None
-    handle = _authorized_handle(handle, scope)
+    handle, found = await _current_turn(conversation_id, scope)
     if handle is None:
-        found = await _shared_turn(conversation_id, scope)
         if found is None:
             return {"in_flight": False, "has_buffer": False, "latest_seq": 0, "turn_id": None}
         # Liveness comes from the buffer's terminal record, not from a process:
@@ -809,19 +839,14 @@ async def tail_response(
     registered — the client should fall back to GET /conversations/{id}/items
     for the persisted history."""
     _require_streaming_scope(scope)
-    handle = _authorized_handle(registry.get(conversation_id), scope)
+    handle, found = await _current_turn(conversation_id, scope)
     if handle is None:
-        # No local handle only means another replica started this turn; its
-        # buffer is readable from here.
-        found = await _shared_turn(conversation_id, scope)
+        # No current local handle only means another replica started this
+        # turn; its buffer is readable from here.
         if found is None:
             return JSONResponse(status_code=404, content={"status": "not_found"})
-        try:
-            watching: tuple[str, int] | None = (conversation_id, int(found.index["turn_id"]))
-        except (KeyError, TypeError, ValueError):
-            watching = None
         return StreamingResponse(
-            sse_from_buffer(found.buffer, from_seq, watching=watching),
+            sse_from_buffer(found.buffer, from_seq, watching=(conversation_id, found.index.turn_id)),
             media_type="text/event-stream",
             headers=_SSE_HEADERS,
         )

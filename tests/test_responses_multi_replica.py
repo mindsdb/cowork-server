@@ -974,3 +974,201 @@ async def test_a_turn_index_entry_no_reader_can_parse_refuses_the_start_as_unava
         )
 
     assert opened == []
+
+
+# ── ENG-6107: a finished local handle never hides the conversation's current turn ──
+
+
+def _speaks(text: str):
+    async def produce(buffer):
+        await buffer.append("sse", _sse(text))
+        await buffer.append("sse", COMPLETED)
+        await buffer.close("completed")
+
+    return produce
+
+
+async def _earlier_turn_here(conversation_id: str, turn_id: int, text: str = "earlier-turn"):
+    """This replica (the process registry the endpoints read) ran an earlier
+    turn of the conversation, which has finished; its handle stays."""
+    handle = await registry.start(
+        conversation_id=conversation_id, turn_id=turn_id, open_buffer=_opens(conversation_id, turn_id),
+        produce=_speaks(text),
+    )
+    await asyncio.wait_for(handle.task, timeout=HANG_SECONDS)
+    assert not handle.is_running
+    return handle
+
+
+@pytest.mark.asyncio
+async def test_in_flight_reports_the_turn_another_replica_runs_over_a_finished_local_one(client, fake_redis):
+    """The app came back from the background and asked this replica, which
+    ran the conversation's previous turn: it said the live turn wasn't running."""
+    await _earlier_turn_here("bg", 3)
+    elsewhere = RunRegistry()
+    started, release = asyncio.Event(), asyncio.Event()
+    live = await elsewhere.start(
+        conversation_id="bg", turn_id=5, open_buffer=_opens("bg", 5), produce=_waiting(started, release),
+    )
+    await asyncio.wait_for(started.wait(), timeout=HANG_SECONDS)
+    try:
+        body = client.get("/api/v1/responses/in-flight?conversation_id=bg").json()
+    finally:
+        release.set()
+        await asyncio.wait_for(live.task, timeout=HANG_SECONDS)
+
+    assert (body["in_flight"], body["turn_id"], body["has_buffer"]) == (True, 5, True)
+    assert body["latest_seq"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_tail_replays_the_current_turn_not_the_earlier_one_this_replica_ran(client, fake_redis):
+    await _earlier_turn_here("tl", 3, text="earlier-turn")
+    elsewhere = RunRegistry()
+    live = await elsewhere.start(
+        conversation_id="tl", turn_id=5, open_buffer=_opens("tl", 5), produce=_speaks("current-turn"),
+    )
+    await asyncio.wait_for(live.task, timeout=HANG_SECONDS)
+
+    with client.stream("GET", "/api/v1/responses/tail?conversation_id=tl") as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+
+    assert "current-turn" in body and "earlier-turn" not in body
+
+
+@pytest.mark.asyncio
+async def test_a_finished_local_turn_that_is_still_the_current_one_reads_as_finished(client, fake_redis):
+    """One replica, or the replica that ran the current turn: unchanged."""
+    await _earlier_turn_here("one", 3, text="only-turn")
+
+    body = client.get("/api/v1/responses/in-flight?conversation_id=one").json()
+    with client.stream("GET", "/api/v1/responses/tail?conversation_id=one") as resp:
+        tail = "".join(resp.iter_text())
+
+    assert (body["in_flight"], body["turn_id"]) == (False, 3)
+    assert "only-turn" in tail
+
+
+@pytest.mark.asyncio
+async def test_a_running_local_turn_is_reported_from_its_handle(client, fake_redis):
+    started, release = asyncio.Event(), asyncio.Event()
+    handle = await registry.start(
+        conversation_id="run", turn_id=2, open_buffer=_opens("run", 2), produce=_waiting(started, release),
+    )
+    await asyncio.wait_for(started.wait(), timeout=HANG_SECONDS)
+    try:
+        body = client.get("/api/v1/responses/in-flight?conversation_id=run").json()
+    finally:
+        release.set()
+        await asyncio.wait_for(handle.task, timeout=HANG_SECONDS)
+
+    assert (body["in_flight"], body["turn_id"]) == (True, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_local_turn_with_no_shared_entry_is_still_answered(client, fake_redis):
+    """The index entry is gone (a truncation elsewhere forgot it): the local
+    handle is all there is, as before."""
+    await _earlier_turn_here("gone", 3)
+    await turn_index.forget_turn("gone")
+
+    body = client.get("/api/v1/responses/in-flight?conversation_id=gone").json()
+
+    assert (body["in_flight"], body["turn_id"]) == (False, 3)
+
+
+@pytest.mark.asyncio
+async def test_on_the_file_backend_the_local_handle_is_the_turn(client, monkeypatch):
+    """One process: no shared turn is read at all."""
+    monkeypatch.setenv("COWORK_STREAM_BACKEND", "file")
+    registry.reset()
+
+    async def unexpected(*_args, **_kwargs):
+        raise AssertionError("the file backend reads no shared turn")
+
+    monkeypatch.setattr(responses_ep, "_shared_turn", unexpected)
+    try:
+        handle = await registry.start(
+            conversation_id="file", turn_id=1, open_buffer=_opens("file", 1), produce=_answered,
+        )
+        await asyncio.wait_for(handle.task, timeout=HANG_SECONDS)
+
+        body = client.get("/api/v1/responses/in-flight?conversation_id=file").json()
+    finally:
+        registry.reset()
+
+    assert (body["in_flight"], body["turn_id"]) == (False, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_recorded_under_the_same_number_by_another_run_is_the_current_one(fake_redis):
+    """A finished local turn 3 and a shared entry for turn 3 that another turn
+    wrote (a channel turn carries no run id): told apart by correlation id,
+    as cancel does, so the stale handle never wins."""
+    handle = await _earlier_turn_here("same", 3)
+    await turn_index.record_turn(
+        "same", turn_id=3, correlation_id="corr-another-turn", org_id=None, user_id=None, run_id=None,
+    )
+
+    local, shared = await responses_ep._current_turn("same", TenantScope())
+
+    assert local is None and shared.index.correlation_id == "corr-another-turn"
+    # Its own entry still makes the handle the current turn.
+    await turn_index.record_turn(
+        "same", turn_id=3, correlation_id=handle.lifecycle.identity.correlation_id,
+        org_id=None, user_id=None, run_id=handle.run_id,
+    )
+    assert await responses_ep._current_turn("same", TenantScope()) == (handle, None)
+
+
+@pytest.mark.asyncio
+async def test_tail_watches_a_turn_another_replica_runs(client, fake_redis, monkeypatch):
+    """The reader counts as watching that turn, as a reader on its own replica does."""
+    seen = []
+    real = responses_ep.sse_from_buffer
+
+    def recording(buffer, from_seq, *, watching=None):
+        seen.append(watching)
+        return real(buffer, from_seq, watching=watching)
+
+    monkeypatch.setattr(responses_ep, "sse_from_buffer", recording)
+    buf = await _running_turn("watch", 7, "corr-watch")
+    await buf.close("completed")
+
+    with client.stream("GET", "/api/v1/responses/tail?conversation_id=watch") as resp:
+        "".join(resp.iter_text())
+
+    assert seen == [("watch", 7)]
+
+
+@pytest.mark.asyncio
+async def test_another_users_turn_reads_as_absent_in_in_flight_and_tail(fake_redis):
+    conversation_id = str(uuid4())
+    await turn_index.record_turn(
+        conversation_id, turn_id=1, correlation_id="corr-alice", run_id="run-alice", org_id="org", user_id="alice",
+    )
+    await RedisStreamBuffer(conversation_id=conversation_id, turn_id=1).append("sse", _sse("alice's"))
+    bob = TenantScope(org_mode=True, org_id="org", user_id="bob")
+    alice = TenantScope(org_mode=True, org_id="org", user_id="alice")
+
+    assert await responses_ep.in_flight(scope=bob, conversation_id=conversation_id) == {
+        "in_flight": False, "has_buffer": False, "latest_seq": 0, "turn_id": None,
+    }
+    refused = await responses_ep.tail_response(scope=bob, conversation_id=conversation_id, from_seq=0)
+    assert refused.status_code == 404
+    # Its owner sees it.
+    assert (await responses_ep.in_flight(scope=alice, conversation_id=conversation_id))["in_flight"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_shared_turn_read_redis_cannot_answer_in_time_raises(fake_redis, monkeypatch):
+    """Bounded like the registry's reads; it raises as it does with no local handle."""
+    async def hangs(*_args, **_kwargs):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(responses_ep, "_shared_turn", hangs)
+    monkeypatch.setattr(responses_ep, "REDIS_CALL_SECONDS", 0.05)
+
+    with pytest.raises(TimeoutError):
+        await responses_ep._current_turn("slow", TenantScope())
