@@ -18,8 +18,10 @@ from tests.factory.test_codex_tab_handoffs import (  # noqa: F401
     HostedWriter, api, body, claude_plan, codex_exits, parser_checkout,
 )
 from tests.factory.test_handoff_answers import _branch_start, _gate, _only_card, _start_item
-from tests.factory.test_hosted_tab_relaunch import Agent, _client, relaunch, seq_headers, spawn_body, started
-from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, check, recorded_go, store  # noqa: F401
+from tests.factory.test_hosted_tab_relaunch import (
+    Agent, _client, exited, relaunch, seq_headers, spawn_body, spawned, started,
+)
+from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, check, launches_of, recorded_go, store  # noqa: F401
 from tests.factory.test_start_box import PICK
 
 
@@ -186,3 +188,30 @@ async def test_a_start_work_agent_whose_approval_left_auto_mode_comes_back_in_de
         claude_plan(tab, conversation=agent.conversation, approved="user")
         assert await relaunched(client, tab) == ("default", True, False)
         assert await relaunched(client, tab) == ("default", True, False)
+
+
+async def test_an_agent_in_auto_moved_to_the_own_sign_in_keeps_its_mode_on_record(store, monkeypatch):  # noqa: F811
+    """The person moves the agent from MindsHub to their own Claude sign-in. It goes on in auto mode, so its new
+    launch records Auto, as the go did."""
+    monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, OWNER)
+    patch_work_item(db_uri=store.db_uri, owner_user_id=OWNER, work_item_id=store.work_item_id,
+                    patch=WorkItemPatch(mode="auto"))
+    recorded_go(store, pick=FactoryStartPick(
+        model=PICK["model"], effort=PICK["effort"], ultracode=False, launch_mode="mindshub",
+    ).go_pick(flow_agent="start_work", mode="auto"))
+    async with _client() as client:
+        session_id = str(uuid4())
+        go = await check(client, session_id=session_id)
+        assert go.status_code == 200, go.text
+        agent = Agent(session_id=session_id, launch_seq=go.json()["launch_seq"], conversation=str(uuid4()))
+        await spawned(client=client, agent=agent, permission_pick=go.json()["permission_mode"])
+        started(store=store, agent=agent, work_item_id=store.work_item_id)
+        await exited(client=client, agent=agent, quitting=True)
+        moved = await relaunch(client=client, session_id=session_id, intent="restore", seq=agent.launch_seq,
+                               headers={**seq_headers(seq=agent.launch_seq), **WINDOW}, launch_mode="own_login")
+        assert moved.status_code == 200, moved.text
+    assert (moved.json()["launch_mode"], moved.json()["permission_pick"]) == ("own_login", "auto")
+    recorded = launches_of(store)[-1].data
+    assert (recorded["launch_mode"], recorded["mode"], recorded["launch"]["launched"]["mode"]) == (
+        "own_login", "auto", "auto",
+    )

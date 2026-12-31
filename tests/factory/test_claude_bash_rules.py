@@ -66,7 +66,8 @@ def _request(command: str, suggestions: list[dict] | None) -> PermissionRequest:
     f"{index}-{'held-' if row.get('held_out') else ''}{row['command'][:40]}" for index, row in enumerate(RECORDED["prompts"])
 ])
 def test_the_card_offers_the_row_claude_codes_own_prompt_showed(row):
-    offered = [item.choice for item in offered_choices(_request(row["command"], row["suggestions"]), home="/Users/me")]
+    request = _request(row["command"], row["suggestions"])
+    offered = [item.choice for item in offered_choices(request, auto_mode_asks=(), home="/Users/me")]
     lasting = [(choice.decision, choice.keeps) for choice in offered if choice.decision != "allow_auto"]
     asked = row["command"] in ASKED_IN_A_LAUNCH
     assert lasting == ([] if row["option"] is None or asked else [_terminal_row(row["option"])])
@@ -106,7 +107,8 @@ def test_the_caps():
     # A line over LINE_CAP characters offers no lasting choice and no auto mode.
     long = "python3 -c '" + "x" * LINE_CAP + "'"
     assert offered_choices(_request(long, [{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": long}],
-                                            "behavior": "allow", "destination": "localSettings"}])) == []
+                                            "behavior": "allow", "destination": "localSettings"}]),
+                           auto_mode_asks=()) == []
     # A compound command lists only rules up to RULE_CAP, and only a list up to LIST_CAP; past them, a prefix of its
     # first command.
     short, wide = "git tag *", "python3 -c '" + "x" * RULE_CAP + "'"

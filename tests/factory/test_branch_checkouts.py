@@ -6,18 +6,23 @@ from __future__ import annotations
 import hashlib
 import subprocess
 import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
+import psutil
 import pytest
 from sqlmodel import select
 
 from cowork.coding.project_models import RepositoryResource
 from cowork.coding.workspace import GitRunner, WorkspaceError
-from cowork.factory import work_item_branch
+from cowork.factory import checkout_threads, work_item_branch
 from cowork.factory.models import FactoryWorkItemRepositoryRow
-from cowork.factory.work_item_branch import GIT_TIMED_OUT, REMOTE_TIMED_OUT
+from cowork.factory.work_item_branch import GIT_TIMED_OUT, REMOTE_TIMED_OUT, _shown
+from cowork.factory.work_item_contracts import RepositorySelection, WorkItemPatch
+from cowork.factory.work_items import patch_work_item
 from cowork.factory.worktrees import GIT_FAILURE_MAX_CHARS
 from cowork.factory.write_path import write_transaction
 from tests.factory.test_pr_fix_branch import HEAD, pr_item, push_pr_commit
@@ -221,6 +226,170 @@ def test_a_check_and_a_fetch_ask_a_few_checkouts_at_a_time(api, monkeypatch, com
     assert max(most) == 2
 
 
+def test_two_starts_at_once_share_one_limit_of_calls_to_remotes(api, monkeypatch):  # noqa: F811
+    """One host can serve the remotes of both, so the second Start adds no calls past the limit."""
+    monkeypatch.setattr(work_item_branch, "_remote_calls", threading.BoundedSemaphore(2))
+    items = []
+    for names in (("first", "second"), ("third", "fourth")):
+        for name in names:
+            api.repository(name)
+        items.append(api.work_item())
+        patch_work_item(db_uri=api.db_uri, owner_user_id="owner", work_item_id=items[-1], patch=WorkItemPatch(
+            repositories=[RepositorySelection(resource_id=name) for name in names],
+        ))
+    asks = [api.ask(item) for item in items]
+    counting = threading.Lock()
+    asking, most, askers = 0, {"ls-remote": 0, "fetch": 0}, set()
+    past_the_limit = threading.Event()
+
+    def around(cwd, args, run):
+        nonlocal asking
+        if args[0] not in most:
+            return run()
+        with counting:
+            asking += 1
+            askers.add(cwd.name)
+            most[args[0]] = max(most[args[0]], asking)
+            if asking > 2:
+                past_the_limit.set()
+        # Each call stays for as long as one past the limit could take to join it.
+        past_the_limit.wait(timeout=0.5)
+        try:
+            return run()
+        finally:
+            with counting:
+                asking -= 1
+
+    _wrap_git(monkeypatch, around)
+    with ThreadPoolExecutor(max_workers=2) as starts:
+        created = list(starts.map(lambda start: api.create(start[0], ask_id=start[1]), zip(items, asks, strict=True)))
+
+    assert [response.status_code for response in created] == [200, 200], [response.text for response in created]
+    assert askers == {"first", "second", "third", "fourth"}
+    assert most == {"ls-remote": 2, "fetch": 2}
+
+
+@pytest.mark.parametrize("command", ["ls-remote", "fetch"])
+def test_the_remotes_that_a_shared_host_refused_are_asked_again_one_at_a_time(api, monkeypatch, command):  # noqa: F811
+    """A host that takes one call at a time refuses the others however often they ask it together."""
+    repositories = [api.repository(name) for name in NAMES]
+    item = api.work_item()
+    host = threading.Lock()
+    asked, refused = [], []
+    all_ask = threading.Barrier(len(NAMES))
+
+    def around(cwd, args, run):
+        if args[0] != command:
+            return run()
+        if cwd.name not in asked:
+            asked.append(cwd.name)
+            all_ask.wait(timeout=20)
+        if not host.acquire(blocking=False):
+            refused.append(cwd.name)
+            return subprocess.CompletedProcess(args, 128, "", "Connection closed by remote host")
+        try:
+            time.sleep(0.3)
+            return run()
+        finally:
+            host.release()
+
+    _wrap_git(monkeypatch, around)
+    created = api.create(item)
+
+    assert created.status_code == 200, created.text
+    assert len(refused) == len(NAMES) - 1
+    assert all(branch_name(item) in local_branches(repository.checkout) for repository in repositories)
+
+
+def test_dead_remotes_are_asked_again_only_until_the_second_asks_failed_for_long_enough(api, monkeypatch):  # noqa: F811
+    """They go one at a time, so each dead remote would add its own wait to the check."""
+    monkeypatch.setattr(checkout_threads, "SECOND_ASKS_FAIL_FOR", 0.2)
+    for name in NAMES:
+        api.repository(name)
+    item = api.work_item()
+    asked = []
+
+    def around(cwd, args, run):
+        if args[0] != "ls-remote":
+            return run()
+        asked.append(cwd.name)
+        if asked.count(cwd.name) == 2:
+            time.sleep(0.3)
+        return subprocess.CompletedProcess(args, 128, "", f"{cwd.name}, ask {asked.count(cwd.name)}")
+
+    _wrap_git(monkeypatch, around)
+    failed = api.create(item)
+
+    # Every refusal is still named, in the words of its first ask.
+    assert [failure["git"] for failure in failed.json()["failures"]] == [f"{name}, ask 1" for name in NAMES]
+    assert len(asked) == len(NAMES) + 1
+
+
+@pytest.mark.parametrize("command", ["ls-remote", "fetch"])
+def test_a_remote_that_hangs_ends_with_the_helpers_git_started(api, monkeypatch, command, tmp_path):  # noqa: F811
+    """A helper that Git leaves behind keeps Git's output open, and on Windows the Start would wait for it."""
+    server = api.repository("server")
+    item = api.work_item()
+    pids, script = tmp_path / "pids", tmp_path / "upload-pack"
+    # The check asks first, and a fetch asks second.
+    script.write_text(
+        f"#!/bin/sh\necho $$ >> '{pids}'\n"
+        f"[ $(wc -l < '{pids}') -lt {1 if command == 'ls-remote' else 2} ] && exec git upload-pack \"$@\"\n"
+        "sleep 30\n",
+    )
+    script.chmod(0o755)
+    git(server.checkout, "config", "remote.origin.uploadpack", f"'{script}'")
+    run_git = GitRunner.run
+    monkeypatch.setattr(GitRunner, "run", lambda self, cwd, *args, **options: run_git(
+        self, cwd, *args, **{**options, "timeout": 3},
+    ))
+    failed = api.create(item)
+
+    helper = int(pids.read_text().split()[-1])
+    left = psutil.pid_exists(helper) and psutil.Process(helper).status() != psutil.STATUS_ZOMBIE
+    if left:
+        for process in [*psutil.Process(helper).children(recursive=True), psutil.Process(helper)]:
+            process.kill()
+    assert [failure["git"] for failure in failed.json()["failures"]] == [REMOTE_TIMED_OUT]
+    assert not left
+    run = api.http.get(f"/api/v1/factory/work-items/{item}/branch-run").json()["run"]
+    assert (run["running"], [repository["phase"] for repository in run["repositories"]]) == (False, ["failed"])
+
+
+def test_two_repositories_on_linked_worktrees_of_one_clone_take_turns_and_share_the_branch(  # noqa: F811
+    api, add_work_item_project_resources, monkeypatch, tmp_path,  # noqa: F811
+):
+    """Their checkouts are two folders with one set of branches."""
+    server = api.repository("server")
+    linked = tmp_path / "linked"
+    git(server.checkout, "worktree", "add", "-q", "--detach", str(linked))
+    add_work_item_project_resources(RepositoryResource(
+        id="mirror", name="mirror", source_url="https://github.com/example/mirror", local_path=str(linked),
+        default_branch="staging",
+    ))
+    item = api.work_item()
+    busy = threading.Lock()
+    commands, overlapped = [], []
+
+    def around(cwd, args, run):
+        commands.append(args[0])
+        if not busy.acquire(blocking=False):
+            overlapped.append(args[0])
+            return run()
+        try:
+            return run()
+        finally:
+            busy.release()
+
+    _wrap_git(monkeypatch, around)
+    created = api.create(item)
+
+    assert created.status_code == 200, created.text
+    assert [repository.resource_id for repository in api.item(item).repositories if repository.branch_created_at] == [
+        "server", "mirror"]
+    assert commands.count("update-ref") == 1 and overlapped == []
+
+
 @pytest.mark.parametrize("refusals", [1, 2])
 def test_a_remote_that_refuses_the_check_is_asked_once_more(api, monkeypatch, refusals):  # noqa: F811
     api.repository("server")
@@ -338,7 +507,10 @@ def test_gits_words_never_show_a_credential_of_the_remotes_url(api, monkeypatch,
     ("https://jdoe:hunter2/secret@example.com/server",
      "fatal: unable to access 'https://jdoe:hunter2/secret@example.com/server/': URL rejected: Port number was not a decimal number",
      "fatal: unable to access 'https://[redacted]@example.com/server/': URL rejected: Port number was not a decimal number"),
-], ids=["ssh", "ssh-encoded", "raw-slash"])
+    ("https://jdoe:2468/secret@example.com/server",
+     "fatal: unable to access 'https://jdoe:2468/secret@example.com/server/': Could not resolve host: jdoe",
+     "fatal: unable to access 'https://[redacted]@example.com/server/': Could not resolve host: jdoe"),
+], ids=["ssh", "ssh-encoded", "raw-slash", "digits-and-a-raw-slash"])
 def test_gits_words_never_show_a_password_that_stands_outside_a_url_git_can_read(  # noqa: F811
     api, monkeypatch, setting, url, words, shown,  # noqa: F811
 ):
@@ -363,10 +535,73 @@ def test_gits_words_never_show_the_password_of_sshpass(api, password):  # noqa: 
     assert "sshpass -p [redacted] absent-ssh" in checked["git"] and "hunter2" not in checked["git"]
 
 
+SSO_LINK = "https://github.com/orgs/example/sso?authorization_request=AXB12x34"
+
+
+@pytest.mark.parametrize(("words", "shown"), [
+    ("sshpass -v -p hunter2 ssh: not found", "sshpass -v -p [redacted] ssh: not found"),
+    ("sshpass -vp hunter2 ssh: not found", "sshpass -vp [redacted] ssh: not found"),
+    ("sshpass -phunter2 ssh: not found", "sshpass -p[redacted] ssh: not found"),
+    ("sshpass -P 'pass word:' -p hunter2 ssh: not found", "sshpass -P 'pass word:' -p [redacted] ssh: not found"),
+    ("SSHPASS=hunter2 sshpass -e ssh: not found", "SSHPASS=[redacted] sshpass -e ssh: not found"),
+    ("SSHPASS='hunter2 secret'; sshpass -e ssh", "SSHPASS=[redacted]; sshpass -e ssh"),
+    (r"sshpass -p 'hunter2'\''secret' ssh", "sshpass -p [redacted] ssh"),
+    (r'sshpass -p "hunter2\"secret" ssh', "sshpass -p [redacted] ssh"),
+    (r"sshpass -p hunter2\ secret ssh", "sshpass -p [redacted] ssh"),
+    ("sshpass -p 'hunter2 secret ssh: Unterminated quoted string\nfatal: no", "sshpass -p [redacted]\nfatal: no"),
+    ("sshpass -p hunter2'secret ssh: Unterminated quoted string\nfatal: no", "sshpass -p [redacted]\nfatal: no"),
+])
+def test_every_way_to_give_sshpass_its_password_is_removed(words, shown):
+    assert _shown(words) == shown
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("words", [
+    "sshpass" + " -P 'a" * 4000, "sshpass" + " -v" * 20000, "sshpass -" + "v" * 40000, "SSHPASS=" + "'a" * 20000,
+    "sshpass -P '" * 20000,
+], ids=["quotes-that-never-close", "options", "letters", "quotes-in-a-word", "commands"])
+def test_long_words_from_git_are_read_at_once(words):
+    """The words are a remote's too, and a Start waits while they are read."""
+    begun = time.monotonic()
+    _shown(words)
+    assert time.monotonic() - begun < 5
+
+
+@pytest.mark.parametrize("words", [
+    "sshpass -e ssh -p 2222 git@example.com: Permission denied (publickey).",
+    "sshpass -f /home/jdoe/pass ssh -p 2222: No such file or directory",
+    "ssh -p 2222 git@example.com: Connection refused",
+    "sshpass: command not found",
+])
+def test_the_port_that_sshpass_hands_to_ssh_stays(words):
+    assert _shown(words) == words
+
+
+@pytest.mark.parametrize(("url", "words", "shown"), [
+    ("https://hunter2:x@github.com/example/server",
+     f"fatal: unable to access 'https://hunter2:x@github.com/example/server/'\nTo fix it, visit {SSO_LINK} and try the next box.",
+     f"fatal: unable to access 'https://[redacted]@github.com/example/server/'\nTo fix it, visit {SSO_LINK} and try the next box."),
+    ("ssh://jdoe:x@example.com/server", "jdoe:x@example.com: Permission denied (publickey), next box: x.",
+     "[redacted]@example.com: Permission denied (publickey), next box: [redacted]."),
+    ("ssh://jdoe:!hunter2!@example.com/server", "Permission denied for jdoe!hunter2!now", "Permission denied for jdoe[redacted]now"),
+    ("https://jdoe:hun[ter2@example.com/server", "fatal: bad URL 'https://jdoe:hun[ter2@example.com/server'",
+     "fatal: bad URL 'https://[redacted]@example.com/server'"),
+    ("https://jdoe:hun#ter2@example.com/server", "fatal: bad URL 'https://jdoe:hun#ter2@example.com/server'",
+     "fatal: bad URL 'https://[redacted]@example.com/server'"),
+    ("ssh://jdoe:hunter2@[2001:db8::1]:2222/server", "jdoe:hunter2@2001:db8::1: Permission denied (publickey).",
+     "[redacted]@2001:db8::1: Permission denied (publickey)."),
+], ids=["one-letter-and-a-link", "one-letter-ssh", "edges-that-are-no-letters", "bracket", "hash", "ipv6-host"])
+def test_a_password_goes_only_where_it_stands_alone(url, words, shown):
+    assert _shown(words, urls=[url]) == shown
+
+
 @pytest.mark.parametrize(("url", "words"), [
     ("https://example.com:8443/server@v2", "fatal: unable to access 'https://example.com:8443/server@v2/': Could not resolve host: example.com"),
+    ("https://example.com:8443/server@v2.1", "fatal: unable to access 'https://example.com:8443/server@v2.1/': Could not resolve host: example.com"),
     ("ssh://git@example.com/server", "git@example.com: Permission denied (publickey)."),
-], ids=["at-sign-in-the-path", "user-alone"])
+    ("ssh://[2001:db8::1]:2222/srv/server@example.com", "ssh: connect to host 2001:db8::1 port 2222: Connection refused"),
+    ("ssh://git@[2001:db8::1]/server", "git@2001:db8::1: Permission denied (publickey)."),
+], ids=["at-sign-in-the-path", "version-in-the-path", "user-alone", "ipv6-host", "user-at-an-ipv6-host"])
 def test_gits_words_stay_whole_for_a_url_with_no_password(api, monkeypatch, url, words):  # noqa: F811
     repository = api.repository("server")
     git(repository.checkout, "remote", "set-url", "origin", url)
