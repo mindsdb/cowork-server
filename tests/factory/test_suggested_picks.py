@@ -163,7 +163,7 @@ async def put_work_settings(client, **settings) -> None:
 
 async def _general_on_claude_code(client) -> None:
     """Remove the General kind's row, which starts its agents on Anton, so Answer's ask opens on Claude Code's
-    recommendation, as tests/factory/test_handoffs.py does."""
+    previous launch, as tests/factory/test_handoffs.py does."""
     removed = await client.delete(f"{FACTORY_KIND_OF_WORK_PATH}/general", headers=START)
     assert removed.status_code == 204, removed.text
 
@@ -208,9 +208,9 @@ async def test_a_sign_offs_suggestion_opens_the_next_agents_ask_and_the_setting_
     # With it on, the sign-off keeps the suggestion and the ask its Sign off opened opens on it.
     assert sign_off.handoff.suggested == SuggestedPicks(model=SONNET, effort="max")
     opened = _opened_on(kept)
-    assert opened == {**unsuggested, "model": SONNET, "effort": "max"}
+    assert opened == {**unsuggested, "model": "sonnet", "effort": "max"}
     assert _suggestion_of(kept) == {
-        "recommended_harness": "claude_code", "recommended_model": SONNET, "recommended_effort": "max",
+        "recommended_harness": "claude_code", "recommended_model": "sonnet", "recommended_effort": "max",
         "recommended_ultracode": False, "suggested_by": "start_work",
     }
     # The ask's start_opening stays the picks it would open on without the suggestion.
@@ -220,8 +220,8 @@ async def test_a_sign_offs_suggestion_opens_the_next_agents_ask_and_the_setting_
     assert dropped_sign_off.handoff.then.next_pick.model_dump() == unsuggested
 
 
-async def test_a_suggested_claude_code_keeps_the_claude_path_of_the_persons_own_picks(api, body, factory_home):
-    """The agent that suggests runs on the other path each time, and the card opens on the person's own."""
+async def test_a_suggested_claude_code_keeps_the_previous_agents_sign_in(api, body, factory_home):
+    """The sign-in follows the agent, both without a kind row and when the row names another path."""
     async with api as client:
         await _general_on_claude_code(client)
         mindshub_sign_off, after_mindshub = await _signed_off(client, factory_home, body, pick=MINDSHUB,
@@ -229,7 +229,7 @@ async def test_a_suggested_claude_code_keeps_the_claude_path_of_the_persons_own_
         await _own_picks(client, OWN_MINDSHUB)
         sign_in_sign_off, after_sign_in = await _signed_off(client, factory_home, body, pick=PICK,
                                                             recommended_harness="claude_code")
-    assert (_opened_on(after_mindshub)["launch_mode"], _opened_on(after_sign_in)["launch_mode"]) == ("own_login", "mindshub")
+    assert (_opened_on(after_mindshub)["launch_mode"], _opened_on(after_sign_in)["launch_mode"]) == ("mindshub", "own_login")
     # The window's picks pill opens on the same path.
     assert mindshub_sign_off.handoff.then.next_pick.model_dump() == _opened_on(after_mindshub)
     assert sign_in_sign_off.handoff.then.next_pick.model_dump() == _opened_on(after_sign_in)
@@ -272,7 +272,7 @@ async def test_a_hand_offs_suggestion_opens_its_ask(caller, factory_work_item_pr
     proposal = row.proposal
     prefill = row.start_opening["prefill"]
     assert (prefill["harness"], prefill["launch_mode"], prefill["model"], prefill["effort"]) == (
-        "claude_code", "own_login", OPUS, "high",
+        "claude_code", "own_login", "opus", "high",
     )
     # Review's own picks run Claude Code on the user's sign-in. The suggestion keeps that path, though Build,
     # which suggests it, runs on Codex · MindsHub.
@@ -355,7 +355,7 @@ async def test_the_launch_records_the_recommendation_and_what_the_user_took(
     assert recorded["took"] == took
     if suggest:
         assert (recorded["recommended"], recorded["recommended_ultracode"]) == (
-            {"model": SONNET, "effort": "max"}, False,
+            {"model": "sonnet", "effort": "max"}, False,
         )
     else:
         assert (recorded.get("recommended"), recorded.get("recommended_ultracode")) == (None, None)
@@ -389,7 +389,7 @@ async def test_a_coordinators_suggestion_is_never_the_launchs_recommendation(
             SONNET, "low", None,
         )
         card = _card(factory_home, ask_id)
-        assert (card.proposal.model, card.proposal.effort) == (OPUS, "high")
+        assert (card.proposal.model, card.proposal.effort) == ("opus", "high")
         started = await _answer(client, card, "start", pick=suggested, memory_level=None)
         assert started.status_code == 200, started.text
         session_id = str(uuid4())
@@ -422,7 +422,7 @@ async def test_start_works_suggestion_of_claude_code_opus_at_high_for_build(
         assert (await _answer(client, sign_off, "sign_off")).status_code == 200
         card, = _next_gates(factory_home.db_uri, item_id)
         assert card.proposal.flow_agent == "build"
-        assert _opened_on(card) == {"harness": "claude_code", "launch_mode": "own_login", "model": OPUS,
+        assert _opened_on(card) == {"harness": "claude_code", "launch_mode": "own_login", "model": "opus",
                                     "effort": "high", "ultracode": False}
         assert card.proposal.suggested_by == "start_work"
         pick = {**_opened_on(card), **change}
@@ -432,5 +432,5 @@ async def test_start_works_suggestion_of_claude_code_opus_at_high_for_build(
         launched = await check(client, session_id=session_id, ask_id=card.ask_id, expected_opened_seq=card.opened_seq)
         assert launched.status_code == 200, launched.text
     recorded = _launch_pick(factory_home, session_id)
-    assert (recorded["recommended"], recorded["took"]) == ({"model": OPUS, "effort": "high"}, took)
+    assert (recorded["recommended"], recorded["took"]) == ({"model": "opus", "effort": "high"}, took)
     assert {name: recorded["launched"][name] for name in pick} == pick

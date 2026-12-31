@@ -123,12 +123,15 @@ class AgentFolder(BaseModel):
         return cls(path=None, base_ref=None)
 
 
-def engine_mode(*, flow_agent: FlowAgent, project_mode: PermissionMode, ask_first: bool = False) -> PermissionMode:
+def engine_mode(
+    *, flow_agent: FlowAgent, project_mode: PermissionMode, ask_first: bool = False, may_write: bool = True,
+) -> PermissionMode:
     """The mode a Codex engine agent runs in: ``read_only`` for an agent that writes no code, which reads in
-    build mode from its start, and for a writer on a Read only Project. Any other writer runs ``supervised`` with
+    build mode from its start, for a sub-session that only reads (``may_write``, ``SubSessionLink.may_write``), and
+    for a writer on a Read only Project. Any other writer runs ``supervised`` with
     Ask in the Inbox, which every go sets (``go_records.codex_asks_first``), and without it reads as the Code
     Project's own mode, as the ask shows it. So Ask in the Inbox never runs an agent looser than its Project."""
-    if flow_agent in NO_CODE_AGENTS or project_mode == PermissionMode.read_only:
+    if flow_agent in NO_CODE_AGENTS or not may_write or project_mode == PermissionMode.read_only:
         return PermissionMode.read_only
     return PermissionMode.supervised if ask_first else project_mode
 

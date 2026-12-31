@@ -95,7 +95,7 @@ BASE_BRANCH = "staging"
 #: The environment desktop main sends: Git answers in English, and reads no settings of this computer's user.
 ENVIRONMENT = {"LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 DRAFT = "Add retries to the sync job, with a test for each failure"
-#: A pick Auto may start with no click: Plan on Claude, paid by MindsHub, and Build on the Codex engine.
+#: Plan runs on Claude through MindsHub. Build can carry that pick even with a Codex engine row.
 MINDSHUB_PICK = {**PICK, "launch_mode": "mindshub"}
 ENGINE_ROW = {"harness": "codex_engine", "model": None, "effort": None, "ultracode": False, "mode": "manual"}
 #: How long a remote that hangs holds a call, and when the wrapped runner ends that call.
@@ -855,7 +855,9 @@ class World:
                            "offers a start" if offered == {"decision": "start"} else "offers no start")
         proposal = card["proposal"]
         pick = {name: proposal[name] for name in ("harness", "launch_mode", "model", "effort", "ultracode")}
-        return step, {**pick, "engine_permission_mode": (card["permission"] or {}).get("engine_mode")}
+        if pick["harness"] == "codex_engine" and card["permission"]:
+            pick["engine_permission_mode"] = card["permission"]["engine_mode"]
+        return step, pick
 
     async def start_with_no_branch(self) -> Step:
         """Start on the card of an agent that makes no branch: the ask's own answer."""

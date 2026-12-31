@@ -40,7 +40,7 @@ from cowork.factory.models import FactoryEventRow
 from cowork.factory.pr_attribution import KeptBranchOwner
 from cowork.factory.session_stops import StopAttempt, apply_stop
 from cowork.factory.stage_steps import StageStep
-from cowork.factory.work_item_contracts import FlowAgent
+from cowork.factory.work_item_contracts import FlowAgent, SubSessionLink
 
 _PERMISSION_MODE = re.compile(r"[A-Za-z][A-Za-z_-]{0,39}")
 
@@ -161,6 +161,21 @@ class MailWakeOffer(BaseModel):
     others: NonNegativeInt
 
 
+class SubSessionReport(BaseModel):
+    """What a sub-session reported, and what the person last asked it to. Mirrored in cowork's ``InboxAgent``
+    (src/renderer/cowork/factory/inbox/inboxModel.ts)."""
+
+    #: The latest press of "Report to {agent}"; None when it only reported by itself.
+    asked_at: AwareDatetime | None = None
+    #: Where the asked report goes (``events.SubSessionReportAskedData.to``).
+    to: Literal["parent", "findings"] = "parent"
+    #: When its latest report arrived. A press clears it, so "Report, then end" waits for the report it asked for.
+    arrived_at: AwareDatetime | None = None
+    #: The one message the latest press asked for, which may wake a parent in Bypass permissions
+    #: (``mail_wake._mailbox``). Every later message is ordinary mail.
+    mail_id: str | None = None
+
+
 class SessionRow(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -185,6 +200,10 @@ class SessionRow(BaseModel):
     name: str
     harness: AgentHarness
     flow_agent: FlowAgent
+    #: The agent a sub-session was started from. None for every other agent.
+    sub_session: SubSessionLink | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Left out until the sub-session reported or was asked to.
+    sub_session_report: SubSessionReport | None = Field(default=None, exclude_if=lambda value: value is None)
     stage_steps: list[StageStep] | None = Field(default=None, exclude_if=lambda value: value is None)
     pick: HarnessPick
     harness_session_id: str | None = None
@@ -520,7 +539,7 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
         previous = _stopped_again(previous, held, event.at)
     # The optional nested launch/metrics snapshot may be truncated in old
     # events. The launcher's stable identity and picks precede that payload.
-    fields = ("name", "flow_agent", "stage_steps", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step",
+    fields = ("name", "flow_agent", "sub_session", "stage_steps", "mode", "launch_mode", "model", "effort", "ultracode", "relaunch", "reopen_send_id", "trust_step",
               "prompt_follows", "for_picks")
     launch_fields = {key: event.data[key] for key in fields if key in event.data}
     if isinstance(launch_fields.get("name"), str) and not launch_fields["name"].strip():
@@ -582,7 +601,8 @@ def _launch(previous: SessionProjection | None, event: FactoryEventRow) -> Sessi
     return SessionProjection(
         session_id=event.session_id, project_id=event.project_id, work_item_id=event.work_item_id,
         name=previous.name if previous is not None and launch.relaunch is None else launch.name,
-        flow_agent=launch.flow_agent, stage_steps=launch.stage_steps,
+        flow_agent=launch.flow_agent, sub_session=launch.sub_session, stage_steps=launch.stage_steps,
+        sub_session_report=previous.sub_session_report if previous else None,
         harness=event.harness, pick=pick, state="stopped" if stopped else "starting",
         state_since=previous.state_since if stopped else event.at, last_signal_at=event.at,
         line_code=line, action_code="resume" if stopped or offers_continue else None,
@@ -1013,6 +1033,24 @@ def _ran_late(event: FactoryEventRow) -> bool:
     return ran_late(data)
 
 
+def _reported(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """The sub-session's row after a press of "Report to {agent}", or after a report of its own arrived."""
+    if row.sub_session is None:
+        return row
+    report = row.sub_session_report or SubSessionReport()
+    data = event.data
+    if event.kind == "sub_session.report_asked" and event.source == "window":
+        report = SubSessionReport(asked_at=event.at, to=data["to"])
+    elif event.kind == "mail.sent" and data.get("to_session_id") == row.sub_session.parent_session_id:
+        first = report.asked_at is not None and report.mail_id is None
+        report = report.model_copy(update={"arrived_at": event.at, "mail_id": data["mail_id"] if first else report.mail_id})
+    elif event.kind == "report.written" and data.get("report_kind") == "findings" and report.to == "findings":
+        report = report.model_copy(update={"arrived_at": event.at})
+    else:
+        return row
+    return row.model_copy(update={"sub_session_report": report})
+
+
 def reduce_session(current: SessionProjection | None, event: FactoryEventRow) -> SessionProjection | None:
     """Apply a bounded stored row. Irrelevant events return the original projection."""
     if event.kind == "session.launching" and event.source == "launcher":
@@ -1064,6 +1102,7 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
         reduced = apply_stop(current=row, reduced=reduced, event=event)
     if reduced.released_asks and (reduced.conversation_count != row.conversation_count or reduced.state == "done"):
         reduced = reduced.model_copy(update={"released_asks": {}})
+    reduced = _reported(reduced, event)
     return _ending_process(current=row, reduced=_past_the_deleted_turn(current=row, reduced=reduced), event=event)
 
 
@@ -1295,6 +1334,15 @@ def _reduce_signal(*, row: SessionProjection, event: FactoryEventRow, claude: bo
     if kind == "conversation.started" and source == harness_source:
         return _conversation(row, event, first=False)
     if kind == "session.started" and source == harness_source:
+        if claude and isinstance(model := data.get("model"), str):
+            running = row.runs_on or row.pick
+            reported = running.with_reported_model(model=model)
+            if reported != running:
+                # A save while the process started may already name a different model for the next resume.
+                pick = row.pick
+                if pick.model == running.model:
+                    pick = pick.model_copy(update={"model": reported.model})
+                row = row.model_copy(update={"pick": pick, "runs_on": None if reported == pick else reported})
         mode = data.get("permission_mode")
         if isinstance(mode, str) and _PERMISSION_MODE.fullmatch(mode):
             row = row.model_copy(update={"permission_mode": mode})

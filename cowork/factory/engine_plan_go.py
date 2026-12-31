@@ -35,7 +35,7 @@ from cowork.factory.models import AskRow, FactoryEventRow, FactorySessionRow
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.stage_steps import DEFAULT_STEP_IDS, StageStep
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, FlowAgent
+from cowork.factory.work_item_contracts import DETACHED_AGENTS, FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -217,7 +217,8 @@ def build_turn_allowed(*, db_uri: str | None, session_id: str) -> bool:
         flow_agent = _flow_agent(launch)
         if flow_agent is None:
             return False
-        if flow_agent in NO_CODE_AGENTS:
+        # A sub-session that may write works under its parent's approved plan, so it has none of its own.
+        if flow_agent in DETACHED_AGENTS:
             return True
         newest = _newest_plan_ask(db=db, session_id=session_id)
         return newest is not None and not _holds_the_build(newest)

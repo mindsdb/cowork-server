@@ -371,14 +371,14 @@ async def test_the_coordinators_read_lists_each_kinds_row_and_no_other_agents_do
     assert list(rows) == list(get_args(WorkKind))
     assert {kind: tuple(rows[kind].values())[1:] for kind in ("feature", "small_fix", "architecture", "pr_review",
                                                                "general", "docs")} == {
-        "feature": ("claude_code", OPUS, "high", False),
+        "feature": ("claude_code", "opus", "high", False),
         # The project's own row wins over the user's.
         "small_fix": ("claude_code", OPUS, "low", False),
-        "architecture": ("claude_code", OPUS, "xhigh", True),
+        "architecture": ("claude_code", "opus", "xhigh", True),
         "pr_review": ("codex_engine", "gpt-sol-6-1", "high", False),
         "general": ("anton", SONNET, "medium", False),
-        # With its row removed, the box opens on the harness's own picks.
-        "docs": ("claude_code", None, None, False),
+        # With its row removed, the box recommends Opus at High.
+        "docs": ("claude_code", "opus", "high", False),
     }
     # Each row is the Start box's own opening for that kind.
     with read_transaction(db_uri=scope.db_uri) as session:

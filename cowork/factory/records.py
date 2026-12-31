@@ -52,7 +52,7 @@ from cowork.factory.models import (
     FactoryWorkItemRow,
 )
 from cowork.factory.pr_attribution import RecordBranchFacts
-from cowork.factory.work_item_contracts import ConfirmedWorktree, NO_CODE_AGENTS, FlowAgent, SourceLink, WorkKind
+from cowork.factory.work_item_contracts import ConfirmedWorktree, DETACHED_AGENTS, FlowAgent, SourceLink, WorkKind
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
@@ -113,6 +113,8 @@ class _SessionRecordFields(BaseModel):
     attempt: int
     redo_of: str | None
     continues: str | None
+    #: The agent a sub-session was started from; None for every other agent.
+    parent_session_id: str | None = None
     launch: LaunchPick
     agent: Harness
     harness_version: str | None
@@ -160,8 +162,15 @@ class LibraryUpdateSessionRecord(_SessionRecordFields):
     update_page_id: PageId
 
 
+class SubSessionRecord(_SessionRecordFields):
+    """A sub-session, which the user started from another agent's work (``cowork.factory.sub_sessions``)."""
+
+    started_by: Literal["sub_session"]
+
+
 SessionRecord = Annotated[
-    StartBoxSessionRecord | NextAgentSessionRecord | ProposalSessionRecord | LibraryUpdateSessionRecord,
+    StartBoxSessionRecord | NextAgentSessionRecord | ProposalSessionRecord | LibraryUpdateSessionRecord
+    | SubSessionRecord,
     Field(discriminator="started_by"),
 ]
 _SESSION_RECORD = TypeAdapter(SessionRecord)
@@ -225,6 +234,7 @@ def launch_pick(
     approved: HarnessPick | None = None,
     prefill: HarnessPick | None = None,
     prefill_source: PrefillSource = "harness_default",
+    resolved_prefill_model: str | None = None,
     recommended: SuggestedModelEffort | None = None,
     recommended_ultracode: bool | None = None,
     recommended_harness: Harness | None = None,
@@ -246,10 +256,13 @@ def launch_pick(
     """
     selected = approved or launched
     opened_on = prefill or harness_default_pick(launched=selected)
+    as_opened = selected.model_copy(update={"mode": opened_on.mode})
+    if resolved_prefill_model is not None and selected.model == resolved_prefill_model:
+        as_opened = as_opened.model_copy(update={"model": opened_on.model})
     if by_auto:
         took = "auto_mode"
     # The mode is the work item's, which no start picks, so a start in Auto on the picks it opened on took them.
-    elif selected.model_copy(update={"mode": opened_on.mode}) == opened_on:
+    elif as_opened == opened_on:
         took = "prefill"
     elif recommended is not None and (selected.model, selected.effort) == (recommended.model, recommended.effort) and (
         recommended_ultracode is None or selected.ultracode == recommended_ultracode
@@ -535,6 +548,17 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
     at = row.at
     match event.kind:
         case "session.started":
+            if event.source == "hook" and event.harness == "claude_code" and event.data.model:
+                original = LaunchPick.model_validate(record.launch)
+                launched = original.launched.with_reported_model(model=event.data.model)
+                if launched != original.launched:
+                    # Two launches can share a timestamp. Only the first can supply the record's release.
+                    launches = session.exec(select(FactoryEventRow.seq).where(
+                        FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "session.launching",
+                        FactoryEventRow.source == "launcher",
+                    ).limit(2)).all()
+                    if len(launches) == 1:
+                        record.launch = {**record.launch, "launched": launched.model_dump(mode="json")}
             _current_conversation(session=session, record=record, at=at, harness_session_id=event.harness_session_id)
         case "conversation.started":
             _open_conversation(
@@ -654,7 +678,11 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
     if item is not None and (item.owner_user_id, item.project_id) == (event.user_id, event.project_id):
         work_kind = item.work_kind
         # A hosted hand-off advances the item only at spawn, so the item still names the agent before this one.
-        flow_step = data.flow_agent if data.started_by in ("flow_step", "user") else item.flow_step
+        if data.flow_agent == "sub_session":
+            # It runs no stage, so it counts in none.
+            flow_step = None
+        else:
+            flow_step = data.flow_agent if data.started_by in ("flow_step", "user") else item.flow_step
         if item.sources:
             source_ref = source_ref_without_title(source=SourceLink.model_validate(item.sources[0])).model_dump()
         repo = session.exec(
@@ -663,7 +691,7 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
             .order_by(col(FactoryWorkItemRepositoryRow.position))
             .limit(1)
         ).first()
-        branch = None if data.flow_agent in NO_CODE_AGENTS else item.branch
+        branch = None if data.flow_agent in DETACHED_AGENTS else item.branch
         from cowork.factory import measurement_rollup_tables as totals
 
         inherited = session.execute(select(totals.items.c.outcome, totals.items.c.finished_at).where(
@@ -677,7 +705,9 @@ def _create(*, session: Session, event: SessionLaunching, at: datetime) -> None:
         update_page_id=data.update_page_id, user_id=event.user_id, project_id=event.project_id, work_item_id=event.work_item_id,
         flow_agent=data.flow_agent, work_kind=work_kind, flow_step=flow_step, agent_step=None,
         source_ref=source_ref, repo=repo, branch=branch, confirmed_worktrees=[], prs=[], attempt=data.attempt, redo_of=data.redo_of,
-        continues=data.continues, launch=data.launch.model_dump(mode="json"), agent=event.harness,
+        continues=data.continues,
+        parent_session_id=data.sub_session.parent_session_id if data.sub_session else None,
+        launch=data.launch.model_dump(mode="json"), agent=event.harness,
         harness_version=data.harness_version, models=[], working_seconds=0.0, elapsed_seconds=0.0, usd_list=0,
         usd_unpriced_requests=0, interventions={}, outcome=outcome, outcome_source=outcome_source, finished_at=finished_at, findings=None,
         started_at=at, ended_at=None, last_activity_at=at,

@@ -39,20 +39,23 @@ answer. So the window's proof still gates every answer, a first Build start stil
 window's route, and no agent's token can answer an ask.
 """
 
+import logging
 from datetime import UTC, datetime
 from typing import Literal, Protocol, get_args
 
 from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
 from cowork.coding.contracts import PermissionMode
+from cowork.common.encryption import KeyFileError, UnopenableSettingError
 from cowork.factory import handoffs, skill_stops
 from cowork.factory.ask_answers import AskError, PlanAnswer, QuestionAnswer, WindowAnswer, hook_plan
 from cowork.factory.ask_records import (
     AskQuestion, AutoAnswer, AutoStartHold, Handoff, HookMatch, Proposal, proposal_of,
 )
 from cowork.factory.contract import LaunchFailedReason, StartHarness
-from cowork.factory.events import Effort, SessionLaunchingData
+from cowork.factory.events import Effort, HarnessPick, SessionLaunchingData
 from cowork.factory.engine_plan_go import plan_builds_in
 from cowork.factory.first_start import FactoryStartPick
 from cowork.factory.library import LibraryError, append_auto_decision, auto_log_value
@@ -60,6 +63,7 @@ from cowork.factory.mcp_questions import retried_ask_id
 from cowork.factory.models import AskRow, FactoryEventRow
 from cowork.factory.permission_contracts import AntonWriteApproval, engine_mode
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
+from cowork.factory.kind_of_work import EngineStartEfforts
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.plan_picks import plan_go_held, plan_picks, plan_writer_launch
 from cowork.factory.session_launches import last_launch_state_in_transaction
@@ -68,6 +72,8 @@ from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, Wor
 from cowork.factory.work_item_repositories import WorkItemProjectNotFound, repositories_to_pick_from
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.harnesses.anton_harness.settings import anton_write_approval
+
+logger = logging.getLogger(__name__)
 
 #: The agents whose Sign-off Auto gives, the writers whose own plan it approves too
 #: (``plan_picks.plan_writer_launch``). Plan's draft, PR review's and Answer's wait on the user.
@@ -197,6 +203,18 @@ def _asker_label(*, session: Session, row: AskRow, item: WorkItem) -> str:
     return FLOW_AGENT_LABELS[item.flow_step]
 
 
+def _engine_offers_effort(*, session: Session, model: str | None, effort: str | None) -> bool:
+    """Leave the card open when Auto cannot check an inherited engine pick. Isolate the read from the snapshot."""
+    if effort is None:
+        return True
+    try:
+        with session.begin_nested():
+            return EngineStartEfforts(session).offers(model, effort)
+    except (ValidationError, SQLAlchemyError, UnopenableSettingError, KeyFileError) as error:
+        logger.warning("Auto could not check the Codex engine's effort levels", extra={"error_type": type(error).__name__})
+        return False
+
+
 def _waits_for_a_repository(*, session: Session, item: WorkItem, proposal: Proposal) -> bool:
     """Whether the proposed agent makes the work item's branch and the person has yet to pick a repository for it,
     which its Start refuses (``work_item_branch.NoRepository``)."""
@@ -220,11 +238,7 @@ def _start_pick(
     # An agent's own hand-off, or the sign-off before it, opened the ask. The window opens the ask of the
     # work item page's Start and of an agent that ended without a hand-off, and a send back opens a run again.
     if (handoff is None or handoff.kind != "next" or handoff.redo_of is not None or row.source != "sidecar"
-            or proposal is None or proposal.proposed_by_session_id is not None):
-        return None
-    # Only the person's own edit can make a reopened ask eligible. A change of login can still explain a hold.
-    reason = row.launch_failure_reason
-    if reason is not None and reason not in _EDITED_WHILE_WAITING and reason != GO_OWN_LOGIN_CHANGED:
+            or proposal is None or proposal.proposed_by_session_id is not None or proposal.unavailable_suggested_model):
         return None
     assert row.session_id is not None
     if (item.flow_step == "start_work" and proposal.flow_agent != "start_work"
@@ -232,27 +246,37 @@ def _start_pick(
         return None
     if _waits_for_a_repository(session=session, item=item, proposal=proposal):
         return None
-    # The picks the ask would open on with no suggestion are the person's own. An agent's suggestion may change
-    # the model, the effort and the harness, and never whether the next agent runs on MindsHub.
+    # The card can show a carried launch and an agent can suggest a third pick. Neither can waive the click
+    # required by the kind row that was effective when the hand-off opened.
+    if row.start_opening is None:
+        return None
     try:
         opening = StartPrefill.model_validate(row.start_opening)
+        stored = row.start_opening["prefill"]
+        kind = HarnessPick.model_validate(stored["kind_pick"]) if "kind_pick" in stored else None
     except ValidationError:
         return None
-    own = opening.prefill
     # An unreadable payer blocks the start, but it cannot tell the card which provider Anton uses.
+    own = kind or opening.prefill
     own_on_mindshub = (anton_payer(session=session) if own.harness == "anton" else
                        runs_on_mindshub(session=session, harness=own.harness, launch_mode=own.launch_mode))
     if own_on_mindshub is None:
         return None
     if not own_on_mindshub:
         if (
-            opening.prefill_source == "kind_of_work_table" and item.work_kind is not None
-            and proposal.work_kind == item.work_kind
+            (kind is not None or opening.prefill_source == "kind_of_work_table")
+            and item.work_kind is not None and proposal.work_kind == item.work_kind
         ):
             return "kind_anton_outside_mindshub" if own.harness == "anton" else "kind_own_login"
         return None
+    if kind is not None and not runs_on_mindshub(
+        session=session, harness=opening.prefill.harness, launch_mode=opening.prefill.launch_mode, anton_payer=anton_payer,
+    ):
+        return None
+    # A retry can still point to a personal kind row. Only the person's edit can make a reopened ask eligible.
+    reason = row.launch_failure_reason
     if (
-        reason == GO_OWN_LOGIN_CHANGED or not asker_on_mindshub
+        (reason is not None and reason not in _EDITED_WHILE_WAITING) or not asker_on_mindshub
         or proposal.harness not in _HARNESS_LABELS
         or not runs_on_mindshub(session=session, harness=proposal.harness, launch_mode=proposal.launch_mode,
                                 anton_payer=anton_payer)
@@ -273,6 +297,9 @@ def _start_pick(
         if approval is None or not approval.holds_every_write:
             return None
     elif proposal.harness == "codex_engine":
+        if (opening.prefill_source == "previous_launch"
+                and not _engine_offers_effort(session=session, model=proposal.model, effort=proposal.effort)):
+            return None
         try:
             project_mode = project_permission_mode(session=session, project_id=row.project_id)
         except (ValidationError, OSError):
