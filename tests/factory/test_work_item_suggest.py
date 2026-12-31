@@ -276,6 +276,8 @@ async def test_the_tool_tells_the_coordinator_to_leave_out_each_pick_that_equals
     assert suggest["inputSchema"]["additionalProperties"] is False
     assert suggest["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     assert "Leave out each pick that equals that row" in suggest["description"]
+    # A reason alone still comes with the repositories and the notes.
+    assert "Leave out every pick when they all fit." in suggest["description"]
     assert "Storing changes nothing" in suggest["description"]
     assert {value for option in suggest["inputSchema"]["properties"]["depth"]["anyOf"]
             for value in option.get("enum", [])} == {"lean", "thorough"}

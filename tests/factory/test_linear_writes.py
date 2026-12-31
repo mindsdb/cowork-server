@@ -228,7 +228,8 @@ async def test_only_window_approval_posts_edited_text_once(caller, factory_work_
     task = call(scope, sid, CREATE)
     row = await wait_for_ask(scope, task)
     assert row.linear_write == {"kind": "ticket", "team": "ENG", "team_name": "Engineering", "priority": 0,
-                                "title": CREATE.title, "description": CREATE.description, "story_version": 1}
+                                "title": CREATE.title, "description": CREATE.description, "story_version": 1,
+                                "replaces_story": True}
     for invalid in ({"decision": "allow_once"}, {"decision": "allow_once", "by_auto": True},
                     {"decision": "allow_rule"}, {"decision": "send_back"}, {"decision": "deny", "note": "later"},
                     {"decision": "allow_once", "by_auto": True, "title": "Auto", "description": "Complete draft"},

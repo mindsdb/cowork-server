@@ -150,6 +150,9 @@ class LinearTicketCard(_Card):
     #: The version of the User story that ``description`` is read at, which the Create names. None on a card that an
     #: earlier build opened, which no Create can answer.
     story_version: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: Whether an edit of the description takes other text off the User story. True only while the card shows the draft
+    #: of a plan that was signed off before a sign-off saved it as the User story, and the page holds more than it.
+    replaces_story: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The text the person approved, with their edits. Only an approved card carries it, beside the text it showed.
     published: LinearDraft | None = Field(default=None, exclude_if=lambda value: value is None)
 

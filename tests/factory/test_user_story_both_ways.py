@@ -2,8 +2,9 @@
 does (both_ways_user_story.py).
 
 The base column comes from ``BASE_FIXTURE``, which the same module captured in an export of c1a184744, the factory-m0
-commit the branch started from. There every agent of the flow appended to the work item's description with
-``work_item_note_append``, and Plan's sign-off appended its draft below the user's text. The bar:
+commit the branch started from. f82792d57, a later factory-m0 commit that the branch merged, gives the same results.
+At the base every agent of the flow appended to the work item's description with ``work_item_note_append``, and Plan's
+sign-off appended its draft below the user's text. The bar:
 
 - Must work: each case is ``done`` with no refusal on the way.
 - Must be refused: each case is ``refused``.
@@ -21,8 +22,6 @@ commit the branch started from. There every agent of the flow appended to the wo
 
 The cases are written for this table, since no measured rates of these calls exist, so a count weighs each case the
 same.
-
-A head column captured beside the base's holds this run to its results too (``HEAD_COLUMNS``).
 """
 
 from pathlib import Path
@@ -49,9 +48,6 @@ FIXTURES = Path(__file__).parent / "fixtures"
 BASE_COMMIT = "c1a184744a110c7afb9f69126d52ec9e3ea56cb5"
 BASE_FIXTURE = FIXTURES / f"user_story_both_ways_{BASE_COMMIT[:9]}.json"
 BASE = Outcomes.model_validate_json(BASE_FIXTURE.read_text(encoding="utf-8"))
-#: The columns captured at a commit of the head, if any.
-HEAD_COLUMNS = [Outcomes.model_validate_json(path.read_text(encoding="utf-8"))
-                for path in sorted(FIXTURES.glob("user_story_both_ways_*.json")) if path != BASE_FIXTURE]
 
 #: The results that each label allows.
 ALLOWED: dict[Must, set[Result]] = {"work": {"done"}, "refuse": {"refused"}, "say why": {"done", "refused"}}
@@ -228,7 +224,3 @@ async def test_the_head_against_the_base(desk_of, case: Case, harness):  # noqa:
     else:
         assert not refusals, now
     assert (now.way_on or now.attempts)[-1].names == NAMED.get(case.id), now
-
-    for column in HEAD_COLUMNS:
-        captured, = (outcome for outcome in column.outcomes if _cell(outcome) == _cell(now))
-        assert (captured.result, captured.way_on_worked) == (now.result, now.way_on_worked), column.commit

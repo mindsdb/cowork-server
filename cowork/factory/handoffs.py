@@ -2072,10 +2072,14 @@ def read_signed_draft(*, db_uri: str, item: WorkItem, with_later_edits: bool) ->
 
 def read_own_request(*, db_uri: str, item: WorkItem) -> str | None:
     """The newest version of the work item's User story that the person wrote, or None when they wrote none. Before a
-    plan is signed off, that is their own request, which Plan reads beside a head an outside edit changed."""
+    plan is signed off, that is their own request, which Plan reads beside a head an outside edit changed. The first
+    version of a work item that the coordinator added holds the coordinator's words, so it is no request of theirs."""
     if item.notes_page_id is None:
         return None
+    coordinators = item.origin is not None and item.origin.added_by == "coordinator"
     with read_transaction(db_uri=db_uri) as db:
+        if coordinators and newest_user_version(session=db, page_id=item.notes_page_id) == 1:
+            return None
         return _user_text(session=db, page_id=item.notes_page_id, signed=None)
 
 

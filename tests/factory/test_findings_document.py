@@ -10,8 +10,10 @@ from cowork.factory import library
 from cowork.factory.findings_section import read_needs_your_word
 from cowork.factory.findings_document import findings_page_id
 from cowork.factory.library_contracts import PageActor
-from cowork.factory.models import FactoryFindingsHandoff, FactoryWorkItemRow, LibraryPageRow, PageVersionRow
-from cowork.factory.work_item_contracts import WorkItemCreate
+from cowork.factory.models import (
+    FactoryFindingsHandoff, FactorySessionRow, FactoryWorkItemRow, LibraryPageRow, PageVersionRow,
+)
+from cowork.factory.work_item_contracts import SubSessionLink, WorkItemCreate
 from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.write_path import publish_library_page_after_commit, read_transaction, write_transaction
 from tests.factory import test_work_items
@@ -487,6 +489,20 @@ def test_a_save_that_changes_what_another_wrote_is_refused_whole(shared_build, l
     assert (read().version, read().body_markdown) == (before.version, layout)
 
 
+def test_a_stage_marks_another_stages_step_as_ran_in_its_own_section(shared_build):
+    _, read, edit, save = shared_build
+    plan = "## Plan\n\nSeen.\n\n### For you\n\n#### Apply the migration\n\nWaiting on you\n\n```sh\nmake migrate\n```\n"
+    ran = "✅ Ran 30 Dec, 9:12 AM ET · the new table is there"
+    edit(f"# T\n\n{plan}\n## Change log\n")
+    before = read()
+    with pytest.raises(library.LibraryError, match="invalid_argument") as refused:
+        save(before.body_markdown.replace("Waiting on you", ran), before.version)
+    assert refused.value.details["action"] == "Keep ## Plan as it is and write only under ## Build."
+    mine = f"## Build\n\nPassed.\n\n### For you\n\n#### Apply the migration (Plan)\n\n{ran}\n"
+    save(before.body_markdown.replace("## Change log", f"{mine}\n## Change log"), before.version)
+    assert read().body_markdown == f"# T\n\n{plan}\n{mine}\n## Change log\n"
+
+
 @layouts
 def test_a_save_never_changes_the_title_or_the_change_log(shared_build, layout):
     _, read, edit, save = shared_build
@@ -547,6 +563,122 @@ def test_a_whole_report_goes_in_the_writers_section_below_the_pages_title(shared
     assert read().body_markdown == f"{title}\n## Build\n\nIt passes twice.\n"
 
 
+def test_the_writers_next_report_replaces_its_last_one_in_the_old_layout(shared_build):
+    _, read, edit, save = shared_build
+    decided = "### Decisions\n\n**2026-12-28 10:00** · Approved Build's plan as written.\n\n"
+    # Cowork's decisions stand beside Build's old report and in the section that Auto starts for Build.
+    page = OLD_LAYOUT.replace("### Review", f"{decided}### Review")
+    page = page.replace("## Earlier description", f"## Build\n\n{decided}## Earlier description")
+    edit(page)
+    first = save(page.replace("Old checks.", "First checks."), read().version)
+    second = save("# Build report\n\nThe replay passed twice.\n", first.version)
+    assert read().body_markdown == page.replace("Old checks.", "#### Build report\n\nThe replay passed twice.")
+    save("The replay passed three times.", second.version)
+    assert read().body_markdown == page.replace("Old checks.", "The replay passed three times.")
+
+
+@layouts
+def test_the_writers_next_report_replaces_its_last_one_after_a_change_elsewhere_on_the_page(store, shared_build, layout):
+    """Cowork's own version, such as the conversion's at the first start after an update, and the user's edit of
+    another section leave the report as its writer's."""
+    scope, _ = store
+    _, read, edit, save = shared_build
+    # The page's one line of decisions stands in Build's own section in the new layout, so Build writes it.
+    decision = "- Keep the cursor, because the retry reads it.\n\n"
+    edit(layout.replace(decision, ""))
+    save(layout.replace("Old checks.", "First checks."), read().version)
+    with write_transaction(db_uri=scope["db_uri"]) as db:
+        page = db.get(LibraryPageRow, read().page_id)
+        body = read().body_markdown.replace("The first part passed.", "The first part passed twice.")
+        library._save_version(session=db, page=page, body=body.encode(), actor=PageActor(kind="auto", id=None),
+                              base_version=page.head_version, at=datetime.now(UTC))
+        publish_library_page_after_commit(session=db, page_id=page.page_id)
+    edit(read().body_markdown.replace("The retry loses rows.", "The retry loses two rows."))
+    for report in ("Second checks.", "Third checks."):
+        save(report, read().version)
+        body = read().body_markdown
+        assert report in body and body.count("checks.") == 1
+        assert "The first part passed twice." in body and "The retry loses two rows." in body and "recovered every row." in body
+
+
+@layouts
+def test_a_second_attempts_report_never_replaces_the_firsts_after_a_save_of_its_own(store, shared_build, layout):
+    scope, project = store
+    item, read, edit, save = shared_build
+    edit(layout)
+    save(layout.replace("Old checks.", "First checks."), read().version)
+    join_work_item(**scope, work_item_id=item.id, session_id="again")
+
+    def again(markdown):
+        return library.write_page(
+            **scope, project_id=project, session_id="again", work_item_id=item.id, flow_agent="build", harness="anton",
+            kind="findings", title="Build report", page_id=read().page_id, base_version=read().version, markdown=markdown,
+        )
+
+    # A question of its own, and a line in the section that both attempts write.
+    again(read().body_markdown.replace("- [q1] Keep the archive?", "- [q2] Keep the log?\n- [q1] Keep the archive?"))
+    again(read().body_markdown.replace("First checks.", "First checks.\n\nThe second attempt starts."))
+    before = read().body_markdown
+    if layout is NEW_LAYOUT:
+        with pytest.raises(library.LibraryError, match="invalid_argument"):
+            again("Second checks.")
+        assert read().body_markdown == before
+    else:
+        again("Second checks.")
+        assert "First checks." in read().body_markdown and "## Build\n\nSecond checks.\n" in read().body_markdown
+
+
+def test_a_block_left_open_in_the_old_layout_takes_in_no_section_below_it(shared_build):
+    _, read, edit, save = shared_build
+    edit(OLD_LAYOUT)
+    first = save(OLD_LAYOUT.replace("Old checks.", "```sh\nmake"), read().version)
+
+    def shown():
+        return [name for name, _ in library.sections(markdown=read().body_markdown) if name.startswith("## ")]
+
+    assert shown() == [line for line in OLD_LAYOUT.splitlines() if line.startswith("## ")]
+    before = shown()
+    save("All checks passed.", first.version)
+    assert shown() == before and "make" not in read().body_markdown
+
+
+@layouts
+@pytest.mark.parametrize("opened", ["```sh", "<!-- The user's"], ids=["a fence", "a comment"])
+@pytest.mark.parametrize("by", ["the user", "Build"])
+def test_a_report_never_replaces_the_sections_that_an_open_block_took_in(store, shared_build, layout, opened, by):
+    """The block takes in every section below it. Build's next save closes it with those sections inside."""
+    scope, _ = store
+    _, read, edit, save = shared_build
+    edit(layout.replace("Old checks.", ""))
+    save(layout.replace("Old checks.", "First checks."), read().version)
+    opened_page = read().body_markdown.replace("First checks.", f"First checks.\n\n{opened}")
+    if by == "the user":
+        edit(opened_page)
+    else:
+        # The earlier build stored a page with the block open.
+        with write_transaction(db_uri=scope["db_uri"]) as db:
+            page = db.get(LibraryPageRow, read().page_id)
+            library._save_version(session=db, page=page, body=opened_page.encode(), at=datetime.now(UTC),
+                                  actor=PageActor(kind="session", id="build"), base_version=page.head_version)
+            publish_library_page_after_commit(session=db, page_id=page.page_id)
+    save(f"{read().body_markdown}\n## Needs your word\n\n- [q9] Close the block?\n", read().version)
+    try:
+        save("All checks passed.", read().version)
+    except library.LibraryError as refused:
+        assert layout is NEW_LAYOUT and refused.code == "invalid_argument"
+    body = read().body_markdown
+    for kept in ("The replay recovered every row.", "The first part passed.", "The retry loses rows.", "Signed off as version 2"):
+        assert kept in body
+
+
+def test_a_report_after_the_users_edit_goes_beside_the_one_in_the_old_layout(shared_build):
+    _, read, edit, save = shared_build
+    edit(OLD_LAYOUT)
+    save("The replay passed twice.", read().version)
+    above = "## Earlier description"
+    assert read().body_markdown == OLD_LAYOUT.replace(above, f"## Build\n\nThe replay passed twice.\n\n{above}")
+
+
 def test_a_second_attempts_report_never_replaces_the_firsts(store, shared_build):
     scope, project = store
     item, read, _, save = shared_build
@@ -591,6 +723,24 @@ def test_autos_decisions_stay_in_the_section_of_the_agent_that_asked(store, shar
         "The last checks.", "### Decisions", "Signed off Build's work.", "Approved Build's plan as written.",
         "- Keep the cursor, because the retry reads it.",
     ]
+
+
+def test_autos_first_decision_for_a_stage_goes_above_the_sessions_started_from_it(store, shared_build):
+    scope, project = store
+    item, read, edit, _ = shared_build
+    # The first start of Session 1 failed, so its number went to the next session.
+    for session_id, stage in (("failed", "start_work"), ("part", "build")):
+        join_work_item(**scope, work_item_id=item.id, session_id=session_id)
+        link = SubSessionLink(parent_session_id=stage, root_agent=stage, numbers=(1,), may_write=False)
+        with write_transaction(db_uri=scope["db_uri"]) as db:
+            db.add(FactorySessionRow(session_id=session_id, user_id=scope["owner_user_id"], project_id=project,
+                                     projection={"sub_session": link.model_dump(mode="json")}))
+    edit("# T\n\n## Plan\n\nSeen.\n\n## Session 1\n\nThe part passed.\n")
+    with write_transaction(db_uri=scope["db_uri"]) as db:
+        library.append_auto_decision(session=db, item=item, stage="build", line="Approved.", summary="Approved.",
+                                     at=datetime(2026, 12, 28, 12, 0, tzinfo=UTC))
+    assert [line for line in read().body_markdown.splitlines() if line.startswith("## ")] == [
+        "## Plan", "## Build", "## Session 1"]
 
 
 def test_a_new_question_goes_below_the_stages_and_above_the_change_log(shared_build):

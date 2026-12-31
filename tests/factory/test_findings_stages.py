@@ -1,10 +1,13 @@
 """Place a stage's section on the Findings as text, with no store."""
 
+from itertools import permutations
+
 import pytest
 
 from cowork.factory.findings_section import read_needs_your_word
 from cowork.factory.findings_stages import (
-    dated_decisions, demoted, holds_only_dated_decisions, section_text, with_decisions, with_section, with_sections_added_since,
+    dated_decisions, demoted, holds_only_dated_decisions, section_text, with_decisions, with_report_in_the_old_layout,
+    with_section, with_sections_added_since,
 )
 from cowork.factory.handoffs import flow_agents, stage_names
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, WorkItemCreate
@@ -15,15 +18,19 @@ store = test_work_items.store
 
 STAGES = ("Plan", "Build", "Review")
 TITLE = "# Findings · Keep the cursor\n"
+#: The agents above each session, its stage first. Session 3 started from Session 1.
+SESSIONS = {
+    "Session 1": ("Build",), "Session 2": ("Build",), "Session 3": ("Build", "Session 1"), "Session 4": ("Review",),
+}
 
 
 def headings(markdown):
     return [line for line in markdown.splitlines() if line.startswith("## ")]
 
 
-def placed(markdown, *titles, follows=None):
+def placed(markdown, *titles, sessions=SESSIONS):
     for title in titles:
-        markdown = with_section(markdown, title=title, text=f"By {title}.", stages=STAGES, follows=follows)
+        markdown = with_section(markdown, title=title, text=f"By {title}.", stages=STAGES, sessions=sessions)
     return markdown
 
 
@@ -74,25 +81,48 @@ def test_a_new_stage_goes_above_the_shared_sections_log_on_a_page_in_the_old_lay
     assert headings(page) == ["## Decisions", "## Findings", "## Build", "## Change log", "## Earlier findings"]
 
 
-def test_a_section_that_follows_another_goes_below_it_and_the_sessions_that_already_do():
-    page = placed(TITLE + "\n## Change log\n", "Plan", "Build", "Review")
-    page = placed(page, "Session 1", "Session 2", follows="Build")
+def test_a_sessions_section_goes_below_its_stage_and_the_sessions_already_there():
+    page = placed(TITLE + "\n## Change log\n", "Plan", "Build", "Review", "Session 1", "Session 2")
     assert headings(page) == ["## Plan", "## Build", "## Session 1", "## Session 2", "## Review", "## Change log"]
     # A session can follow a session. Its section stays flat.
-    page = placed(page, "Session 3", follows="Session 1")
+    page = placed(page, "Session 3")
     assert headings(page)[1:5] == ["## Build", "## Session 1", "## Session 2", "## Session 3"]
-    assert placed(page, "Session 2", follows="Plan") == page
+    assert placed(page, "Session 2", sessions={"Session 2": ("Plan",)}) == page
 
 
-def test_a_section_whose_parent_is_not_on_the_page_goes_where_a_new_section_goes():
-    page = placed(TITLE + "\n## Change log\n", "Plan")
-    page = placed(page, "Session 1", follows="Build")
+def test_a_session_whose_stage_is_not_on_the_page_goes_in_its_stages_place():
+    page = placed(TITLE + "\n## Change log\n", "Plan", "Session 1")
     assert headings(page) == ["## Plan", "## Session 1", "## Change log"]
+    page = placed(TITLE + "\n## Change log\n", "Plan", "Review", "Session 1")
+    assert headings(page) == ["## Plan", "## Session 1", "## Review", "## Change log"]
+
+
+@pytest.mark.parametrize(("written", "order"), [
+    (("Plan", "Session 1", "Build"), ("Plan", "Build", "Session 1")),
+    (("Session 1", "Build"), ("Build", "Session 1")),
+    (("Plan", "Session 1", "Build", "Session 2"), ("Plan", "Build", "Session 1", "Session 2")),
+    (("Session 4", "Session 1", "Build", "Review"), ("Build", "Session 1", "Review", "Session 4")),
+    (("Session 1", "Session 4", "Review", "Build"), ("Build", "Session 1", "Review", "Session 4")),
+    (("Build", "Session 3", "Review", "Session 1"), ("Build", "Session 1", "Session 3", "Review")),
+], ids=["below an earlier stage", "with no other stage", "with a later session of its own", "two stages",
+        "two stages, the later one first", "a session with a session of its own"])
+def test_an_agent_that_writes_after_its_session_goes_above_it(written, order):
+    page = placed(TITLE + "\n## Change log\n", *written)
+    assert page == TITLE + "".join(f"\n## {title}\n\nBy {title}.\n" for title in order) + "\n## Change log\n"
+
+
+def test_the_sections_stand_in_one_order_whoever_writes_first():
+    """Each stage stands in flow order with its own sessions below it, and each session below the one it started from."""
+    for written in permutations(("Plan", "Build", "Review", "Session 1", "Session 3", "Session 4")):
+        assert headings(placed(TITLE, *written)) == [
+            "## Plan", "## Build", "## Session 1", "## Session 3", "## Review", "## Session 4"], written
 
 
 def test_a_later_stage_goes_below_the_sessions_of_the_stage_before_it():
-    page = placed(placed(TITLE, "Build"), "Session 1", "Session 12", follows="Build")
-    assert headings(placed(page, "Review")) == ["## Build", "## Session 1", "## Session 12", "## Review"]
+    page = f"{TITLE}\n## Build\n\nBy Build.\n\n## Session 1\n\nBy it.\n\n## Session 12\n\nBy it.\n"
+    for sessions in ({}, SESSIONS):
+        assert headings(placed(page, "Review", sessions=sessions)) == [
+            "## Build", "## Session 1", "## Session 12", "## Review"]
 
 
 def test_a_section_is_replaced_where_it_stands_with_the_rest_byte_for_byte():
@@ -110,8 +140,49 @@ def test_the_sections_the_other_side_added_join_the_page():
     base = TITLE + "\n## Plan\n\nSeen.\n"
     mine = placed(base, "Review").replace("Seen.", "Mine.")
     other = placed(base, "Build", "Review", "Change log").replace("Seen.", "Theirs.")
-    merged = with_sections_added_since(mine, base=base, other=other, stages=STAGES)
+    merged = with_sections_added_since(mine, base=base, other=other, stages=STAGES, sessions={})
     assert merged == placed(mine, "Build", "Change log")
+
+
+def test_a_session_that_the_other_side_added_comes_back_below_the_section_it_followed():
+    base = placed(TITLE + "\n## Change log\n", "Plan", "Build", "Review")
+    mine = base.replace("By Build.", "By Build.\n\nMy note.")
+    merged = with_sections_added_since(mine, base=base, other=placed(base, "Session 1", "Session 3"), stages=STAGES, sessions={})
+    assert merged == mine.replace("My note.", "My note.\n\n## Session 1\n\nBy Session 1.\n\n## Session 3\n\nBy Session 3.")
+
+
+def test_a_stage_that_the_other_side_added_comes_back_above_its_session():
+    base = placed(TITLE, "Plan", "Session 1")
+    mine = base.replace("By Plan.", "By Plan.\n\nMy note.")
+    merged = with_sections_added_since(mine, base=base, other=placed(base, "Build"), stages=STAGES, sessions={})
+    assert merged == mine.replace("My note.", "My note.\n\n## Build\n\nBy Build.")
+
+
+def test_a_session_that_the_other_side_added_goes_below_the_session_it_started_from():
+    """Session 3 started from Session 1 and wrote first, so only the work item knows that Session 1 goes above it."""
+    base = placed(TITLE, "Build", "Session 3")
+    mine = base.replace("By Build.", "By Build.\n\nMy note.")
+    merged = with_sections_added_since(mine, base=base, other=placed(base, "Session 1"), stages=STAGES, sessions=SESSIONS)
+    assert merged == mine.replace("My note.", "My note.\n\n## Session 1\n\nBy Session 1.")
+
+
+OLD_REPORT = "# T\n\n## Findings\n\n### Plan\n\nSeen.\n\n### **Build**\nOld.\n\n### Review\n\nLooked.\n\n## Change log\n"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["LF", "CRLF"])
+def test_a_report_in_the_old_layout_is_replaced_where_it_stands(newline):
+    page = OLD_REPORT.replace("\n", newline)
+    assert with_report_in_the_old_layout(page, stage="Build", report="New.\n\n```\nmake") == OLD_REPORT.replace(
+        "\nOld.", "\n\nNew.\n\n```\nmake\n```").replace("\n", newline)
+
+
+@pytest.mark.parametrize("page", [
+    OLD_REPORT.replace("### **Build**", "### Answer"), OLD_REPORT.replace("### Review", "### Build"),
+    OLD_REPORT.replace("## Findings", "## Decisions"), OLD_REPORT.replace("### **Build**", "```\n### Build\n```"), TITLE,
+    OLD_REPORT.replace("Old.", "```sh\nmake"), OLD_REPORT.replace("Old.", "<!-- Old."),
+], ids=["none", "two", "under another section", "in an example", "a new page", "an open example", "an open comment"])
+def test_a_page_without_one_old_report_of_the_stage_has_none_to_replace(page):
+    assert with_report_in_the_old_layout(page, stage="Build", report="New.") is None
 
 
 def test_an_open_example_never_takes_the_sections_below_it():
@@ -141,6 +212,11 @@ def test_headings_in_an_example_or_a_comment_are_no_sections():
 def test_demoted_headings_start_no_section_of_the_page(text, below):
     assert demoted(text) == below
     assert read_needs_your_word(demoted(text)) == []
+
+
+def test_a_report_below_a_stages_old_heading_starts_no_stage_of_its_own():
+    assert demoted("# Report\n\n### Checks\n", highest=4) == "#### Report\n\n###### Checks\n"
+    assert demoted("#### Checks\n", highest=4) == "#### Checks\n"
 
 
 def test_decisions_go_newest_first_under_one_heading():

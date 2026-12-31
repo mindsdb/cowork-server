@@ -217,8 +217,8 @@ def coordinator_start_line(*, label: str) -> str:
         "and say which you read in repositories_from. Give as the reason one plain sentence on what the work changes, "
         "since its card shows it as what Plan will do. "
         f'When the user types "{suggest}", the user just added that to-do: read it with '
-        "work_item_get and store your suggestion with work_item_suggest, with its repositories and its reason as for "
-        "a work item. Each line names the item by its short id, "
+        "work_item_get and store your suggestion with work_item_suggest, with its repositories, its reason and your "
+        "notes for Plan as for a work item. Each line names the item by its short id, "
         "the first eight characters of the id work_item_list gives, and neither asks you to start anything. "
         "On either line, first store a suggestion with work_item_suggest for every other unstarted work item and open "
         "to-do of this project that has none, then answer the line, so one added while you were stopped or not running "

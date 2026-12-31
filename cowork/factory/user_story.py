@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 from sqlalchemy import ColumnElement, and_, func, or_
 from sqlmodel import Session, col, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from cowork.factory.models import AskRow, FactoryWorkItemRow, PageVersionRow
 from cowork.factory.work_item_contracts import WorkItem
@@ -42,16 +43,22 @@ def plan_signed_off() -> ColumnElement[bool]:
     )
 
 
-def newest_plan_sign_off(*, session: Session, item: WorkItem | FactoryWorkItemRow) -> AskRow | None:
-    """The sign-off of the Plan's draft that the user signed off last (``plan_signed_off``), or None before any."""
-    return session.exec(select(AskRow).where(
+def plan_sign_offs(*, item: WorkItem | FactoryWorkItemRow) -> SelectOfScalar[AskRow]:
+    """The query of the work item's sign-offs of a Plan's draft (``plan_signed_off``), newest first."""
+    return select(AskRow).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
         plan_signed_off(),
-    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+    ).order_by(col(AskRow.opened_seq).desc())
+
+
+def newest_plan_sign_off(*, session: Session, item: WorkItem | FactoryWorkItemRow) -> AskRow | None:
+    """The sign-off of the Plan's draft that the user signed off last (``plan_signed_off``), or None before any."""
+    return session.exec(plan_sign_offs(item=item).limit(1)).first()
 
 
 def signed_version_line(version: int) -> str:
-    """The line that stands in place of the signed plan wherever a text names it: the version that holds it."""
+    """What an ask that a sign-off opens says in place of the plan: the version that holds the plan signed off last.
+    A page keeps no such line, since the next sign-off makes it wrong."""
     return f"The signed plan is version {version} of the User story."
 
 

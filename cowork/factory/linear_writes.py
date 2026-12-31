@@ -5,7 +5,7 @@ import hashlib
 import json
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from uuid import uuid4
@@ -32,6 +32,9 @@ from cowork.factory.handoffs import (
     approved_start_draft, current_flow_session, latest_writer_plan, signed_draft_in_transaction,
 )
 from cowork.factory.library import LibraryError, read_user_story_in_transaction, save_note_text_in_transaction
+from cowork.factory.library_linear_markdown import (
+    escape_text, inline_references, parse_page, replace_spans, shown_text,
+)
 from cowork.factory.linear_contracts import (
     LINEAR_DECISIONS, LINEAR_DESCRIPTION_MAX_CHARS, LINEAR_TITLE_MAX_CHARS, LinearBinding, LinearCard, LinearChange,
     LinearCreateInput, LinearDraft, LinearPart, LinearPartsCard, LinearRefusal, LinearTextChange, LinearTicketCard,
@@ -57,6 +60,9 @@ from cowork.services.projects import ProjectNotFoundError
 WRITE_ALLOWANCE_SECONDS = 30
 #: Why a newer request withdrew the card, in the engine's own words.
 _SUPERSEDED = "Superseded by a newer request"
+#: How an image's address starts when the image isn't a file on this computer: it is on the web, or the address holds
+#: the image's own bytes.
+_NOT_LOCAL = ("https:", "http:", "data:")
 _CARD: TypeAdapter[LinearCard] = TypeAdapter(LinearCard)
 
 
@@ -71,11 +77,12 @@ def _bind(*, db: Session, row: AskRow, **changes: object) -> None:
 
 def _same_write(*, row: AskRow, card: LinearCard) -> bool:
     """Whether the row's card asks for the same change. The team's name and the text the person published are no part
-    of what an agent asks for, and neither is a ticket's description, which follows the User story. The sub-issues keep
+    of what an agent asks for. Neither is a ticket's text: its description follows the User story, and its title can be
+    the person's own (``_ticket_title``), while the fingerprint holds the title the agent asked for. The sub-issues keep
     the priority their card opened with."""
     ignored = {"team_name", "published"}
     if card.kind == "ticket":
-        ignored |= {"description", "story_version"}
+        ignored |= {"title", "description", "story_version", "replaces_story"}
     elif card.kind == "sub_issues":
         ignored.add("priority")
     return _CARD.validate_python(row.linear_write).model_dump(exclude=ignored) == card.model_dump(exclude=ignored)
@@ -191,28 +198,30 @@ def refresh_ticket_priority_in_transaction(*, db: Session, work_item_id: str, pr
 
 @dataclass(frozen=True)
 class _TicketText:
-    """The description a ticket's card shows, and the version of the User story it was read at."""
+    """The description a ticket's card shows, the version of the User story it was read at, and whether an edit of it
+    takes other text off that page. The names are the card's own (``LinearTicketCard``)."""
 
     description: str
     story_version: int
+    replaces_story: bool
 
 
 def _ticket_text(*, db: Session, item: WorkItem) -> _TicketText:
     """The ticket's description: the User story as it stands, without the characters that show nothing on a card.
 
     A plan signed off before the sign-off saved it as the User story is there among other text, so its ticket takes
-    the draft the person signed, until an edit they make on the card is saved as the User story. A text the card
-    can't show whole refuses with what to do about it."""
+    the draft the person signed, until an edit they make on the card is saved as the User story. That save replaces the
+    other text, which ``replaces_story`` says. A text the card can't show whole refuses with what to do about it."""
     story = read_user_story_in_transaction(session=db, item=item)
     if story is None:
         raise LinearRefusal("not_allowed: the work item has no User story")
-    text = story.markdown
+    text, replaces_story = story.markdown, False
     if (signed_story_version(session=db, work_item_id=item.id) is None
             and not ticket_edit_saved(session=db, work_item_id=item.id, page_id=story.page_id)):
         signed = signed_draft_in_transaction(session=db, item=item)
         if signed is None:
             raise LinearRefusal("not_allowed")
-        text = signed.draft
+        text, replaces_story = signed.draft, signed.draft != story.markdown
     text = strip_hidden_characters(text=text)
     if len(text) > LINEAR_DESCRIPTION_MAX_CHARS:
         raise LinearRefusal(f"invalid_argument: the User story holds {len(text):,} characters, and a Linear description "
@@ -220,7 +229,20 @@ def _ticket_text(*, db: Session, item: WorkItem) -> _TicketText:
     if (line := _hidden_line(text)) is not None:
         raise LinearRefusal(f"invalid_argument: the User story, line {line} holds text that looks like a credential, "
                             "which the card can't show in full. Ask the person to take it out of the User story.")
-    return _TicketText(description=text, story_version=story.version)
+    return _TicketText(description=text, story_version=story.version, replaces_story=replaces_story)
+
+
+def _ticket_title(*, db: Session, item: WorkItem, asked: str) -> str:
+    """The title a new ticket card opens with: the one the person last approved for the same request, or the one the
+    agent asks for when they approved none. A request with another title is another proposal, so its card shows that
+    title. An approved card here made no ticket, since a work item that has one opens no card
+    (``_authorize_ticket``)."""
+    row = db.exec(select(AskRow).where(
+        AskRow.work_item_id == item.id, AskRow.decision == "create_ticket",
+        col(AskRow.linear_binding)["fingerprint"].as_string() == _request_fingerprint(LinearCreateInput(title=asked)),
+    ).order_by(col(AskRow.opened_seq).desc()).limit(1)).first()
+    published = LinearTicketCard.model_validate(row.linear_write).published if row is not None else None
+    return published.title if published is not None else asked
 
 
 def refresh_ticket_story_in_transaction(*, db: Session, page: LibraryPageRow) -> None:
@@ -238,7 +260,8 @@ def refresh_ticket_story_in_transaction(*, db: Session, page: LibraryPageRow) ->
     except (WorkItemNotFound, LinearRefusal):
         return
     for row in rows:
-        row.linear_write = {**row.linear_write, "description": text.description, "story_version": text.story_version}
+        card = LinearTicketCard.model_validate(row.linear_write).model_copy(update=asdict(text))
+        row.linear_write = card.model_dump(mode="json")
         _bind(db=db, row=row, story_version=text.story_version)
 
 
@@ -381,6 +404,14 @@ def _parts_card(*, db: Session, target: _Target, scope: SessionScope, session_id
 
 def _fingerprint(tool_name: str, data: object) -> str:
     return hashlib.sha256(json.dumps([tool_name, data], ensure_ascii=True, sort_keys=True).encode()).hexdigest()
+
+
+def _request_fingerprint(args: LinearCreateInput | LinearUpdateInput) -> str:
+    """What the agent asked for. A ticket's description is Cowork's, so two calls that differ only in theirs ask for the
+    same ticket."""
+    if isinstance(args, LinearUpdateInput):
+        return _fingerprint(LINEAR_UPDATE_TOOL, args.model_dump())
+    return _fingerprint(LINEAR_CREATE_TOOL, args.model_dump(exclude={"description"}))
 
 
 def _texts(shown: LinearCard | LinearDraft) -> Iterator[tuple[str, str]]:
@@ -533,22 +564,19 @@ def _prepare(*, db: Session, session_id: str, scope: SessionScope, tool_name: st
     team_name = preview.team_name if preview is not None and current else None
     card: LinearCard
     story_version = None
-    asked = args.model_dump()
     if isinstance(args, LinearCreateInput):
         _authorize_ticket(db=db, target=target, scope=scope, session_id=session_id)
         text = _ticket_text(db=db, item=target.item)
         story_version = text.story_version
-        card = LinearTicketCard(team=target.team, team_name=team_name, priority=target.item.priority, title=args.title,
-                                description=text.description, story_version=story_version)
-        # The card's description is Cowork's, so two calls that differ only in theirs ask for the same ticket.
-        del asked["description"]
+        card = LinearTicketCard(team=target.team, team_name=team_name, priority=target.item.priority,
+                                title=_ticket_title(db=db, item=target.item, asked=args.title), **asdict(text))
     else:
         _authorize_update(target=target, args=args)
         if preview is None or not current:
             raise LinearRefusal("go_changed")
         card = LinearUpdateCard(team=target.team, team_name=team_name, issue=args.issue, changes=preview.changes)
     return _open(db=db, target=target, scope=scope, session_id=session_id, ask_id=ask_id, tool_name=tool_name,
-                 card=card, fingerprint=_fingerprint(tool_name, asked), hook=hook, call=call,
+                 card=card, fingerprint=_request_fingerprint(args), hook=hook, call=call,
                  description_digest=preview.description_digest if preview is not None else None,
                  story_version=story_version)
 
@@ -685,7 +713,7 @@ def _approved(*, db: Session, scope: SessionScope, session_id: str, ask_id: str,
     if args.parent is None:
         _authorize_ticket(db=db, target=target, scope=scope, session_id=session_id)
         if (card.kind != "ticket" or card.published is None or target.item.priority != binding.priority
-                or card.title != args.title):
+                or binding.fingerprint != _request_fingerprint(args)):
             raise LinearRefusal("go_changed")
         return _Approved(target, card, binding, card.published)
     current, fingerprint = _parts_card(db=db, target=target, scope=scope, session_id=session_id)
@@ -742,6 +770,20 @@ def _needs_new_issue_id(*, approved: _Approved, earlier: LinearBinding, provider
                         "Archive it in Linear to create another, or select that team in the Project to link it.")
 
 
+def _without_local_images(*, markdown: str) -> str:
+    """The description as Linear gets it. An image that is a file on this computer opens for nobody there, so its
+    caption, or its file's name when it has none, stands in its place. Every other image and the text in code stay as
+    they are. The card and the User story keep the image itself."""
+    page = parse_page(body=inline_references(markdown=markdown), outbound=False)
+    local = [image for image in page.images if not image.href.lower().startswith(_NOT_LOCAL)]
+    if not local:
+        return markdown
+    return replace_spans(body=page.body, patches=[
+        (image.start, image.end, escape_text(text=shown_text(text=image.text.strip(), href=image.href)))
+        for image in local
+    ])
+
+
 def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call: _Call,
               args: LinearCreateInput | LinearUpdateInput) -> dict:
     """Make the approved write once. Its UUID is reserved before the first request, so a reply lost after Linear took
@@ -786,10 +828,11 @@ def _complete(*, session_id: str, scope: SessionScope, ask_id: str, call: _Call,
                 source = provider.update(args, approved.card.changes, approved.binding.description_digest)
             else:
                 assert draft is not None
+                description = _without_local_images(markdown=draft.description)
 
                 def create(id: str) -> SourceLink:
                     return provider.create(id=id, parent=args.parent, priority=approved.binding.priority,
-                                           title=draft.title, description=draft.description)
+                                           title=draft.title, description=description)
                 try:
                     source = create(provider_id)
                 except ReservedIssueArchived:

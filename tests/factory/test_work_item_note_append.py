@@ -229,6 +229,22 @@ async def test_the_projects_coordinator_appends_and_no_other_caller_does(
     assert versions(factory_home, other.notes_page_id) == [(1, None, "user", scope.user_id)]
 
 
+async def test_a_coordinator_that_a_replacement_took_over_from_adds_nothing(
+    caller, factory_home, factory_work_item_project,
+):
+    item, scope, client = note_item(caller, factory_work_item_project)
+    replaced = coordinator_of(scope)
+    assert await mcp.library_call(client, replaced, TOOL, work_item_id=item.id, markdown="From the first") == {"version": 2}
+    current = coordinator_of(scope, "coord-2")
+
+    assert await mcp.library_call(client, replaced, TOOL, work_item_id=item.id, markdown="Too late") == "wrong_agent"
+
+    assert note_text(factory_home, item.notes_page_id) == f"{ORIGINAL}\n\nFrom the first"
+    assert versions(factory_home, item.notes_page_id)[-1] == (2, 1, "session", "coord")
+    assert len(note_reports(factory_home, item.notes_page_id)) == 1
+    assert await mcp.library_call(client, current, TOOL, work_item_id=item.id, markdown="From the next") == {"version": 3}
+
+
 @pytest.mark.parametrize("wrong", [
     "another work item's note", "the work item's findings page", "no page", "another owner", "another project",
     "another work item",
@@ -435,21 +451,21 @@ async def test_library_write_refuses_a_user_story_and_names_what_changes_one(cal
     ]
 
 
-def test_two_sessions_appending_at_once_both_land_every_line(caller, factory_home, factory_work_item_project):
+def test_two_calls_appending_at_once_both_land_every_line(caller, factory_home, factory_work_item_project):
     item, scope, _ = note_item(caller, factory_work_item_project)
     tool = mcp_tools.TOOLS[TOOL]
     names = ("first", "second")
     scope = replace(scope, flow_agent="coordinator", work_item_id=None)
-    scopes = {name: replace(scope, launch_seq=mcp.launch(scope, name, name).row.seq) for name in names}
+    scope = replace(scope, launch_seq=mcp.launch(scope, "coord", "coord").row.seq)
     barrier = Barrier(2)
 
     def five_lines(name):
         answers = []
         for number in range(5):
-            # Both sessions start each round together, so every round, not only the first, contests the write.
+            # Both calls start each round together, so every round, not only the first, contests the write.
             barrier.wait(timeout=5)
             answers.append(tool.handler(
-                mcp_tools.caller_for(session_id=name, scope=scopes[name]),
+                mcp_tools.caller_for(session_id="coord", scope=scope),
                 tool.input_model(work_item_id=item.id, markdown=f"{name} line {number}"),
             ).model_dump())
         return answers
@@ -465,7 +481,7 @@ def test_two_sessions_appending_at_once_both_land_every_line(caller, factory_hom
     assert sorted(lines[1:]) == sorted(f"{name} line {number}" for name in names for number in range(5))
     saved = versions(factory_home, item.notes_page_id)
     assert [(version, base) for version, base, _, _ in saved] == [(1, None), *((n, n - 1) for n in range(2, 12))]
-    assert sorted(actor for _, _, kind, actor in saved[1:] if kind == "session") == ["first"] * 5 + ["second"] * 5
+    assert {(kind, actor) for _, _, kind, actor in saved[1:]} == {("session", "coord")}
     reports = note_reports(factory_home, item.notes_page_id)
     assert [data["version"] for _, _, _, data in reports] == list(range(2, 12))
     assert {data["concurrent_with"] for _, _, _, data in reports} == {None}
@@ -515,9 +531,9 @@ def test_the_contract_marker_names_the_tool_and_the_drafts_bound():
     assert marker in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / f"{marker}.md").read_text(encoding="utf-8") == (
         "The MCP server serves work_item_note_append to the project's coordinator, which adds Markdown the user asked for to "
-        "a work item's User story, above its State section, or at the end of its Acceptance criteria when the Markdown is "
-        "only checkbox items, as one version and answers its version. Each append emits report.written with report_kind "
-        "user_story. Plan's sign-off takes a "
+        "a work item's User story, above its State section, at the end of that section when the Markdown starts with a "
+        "State heading, or at the end of its Acceptance criteria when the Markdown is only checkbox items, as one version "
+        "and answers its version. Each append emits report.written with report_kind user_story. Plan's sign-off takes a "
         f"draft of up to {START_DRAFT_MAX_CHARS:,} characters, which becomes the User story's next version when "
         "the user signs off.\n"
     )

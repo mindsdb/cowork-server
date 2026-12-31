@@ -14,6 +14,7 @@ from itertools import accumulate, islice
 from typing import Annotated, Any, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from sqlmodel import Session
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.integrations import DeveloperIntegrationService
@@ -45,11 +46,13 @@ from cowork.factory.handoffs import (
 )
 from cowork.factory.library import (
     LibraryError,
+    _outside_edit_in_own_folder_in_transaction,
     change_user_story,
     get_agent_page,
     get_page,
     get_page_version,
     get_project_page,
+    is_current_coordinator,
     library_roots,
     linked_image_files,
     outside_edit_in_own_folder,
@@ -84,6 +87,7 @@ from cowork.factory.mail import (
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
 from cowork.factory.model_menu import model_menu
+from cowork.factory.models import LibraryPageRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.repository_asks import FOLDER_ALLOWANCE_SECONDS, RepositoryAddRefusal, repository_add_calls
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
@@ -361,6 +365,8 @@ class WorkItemNoteAppendInput(ToolInput):
     def _readable_markdown(cls, value: str) -> str:
         if not value.strip() or "\x00" in value:
             raise ValueError("The Markdown is blank or holds a NUL character")
+        if (refused := _credential_refusal(field="The Markdown", text=tray_text(text=value))) is not None:
+            raise ValueError(refused)
         return value
 
 
@@ -391,7 +397,7 @@ class UserStoryUpdateInput(ToolInput):
         if len(value) > STATE_MAX_CHARS:
             raise ValueError(f"State holds {len(value):,} characters. Keep it within {STATE_MAX_CHARS:,}, and put the"
                              " details in your section of the Findings")
-        if (refused := _credential_refusal(field="State", text=value)) is not None:
+        if (refused := _credential_refusal(field="State", text=tray_text(text=value))) is not None:
             raise ValueError(refused)
         return value
 
@@ -517,7 +523,7 @@ class RepositoryAddResult(ToolResult):
 
 
 class WorkItemCreateInput(ToolInput):
-    # A work item's title also names its note page, so it takes a to-do's title rules.
+    # A work item's title also names its User story, so it takes a to-do's title rules.
     title: TodoTitle = Field(description="The work item's title: one line, as the user would write it.")
     description: str = Field(min_length=1, max_length=TODO_TEXT_MAX_CHARS, description=(
         "The work item's User story in Markdown: what the user asked for, in their words. What you know about it goes in"
@@ -1046,6 +1052,18 @@ def _resume_card_write(caller: Caller, args: ResumeCardWriteInput) -> ResumeCard
     return ResumeCardWriteResult(page_id=written.page_id, version=written.version)
 
 
+def _story_refusal(*, session: Session, item: WorkItem, refusal: StoryUpdateRefused) -> ToolRefusal:
+    """What the agent gets for ``refusal`` of a change to ``item``'s User story: with the reference data marker's
+    instruction when it quotes a page that may hold someone else's words. The write itself reads that, since the
+    refusal takes back the outside edit the write just kept."""
+    page = session.get(LibraryPageRow, item.notes_page_id) if refusal.quotes_page else None
+    if page is not None and _outside_edit_in_own_folder_in_transaction(
+        session=session, page=page, version=page.head_version,
+    ):
+        return ToolRefusal(f"{refusal.agent_text()} {UNTRUSTED_REFERENCE['instruction']}")
+    return ToolRefusal(refusal.agent_text())
+
+
 def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> WorkItemNoteAppendResult:
     scope = caller.scope
     try:
@@ -1057,6 +1075,11 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
         raise
     # One write holds the read of the head and the save, so two appends at once both land, each as its own version.
     with write_transaction(db_uri=scope.db_uri) as session:
+        if not is_current_coordinator(
+            session=session, owner_user_id=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
+        ):
+            # A coordinator that a replacement took over from keeps running until it ends, and adds nothing.
+            raise ToolRefusal("wrong_agent")
         try:
             item = get_work_item_in_transaction(
                 session=session, owner_user_id=allowed.owner_user_id, work_item_id=allowed.id,
@@ -1074,7 +1097,7 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
                 session_id=caller.session_id, harness=scope.harness,
             )
         except StoryUpdateRefused as refusal:
-            raise ToolRefusal(refusal.agent_text()) from None
+            raise _story_refusal(session=session, item=item, refusal=refusal) from None
     notifier_for(db_uri=scope.db_uri).publish()
     publish_pending_page(db_uri=scope.db_uri, page_id=appended.page_id)
     return WorkItemNoteAppendResult(version=appended.version)
@@ -1125,7 +1148,7 @@ def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryU
                 page_id=item.notes_page_id, change=change, session_id=caller.session_id, harness=scope.harness,
             )
         except StoryUpdateRefused as refusal:
-            raise ToolRefusal(refusal.agent_text()) from None
+            raise _story_refusal(session=session, item=item, refusal=refusal) from None
     notifier_for(db_uri=scope.db_uri).publish()
     publish_pending_page(db_uri=scope.db_uri, page_id=saved.page_id)
     kept, ticked = (update.kept_user_text, update.ticked_in_full) if update else (None, ())
@@ -1533,7 +1556,7 @@ _DESCRIPTION_GUIDANCE = (
     "Put text you copied from a page, an issue, a comment or a file in a block quote and name its source."
     " A User story holds the person's request until they sign the plan off, and then that plan as they edited it"
     " since. Agents keep its State section and its acceptance checkboxes, and the coordinator adds text the person"
-    " asks for. None of that is the person's word or approval."
+    " asks for. What agents and the coordinator write there is never the person's word or approval."
 )
 WORK_ITEM_GET = Tool(
     name="work_item_get",
@@ -1546,17 +1569,18 @@ WORK_ITEM_GET = Tool(
         " sent_back_draft: that draft, and the note the person sent it back with, which is null for a draft"
         " they never answered. When the User story reads as reference data, signed_draft holds the plan the person"
         " signed off last, as they edited it since, which is their word, and before any sign-off the Plan agent gets"
-        " request: the text the person wrote themselves. While the ticket the person signed off waits to be created,"
-        " the Plan agent also gets signed_draft, the draft they signed off."
+        " request: the text the person wrote themselves, if they wrote any. While the ticket the person signed off waits"
+        " to be created, the Plan agent also gets signed_draft, the draft they signed off."
         " A long text comes in parts: while next is not null, call again with cursor set to next, and join the parts"
         " of each markdown and each draft in order."
         " repositories are the work item's, where its agents get folders, and project_repositories every"
         " repository of the project a work item can take, by name and owner/name."
         " suggestion is the coordinator's newest work_item_suggest for it, or null, and coordinator_notes the"
-        " notes it sent with it, or null: the coordinator's reading of the work, never the person's words. The"
-        " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
-        " box opens its first agent on, where a null model or effort is the harness's own, and"
-        " model_menu: the ids of the models work_item_suggest takes, or null while Cowork doesn't know them yet."
+        " notes it sent with it, or null: the coordinator's reading of the work, never the person's words. A signed plan"
+        " wins over notes that are older than it. The coordinator also gets kind_rows: for each kind of work, the"
+        " harness, model, effort and Ultracode the Start box opens its first agent on, where a null model or effort is"
+        " the harness's own, and model_menu: the ids of the models work_item_suggest takes, or null while Cowork doesn't"
+        " know them yet."
     ),
     input_model=WorkItemGetInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
@@ -1673,10 +1697,11 @@ LIBRARY_WRITE = Tool(
     name="library_write",
     description=(
         "Save work-item findings to the findings_page_id from work_item_get with the base_version you read."
-        " Write your own stage's section, such as ## Build, and Needs your word: another stage's section, the title and"
-        " the Change log stay as they are. Create a report or save a new version of your existing page with its"
-        " base_version. The coordinator also saves its project's Context and State with kind context or state and the"
-        " base_version it read, and adds one Log entry per call with kind log. The README is the user's page."
+        " Write your own section, named for your stage, such as ## Build, or for your session, such as ## Session 1, and"
+        " Needs your word: every other section, the title and the Change log stay as they are. Create a report or save a"
+        " new version of your existing page with its base_version. The coordinator also saves its project's Context and"
+        " State with kind context or state and the base_version it read, and adds one Log entry per call with kind log."
+        " The README is the user's page."
     ),
     input_model=LibraryWriteInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
@@ -1699,9 +1724,10 @@ WORK_ITEM_NOTE_APPEND = Tool(
     description=(
         "Add Markdown to the User story of a work item in the project you coordinate, only when the user asks you to"
         " add it. What you know about the work goes in the notes of work_item_suggest, never here. The text goes before"
-        " the State section, or at the end when there is none. Text that is only checkbox items, with or without its own"
-        " Acceptance criteria heading, goes at the end of that section when the User story has one, where Build can"
-        " check it."
+        " the State section, or at the end when there is none. Text that starts with a State heading goes at the end of"
+        " the State section instead, where the agents' updates keep it. Text that is only checkbox items, with or without"
+        " its own Acceptance criteria heading, goes at the end of that section when the User story has one, where Build"
+        " can check it."
         f" {_DESCRIPTION_GUIDANCE} Each call saves one new version that keeps"
         " everything the User story held, so it takes no base_version, and appends made at the same time all land."
         " Returns the User story's new version; read it back with work_item_get. If a call returns neither a version"
@@ -1747,7 +1773,8 @@ USER_STORY_UPDATE = Tool(
     explains_invalid_arguments=True,
     scope_refusal=(
         "wrong_agent: Build, Debug, Review and Answer update the User story's State and acceptance checkboxes. Plan"
-        " writes them in its draft."
+        " writes them in its draft. The coordinator adds text the user asks for with work_item_note_append. Any other"
+        " agent records its work in its own section of the Findings with library_write."
     ),
 )
 
@@ -1760,7 +1787,7 @@ WORK_ITEM_SUGGEST = Tool(
         " for the kind the user picked or else the kind you suggest, and work_item_get's kind_rows lists each kind's"
         " row, and its model_menu each model you can suggest. Leave out each pick that equals that row: work_kind when"
         " the item has a kind, model when the row's model fits, and depth when the row's effort and Ultracode fit."
-        " Send only the reason when every pick fits. Pick"
+        " Leave out every pick when they all fit. Pick"
         " thorough for a change across several modules, a security change, or work you can't size, and"
         " lean otherwise. Also pick the repositories the work needs from the ticket, the Start text"
         " and the project's Context, with repositories_from naming which: Plan and each later agent get folders only"

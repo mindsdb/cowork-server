@@ -15,10 +15,12 @@ from cowork.factory.connection_rules import migration_engine
 from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
 from cowork.factory.library_contracts import initial_path, page_folder
 from cowork.factory.linear_contracts import LinearBinding, LinearCreateInput, LinearTicketCard
+from cowork.factory.models import AskRow
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.todos import capture_todo
 from cowork.factory.work_item_contracts import TodoCapture, WorkItemCreate
 from cowork.factory.work_items import create_work_item, get_work_item
+from cowork.factory.write_path import write_transaction
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
 from tests.factory.test_handoffs import asks, running
@@ -31,6 +33,9 @@ api = start_box.api
 
 #: The revision before the one that renames the kind.
 BEFORE = "feac0d64feaf"
+#: The one that renames the kind, and the one that joins it with its siblings.
+RENAMES = "492f85de4b33"
+JOINS = "09f61c61337d"
 PLAN = "# Retry the sync\n\nRetry three times, then show the error."
 
 
@@ -98,16 +103,25 @@ def test_a_store_with_note_pages_migrates_and_its_pages_are_read_edited_and_publ
     assert get_work_item(**scope, work_item_id=todo.id).item_type == "todo"
 
 
-def test_the_documented_rollback_leaves_the_sibling_revisions(factory_home):
-    """FACTORY.md's rollback steps down this revision alone. The sidecar before it knows both siblings."""
+def test_the_documented_rollback_leaves_every_other_revision_applied(factory_home):
+    """FACTORY.md's rollback steps down the rename and what follows it alone. The sidecar before it knows the rest."""
     lineage.run_factory_migrations(db_uri=factory_home.db_uri)
-    downgrade_to(db_uri=factory_home.db_uri, revision=f"492f85de4b33@{BEFORE}")
+    downgrade_to(db_uri=factory_home.db_uri, revision=f"{RENAMES}@{BEFORE}")
     engine = migration_engine(db_uri=factory_home.db_uri)
     try:
         with engine.connect() as connection:
-            assert lineage.factory_heads(connection=connection) == ("b7d2e19c4a06", "ea6485dd20af")
+            heads = lineage.factory_heads(connection=connection)
     finally:
         engine.dispose()
+    script = lineage.factory_script()
+    gone, following = set(), {RENAMES}
+    while following:
+        revision = following.pop()
+        gone.add(revision)
+        following |= script.get_revision(revision).nextrev
+    assert JOINS in gone
+    applied = {step.revision for step in script.iterate_revisions(heads, "base")}
+    assert applied == {step.revision for step in script.walk_revisions()} - gone
     lineage.run_factory_migrations(db_uri=factory_home.db_uri)
 
 
@@ -120,7 +134,7 @@ def older(model: type[BaseModel], *gone: str, **changed) -> type[BaseModel]:
 async def test_a_downgrade_leaves_no_field_on_an_ask_that_the_build_before_refuses(
     caller, api, factory_home, factory_work_item_project, provider, monkeypatch,  # noqa: F811
 ):
-    """One ask the build before can't read fails its whole snapshot, so the downgrade takes the User story's versions
+    """One ask the build before can't read fails its whole snapshot, so the downgrade takes the User story's fields
     off a Plan sign-off that replaces an edit and off a ticket's card, and leaves the rest of both as it was."""
     link_nothing(monkeypatch)
     edited, scope, _, token, client = running(caller, factory_work_item_project)
@@ -132,8 +146,11 @@ async def test_a_downgrade_leaves_no_field_on_an_ask_that_the_build_before_refus
         gate, = (ask for ask in asks(scope) if ask.work_item_id == item.id)
         assert (await answer(web, gate, "sign_off")).status_code == 200
     create = call(scope, sid, LinearCreateInput(title="Retry the sync"))
-    await wait_for_ask(scope, create)
+    card = await wait_for_ask(scope, create)
     create.cancel()
+    with write_transaction(db_uri=scope.db_uri) as db:
+        row = db.get(AskRow, card.ask_id)
+        row.linear_write = {**row.linear_write, "replaces_story": True}
 
     def stored(field: str) -> list[dict]:
         return [json.loads(value) for value, in factory_home.rows(
@@ -143,13 +160,14 @@ async def test_a_downgrade_leaves_no_field_on_an_ask_that_the_build_before_refus
     assert [handoff["then"].pop("replaces_edit", None) for handoff in handoffs] == [2, None]
     assert ([write.pop("story_version") for write in writes], [binding.pop("story_version") for binding in bindings]) == (
         [2], [2])
+    assert [write.pop("replaces_story") for write in writes] == [True]
 
     downgrade_to(db_uri=scope.db_uri, revision=BEFORE)
 
     assert (stored("handoff"), stored("linear_write"), stored("linear_binding")) == (handoffs, writes, bindings)
     then = older(SignOffThen, "replaces_edit")
     for model, rows in ((older(Handoff, then=(then | None, None)), handoffs),
-                        (older(LinearTicketCard, "story_version"), writes),
+                        (older(LinearTicketCard, "story_version", "replaces_story"), writes),
                         (older(LinearBinding, "story_version"), bindings)):
         for row in rows:
             model.model_validate(row)

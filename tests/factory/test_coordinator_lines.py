@@ -309,8 +309,8 @@ def test_the_start_line_keeps_its_rules_and_says_what_each_typed_line_asks():
     ) in line
     assert (
         'When the user types "Suggest a kind of work, a model and a depth for to-do <short id>", the user just added '
-        "that to-do: read it with work_item_get and store your suggestion with work_item_suggest, with its repositories "
-        "and its reason as for a work item."
+        "that to-do: read it with work_item_get and store your suggestion with work_item_suggest, with its repositories, "
+        "its reason and your notes for Plan as for a work item."
     ) in line
     # On either typed line the coordinator first suggests for every other unstarted work item and open to-do that has
     # none, then answers the line, so a resumed coordinator, which keeps this line in its conversation, catches up on

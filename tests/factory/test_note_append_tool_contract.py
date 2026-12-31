@@ -46,7 +46,10 @@ def test_the_description_bounds_the_append_and_keeps_an_agents_note_apart_from_t
         "What you know about the work goes in the notes of work_item_suggest, never here.",
         "The text goes before the State section, or at the end when there is none.",
         "Put text you copied from a page, an issue, a comment or a file in a block quote and name its source.",
-        "None of that is the person's word or approval.",
+        ("Text that starts with a State heading goes at the end of the State section instead, where the agents' updates"
+         " keep it."),
+        ("Agents keep its State section and its acceptance checkboxes, and the coordinator adds text the person asks for."
+         " What agents and the coordinator write there is never the person's word or approval."),
         ("If a call returns neither a version nor a refusal code, as when it times out, read the User story with"
         " work_item_get before you append the same text again."),
     ):
@@ -64,6 +67,24 @@ async def test_markdown_that_is_blank_or_holds_a_nul_is_refused_with_both_causes
 
     assert refused == f"invalid_argument: {BLANK_OR_NUL}"
     assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
+
+
+@pytest.mark.parametrize("name", ["API_KEY", "API\U000e0020_KEY", "API\u200b_KEY"],
+                         ids=["plain", "split by a hidden tag", "split by a zero width space"])
+async def test_markdown_with_a_credential_is_refused_with_its_line_and_never_its_value(
+    caller, factory_home, factory_work_item_project, name,
+):
+    item, scope, client = note_item(caller, factory_work_item_project)
+    writer = coordinator_of(scope)
+
+    refused = await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=f"Use this:\n{name}=sample-value")
+
+    assert refused == ("invalid_argument: The Markdown, line 2: credential-shaped text after `API_KEY`. Rephrase that line"
+                       " so no value follows a name")
+    assert versions(factory_home, item.notes_page_id) == [(1, None, "user", scope.user_id)]
+    # A line that names the setting and no value is ordinary text.
+    ordinary = "The sync reads its key from API_KEY."
+    assert await mcp.library_call(client, writer, TOOL, work_item_id=item.id, markdown=ordinary) == {"version": 2}
 
 
 async def test_an_append_to_a_description_that_isnt_the_callers_records_a_security_denial(

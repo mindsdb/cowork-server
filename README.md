@@ -87,7 +87,7 @@ The desktop renames a work item through `PATCH /api/v1/factory/work-items/{work_
 
 `GET /api/v1/factory/answers` with `work_item_id` or `session_id` lists the user's closed asks for that work item or agent, newest close first, 100 to a page. Pass the page's `next_before` back as `before` for the next page. A typed answer keeps only its length. A work item's list includes its agents' asks that name no work item. A Send back keeps its note on the answered sign-off. A kept card's answer reaches its agent once, as a fixed line that Cowork types. Its send record drops the words at Cowork's Enter, and the ask keeps only the answer's length. The list leaves out an original ask whose kept card exists.
 
-Factory Review includes teammates’ open GitHub review threads in its findings and Fix plan. After sign-off, each reply or resolution waits for approval on the user’s GitHub tool. [Factory Project connections](FACTORY.md#factory-project-connections)
+Factory Review includes teammates’ open GitHub review threads in its findings and Fix plan. Before Review’s sign-off, each reply or resolution waits for approval on the user’s GitHub tool. [Factory Project connections](FACTORY.md#factory-project-connections)
 
 The desktop window previews a stopped agent’s latest resume note with `GET /api/v1/factory/sessions/{session_id}/resume` and confirms it with `POST /api/v1/factory/sessions/{session_id}/resume/confirm`. Confirmation binds the displayed note version and session state. The sidecar records a resumed intervention when it receives evidence of the submitted turn. Starting a new agent from a reviewed note keeps the predecessor’s attempt number and records its session ID in `continues`.
 

@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from cowork.factory.findings_section import (
-    answer_line, merged_questions, page_lines, read_needs_your_word, sections, unclosed_block_end, with_answer,
+    _line_ends_before_an_append, answer_line, merged_questions, page_lines, read_needs_your_word, sections,
+    unclosed_block_end, with_answer,
 )
 
 PAGES_DIR = Path(__file__).parent / "fixtures" / "findings_pages"
@@ -141,6 +142,24 @@ def test_a_fence_left_open_in_a_list_item_ends_with_the_item(item):
     indent = " " * (len(item.splitlines()[-1]) - len(item.splitlines()[-1].lstrip()) + 2)
     text = section(item, "", f"{indent}```sh", f"{indent}pytest", "", "- [q2] After?", "", "```", "- [q8] In a block of its own?", "```")
     assert keys(text) == (["q1", "q2"], [])
+
+
+@pytest.mark.parametrize("line", ["\u0085", "\ufeff", "\u00a0", "\u2028"], ids=["U+0085", "U+FEFF", "U+00A0", "U+2028"])
+def test_only_spaces_and_tabs_make_a_blank_line(line):
+    """Any other whitespace is text, as in Markdown, so at the margin it ends a list item and the fence in it."""
+    text = section("- Ran:", "  ~~~", "{}", "  ~~~", "- [q1] After?")
+    assert keys(text.replace("{}", " \t")) == (["q1"], [])
+    # The second fence line now stands outside the item, so it opens a block of its own.
+    assert keys(text.replace("{}", line)) == ([], [])
+    assert _line_ends_before_an_append(head="Done.\n \t\n") == ""
+    assert _line_ends_before_an_append(head=f"Done.\n{line}\n") == "\n"
+
+
+@pytest.mark.parametrize(("number", "read"), [("1", ["q1"]), ("\u0661", []), ("\uff11", []), ("1234567890", [])],
+                         ids=["ASCII", "Arabic-Indic", "full-width", "ten digits"])
+def test_a_list_number_is_one_to_nine_ascii_digits(number, read):
+    """The fence ends with a list item. Below a paragraph it runs on and hides the question."""
+    assert keys(section(f"{number}. One", "   ~~~", "- [q1] After?")) == (read, [])
 
 
 def test_the_time_to_read_a_two_megabyte_page_of_lists_grows_with_its_size_alone():

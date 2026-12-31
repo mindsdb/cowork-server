@@ -117,14 +117,19 @@ class SubSessionLink(WorkItemFields):
         return self
 
     @property
+    def session_titles(self) -> tuple[str, ...]:
+        """The English names of the sessions from the top of its tree down to it, its own last."""
+        return tuple(f"Session {number}" for number in self.numbers)
+
+    @property
     def title(self) -> str:
         """Its English name, as the findings page's heading and the agents' own text use it. The window translates."""
-        return f"Session {self.numbers[-1]}"
+        return self.session_titles[-1]
 
     @property
     def parent_title(self) -> str:
         """The parent's English name, from the link alone, since the parent may be gone."""
-        return f"Session {self.numbers[-2]}" if len(self.numbers) > 1 else FLOW_AGENT_LABELS[self.root_agent]
+        return self.session_titles[-2] if len(self.numbers) > 1 else FLOW_AGENT_LABELS[self.root_agent]
 
 
 class SubSessionStart(WorkItemFields):

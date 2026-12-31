@@ -14,7 +14,8 @@ depends_on = None
 #: What the sidecar from this revision on writes into an ask's records: each column, and the field's path in it. The
 #: sidecar before it forbids them, and one ask it can't read fails its whole snapshot.
 ASK_FIELDS = (
-    ("handoff", "$.then.replaces_edit"), ("linear_write", "$.story_version"), ("linear_binding", "$.story_version"),
+    ("handoff", "$.then.replaces_edit"), ("linear_write", "$.story_version"), ("linear_write", "$.replaces_story"),
+    ("linear_binding", "$.story_version"),
 )
 
 

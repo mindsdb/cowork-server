@@ -28,7 +28,7 @@ from cowork.factory.library_contracts import PageActor
 from cowork.factory.models import (
     AskRow, FactoryFindingsHandoff, FactoryWorkItemRow, FindingsSyncRow, LibraryPageRow, PageBlobRow, PageVersionRow,
 )
-from cowork.factory.user_story import newest_plan_sign_off, signed_version_line
+from cowork.factory.user_story import newest_plan_sign_off, plan_sign_offs
 from cowork.factory.user_story_text import state_lines
 from cowork.factory.write_path import startup_sessions
 
@@ -59,11 +59,11 @@ def convert_work_items_at_start(*, db_uri: str) -> None:
             converted = set(reader.exec(select(FactoryFindingsHandoff.page_id).where(
                 FactoryFindingsHandoff.handoff_id == library.USER_STORY_CONVERTED,
             )))
-            items = reader.exec(select(
-                FactoryWorkItemRow.id, FactoryWorkItemRow.line_key, FactoryWorkItemRow.notes_page_id,
-            ).where(FactoryWorkItemRow.item_type == "work_item")).all()
-        for item_id, line_key, story_id in items:
-            if findings_page_id(item_id, line_key=line_key, notes_page_id=story_id) in converted:
+            items = reader.exec(select(FactoryWorkItemRow.id, FactoryWorkItemRow.notes_page_id).where(
+                FactoryWorkItemRow.item_type == "work_item",
+            )).all()
+        for item_id, story_id in items:
+            if library.converted_receipt_page(work_item_id=item_id, notes_page_id=story_id) in converted:
                 continue
             try:
                 with writer.begin():
@@ -82,7 +82,8 @@ def convert_work_items_at_start(*, db_uri: str) -> None:
 
 def _convert(*, session: Session, item_id: str) -> None:
     """Convert one work item's pages in the caller's write. An open conflict with Linear, or a page whose file can't
-    be read, raises, so that write changes nothing."""
+    be read, raises, so that write changes nothing. A page whose file the user deleted or moved gets its new version
+    and no file."""
     item = session.get(FactoryWorkItemRow, item_id)
     if item is None or item.item_type != "work_item":
         return
@@ -102,19 +103,26 @@ def _convert(*, session: Session, item_id: str) -> None:
         # The files there may hold an edit that no version has yet.
         raise library.LibraryError("page_file_unreadable")
     at = datetime.now(UTC)
+    without_file = []
     for page in pages:
-        library._keep_outside_edit_before_save(session=session, page=page, at=at)
+        file = library._keep_outside_edit_before_save(session=session, page=page, at=at)
+        # The call refuses a link and a file it can't keep, so a body that isn't bytes means no file at the page's path.
+        # A page whose write still waits has no file yet, and this start writes it.
+        if not isinstance(file.body, bytes) and page.pending_version is None:
+            without_file.append(page)
     updated = [(page, page.updated_at) for page in pages]
 
     for sync in syncs:
         if story is not None and sync.page_id == story.page_id:
-            # The user approved an upload of the text the page held before, so its new text goes nowhere.
+            # The user approved an upload of the text the page held before, and an upload sends each later version by
+            # itself. From now on a sign-off replaces that whole text and agents change the page, so the upload stops
+            # for every work item, also for one whose text stays as it is here.
             sync.enabled, sync.last_error = False, None
     signed = newest_plan_sign_off(session=session, item=item)
     if story is not None and signed is not None:
         earlier = _keep_the_plan_alone(session=session, story=story, signed=signed, at=at)
         head = library._markdown(body=library._head_body(session=session, page=findings))
-        markdown = _with_plan_named(session=session, findings=findings, markdown=head, story=story, signed=signed)
+        markdown = _with_plan_named(session=session, item=item, findings=findings, markdown=head, story=story)
         if earlier is not None and earlier.text:
             synced = any(sync.page_id == findings.page_id for sync in syncs)
             markdown = _with_earlier_description(
@@ -129,7 +137,10 @@ def _convert(*, session: Session, item_id: str) -> None:
     for page, updated_at in updated:
         # Cowork's own change moves no page up a list.
         page.updated_at = updated_at
-    session.add(FactoryFindingsHandoff(page_id=findings.page_id, handoff_id=library.USER_STORY_CONVERTED))
+    for page in without_file:
+        # The user deleted or moved the file, so the new version waits for their "Restore file" and not for the publish.
+        page.pending_version = None
+    library.record_converted(session=session, item=item)
 
 
 def _findings(*, session: Session, item: FactoryWorkItemRow) -> LibraryPageRow:
@@ -200,24 +211,27 @@ def _version_that_holds(*, session: Session, story: LibraryPageRow, draft: str) 
 
 
 def _with_plan_named(
-    *, session: Session, findings: LibraryPageRow, markdown: str, story: LibraryPageRow, signed: AskRow,
+    *, session: Session, item: FactoryWorkItemRow, findings: LibraryPageRow, markdown: str, story: LibraryPageRow,
 ) -> str:
     """The Findings with one line in place of the plan's quote, which names the version of the User story that holds
-    the plan. A quote the user edited stays, and so does one of a plan that no version holds."""
-    quote = library._untouched_signed_block(session=session, page=findings, body=markdown)
-    if quote is None:
+    that plan and so stays true after a later sign-off. A quote the user edited stays, and so does one of a plan that
+    no version holds."""
+    span = library._untouched_signed_block(session=session, page=findings, body=markdown)
+    if span is None:
         return markdown
-    version = _signed_version(session=session, story=story, signed=signed)
-    if version is not None:
-        line = signed_version_line(version)
-    else:
-        version = _version_that_holds(session=session, story=story, draft=_as_the_earlier_build_added_it(signed.summary))
-        if version is None:
-            return markdown
-        # That version holds other text too.
-        line = f"The signed plan is in version {version} of the User story."
-    start, end = quote
-    return markdown[:start] + line + markdown[end:]
+    start, end = span
+    quote = markdown[start:end].splitlines()
+    # The quoted plan isn't the newest one when the user signed another before the work item was converted.
+    signed = next((sign_off for sign_off in session.exec(plan_sign_offs(item=item)).all()
+                   if ["> " + line for line in sign_off.summary.splitlines()] == quote), None)
+    if signed is None:
+        return markdown
+    version = _signed_version(session=session, story=story, signed=signed) or _version_that_holds(
+        session=session, story=story, draft=_as_the_earlier_build_added_it(signed.summary),
+    )
+    if version is None:
+        return markdown
+    return f"{markdown[:start]}Version {version} of the User story holds the plan that was quoted here.{markdown[end:]}"
 
 
 def _with_earlier_description(*, markdown: str, earlier: _Earlier, stages: Sequence[str], text_stays: bool) -> str:

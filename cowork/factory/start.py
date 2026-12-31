@@ -46,6 +46,7 @@ from cowork.factory.handoffs import close_waiting_final_handoffs_at_start
 from cowork.factory.library import capture_outside_edits, recover_pending_pages
 from cowork.factory.library_folder import remove_leftover_files_at_start
 from cowork.factory.library_intake import recover_source_attachments
+from cowork.factory.library_purge import return_set_aside_files_at_start
 from cowork.factory.library_reminders import expire_reminders_at_start
 from cowork.factory.lineage import (
     UNKNOWN_COMMIT,
@@ -444,7 +445,11 @@ def after_public_migrations(*, db_uri: str) -> None:
     from cowork.factory.work_items import adopt_existing_findings
 
     adopt_existing_findings(db_uri=db_uri)
-    # Before the pages' pending writes are published, so each converted page's file gets its new text at this start.
+    # A file that a delete left under its hidden name goes back first, so the conversion doesn't take it for a file the
+    # user deleted.
+    return_set_aside_files_at_start(db_uri=db_uri)
+    # Before the pages' pending writes are published, so each converted page's file gets its new text at this start,
+    # unless the user deleted or moved the file.
     convert_work_items_at_start(db_uri=db_uri)
     recover_pending_pages(db_uri=db_uri)
     remove_leftover_files_at_start(db_uri=db_uri)

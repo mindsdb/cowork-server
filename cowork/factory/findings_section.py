@@ -31,7 +31,7 @@ _LIST_ENTRY = re.compile(r"[-*+][ \t]")
 #: A backtick fence's opening line holds no other backtick, as CommonMark has it, so ```code``` is inline code.
 _FENCE_OPEN = re.compile(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)")
 #: A list mark, with the spaces between it and its item's text.
-_LIST_MARK = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?=[^ ])| (?= )| ?$)")
+_LIST_MARK = re.compile(r" {0,3}(?:[-*+]|[0-9]{1,9}[.)])(?: {1,4}(?=[^ ])| (?= )| ?$)")
 _LEVEL_1_OR_2_HEADING = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
 _COMMENT_OPEN = re.compile(r" {0,3}<!--")
 _COMMENT_CLOSE = "-->"
@@ -51,6 +51,12 @@ class NeedsYourWordItem:
 def page_lines(markdown: str) -> list[str]:
     """The page's lines as the window numbers them: split at each CRLF, lone CR or LF, without the break."""
     return _LINE_BREAK.split(markdown)[0::2]
+
+
+def _has_text(line: str) -> bool:
+    """Whether a line holds anything but spaces and tabs. A line that doesn't is blank in Markdown, and any other
+    whitespace is text."""
+    return bool(line.strip(" \t"))
 
 
 def _fence_marker(line: str) -> str | None:
@@ -85,7 +91,7 @@ def _read_line(line: str, *, place: _Place, in_items: bool = True) -> tuple[_Pla
     items."""
     if place.marker == _COMMENT_CLOSE:
         return _Place(items=place.items) if _COMMENT_CLOSE in line else place, True
-    if not line.strip():
+    if not _has_text(line):
         return place, bool(place.marker)
     text = line.expandtabs(4)
     indent = len(text) - len(text.lstrip(" "))
@@ -136,13 +142,12 @@ def _appended_text(*, markdown: str) -> str:
 
 def _line_ends_before_an_append(*, head: str) -> str:
     """The line ends that leave one blank line between ``head`` and an appended text: none after a head that ends
-    in a blank line, one after a head that ends in a line end, and two after any other head. A blank line is empty
-    or holds whitespace only."""
+    in a blank line, one after a head that ends in a line end, and two after any other head."""
     if not head.endswith(("\r", "\n")):
         return "\n\n"
     before = head[:-2] if head.endswith("\r\n") else head[:-1]
     last_line = before[max(before.rfind("\n"), before.rfind("\r")) + 1:]
-    if not last_line.strip():
+    if not _has_text(last_line):
         return ""
     # A line feed after a lone carriage return would join it as a single CRLF.
     return "\r" if head.endswith("\r") else "\n"

@@ -315,7 +315,7 @@ class PastedImage(BaseModel):
 
 class ProjectImage(PastedImage):
     """An image pasted where no page exists yet, as stored: ``link`` is the
-    one a work item's note page writes, and ``absolute_path`` is the image's
+    one a work item's User story writes, and ``absolute_path`` is the image's
     file on this machine, for a surface that hands the image to an agent by
     its path."""
 
@@ -471,7 +471,7 @@ def store_project_image(*, db_uri: str, project_id: str, data: bytes) -> Project
     desktop's active store (``local_project_in_transaction``), which the
     desktop opens for the signed-in account alone; it writes nothing then.
 
-    The answer's link is the one a work item's note page gives the image, and
+    The answer's link is the one a work item's User story gives the image, and
     ``absolute_path`` is the image's file on this machine, by its real path
     (``library.real_images_path``), as the agents' read grant names its folder.
     """

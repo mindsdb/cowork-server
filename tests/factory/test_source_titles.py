@@ -394,7 +394,7 @@ async def test_a_providers_title_drops_what_a_person_cant_see(create, providers)
 async def test_a_coordinators_item_takes_its_sources_title(
     api, providers, factory_home, factory_work_item_project, monkeypatch, readable,  # noqa: F811
 ):
-    monkeypatch.setattr(start_box, "active_agent_launch_in_transaction", lambda **_: SimpleNamespace(session_id="coord"))
+    monkeypatch.setattr(start_box, "is_current_coordinator", lambda **_: True)
     providers.linear_fails = None if readable else 500
     item = add_coordinator_work_item(
         db_uri=factory_home.db_uri, owner=OWNER, project_id=factory_work_item_project, session_id="coord",

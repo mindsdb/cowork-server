@@ -53,7 +53,7 @@ from cowork.factory.go_records import (
 from cowork.factory.kind_of_work import resolve_start_prefill, starting_mode
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import (
-    LibraryError, note_image_files, publish_pending_page, save_note_text_in_transaction,
+    LibraryError, is_current_coordinator, note_image_files, publish_pending_page, save_note_text_in_transaction,
 )
 from cowork.factory.library_contracts import PageId
 from cowork.factory.library_update import check_update_page
@@ -63,7 +63,6 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.project_modes import remember_mode
 from cowork.factory.schemas import FactoryStartedRows
-from cowork.factory.session_launches import active_agent_launch_in_transaction
 from cowork.factory.short_title import short_title
 from cowork.factory.source_titles import StartSources, clean_title, read_source_title, read_start_sources
 from cowork.factory.ticket_ids import WEB_ADDRESS
@@ -840,10 +839,7 @@ class CoordinatorWorkItemRefused(Exception):
 
 
 def _check_current_coordinator(*, session: Session, owner: str, project_id: str, session_id: str) -> None:
-    current = active_agent_launch_in_transaction(
-        session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
-    )
-    if current is None or current.session_id != session_id:
+    if not is_current_coordinator(session=session, owner_user_id=owner, project_id=project_id, session_id=session_id):
         # A coordinator that a replacement took over from keeps running until it ends, and adds nothing.
         raise CoordinatorWorkItemRefused("wrong_agent")
 

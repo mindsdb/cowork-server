@@ -25,6 +25,7 @@ api = start_box.api
 PLAN = "# Retry the sync\n\nRetry three times, then show the error."
 EDITED = f"{PLAN}\n\nLog each retry."
 TITLE = LinearCreateInput(title="Retry the sync")
+OWN_TITLE = "Retry the nightly sync"
 
 
 @pytest.fixture
@@ -43,6 +44,25 @@ def signed_plan(caller, api, factory_work_item_project, provider, monkeypatch): 
     return sign
 
 
+async def lose_the_create(scope, sid, provider, monkeypatch, **approved):
+    """The person approves the first card with ``approved``, and Linear's reply to its create is lost. Returns what each
+    create sent."""
+    tried = []
+
+    def lose_the_reply(**sent):
+        tried.append(sent)
+        raise LinearRefusal("linear_failed: no reply")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(provider, "create", lose_the_reply)
+        task = call(scope, sid, TITLE)
+        row = await wait_for_ask(scope, task)
+        ask_answer(scope, row.ask_id, decision="allow_once", **approved)
+        with pytest.raises(LinearRefusal, match="no reply"):
+            await task
+    return tried
+
+
 async def test_the_card_takes_the_head_and_follows_it_until_the_create(signed_plan, provider, factory_home):  # noqa: F811
     """The person edits the page before the card opens, and again while it is open. The card shows each, and the ticket
     is created from the newest, whatever description the agent sent."""
@@ -51,6 +71,7 @@ async def test_the_card_takes_the_head_and_follows_it_until_the_create(signed_pl
     task = call(scope, sid, LinearCreateInput(title=TITLE.title, description="The agent's own summary"))
     row = await wait_for_ask(scope, task)
     assert (row.linear_write["description"], row.linear_write["story_version"]) == (EDITED, 3)
+    assert "replaces_story" not in row.linear_write
 
     newest = f"{EDITED}\n\nStop at midnight."
     window_save(scope, item, base=3, markdown=newest)
@@ -127,29 +148,91 @@ async def test_a_retry_after_a_lost_reply_keeps_the_edit_and_the_reserved_id(
     """Linear took the first create and its reply was lost. The next card shows the person's edited text, and its
     create sends the same reserved id, so Linear answers the one issue instead of making a second."""
     item, scope, sid, _, _ = await signed_plan()
-    tried, create = [], provider.create
-
-    def lose_the_reply(**kwargs):
-        tried.append(kwargs["id"])
-        raise LinearRefusal("linear_failed: no reply")
-
-    with monkeypatch.context() as broken:
-        broken.setattr(provider, "create", lose_the_reply)
-        task = call(scope, sid, TITLE)
-        row = await wait_for_ask(scope, task)
-        ask_answer(scope, row.ask_id, decision="allow_once", title=TITLE.title, description=EDITED)
-        with pytest.raises(LinearRefusal, match="no reply"):
-            await task
-    provider.left[("ENG", tried[0])] = provider.issue("ENG-7")
-    monkeypatch.setattr(provider, "create", create)
+    lost, = await lose_the_create(scope, sid, provider, monkeypatch, title=TITLE.title, description=EDITED)
+    provider.left[("ENG", lost["id"])] = provider.issue("ENG-7")
     task = call(scope, sid, TITLE, 2)
     row = await wait_for_ask(scope, task)
     assert (row.linear_write["description"], row.linear_write["story_version"]) == (EDITED, 3)
     ask_answer(scope, row.ask_id, decision="allow_once", title=TITLE.title, description=EDITED)
     await task
-    assert [made["id"] for made in provider.created] == tried
+    assert [made["id"] for made in provider.created] == [lost["id"]]
     with read_transaction(db_uri=scope.db_uri) as db:
-        assert db.get(LinearWriteReceipt, (scope.work_item_id, "ticket")).provider_id == tried[0]
+        assert db.get(LinearWriteReceipt, (scope.work_item_id, "ticket")).provider_id == lost["id"]
+
+
+@pytest.mark.parametrize("in_a_tab", [False, True], ids=["call", "hook"])
+async def test_the_card_after_a_failed_create_keeps_the_title_the_person_approved(
+    signed_plan, provider, monkeypatch, in_a_tab,  # noqa: F811
+):
+    """The agent calls again with its own title. The next card shows the person's and its create sends it, also when a
+    tab's permission hook opens that card and the call takes it over."""
+    _, scope, sid, _, _ = await signed_plan()
+    await lose_the_create(scope, sid, provider, monkeypatch, title=OWN_TITLE, description=PLAN)
+    if in_a_tab:
+        with write_transaction(db_uri=scope.db_uri) as db:
+            linear_writes.prepare_hook(db=db, scope=scope, session_id=sid, tool_name=LINEAR_CREATE_TOOL,
+                                       arguments=TITLE.model_dump(), ask_id="hook-ticket")
+    task = call(scope, sid, TITLE, 2)
+    row = await wait_for_ask(scope, task)
+    assert row.linear_write["title"] == OWN_TITLE
+    ask_answer(scope, row.ask_id, decision="allow_once", title=OWN_TITLE, description=PLAN)
+    assert (await task)["id"] == "ENG-1"
+    assert [(made["title"], made["description"]) for made in provider.created] == [(OWN_TITLE, PLAN)]
+    assert len([ask for ask in asks(scope) if ask.linear_write]) == 2
+
+
+async def test_the_persons_title_stays_with_the_request_they_gave_it_to(
+    signed_plan, provider, monkeypatch,  # noqa: F811
+):
+    """Not now keeps it for the next card of the same request, where the window keeps the person's unsent text by the
+    card's title. A new title from the agent is another proposal, so its card shows that one."""
+    _, scope, sid, _, _ = await signed_plan()
+    await lose_the_create(scope, sid, provider, monkeypatch, title=OWN_TITLE, description=PLAN)
+    another = TITLE.model_copy(update={"title": "Back off between sync retries"})
+    for n, asked, title in ((2, TITLE, OWN_TITLE), (3, TITLE, OWN_TITLE), (4, another, another.title), (5, TITLE, OWN_TITLE)):
+        task = call(scope, sid, asked, n)
+        row = await wait_for_ask(scope, task)
+        assert row.linear_write["title"] == title
+        ask_answer(scope, row.ask_id, decision="deny")
+        with pytest.raises(LinearRefusal, match="ask_denied"):
+            await task
+    assert provider.created == []
+
+
+async def test_an_image_on_this_computer_goes_to_linear_by_name_on_every_try(
+    signed_plan, provider, factory_home, monkeypatch,  # noqa: F811
+):
+    """Nobody can open the image's link in Linear, so its caption or its file's name stands there. The card and the User
+    story keep the image, also when the person edits the card, and the next try sends the same text."""
+    item, scope, sid, _, _ = await signed_plan()
+    form, box = "![The login form](../images/0a1b.png)", "![](../images/error%20box.png)"
+    kept = "![Old form](https://example.org/form.png)\n\n`![typed](../images/0a1b.png)`"
+    story = f"Fix the form.\n\n{form}\n\n{box}\n\n{kept}"
+    window_save(scope, item, base=2, markdown=story)
+    edited = f"{story}\n\nLog each retry."
+    lost, = await lose_the_create(scope, sid, provider, monkeypatch, title=TITLE.title, description=edited)
+    task = call(scope, sid, TITLE, 2)
+    row = await wait_for_ask(scope, task)
+    assert row.linear_write["description"] == note_text(factory_home, item.notes_page_id) == edited
+    ask_answer(scope, row.ask_id, decision="allow_once", title=TITLE.title, description=edited)
+    await task
+    sent = edited.replace(form, "The login form").replace(box, "error box.png")
+    assert [lost["description"], *(made["description"] for made in provider.created)] == [sent, sent]
+    # The second click changed no text, so it saved no version.
+    assert len(versions(factory_home, item.notes_page_id)) == 4
+
+
+@pytest.mark.parametrize(("typed", "sent"), [
+    ("![Flow][f] and ![Map][m]\n\n[f]: ../images/flow.png\n[m]: https://example.org/map.png\n",
+     "Flow and ![Map](<https://example.org/map.png>)\n\n"),
+    ("[![Form](../images/form.png)](https://example.org)", "[Form](https://example.org)"),
+    ("![ ](/Users/me/clip_1.png)", "clip\\_1.png"),
+    ("![Map][m]\n\n[m]: https://example.org/map.png", None),
+    ("![Dot](data:image/png;base64,AAAA)", None),
+    ("```\n![Form](../images/form.png)\n```\n\n    ![Form](../images/form.png)", None),
+], ids=["by reference", "in a link", "by its path", "on the web", "in the text itself", "in code"])
+def test_only_an_image_on_this_computer_gives_way_to_its_name(typed, sent):
+    assert linear_writes._without_local_images(markdown=typed) == (typed if sent is None else sent)
 
 
 async def test_a_plan_signed_before_it_was_a_version_makes_its_ticket_from_the_signed_draft(
@@ -163,6 +246,7 @@ async def test_a_plan_signed_before_it_was_a_version_makes_its_ticket_from_the_s
     task = call(scope, sid, CREATE)
     row = await wait_for_ask(scope, task)
     assert (row.linear_write["description"], row.linear_write["story_version"]) == (CREATE.description, 2)
+    assert row.linear_write["replaces_story"] is True
 
     def fail(**_):
         raise LinearRefusal("linear_failed: no reply")
@@ -176,6 +260,25 @@ async def test_a_plan_signed_before_it_was_a_version_makes_its_ticket_from_the_s
     task = call(scope, sid, CREATE, 2)
     row = await wait_for_ask(scope, task)
     assert (row.linear_write["description"], row.linear_write["story_version"]) == (EDITED, 3)
+    assert "replaces_story" not in row.linear_write
+    ask_answer(scope, row.ask_id, decision="deny")
+    with pytest.raises(LinearRefusal, match="ask_denied"):
+        await task
+
+
+async def test_the_card_says_an_edit_replaces_the_story_only_while_the_page_holds_other_text(
+    caller, factory_work_item_project, provider,  # noqa: F811
+):
+    """The card shows the draft of a plan signed before a sign-off saved it, and follows the page as it moves on."""
+    item, scope, sid = await signed(caller, factory_work_item_project)
+    task = call(scope, sid, CREATE)
+    row = await wait_for_ask(scope, task)
+    pages = (f"The request.\n\n{CREATE.description}", CREATE.description, f"{CREATE.description}\n\nAdded later.")
+    for base, (page, replaces) in enumerate(zip(pages, (True, False, True), strict=True), 1):
+        window_save(scope, item, base=base, markdown=page)
+        card = shown_card(scope, row.ask_id)
+        assert (card["description"], card["story_version"], card.get("replaces_story", False)) == (
+            CREATE.description, base + 1, replaces)
     ask_answer(scope, row.ask_id, decision="deny")
     with pytest.raises(LinearRefusal, match="ask_denied"):
         await task

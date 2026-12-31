@@ -33,10 +33,11 @@ from cowork.factory.contract import StartHarness
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_of_work import resolve_start_prefill
 from cowork.factory.kind_pick_contract import CODEX_START_EFFORTS
+from cowork.factory.library import is_current_coordinator
 from cowork.factory.model_menu import model_levels, model_menu
 from cowork.factory.models import AskRow, FactoryCoordinatorSuggestionRow, FactoryWorkItemRow
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import active_agent_launch_in_transaction, agent_names
+from cowork.factory.session_launches import agent_names
 from cowork.factory.work_item_contracts import (
     CLOSED_WORK_ITEM_STATES, PR_FIX, CoordinatorSuggestion, Depth, RepositoriesFrom, RepositoriesOutcome, RepositorySelection,
     WorkItem, WorkItemPatch, WorkKind,
@@ -88,8 +89,8 @@ def store_suggestion(
     repositories_from: RepositoriesFrom | None = None, notes: str | None = None,
 ) -> RepositoriesOutcome | None:
     """Store the coordinator ``session_id``'s suggestion for the owner's work item or to-do in ``project_id``, in
-    place of any older one, and ask the window to read the snapshot again. Answers what became of ``repositories``, or
-    None for a suggestion that names none.
+    place of any older one, and ask the window to read the snapshot again. ``notes`` replace the older suggestion's, and
+    None clears them. Answers what became of ``repositories``, or None for a suggestion that names none.
 
     Raises ``WorkItemSuggestRefused``, with nothing stored: ``wrong_agent`` for a session that isn't the project's
     current coordinator, the session of its newest open coordinator launch; ``invalid_argument`` for a model the
@@ -104,10 +105,9 @@ def store_suggestion(
     launch doesn't read that list as the person's. A repository no work item can take, such as one with no default
     branch, raises ``WorkItemRepositoryError`` with nothing stored."""
     with write_transaction(db_uri=db_uri) as session:
-        current = active_agent_launch_in_transaction(
-            session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
-        )
-        if current is None or current.session_id != session_id:
+        if not is_current_coordinator(
+            session=session, owner_user_id=owner, project_id=project_id, session_id=session_id,
+        ):
             # A coordinator that a replacement took over from keeps running until it ends, and suggests nothing.
             raise WorkItemSuggestRefused("wrong_agent")
         if model is not None and (refused := _model_refusal(db_uri=db_uri, owner=owner, model=model)) is not None:

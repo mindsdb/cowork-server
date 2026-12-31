@@ -1726,8 +1726,8 @@ class PageBlobRow(FactoryModel, table=True):
 
 
 class FactoryFindingsHandoff(FactoryModel, table=True):
-    """An accepted plan or hand-off already written to a findings document, or that its work item's pages have their
-    present form (``library.USER_STORY_CONVERTED``)."""
+    """An accepted plan or hand-off already written to a findings document, or, on a work item's User story, that the
+    work item's pages have their present form (``library.USER_STORY_CONVERTED``)."""
 
     __tablename__ = "factory_findings_handoffs"
 

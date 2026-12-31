@@ -282,6 +282,17 @@ def test_a_criterion_is_found_when_only_its_marks_differ(written, sent):
     assert after_update(page, checks=[check(sent)]) == page.replace("- [ ] ", "- [x] ", 1)
 
 
+@pytest.mark.parametrize(("written", "sent"), [
+    ("The Caf\u00e9 page loads.", "The Cafe\u0301 page loads."), ("The Cafe\u0301 page loads.", "The Caf\u00e9 page loads."),
+    ("The Cafe\u0301 page loads.", "the CAF\u00c9 page"), ("The Caf\u00e9 page loads.", "The Cafe\u0301"),
+], ids=["composed on the page", "composed in the check", "another case", "a beginning"])
+def test_an_accent_names_the_same_criterion_in_either_unicode_form(written, sent):
+    page = f"## Acceptance criteria\n\n- [ ] {written}\n- [ ] The menu loads.\n"
+    # The page keeps the form it is written in.
+    assert after_update(page, checks=[check(sent)]) == page.replace("[ ]", "[x]", 1)
+    assert with_update(markdown=page, state=None, checks=[check(written)], agent=()).ticked_in_full == ()
+
+
 def test_a_criterion_whose_marks_differ_is_never_guessed():
     page = "## Acceptance criteria\n\n- [ ] It works.\n- [ ] It works offline\n- [ ] `It` logs\n- [ ] *It* logs\n"
     # The whole text wins over a beginning, with its marks and without them.
@@ -361,6 +372,20 @@ def test_state_ends_at_the_next_heading_however_it_is_after_update(heading):
 def test_state_takes_no_heading_and_no_fold(state):
     refused = refusal(STORY, state=state)
     assert str(refused) == "invalid_argument" and refused.hint.startswith("State holds a ")
+
+
+@pytest.mark.parametrize("heading", [
+    "# Acceptance criteria", "## Acceptance criteria", "### **Acceptance criteria:**", "#### acceptance  criteria ##",
+    "###### Acceptance criteria", "Acceptance criteria\n---", "- One\n\n  ### Acceptance criteria", "> ### Acceptance criteria",
+])
+def test_state_takes_no_acceptance_criteria_heading_of_any_level(heading):
+    """A second section of that name would hold checkboxes that the next check could name."""
+    for state in (f"Done.\n\n{heading}\n\n- [x] It retries three times.", f"## State\n\n{heading}"):
+        refused = refusal(STORY, state=state)
+        assert str(refused) == "invalid_argument"
+        assert refused.hint.startswith("State holds an Acceptance criteria heading.") and "the checks of user_story_update" in refused.hint
+    for state in ("Done. The Acceptance criteria hold.", "```\n### Acceptance criteria\n```", "#### Acceptance criteria met"):
+        assert after_update(STORY, state=state) == STORY.replace("Nothing started.", state)
 
 
 @pytest.mark.parametrize("heading", ["# State", "## State", "### **State:**", "#### state ##", "State\n---", "\n\n## State"])
@@ -616,6 +641,104 @@ def test_added_text_goes_before_state_or_at_the_end(page, added):
 def test_added_text_that_leaves_a_fence_or_a_comment_open_takes_no_state(text, closed):
     page = with_added_text(markdown="# Plan\n\n## State\n\nOld.\n", text=text)
     assert page == f"# Plan\n\n{closed}\n\n## State\n\nOld.\n"
+
+
+@pytest.mark.parametrize(("page", "added"), [
+    ("# Plan\n\n## State\n\nOld.\n", "# Plan\n\n## State\n\nOld.\n\nUse us-east-1.\nAsk first.\n"),
+    ("## State\n\nOld.", "## State\n\nOld.\n\nUse us-east-1.\nAsk first.\n"),
+    ("## State\n", "## State\n\nUse us-east-1.\nAsk first.\n"), ("## State", "## State\n\nUse us-east-1.\nAsk first.\n"),
+    ("## State\n\nOld.\n\n\n## Links\n\nA link.\n", "## State\n\nOld.\n\nUse us-east-1.\nAsk first.\n\n\n## Links\n\nA link.\n"),
+    ("## State\nOld.\n## Links\n", "## State\nOld.\n\nUse us-east-1.\nAsk first.\n\n## Links\n"),
+    ("## State\n\nOld.\n\n>>> The plan\n\nSix steps.\n", "## State\n\nOld.\n\nUse us-east-1.\nAsk first.\n\n>>> The plan\n\nSix steps.\n"),
+    ("### State\n\nOld.\n\n### Links\n", "### State\n\nOld.\n\nUse us-east-1.\nAsk first.\n\n### Links\n"),
+    ("## State\r\n\r\nOld.\r\n", "## State\r\n\r\nOld.\r\n\r\nUse us-east-1.\r\nAsk first.\r\n"),
+    ("## State\n\nOld.\n\n```sh\nmake\n", "## State\n\nOld.\n\n```sh\nmake\n```\n\nUse us-east-1.\nAsk first.\n"),
+    ("## State\n\nOld.\n\n```sh\nmake\n\n## Links\n\nA link.\n",
+     "## State\n\nOld.\n\n```sh\nmake\n```\n\nUse us-east-1.\nAsk first.\n\n## Links\n\nA link.\n"),
+], ids=["a page's last section", "no line end", "an empty section", "a heading alone", "a section below", "no blank line below",
+        "a fold below", "a level three section", "CRLF", "a code block left open", "a code block left open above a section"])
+@pytest.mark.parametrize("heading", ["## State\n\n", "\n \n### **State:**\n", "State\n---\n", "## State\u200b\n\n"])
+def test_added_text_that_starts_with_a_state_heading_goes_at_the_end_of_that_section(page, added, heading):
+    assert with_added_text(markdown=page, text=f"{heading}Use us-east-1.\nAsk first.\n") == added
+
+
+@pytest.mark.parametrize(("text", "kept"), [
+    ("Use us-east-1.", "Use us-east-1."), ("  - One\n    - Two", "- One\n  - Two"), ("    make sync", "```\nmake sync\n```"),
+    ("```\nmake sync", "```\nmake sync\n```"), ("- [ ] Ask first.", "- [ ] Ask first."), ("### Region\n\nus-east-1", "### Region\n\nus-east-1"),
+], ids=["a line", "an indented list", "an indented code block", "an open code block", "a checkbox", "a small heading"])
+def test_the_next_update_keeps_the_text_added_under_state_as_the_users(text, kept):
+    page = section("Built:\n\n- the retry\n- the message")
+    added = with_added_text(markdown=page, text=f"## State\n\n{text}")
+    assert added == section(f"Built:\n\n- the retry\n- the message\n\n{kept}")
+    update = with_update(markdown=added, state="Shipped.", checks=[], agent=state_lines(page))
+    assert (update.markdown, update.kept_user_text) == (section(f"Shipped.\n\n{kept}"), kept)
+
+
+@pytest.mark.parametrize(("page", "added"), [
+    ("The request", "The request\n\n## State\n\nUse us-east-1.\n"), ("", "## State\n\nUse us-east-1.\n"),
+    ("# Plan\r\n\r\nText.\r\n", "# Plan\r\n\r\nText.\r\n\r\n## State\r\n\r\nUse us-east-1.\r\n"),
+    ("## Design\n\n### State\n\nA cursor.\n", "## Design\n\n### State\n\nA cursor.\n\n## State\n\nUse us-east-1.\n"),
+], ids=["a request", "an empty page", "CRLF", "a design's own part"])
+def test_added_text_that_starts_with_a_state_heading_makes_the_section_on_a_page_that_has_none(page, added):
+    for heading in ("## State", "### State:"):
+        assert with_added_text(markdown=page, text=f"{heading}\nUse us-east-1.") == added
+
+
+@pytest.mark.parametrize(("text", "why"), [
+    ("A line.\n\n## State\n\nUse us-east-1.", "The text holds a State heading below its first line"),
+    ("### Region\n\n### State\n\nUse us-east-1.", "The text holds a State heading below its first line"),
+    ("## State\n\nUse us-east-1.\n\n## Links\n\nA link.", "The text starts with a State heading and then holds another section."),
+    ("## State\n\nUse us-east-1.\n\n# Links", "The text starts with a State heading and then holds another section."),
+    ("## State\n\nOne.\n\n## State\n\nTwo.", "The text starts with a State heading and then holds another section."),
+])
+def test_added_text_that_mixes_state_with_other_text_is_refused_with_the_way_to_send_it(text, why):
+    with pytest.raises(StoryUpdateRefused) as refused:
+        with_added_text(markdown=STORY, text=text)
+    assert str(refused.value) == "invalid_argument" and refused.value.hint.startswith(why)
+    assert refused.value.hint.endswith(
+        " Send the text for State in a call of its own that starts with the State heading, and the rest in another call.")
+
+
+def test_added_text_never_makes_a_second_state_section():
+    for page, text, why in (
+        ("The request", "A line.\n\n## State\n\nOne.\n\n## State\n\nTwo.", "The text holds more than one State heading."),
+        ("The request", "A line.\n\n### State\n\nOne.\n\n### State\n\nTwo.", "The text holds more than one State heading."),
+        # A level 3 State below another section's heading is a part of that section, so the next update would add a State.
+        ("# Plan\n\n### State\n\nOld.\n", "## Links\n\nA link.", "The page's State section would become a part of"),
+    ):
+        with pytest.raises(StoryUpdateRefused) as refused:
+            with_added_text(markdown=page, text=text)
+        assert str(refused.value) == "invalid_argument" and refused.value.hint.startswith(why)
+
+
+def test_added_text_under_state_holds_no_more_than_an_agents_state_may():
+    for text, hint in (("## State", "holds no text"), ("## State\n\n### Acceptance criteria\n\n- [ ] It is fast.", "the checks of"),
+                       ("## State\n\n>>> More\n\nText", "a collapsible section"), ("## State\n\n<pre>\nText", "is left open")):
+        with pytest.raises(StoryUpdateRefused) as refused:
+            with_added_text(markdown=STORY, text=text)
+        assert str(refused.value) == "invalid_argument" and hint in refused.value.hint
+
+
+def test_added_text_may_hold_a_state_heading_that_makes_no_second_state_section():
+    design = "## Design\n\n### State\n\nIt keeps the cursor."
+    assert with_added_text(markdown=STORY, text=design) == STORY.replace("## State", f"{design}\n\n## State")
+    fenced = "The page starts with:\n\n```\n## State\n```"
+    assert with_added_text(markdown=STORY, text=fenced) == STORY.replace("## State", f"{fenced}\n\n## State")
+    # On a page with no State section, the text brings the only one.
+    assert with_added_text(markdown="The request", text="A line.\n\n## State\n\nOld.") == "The request\n\nA line.\n\n## State\n\nOld."
+
+
+def test_a_refusal_says_whether_it_quotes_the_page():
+    page = f"{STORY}\n## Links\n"
+    assert refusal(page, checks=[check("It sings.")]).quotes_page
+    assert refusal(page, checks=[check("It")], state="Done.").quotes_page
+    assert refusal(page, checks=[check("It shows the error."), check("It shows the error.", met=False)]).quotes_page
+    with pytest.raises(StoryUpdateRefused) as refused:
+        with_update(markdown=f"## State\n\n{'- ' * 30}mine\n\n## Links\n", state="Done.", checks=[], agent=[])
+    assert '"## Links"' in refused.value.hint and refused.value.quotes_page
+    assert not refusal("# Plan\n", checks=[check("It sings.")], state="Done.").quotes_page
+    for state in ("# Done", "", ">>> More", "<pre>\nText"):
+        assert not refusal(page, state=state).quotes_page
 
 
 CRITERIA = "# Plan\n\n## Acceptance criteria\n\n- [ ] It retries.\n- [x] It logs.\n\n## State\n\nOld.\n"

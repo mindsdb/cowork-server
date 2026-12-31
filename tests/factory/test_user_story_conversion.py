@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from cowork.factory import connection_rules, library, start, user_story_conversion, write_path
+from cowork.factory import connection_rules, handoffs, library, start, user_story_conversion, write_path
 from cowork.factory import findings_sync as sync
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES
 from cowork.factory.findings_section import _appended_text, _line_ends_before_an_append
@@ -25,7 +25,7 @@ from cowork.factory.todos import capture_todo, delete_todo
 from cowork.factory.user_story import agent_state_version
 from cowork.factory.user_story_text import state_lines, with_update
 from cowork.factory.work_item_contracts import TodoCapture, WorkItem, WorkItemCreate
-from cowork.factory.work_items import create_work_item, get_work_item
+from cowork.factory.work_items import create_work_item, get_work_item, start_todo_in_transaction
 from cowork.factory.write_path import publish_library_page_after_commit, read_transaction, write_transaction
 from tests.factory.conftest import _set_folder
 from tests.factory.test_findings_document import quote_signed_plan
@@ -45,6 +45,11 @@ def findings_page(*, plan: str, earlier: str | None = None, title: str = "Fix th
     """The Findings an earlier build made, with ``plan`` under Signed plan and ``earlier`` under Earlier description."""
     below = "" if earlier is None else f"## Earlier description\n\n{earlier}\n\n"
     return f"# Findings · {title}\n\n## Signed plan\n\n{plan}\n\n## Decisions\n\n## Findings\n\n{below}## Change log\n"
+
+
+def named(version: int) -> str:
+    """The line that stands in place of the quote of the plan that ``version`` of the User story holds."""
+    return f"Version {version} of the User story holds the plan that was quoted here."
 
 
 @dataclass
@@ -71,7 +76,7 @@ class Store:
 
     def make_old(self, item) -> None:
         self.home.execute(sql="DELETE FROM factory_findings_handoffs WHERE handoff_id = 'user-story:converted' AND page_id = ?",
-                          parameters=(item.findings_page_id,))
+                          parameters=(item.notes_page_id,))
 
     def sign(self, item, *, plan, saves=True) -> str:
         """The user signs ``plan`` off, and with ``saves`` the build before adds it to the page's text."""
@@ -133,7 +138,7 @@ class Store:
 
     def converted(self, item) -> bool:
         with read_transaction(db_uri=self.home.db_uri) as db:
-            return db.get(FactoryFindingsHandoff, (item.findings_page_id, "user-story:converted")) is not None
+            return db.get(FactoryFindingsHandoff, (item.notes_page_id, "user-story:converted")) is not None
 
     def signed_version(self, item) -> int | None:
         return next(row.signed_story_version for row in read_factory_state(**self.scope).work_items if row.id == item.id)
@@ -160,7 +165,7 @@ def test_the_plan_is_kept_alone_and_the_text_around_it_moves_to_the_findings_onc
 
     earlier = ("### Fix the clock\n\nIt runs a minute late, as the night shift says.\n\n"
                "#### Evidence\n\nThe coordinator saw it on two machines.")
-    page = findings_page(plan="The signed plan is version 4 of the User story.", earlier=earlier)
+    page = findings_page(plan=named(4), earlier=earlier)
     # Each page has one more version, by Cowork, and every version before it reads as it did.
     assert store.versions(story) == [*before[story], ("auto", PLAN)]
     assert store.versions(findings) == [*before[findings], ("auto", page)]
@@ -192,9 +197,32 @@ def test_a_plan_alone_on_its_page_becomes_the_signed_version_and_moves_nothing(s
     store.start()
     assert store.versions(item.notes_page_id) == [*before, ("auto", PLAN)]
     assert store.signed_version(item) == len(before) + 1
-    assert store.head(item.findings_page_id) == findings_page(
-        plan=f"The signed plan is version {len(before) + 1} of the User story.",
-    )
+    assert store.head(item.findings_page_id) == findings_page(plan=named(len(before) + 1))
+
+
+def sign_in_this_build(store, item, *, plan) -> int:
+    """The user signs ``plan`` off now, and the sign-off saves it alone and dates it in the Change log. The version."""
+    ask_id = store.sign(item, plan=plan, saves=False)
+    with write_transaction(db_uri=store.home.db_uri) as db:
+        saved = library.save_signed_user_story(
+            session=db, item=item, draft=plan, ask_id=ask_id, session_id="plan", harness="claude_code",
+        )
+        handoffs.record_plan_sign_off(session=db, item=item, signed=db.get(AskRow, ask_id), version=saved.version)
+    return saved.version
+
+
+def test_the_line_in_place_of_the_quote_stays_true_after_a_later_sign_off(store):
+    item = store.item()
+    edited = store.item(title="Edited", notes="")
+    store.edit(edited.notes_page_id, store.head(edited.notes_page_id).replace("- [ ]", "- [x]"))
+    store.start()
+    for each, held in ((item, 4), (edited, 2)):
+        signed = sign_in_this_build(store, each, plan="Sync the clock once a day.")
+        assert store.signed_version(each) == signed > held
+        findings = store.head(each.findings_page_id)
+        assert named(held) in findings and PLAN in store.versions(each.notes_page_id)[held - 1][1]
+        # Only the dated entry names the version that is signed now.
+        assert findings.count(f"version {signed} of the User story") == 1 and "signed plan is" not in findings
 
 
 @pytest.mark.parametrize("change", ["edited", "twice"])
@@ -208,7 +236,7 @@ def test_a_plan_the_user_edited_or_repeated_stays_with_all_its_text(store, chang
     assert store.versions(item.notes_page_id) == before and before[-1][1] == text
     assert store.converted(item) and store.signed_version(item) is None
     # The quote goes, since a version of the User story still holds the plan as the user signed it.
-    assert store.head(item.findings_page_id) == findings_page(plan="The signed plan is in version 2 of the User story.")
+    assert store.head(item.findings_page_id) == findings_page(plan=named(2))
     assert before[1][1] == f"{REQUEST}\n\n{PLAN}"
 
 
@@ -261,6 +289,73 @@ def test_a_quote_the_user_edited_stays_as_they_left_it(store):
     assert store.head(item.notes_page_id) == PLAN
 
 
+@pytest.mark.parametrize("above", ["Agreed with Ana.", "> Ana agrees."])
+def test_a_quote_below_the_users_own_line_becomes_one_line_and_theirs_stays(store, above):
+    item = store.item(request="", notes="")
+    store.edit(item.findings_page_id, findings_page(plan=f"{above}\n\n{QUOTE}"))
+    store.start()
+    assert store.head(item.findings_page_id) == findings_page(plan=f"{above}\n\n{named(3)}")
+
+
+@pytest.mark.parametrize("plan", [
+    f"{QUOTE}\n\nAnd again:\n\n{QUOTE}", f"> Agreed with Ana.\n{QUOTE}", f"```\n{QUOTE}\n```",
+], ids=["twice", "in the users own quote", "as code"])
+def test_a_quote_that_is_not_cowork_own_alone_stays(store, plan):
+    item = store.item(request="", notes="")
+    store.edit(item.findings_page_id, findings_page(plan=plan))
+    before = store.versions(item.findings_page_id)
+    store.start()
+    assert store.versions(item.findings_page_id) == before
+    assert store.converted(item) and store.head(item.notes_page_id) == PLAN
+
+
+def test_pages_whose_files_got_windows_line_ends_are_converted(store):
+    """An editor or git on Windows can rewrite each page's file with CRLF and change no word of it."""
+    item = store.item()
+    for page in pages(item):
+        file = store.file(page)
+        file.write_bytes(file.read_bytes().replace(b"\n", b"\r\n"))
+    store.start()
+    assert store.versions(item.notes_page_id)[-2:] == [
+        ("external", f"{REQUEST}\n\n{PLAN}\n\n{NOTES}".replace("\n", "\r\n")), ("auto", PLAN),
+    ]
+    assert store.signed_version(item) == 5
+    earlier = ("### Fix the clock\n\nIt runs a minute late, as the night shift says.\n\n"
+               "#### Evidence\n\nThe coordinator saw it on two machines.")
+    assert store.head(item.findings_page_id) == findings_page(plan=named(5), earlier=earlier).replace("\n", "\r\n")
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_a_line_end_an_editor_added_below_the_plan_is_no_edit_of_it(store, end):
+    item = store.item(notes="")
+    file = store.file(item.notes_page_id)
+    file.write_bytes(file.read_bytes().rstrip(b"\r\n") + end.encode())
+    store.start()
+    assert store.converted(item) and store.head(item.notes_page_id) == PLAN
+
+
+@pytest.mark.parametrize("left", ["", "\n"], ids=["all of them", "all but one"])
+def test_line_ends_an_editor_took_off_the_plans_end_are_no_edit_of_it(store, left):
+    plan = f"{PLAN}\n\n"
+    item = store.item(plan=plan, notes="")
+    file = store.file(item.notes_page_id)
+    file.write_text(file.read_text().rstrip("\n") + left)
+    store.start()
+    assert store.head(item.notes_page_id) == plan and store.signed_version(item) is not None
+    assert "It runs a minute late" in store.head(item.findings_page_id)
+
+
+def test_a_line_that_shows_nothing_above_the_plan_is_a_blank_line(store):
+    """The earlier build added the plan right below a line of no-break spaces, which it read as blank."""
+    item = store.item(request=None, plan=None, notes="")
+    text = f"{REQUEST}\n\u00a0\n"
+    store.edit(item.notes_page_id, text)
+    store.sign(item, plan=PLAN, saves=False)
+    store.edit(item.notes_page_id, text + PLAN)
+    store.start()
+    assert store.head(item.notes_page_id) == PLAN and store.signed_version(item) is not None
+
+
 def test_an_earlier_plan_the_user_edited_moves_with_the_rest(store):
     item = store.item(notes="")
     first = PLAN.replace("once a minute", "once an hour")
@@ -310,7 +405,7 @@ def test_a_byte_order_mark_stays_off_the_moved_text(store):
 
 
 def pointer_page(*, version: int, plan: int) -> str:
-    return findings_page(plan=f"The signed plan is version {plan} of the User story.",
+    return findings_page(plan=named(plan),
                          earlier=f"The earlier description is version {version} of the User story.")
 
 
@@ -352,8 +447,7 @@ def test_findings_that_sync_send_no_line_of_the_old_description(store, world):
 
     sent = document["content"]
     assert sent == store.head(item.findings_page_id) == findings_page(
-        plan="The signed plan is version 5 of the User story.",
-        earlier="The earlier description is version 4 of the User story.", title="Sync",
+        plan=named(5), earlier="The earlier description is version 4 of the User story.", title="Sync",
     )
     words = [{line.strip("> #") for line in text.splitlines()} for text in (sent, old)]
     assert words[0] & words[1] == {""}
@@ -459,6 +553,59 @@ def test_a_folder_that_is_away_keeps_its_pages_until_it_is_back(store, own_folde
     assert store.converted(item)
 
 
+@pytest.mark.parametrize("gone", ["User story", "Findings"])
+@pytest.mark.parametrize("change", ["deleted", "moved"])
+def test_a_file_the_user_deleted_or_moved_is_not_written_back(store, own_folder, gone, change):
+    """The page still gets its new version, and the window offers Restore file. The other page's file is there, so it
+    gets the new text."""
+    item = store.item()
+    taken, there = pages(item) if gone == "User story" else reversed(pages(item))
+    file, words = store.file(taken), store.file(taken).read_text()
+    assert file.is_relative_to(own_folder)
+    if change == "deleted":
+        file.unlink()
+    else:
+        file.rename(own_folder / "kept.md")
+    before = store.versions(taken)
+
+    for _ in range(2):
+        store.start()
+        assert not file.exists()
+    assert store.converted(item) and store.head(item.notes_page_id) == PLAN
+    assert "It runs a minute late" in store.head(item.findings_page_id)
+    assert store.versions(taken) == [*before, ("auto", store.head(taken))]
+    assert store.file(there).read_text() == store.head(there)
+    if change == "moved":
+        assert (own_folder / "kept.md").read_text() == words
+
+    assert library.get_page(**store.scope, page_id=taken).file_missing
+    library.restore_page_file(**store.scope, page_id=taken, confirmed=False)
+    assert file.read_text() == store.head(taken)
+
+
+def test_a_file_that_a_delete_left_aside_comes_back_before_the_conversion(store, own_folder, monkeypatch):
+    """A stop inside a delete leaves the page's file under a hidden name, so the page's own name holds none."""
+    item = store.item()
+    file = store.file(item.findings_page_id)
+    aside = file.with_name(".aside")
+    file.rename(aside)
+    monkeypatch.setattr(start, "return_set_aside_files_at_start", lambda *, db_uri: aside.rename(file))
+    store.start()
+    assert "It runs a minute late" in file.read_text() and file.read_text() == store.head(item.findings_page_id)
+
+
+def test_a_page_whose_write_still_waits_gets_its_file(store, own_folder):
+    item = store.item()
+    for page_id in pages(item):
+        store.file(page_id).unlink()
+        with write_transaction(db_uri=store.home.db_uri) as db:
+            page = db.get(LibraryPageRow, page_id)
+            page.pending_version = page.head_version
+    store.start()
+    assert store.head(item.notes_page_id) == PLAN
+    assert [store.file(page_id).read_text() for page_id in pages(item)] == [store.head(page_id) for page_id in pages(item)]
+
+
 def test_an_edit_made_in_the_file_while_cowork_was_closed_is_kept_first(store):
     item = store.item(notes="")
     before = {page: store.versions(page) for page in pages(item)}
@@ -539,6 +686,36 @@ def test_archived_findings_are_converted_and_reach_their_file_at_the_restore(sto
     assert "It runs a minute late" in file.read_text() and store.head(item.notes_page_id) == PLAN
 
 
+def test_findings_deleted_for_good_leave_the_work_item_converted(store):
+    item = store.item()
+    store.start()
+    with write_transaction(db_uri=store.home.db_uri) as db:
+        db.get(FactoryWorkItemRow, item.id).state = "done"
+    upload(store, item.notes_page_id, common_version=4)
+    library.trash_page(**store.scope, page_id=item.findings_page_id)
+    library.delete_archived(**store.scope, page_id=item.findings_page_id, keep_file=False)
+    before = store.versions(item.notes_page_id)
+    store.start()
+    # The start makes the Findings again, and the user's upload of the User story stays on.
+    assert store.converted(item) and len(store.versions(item.findings_page_id)) == 1
+    assert store.versions(item.notes_page_id) == before
+    with read_transaction(db_uri=store.home.db_uri) as db:
+        assert db.get(FindingsSyncRow, (item.notes_page_id, "issue")).enabled
+
+
+def test_a_work_item_with_no_user_story_keeps_the_receipt_on_its_findings(store, caplog):
+    item = store.item(plan=None, notes="")
+    store.home.execute(sql="UPDATE factory_work_items SET notes_page_id = NULL WHERE id = ?", parameters=(item.id,))
+    before = store.versions(item.findings_page_id)
+    with caplog.at_level(logging.WARNING, logger=user_story_conversion.__name__):
+        for _ in range(2):
+            store.start()
+            assert store.home.rows(sql="SELECT page_id, handoff_id FROM factory_findings_handoffs") == [
+                (item.findings_page_id, "user-story:converted")]
+    assert store.versions(item.findings_page_id) == before
+    assert [record for record in caplog.records if record.name == user_story_conversion.__name__] == []
+
+
 def test_a_to_do_keeps_its_one_version_and_can_still_be_deleted(store):
     todo = capture_todo(db_uri=store.home.db_uri, owner=OWNER, capture=TodoCapture(
         title="Renew the passport", project_id=store.project_id, note="Before the spring",
@@ -612,22 +789,32 @@ def test_a_work_item_made_after_the_update_is_never_converted(store):
     assert {page: store.versions(page) for page in pages(item)} == before
 
 
+def test_a_to_do_started_after_the_update_is_never_converted(store):
+    todo = capture_todo(db_uri=store.home.db_uri, owner=OWNER, capture=TodoCapture(
+        title="Renew the passport", project_id=store.project_id, note="Before the spring",
+    ))
+    assert not store.converted(todo)
+    with write_transaction(db_uri=store.home.db_uri) as db:
+        started = start_todo_in_transaction(
+            session=db, owner_user_id=OWNER, work_item_id=todo.id, project_id=store.project_id,
+            item=WorkItemCreate(title=todo.title, work_kind="small_fix"),
+        )
+    assert started.item_type == "work_item" and store.converted(started)
+
+
 def test_text_around_a_plan_signed_off_in_this_build_stays_though_the_work_item_waited(store):
     """A work item skipped at one start can get a new plan signed off before the next. That sign-off saved the plan
-    alone, so what stands around it then is what the user wrote there since."""
+    alone, so what stands around it then is what the user wrote there since. The quote is still the earlier plan's, so
+    the line names the version that holds that one."""
     item = store.item()
-    ask_id = store.sign(item, plan="The new plan.", saves=False)
-    with write_transaction(db_uri=store.home.db_uri) as db:
-        saved = library.save_signed_user_story(
-            session=db, item=item, draft="The new plan.", ask_id=ask_id, session_id="plan", harness="claude_code",
-        )
+    signed = sign_in_this_build(store, item, plan="The new plan.")
     store.edit(item.notes_page_id, "Mine.\n\nThe new plan.")
     before = store.versions(item.notes_page_id)
+    findings = store.head(item.findings_page_id)
     store.start()
-    assert store.versions(item.notes_page_id) == before and store.signed_version(item) == saved.version
-    assert store.head(item.findings_page_id) == findings_page(
-        plan=f"The signed plan is version {saved.version} of the User story.",
-    )
+    assert store.versions(item.notes_page_id) == before and store.signed_version(item) == signed
+    assert store.head(item.findings_page_id) == findings.replace(QUOTE, named(3))
+    assert before[2][1] == f"{REQUEST}\n\n{PLAN}\n\n{NOTES}"
 
 
 def test_an_old_work_item_with_no_findings_page_gets_one_and_is_converted(store):

@@ -1,12 +1,13 @@
 """What agents change in a work item's User story, as text alone: the body of ``## State``, each checkbox under
-``## Acceptance criteria``, and the text the coordinator adds, checkboxes at the end of ``## Acceptance criteria`` and
-any other text before ``## State``. The text the user typed under ``## State`` stays there. A heading of level 1 to 3
-starts either section.
+``## Acceptance criteria``, and the text the coordinator adds: checkboxes at the end of ``## Acceptance criteria``, text
+that opens with a State heading at the end of ``## State``, and any other text before ``## State``. The text the user
+typed under ``## State`` stays there. A heading of level 1 to 3 starts either section.
 
 Each function takes the page's Markdown and returns it with only that part changed, byte for byte. Who may call, the
 page and its versions belong to ``mcp_tools`` and ``library``."""
 
 import re
+import unicodedata
 from collections.abc import Collection, Iterator, Sequence
 from difflib import SequenceMatcher
 from typing import NamedTuple
@@ -72,11 +73,13 @@ class AcceptanceCheck(BaseModel):
 
 
 class StoryUpdateRefused(ValueError):
-    """An update that changes nothing: ``str()`` is its code, and ``hint`` says what the agent does instead."""
+    """An update that changes nothing: ``str()`` is its code, and ``hint`` says what the agent does instead.
+    ``quotes_page`` says that ``hint`` repeats text of the page."""
 
-    def __init__(self, code: str, *, hint: str) -> None:
+    def __init__(self, code: str, *, hint: str, quotes_page: bool = False) -> None:
         super().__init__(code)
         self.hint = hint
+        self.quotes_page = quotes_page
 
     def agent_text(self) -> str:
         return f"{self}: {self.hint}"
@@ -106,7 +109,8 @@ def _page_blocks(lines: list[str]) -> list[Token]:
 
 
 def _heading_label(inline: Token) -> str:
-    return " ".join(_label(inline.content).split()).casefold().removesuffix(":").rstrip()
+    # An agent reads the page without its hidden characters, so they part no heading from another.
+    return " ".join(_label(tray_text(text=inline.content)).split()).casefold().removesuffix(":").rstrip()
 
 
 def _headings(*, tokens: list[Token], nested: bool = False) -> Iterator[_Heading]:
@@ -118,15 +122,20 @@ def _headings(*, tokens: list[Token], nested: bool = False) -> Iterator[_Heading
             yield _Heading(line=token.map[0], after=token.map[1], level=int(token.tag[1]), label=_heading_label(inline))
 
 
+def _after_own_heading(tokens: list[Token], *, label: str) -> int | None:
+    """The line below the heading that a text opens with, when that one reads ``label`` at any level, or None."""
+    if not tokens or tokens[0].type != "heading_open" or _heading_label(tokens[1]) != label:
+        return None
+    assert tokens[0].map is not None
+    return tokens[0].map[1]
+
+
 def _without_heading(text: str, *, label: str) -> str:
     """``text`` without its first line when that is a heading of any level that reads ``label``, and without the blank
     lines around the rest."""
-    text = _LEADING_BLANK_LINES.sub("", text)
-    first = _BLOCKS.parse(text)[:2]
-    if first and first[0].type == "heading_open" and _heading_label(first[1]) == label:
-        assert first[0].map is not None
-        text = _LEADING_BLANK_LINES.sub("", "".join(_LINE_BREAK.split(text)[2 * first[0].map[1]:]))
-    return text.rstrip()
+    after = _after_own_heading(_BLOCKS.parse(text), label=label)
+    rest = text if after is None else "".join(_LINE_BREAK.split(text)[2 * after:])
+    return _LEADING_BLANK_LINES.sub("", rest).rstrip()
 
 
 def _is_comment(token: Token) -> bool:
@@ -151,12 +160,17 @@ def _named_headings(*, tokens: list[Token], label: str) -> list[_Heading]:
                   key=lambda heading: heading.level != 2)
 
 
-def _state_heading(tokens: list[Token]) -> _Heading | None:
-    """The heading of the page's State section, or None when it has none. A level 3 one below a level 2 heading is a
-    part of that heading's section, such as a design's."""
+def _state_headings(tokens: list[Token]) -> list[_Heading]:
+    """Each heading that can start a State section, a level 2 one first. A level 3 one below a level 2 heading can't: it
+    is a part of that heading's section, such as a design's."""
     parts = next((heading.line for heading in _headings(tokens=tokens) if heading.level == 2), None)
-    return next((heading for heading in _named_headings(tokens=tokens, label=_STATE)
-                 if heading.level < 3 or parts is None or heading.line < parts), None)
+    return [heading for heading in _named_headings(tokens=tokens, label=_STATE)
+            if heading.level < 3 or parts is None or heading.line < parts]
+
+
+def _state_heading(tokens: list[Token]) -> _Heading | None:
+    """The heading of the page's State section, or None when it has none."""
+    return next(iter(_state_headings(tokens)), None)
 
 
 def _end(
@@ -228,15 +242,16 @@ def _require_sections_kept(*, lines: list[str], changed: str, start: int, end: i
     found = {heading for heading in _headings(tokens=_page_blocks(after)) if not start <= heading.line < end + moved}
     if kept != found:
         raise StoryUpdateRefused("invalid_argument", hint=(
-            f'The text would change the heading "{after[min(kept ^ found).line].strip()}", which stands outside it on'
+            f'The text would change the heading "{_plain(after[min(kept ^ found).line])}", which stands outside it on'
             " the page. Start and end the text with a line of plain text, or put it in the Findings."
-        ))
+        ), quotes_page=True)
 
 
 def _state_text(*, state: str, level: int = 2) -> str:
     """``state`` as the section holds it: no State heading of its own, no hidden characters, no blank lines around it,
     and a code fence or a comment it leaves open closed (``_with_blocks_closed``). A heading of ``level`` or a higher
-    one, or a fold, would end the section, so it is refused."""
+    one, or a fold, would end the section, so it is refused. So is an Acceptance criteria heading of any level, since the
+    checkboxes below it would read as criteria beside the page's own."""
     text = _with_blocks_closed(_BLANK_START.sub("", _without_heading(strip_hidden_characters(text=state), label=_STATE)))
     if not text:
         raise StoryUpdateRefused("invalid_argument", hint=(
@@ -244,6 +259,11 @@ def _state_text(*, state: str, level: int = 2) -> str:
         ))
     lines = text.split("\n")
     tokens = _BLOCKS.parse(text)
+    if any(token.type == "heading_open" and _heading_label(inline) == _CRITERIA for token, inline in zip(tokens, tokens[1:])):
+        raise StoryUpdateRefused("invalid_argument", hint=(
+            "State holds an Acceptance criteria heading. The criteria have a section of their own, and the checks of"
+            " user_story_update tick and clear them, so leave them out of State."
+        ))
     heading = next((heading for heading in _headings(tokens=tokens, nested=True) if heading.level <= level), None)
     if heading is not None and heading.after - heading.line > 1:
         raise StoryUpdateRefused("invalid_argument", hint=(
@@ -418,8 +438,9 @@ def _with_state(*, markdown: str, state: str | None, agent: Sequence[str]) -> St
 
 
 def _plain(text: str) -> str:
-    """``text`` as ``work_item_get`` hands it to an agent, on one line with each run of whitespace as one space."""
-    return " ".join(tray_text(text=text).split())
+    """``text`` as ``work_item_get`` hands it to an agent, on one line with each run of whitespace as one space. An
+    accent has its one composed form (NFC), so text that reads the same compares equal."""
+    return " ".join(unicodedata.normalize("NFC", tray_text(text=text)).split())
 
 
 def _criteria(*, lines: list[str]) -> list[_Criterion]:
@@ -495,12 +516,12 @@ def _named(*, criteria: Sequence[_Criterion], check: AcceptanceCheck) -> _Criter
         raise StoryUpdateRefused("criterion_not_found", hint=(
             f'No acceptance checkbox reads "{text[:_CHOICE_MAX_CHARS]}". The User story has: {_listed(criteria)}.'
             " Nothing changed."
-        ))
+        ), quotes_page=True)
     if len(matches) > 1:
         raise StoryUpdateRefused("criterion_ambiguous", hint=(
             f'{len(matches)} acceptance checkboxes match "{text[:_CHOICE_MAX_CHARS]}": {_listed(matches)}. Send more of'
             " the text. When two read the same, leave them out and tell the user. Nothing changed."
-        ))
+        ), quotes_page=True)
     return matches[0]
 
 
@@ -522,7 +543,7 @@ def _with_checks(*, markdown: str, checks: Sequence[AcceptanceCheck]) -> tuple[s
         if met.setdefault(criterion, check.met) != check.met:
             raise StoryUpdateRefused("invalid_argument", hint=(
                 f'Two checks disagree on "{criterion.text[:_CHOICE_MAX_CHARS]}". Send it once. Nothing changed.'
-            ))
+            ), quotes_page=True)
         if check.met and _loose(_plain(check.criterion)) != _loose(criterion.text):
             in_full[criterion.text] = None
     for criterion, is_met in met.items():
@@ -548,7 +569,9 @@ def with_update(
         except StoryUpdateRefused as refused:
             if state is None:
                 raise
-            raise StoryUpdateRefused(str(refused), hint=f"{refused.hint} State wasn't saved either.") from None
+            raise StoryUpdateRefused(
+                str(refused), hint=f"{refused.hint} State wasn't saved either.", quotes_page=refused.quotes_page,
+            ) from None
     return _with_state(markdown=markdown, state=state, agent=agent)._replace(ticked_in_full=in_full)
 
 
@@ -564,43 +587,106 @@ def _checkbox_items(text: str) -> list[str] | None:
     return _at_the_margin(lines) if all(token.type in _LISTS for token in blocks if token.level == 0) else None
 
 
+def _end_of_text(*, lines: list[str], start: int, end: int) -> int:
+    """The line below the last line of text from ``start`` up to ``end``, or ``start`` when none holds text."""
+    rows = _text_rows(lines=lines, start=start, end=end)
+    return rows[-1] + 1 if rows else start
+
+
+def _with_lines_at(
+    *, markdown: str, at: int, added: Sequence[str], goes_on: bool = False, changes: tuple[int, int] | None = None,
+) -> str:
+    """``markdown`` with the lines ``added`` above its line ``at``, one blank line from the text around them. With
+    ``goes_on``, they go on with the list or the block right above them. ``changes`` names the lines of the section
+    they belong to, when closing a block that it leaves open may change how its own lines read."""
+    newline = _newline(markdown)
+    parts = _LINE_BREAK.split(markdown)
+    lines = parts[::2]
+    before, after = "".join(parts[:2 * at]), "".join(parts[2 * at:])
+    gap = _line_ends_before_an_append(head=before)
+    if goes_on:
+        gap = "" if before.endswith(("\r", "\n")) else "\n"
+    below = newline * 2 if after and lines[at].strip() else newline
+    changed = before + gap.replace("\n", newline) + newline.join(added) + below + after
+    start, end = changes or (at, at)
+    _require_sections_kept(lines=lines, changed=changed, start=start, end=end)
+    return changed
+
+
 def _with_criteria(*, markdown: str, items: list[str]) -> str | None:
     """``markdown`` with ``items`` at the end of ``## Acceptance criteria``, in the list that ends the section or in one
     of their own, or None when the page has no such section."""
-    parts = _LINE_BREAK.split(markdown)
-    lines = parts[::2]
+    lines = page_lines(markdown)
     tokens = _page_blocks(lines)
     heading = next(iter(_named_headings(tokens=tokens, label=_CRITERIA)), None)
     if heading is None:
         return None
-    newline = _newline(markdown)
-    end = _end(lines=lines, tokens=tokens, start=heading.after, level=heading.level, at_fold=True)
-    while end > heading.after and not lines[end - 1].strip():
-        end -= 1
-    before, after = "".join(parts[:2 * end]), "".join(parts[2 * end:])
-    gap = _line_ends_before_an_append(head=before)
-    if any(token.type in _LISTS and token.level == 0 and heading.after <= token.map[0] < end <= token.map[1]
-           for token in tokens if token.map is not None):
-        gap = "" if before.endswith(("\r", "\n")) else "\n"
-    below = newline * 2 if after and lines[end].strip() else newline
-    added = before + gap.replace("\n", newline) + newline.join(items) + below + after
-    _require_sections_kept(lines=lines, changed=added, start=end, end=end)
-    return added
+    end = _end_of_text(lines=lines, start=heading.after, end=_end(
+        lines=lines, tokens=tokens, start=heading.after, level=heading.level, at_fold=True))
+    in_list = any(token.type in _LISTS and token.level == 0 and heading.after <= token.map[0] < end <= token.map[1]
+                  for token in tokens if token.map is not None)
+    return _with_lines_at(markdown=markdown, at=end, added=items, goes_on=in_list)
+
+
+def _with_state_text(*, markdown: str, text: str) -> str:
+    """``markdown`` with ``text`` at the end of its State section, as the user's text there (``_users_text``), or in a
+    State section at the page's end when it has none. ``text`` holds what an agent's State may (``_state_text``). A code
+    block or an HTML block that the section leaves open is closed above it."""
+    lines = page_lines(markdown)
+    found = _state_section(lines=lines, tokens=_page_blocks(lines))
+    if found is None:
+        return _with_state(markdown=markdown, state=text, agent=()).markdown
+    heading, end = found
+    added = _state_text(state=text, level=_ends_state(heading))
+    rows = added.split("\n")
+    # The form that each update keeps, so a list that ends the agent's text above takes none of it in.
+    kept = _users_text(lines=rows, tokens=_BLOCKS.parse(added), start=0, end=len(rows), agents=())
+    assert kept is not None
+    at = _end_of_text(lines=lines, start=heading.after, end=end)
+    held = "\n".join(lines[heading.after:at])
+    closing = _with_blocks_closed(held, every=True)[len(held):].lstrip("\n")
+    return _with_lines_at(markdown=markdown, at=at, added=[*([closing, ""] if closing else []), *kept.split("\n")],
+                          goes_on=bool(closing), changes=(heading.after, end))
+
+
+def _state_among_other_text(why: str) -> StoryUpdateRefused:
+    return StoryUpdateRefused("invalid_argument", hint=(
+        f"{why} Send the text for State in a call of its own that starts with the State heading, and the rest in"
+        " another call."
+    ))
 
 
 def with_added_text(*, markdown: str, text: str) -> str:
     """``markdown`` with ``text`` added before ``## State``, or at its end when it has no such section, one blank line
-    from the text around it. Checkbox items alone go at the end of ``## Acceptance criteria`` instead, when the page has
-    that section (``_with_criteria``). ``text`` goes in without the blank lines it starts with, and with its open code
-    fence or comment closed (``_with_blocks_closed``). ``StoryUpdateRefused`` when it would change a section of the
-    page."""
+    from the text around it. Two texts go elsewhere:
+
+    - Checkbox items alone go at the end of ``## Acceptance criteria``, when the page has that section
+      (``_with_criteria``).
+    - Text that opens with a State heading goes at the end of ``## State`` without that heading, or in a State section
+      at the page's end when it has none (``_with_state_text``), so the page keeps one State section.
+
+    ``text`` goes in without the blank lines it starts with, and with its open code fence or comment closed
+    (``_with_blocks_closed``). ``StoryUpdateRefused`` when it would change a section of the page, when it holds State
+    and another section, and when it would give the page a second State section."""
     items = _checkbox_items(text)
     if items is not None and (added := _with_criteria(markdown=markdown, items=items)) is not None:
         return added
+    tokens = _BLOCKS.parse(text)
+    below = _after_own_heading(tokens, label=_STATE)
+    if below is not None:
+        if any(heading.level <= 2 and heading.line >= below for heading in _headings(tokens=tokens)):
+            raise _state_among_other_text("The text starts with a State heading and then holds another section.")
+        return _with_state_text(markdown=markdown, text=text)
     added = _with_blocks_closed(_LEADING_BLANK_LINES.sub("", text))
     parts = _LINE_BREAK.split(markdown)
     lines = parts[::2]
     state = _state_heading(_page_blocks(lines))
+    brought = len(_state_headings(tokens))
+    if state is not None and brought:
+        raise _state_among_other_text(
+            "The text holds a State heading below its first line, and the User story has a State section.")
+    if brought > 1:
+        raise _state_among_other_text("The text holds more than one State heading.")
     end = len(lines) if state is None else state.line
     before, after = "".join(parts[:2 * end]), "".join(parts[2 * end:])
     if before:
@@ -610,4 +696,10 @@ def with_added_text(*, markdown: str, text: str) -> str:
     # Text added below a line end starts on the page's last line, which is empty.
     start = end - 1 if state is None and not lines[-1] else end
     _require_sections_kept(lines=lines, changed=added, start=start, end=end)
+    if state is not None and _state_heading(_page_blocks(page_lines(added))) is None:
+        # A level 3 State below a new level 1 or 2 heading reads as a part of that section.
+        raise StoryUpdateRefused("invalid_argument", hint=(
+            "The page's State section would become a part of the text's own section. Send the text without a level 1 or"
+            " 2 heading."
+        ))
     return added
