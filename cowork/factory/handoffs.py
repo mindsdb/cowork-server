@@ -475,6 +475,11 @@ def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id
     return signed
 
 
+def _starts_a_stage():
+    """The condition that leaves out a sub-session's go, which holds no stage and answers no hand-off."""
+    return col(AskRow.go_pick)["flow_agent"].as_string().is_distinct_from("sub_session")
+
+
 def _start_unused():
     """The condition that picks a Start whose go is recorded and not used yet: its launch hasn't claimed it."""
     return (AskRow.decision == "start") & col(AskRow.go_recorded_at).is_not(None) & col(AskRow.go_used_at).is_(None)
@@ -525,7 +530,7 @@ def denied_draft_pr(*, session: Session, item: WorkItem, stage: StageSignOff | N
     competing = session.exec(select(AskRow.ask_id).where(
         AskRow.user_id == item.owner_user_id, AskRow.project_id == item.project_id, AskRow.work_item_id == item.id,
         ((AskRow.state == "open") & (col(AskRow.draft_pr).is_not(None) | col(AskRow.handoff).is_not(None)))
-        | ((AskRow.kind == "next_agent") & _start_unused())
+        | ((AskRow.kind == "next_agent") & _start_unused() & _starts_a_stage())
         | ((AskRow.session_id == stage.subject) & col(AskRow.handoff).is_not(None)
            & (AskRow.opened_seq > stage.signed.opened_seq)),
     ).limit(1)).first()
@@ -586,7 +591,7 @@ def starts_on_their_way(*, session: Session, owner_user_id: str) -> set[str]:
     (``ask_broker.reopen_launch_ask``), so the item waits on the person then."""
     return {item_id for item_id in session.exec(select(AskRow.work_item_id).where(
         AskRow.user_id == owner_user_id, AskRow.kind == "next_agent", col(AskRow.work_item_id).is_not(None),
-        _start_unused(),
+        _start_unused(), _starts_a_stage(),
         col(AskRow.launch_session_id).is_(None)
         | col(AskRow.launch_session_id).not_in(select(FactoryLaunchCancellation.session_id)),
     )).all() if item_id is not None}

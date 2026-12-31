@@ -252,7 +252,11 @@ def go_read_folders(*, db_uri: str, ask_id: str) -> list[str]:
     with read_transaction(db_uri=db_uri) as db:
         row = db.get(AskRow, key)
         project_id = row.project_id if row is not None else None
-    return launch_read_folders(db_uri=db_uri, project_id=project_id) if project_id is not None else []
+        proposal = proposal_of(row=row) if row is not None else None
+    if project_id is None:
+        return []
+    parents = proposal.sub_session.read_folders if proposal is not None and proposal.sub_session is not None else []
+    return [*launch_read_folders(db_uri=db_uri, project_id=project_id), *parents]
 
 
 def factory_skill_layers(*, session: Session, project_id: str) -> SkillLayers:
@@ -598,6 +602,8 @@ def _started_by(*, row: AskRow, flow_agent: FlowAgent) -> StartedBy:
     agent's go, and a coordinator's proposal records the go the user clicked
     on it. The Start box and the coordinator's start card record Start work's
     and the coordinator's go."""
+    if flow_agent == "sub_session":
+        return "sub_session"
     if row.update_page_id is not None:
         return "library_update"
     if row.note_continuation is not None and flow_agent == "coordinator":
@@ -778,8 +784,9 @@ def _work_item_mode_changed(*, row: AskRow, pick: GoPick, item: WorkItem | None)
     holds the Mode the go recorded, though both Modes start a Codex agent alike. A Claude Code go fits while the Mode
     gives the pick's model the permission mode the go recorded (``first_start.claude_permission``), and one recorded
     with no permission mode, as an older build recorded it, launches as it was clicked. A continuation keeps the mode
-    its agent started in, and the coordinator holds no work item."""
-    if item is None or row.note_continuation is not None:
+    its agent started in, the coordinator holds no work item, and a sub-session starts in its parent's permission
+    mode, not the work item's (``sub_sessions``)."""
+    if item is None or row.note_continuation is not None or pick.flow_agent == "sub_session":
         return False
     if pick.harness in CODEX_HARNESSES:
         return pick.mode != item.mode
@@ -1019,7 +1026,9 @@ def go_write_in_transaction(
         refused = _first_agent_refused(session=session, row=row, proposal=proposal, pick=pick, item=work_item)
         if refused is not None:
             return GoWrite(answer=refused, created_page_ids=[])
-        if work_item.state not in ("draft", "in_progress"):
+        # A sub-session starts from an agent's work, so only on a work item that started.
+        open_states = ("in_progress",) if pick.flow_agent == "sub_session" else ("draft", "in_progress")
+        if work_item.state not in open_states:
             raise GoRefused(status_code=409, detail="go_work_item_closed")
     redo_of = (row.handoff or {}).get("redo_of")
     attempt = 1
@@ -1166,6 +1175,7 @@ def go_write_in_transaction(
                 _withdraw_own_card(session=session, row=row)
     session.add(row)
     created_page_ids: list[str] = []
+    sub_session = proposal.sub_session if proposal is not None else None
     if work_item is None:
         project = _coordinator_project(session=session, row=row)
         name = project.name
@@ -1173,6 +1183,10 @@ def go_write_in_transaction(
             session=session, owner_user_id=row.user_id, project_id=row.project_id, project_label=project.label,
             at=datetime.now(UTC),
         )
+    elif sub_session is not None:
+        from cowork.factory.sub_sessions import sub_session_name
+
+        name = sub_session_name(session=session, row=row, link=sub_session.link)
     else:
         name = unique_launch_name(
             session=session, user_id=row.user_id, project_id=row.project_id,
@@ -1185,7 +1199,8 @@ def go_write_in_transaction(
         launched_pick = approved.model_copy(update={"effort": request.shell_effort_override})
     data = SessionLaunchingData(
         stage_steps=stage_steps,
-        name=name, flow_agent=pick.flow_agent, launch_mode=pick.launch_mode, model=pick.model,
+        name=name, flow_agent=pick.flow_agent, sub_session=sub_session.link if sub_session is not None else None,
+        launch_mode=pick.launch_mode, model=pick.model,
         effort=launched_pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         telemetry=request.telemetry if pick.harness in HOSTED_HARNESSES else None,
         launch=launch_pick(launched=launched_pick, approved=approved, prefill=prefill, prefill_source=prefill_source,
@@ -1217,10 +1232,18 @@ def go_write_in_transaction(
             team=team,
             stage_steps=stage_steps,
         )
+    launched_sub_session = None
+    if sub_session is not None:
+        from cowork.factory.sub_sessions import sub_session_launch
+
+        launched_sub_session = sub_session_launch(
+            session=session, owner=row.user_id, session_id=request.session_id, link=sub_session.link,
+        )
     return GoWrite(answer=GoCheckAnswer(
         session_id=request.session_id, launch_seq=launched.row.seq, name=name, flow_agent=pick.flow_agent,
         work_item_id=work_item.id if work_item else None, harness=request.harness, launch_mode=pick.launch_mode,
         project_id=row.project_id if pick.launch_mode == "mindshub" else None,
+        sub_session=launched_sub_session,
         model=pick.model, effort=pick.effort, ultracode=pick.ultracode, mode=pick.mode,
         permission_mode=pick.permission_mode, ask_first=pick.ask_first, start_line=start_line,
         plan_approved=_part_plan_approved(session=session, pick=pick, proposal=proposal, item=work_item),
@@ -1357,7 +1380,7 @@ def fail_launch(
     abandoned_replacement: bool = False, folder: str | None = None,
 ) -> None:
     """Cancel an attempt once, including a check still queued when desktop timed out. The go's ask reopens
-    for a fresh click, except the coordinator's, which is withdrawn: its start card opens a fresh one. A go whose
+    for a fresh click, except a coordinator's or a sub-session's, which is withdrawn: its start opens a fresh one. A go whose
     work item is gone or closed (``go_item_closed``) keeps its answered ask, since no go on that item can start. A
     hosted or Anton launch's skill snapshot goes once the cancellation commits, since every relaunch of a cancelled launch
     refuses (``relaunch._relaunch_in_transaction``).
@@ -1452,7 +1475,7 @@ def fail_launch(
                 and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)
                 and not go_item_closed(session=db, row=go)):
             proposal = proposal_of(row=go)
-            if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
+            if proposal is not None and proposal.flow_agent in ("coordinator", "sub_session") and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
                 auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason, folder=folder)

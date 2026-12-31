@@ -263,8 +263,10 @@ def test_resuming_the_same_conversation_does_not_make_its_previous_prompt_curren
 
 
 @pytest.mark.parametrize("hook_first", [False, True])
-@pytest.mark.parametrize("resume", [False, True])
-def test_legacy_restore_accepts_the_first_real_start_for_the_new_pid(process, hook_first, resume):
+@pytest.mark.parametrize("source", ["startup", "fork", "resume"])
+def test_legacy_restore_accepts_the_first_real_start_for_the_new_pid(process, hook_first, source):
+    """``fork`` is a sub-session that quit before its first hook: its relaunch copies the parent's conversation again."""
+    resume = source == "resume"
     uri, session_id = process.scope.db_uri, process.session_id
     original = str(uuid4())
     replacement = original if resume else str(uuid4())
@@ -276,7 +278,7 @@ def test_legacy_restore_accepts_the_first_real_start_for_the_new_pid(process, ho
         send(process, "UserPromptSubmit", conversation=original, prompt="prior work")
     record_exit(db_uri=uri, session_id=session_id, exited=HostedTabExit(quitting=True, pid=42, exit_code=0))
     cursor = events_after(db_uri=uri, after=0)[-1].seq
-    startup = dict(conversation=replacement, source="resume" if resume else "startup", permission_mode="plan",
+    startup = dict(conversation=replacement, source=source, permission_mode="plan",
                    model="model", cwd="/restored", session_title="private title")
     if hook_first:
         received = send(process, "SessionStart", **startup)

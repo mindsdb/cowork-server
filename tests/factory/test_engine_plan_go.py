@@ -49,7 +49,7 @@ from cowork.factory.send_record_contracts import SKILL_STEP_LINE
 from cowork.factory.session_launches import last_launch_state_in_transaction
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.stage_steps import StageStep
-from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent, WorkItemCreate, short_work_item_id
+from cowork.factory.work_item_contracts import DETACHED_AGENTS, WRITERS, FlowAgent, WorkItemCreate, short_work_item_id
 from cowork.factory.work_items import create_work_item, get_work_item, start_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.models.project import Project
@@ -1740,9 +1740,9 @@ async def test_a_launch_that_does_not_read_as_one_keeps_its_task_in_plan(caller,
 
 
 def test_every_agent_that_writes_code_has_a_plan_step():
-    """The desktop pairs its writer set with NO_CODE_AGENTS, so this table covers exactly the agents outside it, and
+    """The desktop pairs its writer set with DETACHED_AGENTS, so this table covers exactly the agents outside it, and
     so does WRITERS, which the branch folders and the relaunch contract read."""
-    assert set(PLAN_STEPS) == set(WRITER_PLANS) == WRITERS == set(get_args(FlowAgent)) - NO_CODE_AGENTS
+    assert set(PLAN_STEPS) == set(WRITER_PLANS) == WRITERS == set(get_args(FlowAgent)) - DETACHED_AGENTS
 
 
 async def test_only_a_plan_go_sends_a_build_turn(caller, factory_work_item_project, api, monkeypatch):

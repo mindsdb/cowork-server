@@ -366,6 +366,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/inbox/in-view", ("PUT",)): "report which agent pages the person has in view",
     ("/api/v1/factory/work-items/{work_item_id}/snooze", ("PUT",)): "remind the person about a work item later",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
+    ("/api/v1/factory/sub-sessions", ("POST",)):
+        "start a sub-session under any of the person's agents, with a first message of the caller's choosing",
+    ("/api/v1/factory/sessions/{session_id}/sub-session/report", ("POST",)): (
+        "ask a sub-session for its report as the person, and let that report wake a parent in Bypass permissions"
+    ),
     ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item, change which repositories and base branches its agents use, and switch it to"

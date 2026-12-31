@@ -555,6 +555,8 @@ def _next_agent_asks(*, session: Session, user_id: str) -> dict[date, NextAgentD
     coordinator's proposal that a hand-off's Start answered with it
     (``AskRow.go_proposal_ask_id``) counts once, as that hand-off's answer.
 
+    A sub-session's start is no next agent's, so it counts nowhere here.
+
     A Start counts as one only when it recorded a go, as every Start that
     starts an agent does. An ended card's Start records none: it opens the
     next agent's card, whose own Start starts that agent. A hand-off's or a
@@ -572,6 +574,7 @@ def _next_agent_asks(*, session: Session, user_id: str) -> dict[date, NextAgentD
         (col(ask.note_continuation).is_not(None), "note"),
         (sa.and_(col(ask.start_request_digest).is_not(None), proposal["flow_agent"].as_string() == "coordinator"),
          "coordinator_start"),
+        (proposal["flow_agent"].as_string() == "sub_session", "sub_session"),
         (col(ask.start_request_digest).is_not(None), "start_box"),
         (sa.and_(col(ask.handoff).is_(None), proposal["proposed_by_session_id"].as_string().is_not(None)),
          "coordinator_proposal"),
@@ -586,7 +589,7 @@ def _next_agent_asks(*, session: Session, user_id: str) -> dict[date, NextAgentD
                col(ask.ask_id).not_in(linked))
         .group_by(answered, origin, started, col(ask.memory_level))
     ):
-        if came_from == "note" or (came_from in ("start_box", "coordinator_start") and not is_start):
+        if came_from in ("note", "sub_session") or (came_from in ("start_box", "coordinator_start") and not is_start):
             continue
         counts = days[date.fromisoformat(day)]
         if level is None:

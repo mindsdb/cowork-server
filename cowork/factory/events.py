@@ -48,7 +48,8 @@ from cowork.factory.send_record_contracts import SendBox, SendRecordReason, Send
 from cowork.factory.stage_steps import StageStep
 from cowork.factory.tray_contracts import TrayReason, TraySendState
 from cowork.factory.work_item_contracts import (
-    FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, TitleFrom, WorkItem, WorkItemMode, WorkKind,
+    FlowAgent, PullRequestCI, PullRequestLink, PullRequestState, SubSessionLink, TitleFrom, WorkItem, WorkItemMode,
+    WorkKind,
 )
 
 #: The kinds whose event may have no session: a work item's own changes, and
@@ -75,9 +76,10 @@ MemoryLevel = Literal["normal", "warning", "critical"]
 #: or the coordinator's start card; any other next-agent ask of the flow; a
 #: coordinator's ``session_propose``, which the user's Start answered; or the
 #: user, to update one Library page, from the Start box or with a hand-off's run
-#: again of that agent (``cowork.factory.library_update``).
+#: again of that agent (``cowork.factory.library_update``); or the user, from an
+#: agent's page or a selection in its work (``cowork.factory.sub_sessions``).
 #: A launch whose producer doesn't fill it yet writes no session record.
-StartedBy = Literal["user", "flow_step", "proposal", "library_update"]
+StartedBy = Literal["user", "flow_step", "proposal", "library_update", "sub_session"]
 
 #: Where a start's prefilled pick came from. ``recommended`` is the harness's recommended model and effort
 #: (``cowork.factory.kind_of_work.RECOMMENDED_PICKS``), below the saved default pick and above the harness's own.
@@ -181,6 +183,8 @@ class SessionLaunchingData(EventData):
     redo_of: str | None = None
     #: The session this one continues from its resume card.
     continues: str | None = None
+    #: Set exactly when ``flow_agent`` is ``sub_session``: the agent the user started it from.
+    sub_session: SubSessionLink | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The previous coordinator's immutable session ID on a user-approved replacement launch.
     replaces: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Hosted tabs only: whether the launcher wrote Cowork's telemetry block
@@ -217,6 +221,12 @@ class SessionLaunchingData(EventData):
     def _only_a_library_update_names_its_page(self) -> SessionLaunchingData:
         if (self.started_by == "library_update") != (self.update_page_id is not None):
             raise ValueError("a library_update launch names its page, and no other launch names one")
+        return self
+
+    @model_validator(mode="after")
+    def _only_a_sub_session_names_its_parent(self) -> SessionLaunchingData:
+        if (self.flow_agent == "sub_session") != (self.sub_session is not None):
+            raise ValueError("a sub-session's launch names its parent, and no other launch names one")
         return self
 
 
@@ -1114,6 +1124,20 @@ class MailSent(_Envelope):
     data: MailSentData
 
 
+class SubSessionReportAskedData(EventData):
+    #: Where the report goes: the parent's Messages, or the sub-session's own section of the findings page once the
+    #: parent no longer takes mail.
+    to: Literal["parent", "findings"]
+
+
+class SubSessionReportAsked(_Envelope):
+    """The person pressed "Report to {agent}" on a sub-session (``cowork.factory.sub_session_reports``)."""
+
+    kind: Literal["sub_session.report_asked"] = "sub_session.report_asked"
+    source: Literal["window"] = "window"
+    data: SubSessionReportAskedData
+
+
 class MailWakeBlocked(_Envelope):
     kind: Literal["mail.wake_blocked"] = "mail.wake_blocked"
     data: MailWakeBlockedData
@@ -1274,6 +1298,7 @@ FactoryEvent = Annotated[
     | MailSent
     | MailRead
     | MailWakeBlocked
+    | SubSessionReportAsked
     | MailWakeObserved
     | MemoryProposed
     | MemoryDecision

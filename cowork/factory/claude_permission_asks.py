@@ -61,7 +61,7 @@ from cowork.factory.linear_permission_hooks import LINEAR_HOOK_TOOLS, LinearHook
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import plan_estimate_text
 from cowork.factory.plan_picks import plan_go_held
-from cowork.factory.work_item_contracts import WRITERS, FlowAgent
+from cowork.factory.work_item_contracts import NO_CODE_AGENTS, WRITERS, FlowAgent
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
 from cowork.factory.worktree_edit_rules import NO_EDIT_RULES, WorktreeEditRules, worktree_edit_rules, writer_worktrees
 from cowork.factory.write_path import read_transaction
@@ -404,9 +404,9 @@ def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
     work item is in Manual again, from the switch on the work item's page, it goes on as a Manual agent does, since
     the approval is where Claude Code takes a new mode. An agent whose settings turned auto mode off started in
     ``default`` whatever the go picked, and goes on as a Manual agent does. Any other agent that writes no code goes
-    on in ``default``, where each edit and command still asks. A writer goes
-    on in the mode it started in, when that was ``acceptEdits``: ``plan`` would keep it planning, Claude Code
-    ignores ``bypassPermissions`` unless the launch allowed it, and an unknown mode reads as ``default``. A go that
+    on in ``default``, where each edit and command still asks. A writer, or a
+    sub-session, which starts in ``acceptEdits`` only when it may change files, goes on in the mode it started in,
+    when that was ``acceptEdits``: ``plan`` would keep it planning, Claude Code ignores ``bypassPermissions`` unless the launch allowed it, and an unknown mode reads as ``default``. A go that
     picked Ask in the Inbox, as Manual's does, starts the agent with ``--permission-mode default`` (``GoPick``),
     which the tab keeps as its ``permission_pick`` at the first spawn and at each relaunch
     (``hosted_tabs.record_spawned``), so that agent goes on in ``default``."""
@@ -414,7 +414,7 @@ def go_mode(*, db: Session, session_id: str, flow_agent: FlowAgent) -> GoMode:
     started = _started(tab)
     if _keeps_auto(db=db, tab=tab):
         return "auto"
-    if flow_agent not in WRITERS:
+    if flow_agent in NO_CODE_AGENTS:
         return "default"
     return "acceptEdits" if started == "acceptEdits" else "default"
 

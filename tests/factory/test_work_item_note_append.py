@@ -498,6 +498,10 @@ async def test_every_work_items_agent_and_the_coordinator_list_the_tool_with_its
         coordinator = agent == "coordinator"
         tools = await listed(mcp.agent_token(scope, f"{agent}-session", flow_agent=agent,
                                              work_item_id=None if coordinator else item.id))
+        if agent == "sub_session":
+            # It reports to its parent, which keeps the note.
+            assert TOOL not in tools
+            continue
         assert tools[TOOL]["annotations"] == {"destructiveHint": False, "openWorldHint": False}, agent
         assert set(tools[TOOL]["inputSchema"]["properties"]) == {"work_item_id", "markdown"}
         assert set(tools[TOOL]["inputSchema"]["required"]) == {"work_item_id", "markdown"}

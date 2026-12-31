@@ -79,6 +79,7 @@ from cowork.factory.send_record_contracts import (
     COORDINATOR_LINE_BOXES,
     SEND_RECORD_AFTER_STATES,
     SEND_RECORD_RETRY_STATES,
+    SIDECAR_LINE_BOXES,
     QueuedSends,
     SendRecordAnswer,
     SendRecordList,
@@ -95,6 +96,7 @@ from cowork.factory.kept_asks import (
     KeptAnswerInvalid, card_holds_record, claim_kept_line, clear_kept_sent, settle_kept_record_in_transaction,
 )
 from cowork.factory.sign_off_line import claim_typed_line, queued_line_still_due
+from cowork.factory.sub_session_reports import ask_for_report_in_transaction
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     QueueOutcome,
@@ -138,10 +140,10 @@ from cowork.factory.write_path import read_transaction, write_transaction
 _TYPED_HARNESSES = ("claude_code", "codex_tab")
 #: The boxes whose text is a fixed line, which desktop main supplies or, for a kept card's line, the sidecar builds,
 #: and which no box takes back once it closed unsent.
-_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery", "plan_delivery", *COORDINATOR_LINE_BOXES, "kept_ask")
+_FIXED_LINE_BOXES = ("mail_delivery", "sign_off_delivery", "plan_delivery", *COORDINATOR_LINE_BOXES, *SIDECAR_LINE_BOXES)
 #: The fixed lines whose record closes at its typing and drops its text: a mail delivery's, and a kept card's, which
 #: holds the user's answer.
-_CLOSED_AT_TYPING_BOXES = ("mail_delivery", "kept_ask")
+_CLOSED_AT_TYPING_BOXES = ("mail_delivery", *SIDECAR_LINE_BOXES)
 #: The item each coordinator line names: the Start box's new work item, or Capture's new to-do.
 _LINE_ITEM_TYPES: dict[str, ItemType] = {"coordinator_prepare": "work_item", "coordinator_suggest": "todo"}
 
@@ -375,17 +377,21 @@ def write_send_record(
                 if not claim_plan_line(session=session, owner=owner_user_id, project_id=launch.project_id,
                                        ask_id=write.ask_id, session_id=write.session_id, text=write.text):
                     raise SendRecordError(code="send_record_closed")
-            kept_text = None
+            line = None
+            if write.box == "sub_session_report":
+                line = ask_for_report_in_transaction(session=session, owner=owner_user_id, session_id=write.session_id)
+                if line is None:
+                    raise SendRecordError(code="invalid_argument")
             if write.box == "kept_ask":
                 assert write.ask_id is not None and write.kept is not None
                 try:
-                    kept_text = claim_kept_line(
+                    line = claim_kept_line(
                         session=session, owner=owner_user_id, project_id=launch.project_id, ask_id=write.ask_id,
                         session_id=write.session_id, line=write.kept, at=now,
                     )
                 except KeptAnswerInvalid:
                     raise SendRecordError(code="invalid_argument") from None
-                if kept_text is None:
+                if line is None:
                     raise SendRecordError(code="send_record_closed")
                 kept_changed = True
             names = agent_names(
@@ -395,7 +401,7 @@ def write_send_record(
                 record_id=record_id, owner_user_id=owner_user_id, project_id=launch.project_id, mail_ids=mail_ids,
                 session_id=write.session_id, agent_name=names.get(write.session_id, write.session_id),
                 harness=harness, box=write.box, state="queued", launch_seq=launch.seq, ask_id=write.ask_id,
-                text=kept_text, created_at=now, updated_at=now,
+                text=line, created_at=now, updated_at=now,
             )
         elif (record.session_id, record.box) != (write.session_id, write.box) or (
             record.box == "kept_ask" and write.state == "queued" and write.ask_id != record.ask_id
@@ -430,8 +436,8 @@ def write_send_record(
             if write.box in COORDINATOR_LINE_BOXES:
                 # The create, a release check and a Retry each set the text, so each checks the line's item again.
                 _check_coordinator_line(session=session, owner=owner_user_id, launch=launch, write=write)
-            if record.box != "kept_ask":
-                # A kept card's line is the sidecar's, which the create stored.
+            if record.box not in SIDECAR_LINE_BOXES:
+                # The create stored the line of the others.
                 assert write.text is not None
                 record.text = write.text
             record.launch_seq = launch.seq
