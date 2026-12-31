@@ -31,11 +31,13 @@ import stat
 import sys
 import time
 import tomllib
+import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import BinaryIO
 
 from cowork.common.launch_environment import launch_value
 
@@ -420,23 +422,25 @@ def dir_child_stat(
         folder.close()
 
 
+def validated_child_name(name: str) -> str | None:
+    """Return a single basename, refusing any input that would lose a prefix."""
+    child = os.path.basename(name)
+    if child != name or child in {"", ".", ".."} or "\\" in child or "\0" in child:
+        return None
+    return child
+
+
 def is_child_name(name: str) -> bool:
-    """Whether *name* names one direct child: no separator, not ``.`` or
-    ``..``, and no NUL. Destructive helpers check it beside their sink."""
-    return (
-        os.path.basename(name) == name
-        and name not in {"", ".", ".."}
-        and "\\" not in name
-        and "\0" not in name
-    )
+    """Whether *name* names one direct child."""
+    return validated_child_name(name) is not None
 
 
 def dir_unlink(d: PinnedDir, name: str) -> None:
-    name = direct_child_name(d, name, "Unlink path must be a direct-child name")
+    child = direct_child_name(d, name, "Unlink path must be a direct-child name")
     if d.fd is not None:
-        os.unlink(name, dir_fd=d.fd)
+        os.unlink(child, dir_fd=d.fd)
     else:
-        os.unlink(d.path / name)
+        os.unlink(d.path / child)
 
 
 def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:
@@ -447,12 +451,14 @@ def dir_replace(d: PinnedDir, source_name: str, destination_name: str) -> None:
     that path needs ``os.replace`` instead, pinned the same way so the
     destination cannot be swapped for a link between the check and the write.
     """
-    if not (is_child_name(source_name) and is_child_name(destination_name)):
+    source = validated_child_name(source_name)
+    destination = validated_child_name(destination_name)
+    if source is None or destination is None:
         raise ValueError("Replace paths must be direct-child names")
     if d.fd is not None:
-        os.replace(source_name, destination_name, src_dir_fd=d.fd, dst_dir_fd=d.fd)
+        os.replace(source, destination, src_dir_fd=d.fd, dst_dir_fd=d.fd)
     else:
-        os.replace(d.path / source_name, d.path / destination_name)
+        os.replace(d.path / source, d.path / destination)
 
 
 def dir_utime(d: PinnedDir, name: str, *, ns: tuple[int, int]) -> None:
@@ -511,11 +517,11 @@ def direct_child_name(d: PinnedDir, name: str, refusal: str) -> str:
 
 
 def dir_rmdir(d: PinnedDir, name: str) -> None:
-    name = direct_child_name(d, name, "Directory removal path must be a direct-child name")
+    child = direct_child_name(d, name, "Directory removal path must be a direct-child name")
     if d.fd is not None:
-        os.rmdir(name, dir_fd=d.fd)
+        os.rmdir(child, dir_fd=d.fd)
     else:
-        os.rmdir(d.path / name)
+        os.rmdir(d.path / child)
 
 
 def dir_rmtree(d: PinnedDir, name: str) -> None:
@@ -975,6 +981,7 @@ def _keep_beside(*, d: PinnedDir, staged: str, name: str) -> None:
 def dir_atomic_write(
     d: PinnedDir, name: str, *, content: bytes, mode: int | None = None, create_only: bool = False,
     may_replace: Callable[[PinnedDir, str], bool] | None = None, keep_attributes: bool = False,
+    create_mode: int = 0o600,
 ) -> None:
     """Replace the child *name* of *d* with *content* in one durable step.
 
@@ -988,8 +995,9 @@ def dir_atomic_write(
     paths counts toward its 260 characters. The rename acts on the name
     itself, so a link or a second name already there is replaced, never
     written through, and a second hard link to the replaced file keeps its
-    old bytes. The new file takes *mode* as its permission bits, and is
-    private (0o600) without it. With *keep_attributes*, it also takes the
+    old bytes. The new file takes *mode* as its permission bits. Without it, the
+    file is created with *create_mode* before the umask: private (0o600)
+    by default, and 0o666 for the mode a plain ``open()`` gives. With *keep_attributes*, it also takes the
     extended attributes of the regular file *name* holds when the copy is
     written, and on macOS its access control list (``_copy_attributes``).
     When *create_only* is set, an existing name raises FileExistsError; on a
@@ -1023,7 +1031,7 @@ def dir_atomic_write(
     tmp = f"{_staged_copy_prefix(name)}{secrets.token_hex(8)}.tmp"
     keep_staged = False
     try:
-        fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+        fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, create_mode)
         try:
             if keep_attributes:
                 _copy_attributes(d=d, name=name, fd=fd)
@@ -1076,6 +1084,89 @@ def dir_atomic_write(
                 pass
 
 
+@contextmanager
+def dir_atomic_writer(
+    d: PinnedDir,
+    name: str,
+    *,
+    mode: int | None = None,
+    create_mode: int = 0o600,
+    require_mode: bool = False,
+    temp_prefix: str = ".",
+    replace: Callable[[PinnedDir, str, str], None] = dir_replace,
+) -> Iterator[BinaryIO]:
+    """``dir_atomic_write`` for bytes written in parts: yield the new file beside *name*.
+
+    When the block ends, the new file is synced and renamed over *name*, as
+    ``dir_atomic_write`` says, with its *mode* or *create_mode*. When it
+    raises, *name* keeps its old file and the new one is removed. The new
+    file is named ``<temp_prefix><name>.<hex>.tmp``. ``replace`` renames it
+    over *name*; a caller passes its own only for a file ``dir_replace``
+    can't replace. Set *require_mode* when the volume is known to store
+    permissions. In that case a failed or ignored mode change aborts the
+    replacement before the caller copies any bytes.
+    """
+    if not is_child_name(name):
+        raise ValueError("Write path must be a direct-child name")
+    tmp = f"{temp_prefix}{name}.{uuid.uuid4().hex}.tmp"
+    try:
+        fd = dir_open(d, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, create_mode)
+        with os.fdopen(fd, "wb") as stream:
+            # Windows keeps no permission bits beyond read-only.
+            if mode is not None and d.fd is not None:
+                try:
+                    os.fchmod(stream.fileno(), mode)
+                except OSError:
+                    if require_mode:
+                        raise
+                if require_mode and stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != mode:
+                    raise OSError(errno.EIO, "The new file did not retain its requested permissions")
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        replace(d, tmp, name)
+        try:
+            dir_fsync(d)
+        except OSError:
+            # The file is durable and the rename atomic; a filesystem that
+            # can't sync a folder only loses the rename's durability.
+            pass
+    finally:
+        try:
+            dir_unlink(d, tmp)
+        except OSError:
+            pass
+
+
+
+def atomic_write_file(path: Path, *, content: bytes, mode: int | None = None, create_mode: int = 0o600) -> None:
+    """``dir_atomic_write`` for the file at *path*, with its folder pinned.
+
+    For a file a store writes by a fixed name: the bytes go to a new file
+    under a unique name, which is renamed over *path*, so a link or a second
+    name already at *path* is replaced, never written through. *mode* and
+    *create_mode* are ``dir_atomic_write``'s.
+    """
+    with pinned_dir(path.parent) as folder:
+        dir_atomic_write(folder, path.name, content=content, mode=mode, create_mode=create_mode)
+
+
+def create_exclusively(path: Path, *, mode: int = 0o600) -> bool:
+    """Make an empty file at *path* when nothing holds the name, and say whether it did.
+
+    For an existence-only marker, or an empty file a store starts with. The
+    create is exclusive and follows no link (``O_CREAT | O_EXCL |
+    O_NOFOLLOW``), so whatever is already at the name, a link to nothing
+    included, is left as it is and never written through. *mode* is the new
+    file's mode before the umask.
+    """
+    try:
+        os.close(open_fd(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, mode))
+    except FileExistsError:
+        return False
+    return True
+
+
 def open_pinned_child(d: PinnedDir, name: str, *, nofollow: bool = True) -> PinnedDir:
     """Descend into direct child directory *name* of *d*, returning a new
     ``PinnedDir`` the caller must ``close()``.
@@ -1102,6 +1193,16 @@ def pinned_dir(
     base = Path(base)
     if create:
         base.mkdir(parents=True, exist_ok=True)
+    with pinned_existing_dir(base, nofollow_base=nofollow_base) as directory:
+        yield directory
+
+
+@contextmanager
+def pinned_existing_dir(base: Path, *, nofollow_base: bool = False) -> Iterator[PinnedDir]:
+    """Pin a directory without creating it or any missing parent.
+
+    Windows callers hold a path and check it when opening the child.
+    """
     if _IS_WINDOWS:
         yield PinnedDir(None, base)
         return

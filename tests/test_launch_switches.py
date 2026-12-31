@@ -15,6 +15,7 @@ each line it ignores, as for the switches.
 """
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -36,7 +37,8 @@ from fastapi import FastAPI
 import cowork.server as cowork_server
 from cowork import app_secret, cli, launch_switches
 from cowork.common.launch_environment import launch_value
-from cowork.common.settings.app_settings import AppSettings, OAuthSettings, get_app_settings
+from cowork.common.settings import app_settings
+from cowork.common.settings.app_settings import AppSettings, OAuthSettings, TurnQueueSettings, get_app_settings
 from cowork.common import env_lines
 from cowork.common.env_lines import AUTH_BASE_NAMES, StartupFile
 from cowork.launch_switches import EnvLineIgnored, find_ignored_lines, switch_field
@@ -902,6 +904,142 @@ def launch(monkeypatch, tmp_path, launch_environment_restored, nothing_held):
     get_app_settings.cache_clear()
 
 
+@pytest.fixture
+def checked_desktop_chain(launch, desktop_launch, monkeypatch):
+    """Recreate the desktop's import-time split between the checked home and the local file."""
+    monkeypatch.setenv("COWORK_PRIVATE_PROJECT_DIRS", "true")
+    monkeypatch.setenv("COWORK_TENANCY_MODE", "local")
+    monkeypatch.setenv("COWORK_TRUST_IDENTITY_HEADERS", "false")
+    monkeypatch.delenv("COWORK_DEPLOYMENT_KIND", raising=False)
+    monkeypatch.delenv("COWORK_DEV_OAUTH_ENV_FILE", raising=False)
+    for name in list(os.environ):
+        if name.lower() in {"hubspot_client_id", "gmail_client_id"}:
+            monkeypatch.delenv(name)
+    home = launch.home.resolve() / ".env"
+    monkeypatch.setattr(app_settings, "_SETTINGS_FILES_READ_CHECKED", [home])
+    for cls in (AppSettings, OAuthSettings, TurnQueueSettings):
+        monkeypatch.setitem(cls.model_config, "env_file", [".env"])
+    return home, launch.work.resolve() / ".env"
+
+
+def test_checked_desktop_settings_filter_auth_bases_and_respect_file_precedence(checked_desktop_chain, monkeypatch):
+    home, work = checked_desktop_chain
+    monkeypatch.setenv("EXAMPLE_HOST", "expanded.example.test")
+    home.write_text(
+        "HUBSPOT_CLIENT_ID=${EXAMPLE_HOST}\n"
+        "GMAIL_CLIENT_ID=home\n"
+        "auth_service_base_url=https://home.example.test/v1\n"
+        "COWOR\u212a_TURN_AUTH_INTERNAL_BASE_URL=https://${EXAMPLE_HOST}/internal\n",
+        encoding="utf-8",
+    )
+    work.write_text("gmail_client_id=work\n", encoding="utf-8")
+    explicit = work.with_name("explicit")
+    explicit.write_text("GMAIL_CLIENT_ID=explicit\n", encoding="utf-8")
+    checked = mock.Mock(wraps=app_settings.read_settings_file)
+    monkeypatch.setattr(app_settings, "read_settings_file", checked)
+
+    settings = OAuthSettings()
+    assert (settings.hubspot_client_id, settings.gmail_client_id) == ("expanded.example.test", "work")
+    assert settings.auth_service_base_url == ""
+    assert TurnQueueSettings().auth_internal_base_url == ""
+    assert checked.call_args_list == [mock.call(home), mock.call(home)]
+    assert _found(lines=list(env_lines.noted())) == [
+        (str(home), "auth_service_base_url", "https://home.example.test"),
+        (str(home), "COWOR\u212a_TURN_AUTH_INTERNAL_BASE_URL", ""),
+    ]
+
+    checked.reset_mock()
+    selected = OAuthSettings(_env_file=explicit)
+    disabled = OAuthSettings(_env_file=None)
+    assert (selected.hubspot_client_id, selected.gmail_client_id) == ("", "explicit")
+    assert (disabled.hubspot_client_id, disabled.gmail_client_id) == ("", "")
+    checked.assert_not_called()
+
+
+def test_desktop_load_filters_gate_names_as_stored_by_the_environment(checked_desktop_chain, monkeypatch):
+    home, _ = checked_desktop_chain
+    home.write_text("COWORK_DEPLOYMENT_K\u0131ND=managed\nGMAIL_CLIENT_ID=kept\n", encoding="utf-8")
+    load = app_settings.load_dotenv
+
+    def normalized_load(*, stream, override):
+        # Model Windows storing the name in uppercase on any test host.
+        text = stream.read().replace("K\u0131ND", "KIND")
+        return load(stream=io.StringIO(text), override=override)
+
+    windows = mock.Mock(wraps=os)
+    windows.name = "nt"
+    windows.environ = os.environ
+    monkeypatch.setattr(app_settings, "os", windows)
+    monkeypatch.setattr(app_settings, "load_dotenv", normalized_load)
+    with mock.patch.dict(os.environ):
+        app_settings.load_env_file(home)
+        assert "COWORK_DEPLOYMENT_KIND" not in os.environ
+        assert os.environ["COWORK_PRIVATE_PROJECT_DIRS"] == "true"
+        assert os.environ["GMAIL_CLIENT_ID"] == "kept"
+
+
+def test_checked_desktop_settings_and_refresh_report_a_linked_line_once(checked_desktop_chain):
+    home, _ = checked_desktop_chain
+    profile = home.with_name("profile.env")
+    profile.write_text("AUTH_SERVICE_BASE_URL=https://profile.example.test/v1\n", encoding="utf-8")
+    try:
+        home.symlink_to(profile)
+    except OSError as exc:
+        pytest.skip(f"This filesystem cannot create a symlink here: {exc}")
+
+    assert OAuthSettings().auth_service_base_url == ""
+    chain = app_settings.settings_env_files(AppSettings)
+    lines = launch_switches.find_launch_only_lines(environ={}, chain=chain, startup=None)
+    launch_switches.record_launch_only_lines(lines=lines, chain=chain)
+    assert _found(lines=list(launch_switches.launch_only_lines())) == [
+        (str(profile), "AUTH_SERVICE_BASE_URL", "https://profile.example.test")
+    ]
+
+
+@pytest.mark.parametrize("home_at_startup", [True, False], ids=["home-startup", "work-startup"])
+def test_desktop_launch_records_skip_a_refused_home_replacement(checked_desktop_chain, monkeypatch, home_at_startup):
+    home, work = checked_desktop_chain
+    home.write_text("COWORK_REQUIRE_AUTH=false\n", encoding="utf-8")
+    work.write_text("COWORK_TRUST_IDENTITY_HEADERS=true\n", encoding="utf-8")
+    chain = app_settings.settings_env_files(AppSettings)
+    assert chain == [str(home), ".env"]
+    launched = {"COWORK_REQUIRE_AUTH": "true", "COWORK_TRUST_IDENTITY_HEADERS": "false"}
+    startup = StartupFile.read(home if home_at_startup else work)
+
+    replacement = home.with_name("replacement")
+    replacement.write_text(
+        "COWORK_REQUIRE_AUTH=0\nAUTH_SERVICE_BASE_URL=https://refused.example.test\nHUBSPOT_CLIENT_ID=refused\n",
+        encoding="utf-8",
+    )
+    replacement.replace(home)
+    read_checked = app_settings.read_settings_file
+    monkeypatch.setattr(app_settings, "read_settings_file", lambda path: None if path == home else read_checked(path))
+    original_open = Path.open
+
+    def guard_open(path, *args, **kwargs):
+        if path.absolute() == home:
+            pytest.fail("The refused replacement was opened by name")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard_open)
+    ignored = find_ignored_lines(environ=launched, files=chain, startup=startup)
+    expected = [(str(work), "COWORK_TRUST_IDENTITY_HEADERS", "true")]
+    if home_at_startup:
+        # Only the original startup snapshot may still report the old home line.
+        expected.append((str(home), "COWORK_REQUIRE_AUTH", "false"))
+    assert _found(lines=ignored) == expected
+    lines = launch_switches.find_launch_only_lines(environ=launched, chain=chain, startup=startup)
+    assert lines == []
+    launch_switches.record_launch_only_lines(lines=lines, chain=chain)
+
+    # Refresh sees a newly written working-file line while still refusing the replacement.
+    work.write_text("AUTH_SERVICE_BASE_URL=https://work.example.test/v1\n", encoding="utf-8")
+    refreshed = launch_switches.launch_only_lines()
+    assert _found(lines=list(refreshed)) == [(str(work), "AUTH_SERVICE_BASE_URL", "https://work.example.test")]
+    assert OAuthSettings().hubspot_client_id == ""
+    assert env_lines.noted() == refreshed
+
+
 class _StoppedAfterTheStartWarnings(Exception):
     """Raised by the start step after the start's warnings, so the lifespan
     goes no further than that."""
@@ -1359,7 +1497,13 @@ print("RESULT" + json.dumps({
 
 
 def _start_in_real_order(
-    *, tmp_path: Path, launched_with: dict[str, str], dotenv: str | None, prod_layout: bool = False, timeout: int = 120
+    *,
+    tmp_path: Path,
+    launched_with: dict[str, str],
+    dotenv: str | None,
+    home_dotenv: str | None = None,
+    prod_layout: bool = False,
+    timeout: int = 120,
 ) -> dict:
     """Run _REAL_ORDER_CLI with tmp_path's .env holding ``dotenv``: that is
     the file load_dotenv finds. HOME is tmp_path too, so no file of the
@@ -1372,9 +1516,12 @@ def _start_in_real_order(
     so the chain is ~/.anton/.env, ~/.cowork/.env and the working folder's
     .env, and the working folder is tmp_path/work, so the startup file,
     ~/.env, is in no chain. A ``dotenv`` of None leaves tmp_path's .env to
-    the caller."""
+    the caller. With ``home_dotenv``, also write the home file that desktop
+    settings read through the checked source."""
     (tmp_path / "home").mkdir()
     (tmp_path / "work").mkdir()
+    if home_dotenv is not None:
+        _env_file(folder=tmp_path / (".cowork" if prod_layout else "home"), text=home_dotenv)
     if dotenv is not None:
         (tmp_path / ".env").write_text(dotenv, encoding="utf-8")
     env = {
@@ -1446,6 +1593,27 @@ def test_a_malformed_origins_line_does_not_stop_a_real_start(tmp_path):
 
     assert started["served"] is True
     assert started["ignored"] == [["COWORK_ALLOWED_ORIGINS", "not-json"]]
+
+
+def test_a_desktop_start_names_a_line_in_the_env_its_settings_read_checked(tmp_path):
+    """On the desktop the settings read <COWORK_HOME>/.env checked
+    (settings_env_files), so AppSettings.model_config's env_file names only
+    the local .env. The start's check still names the line in the home's
+    file, as it does off the desktop."""
+    started = _start_in_real_order(
+        tmp_path=tmp_path,
+        launched_with={
+            "COWORK_PRIVATE_PROJECT_DIRS": "true",
+            "COWORK_TENANCY_MODE": "local",
+            "COWORK_TRUST_IDENTITY_HEADERS": "false",
+            "COWORK_REQUIRE_AUTH": "true",
+        },
+        dotenv="",
+        home_dotenv="COWORK_REQUIRE_AUTH=false\n",
+    )
+
+    assert started["served"] is True
+    assert started["ignored"] == [["COWORK_REQUIRE_AUTH", "false"]]
 
 
 # The launch-only names a settings class reads from a .env file in its own

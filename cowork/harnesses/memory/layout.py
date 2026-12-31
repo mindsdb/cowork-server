@@ -25,7 +25,12 @@ class MemoryLayout:
         return self._memory_root
 
     def ensure_canonical_files(self) -> Path:
-        """Create the canonical memory directory and empty slot files if missing."""
+        """Create the canonical memory directory and empty slot files if missing.
+
+        Each slot file is made by an exclusive create that follows no link
+        (ensure_slot_files), so a link at its name, one to nothing included,
+        is never followed to make its target.
+        """
         ensure_slot_files(directory=self._memory_root)
         return self._memory_root
 
