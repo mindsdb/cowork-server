@@ -487,7 +487,7 @@ def test_an_unknown_source_and_items_that_are_no_team_skill(api, team: Team) -> 
     refused(api.get(STATUS.format(source_id=str(uuid.uuid4()))), SkillFolderRefusal.SOURCE_NOT_FOUND)
     for item_id in (
         f"{uuid.uuid4()}:{SKILL}", f"{team.source_id}:AGENTS.md", f"{team.source_id}:skills/missing/SKILL.md",
-        "personal:review", team.source_id,
+        "personal:review", team.source_id, f"../{team.source_id}:{SKILL}", f"{team.source_id}/..:{SKILL}",
     ):
         refused(api.get(FOLDER, params={"itemId": item_id}), SkillFolderRefusal.ITEM_NOT_FOUND)
     body = {**write_body(team), "item_id": f"{team.source_id}:AGENTS.md"}
