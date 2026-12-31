@@ -692,10 +692,9 @@ def _relaunch_in_transaction(
             session=session, user_id=launch.user_id, project_id=launch.project_id, flow_agent=started.flow_agent,
             work_item_id=item.id,
         )
-    mode = "manual" if request.launch_mode is not None else pick.mode
     launch_pick = started.launch
     if launch_pick is not None and (request.launch_mode is not None or launch_pick.launched.launch_mode != launch_mode):
-        selected = launch_pick.launched.model_copy(update={"launch_mode": launch_mode, "mode": mode})
+        selected = launch_pick.launched.model_copy(update={"launch_mode": launch_mode, "mode": pick.mode})
         launch_pick = launch_pick.model_copy(update={"launched": selected, "took": "own_pick"})
     event = SessionLaunching(
         user_id=launch.user_id, project_id=launch.project_id, session_id=session_id,
@@ -704,7 +703,7 @@ def _relaunch_in_transaction(
             name=name, flow_agent=started.flow_agent, launch_mode=launch_mode, model=pick.model,
             # The effort the user's shell exports overrides a Claude Code pick, as at the go.
             effort=(None if codex else request.shell_effort_override) or pick.effort, ultracode=pick.ultracode,
-            mode=mode,
+            mode=pick.mode,
             # An agent started to update a Library page keeps that page, as a run again of it does.
             launch=launch_pick, started_by=started.started_by, update_page_id=started.update_page_id,
             harness_version=request.harness_version,

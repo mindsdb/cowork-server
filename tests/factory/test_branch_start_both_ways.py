@@ -241,8 +241,8 @@ ASKED_AGAIN = (
     "refused once more before it gives up."
 )
 DEAD_ASKED_TWICE = (
-    "Cowork asks the dead remote a second time, half a second after the first, so the same refusal comes that much "
-    "later. What it names and what follows are the same."
+    "Cowork asks the dead remote a second time, half a second after the first and once the others have answered, so "
+    "the same refusal comes that much later. What it names and what follows are the same."
 )
 EVERY_FAILURE = (
     f"{BASE_SHORT} stopped at the first repository that failed, so the person met the second one only after the first "

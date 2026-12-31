@@ -2445,6 +2445,57 @@
    ]
   },
   {
+   "cell": "remotes: six on one host that takes four calls at once",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created",
+      "repo-05": "created",
+      "repo-06": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06"
+     ],
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base",
+      "repo-05": "base",
+      "repo-06": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
    "cell": "remotes: one slow",
    "steps": [
     {

@@ -825,6 +825,63 @@ def test_a_branch_with_the_work_items_name_that_it_did_not_make_stays_taken(api,
     assert api.events_since(position) == []
 
 
+@pytest.mark.parametrize("moved_on", [False, True])
+def test_a_branch_whose_log_cannot_be_read_is_removed_again_and_its_repository_is_named(api, moved_on, monkeypatch):
+    """Git writes through a link in its folder, and Cowork never follows one."""
+    api.repository("first")
+    second = api.repository("second")
+    item = api.work_item()
+    name = branch_name(item)
+    logs = second.checkout / ".git" / "logs"
+    logs.rename(second.checkout / ".git" / "moved-logs")
+    logs.symlink_to("moved-logs")
+    read = work_item_branch.branch_generation
+
+    def commit_first(common, branch, **options):
+        if moved_on and common == second.checkout / ".git":
+            # Another tool commits on the new branch before Cowork reads its log.
+            tree = git(second.checkout, "rev-parse", f"{branch}^{{tree}}")
+            git(second.checkout, "update-ref", f"refs/heads/{branch}",
+                git(second.checkout, "commit-tree", tree, "-p", branch, "-m", "work"))
+        return read(common, branch, **options)
+
+    monkeypatch.setattr(work_item_branch, "branch_generation", commit_first)
+    failed = api.create(item)
+
+    assert failed.status_code == 503, failed.text
+    [failure] = failed.json()["failures"]
+    assert failure["resource_id"] == "second" and failure["git"].startswith("Cowork could not read this checkout's Git folder")
+    # The branch made before it is recorded, and a retry makes the missing one.
+    assert [repository.branch_created_at is not None for repository in api.item(item).repositories] == [True, False]
+    assert (name in local_branches(second.checkout)) == moved_on
+    if not moved_on:
+        logs.unlink()
+        (second.checkout / ".git" / "moved-logs").rename(logs)
+        assert api.create(item).status_code == 200
+
+
+def test_a_checkout_whose_git_folder_cannot_be_read_gets_no_branch(api, monkeypatch):
+    server = api.repository("server")
+    item = api.work_item()
+    commands = []
+    run = GitRunner.run
+
+    def recorded(self, cwd, *args, **options):
+        commands.append(args[0])
+        return run(self, cwd, *args, **options)
+
+    def unreadable(common):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(GitRunner, "run", recorded)
+    monkeypatch.setattr(work_item_branch, "checkout_identity", unreadable)
+    failed = api.create(item)
+
+    assert [failure["git"] for failure in failed.json()["failures"]] == [
+        "Cowork could not read this checkout's Git folder: Permission denied"]
+    assert "update-ref" not in commands and branch_name(item) not in local_branches(server.checkout)
+
+
 def test_a_failed_record_answers_git_failed_after_git_made_the_branch(api, monkeypatch):
     server = api.repository("server")
     item = api.work_item()
