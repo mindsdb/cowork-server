@@ -1,6 +1,6 @@
 """A Sign off sends its agent a fixed line when the agent's own work goes on after its sign-off.
 
-Review goes on to Ask for reviews and PR review to Post, and Build and Debug to their draft PR requests once
+Review goes on to its closing note and PR review to Post, and Build and Debug to their draft PR requests once
 ``pr_create_draft`` is offered to them. Their Sign off opens no next agent, so the answer marks the hand-off's
 ``continue_line`` on a harness Cowork has a sender for, and Cowork sends the agent ``SIGN_OFF_LINE`` as the person's
 input: through desktop main's send queue into a hosted tab, or as a Code turn for a Codex engine agent. Send back, a

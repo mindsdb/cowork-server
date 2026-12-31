@@ -270,6 +270,7 @@ async def test_a_turn_whose_key_auth_shortened_completes_untimed(time_limit, mon
     fake = _producer_turn(monkeypatch)
 
     events = await _drain(prod.stream_remote_replies(
+        memory_writable=True,
         conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
     ))
 
@@ -286,6 +287,7 @@ async def test_a_turn_within_auths_cap_keeps_its_time_limit(time_limit, monkeypa
     fake = _producer_turn(monkeypatch)
 
     await _drain(prod.stream_remote_replies(
+        memory_writable=True,
         conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
     ))
 
@@ -299,6 +301,7 @@ async def test_a_gate_key_carries_its_lifetime_into_the_job(time_limit, monkeypa
     monkeypatch.setattr(prod, "mint_turn_key_details", AsyncMock(side_effect=AssertionError("minted twice")))
 
     await _drain(prod.stream_remote_replies(
+        memory_writable=True,
         conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
         correlation_id="r",
         llm=prod.TurnLlm(block={"provider": "minds-cloud", "api_key": "mdb_gate", "base_url": "http://gw/v1"},
@@ -373,6 +376,7 @@ async def test_everyday_turns_against_each_auth_cap(auth_env, monkeypatch, forgo
 
     try:
         events = await _drain(prod.stream_remote_replies(
+            memory_writable=True,
             conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
         ))
         outcome = "completed" if events == [("turn_completed", {})] else events[-1][1].get("code")
@@ -621,6 +625,7 @@ async def test_a_turns_admission_check_logs_why_once(monkeypatch, caplog, owned_
 
     with pytest.raises(ProductPermissionUnavailable) as raised:
         await _drain(prod.stream_remote_replies(
+            memory_writable=True,
             conversation_id="conv-1", org_id=None, user_id=None, input_text="hi", model="m",
         ))
 
@@ -651,6 +656,7 @@ async def test_a_turn_that_goes_on_without_its_connector_key_logs_no_permission_
     monkeypatch.setattr(prod, "list_active_connections", AsyncMock(return_value=[{"engine": "notion", "name": "acme"}]))
 
     events = await _drain(prod.stream_remote_replies(
+        memory_writable=True,
         conversation_id="conv-1", org_id="o1", user_id="u1", input_text="hi", model="m",
     ))
 

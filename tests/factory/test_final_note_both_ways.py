@@ -3,7 +3,7 @@ the head leaves, cell by cell (both_ways_final_note.py).
 
 The base column comes from ``FIXTURE``, which the same module captured in an export of 2b9e9f349, the factory-m0
 commit the branch last merged. There every closing note stays an open ask that nothing can answer, and a Review that
-skipped its Ask for reviews report stays at Sign-off. The bar:
+skipped its last step's report stays at Sign-off. The bar:
 
 - Must clear: each closing note written after the person's Sign off, or by Answer, leaves no open ask, and the agent
   reads its last step. The agent's end after it opens no ended card, and the same note twice records one.
@@ -32,33 +32,33 @@ FIXTURE = Path(__file__).parent / "fixtures" / f"final_note_both_ways_{BASE_COMM
 BASE = CellOutcomes.model_validate_json(FIXTURE.read_text(encoding="utf-8"))
 #: The head column, captured at the pushed commit after the last change to the rule. A later change to the rule
 #: captures a new one beside it.
-HEAD_COMMIT = "b7f890ab94d02adda81b71c517dead6b25deae71"
+HEAD_COMMIT = "428f7e4e9998fd1de1bb98b364839142b824d734"
 HEAD = CellOutcomes.model_validate_json(
     (Path(__file__).parent / "fixtures" / f"final_note_both_ways_{HEAD_COMMIT[:9]}.json").read_text(encoding="utf-8"),
 )
 
 CLEARS = "the closing note closes as it opens, so nothing waits in Needs you"
-STEP = "the closing note after Sign off moves Review to its last step, Ask for reviews"
+STEP = "Review's last step is Sign-off, where the closing note after Sign off leaves it"
 REFUSED = "a note with no Sign off is refused as sign_off_required, so it can't read as finished work"
 
 #: Each changed cell, what the head leaves, and why.
 EXPLAINED: dict[str, tuple[CellOutcome, str]] = {
     "Review (feature): Sign off, Ask for reviews, closing note": (
-        CellOutcome(cell="", result="ok", open=[], agent_step="ask_for_reviews", ended_card=False), CLEARS),
+        CellOutcome(cell="", result="ok", open=[], agent_step="sign_off", ended_card=False), f"{CLEARS}; {STEP}, and the report of its old last step is refused"),
     "Review (small fix): Sign off, closing note with no Ask for reviews report": (
-        CellOutcome(cell="", result="ok", open=[], agent_step="ask_for_reviews", ended_card=False), f"{CLEARS}; {STEP}"),
+        CellOutcome(cell="", result="ok", open=[], agent_step="sign_off", ended_card=False), f"{CLEARS}; {STEP}"),
     "PR review: Sign off, Post, closing note": (
         CellOutcome(cell="", result="ok", open=[], agent_step="post", ended_card=False), CLEARS),
     "Answer (General): closing note": (
         CellOutcome(cell="", result="ok", open=[], agent_step="answer", ended_card=False), CLEARS),
     "Review: closing note, then End agent": (
-        CellOutcome(cell="", result="ok", open=[], agent_step="ask_for_reviews", ended_card=False),
+        CellOutcome(cell="", result="ok", open=[], agent_step="sign_off", ended_card=False),
         f"{CLEARS}; {STEP}; the end after it still opens no ended card"),
     "Review: the person hands off by hand, then the note": (
-        CellOutcome(cell="", result="ok", open=[], agent_step="ask_for_reviews", ended_card=False),
+        CellOutcome(cell="", result="ok", open=[], agent_step="sign_off", ended_card=False),
         f"the note fills the person's hand-off and closes it; {STEP}"),
     "Review: the same closing note twice": (
-        CellOutcome(cell="", result="ok", open=[], agent_step="ask_for_reviews", ended_card=False),
+        CellOutcome(cell="", result="ok", open=[], agent_step="sign_off", ended_card=False),
         f"{CLEARS}; {STEP}; the retry returns the note on record"),
     "Review: closing note with no sign-off": (
         CellOutcome(cell="", result="sign_off_required", open=[], agent_step=None, ended_card=False), REFUSED),
