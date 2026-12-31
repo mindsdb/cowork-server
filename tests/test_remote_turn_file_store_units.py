@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import shutil
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID, uuid4
@@ -84,6 +86,23 @@ def test_a_remote_turns_staging_runs_on_the_file_store_threads(org_conversation)
     assert (org_conversation.project_path / ".anton" / "artifacts").is_dir()
     staged = org_conversation.project_path / "conversations" / str(org_conversation.id) / ".anton" / "anton.md"
     assert staged.read_text() == "Answer in charts."
+
+
+def test_a_remote_turns_staging_never_makes_the_artifacts_folder_through_a_link(org_conversation, tmp_path):
+    """The artifacts folder the pod mounts is made below the project folder
+    without following a link, so a link left at `.anton` can't send it into
+    another project's folder."""
+    anton = org_conversation.project_path / ".anton"
+    elsewhere = tmp_path / "another-project"
+    elsewhere.mkdir()
+    if anton.exists():
+        shutil.rmtree(anton)
+    os.symlink(elsewhere, anton)
+
+    asyncio.run(stage_remote_workspace(conv_id=org_conversation.id, scope=org_conversation.scope))
+
+    assert not (elsewhere / "artifacts").exists()
+    assert anton.is_symlink()
 
 
 def test_a_remote_turns_memory_save_runs_on_the_file_store_threads(org_conversation):

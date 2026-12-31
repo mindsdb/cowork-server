@@ -1289,6 +1289,41 @@ def _project_root_artifact(project: dict, org: str, owner: str, slug: str) -> No
         raw.commit()
 
 
+@pytest.mark.parametrize("operation", ["stat", "scandir"])
+def test_delete_waits_for_a_complete_artifact_inventory(client, org, monkeypatch, operation):
+    import errno
+
+    created = _create(client, org, ALICE)
+    pid = created["id"]
+    _share_row(org, pid, ALICE, everyone=True)
+    _project_root_artifact(created, org, BOB, "chart")
+    base = Path(created["path"]) / ".anton" / "artifacts"
+    target = base / "chart" / "metadata.json" if operation == "stat" else base
+    original = getattr(os, operation)
+    failed = False
+
+    def fail_once(path, *args, **kwargs):
+        nonlocal failed
+        if not failed and not isinstance(path, int) and Path(path) == target:
+            failed = True
+            raise OSError(errno.EIO, "inventory unavailable")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, operation, fail_once)
+    url = f"/api/v1/projects/{pid}"
+    refused = client.delete(url, headers=_h(org, ALICE))
+    assert failed and refused.status_code == 503, refused.text
+    assert "was not deleted" in refused.json()["detail"]
+    assert (base / "chart" / "index.html").is_file()
+    with Session(_engine()) as raw:
+        assert raw.get(Project, UUID(pid)) is not None
+
+    retried = client.delete(url, headers=_h(org, ALICE))
+    assert retried.status_code == 204, retried.text
+    personal = next(p for p in _listed(client, org, BOB) if p["display_label"] == f"personal-{created['display_name']}")
+    assert (Path(personal["path"]) / ".anton" / "artifacts" / "chart" / "index.html").is_file()
+
+
 def test_the_project_owner_gives_someone_elses_artifact_back(client, org):
     created = _create(client, org, ALICE)
     pid = created["id"]
@@ -1444,13 +1479,15 @@ def test_an_artifact_folder_move_refuses_a_name_that_is_not_one_folder(tmp_path)
     traversal or nested name never moves anything (ENG-4943 give-back)."""
     from types import SimpleNamespace
 
+    from cowork.services.artifact_move import PinnedRoots
     from cowork.services.task_objects import TaskObjectService
 
     service = TaskObjectService.__new__(TaskObjectService)
+    service.session = SimpleNamespace(scope=SimpleNamespace(org_mode=False))
     project = SimpleNamespace(path=str(tmp_path / "p"), org_id=None, id=None)
     for bad in ("..", "../escape", "a/b", "", "a\\b"):
         with pytest.raises(ValueError):
-            service._move_artifact_folder(project, project, bad, suffix_id=None)
+            service._move_artifact_folder(PinnedRoots(None, None), project, project, bad, suffix_id=None)
         assert service.give_back_artifact(project, project, bad) is None
 
 

@@ -3,7 +3,7 @@
 A comparison side continued into a project holds the legacy root its carried
 workspace brought, when that root holds a folder, and records the sort time
 of each folder the artifacts list would open there, the modification time of
-its metadata.json (ComparisonService._hold_carried_workspace). The hold and
+its metadata.json (hold_carried_workspace). The hold and
 the times each have their own try, as the project files PUT's do: a failure
 is rolled back and logged under its own event, the other is still written,
 and the continue goes on. A folder whose metadata.json the read could not
@@ -30,6 +30,7 @@ from test_artifact_ownership import _engine
 from test_held_root_turn_ends import _continue_a_side
 from test_org_list_scaling import (  # noqa: F401  (fixtures)
     ALICE,
+    BOB,
     _bulk_paths,
     _headers,
     _project_id,
@@ -43,6 +44,35 @@ from tests._artifact_rows import held_roots_of, no_self_heals_left  # noqa: F401
 from tests._logging_assertions import assert_log_fields
 
 pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_returned_workspace_is_listed_after_backfill(client, org, held_roots, merge):  # noqa: F811
+    from cowork.services.project_give_back import give_back_conversation, personal_project_for
+    from cowork.services.projects import ProjectService
+    from test_project_files_artifact_roots import _conversation
+
+    held_roots()
+    [path] = _bulk_paths(client, org, 0, 1)
+    conversation_id = _conversation(org, path, BOB)
+    workspace = Path("conversations") / str(conversation_id)
+    _write_artifact(path / workspace / ".anton" / "artifacts", "report")
+    source_id = _project_id(org, path)
+    with Session(_engine()) as raw:
+        session = ScopedSession(raw, TenantScope(org_mode=True, org_id=org, user_id=ALICE))
+        service = ProjectService(session)
+        source = session.get(Project, source_id)
+        dest = personal_project_for(service, BOB, source)
+        dest_id = dest.id
+        if merge:
+            (Path(dest.path) / workspace).mkdir(parents=True)
+        give_back_conversation(service, session.get(Conversation, conversation_id), source, dest)
+
+    assert HeldRoot(dest_id, conversation_id) in held_roots_of(org)
+    assert {(r.project_id, r.conversation_id, r.slug) for r in _sort_times(org)} == {
+        (dest_id, conversation_id, "report")
+    }
+    assert _slugs(client, org, BOB, f"?project_id={dest_id}") == ["report"]
 
 
 def test_a_continued_side_records_the_sort_time_of_each_folder_its_workspace_brought(
