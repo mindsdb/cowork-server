@@ -191,7 +191,8 @@ def check_followup_checkout(*, db_uri: str, owner: str, ask_id: str, opened_seq:
             return
         folders = db.exec(_reader_folders(send, launch)).all()
         send_id, launch_seq = send.send_id, launch.seq
-    if all(followup_folder_available(row=row) for row in folders):
+        commits_freely = projection.flow_agent == "sub_session"
+    if all(followup_folder_available(row=row, commits_freely=commits_freely) for row in folders):
         return
     # A late disk read cannot revoke a different submission or a subsequent launch.
     with write_transaction(db_uri=db_uri) as db:

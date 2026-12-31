@@ -227,8 +227,8 @@ async def test_failed_launch_retains_picks_and_needs_a_new_click_on_its_opening(
 
 @pytest.mark.parametrize(("kind", "source", "model", "effort", "starts_in"), [
     # The Docs row ships in Auto and General's in Manual.
-    ("docs", "kind_of_work_table", "claude-sonnet-5-5", "low", "auto"),
-    ("general", "recommended", "claude-opus-5-5", "high", "manual"),
+    ("docs", "kind_of_work_table", "sonnet", "low", "auto"),
+    ("general", "recommended", "opus", "high", "manual"),
     # A saved default line with nothing picked keeps Claude Code's own model and effort.
     ("general", "harness_default", None, None, "manual"),
     ("general", "user_default", "claude-sonnet-5-5", "high", "manual"),
@@ -314,9 +314,9 @@ async def test_changing_kind_resolves_a_new_opening_and_a_failed_launch_preserve
         changed = (await client.get(status_path, headers=START)).json()
         docs = changed["opening"]
         assert (docs["prefill_source"], docs["prefill"]["model"], docs["prefill"]["effort"]) == (
-            "kind_of_work_table", "claude-sonnet-5-5", "low",
+            "kind_of_work_table", "sonnet", "low",
         )
-        assert changed["pick"] == {"harness": "claude_code", "model": "claude-sonnet-5-5", "effort": "low", "ultracode": False}
+        assert changed["pick"] == {"harness": "claude_code", "model": "sonnet", "effort": "low", "ultracode": False}
         answer = {"decision": "start", "opened_seq": changed["opened_seq"], "pick": PICK, "memory_level": None}
         assert (await client.post(answer_path, headers=START, json=answer)).status_code == 200
         first = str(uuid4())

@@ -70,6 +70,8 @@ from tests.factory.test_launch_go import (  # noqa: F401
 BEARER = {"Authorization": f"Bearer {TOKEN}"}
 WINDOW = {**BEARER, app_secret.WINDOW_PROOF_HEADER: PROOF, FACTORY_SIGNED_IN_HEADER: "1"}
 FLOW_AGENTS: tuple[FlowAgent, ...] = get_args(FlowAgent)
+#: The agents a plain go starts. A sub-session's go needs its parent (tests/factory/test_sub_sessions.py).
+PLAIN_GO_AGENTS = tuple(agent for agent in FLOW_AGENTS if agent != "sub_session")
 TEXTS = {
     StandardSlot.CODING: "Prefer typed models over loose dicts.",
     StandardSlot.WRITING: "Write full sentences.",
@@ -130,7 +132,7 @@ def _versions(db_uri: str, kind: StandardSlot) -> list[tuple]:
 
 def test_writing_reaches_every_flow_agent_and_the_mapping_names_only_flow_agents():
     assert set(AGENT_SKILLS) == set(FLOW_AGENTS) == STANDARD_AGENTS[StandardSlot.WRITING]
-    assert STANDARD_AGENTS[StandardSlot.CODING] == {"build", "review", "debug", "pr_review"}
+    assert STANDARD_AGENTS[StandardSlot.CODING] == {"build", "review", "debug", "pr_review", "sub_session"}
     assert STANDARD_AGENTS[StandardSlot.REVIEW] == {"review", "pr_review"}
 
 
@@ -348,7 +350,7 @@ def _fit_kind(store, flow_agent: FlowAgent) -> None:
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["memory-on", "memory-off"])
-@pytest.mark.parametrize("flow_agent", FLOW_AGENTS)
+@pytest.mark.parametrize("flow_agent", PLAIN_GO_AGENTS)
 async def test_the_go_adds_the_standards_its_agent_takes(store, monkeypatch, flow_agent, enabled):
     plant_memory(store)
     _memory(monkeypatch, enabled=enabled)
@@ -406,7 +408,7 @@ async def test_a_relaunch_adds_the_standards_and_the_memory_folder(store, monkey
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["memory-on", "memory-off"])
-@pytest.mark.parametrize("flow_agent", [agent for agent in FLOW_AGENTS if agent != "coordinator"])
+@pytest.mark.parametrize("flow_agent", [agent for agent in PLAIN_GO_AGENTS if agent != "coordinator"])
 def test_a_codex_engine_session_gets_the_standards_its_agent_takes(store, monkeypatch, flow_agent, enabled):
     plant_memory(store)
     _memory(monkeypatch, enabled=enabled)

@@ -1,18 +1,8 @@
 """Both ways for the picks a start opens on (both_ways_recommended_picks.py). The base openings come from the fixture
 below, which the same module captured in an export of 8f2262eae, this branch's base. The head runs here.
 
-The numbers, over 75 cases: the prefill route for each of the four harnesses and for the route's own choice of
-harness, under 14 sources each (70), and a coordinator's proposal card under 5.
-
-- Catches: 36 prefill openings and 3 proposal cards. Each of the 36 was the harness's own model and effort at the
-  base, with no kind's row, Code Project default or saved default pick filling it, and is the harness's recommended
-  model and effort at the head, with the source ``recommended``. The base's proposal card read no source, so it
-  opened blank: at the head it opens on the saved default pick (1) or the recommendation (2).
-- New flags: 0 of the 18 prefill openings a kind's row, a Code Project default or a saved default pick fills. Each
-  keeps the base's source, model and effort, a saved line that holds an effort alone included.
-- Still the harness's own: 16 prefill openings and 2 proposal cards stay blank at both commits. They are a saved line
-  with nothing picked, a model menu of the harness's that doesn't list the recommended model or doesn't offer it the
-  recommended effort, and, for the Codex engine, a MindsHub catalog whose model doesn't take the effort.
+The historical fixture stays fixed. A personal Claude start now uses the family's alias even when MindsHub
+doesn't offer the model or its effort. A saved blank still wins over the recommendation.
 """
 
 from pathlib import Path
@@ -35,6 +25,8 @@ ENGINE_STAYS_BLANK = {"catalog_lacks_effort"}
 
 
 def _stays_blank(harness: str, source: str) -> bool:
+    if harness == "claude_code":
+        return source == "saved_blank"
     return source in STAYS_BLANK or (harness == "codex_engine" and source in ENGINE_STAYS_BLANK)
 
 
@@ -49,7 +41,7 @@ def test_the_base_fixture_holds_every_case_of_the_base_commit():
     filled = [case for case, opening in BASE.openings.items() if opening.source not in (None, "harness_default")]
     blank = [case for case, opening in BASE.openings.items() if opening.source == "harness_default"]
     stays = [case for case in blank if _stays_blank(BASE.openings[case].harness, CASES[case][2])]
-    assert (len(filled), len(blank) - len(stays), len(stays)) == (18, 36, 16)
+    assert (len(filled), len(blank) - len(stays), len(stays)) == (18, 40, 12)
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -75,7 +67,10 @@ def test_an_opening_changes_only_where_nothing_filled_it(
         return
     if before.source != "harness_default":
         # A kind's row, a Code Project default or a saved default pick filled it.
-        assert after == before
+        if source == "kind_feature" and before.harness == "claude_code":
+            assert after == before.model_copy(update={"model": "opus"})
+        else:
+            assert after == before
         return
     assert (before.model, before.effort, before.ultracode) == (None, None, False)
     if _stays_blank(before.harness, source):

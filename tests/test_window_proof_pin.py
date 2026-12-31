@@ -366,6 +366,11 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/inbox/in-view", ("PUT",)): "report which agent pages the person has in view",
     ("/api/v1/factory/work-items/{work_item_id}/snooze", ("PUT",)): "remind the person about a work item later",
     ("/api/v1/factory/coordinator", ("POST",)): "authorize the Cowork project's coordinator to start",
+    ("/api/v1/factory/sub-sessions", ("POST",)):
+        "start a sub-session under any of the person's agents, with a first message of the caller's choosing",
+    ("/api/v1/factory/sessions/{session_id}/sub-session/report", ("POST",)): (
+        "ask a sub-session for its report as the person, and let that report wake a parent in Bypass permissions"
+    ),
     ("/api/v1/factory/coordinator/lifecycle", ("POST",)): "approve or dismiss a coordinator replacement on the person's behalf",
     ("/api/v1/factory/work-items/{work_item_id}", ("PATCH",)): (
         "edit the person's work item, change which repositories and base branches its agents use, and switch it to"
@@ -859,6 +864,22 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/pins/{item_id}/visit", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/pins/{item_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/docs/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    # A generated clip bills the person per second, and keeping one writes an artifact (ENG-6075).
+    ("/api/v1/videos/", ("POST",)): (
+        "start a video clip in the person's name, billed to them per generated second"
+    ),
+    ("/api/v1/videos/{video_id}/artifact", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/videos/{video_id}/media-link", ("POST",)): (
+        "hand out a link that plays the person's clip to whoever holds it, as a draft link does"
+    ),
+    # A relay ticket opens a socket that speaks in the person's name, billed per character (ENG-6109).
+    ("/api/v1/voice/relay/tickets", ("POST",)): (
+        "open the speech relay in the person's name, billed to them per character spoken"
+    ),
+    # A spoken preview bills the person per character (ENG-6108).
+    ("/api/v1/audio/voices/{voice_id}/preview", ("POST",)): (
+        "speak a line in the person's name, billed to them per character"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,

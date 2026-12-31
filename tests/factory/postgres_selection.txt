@@ -119,6 +119,7 @@ tests/factory/test_shared_context_matrix.py
 tests/factory/test_standards_launch.py
 tests/factory/test_stop_effort.py
 tests/factory/test_store_folders.py
+tests/factory/test_sub_sessions.py
 tests/factory/test_todo_capture.py
 tests/factory/test_tray_anton.py
 tests/factory/test_tray_attention.py

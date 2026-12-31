@@ -1155,6 +1155,8 @@ class FactorySessionRecordRow(FactoryModel, table=True):
     attempt: int
     redo_of: str | None = None
     continues: str | None = None
+    #: The agent a sub-session was started from; NULL for every other agent.
+    parent_session_id: str | None = None
     launch: dict[str, Any] = Field(sa_column=sa.Column(JSON_DOCUMENT, nullable=False))
     agent: str
     harness_version: str | None = None

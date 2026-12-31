@@ -98,6 +98,19 @@ def test_a_store_with_note_pages_migrates_and_its_pages_are_read_edited_and_publ
     assert get_work_item(**scope, work_item_id=todo.id).item_type == "todo"
 
 
+def test_the_documented_rollback_leaves_the_sibling_revisions(factory_home):
+    """FACTORY.md's rollback steps down this revision alone. The sidecar before it knows both siblings."""
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+    downgrade_to(db_uri=factory_home.db_uri, revision=f"492f85de4b33@{BEFORE}")
+    engine = migration_engine(db_uri=factory_home.db_uri)
+    try:
+        with engine.connect() as connection:
+            assert lineage.factory_heads(connection=connection) == ("b7d2e19c4a06", "ea6485dd20af")
+    finally:
+        engine.dispose()
+    lineage.run_factory_migrations(db_uri=factory_home.db_uri)
+
+
 def older(model: type[BaseModel], *gone: str, **changed) -> type[BaseModel]:
     """``model`` as the build before had it: without the fields in ``gone``, which it then forbids."""
     kept = {name: (field.annotation, field) for name, field in model.model_fields.items() if name not in gone}

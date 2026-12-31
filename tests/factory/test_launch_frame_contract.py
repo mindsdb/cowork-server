@@ -37,7 +37,8 @@ STATUS_LINE: dict[FrameHarness, str] = {
     "codex_engine": "a status line is a `step_done` progress report",
     "anton": "a status line is text in this chat",
 }
-WORK_AGENTS: tuple[FlowAgent, ...] = tuple(agent for agent in AGENT_SKILLS if agent != "coordinator")
+#: The agents whose stage has steps. A sub-session has no stage.
+WORK_AGENTS: tuple[FlowAgent, ...] = tuple(agent for agent in AGENT_SKILLS if agent not in ("coordinator", "sub_session"))
 #: A numbered step in a job skill, such as "1. **Picks.** `picks`." or "2. **Verify** on a Debug work item. `verify`."
 NUMBERED_STEP = re.compile(r"^\d+\. \*\*.*$", re.MULTILINE)
 STEP_ID = re.compile(r"^\d+\. \*\*[^*\n]+\*\*[^`\n]* `([a-z_]+)`\.")
@@ -186,7 +187,7 @@ def test_a_build_parts_frame_names_only_tools_the_sidecar_serves(harness):
     assert STATUS_LINE[harness] in frame
 
 
-@pytest.mark.parametrize("agent", WORK_AGENTS)
+@pytest.mark.parametrize("agent", (*WORK_AGENTS, "sub_session"))
 def test_an_anton_turn_is_served_the_tools_its_turn_registers(agent):
     """An Anton turn registers Cowork's Factory tools as built-in tools (``cowork.factory.anton_bridge``), so the
     sidecar lists exactly those for it."""

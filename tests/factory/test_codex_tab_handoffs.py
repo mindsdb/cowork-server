@@ -64,7 +64,7 @@ def codex_answer_line(item_id: str) -> str:
 
 
 def answer_line(item_id: str) -> str:
-    """The general item's hand-off proposal on Anton, which ``resolve_start_prefill`` opens for this account."""
+    """The general item's hand-off proposal on Claude Code."""
     return codex_answer_line(item_id).removesuffix(".") + (
         ", and load your Factory skills general and answer-question (in Claude Code, cowork-factory:general and "
         "cowork-factory:answer-question) and follow them."
@@ -124,7 +124,7 @@ async def answer_hand_off(client, body, home) -> tuple[str, str]:
     item_id, _ = await _start_item(client, body, "general")
     await _gate(client, item_id)
     card = _only_card(home)
-    assert (card.proposal.harness, card.proposal.start_line) == ("anton", answer_line(item_id))
+    assert (card.proposal.harness, card.proposal.start_line) == ("claude_code", answer_line(item_id))
     started = await _answer(client, card, "start", pick=CODEX, start_line=card.proposal.start_line)
     assert started.status_code == 200, started.text
     return item_id, card.ask_id
@@ -237,8 +237,7 @@ def test_a_stored_line_gets_the_picked_harnesss_opening_words_only_where_it_open
 
 
 async def hand_off_on(client, body, harness: str) -> str:
-    """A general item whose Start work hands off to Answer, the hand-off proposed on ``harness``: the Start box's
-    harness, which the hand-off falls back to when nothing else names one."""
+    """A general item whose Start work hands off to Answer on its own harness."""
     removed = await client.delete(FACTORY_KIND_OF_WORK_PATH + "/general", headers=START)
     assert removed.status_code == 204, removed.text
     opening = {"prefill_source": "harness_default", "prefill": {
@@ -246,12 +245,15 @@ async def hand_off_on(client, body, harness: str) -> str:
         "effort": None, "ultracode": False, "mode": "manual",
     }}
     posted = await client.post("/api/v1/factory/work-items", headers=START, json={
-        **body, "work_kind": "general", "opening": opening,
+        **body, "work_kind": "general", "opening": opening, "pick": HOSTED_PICKS[harness],
     })
     assert posted.status_code == 201, posted.text
-    session_id = str(uuid4())
-    assert (await test_start_box.check(client, session_id=session_id,
-                                       ask_id=posted.json()["proposal_ask_id"])).status_code == 200
+    ask_id = posted.json()["proposal_ask_id"]
+    if harness == "codex_tab":
+        session_id, seq = await codex_go(client, ask_id)
+        await codex_registers(client, session_id, seq)
+    else:
+        assert (await test_start_box.check(client, session_id=str(uuid4()), ask_id=ask_id)).status_code == 200
     await _gate(client, posted.json()["id"])
     return posted.json()["id"]
 

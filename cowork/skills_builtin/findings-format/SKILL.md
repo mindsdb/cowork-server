@@ -14,7 +14,7 @@ Plan submits the full ticket draft for sign-off. Cowork saves the signed draft a
 
 ## The page
 
-Write in your own stage's section, one heading with its name such as `## Build`: your results, evidence, uncertainties and recommendations, then your decisions and reasons under `### Decisions` and your checks under `### How I checked`. Cowork puts the sections in the stages' order and keeps its own `## Change log` last. Keep the other stages' sections, `## Earlier description` and user edits as they are. A page from before the stages had sections keeps its text; add yours beside it.
+Write in your own stage's section, one heading with its name such as `## Build`: your results, evidence, uncertainties and recommendations, then your decisions and reasons under `### Decisions` and your checks under `### How I checked`. Cowork puts the sections in the stages' order and keeps its own `## Change log` last. A session writes under its own name, such as `## Session 1`, after its parent agent's section. Keep the other stages' sections, `## Earlier description` and user edits as they are. A page from before the stages had sections keeps its text; add yours beside it.
 
 ## Saving and updating
 

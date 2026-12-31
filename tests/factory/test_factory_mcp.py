@@ -46,6 +46,7 @@ from cowork.factory.models import AskRow, FactoryWorkItemRow
 from cowork.factory.work_item_contracts import (
     FlowAgent,
     SourceLink,
+    SubSessionLink,
     WorkItemCreate,
     canonical_work_item_id,
     short_work_item_id,
@@ -136,6 +137,8 @@ def launch(scope, session_id, name, *, source="launcher", with_record=False):
     if with_record:
         pick = events.HarnessPick(harness=scope.harness, mode="manual")
         record = {"launch": launch_pick(launched=pick), "started_by": "user"}
+    if scope.flow_agent == "sub_session":
+        record["sub_session"] = SubSessionLink(parent_session_id="build-session", root_agent="build", numbers=(1,), may_write=True)
     return append_event(db_uri=scope.db_uri, event=events.SessionLaunching(
         user_id=scope.user_id, project_id=scope.project_id, session_id=session_id,
         work_item_id=scope.work_item_id, harness=scope.harness, source=source,
@@ -1481,6 +1484,11 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
             assert tools.keys() == TOOL_FIELDS.keys() | DRAFT_PR_TOOL_FIELDS.keys() | STORY_FIELDS.keys()
         elif agent == "answer":
             assert tools.keys() == TOOL_FIELDS.keys() | STORY_FIELDS.keys()
+        elif agent == "sub_session":
+            # It holds no stage, so it has no step, User story, ticket or repository to change.
+            assert tools.keys() == TOOL_FIELDS.keys() - {
+                "step_done", "linear_issue_update", "repository_add",
+            }
         else:
             assert tools.keys() == TOOL_FIELDS.keys()
         for name, arguments in calls.items():
@@ -1496,7 +1504,7 @@ async def test_each_agent_sees_and_calls_only_its_tools(caller, factory_work_ite
         ("coordinator", "work_item_list"), ("coordinator", "session_propose"), ("coordinator", "work_item_propose"),
         ("coordinator", "work_item_suggest"), ("coordinator", "work_item_create"),
     }
-    assert (len(allowed), len(outcomes) - len(allowed)) == (12, 30)
+    assert (len(allowed), len(outcomes) - len(allowed)) == (13, 35)
 
 
 async def test_the_coordinators_tool_schemas(caller):

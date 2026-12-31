@@ -113,6 +113,8 @@ class FactoryTaskWorkspace:
     #: The agent writes code, so it starts only in the Factory's prepared worktrees, in Read only too.
     #: One that writes none reads in build mode and keeps its Read only setting.
     writes_code: bool = False
+    #: An agent that writes code plans first. False for a Factory sub-session, whose parent's plan is approved.
+    plans_first: bool = True
     #: What each of ``skill_names`` resolves through above its built-in; the built-in alone by default.
     skill_layers: SkillLayers = SkillLayers()
     skill_graph: FactorySkillGraph | None = None
@@ -327,7 +329,7 @@ class CodingSessionFactory:
             # person picks in its Chat (CodingPlanningOperations.submit_mode_turn).
             # No go gives Approve for me or Full access, and one that did would need
             # its Project to hold it.
-            task_mode = "plan" if factory_workspace.writes_code else "build"
+            task_mode = "plan" if factory_workspace.writes_code and factory_workspace.plans_first else "build"
             if (project is None or request.engine_id != "codex" or request.task_mode != task_mode
                     or request.workspace_mode != WorkspaceMode.in_place
                     or request.permission_mode != factory_workspace.permission_mode

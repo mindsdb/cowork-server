@@ -279,12 +279,18 @@ def inert_text(*, text: str, harness: str) -> str:
 
 
 def page_passage(*, anchor: Anchor, harness: TrayRecipientHarness) -> str:
-    """The anchor's passage as the message quotes it (``inert_text``), an
+    """The anchor's passage as the message quotes it (``quoted_passage``), an
     image's alt text included. A selection over the quote's limit keeps its
     start and its end."""
-    passage = inert_text(text=anchor.quote, harness=harness)
-    if anchor.end_quote is not None:
-        passage = f"{passage}\n{_ELLIPSIS}\n{inert_text(text=anchor.end_quote, harness=harness)}"
+    return quoted_passage(start=anchor.quote, end=anchor.end_quote, harness=harness)
+
+
+def quoted_passage(*, start: str, end: str | None, harness: TrayRecipientHarness) -> str:
+    """Text an agent reads as data, as a fence quotes it (``inert_text``): ``start``, and after an ellipsis the
+    ``end`` of a selection that was cut."""
+    passage = inert_text(text=start, harness=harness)
+    if end is not None:
+        passage = f"{passage}\n{_ELLIPSIS}\n{inert_text(text=end, harness=harness)}"
     return passage
 
 

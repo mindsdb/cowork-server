@@ -17,6 +17,7 @@ from typing import NamedTuple
 from uuid import UUID, uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi.testclient import TestClient
 from sqlalchemy import event
 from sqlmodel import Session, select
@@ -493,6 +494,7 @@ def _alices_empty_workspaces(org: str, project_path: Path, count: int) -> None:
         (workspace / "notes.txt").write_text("a turn's working file")
 
 
+@pytest.mark.usefixtures("artifacts_shared_with_the_org")
 def test_the_list_makes_no_more_file_store_calls_at_1000_projects_than_at_10(client, org, held_roots, monkeypatch):
     """1,000 projects, 10 holding an artifact, against 10 that each hold one:
     a project that holds no artifact costs the list no file store call. A
@@ -554,6 +556,7 @@ def _seed_every_kind_of_root(client, org: str) -> list[Path]:
     return paths
 
 
+@pytest.mark.usefixtures("artifacts_shared_with_the_org")
 @pytest.mark.parametrize("times", [False, True], ids=["held-roots", "and-sort-times"])
 def test_the_list_shows_the_same_cards_through_the_held_rows(client, org, held_roots, times):
     """Every form of the list, for every viewer, answers the same before the
@@ -935,9 +938,9 @@ def _handed_to_the_file_store(monkeypatch) -> list[_Handed]:
     handed: list[_Handed] = []
     real = artifacts_endpoint._newest_cards
 
-    def newest_cards(sources, newest):
+    def newest_cards(sources, newest, **skip):
         handed.append(_Handed(rows={row.slug for row in newest.rows}, unread=newest.unread))
-        return real(sources, newest)
+        return real(sources, newest, **skip)
 
     monkeypatch.setattr(artifacts_endpoint, "_newest_cards", newest_cards)
     return handed
@@ -1430,3 +1433,120 @@ def test_the_conversation_list_reads_one_row_per_conversation_whatever_its_last_
             expected = expected.replace(tzinfo=None)
         assert shown == expected
     assert loaded == [], f"{len(loaded)} messages built to read 20 timestamps"
+
+
+@pytest.mark.parametrize("by_rows", [True, False], ids=["by-rows", "by-walk"])
+def test_newer_artifacts_hidden_from_the_caller_leave_no_gap_in_their_list(
+    client, org, held_roots, monkeypatch, by_rows
+):
+    """Bob's project holds more never-shared artifacts than a list shows, all
+    newer than Alice's own. Hers are still listed, in order."""
+    from cowork.services import artifact_sort_times
+    from cowork.services.artifacts import LIST_CARDS
+
+    [path] = _bulk_paths(client, org, 0, 1)
+    _artifacts_at(org, path, ALICE, {"mine-old": 500_000.0, "mine-new": 600_000.0})
+    _artifacts_at(org, path, BOB, {f"theirs-{i:03d}": 1_000_000.0 + i for i in range(LIST_CARDS + 20)})
+    held_roots()
+    if not by_rows:
+        monkeypatch.setattr(artifact_sort_times, "newest_folders", lambda *_args, **_kwargs: None)
+
+    for listed in ("/api/v1/artifacts/", f"/api/v1/artifacts/?project_id={_project_id(org, path)}"):
+        assert _slugs_of(client, org, listed) == ["mine-new", "mine-old"]
+
+
+def test_many_hidden_artifacts_no_record_settles_take_few_passes(client, org, held_roots, monkeypatch):
+    """Ownerless artifacts can only be settled once opened, so each pass opens
+    twice as many as the last."""
+    from cowork.api.v1.endpoints import artifacts as artifacts_endpoint
+
+    [path] = _bulk_paths(client, org, 0, 1)
+    _artifacts_at(org, path, ALICE, {"mine": 500_000.0})
+    for i in range(600):
+        _write_artifact(path / ".anton" / "artifacts", f"nobodys-{i:03d}")
+    held_roots()
+    passes = []
+    real = artifacts_endpoint._sources_and_cards
+    monkeypatch.setattr(
+        artifacts_endpoint, "_sources_and_cards", lambda **kwargs: passes.append(kwargs["limit"]) or real(**kwargs)
+    )
+
+    assert _slugs_of(client, org, "/api/v1/artifacts/") == ["mine"]
+    assert passes == [80, 160, 320, 640]
+
+
+def test_a_refill_keeps_a_visible_artifact_whose_folder_held_another_before(client, org, held_roots, monkeypatch):
+    """The replaced artifact's location row is stale, so rows can't settle the folder."""
+    from cowork.models.artifact_identity import ArtifactIdentity
+    from cowork.models.artifact_location import ArtifactLocation
+    from cowork.services import artifact_visibility
+    from cowork.services.artifact_identity import ensure_full_id
+    from cowork.services.artifacts import LIST_CARDS
+
+    [path] = _bulk_paths(client, org, 0, 1)
+    folder = path / ".anton" / "artifacts" / "shown"
+    _artifacts_at(org, path, BOB, {"shown": 500_000.0} | {f"theirs-{i:03d}": 1e6 + i for i in range(LIST_CARDS + 5)})
+    shown = UUID(ensure_full_id(folder)[0]).hex
+    os.utime(folder / "metadata.json", (500_000.0, 500_000.0))
+    held_roots()
+    with Session(_engine()) as raw:
+        recorded = raw.exec(select(ArtifactLocation.artifact_id).where(ArtifactLocation.org_id == org)).all()
+        for artifact_id in {shown, uuid4().hex} - set(recorded):
+            raw.add(
+                ArtifactLocation(org_id=org, artifact_id=artifact_id, project_id=_project_id(org, path), slug="shown")
+            )
+        raw.add(
+            ArtifactIdentity(
+                org_id=org, owner_keycloak_id=BOB, local_artifact_id=shown, canonical_artifact_id=f"artifact/{shown}"
+            )
+        )
+        raw.commit()
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", lambda names, *, scope: set(names))
+
+    assert _slugs_of(client, org, "/api/v1/artifacts/") == ["shown"]
+
+
+def test_a_refill_asks_mindshub_only_about_the_artifacts_it_opened(client, org, held_roots, monkeypatch):
+    """So one slow answer about the whole organization never empties a list."""
+    from cowork.models.artifact_identity import ArtifactIdentity
+    from cowork.models.artifact_location import ArtifactLocation
+    from cowork.services import artifact_visibility
+    from cowork.services.artifact_access import ArtifactAccessUnavailable
+    from cowork.services.artifact_identity import ensure_full_id
+
+    [path] = _bulk_paths(client, org, 0, 1)
+    times = {f"asked-{i:03d}": 1e6 + i for i in range(200)}
+    _artifacts_at(org, path, BOB, times)
+    project_id = _project_id(org, path)
+    with Session(_engine()) as raw:
+        for slug, at in times.items():
+            folder = path / ".anton" / "artifacts" / slug
+            local_id = UUID(ensure_full_id(folder)[0]).hex
+            os.utime(folder / "metadata.json", (at, at))
+            raw.add(ArtifactLocation(org_id=org, artifact_id=local_id, project_id=project_id, slug=slug))
+            raw.add(
+                ArtifactIdentity(
+                    org_id=org, owner_keycloak_id=BOB, local_artifact_id=local_id, canonical_artifact_id=f"artifact/{slug}"
+                )
+            )
+        raw.commit()
+    held_roots()
+    asked = []
+
+    def allowed(names, *, scope):
+        asked.append(len(names))
+        return names & {"artifact/asked-199", "artifact/asked-000"}
+
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", allowed)
+
+    assert _slugs_of(client, org, "/api/v1/artifacts/") == ["asked-199", "asked-000"]
+    assert asked[0] == 80 and len(asked) == 2
+
+    def then_down(names, *, scope):
+        if "artifact/asked-000" in names:
+            raise ArtifactAccessUnavailable("down")
+        return names & {"artifact/asked-199"}
+
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", then_down)
+
+    assert _slugs_of(client, org, "/api/v1/artifacts/") == ["asked-199"]

@@ -44,6 +44,7 @@ from cowork.services.artifact_roots import (
 from cowork.services.artifacts import ProjectArtifacts, _org_mode
 
 if TYPE_CHECKING:
+    from cowork.services.artifact_visibility import ArtifactFacts, Seen, Settled
     from cowork.services.projects import ProjectService
 
 logger = logging.getLogger(__name__)
@@ -192,6 +193,8 @@ class _Lookup(NamedTuple):
     source: ProjectArtifacts | None = None
     own: bool = False
     in_plan: bool = False
+    # The row names the caller as the artifact's owner.
+    mine: bool = False
 
     @property
     def serves(self) -> bool:
@@ -480,6 +483,7 @@ def _open_or_scan(
     org_id: str | None,
     read: Callable[[ResolvedArtifact], T],
     keeps_rows: bool,
+    scan_read: Callable[[ResolvedArtifact], T] | None = None,
 ) -> _Found:
     """The file store half of a lookup: the row's folder (_open_recorded),
     then, unless it answered, the plan's roots (_scan_found). When rows are
@@ -516,7 +520,7 @@ def _open_or_scan(
         lookup.plan,
         artifact_id=artifact_id,
         org_id=org_id,
-        read=read,
+        read=scan_read or read,
         own_first=settled,
         recorded=_trusted_row(lookup, opened),
     )
@@ -552,19 +556,67 @@ async def _record(
         logger.warning("could not record an artifact's location", exc_info=True)
 
 
-def _visible_lookup(
-    session: ScopedSession, *, project_ref: str, artifact_id: str, hide_owner_only: bool
-) -> _Lookup:
-    """_lookup_for_request, refused as not found when the artifact's owner
-    kept it "Only me" or behind a password and the caller is someone else
-    (owner_only_hidden), in the same database unit."""
+def _lookup_with_owner(session: ScopedSession, *, project_ref: str, artifact_id: str) -> _Lookup:
+    """_lookup_for_request, marked ``mine`` when the location row's folder is
+    recorded as the caller's own, which spares the sharing check."""
     lookup = _lookup_for_request(session, project_ref=project_ref, artifact_id=artifact_id)
-    if hide_owner_only:
-        from cowork.services.artifact_owner_choice import owner_only_hidden
+    if lookup.source is None or not session.scope.user_id:
+        return lookup
+    from cowork.services.artifact_ownership import recorded_owner
 
-        if owner_only_hidden(session, [artifact_id]):
-            raise _not_found()
-    return lookup
+    location = lookup.row.location
+    owner = recorded_owner(
+        session, project_id=location.project_id, conversation_id=location.conversation_id, slug=location.slug
+    )
+    return lookup._replace(mine=owner is not None and str(owner) == str(session.scope.user_id))
+
+
+async def _seen(scope: TenantScope, artifact: ResolvedArtifact, *, artifact_id: str) -> Seen[str]:
+    """What the artifact's own sharing gives the caller
+    (cowork.services.artifact_visibility)."""
+    from cowork.services.artifact_visibility import ask_off_loop
+
+    settled = await run_db(partial(_settled, artifact=artifact, artifact_id=artifact_id), scope=scope)
+    return await ask_off_loop(settled, scope=scope)
+
+
+def _settled(session: ScopedSession, *, artifact: ResolvedArtifact, artifact_id: str) -> Settled[str]:
+    from cowork.services.artifact_visibility import settle
+
+    return settle(session, {artifact_id: _facts(session, artifact, artifact_id=artifact_id)})
+
+
+async def _read_if_visible(
+    scope: TenantScope, artifact: ResolvedArtifact, *, artifact_id: str, read: Callable[[ResolvedArtifact], T]
+) -> ReviewedRead[T]:
+    """``read`` of an artifact the caller owns or its own sharing includes them
+    in; else 404, as for a missing artifact. MindsHub mode only."""
+    if artifact_id in (await _seen(scope, artifact, artifact_id=artifact_id)).hidden:
+        raise _not_found()
+    if read is _read_nothing:
+        return ReviewedRead(artifact, None)
+    return ReviewedRead(artifact, await run_efs(partial(read, artifact), scope=scope))
+
+
+async def shared_with_caller(scope: TenantScope, artifact: ResolvedArtifact, *, artifact_id: str) -> bool:
+    """Whether MindsHub's rule names the caller, so they may comment. False
+    for a public artifact, which has no rule."""
+    artifact_id = _canonical_or_400(artifact_id)
+    return artifact_id in (await _seen(scope, artifact, artifact_id=artifact_id)).shared
+
+
+def _facts(session: ScopedSession, artifact: ResolvedArtifact, *, artifact_id: str) -> ArtifactFacts:
+    """What the sharing check needs to know about a resolved artifact."""
+    from cowork.services.artifact_ownership import resolve_artifact_owner
+    from cowork.services.artifact_visibility import ArtifactFacts
+    from cowork.services.artifacts import origin_conversation_id
+
+    return ArtifactFacts(
+        artifact_id=artifact_id,
+        owner=resolve_artifact_owner(session, artifact.source, artifact.folder.name),
+        origin=origin_conversation_id(artifact.metadata),
+        location=recorded_location(artifact.source, artifact.folder),
+    )
 
 
 async def _review(
@@ -573,30 +625,41 @@ async def _review(
     project_ref: str,
     artifact_id: str,
     read: Callable[[ResolvedArtifact], T],
-    hide_owner_only: bool = True,
+    hide_unshared: bool = True,
 ) -> ReviewedRead[T]:
     """The lookup behind review_artifact_for_request and
     review_artifact_and_read: the location row's folder when the row answers
     the request, else a scan of the project's roots, whose folders are then
-    recorded unless they leave the row as it is. ``hide_owner_only`` off
-    finds an artifact its owner hides from others too, for the project
-    owner's removal of it."""
+    recorded unless they leave the row as it is. An artifact whose sharing
+    doesn't include the caller is not found (_read_if_visible), unless
+    ``hide_unshared`` is off, for a removal by someone who isn't its owner."""
     artifact_id = _canonical_or_400(artifact_id)
     lookup = await run_db(
         partial(
-            _visible_lookup, project_ref=project_ref, artifact_id=artifact_id, hide_owner_only=hide_owner_only
+            _lookup_with_owner, project_ref=project_ref, artifact_id=artifact_id
         ),
         scope=scope,
     )
     keeps_rows = keeps_locations(scope)
+    # Unless the caller is known to own the folder, their right to see it is
+    # checked before ``read`` opens anything in it.
+    checked = hide_unshared and scope.org_mode and bool(scope.user_id)
     found = await run_efs(
         partial(
-            _open_or_scan, lookup, artifact_id=artifact_id, org_id=scope.org_id, read=read, keeps_rows=keeps_rows,
+            _open_or_scan,
+            lookup,
+            artifact_id=artifact_id,
+            org_id=scope.org_id,
+            read=_read_nothing if checked and not lookup.mine else read,
+            scan_read=_read_nothing if checked else read,
+            keeps_rows=keeps_rows,
         ),
         scope=scope,
     )
     opened, scanned, records, clears = found
     if scanned is None:
+        if checked and not lookup.mine:
+            return await _read_if_visible(scope, opened.reviewed.artifact, artifact_id=artifact_id, read=read)
         return opened.reviewed
     replaces = _replaced_row(lookup, opened)
     folders = scanned.folders or ()
@@ -619,16 +682,19 @@ async def _review(
         await _record(artifact_id, folders=folders, replaces=replaces, scope=scope)
     if scanned.refusal is not None:
         raise scanned.refusal
+    if checked:
+        return await _read_if_visible(scope, scanned.reviewed.artifact, artifact_id=artifact_id, read=read)
     return scanned.reviewed
 
 
 async def review_artifact_for_request(
-    scope: TenantScope, project_ref: str, artifact_id: str, *, hide_owner_only: bool = True
+    scope: TenantScope, project_ref: str, artifact_id: str, *, hide_unshared: bool = True
 ) -> ResolvedArtifact:
     """Resolve an artifact the caller may at least review, and say which it is.
 
-    An artifact without a grant is a 404 rather than a 403: the private case
-    must not be distinguishable from a missing artifact.
+    An artifact without a grant, or whose own sharing doesn't include the
+    caller, is a 404 rather than a 403: the private case must not be
+    distinguishable from a missing artifact.
 
     In org tenancy the artifact's location row names its folder, and the
     lookup opens only that one: the caller's own, or a co-member's behind the
@@ -653,7 +719,9 @@ async def review_artifact_for_request(
     while a stat waits on the file server, the event loop never waits for
     either, and the lookup waits for a file store slot once. A scan whose
     folders can change the row records them in another database unit after
-    that call.
+    that call. Unless the row names the caller as the owner, one more database
+    unit, and MindsHub when its rule decides, then settle whether they see the
+    artifact (cowork.services.artifact_visibility).
     """
     return (
         await _review(
@@ -661,7 +729,7 @@ async def review_artifact_for_request(
             project_ref=project_ref,
             artifact_id=artifact_id,
             read=_read_nothing,
-            hide_owner_only=hide_owner_only,
+            hide_unshared=hide_unshared,
         )
     ).artifact
 
@@ -674,9 +742,10 @@ async def review_artifact_and_read(
     read: Callable[[ResolvedArtifact], T],
 ) -> ReviewedRead[T]:
     """`review_artifact_for_request`, with the route's own blocking ``read`` of
-    the artifact run in the lookup's file store call, so the route waits for a
-    file store slot once, and its read is never refused a slot after the
-    lookup's work. A database unit the route runs after this, such as the
+    the artifact run in the lookup's file store call when the location row
+    names the caller as the owner, so the owner waits for a file store slot
+    once. Anyone else's read runs in a file store call of its own, after the
+    check that they may see the artifact. A database unit the route runs after this, such as the
     review entry's capabilities read, can still answer 503 when no connection
     frees within POOL_TIMEOUT.
 

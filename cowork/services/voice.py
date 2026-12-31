@@ -157,14 +157,34 @@ def _voice_options() -> list[VoiceOption]:
     return [VoiceOption(name=name, style=style) for name, style in VOICE_STYLES.items()]
 
 
+class ElevenLabsVoice(CamelResponse):
+    """One of the ElevenLabs voices a call can speak in (ENG-6109), as the
+    audio routes list them: ▶ plays ``/api/v1/audio/voices/{id}/sample``."""
+
+    id: str
+    name: str
+    description: str | None = None
+    category: str | None = None
+    labels: dict[str, str] = Field(default_factory=dict)
+    has_sample: bool = False
+
+
 class VoiceStatus(CamelResponse):
     """Whether calls are available, and the voices a call can speak in, so the
     app's picker can read this list instead of keeping its own copy. No OpenAI
-    endpoint lists GPT-Live's voices: VOICE_STYLES is the source."""
+    endpoint lists GPT-Live's voices: VOICE_STYLES is the source.
+
+    ``elevenlabs_voices`` is a second group (ENG-6109), listed only while
+    MindsHub audio is available (the music switch, ZDR off, a ``live_voice``
+    model); ``elevenlabs_default_voice`` is the person's remembered voice,
+    shared with promo voice-overs. An app that predates them reads only
+    ``voices``, GPT-Live's."""
 
     available: bool
     default_voice: str = DEFAULT_VOICE
     voices: list[VoiceOption] = Field(default_factory=_voice_options)
+    elevenlabs_voices: list[ElevenLabsVoice] = Field(default_factory=list)
+    elevenlabs_default_voice: dict[str, str] | None = None
 
 
 class VoiceError(Exception):
@@ -264,7 +284,23 @@ def voice_context(
     return "\n\n".join(lines)
 
 
-def session_body(sdp: str, voice: str | None = None, context: str = "", mode: str = "call") -> dict[str, Any]:
+#: What a session spoken by ElevenLabs asks GPT-Live for: text only (ENG-6109).
+#: OpenAI's realtime field; inference passes it on once its live lane takes it.
+TEXT_ONLY = {"output_modalities": ["text"]}
+
+
+def speaks_text_only(created: Any) -> bool:
+    """Whether GPT-Live's answer says the session sends text only, as
+    inference echoes it in ``session.output_modalities``. An inference that
+    predates the field answers without it: the app then mutes GPT-Live's audio
+    and relays its transcript instead (``relay.textOnly`` false)."""
+    session = created.get("session") if isinstance(created, dict) else None
+    return isinstance(session, dict) and session.get("output_modalities") == ["text"]
+
+
+def session_body(
+    sdp: str, voice: str | None = None, context: str = "", mode: str = "call", *, text_only: bool = False,
+) -> dict[str, Any]:
     if mode == "dictation":
         instructions = DICTATION_PROMPT
     elif mode == "computer":
@@ -276,7 +312,10 @@ def session_body(sdp: str, voice: str | None = None, context: str = "", mode: st
             "model": MODEL,
             "instructions": instructions,
             "delegation": {"type": "client"},
+            # Kept with text only: the voice the call falls back to where
+            # inference doesn't take the text-only field.
             "audio": {"output": {"voice": voice if voice in VOICES else DEFAULT_VOICE}},
+            **(TEXT_ONLY if text_only else {}),
         },
         "transport": {"type": "webrtc", "sdp": sdp},
     }
@@ -306,7 +345,9 @@ def said_by_inference(error: Any) -> str:
     return " ".join(str(error.get("message") or "").split())[:MAX_REFUSAL_CHARS]
 
 
-async def start_session(bearer: str, sdp: str, voice: str | None = None, context: str = "", mode: str = "call") -> dict:
+async def start_session(
+    bearer: str, sdp: str, voice: str | None = None, context: str = "", mode: str = "call", *, text_only: bool = False,
+) -> dict:
     """GPT-Live's answer for the browser's SDP offer: ``{session: {id}, transport: {type, sdp}}``."""
     if not bearer:
         raise VoiceError(401, "unauthorized", "Sign in to MindsHub to start a voice call.")
@@ -315,7 +356,10 @@ async def start_session(bearer: str, sdp: str, voice: str | None = None, context
     try:
         async with _client() as client:
             response = await asyncio.wait_for(
-                client.post(live_sessions_url(), json=session_body(sdp, voice, context, mode), headers={"Authorization": f"Bearer {bearer}"}),
+                client.post(
+                    live_sessions_url(), json=session_body(sdp, voice, context, mode, text_only=text_only),
+                    headers={"Authorization": f"Bearer {bearer}"},
+                ),
                 _TIMEOUT_S,
             )
     except Exception as exc:

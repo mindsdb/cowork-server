@@ -221,6 +221,7 @@ def _first_start_line(
 def first_proposal(
     *, item: WorkItem, pick: FactoryStartPick, images: Sequence[Path], update_page_id: str | None = None,
     own_picks: StartOwnPicks | None = None, own_effort: OwnEffort | None = None, notes: str | None = None,
+    model_alias: str | None = None,
 ) -> Proposal:
     """The first agent's proposal on ``pick``'s harness. Its line is all the sidecar's words, so the line on each
     harness the card can pick is its head there. A work item with no kind of work starts Start work, which picks
@@ -241,7 +242,8 @@ def first_proposal(
     return Proposal(
         work_item_id=item.id, work_kind=item.work_kind, flow_agent=agent, start_line=start_line,
         start_line_heads=lines, launch_mode=pick.launch_mode, repositories=item.repositories, branch=item.branch,
-        working_folder="", own_picks=own_picks, own_effort=own_effort, **pick.model_dump(exclude={"launch_mode"}),
+        working_folder="", own_picks=own_picks, own_effort=own_effort, model_alias=model_alias,
+        **pick.model_dump(exclude={"launch_mode"}),
     )
 
 
@@ -309,5 +311,7 @@ def reopen_for_kind(*, session: Session, item: WorkItem, reason: str = "work_kin
         session=session, item=item, row_pick=displayed_pick(opening.prefill.model_dump()), held=held,
         update_page_id=row.update_page_id,
     )
+    if opening.model_alias and not (proposal.own_picks and proposal.own_picks.model):
+        proposal = proposal.model_copy(update={"model_alias": opening.model_alias})
     row.summary = FIRST_AGENT_LABELS[proposal.flow_agent]
     reopen_launch_ask(session=session, row=row, reason=reason, proposal=proposal)

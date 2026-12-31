@@ -110,7 +110,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.records import record_page_answer_in_transaction
-from cowork.factory.session_launches import active_agent_launch_in_transaction
+from cowork.factory.session_launches import active_agent_launch_in_transaction, stored_projection
 from cowork.factory.session_rows import agents_row_name
 from cowork.factory.shared_context import SHARED_PAGE_KINDS, shared_context_enabled
 from cowork.factory.source_page_body import inline_text
@@ -127,7 +127,7 @@ from cowork.factory.watched_files import (
     read_named_file,
     read_named_file_snapshot,
 )
-from cowork.factory.work_item_contracts import FlowAgent, WorkItem
+from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
 from cowork.factory.write_path import publish_library_page_after_commit, read_transaction, startup_sessions, write_transaction
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
@@ -2411,10 +2411,22 @@ def _require_questions_read(*, page: str, head: str, sent: Sequence[str]) -> Non
             raise unreadable(key, text)
 
 
-def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Sequence[str], same_writer: bool) -> str:
+def _findings_place(*, session: Session, session_id: str, flow_agent: FlowAgent) -> tuple[str, str | None]:
+    """The heading of an agent's part of the shared findings, and the one it follows. A sub-session has its own name,
+    such as "Session 1", so its report never replaces its parent's, and it follows its parent's part."""
+    link = None
+    if flow_agent == "sub_session" and (row := stored_projection(session=session, session_id=session_id)) is not None:
+        link = row.sub_session
+    return (link.title, link.parent_title) if link is not None else (FLOW_AGENT_LABELS[flow_agent], None)
+
+
+def _agent_findings_markdown(
+    *, head: str, markdown: str, stage: str, stages: Sequence[str], same_writer: bool, follows: str | None = None,
+) -> str:
     """The Findings page ``head`` with the changes an agent's save of ``markdown`` may make: to the section of its own
-    ``stage``, one of the work item's ``stages``, and to the user's questions, which stay in one section
-    (``merged_questions``). A save that would leave one of them unread is refused (``_require_questions_read``).
+    ``stage``, one of the work item's ``stages`` or a sub-session's own name, and to the user's questions, which stay
+    in one section (``merged_questions``). A save that would leave one of them unread is refused
+    (``_require_questions_read``). A sub-session's new section goes under ``follows`` (``_findings_place``).
 
     The page is built from ``head``, so its title, its order and every section the save leaves out stay. A save that
     changes the section of another stage or of a session, the earlier description or the text above the first section
@@ -2517,7 +2529,9 @@ def _agent_findings_markdown(*, head: str, markdown: str, stage: str, stages: Se
     if own_text and own_text != current:
         written = dated_decisions(own_text)
         recorded = [entry for entry in dated_decisions(current) if entry not in written]
-        body = with_section(body, title=stage, text=with_decisions(own_text, entries=recorded), stages=stages)
+        body = with_section(
+            body, title=stage, text=with_decisions(own_text, entries=recorded), stages=stages, follows=follows,
+        )
     _require_questions_read(page=body, head=head, sent=questions)
     return body
 
@@ -3023,11 +3037,12 @@ def write_page(
                     raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
                 previous = _head_body(session=session, page=page)
                 head = _markdown(body=previous)
+                stage, follows = _findings_place(session=session, session_id=session_id, flow_agent=flow_agent)
                 names = stage_names(session.exec(select(FactoryWorkItemRow).where(
                     FactoryWorkItemRow.id == page.work_item_id,
                 )).one())
                 markdown = _agent_findings_markdown(
-                    head=head, markdown=markdown, stage=names[flow_agent], stages=tuple(names.values()),
+                    head=head, markdown=markdown, stage=stage, stages=tuple(names.values()), follows=follows,
                     same_writer=_head_actor(session=session, page=page) == PageActor(kind="session", id=session_id),
                 )
                 body = _body_bytes(markdown=markdown)

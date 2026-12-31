@@ -116,8 +116,9 @@ from cowork.factory.user_story_text import (
     AcceptanceCheck, StoryUpdateRefused, state_lines, with_added_text, with_update,
 )
 from cowork.factory.work_item_contracts import (
-    CLOSED_WORK_ITEM_STATES, ORIGIN_URL_MAX_CHARS, SUGGESTION_NOTES_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth,
-    RepositoriesFrom, RepositoriesOutcome, SourceLink, TodoTitle, WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
+    CLOSED_WORK_ITEM_STATES, ORIGIN_URL_MAX_CHARS, STAGE_AGENTS, SUGGESTION_NOTES_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS,
+    TODO_TEXT_MAX_CHARS, Depth, RepositoriesFrom, RepositoriesOutcome, SourceLink, TodoTitle, WorkItem, WorkItemState,
+    WorkItemSummary, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
@@ -1305,7 +1306,8 @@ def _mail_done(caller: Caller, args: MailDoneInput) -> dict:
 
 def _mail_who(caller: Caller, args: ToolInput) -> dict:
     return {"agents": [
-        {"name": agent.name, "flow_agent": agent.flow_agent, "state": agent.state}
+        {"name": agent.name, "flow_agent": agent.flow_agent, "state": agent.state,
+         **({"parent": agent.parent} if agent.parent is not None else {})}
         for agent in list_agents(scope=caller.scope)
     ]}
 
@@ -1619,7 +1621,7 @@ STEP_DONE = Tool(
         "follows before you report it again with the same agent_step. While you wait for it, "
         "a plan_review whose state is withdrawn, as after Cowork restores your tab, needs the same report again."
     ),
-    allowed_agents=frozenset(get_args(FlowAgent)) - {"coordinator"},
+    allowed_agents=STAGE_AGENTS,
     annotations={"destructiveHint": False, "openWorldHint": False}, handler=_step_done,
 )
 LIBRARY_READ = Tool(
@@ -1971,7 +1973,7 @@ LINEAR_WRITES = (
         " asks. Returns not_allowed when the issue isn't this work item's ticket or a part's recorded sub-issue, or the"
         " work item isn't in progress: report it, and don't send the update again."
         f"{_LINEAR_REFUSALS}"
-    ), input_model=LinearUpdateInput, allowed_agents=_EVERY_AGENT, annotations={}, handler=_linear_write,
+    ), input_model=LinearUpdateInput, allowed_agents=STAGE_AGENTS | {"coordinator"}, annotations={}, handler=_linear_write,
          requires_work_item=True, scope_refusal="not_allowed", explains_invalid_arguments=True),
 )
 
@@ -2031,7 +2033,7 @@ REPOSITORY_ADD = Tool(
         " Returns claude_trust_declined to a Claude Code agent when the person declined that repository for the"
         " project's Claude Code agents: ask the person to trust it on the Repositories card, then call again."
     ),
-    input_model=RepositoryAddInput, allowed_agents=_EVERY_AGENT - {"coordinator"},
+    input_model=RepositoryAddInput, allowed_agents=STAGE_AGENTS,
     annotations={"destructiveHint": False, "openWorldHint": False}, handler=_repository_add,
     requires_work_item=True, scope_refusal="not_your_work_item", explains_invalid_arguments=True,
     # The call holds its MCP request while its ask waits, and an Anton agent's call carries none.

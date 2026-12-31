@@ -546,7 +546,7 @@ async def test_handle_logs_every_router_fallback_at_default_level(
             raise RuntimeError(private)
         return (None if failure == "no_model" else binding), None
 
-    async def gate(_binding, *, history, ui_locale=None):
+    async def gate(_binding, *, history, **_kwargs):
         if failure == "provider":
             raise RuntimeError(private)
         if failure == "timeout":

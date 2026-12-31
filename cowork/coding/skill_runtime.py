@@ -232,7 +232,7 @@ def resolve_factory_graph(
 
     roots: list[str] = []
     agent = AGENT_SKILLS[flow_agent]
-    if work_kind is not None and flow_agent != "coordinator":
+    if work_kind is not None and flow_agent not in ("coordinator", "sub_session"):
         kind = KIND_SKILLS[work_kind]
         read(kind)
         agent = _configured_agent(metadata.get(kind, {}).get("cowork.agents", ""), flow_agent)

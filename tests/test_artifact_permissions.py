@@ -6,15 +6,17 @@ from contextlib import contextmanager
 from uuid import uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from sqlmodel import Session
 
+from cowork.api.v1 import artifact_scope
 from cowork.api.v1.endpoints import artifact_workspace, artifacts as artifacts_ep
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
 from cowork.db.session import get_engine
 from cowork.principal import ORG_MANAGE_ROLE, Principal
-from cowork.services import artifact_ownership as ownership
+from cowork.services import artifact_ownership as ownership, artifact_visibility
 from cowork.services.artifact_permissions import (
     artifact_capabilities,
     may_delete_ownerless_artifact,
@@ -29,7 +31,7 @@ from test_artifact_ownership import (
 )
 
 
-pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "cleanup_tmp_projects")
 
 
 @contextmanager
@@ -152,6 +154,50 @@ def test_cards_carry_per_artifact_capabilities(world):
     assert cards["theirs"]["capabilities"]["ownerUserId"] == _member
     assert "ownerUserId" not in cards["orphan"]["capabilities"]
     assert cards["orphan"]["capabilities"]["ownerUnknown"] is True
+    assert cards["theirs"]["capabilities"]["canComment"] is True
+
+
+def test_the_list_leaves_out_what_was_never_shared_with_the_caller(world, monkeypatch):
+    org_id, creator, _member, _project, source = world
+    for slug in ("mine", "theirs", "orphan"):
+        write_artifact(source.base, slug)
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", lambda keys, *, scope: set())
+
+    with scoped(org_id, creator) as session:
+        assert [card.slug for card in artifacts_ep._artifact_cards(session, [source])] == ["mine"]
+
+
+def test_a_card_seen_without_a_sharing_rule_takes_no_comments(world, monkeypatch):
+    """A public artifact is listed, but MindsHub holds no rule to comment under."""
+    org_id, creator, _member, _project, source = world
+    write_artifact(source.base, "theirs")
+    monkeypatch.setattr(artifacts_ep, "settle", lambda _session, _facts: artifact_visibility.Settled())
+
+    with scoped(org_id, creator) as session:
+        [card] = artifacts_ep._artifact_cards(session, [source])
+
+    assert card.capabilities["canComment"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_artifact_never_shared_is_not_found_and_its_files_are_not_read(world, org_deployment, monkeypatch):
+    org_id, creator, member, project, source = world
+    local_id, _folder = _write(source, "mine")
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", lambda keys, *, scope: set())
+    reads = []
+
+    async def look(user):
+        scope = TenantScope(org_mode=True, org_id=org_id, user_id=user)
+        await artifact_scope.review_artifact_and_read(
+            scope, str(project.id), local_id, read=lambda _artifact: reads.append(user)
+        )
+
+    await look(creator)
+    for _ in range(2):  # by a scan, then by the row
+        with pytest.raises(HTTPException) as refused:
+            await look(member)
+        assert (refused.value.status_code, refused.value.detail) == (404, "Artifact not found")
+    assert reads == [creator]
 
 
 @pytest.mark.asyncio
@@ -222,8 +268,10 @@ async def test_owner_delete_removes_the_owner_row(
 
 @pytest.mark.asyncio
 async def test_admin_may_delete_an_ownerless_artifact_but_not_an_owned_one(
-    world, org_deployment, granted_product_permissions, no_publish_side_effects
+    world, org_deployment, granted_product_permissions, no_publish_side_effects, monkeypatch
 ):
+    # Neither is shared with the admin.
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", lambda keys, *, scope: set())
     org_id, _creator, _member, project, source = world
     admin = str(uuid4())
     principal = _principal(org_id, admin, admin=True)
@@ -288,3 +336,30 @@ async def test_delete_resolves_the_owner_once(
         )
     assert not folder.exists()
     assert calls == ["mine"]
+
+
+@pytest.mark.asyncio
+async def test_the_member_whose_turn_is_making_an_artifact_sees_it_before_an_owner_is_recorded(
+    world, org_deployment, monkeypatch
+):
+    org_id, creator, member, project, source = world
+    monkeypatch.setattr(artifact_visibility, "allowed_artifacts", lambda keys, *, scope: set())
+    local_id, folder = _write(source, "orphan")
+    metadata = json.loads((folder / "metadata.json").read_text())
+    metadata["provenance"] = [{"action": "create", "conversation": str(make_conversation(project, creator))}]
+    (folder / "metadata.json").write_text(json.dumps(metadata))
+
+    async def sees(user):
+        with scoped(org_id, user) as session:
+            listed = [card.slug for card in artifacts_ep._artifact_cards(session, [source])] == ["orphan"]
+        try:
+            await artifact_scope.review_artifact_for_request(
+                TenantScope(org_mode=True, org_id=org_id, user_id=user), str(project.id), local_id
+            )
+        except HTTPException as refused:
+            assert refused.status_code == 404
+            return listed, False
+        return listed, True
+
+    assert await sees(creator) == (True, True)
+    assert await sees(member) == (False, False)

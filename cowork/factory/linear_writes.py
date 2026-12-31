@@ -271,7 +271,9 @@ class _Call:
 
 
 def _target(*, db: Session, scope: SessionScope, session_id: str) -> _Target:
-    if not scope.work_item_id:
+    # The permission hook opens a card without asking which tools the agent is offered, so a sub-session's write is
+    # refused here too.
+    if not scope.work_item_id or scope.flow_agent == "sub_session":
         raise LinearRefusal("not_allowed")
     try:
         item = get_work_item_in_transaction(session=db, owner_user_id=scope.user_id, work_item_id=scope.work_item_id)

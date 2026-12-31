@@ -17,6 +17,7 @@ AGENT_SKILLS: dict[FlowAgent, str] = {
     "answer": "answer-question",
     "pr_review": "pr-review",
     "coordinator": "coordinator",
+    "sub_session": "look-into",
 }
 #: The skill that Build and Review check a change with. Cowork puts it in their folder, and their frame has them load
 #: it with their job skill (``launch_frame.agent_frame``), since no harness loads a skill that another one requires.
@@ -39,6 +40,9 @@ def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tu
     agent_skill = AGENT_SKILLS[flow_agent]
     if flow_agent == "coordinator":
         return (agent_skill,)
+    if flow_agent == "sub_session":
+        # Its kind's skill gives a stage its steps, and it runs none.
+        return (agent_skill, "findings-format")
     names = [KIND_SKILLS[work_kind]] if work_kind is not None else []
     names.append(agent_skill)
     if flow_agent in SHARED_REVIEW_AGENTS:
@@ -51,7 +55,7 @@ def starter_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tu
 
 def role_skill_names(work_kind: WorkKind | None, flow_agent: FlowAgent) -> tuple[str, ...]:
     """The kind's skill and the agent's own skill, the two a start line names."""
-    names = [KIND_SKILLS[work_kind]] if work_kind is not None else []
+    names = [KIND_SKILLS[work_kind]] if work_kind is not None and flow_agent != "sub_session" else []
     names.append(AGENT_SKILLS[flow_agent])
     return tuple(dict.fromkeys(names))
 
@@ -79,7 +83,7 @@ def launch_skills_instruction(
     generated_head: str | None = None, namespace_skill: bool = True, available_names: Collection[str] | None = None,
 ) -> str:
     """Resolve only the generated skill clause. Keep the person's approved instructions intact."""
-    names = tuple(dict.fromkeys((*([KIND_SKILLS[work_kind]] if work_kind and flow_agent != "coordinator" else []), role)))
+    names = tuple(dict.fromkeys((*([KIND_SKILLS[work_kind]] if work_kind and flow_agent not in ("coordinator", "sub_session") else []), role)))
     if available_names is not None:
         names = tuple(name for name in names if name in available_names)
     if harness == "codex_tab":
