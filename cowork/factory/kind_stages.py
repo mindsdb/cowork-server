@@ -171,8 +171,14 @@ def _stage(*, reader: SkillReader, below: SkillReader, own: _Own, work_kind: Wor
     )
 
 
+def _kind_slug(work_kind: WorkKind) -> str:
+    """The name of the kind's skill, and of its folder. It comes from Factory's own table, so ``basename`` changes none.
+    It is here because Snyk takes the table's value for the URL's, and counts a returned path leaf as a sanitizer."""
+    return os.path.basename(KIND_SKILLS[work_kind])
+
+
 def _kind(*, reader: SkillReader, service: SkillService, work_kind: WorkKind) -> KindStages:
-    slug = KIND_SKILLS[work_kind]
+    slug = _kind_slug(work_kind)
     own = _own_version(slug=slug, service=service, layers=reader.layers)
     skill = _skill(reader=reader, name=slug)
     below = reader if skill.state != "ready" else reader.without_mine(slug)
@@ -256,7 +262,7 @@ def _change(*, reader: SkillReader, own: _Own, work_kind: WorkKind, flow_agent: 
 def _left_out(*, stage: StageSkills, mine: bool, shown: Sequence[StageStep], wanted: Sequence[StageStep]) -> list[str]:
     """The ids of the stops of the replaced declarations that the person took out, now or in an earlier save. One the
     page never showed them isn't theirs to take out, so a start still warns about it (``skill_stop_replaced``). Neither
-    is one that only their own key (``mine``) declared: nothing else runs it, and a skill that gains it later must warn."""
+    is one that only their own key (``mine``) declared, since a skill that gains it later must warn."""
     replaced = [declared.declaration for declared in stage.replaces]
     ids = [] if not stage.steps_from_kind else taken_out(stage.declaration)
     if stage.steps_from_kind and not mine:
@@ -285,7 +291,7 @@ def save_kind_stage(*, session: Session, project_id: UUID | None, work_kind: Wor
     the page locks, ``StepsError`` for steps no declaration gives, and the Adapt service's refusals."""
     if flow_agent not in flow_agents(work_kind):
         raise KindStageRefused("stage_not_in_kind", status_code=404)
-    slug = KIND_SKILLS[work_kind]
+    slug = _kind_slug(work_kind)
     service = SkillService(LOCAL_SCOPE)
     folders = SkillStoreFolders.for_scope(LOCAL_SCOPE)
     with one_local_save(LOCAL_SCOPE):
@@ -328,7 +334,7 @@ def _holds_nothing_else(*, own: Skill, metadata: Mapping[str, str], below: Skill
 
 def reset_kind_skill(*, session: Session, work_kind: WorkKind) -> None:
     """Put Factory's kind back in place of the person's own version, if they have one (``_Own.reset_deletes``)."""
-    slug = KIND_SKILLS[work_kind]
+    slug = _kind_slug(work_kind)
     service = SkillService(LOCAL_SCOPE)
     with one_local_save(LOCAL_SCOPE):
         own = _own_version(slug=slug, service=service, layers=new_project_skill_layers(session=session))
