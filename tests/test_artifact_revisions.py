@@ -1646,7 +1646,7 @@ def test_a_comment_on_the_head_makes_the_next_refresh_append(artifact):
 def _published(monkeypatch, entry):
     from cowork.services import publish
 
-    monkeypatch.setattr(publish, "published_owner_state", lambda _path, *, scope: entry)
+    monkeypatch.setattr(publish, "published_owner_state", lambda _path, *, scope, adopted=(): entry)
 
 
 RESTRICTED = {

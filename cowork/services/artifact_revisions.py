@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anton.core.artifacts.internal_files import INLINE_STATE_MAX_BYTES
 from pydantic import ValidationError
@@ -77,6 +77,9 @@ from cowork.services.artifact_revision_records import (
     is_content_hash,
     is_repair_id,
 )
+
+if TYPE_CHECKING:
+    from cowork.services.artifact_roots import ProjectRow
 
 logger = logging.getLogger(__name__)
 
@@ -1082,15 +1085,22 @@ def _has_comment_on(folder: Path, revision_id: str | None) -> bool:
     )
 
 
-def _comments_live_in_the_cloud(folder: Path, scope: TenantScope | None) -> bool:
-    """Keep revisions whenever the local journal cannot see their comments."""
+def _comments_live_in_the_cloud(
+    folder: Path, scope: TenantScope | None, adopted: tuple[ProjectRow, ...] | None = ()
+) -> bool:
+    """Keep revisions whenever the local journal cannot see their comments.
+
+    `adopted` is the turn's projects in a folder the user chose; None when
+    they could not be read, which keeps the revision too."""
     from cowork.common.settings.app_settings import get_app_settings
     from cowork.services.comments_scope import published_comments_route
 
     if get_app_settings().tenancy_mode == "org" or (scope is not None and scope.org_mode):
         return True
+    if adopted is None:
+        return True
     try:
-        return published_comments_route(str(folder), scope=scope) is not None
+        return published_comments_route(str(folder), scope=scope, adopted=adopted) is not None
     except Exception:
         logger.warning(
             "Could not read an artifact's publication record; its refresh keeps the last revision",
@@ -1101,7 +1111,7 @@ def _comments_live_in_the_cloud(folder: Path, scope: TenantScope | None) -> bool
 
 def _refresh_replaces_head(
     folder: Path, head: RevisionEntry | None, rel_path: str, schedule_id: str | None,
-    scope: TenantScope | None,
+    scope: TenantScope | None, adopted: tuple[ProjectRow, ...] | None = (),
 ) -> bool:
     """Whether a scheduled refresh may overwrite the head instead of adding a
     revision.
@@ -1124,7 +1134,7 @@ def _refresh_replaces_head(
         for repair in _actionable_repairs_for_path(folder, rel_path)
     ):
         return False
-    if _comments_live_in_the_cloud(folder, scope):
+    if _comments_live_in_the_cloud(folder, scope, adopted):
         return False
     return not _has_comment_on(folder, head.id)
 
@@ -1725,6 +1735,7 @@ def revision_file(
 def capture_agent_revision(
     folder: Path, *, conversation_id: str | None = None, schedule_id: str | None = None,
     scope: TenantScope | None = None, summary: str | None = None,
+    adopted: tuple[ProjectRow, ...] | None = (),
 ) -> dict | None:
     """Record an agent edit and finish repair handoffs attributed to this turn.
 
@@ -1736,6 +1747,9 @@ def capture_agent_revision(
     recorded against that schedule, and replaces the schedule's own previous
     refresh rather than adding to history, so a frequent refresh cannot push
     real edits out of the bounded revision list.
+
+    `adopted` is the scheduled turn's projects in a folder the user chose
+    (_comments_live_in_the_cloud).
     """
     from cowork.services.artifact_identity import ensure_full_id
 
@@ -1784,7 +1798,7 @@ def capture_agent_revision(
                         not queued
                         and previous is not None
                         and previous.path == relative
-                        and _refresh_replaces_head(folder, previous, relative, schedule_id, scope)
+                        and _refresh_replaces_head(folder, previous, relative, schedule_id, scope, adopted)
                     ):
                         latest.number = previous.number
                         latest.base_revision_id = previous.base_revision_id
@@ -1831,7 +1845,7 @@ def capture_agent_revision(
                 schedule_id=schedule_id,
                 bundle=_store_bundle(folder, bundle),
             )
-            if not queued and _refresh_replaces_head(folder, latest, relative, schedule_id, scope):
+            if not queued and _refresh_replaces_head(folder, latest, relative, schedule_id, scope, adopted):
                 return _replace_head_revision(folder, manifest, latest, entry, content).to_json()
             entry = _persist_revision(folder, manifest, entry, content)
             _finish_queued_repairs(

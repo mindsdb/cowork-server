@@ -79,6 +79,7 @@ from cowork.managed import managed_folder
 from cowork.models.conversation import Conversation
 from cowork.harnesses.anton_harness.scratchpad_cell_replay import SCRATCHPAD_REPLAY_ROLES, extract_scratchpad_cells
 from cowork.harnesses.anton_harness.settings import AntonHarnessSettings
+from cowork.services.artifact_roots import ProjectRow, adopted_rows_for
 from cowork.services.connectors.connections import service
 from cowork.services.connectors.notion_pages import describe_project_pages
 from cowork.services.conversation_folders import ConversationFolderService, folder_refusal
@@ -932,6 +933,17 @@ def _captured_turn_history(*, session: "ChatSession", seed_len: int | None, comp
     return TurnHistory(rows=[], read=rows) if compacted else TurnHistory(rows=rows)
 
 
+async def _refresh_adopted_rows(scope: TenantScope) -> tuple[ProjectRow, ...] | None:
+    """The projects in a folder the user chose, for a scheduled turn's
+    revision capture; None when the read fails, so the capture still runs and
+    keeps the last revision."""
+    try:
+        return await adopted_rows_for(scope)
+    except Exception:
+        logger.warning("Could not read the projects in a chosen folder; a refresh keeps the last revision", exc_info=True)
+        return None
+
+
 def _turn_revision_summaries(session, seed_len: int | None, request: str):
     """What this turn says about the artifacts it changed, for their revision
     labels (revision_summaries): the editor's summaries and the final reply
@@ -1761,6 +1773,7 @@ class AntonHarness:
                 return
             try:
                 summaries = _turn_revision_summaries(session, turn_seed_len, question_text(input))
+                adopted = await _refresh_adopted_rows(_units_scope()) if schedule_id else ()
                 # It waits on each touched artifact's lock and parses its
                 # journal, so it runs off the event loop the server shares.
                 changes = await run_efs(
@@ -1775,6 +1788,7 @@ class AntonHarness:
                         schedule_id=schedule_id,
                         scope=_units_scope(),
                         summaries=summaries,
+                        adopted=adopted,
                     ),
                     scope=_units_scope(),
                     deadline=False,

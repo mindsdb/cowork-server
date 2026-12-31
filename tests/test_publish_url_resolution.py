@@ -313,7 +313,6 @@ def by_path(monkeypatch):
     def use(source):
         monkeypatch.setattr(publish, "get_user_settings", lambda *a, **k: _settings())
         monkeypatch.setattr(artifacts, "_scan_artifact_dirs", lambda *, scope: [source.base])
-        monkeypatch.setattr(publish, "_scan_artifact_dirs", lambda *, scope: [source.base])
     return use
 
 
@@ -322,7 +321,7 @@ def test_self_hosted_path_delete_without_a_publish_url_of_a_never_published_arti
 ):
     source, folder = _artifact(tmp_path, published=False)
     by_path(source)
-    artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=str(folder))
+    artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, adopted=(), path=str(folder))
     assert taken_down == []
     assert not folder.exists()
 
@@ -333,7 +332,7 @@ def test_self_hosted_path_delete_without_a_publish_url_of_a_published_artifact(
     source, folder = _artifact(tmp_path, published=True)
     by_path(source)
     with pytest.raises(HTTPException) as refused:
-        artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=str(folder))
+        artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, adopted=(), path=str(folder))
     assert refused.value.status_code == 400 and "ANTON_PUBLISH_URL" in refused.value.detail
     assert taken_down == []
     assert folder.exists()
@@ -343,7 +342,7 @@ def test_self_hosted_stop_sharing_without_a_publish_url(self_hosted, by_path, ta
     source, folder = _artifact(tmp_path, published=True)
     by_path(source)
     with pytest.raises(HTTPException) as refused:
-        publish_routes.unpublish_artifact(LOCAL_SCOPE, path=str(folder / "index.html"))
+        publish_routes.unpublish_artifact(LOCAL_SCOPE, adopted=(), path=str(folder / "index.html"))
     assert refused.value.status_code == 400 and "ANTON_PUBLISH_URL" in refused.value.detail
     assert taken_down == []
 
@@ -355,7 +354,7 @@ def test_self_hosted_stop_sharing_without_a_publish_url_of_a_page_its_record_doe
     (folder / ".published.json").write_text(json.dumps({"other.html": {"report_id": "remote-id", "published": True}}))
     by_path(source)
     with pytest.raises(HTTPException) as missing:
-        publish_routes.unpublish_artifact(LOCAL_SCOPE, path=str(folder / "index.html"))
+        publish_routes.unpublish_artifact(LOCAL_SCOPE, adopted=(), path=str(folder / "index.html"))
     assert missing.value.status_code == 404 and missing.value.detail == "No published version on file"
     assert taken_down == []
 
@@ -366,6 +365,6 @@ def test_self_hosted_stop_sharing_without_a_publish_url_of_a_never_published_art
     source, folder = _artifact(tmp_path, published=False)
     by_path(source)
     with pytest.raises(HTTPException) as missing:
-        publish_routes.unpublish_artifact(LOCAL_SCOPE, path=str(folder / "index.html"))
+        publish_routes.unpublish_artifact(LOCAL_SCOPE, adopted=(), path=str(folder / "index.html"))
     assert missing.value.status_code == 404 and missing.value.detail == "Artifact has no publish record"
     assert taken_down == []

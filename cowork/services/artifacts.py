@@ -71,6 +71,7 @@ from cowork.services.artifact_revisions import INLINE_PAGE_FILES
 
 if TYPE_CHECKING:
     from cowork.db.scoped import ScopedSession, TenantScope
+    from cowork.services.artifact_roots import ProjectRow
     from cowork.services.adopted_preview import PreviewSnapshot
 
 logger = logging.getLogger(__name__)
@@ -358,6 +359,20 @@ def _scan_artifact_dirs(*, scope: TenantScope | None) -> list[Path]:
         candidate = _real_artifacts_dir(project_dir)
         if candidate is not None:
             dirs[str(candidate.resolve())] = candidate
+    return list(dirs.values())
+
+
+def _artifact_dirs_for(*, scope: TenantScope | None, adopted: Collection[ProjectRow] = ()) -> list[Path]:
+    """The scan's `.anton/artifacts` dirs plus those of `adopted`, the
+    caller's projects in a folder the user chose, which the scan cannot see.
+    With no rows this is the scan."""
+    # Imported here because `artifact_roots` imports this module at module level.
+    from cowork.services.artifact_roots import adopted_artifacts_sources
+
+    dirs = {str(d.resolve()): d for d in _scan_artifact_dirs(scope=scope)}
+    for source in adopted_artifacts_sources(adopted):
+        base = Path(source.base)
+        dirs.setdefault(str(base.resolve()), base)
     return list(dirs.values())
 
 
@@ -1149,7 +1164,11 @@ def _candidate_relative_artifacts(raw_path: str, artifact_dirs: list[Path]) -> l
 
 
 def resolve_artifact_path(
-    raw_path: str, *, scope: TenantScope | None, allow_dir: bool = False
+    raw_path: str,
+    *,
+    scope: TenantScope | None,
+    allow_dir: bool = False,
+    adopted: Collection[ProjectRow] = (),
 ) -> Path | None:
     """Turn an artifact request path into an absolute path on disk.
 
@@ -1165,6 +1184,9 @@ def resolve_artifact_path(
     by publish/unpublish so a folder-based artifact can be addressed by its
     folder. The relative-path branch stays file-only (the client always
     sends absolute folder paths).
+
+    `adopted` adds the caller's projects in a folder the user chose
+    (`_artifact_dirs_for`).
     """
     if "\x00" in raw_path:
         raise ValueError("Invalid artifact path")
@@ -1175,9 +1197,10 @@ def resolve_artifact_path(
     if not str(target).strip():
         raise ValueError("Invalid artifact path")
 
+    artifact_dirs = _artifact_dirs_for(scope=scope, adopted=adopted)
     if target.is_absolute():
         resolved = target.resolve()
-        for art_root in _scan_artifact_dirs(scope=scope):
+        for art_root in artifact_dirs:
             try:
                 resolved.relative_to(art_root.resolve())
             except ValueError:
@@ -1188,7 +1211,7 @@ def resolve_artifact_path(
                 return resolved
         raise FileNotFoundError("Artifact is not in a known artifacts directory")
 
-    matches = _candidate_relative_artifacts(raw_path, _scan_artifact_dirs(scope=scope))
+    matches = _candidate_relative_artifacts(raw_path, artifact_dirs)
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
@@ -2529,7 +2552,9 @@ async def mount_preview(
     }
 
 
-def preview_mount_for(token: str, *, scope: TenantScope | None) -> Path | None:
+def preview_mount_for(
+    token: str, *, scope: TenantScope | None, adopted: Collection[ProjectRow] = ()
+) -> Path | None:
     """The directory ``token`` mounts, only when it lies inside one of
     ``scope``'s artifacts roots; None otherwise, the same answer as an unknown
     token.
@@ -2551,10 +2576,13 @@ def preview_mount_for(token: str, *, scope: TenantScope | None) -> Path | None:
     if not get_app_settings().trust_identity_headers:
         return mounted
     try:
-        resolved = mounted.resolve(strict=False)
+        # A chosen folder's mount is a private copy; the folder it was copied
+        # from is what must lie in the caller's roots.
+        owned = Path(snapshot.selection.source.base) if snapshot is not None else mounted
+        resolved = owned.resolve(strict=False)
     except OSError:
         return None
-    for container in _scan_artifact_dirs(scope=scope):
+    for container in _artifact_dirs_for(scope=scope, adopted=adopted):
         try:
             resolved.relative_to(container.resolve())
         except (ValueError, OSError):
@@ -2648,7 +2676,7 @@ def _publishable_in_folder(
     return [_PublishableCandidate(mtime_ns, entry_path, st.st_size, folder, title)]
 
 
-def html_artifacts(*, scope: TenantScope | None) -> list[dict]:
+def html_artifacts(*, scope: TenantScope | None, adopted: Collection[ProjectRow] = ()) -> list[dict]:
     """List the most recently changed publishable files (HTML + Markdown)
     across the artifacts tree of every project of ``scope``.
 
@@ -2660,7 +2688,7 @@ def html_artifacts(*, scope: TenantScope | None) -> list[dict]:
     """
     fullstack_types = _fullstack_types()
     candidates: list[_PublishableCandidate] = []
-    for container in _scan_artifact_dirs(scope=scope):
+    for container in _artifact_dirs_for(scope=scope, adopted=adopted):
         try:
             with os.scandir(container) as it:
                 entries = list(it)

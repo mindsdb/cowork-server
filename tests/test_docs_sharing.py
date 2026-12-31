@@ -224,7 +224,6 @@ def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_infere
                                minds_url="https://old-api.example.test", publish_url="https://saved.example.test")
     monkeypatch.setattr(publish, "get_user_settings", lambda: settings)
     monkeypatch.setattr(artifacts, "_scan_artifact_dirs", lambda *, scope: [folder.parent])
-    monkeypatch.setattr(publish, "_scan_artifact_dirs", lambda *, scope: [folder.parent])
     requests = []
 
     def transport(url, key, *, method, **kwargs):
@@ -236,12 +235,12 @@ def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_infere
 
     fake_minds_requests(monkeypatch, transport)
     monkeypatch.setattr(republish._republishes, "schedule", lambda _key, fn: fn())
-    routes.publish_artifact(routes._PublishBody(path=page), Request({"type": "http", "headers": []}), LOCAL_SCOPE)
+    routes.publish_artifact(routes._PublishBody(path=page), Request({"type": "http", "headers": []}), LOCAL_SCOPE, adopted=())
     tools._publish_artifact(page)
     assert republish.schedule(folder, scope=LOCAL_SCOPE)
     publish.list_versions(page, scope=LOCAL_SCOPE)
     publish.activate_version(page, "v2", scope=LOCAL_SCOPE)
-    routes.unpublish_artifact(LOCAL_SCOPE, page)
+    routes.unpublish_artifact(LOCAL_SCOPE, adopted=(), path=page)
 
     assert requests == [(method, private_inference_launch + path, "example-account-key") for method, path in (
         ("POST", "/upload"), ("POST", "/upload"), ("POST", "/upload"), ("GET", "/versions/rep-7"),
@@ -250,8 +249,6 @@ def test_desktop_publish_lifecycle_uses_the_launch_origin(folder, private_infere
 
 
 def test_old_publisher_keeps_desktop_shares_readable_and_rejects_network_operations(folder, private_inference_launch, monkeypatch):
-    import asyncio
-
     from anton import minds_client
     from fastapi import HTTPException
     from sqlmodel import Session, create_engine
@@ -278,17 +275,16 @@ def test_old_publisher_keeps_desktop_shares_readable_and_rejects_network_operati
         settings = service.load()
     monkeypatch.setattr(publish, "get_user_settings", lambda: settings)
     monkeypatch.setattr(artifacts, "_scan_artifact_dirs", lambda *, scope: [folder.parent])
-    monkeypatch.setattr(publish, "_scan_artifact_dirs", lambda *, scope: [folder.parent])
     page = str(folder / DOC_HTML)
     request = Request({"type": "http", "headers": []})
     for operation in (
-        lambda: routes.publish_artifact(routes._PublishBody(path=page), request, LOCAL_SCOPE),
-        lambda: routes.update_artifact(routes._UpdateBody(path=page), request, LOCAL_SCOPE),
-        lambda: asyncio.run(routes.list_versions_endpoint(LOCAL_SCOPE, path=page)),
-        lambda: routes.activate_version_endpoint(routes._ActivateBody(path=page, md5="test"), LOCAL_SCOPE),
-        lambda: routes.artifact_stats_endpoint(LOCAL_SCOPE, path=page),
-        lambda: routes.unpublish_artifact(LOCAL_SCOPE, path=page),
-        lambda: artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, path=page),
+        lambda: routes.publish_artifact(routes._PublishBody(path=page), request, LOCAL_SCOPE, adopted=()),
+        lambda: routes.update_artifact(routes._UpdateBody(path=page), request, LOCAL_SCOPE, adopted=()),
+        lambda: routes.list_versions_endpoint(LOCAL_SCOPE, adopted=(), path=page),
+        lambda: routes.activate_version_endpoint(routes._ActivateBody(path=page, md5="test"), LOCAL_SCOPE, adopted=()),
+        lambda: routes.artifact_stats_endpoint(LOCAL_SCOPE, adopted=(), path=page),
+        lambda: routes.unpublish_artifact(LOCAL_SCOPE, adopted=(), path=page),
+        lambda: artifact_routes.delete_artifact_endpoint(LOCAL_SCOPE, adopted=(), path=page),
     ):
         with pytest.raises(HTTPException) as error:
             operation()
@@ -298,7 +294,7 @@ def test_old_publisher_keeps_desktop_shares_readable_and_rejects_network_operati
     # record can identify its publisher locally and would proceed directly to delete.
     _publish_record(folder, publisher_origin=private_inference_launch)
     with pytest.raises(HTTPException) as error:
-        routes.unpublish_artifact(LOCAL_SCOPE, path=page)
+        routes.unpublish_artifact(LOCAL_SCOPE, adopted=(), path=page)
     assert error.value.status_code == 503
     assert publish.published_state(page, scope=LOCAL_SCOPE)["url"] == PAGE_URL
 

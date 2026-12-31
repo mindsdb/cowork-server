@@ -212,8 +212,7 @@ def nested_widget_page(tmp_path, local_mode, monkeypatch):
     def no_upload(*_a, **_kw):
         raise AssertionError("a widget is never uploaded")
 
-    for module in ("artifacts", "publish"):
-        monkeypatch.setattr(f"cowork.services.{module}._scan_artifact_dirs", lambda *, scope: [folder.parent])
+    monkeypatch.setattr("cowork.services.artifacts._scan_artifact_dirs", lambda *, scope: [folder.parent])
     monkeypatch.setattr("anton.publisher.publish", no_upload)
     monkeypatch.setattr(publish, "desktop_publish_credential", lambda: ("k", "https://api.example"))
     return page

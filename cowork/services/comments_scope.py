@@ -24,9 +24,14 @@ against that rule, so a public or password-protected artifact answers 403.
 """
 from __future__ import annotations
 
+from collections.abc import Collection
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from cowork.db.scoped import TenantScope
+
+if TYPE_CHECKING:
+    from cowork.services.artifact_roots import ProjectRow
 
 
 def cloud_key_from_url(url: str) -> str:
@@ -80,10 +85,14 @@ def cloud_comments_scope(entry: dict | None) -> str:
     return cloud_key_from_url(str(entry.get("url") or ""))
 
 
-def published_comments_route(folder: str, *, scope: TenantScope | None) -> tuple[str, str] | None:
-    """Cloud route for a local artifact, resolved in its owner's tenant scope."""
+def published_comments_route(
+    folder: str, *, scope: TenantScope | None, adopted: Collection[ProjectRow] = ()
+) -> tuple[str, str] | None:
+    """Cloud route for a local artifact, resolved in its owner's tenant scope
+    and in `adopted`, the owner's projects in a folder they chose. A folder
+    outside both has no route, whatever its publication record says."""
     from cowork.services.publish import published_owner_state
 
-    key = cloud_comments_scope(published_owner_state(folder, scope=scope))
+    key = cloud_comments_scope(published_owner_state(folder, scope=scope, adopted=adopted))
     user_dir, _, report_id = key.partition("/")
     return (user_dir, report_id) if user_dir and report_id else None

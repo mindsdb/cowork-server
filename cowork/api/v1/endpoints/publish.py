@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, StrictBool, model_validator
 
+from cowork.api.v1.artifact_scope import AdoptedRowsDep
 from cowork.api.v1.endpoints.connectors.connections import require_app_secret
 from cowork.api.v1.permissions import DesktopOnly, WindowProof, require
 from cowork.db.scoped import TenantScope, get_tenant_scope
@@ -108,16 +109,17 @@ class _StatsTrackingBody(BaseModel):
         return self
 
 
+# Plain `def`: the first look at a project's .anton walks it.
 @router.get("/")
-async def list_publishable_endpoint(scope: ScopeDep):
-    return list_publishable(scope=scope)
+def list_publishable_endpoint(scope: ScopeDep, adopted: AdoptedRowsDep):
+    return list_publishable(scope=scope, adopted=adopted)
 
 
 # Plain `def`: it reads the approval table and the vault.
 @router.get("/datasources")
-def pending_datasources_endpoint(scope: ScopeDep, path: str = Query(...)):
+def pending_datasources_endpoint(scope: ScopeDep, adopted: AdoptedRowsDep, path: str = Query(...)):
     try:
-        return {"pending": _pending(path, scope=scope)}
+        return {"pending": _pending(path, scope=scope, adopted=adopted)}
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except ValueError as e:
@@ -132,10 +134,12 @@ def pending_datasources_endpoint(scope: ScopeDep, path: str = Query(...)):
 # off the event loop. A typed refusal (an HTTPException) answers with its own
 # status: 413, 429 or 500 for a Markdown page, 413 for a bundle too large.
 @router.post("/", dependencies=[Depends(require(WindowProof))])
-def publish_artifact(req: _PublishBody, request: Request, scope: ScopeDep):
+def publish_artifact(req: _PublishBody, request: Request, scope: ScopeDep, adopted: AdoptedRowsDep):
     try:
         approved = _approved(req.approved_datasources, request)
-        artifact, artifacts_base, api_key, publish_url = _desktop_context(req.path, scope=scope)
+        artifact, artifacts_base, api_key, publish_url = _desktop_context(
+            req.path, scope=scope, adopted=adopted
+        )
         # The publisher resolves datasource secrets from the connector vault,
         # which is keyed by the scope wherever connections are partitioned;
         # without it the publisher would look in the shared root. This router
@@ -165,11 +169,12 @@ def publish_artifact(req: _PublishBody, request: Request, scope: ScopeDep):
 
 
 @router.post("/update", dependencies=[Depends(require(WindowProof))])
-def update_artifact(req: _UpdateBody, request: Request, scope: ScopeDep):
+def update_artifact(req: _UpdateBody, request: Request, scope: ScopeDep, adopted: AdoptedRowsDep):
     try:
         return _update(
             req.path, scope=scope,
             approved_datasources=_approved(req.approved_datasources, request),
+            adopted=adopted,
         )
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
@@ -189,14 +194,17 @@ def update_artifact(req: _UpdateBody, request: Request, scope: ScopeDep):
 @router.delete("/", dependencies=[Depends(require(WindowProof))])
 def unpublish_artifact(
     scope: ScopeDep,
+    adopted: AdoptedRowsDep,
     path: str = Query(..., description="Absolute path to the published HTML artifact"),
 ):
     try:
         try:
-            artifact, artifacts_base, api_key, publish_url = _desktop_context(path, scope=scope)
+            artifact, artifacts_base, api_key, publish_url = _desktop_context(
+                path, scope=scope, adopted=adopted
+            )
         except PublishUrlMissing:
             # No publisher: the unpublish still answers 404 for an artifact with no publish record.
-            found = _desktop_artifact(path, scope=scope)
+            found = _desktop_artifact(path, scope=scope, adopted=adopted)
             artifact, artifacts_base, api_key, publish_url = found.artifact, found.artifacts_base, "", ""
         return _unpublish(
             artifact, artifacts_base=artifacts_base,
@@ -212,13 +220,15 @@ def unpublish_artifact(
         raise HTTPException(status_code=502, detail=str(e))
 
 
+# Plain `def`: it looks through project folders, then calls the publishing service.
 @router.get("/versions")
-async def list_versions_endpoint(
+def list_versions_endpoint(
     scope: ScopeDep,
+    adopted: AdoptedRowsDep,
     path: str = Query(..., description="Absolute path to the published artifact"),
 ):
     try:
-        return _list_versions(path, scope=scope)
+        return _list_versions(path, scope=scope, adopted=adopted)
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except ValueError as e:
@@ -232,9 +242,9 @@ async def list_versions_endpoint(
 # A plain `def`: the rollback waits for its folder's publish lock and calls
 # the publishing service, both off the event loop.
 @router.post("/activate", dependencies=[Depends(require(WindowProof))])
-def activate_version_endpoint(req: _ActivateBody, scope: ScopeDep):
+def activate_version_endpoint(req: _ActivateBody, scope: ScopeDep, adopted: AdoptedRowsDep):
     try:
-        return _activate_version(req.path, req.md5, scope=scope)
+        return _activate_version(req.path, req.md5, scope=scope, adopted=adopted)
     except FileNotFoundError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
     except ValueError as e:
@@ -265,21 +275,22 @@ def _stats_credential() -> tuple[str, str]:
 @router.get("/stats")
 def artifact_stats_endpoint(
     scope: ScopeDep,
+    adopted: AdoptedRowsDep,
     path: str = Query(..., description="Absolute path to the published artifact"),
 ):
     api_key, publish_url = _stats_credential()
     try:
-        report_id = _stats.report_id_for_path(path, scope=scope)
+        report_id = _stats.report_id_for_path(path, scope=scope, adopted=adopted)
         return _stats.fetch_stats(publish_url=publish_url, key=api_key, report_id=report_id)
     except _stats.STATS_ROUTE_ERRORS as e:
         raise _stats.stats_http_exception(e, desktop=True) from e
 
 
 @router.put("/stats/tracking", dependencies=[Depends(require(WindowProof))])
-def set_stats_tracking_endpoint(req: _StatsTrackingBody, scope: ScopeDep):
+def set_stats_tracking_endpoint(req: _StatsTrackingBody, scope: ScopeDep, adopted: AdoptedRowsDep):
     api_key, publish_url = _stats_credential()
     try:
-        report_id = _stats.report_id_for_path(req.path, scope=scope)
+        report_id = _stats.report_id_for_path(req.path, scope=scope, adopted=adopted)
         return _stats.set_tracking(
             publish_url=publish_url, key=api_key, report_id=report_id,
             enabled=req.enabled, require_email=req.require_email,
@@ -292,12 +303,13 @@ def set_stats_tracking_endpoint(req: _StatsTrackingBody, scope: ScopeDep):
 def artifact_stats_viewer_endpoint(
     viewer_id: str,
     scope: ScopeDep,
+    adopted: AdoptedRowsDep,
     path: str = Query(..., description="Absolute path to the published artifact"),
 ):
     """One viewer's visits and per-section times, as the publishing service returns them."""
     api_key, publish_url = _stats_credential()
     try:
-        report_id = _stats.report_id_for_path(path, scope=scope)
+        report_id = _stats.report_id_for_path(path, scope=scope, adopted=adopted)
         return _stats.fetch_viewer(
             publish_url=publish_url, key=api_key, report_id=report_id, viewer_id=viewer_id,
         )
@@ -308,12 +320,13 @@ def artifact_stats_viewer_endpoint(
 @router.delete("/stats", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require(WindowProof))])
 def delete_artifact_stats_endpoint(
     scope: ScopeDep,
+    adopted: AdoptedRowsDep,
     path: str = Query(..., description="Absolute path to the published artifact"),
 ):
     """Delete the artifact's viewer analytics: views, visits and viewers."""
     api_key, publish_url = _stats_credential()
     try:
-        report_id = _stats.report_id_for_path(path, scope=scope, allow_website=True)
+        report_id = _stats.report_id_for_path(path, scope=scope, adopted=adopted, allow_website=True)
         _stats.delete_stats(publish_url=publish_url, key=api_key, report_id=report_id)
     except _stats.STATS_ROUTE_ERRORS as e:
         raise _stats.stats_http_exception(e, desktop=True) from e

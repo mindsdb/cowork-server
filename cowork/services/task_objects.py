@@ -45,6 +45,7 @@ from cowork.turnqueue.models import TurnCompleted
 
 if TYPE_CHECKING:
     from cowork.schemas.artifact_card import ArtifactCard
+    from cowork.services.artifact_roots import ProjectRow
     from cowork.services.revision_summaries import TurnRevisionSummaries
 
 logger = logging.getLogger(__name__)
@@ -920,6 +921,7 @@ def turn_artifact_changes(
     schedule_id: str | None = None,
     scope: TenantScope | None = None,
     summaries: "TurnRevisionSummaries | None" = None,
+    adopted: "tuple[ProjectRow, ...] | None" = (),
 ) -> ArtifactChanges:
     """What the turn created and touched, from the directory as it stands now
     against ``before``, with an agent revision captured for every touched
@@ -984,7 +986,8 @@ def turn_artifact_changes(
     tracked sets it checks every folder it listed.
 
     `schedule_id` marks a turn the scheduler started, so its edits refresh
-    the schedule's previous revision (capture_agent_revision).
+    the schedule's previous revision (capture_agent_revision). `adopted` is
+    that turn's projects in a folder the user chose, None if unreadable.
 
     `summaries` labels each touched artifact's revision with what changed
     (revision_summaries: the editor's summary, the reply, the request).
@@ -1068,6 +1071,7 @@ def turn_artifact_changes(
         captured = capture_agent_revision(
             base / slug, conversation_id=conversation_key, schedule_id=schedule_id, scope=scope,
             summary=summaries.summary_for(slug) if summaries is not None else None,
+            adopted=adopted,
         )
         if captured and captured.get("id"):
             revisions[slug] = captured["id"]

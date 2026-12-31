@@ -12607,10 +12607,10 @@ async def test_the_artifact_routes_resolve_a_path_off_the_event_loop(monkeypatch
     monkeypatch.setattr(artifacts_ep, "resolve_artifact_path", resolve)
     body = artifacts_ep._PathBody(path="report/index.html")
     calls = {
-        "preview": lambda: artifacts_ep.preview_artifact(scope=LOCAL_SCOPE, path=body.path),
+        "preview": lambda: artifacts_ep.preview_artifact(scope=LOCAL_SCOPE, adopted=(), path=body.path),
         "preview-mount": lambda: artifacts_ep.preview_mount_endpoint(body, request=None, scope=LOCAL_SCOPE),
-        "open": lambda: artifacts_ep.open_artifact(body, scope=LOCAL_SCOPE),
-        "reveal": lambda: artifacts_ep.reveal_artifact(body, session=SimpleNamespace(scope=LOCAL_SCOPE)),
+        "open": lambda: artifacts_ep.open_artifact(body, scope=LOCAL_SCOPE, adopted=()),
+        "reveal": lambda: artifacts_ep.reveal_artifact(body, session=SimpleNamespace(scope=LOCAL_SCOPE), adopted=()),
     }
 
     with pytest.raises(HTTPException) as refused:
