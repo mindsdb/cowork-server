@@ -5,6 +5,7 @@ This is not necessarily final state — it was migrated to eliminate
 compat stubs and may be refactored later.
 """
 
+import asyncio
 import errno
 import io
 import logging
@@ -27,7 +28,7 @@ from typing import Annotated, Any, BinaryIO, NamedTuple
 from uuid import UUID
 
 from anton.core.artifacts import staging_contract as sc
-from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -61,6 +62,7 @@ from cowork.common.paths import (
     read_bounded,
     safe_join,
     validated_child_name,
+    write_all,
 )
 from cowork.common.private_project import (
     PrivateFolderRefused,
@@ -77,7 +79,7 @@ from cowork.db.scoped import (
     TenantScope,
     get_tenant_scope,
 )
-from cowork.db.units import run_efs, run_efs_unit
+from cowork.db.units import FilesystemBusy, run_efs, run_efs_cleanup, run_efs_unit
 from cowork.models.project import Project
 from cowork.models.shared_resource import SharedResourceAttribution
 from cowork.principal import Principal, get_principal
@@ -107,6 +109,8 @@ from cowork.services.artifact_permissions import _OWNER_UNKNOWN, require_artifac
 from cowork.services.artifact_roots import (
     _ARTIFACTS_SUBPATH,
     CONVERSATIONS_DIRNAME,
+    PROJECT_FILES_DIRNAME,
+    REMOVED_DIRNAME,
     SERVER_PROJECT_FOLDERS,
     ArtifactLocation,
     ProjectRow,
@@ -124,7 +128,16 @@ from cowork.services.connectors.sharepoint import (
     SharePointError,
     SharePointErrorKind,
 )
-from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES
+from cowork.services.files import UPLOAD_COPY_CHUNK_BYTES, _open_workspace_folder
+from cowork.services.project_file_copy import (
+    CopyComparison,
+    CopyLockBusy,
+    copy_matches_current_file,
+    copy_record_lock,
+    copy_record_path,
+    open_copy_workspace,
+)
+from cowork.services.project_file_view import ABSENT_ERRNOS, NOT_A_PROJECT_FILE_NAME, ordinary_path
 from cowork.services.upload_types import UnsupportedFileType, check_text, checked_upload
 from cowork.services.projects import ProjectService
 from cowork.services.product_permissions import require_product_permission
@@ -749,6 +762,9 @@ def _safe_relpath(rel: str | _ValidatedProjectPath, base: Path) -> Path:
     return candidate
 
 
+_COPY_DIRNAMES = frozenset({PROJECT_FILES_DIRNAME, REMOVED_DIRNAME})
+
+
 def _in_conversation_workspace(rel_posix: str) -> bool:
     """Whether a project path sits in a `conversations/<id>/` workspace: a
     conversation's uploads, its scratch output and the staged folders it kept.
@@ -810,8 +826,23 @@ def _require_workspace_access(target: Path, base: Path, scoped: ScopedSession) -
         rel = target.relative_to(base.resolve()).as_posix()
     except (ValueError, OSError):
         raise HTTPException(status_code=404, detail="File not found")
-    if not _conversation_workspace_ok(rel, scoped):
+    if _is_project_files_copy(rel, scoped.scope) or not _conversation_workspace_ok(rel, scoped):
         raise HTTPException(status_code=404, detail="File not found")
+
+
+def _is_project_files_copy(rel_posix: str, scope: TenantScope) -> bool:
+    """Whether a path below the project is in a conversation's copy of the
+    project's files, or in what that copy removed
+    (`conversations/<id>/project-files/…`,
+    `conversations/<id>/.project-files-removed/…`, stage_project_files), in
+    org mode, where cloud turns make them. The listing skips both folders
+    during traversal, and the user routes answer 404 for them as for a
+    missing file: they are the pod's, the user has the project file itself,
+    and a copy a delete has not reached yet is never served. Compared
+    case-folded, as a case-insensitive file system would open them."""
+    if not scope.org_mode:
+        return False
+    return _in_conversation_workspace(rel_posix) and rel_posix.split("/", 3)[2].casefold() in _COPY_DIRNAMES
 
 
 def _require_artifact_not_hidden_for_mutation(
@@ -1034,7 +1065,7 @@ def _require_workspace_path(path: _ValidatedProjectPath, scoped: ScopedSession) 
     Mutation helpers refuse symlinks in every component, so the lexical
     conversation id is the only workspace the operation can reach.
     """
-    if not _conversation_workspace_ok(path.value, scoped):
+    if _is_project_files_copy(path.value, scoped.scope) or not _conversation_workspace_ok(path.value, scoped):
         raise HTTPException(status_code=404, detail="File not found")
 
 
@@ -1335,16 +1366,6 @@ def _create_project_temp(parent: PinnedDir, prefix: str, mode: int) -> tuple[str
     return temporary, fd
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    """Write every byte of ``data`` to ``fd``; a write that makes no progress is an error."""
-    remaining = memoryview(data)
-    while remaining:
-        written = os.write(fd, remaining)
-        if written == 0:
-            raise OSError("project file write made no progress")
-        remaining = remaining[written:]
-
-
 def _keep_the_replaced_files_mode(fd: int, mode: int, *, folder: Path, relative: str) -> None:
     """Give the new file ``fd`` the mode of the file it replaces, ``relative`` in the project, outside .anton.
 
@@ -1414,7 +1435,7 @@ def _write_bytes_at_project_root(
                     else:
                         _keep_the_replaced_files_mode(fd, mode, folder=parent.path, relative="/".join(path.parts))
                 while chunk := source.read(UPLOAD_COPY_CHUNK_BYTES):
-                    _write_all(fd, chunk)
+                    write_all(fd, chunk)
                 result = os.fstat(fd)
             finally:
                 os.close(fd)
@@ -1607,7 +1628,7 @@ class _ProjectImport:
                 try:
                     if target.old_mode is not None and hasattr(os, "fchmod"):
                         os.fchmod(fd, mode)
-                    feed(lambda chunk: _write_all(fd, chunk))
+                    feed(lambda chunk: write_all(fd, chunk))
                 finally:
                     os.close(fd)
         except (OSError, ValueError) as exc:
@@ -1788,10 +1809,47 @@ def _write_project_bytes(
         return _write_bytes_at_project_root(root=directory, path=path, source=io.BytesIO(data))
 
 
+# The request and each background batch get a bounded slice of the same scan.
+COPY_PURGE_SECONDS = 2.0
+_COPY_PURGE_ENTRIES = 256
+_COPY_PURGE_ATTEMPTS = 3
+
+
+@dataclass
+class _CopyPurge:
+    """One deletion's cursor. The project handle is a duplicate of the one
+    used for the unlink. A rename cannot divert later batches to another
+    project. No database session, copy lock or file-store slot spans batches."""
+
+    held: ExitStack = field(default_factory=ExitStack)
+    project: PinnedDir | None = None
+    conversations: PinnedDir | None = None
+    entries: Iterator[os.DirEntry[str]] | None = None
+    pending: str | None = None
+    comparison: CopyComparison = field(default_factory=CopyComparison)
+    attempts: int = 0
+    scan_failures: int = 0
+
+    def pin(self, directory: PinnedDir) -> None:
+        self.project = _detached_root(directory)
+        self.held.callback(self.project.close)
+
+    def next_name(self) -> str | None:
+        if self.entries is None:
+            assert self.project is not None
+            self.conversations = open_pinned_child(self.project, CONVERSATIONS_DIRNAME)
+            self.held.callback(self.conversations.close)
+            self.entries = self.held.enter_context(dir_scandir(self.conversations))
+        entry = next(self.entries, None)
+        return None if entry is None else entry.name
+
+
 def _delete_project_entry(
     project_name: str,
     path: _ValidatedProjectPath,
     scoped: ScopedSession,
+    *,
+    purge: _CopyPurge | None = None,
 ) -> None:
     with _opened_selected_project_directory(project_name, scoped) as directory:
         with _opened_existing_project_entry(directory, path.parts) as (
@@ -1803,7 +1861,114 @@ def _delete_project_entry(
                 raise HTTPException(status_code=404, detail="File not found")
             if stat.S_ISDIR(target_stat.st_mode):
                 raise HTTPException(status_code=400, detail="Path is a directory")
+            if purge is not None:
+                purge.pin(directory)
             dir_unlink(parent, disk_name)
+
+
+def _remove_one_copy(
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope, deadline: float,
+) -> bool:
+    """True when this workspace is done. A long comparison may need another batch."""
+    assert purge.project is not None and purge.conversations is not None and purge.pending is not None
+    record = copy_record_path(scope, purge.pending)
+    with ExitStack() as opened:
+        opened.enter_context(copy_record_lock(record, deadline=deadline))
+        conversation = open_copy_workspace(record, purge.project, purge.conversations, purge.pending)
+        if conversation is None:
+            return True
+        opened.callback(conversation.close)
+        # Open only the path's own components. The pod can fill these folders
+        # or take away their owner's access between turns.
+        parent = conversation
+        for part in (PROJECT_FILES_DIRNAME, *path.parts[:-1]):
+            parent = _open_workspace_folder(parent, part)
+            opened.callback(parent.close)
+        name = os.path.basename(path.parts[-1])
+        current = copy_matches_current_file(
+            record, path.parts, project=purge.project, target=parent,
+            comparison=purge.comparison, deadline=deadline,
+        )
+        if current is None:
+            return False
+        if not current and not stat.S_ISDIR(dir_lstat(parent, name).st_mode):
+            dir_unlink(parent, name)
+    return True
+
+
+def _remove_project_file_copies(
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope,
+) -> bool:
+    """Return True for more work. Advance at least one entry per batch, even
+    if a slow listing spends the budget. Retain a busy or interrupted entry
+    for the next batch. Persistent errors are logged once, then skipped."""
+    deadline = time.monotonic() + COPY_PURGE_SECONDS
+    for reached in range(_COPY_PURGE_ENTRIES):
+        if reached and time.monotonic() >= deadline:
+            return True
+        if purge.pending is None:
+            try:
+                name = purge.next_name()
+            except OSError as error:
+                if error.errno in ABSENT_ERRNOS:
+                    return False
+                purge.scan_failures += 1
+                if purge.scan_failures < _COPY_PURGE_ATTEMPTS:
+                    # An interrupted directory stream may already be closed.
+                    # Start again from the same pinned project.
+                    purge.entries = None
+                    return True
+                logger.warning("Could not list conversations to remove a deleted file's copies", exc_info=True)
+                return False
+            if name is None:
+                return False
+            try:
+                if name != str(UUID(name)):
+                    continue
+            except ValueError:
+                continue
+            purge.pending = name
+            purge.comparison = CopyComparison()
+            purge.attempts = 0
+        try:
+            if not _remove_one_copy(purge, path, scope=scope, deadline=deadline):
+                return True
+        except CopyLockBusy:
+            return True
+        except (OSError, ValueError) as error:
+            if not isinstance(error, OSError) or error.errno not in ABSENT_ERRNOS:
+                purge.attempts += 1
+                if purge.attempts < _COPY_PURGE_ATTEMPTS:
+                    return True
+                logger.warning(
+                    "Could not remove a deleted project file's copy from a conversation",
+                    exc_info=True,
+                    extra={
+                        "event": "project_file_copy_not_removed",
+                        **log_context(conversation_id=purge.pending),
+                    },
+                )
+        purge.pending = None
+        purge.attempts = 0
+    return True
+
+
+async def _finish_removing_project_file_copies(
+    purge: _CopyPurge, path: _ValidatedProjectPath, *, scope: TenantScope,
+) -> None:
+    """Finish the same cursor after the response, releasing its slot between batches."""
+    try:
+        while True:
+            if purge.attempts or (purge.scan_failures and purge.entries is None):
+                await asyncio.sleep(0.05)
+            if not await run_efs(
+                partial(_remove_project_file_copies, purge, path, scope=scope), scope=scope, deadline=False,
+            ):
+                return
+    except Exception:
+        logger.exception("could not finish removing a deleted project file's copies")
+    finally:
+        await run_efs_cleanup(purge.held.close, scope=scope)
 
 
 def _read_project_bytes(
@@ -2676,6 +2841,11 @@ def _write_uploads(scoped: ScopedSession, *, project_name: str, uploads: list[Up
             if not safe_name or safe_name.startswith("."):
                 results.append(ProjectUploadResult(name=upload.filename, ok=False, error="invalid filename"))
                 continue
+            # A cloud turn's agent reads ordinary files only, so a file it
+            # would never get is refused rather than left for no turn to read.
+            if scoped.scope.org_mode and not ordinary_path((safe_name,)):
+                results.append(ProjectUploadResult(name=safe_name, ok=False, error=NOT_A_PROJECT_FILE_NAME))
+                continue
             try:
                 written = _write_bytes_at_project_root(
                     root=directory,
@@ -2901,11 +3071,32 @@ async def delete_project_file(
     project_name: str,
     path: ProjectMutationPathDep,
     scope: ScopeDep,
+    background_tasks: BackgroundTasks,
     principal: Principal | None = Depends(get_principal),
 ):
-    return await _run_sharing_unit(
-        partial(_delete_project_file, project_name=project_name, path=path, principal=principal), scope=scope
-    )
+    """Delete a project file. In org mode, once the delete is committed, its
+    copies leave every conversation's project-files folder: within
+    COPY_PURGE_SECONDS on the request, with no database session held, and
+    the conversations that call did not reach after the response."""
+    purge = _CopyPurge() if scope.org_mode and ordinary_path(path.parts) else None
+    try:
+        deleted = await _run_sharing_unit(
+            partial(_delete_project_file, project_name=project_name, path=path, principal=principal, purge=purge),
+            scope=scope,
+        )
+        response = ProjectFileDeleteResponse.model_validate(deleted)
+        if purge is not None:
+            try:
+                pending = await run_efs(partial(_remove_project_file_copies, purge, path, scope=scope), scope=scope)
+            except FilesystemBusy:
+                pending = True
+            if pending:
+                background_tasks.add_task(_finish_removing_project_file_copies, purge, path, scope=scope)
+                purge = None  # The background task owns the handles now.
+        return response
+    finally:
+        if purge is not None and purge.project is not None:
+            await run_efs_cleanup(purge.held.close, scope=scope)
 
 
 def _delete_project_file(
@@ -2914,6 +3105,7 @@ def _delete_project_file(
     project_name: str,
     path: ProjectMutationPathDep,
     principal: Principal | None,
+    purge: _CopyPurge | None = None,
 ):
     _require_project_editor(project_name, scoped)
     _require_workspace_path(path, scoped)
@@ -2980,7 +3172,7 @@ def _delete_project_file(
             coordination_context=coordination_context,
         )
     try:
-        _delete_project_entry(project_name, path, scoped)
+        _delete_project_entry(project_name, path, scoped, purge=purge)
     except HTTPException:
         if instructions_context is not None:
             _close_instruction_context(instructions_context)
@@ -3190,6 +3382,16 @@ def _preview_asset(
     # member's workspace hangs off it and the containment check above passes for
     # all of them. Same 404 as an unknown token: which it was is information.
     if not mount.serves(target):
+        raise HTTPException(status_code=404, detail="Asset not found")
+    # Nor is a mount on a file in a conversation's folder a way into that
+    # conversation's copy of the project's files.
+    try:
+        rel = target.relative_to(mount.project_base).as_posix()
+    except ValueError:
+        # Inside the mounted directory, which is inside the project, so not
+        # reached; serves() above answers for a path outside the project.
+        rel = ""
+    if _is_project_files_copy(rel, scope):
         raise HTTPException(status_code=404, detail="Asset not found")
     if only_file and target != (parent / only_file).resolve():
         raise HTTPException(status_code=404, detail="Asset not found")
