@@ -134,6 +134,7 @@ def auth(monkeypatch):
 async def _run(state, **kwargs):
     """Run one turn; return its job params, or None and the yields when nothing was queued."""
     call = {"conversation_id": "conv-1", "org_id": ORG, "user_id": USER, "input_text": "hi", "model": "m"}
+    call["memory_writable"] = True
     call.update(kwargs)
     items = await _drain(prod.stream_remote_replies(**call))
     if not state["redis"].added:

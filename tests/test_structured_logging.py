@@ -375,3 +375,19 @@ def test_http_correlation_preserves_the_turn_protocol_id():
         assert record.request_id == "server-generated-turn-id"
     finally:
         reset_contextvars(**token)
+
+
+@pytest.mark.parametrize("action,tier", [("removed", "project"), ("requested", "global")])
+def test_memory_forget_log_keeps_only_audit_fields(action, tier):
+    from cowork.common.structured_logging import make_formatter
+
+    record = logging.makeLogRecord({
+        "name": "anton.core.tools.tool_handlers", "levelno": logging.INFO,
+        "msg": "memory forget %s: %s %s (%d)", "args": (action, tier, "rules", 2),
+        "event": "memory_forget", "action": action, "tier": tier, "slot": "rules",
+        "count": 2, "text": "private saved preference",
+    })
+    line = make_formatter().format(record)
+    event = json.loads(line)
+    assert (event["action"], event["tier"], event["slot"], event["count"]) == (action, tier, "rules", 2)
+    assert "private saved preference" not in line

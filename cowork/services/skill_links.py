@@ -33,7 +33,7 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
-from cowork.common.paths import dir_rmdir, dir_unlink, pinned_dir, safe_join_lexical
+from cowork.common.paths import cowork_home, dir_rmdir, dir_unlink, pinned_dir, safe_join_lexical
 from cowork.common.settings import get_app_settings
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import TenantScope, tenant_scope_required
@@ -84,6 +84,13 @@ def links_apply_to(scope: TenantScope | None) -> bool:
         scope.partitioned_for(PersonalResource.SKILLS)
         or scope.partitioned_for(PersonalResource.PROJECTS)
     )
+
+
+def checks_project_skills(base: Path) -> bool:
+    """Whether the desktop snapshots skills from this project outside its private home for each turn."""
+    if not get_app_settings().protect_desktop_project_dirs:
+        return False
+    return not Path(os.path.realpath(base)).is_relative_to(os.path.realpath(cowork_home()))
 
 
 def _canon_root() -> Path:

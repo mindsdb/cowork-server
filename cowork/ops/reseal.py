@@ -70,7 +70,7 @@ from sqlmodel import Session, select
 from cowork.common.encryption import KeyFileError, key_file_path, read_key_file
 from cowork.common.paths import PinnedDir, dir_lstat, dir_scandir, open_pinned_child, pinned_dir
 from cowork.common.record_files import MAX_RECORD_BYTES, read_record_bytes
-from cowork.common.settings.app_settings import get_app_settings
+from cowork.common.settings.app_settings import get_app_settings, settings_env_files
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.db.session import get_engine
 from cowork.managed import managed_folder
@@ -381,9 +381,11 @@ def _fernet(*, material: bytes, source: str) -> Fernet:
 
 def _legacy_key_left(*, key_file: Path) -> list[str]:
     """Where the legacy key a run read from COWORK_MASTER_KEY is still kept, for the operator to
-    remove: the variable, and a key file at MASTER_KEY_PATH that isn't the key file itself."""
+    remove: the variable, and a key file at MASTER_KEY_PATH that isn't the key file itself. The
+    .env files are every one the settings read (settings_env_files), those a desktop server reads
+    checked included."""
     settings = get_app_settings()
-    env_files = [str(Path(name).absolute()) for name in type(settings).model_config.get("env_file") or () if Path(name).is_file()]
+    env_files = [str(Path(name).absolute()) for name in settings_env_files(type(settings)) if Path(name).is_file()]
     if os.environ.get("COWORK_MASTER_KEY"):
         where = "the environment that starts Cowork"
     elif env_files:

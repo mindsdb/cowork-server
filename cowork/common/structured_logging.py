@@ -77,6 +77,33 @@ EVENT_FIELDS = frozenset(
         # (cowork.turnqueue.producer._fit_request).
         "request_bytes",
         "cap_bytes",
+        # A cloud turn's copy of its project's files: the files and bytes it
+        # holds, how many it wrote this turn and how many it left out
+        # (cowork.handlers.responses.stage_remote_workspace).
+        "files",
+        "bytes",
+        "copied",
+        "copied_bytes",
+        "not_copied",
+        # Why that copy was refused (cowork.services.project_file_copy
+        # .ProjectFilesRefusal), on its project_files_staged line and the
+        # refused turn's line.
+        "refusal",
+        # Why a direct answer handed its turn to the agent
+        # (cowork.handlers.direct_answer.Delegated.why).
+        "why",
+        # Jev's probability of a direct answer, 0 to 1, on the
+        # router_gate_decided line (cowork.handlers.response_routing
+        # .RouteDecision.p_direct).
+        "p_direct",
+        # A direct answer's first-event budget and whether Jev expected a web
+        # search, on its direct_answer_timeout line
+        # (cowork.handlers.direct_answer.start_answer).
+        "timeout_seconds",
+        "needs_search",
+        # A first take's time to its first word, on its first_take_finished
+        # line (cowork.handlers.first_take.FirstTake._write_safely).
+        "first_word_ms",
         # A remote turn reply's number and the last one the relay applied
         # (cowork.turnqueue.producer.stream_remote_replies).
         "reply_n",
@@ -98,8 +125,7 @@ EVENT_FIELDS = frozenset(
         "in_flight",
         "limiter",
         # The key of the file store share a refused request waited for
-        # (cowork.db.units._efs_share_key): a user id, org:<org id>, or a name
-        # work for several people goes by, such as doc:<slug>.
+        # A user, an organization, its copy share or a shared resource such as doc:<slug>.
         "share",
         "step",
         "steps",
@@ -250,6 +276,15 @@ def _event_schema(logger, method_name, event_dict):
         "log_level": record.levelname,
         "message": event_dict["message"],
     }
+    if event_dict.get("event") == "memory_forget":
+        for key, allowed in (("action", ("removed", "requested")), ("tier", ("global", "project"))):
+            value = getattr(record, key, None)
+            if isinstance(value, str) and value in allowed:
+                payload[key] = value
+    if event_dict.get("event") == "direct_answer_timeout":
+        phase = getattr(record, "phase", None)
+        if phase in ("first_event", "idle", "total", "close"):
+            payload["phase"] = phase
     for field in EVENT_FIELDS:
         value = event_dict.get(field)
         if (

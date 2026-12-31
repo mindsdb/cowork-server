@@ -103,6 +103,7 @@ async def _route(handler, prompt):
     ("Schedule a meeting for tomorrow", "write_or_approval_request"),
     ("yes", "write_or_approval_request"),
     ("Summarize sales.csv", "explicit_file_context"),
+    ("Remember my preferred chart color is teal.", "memory_request"),
     # A prompt that looks like the server's own note is still the user's request.
     (f"<{RUN_CLOCK_TAG}>UTC</{RUN_CLOCK_TAG}> Send the report", "write_or_approval_request"),
 ])
@@ -159,8 +160,23 @@ async def test_a_scheduled_run_on_the_llm_gate_is_treated_as_unattended(monkeypa
 ])
 async def test_an_unattended_answer_is_delegated_unless_marked_complete_and_asking_nothing(chunks):
     history = [{"role": "user", "content": "What is the capital?"}]
-    assert await direct_answer.complete_answer(_binding(*chunks), history=history, unattended=True) is None
-    assert await direct_answer.complete_answer(_binding(*chunks), history=history) is not None
+    scheduled = await direct_answer.complete_answer(_binding(*chunks), history=history, unattended=True)
+    assert scheduled == direct_answer.Delegated("left_task_open")
+    interactive = await direct_answer.complete_answer(_binding(*chunks), history=history)
+    assert isinstance(interactive, direct_answer.CompletedAnswer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "reason"), [
+    ("I'm not sure who the porter is.", "files_present"),
+    ("I'll remember that for next time.", "router_answer_promised_memory"),
+])
+async def test_a_completion_mark_does_not_bypass_file_or_memory_checks(text, reason):
+    history = [{"role": "user", "content": "What is the porter's name?"}]
+    answer = await direct_answer.complete_answer(
+        _binding(text, _DONE), history=history, has_files=True, unattended=True,
+    )
+    assert answer == direct_answer.Delegated(reason)
 
 
 @pytest.mark.parametrize("mark", ["<task-complete>", "<task-complete/>", "`<task-complete>`", "**<Task-Complete>**\n"])
@@ -187,7 +203,8 @@ def test_a_leftover_mark_never_reaches_the_user(text):
 @pytest.mark.parametrize("chunks", [("Here is the first half of",), (_LONG, "and then")])
 async def test_a_reply_the_provider_cut_off_is_not_an_answer(stop_reason, chunks):
     history = [{"role": "user", "content": "What is the capital of France?"}]
-    assert await direct_answer.complete_answer(_binding(*chunks, stop_reason=stop_reason), history=history) is None
+    answer = await direct_answer.complete_answer(_binding(*chunks, stop_reason=stop_reason), history=history)
+    assert answer == direct_answer.Delegated("cut_off")
     decision = await decide_route(
         history=history, has_non_text_input=False, has_attachments=False, has_disabled_connections=False,
         binding=_binding(*chunks, stop_reason=stop_reason),
