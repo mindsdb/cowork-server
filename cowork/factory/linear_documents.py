@@ -28,7 +28,7 @@ class DocumentBody(BaseModel):
 
 class DocumentProvider(LinearProvider):
     container_kind: Literal["issue", "project"] = "issue"
-    #: On the first sync after a ticket approval, the team's key might now belong to a different team.
+    #: Check the approved team on every publication, since Linear may reassign its key.
     approved_team_id: str | None = None
 
     @cached_property

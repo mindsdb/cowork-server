@@ -55,6 +55,9 @@ from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
 
+#: Server-only metadata on a Properties grant. Existing grants and the window's SyncTarget omit it.
+_APPROVED_TEAM_ID = "_approved_team_id"
+
 
 class SyncTarget(DocumentIdentity):
     owner_user_id: str
@@ -123,6 +126,11 @@ def _destination(db_uri: str, owner: str, item_id: str, *,
         source = scope.source
         page_id, project_id = scope.page.page_id, scope.page.project_id
         project, name, team = _provider_config(db, scope)
+        if approved_team_id is None:
+            # A stopped or interrupted grant still belongs to the team that received the ticket.
+            ticket = Ticket(project_id=project_id, url=source.url)
+            approved_team_id = next((row.destination[_APPROVED_TEAM_ID] for row in page_rows(db, page_id)
+                                     if _APPROVED_TEAM_ID in row.destination and ticket.is_destination_of(row)), None)
     with DocumentProvider(project=project, connection=name, team=team, sources=[source]) as provider:
         provider.approved_team_id = approved_team_id
         identity = provider.identify(source.ref)
@@ -176,7 +184,9 @@ def is_approved(row: FindingsSyncRow, target: Target) -> bool:
     """Whether the row's approval names this destination."""
     if isinstance(target, PageSyncTarget):
         return "kind" in row.destination and PageSyncTarget.model_validate(row.destination).is_same_place(target)
-    return row.destination == target.model_dump()
+    shown = row.destination.copy()
+    shown.pop(_APPROVED_TEAM_ID, None)
+    return shown == target.model_dump()
 
 
 def check_target(db: Session, target: Target) -> Scope:
@@ -279,7 +289,7 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                 scope = _scope(db, owner_user_id, work_item_id)
                 row = enabled_row(db, scope.page.page_id)
                 if row is not None:
-                    if shown and shown.model_dump() != row.destination:
+                    if shown and not is_approved(row, shown):
                         raise LinearRefusal("destination_changed")
                     row.enabled = False
                     row.last_error = None
@@ -299,11 +309,14 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                 if previous is not None:
                     previous.enabled = False
                     db.add(previous)
+                destination = target.model_dump()
+                if provider.approved_team_id is not None:
+                    destination[_APPROVED_TEAM_ID] = provider.approved_team_id
                 row = db.get(FindingsSyncRow, (target.page_id, target.issue_id))
                 if row is None:
                     row = FindingsSyncRow(page_id=target.page_id, issue_id=target.issue_id,
-                                          document_id=_findings_document_id(target), destination=target.model_dump())
-                row.destination = target.model_dump()
+                                          document_id=_findings_document_id(target), destination=destination)
+                row.destination = destination
                 row.enabled = enabled
                 row.last_error = None
                 db.add(row)

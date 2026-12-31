@@ -241,7 +241,8 @@ async def test_lost_issue_response_reuses_the_reserved_issue(later, change):
     assert not later.read().sources and not later.service.documents
     if change == "workspace":
         later.service.workspace = "another"
-        refused(await later.approve(await later.edits()), "linear_changed")
+        refused(await later.web.get(later.path, headers=START), "linear_changed")
+        refused(await later.approve(body), "linear_changed")
         assert not later.read().sources and not later.service.documents
         later.service.workspace = "workspace"
     if change == "team":
@@ -255,22 +256,68 @@ async def test_lost_issue_response_reuses_the_reserved_issue(later, change):
     assert len(later.service.posts) == 1 and later.service.creates == 1
 
 
+@pytest.mark.parametrize("field", ["title", "description", "priority"])
+async def test_recovery_never_overwrites_an_unseen_linear_edit(later, field):
+    later.service.lose_issue_reply = True
+    body = await later.edits()
+    refused(await later.approve(body), "linear_failed")
+    issue = later.service.issues[later.service.posts[0][1]["input"]["id"]]
+    value = (issue["priority"] + 1) % 5 if field == "priority" else "A teammate's change"
+    issue[field] = value
+    refused(await later.approve(body), "linear_changed")
+    assert issue[field] == value and len(later.service.posts) == 1
+    assert not later.read().sources and not later.service.documents
+
+    preview = await later.preview()
+    card = preview["card"]
+    assert card[field] == value
+    reviewed = {"revision": preview["revision"], "sync_findings": True,
+                "title": card["title"], "description": card["description"]}
+    issue["description"] = "Another change after review"
+    refused(await later.approve(reviewed), "linear_changed")
+    assert len(later.service.posts) == 1 and not later.service.documents
+    issue["description"] = card["description"]
+    assert (await later.approve(reviewed)).status_code == 200
+    assert len(later.service.posts) == 1 and later.service.creates == 1
+
+
+async def test_recheck_the_recovered_issue_before_applying_edits(later, monkeypatch):
+    later.service.lose_issue_reply = True
+    refused(await later.approve(await later.edits()), "linear_failed")
+    body = {**await later.edits(), "title": "My new edit"}
+    issue = later.service.issues[later.service.posts[0][1]["input"]["id"]]
+    respond = later.service.respond
+
+    def change_after_lookup(request):
+        response = respond(request)
+        if b"FactoryLinearIssues" in request.content:
+            issue["title"] = "A teammate edited this during confirmation"
+        return response
+
+    monkeypatch.setattr(later.service, "respond", change_after_lookup)
+    refused(await later.approve(body), "linear_changed")
+    assert issue["title"] == "A teammate edited this during confirmation"
+    assert len(later.service.posts) == 1 and not later.service.documents and not later.read().sources
+
+
 @pytest.mark.parametrize("later", ["lost_plan"], indirect=True)
 async def test_lost_plan_create_can_be_recovered_only_at_the_reserved_issue(later):
     (operation, args), = later.service.posts
     assert operation == "FactoryLinearCreate"
     reserved = args["input"]["id"]
+    earlier = await later.edits()
     assert not later.read().sources and not later.service.documents
     project_id = UUID(later.read().project_id)
     with write_transaction(db_uri=later.target["db_uri"]) as db:
         db.get(Project, project_id).code_connections = [{"provider": "linear", "name": "other"}]
         db.get(FactoryProjectLinearTeam, project_id).connection_name = "other"
     original = later.service.issues.pop(reserved)
-    body = await later.edits()
-    refused(await later.approve(body), "linear_changed")
+    refused(await later.web.get(later.path, headers=START), "linear_changed")
+    refused(await later.approve(earlier), "linear_changed")
     assert len(later.service.posts) == 1 and not later.service.documents
     later.service.issues[reserved] = original
-    result = await later.approve(body)
+    assert (await later.preview())["card"]["title"] == original["title"]
+    result = await later.approve(await later.edits())
     assert result.status_code == 200 and result.json()["source"]["ref"] == original["identifier"]
     assert [op for op, _ in later.service.posts] == ["FactoryLinearCreate", "FactoryLinearUpdate"]
     assert later.service.posts[1][1]["id"] == reserved
@@ -312,3 +359,50 @@ async def test_lost_findings_response_keeps_the_ticket_and_resumes_the_same_docu
     later.findings.reconcile()
     assert findings_sync.status(**later.target).state == "synced"
     assert len(later.service.posts) == later.service.creates == 1
+
+
+async def test_persisted_team_blocks_a_first_findings_publish_on_retry(later, monkeypatch):
+    """A transient read failure preserves the pending grant. A reused team key cannot inherit it."""
+    respond = later.service.respond
+
+    def offline(request):
+        if b"FactoryFindingsDocument" in request.content:
+            return httpx.Response(502)
+        return respond(request)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(later.service, "respond", offline)
+        result = await later.approve(await later.edits())
+    assert result.status_code == 200 and not result.json()["findings_sync_started"]
+    state = findings_sync.status(**later.target)
+    assert state.state == "unavailable" and not later.service.documents
+    later.service.issues[state.destination.issue_id]["team"]["id"] = "replacement"
+    later.findings.reconcile()
+    assert not later.service.documents and not later.service.create_ids
+    assert findings_sync.status(**later.target).error == "destination_changed"
+
+
+async def test_persisted_team_blocks_conflict_publication_after_stop_and_resume(later):
+    later.findings.write("Shared text")
+    created = await later.approve(await later.edits())
+    assert created.json()["findings_sync_started"]
+    path = later.path.removesuffix("linear-ticket") + "findings-sync"
+    shown = (await later.web.get(path, headers=START)).json()["destination"]
+    assert set(shown) == {"issue_id", "viewer_id", "workspace_id", "owner_user_id", "project_id",
+                          "work_item_id", "page_id", "ticket", "ticket_url", "team", "connection"}
+    for enabled, expected in [(False, "stopped"), (True, "synced")]:
+        response = await later.web.put(path, headers=START, json={"enabled": enabled, "destination": shown})
+        assert response.status_code == 200 and response.json()["state"] == expected
+    document, = later.service.documents.values()
+    later.findings.write("Local edit")
+    document["content"] = "Remote edit"
+    later.findings.reconcile()
+    clash = findings_sync.status(**later.target)
+    assert clash.state == "conflict"
+    later.service.issues[shown["issue_id"]]["team"]["id"] = "replacement"
+    refused = await later.web.post(path + "/resolve", headers=START, json={
+        "action": "apply", "destination": shown,
+        "conflict_version": clash.conflict_version, "common_version": clash.common_version,
+    })
+    assert refused.status_code == 409 and refused.json()["detail"] == "destination_changed"
+    assert document["content"] == "Remote edit" and later.service.writes == 0

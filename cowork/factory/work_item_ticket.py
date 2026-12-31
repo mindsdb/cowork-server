@@ -132,29 +132,43 @@ def _destination(*, db_uri: str, owner: str, work_item_id: str) -> Iterator[_Des
         yield _Destination(provider, account, selected.id, selected.name)
 
 
+class _Recovery(NamedTuple):
+    fresh: bool = False
+    issue_id: str | None = None
+    card: LinearTicketCard | None = None
+
+
+def _review(shown: TicketPreview, recovery: _Recovery) -> TicketPreview:
+    """A lost reply may have left a real issue that someone has since edited."""
+    if recovery.card is None:
+        return shown
+    revision = linear_writes.write_fingerprint("recovery", [
+        shown.revision, recovery.issue_id, recovery.card.model_dump(exclude={"team_name"}),
+    ])
+    return TicketPreview(card=recovery.card, connection=shown.connection, revision=revision)
+
+
 @router.get("")
 def preview_ticket(*, owner: Owner, work_item_id: str, response: Response) -> TicketPreview:
     response.headers["Cache-Control"] = "no-store"
     db_uri = get_app_settings().database.uri
     with _errors(), _destination(db_uri=db_uri, owner=owner, work_item_id=work_item_id) as destination:
+        recovery = _recovery(db_uri=db_uri, owner=owner, work_item_id=work_item_id, destination=destination)
         with read_transaction(db_uri=db_uri) as db:
             item = _eligible(db=db, owner=owner, work_item_id=work_item_id)
-            return _preview(db=db, item=item, destination=destination)
+            return _review(_preview(db=db, item=item, destination=destination), recovery)
 
 
-def _replace_archived_issue(
-    *, db_uri: str, owner: str, work_item_id: str, destination: _Destination, revision: str,
-) -> bool:
+def _recovery(*, db_uri: str, owner: str, work_item_id: str, destination: _Destination) -> _Recovery:
     """An uncertain delivery keeps its id. Only an archived issue can give up its reservation."""
     with read_transaction(db_uri=db_uri) as db:
         receipt = db.get(LinearWriteReceipt, (work_item_id, "ticket"))
         if receipt is None:
-            return False
+            return _Recovery()
         linear_writes.refuse_a_second_issue(receipt)
         # Check the account before revealing a previous attempt's issue id, then check the draft again to reserve.
         item = _eligible(db=db, owner=owner, work_item_id=work_item_id)
-        if _preview(db=db, item=item, destination=destination).revision != revision:
-            raise LinearRefusal("linear_changed")
+        _preview(db=db, item=item, destination=destination)
         reserved = receipt.provider_id
         if receipt.ask_id.startswith("properties:"):
             if not receipt.ask_id.startswith(destination.reservation_prefix):
@@ -166,16 +180,25 @@ def _replace_archived_issue(
             ask = db.get(AskRow, receipt.ask_id)
             binding = LinearBinding.model_validate(ask.linear_binding) if ask is not None and ask.linear_binding else None
             same_connection = binding is not None and binding.connection == destination.provider.connection
-    earlier = destination.provider.reserved(reserved)
+    earlier = destination.provider.reserved_issue(reserved)
     if earlier is None:
         if not same_connection:
             raise LinearRefusal("linear_changed")
-        return False
+        return _Recovery()
     if earlier.archived:
-        return True
-    if earlier.team != destination.provider.team:
+        return _Recovery(fresh=True)
+    if (earlier.team.key != destination.provider.team or earlier.team.id != destination.team_id
+            or earlier.parent is not None):
         raise LinearRefusal("linear_changed")
-    return False
+    try:
+        draft = LinearDraft(title=earlier.title, description=earlier.description or "")
+        card = LinearTicketCard(team=earlier.team.key, team_name=destination.team_name,
+                                priority=earlier.priority, **draft.model_dump())
+    except ValidationError:
+        raise LinearRefusal("linear_text_refused") from None
+    if linear_writes.hidden_text(card) is not None:
+        raise LinearRefusal("linear_text_refused")
+    return _Recovery(issue_id=earlier.id, card=card)
 
 
 class _LinkedTicket(NamedTuple):
@@ -186,20 +209,23 @@ class _LinkedTicket(NamedTuple):
 
 def _create(*, db_uri: str, owner: str, work_item_id: str, body: CreateTicket) -> _LinkedTicket:
     with _destination(db_uri=db_uri, owner=owner, work_item_id=work_item_id) as destination:
-        fresh = _replace_archived_issue(db_uri=db_uri, owner=owner, work_item_id=work_item_id,
-                                        destination=destination, revision=body.revision)
+        recovery = _recovery(db_uri=db_uri, owner=owner, work_item_id=work_item_id, destination=destination)
         with work_item_lock(work_item_id), write_transaction(db_uri=db_uri) as db:
             item = _eligible(db=db, owner=owner, work_item_id=work_item_id)
             shown = _preview(db=db, item=item, destination=destination)
+            reviewed = None
             if shown.revision != body.revision:
-                raise LinearRefusal("linear_changed")
+                shown = _review(shown, recovery)
+                if shown.revision != body.revision:
+                    raise LinearRefusal("linear_changed")
+                reviewed = shown.card
             approval_id = destination.reservation_prefix + shown.revision
             issue_id = linear_writes.reserve_write_in_transaction(
-                db=db, work_item_id=item.id, key="ticket", ask_id=approval_id, fresh=fresh,
+                db=db, work_item_id=item.id, key="ticket", ask_id=approval_id, fresh=recovery.fresh,
             )
         source = destination.provider.create(
             id=issue_id, parent=None, title=body.title, description=body.description,
-            priority=shown.card.priority, approved_team_id=destination.team_id,
+            priority=shown.card.priority, approved_team_id=destination.team_id, reviewed=reviewed,
         )
     with work_item_lock(work_item_id), write_transaction(db_uri=db_uri) as db:
         receipt = db.get(LinearWriteReceipt, (work_item_id, "ticket"))
