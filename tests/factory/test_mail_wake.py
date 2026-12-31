@@ -19,6 +19,7 @@ from cowork.factory.mail_history import read_history
 from cowork.factory.mcp_bridge import MAIL_RECEIPT_HEADER
 from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactorySessionRow, MailMessage, MeasurementClock
 from cowork.factory.notifier import notifier_for
+from cowork.factory.work_item_contracts import SubSessionLink
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.test_claude_hook_run_boundaries import send as send_hook
 from tests.factory.test_factory_mcp import end, started_token
@@ -350,6 +351,58 @@ async def test_sender_start_permission_rechecks_a_waiting_recipient(mailroom):
     ))
     assert (await asyncio.wait_for(waiting, 5))["exit_code"] == 2
     assert mailroom.row(sent["id"]).announced_at is not None
+
+
+def _as_sub_session_of(*, agent, parent):
+    with write_transaction(db_uri=agent.scope.db_uri) as db:
+        row = db.get(FactorySessionRow, agent.session_id)
+        row.projection = {**row.projection, "flow_agent": "sub_session", "sub_session": SubSessionLink(
+            parent_session_id=parent.session_id, root_agent="build", numbers=(1,), may_write=True,
+        ).model_dump(mode="json")}
+
+
+def _press_report(*, agent):
+    append_event(db_uri=agent.scope.db_uri, event=events.SubSessionReportAsked(
+        **_envelope(agent), data=events.SubSessionReportAskedData(to="parent"),
+    ))
+
+
+async def test_a_pressed_report_wakes_a_bypass_parent_once_and_other_mail_stays_held(mailroom):
+    parent, child = mailroom.agents["start-13"], mailroom.agents["start-12"]
+    _tab(agent=parent, mode="bypassPermissions", available=True)
+    _tab(agent=child, mode="acceptEdits", available=False)
+    _as_sub_session_of(agent=child, parent=parent)
+    waiting = await _arm(room=mailroom, agent=parent)
+    await mailroom.send("start-12", "start-13", "before the press")
+    assert _row(agent=parent)["mail_badge"] == "permission_class" and not waiting.done()
+    _press_report(agent=child)
+    mailroom.clock.advance(1)
+    _, report = await mailroom.send("start-12", "start-13", "the report")
+    assert (await asyncio.wait_for(waiting, 5))["exit_code"] == 2
+    assert _row(agent=child)["sub_session_report"]["mail_id"] == report["id"]
+    assert mailroom.row(report["id"]).announced_at is not None
+    _finish(agent=parent, index=2)
+    again = await _arm(room=mailroom, agent=parent)
+    mailroom.clock.advance(1)
+    _, later = await mailroom.send("start-12", "start-13", "after the report")
+    assert _row(agent=parent)["mail_holds"][later["id"]] == "permission_class" and not again.done()
+    end(parent.scope, parent.session_id)
+    assert await asyncio.wait_for(again, 5) == QUIET
+
+
+async def test_a_pressed_report_opens_no_other_agents_mail_and_no_other_receiver(mailroom):
+    parent, child = mailroom.agents["start-13"], mailroom.agents["start-12"]
+    _tab(agent=parent, mode="bypassPermissions", available=True)
+    _tab(agent=child, mode="acceptEdits", available=False)
+    # The sub-session of another agent: its press is no word on this receiver.
+    _as_sub_session_of(agent=child, parent=mailroom.agents["start-15"])
+    waiting = await _arm(room=mailroom, agent=parent)
+    _press_report(agent=child)
+    await mailroom.send("start-12", "start-13", "not its parent")
+    assert _row(agent=parent)["mail_badge"] == "permission_class" and not waiting.done()
+    assert _row(agent=child)["sub_session_report"]["mail_id"] is None
+    end(parent.scope, parent.session_id)
+    assert await asyncio.wait_for(waiting, 5) == QUIET
 
 
 async def test_wake_sender_and_additional_sender_count_are_separate(mailroom):

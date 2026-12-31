@@ -9,9 +9,7 @@ import logging
 import os
 import stat
 import threading
-import time
-from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,11 +18,10 @@ from typing import Literal, NamedTuple
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from cowork.coding.git_transport import is_valid_branch_name
-from cowork.coding.project_models import MAX_PROJECT_RESOURCES
-from cowork.coding.workspace import GitRunner, WorkspaceError, git_timed_out, _sandbox_home
+from cowork.coding.workspace import GitRunner, WorkspaceError, _sandbox_home
 from cowork.common.paths import (
     O_NOFOLLOW, PinnedDir, dir_atomic_write, dir_exists, dir_lstat, dir_open, dir_rename_exclusively,
     dir_rmdir, dir_rmtree, dir_scandir, dir_unlink,
@@ -34,7 +31,9 @@ from cowork.common.record_files import read_record_bytes
 from cowork.factory import branch_worktrees, worktrees
 from cowork.factory.branch_names import is_factory_branch_key
 from cowork.factory.branch_ownership import branch_generation, record_lifetime
+from cowork.factory.checkout_threads import ask_remote, by_checkout
 from cowork.factory.contract import session_key
+from cowork.factory.deleted_projects import stored_projects
 from cowork.factory.git_worktree_list import checked_out_branches, worktree_folders
 from cowork.factory.lifecycle_contracts import CompareError
 from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryHostedTab, FactoryWorkItemRepositoryRow, FactoryWorktree
@@ -45,9 +44,6 @@ from cowork.factory.worktree_roots import WorktreeFolderError, legacy_root, mana
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
-
-#: How long the check waits before it asks a remote for its branches a second time, after the first ask failed.
-_LS_REMOTE_RETRY_PAUSE = 0.5
 
 
 class CleanupTarget(BaseModel):
@@ -73,6 +69,13 @@ class CleanupTarget(BaseModel):
     fingerprint: str = ""
     held_by: str | None = None
     problem: str | None = None
+    #: The project was deleted and no checkout is left to check (``_missing_checkout``). A confirmed cleanup then
+    #: retires the branch's records alone: it runs no Git, and leaves ``kept_folder`` on disk.
+    missing: bool = False
+    #: Where the missing checkout last was, or None when no worktree record of the work item names it.
+    checkout_path: str | None = None
+    #: The Factory worktree folder a missing checkout leaves on disk, or None when none is there.
+    kept_folder: str | None = None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -90,6 +93,11 @@ class CleanupInventory(BaseModel):
     def branches(self) -> list[dict[str, str | int | None]]:
         return [{"repo": t.repo, "branch": t.branch, "commits": t.commits, "compare_error": t.compare_error}
                 for t in self.targets if t.unpushed]
+
+    @property
+    def missing_checkouts(self) -> list[dict[str, str | None]]:
+        return [{"repo": t.repo, "branch": t.branch, "path": t.checkout_path, "folder": t.kept_folder}
+                for t in self.targets if t.missing]
 
     @property
     def unavailable(self) -> list[str]:
@@ -117,6 +125,8 @@ class _Location:
     retired: bool
     checkout_receipt: str | None
     generation: str | None
+    #: The work item's project was deleted, so ``source`` comes from a worktree record, or is None when none names it.
+    project_deleted: bool = False
 
     @property
     def key(self) -> tuple[str, str]:
@@ -146,16 +156,23 @@ def _locations(*, db_uri: str, owner: str, work_item_id: str) -> list[_Location]
         branches.update(folders)
         if not branches:
             return []
+        project_deleted = False
         try:
             resources = worktrees.project_repositories(session, project_id=item.project_id)
         except WorkItemNotFound:
             resources = {}
+            project_deleted = stored_projects(session=session).deleted(item.project_id)
+        recorded = _recorded_checkouts(session=session, owner=owner, work_item_id=item.id) if project_deleted else {}
         result = []
         for resource_id, branch in sorted(branches):
             repo = repos.get(resource_id)
             resource = resources.get(resource_id)
             row, holder = folders.get((resource_id, branch), (None, None))
-            valid = bool(repo and resource and resource.repository == repo.repo and resource.local_path)
+            if project_deleted:
+                valid, checkout = True, (row.source_path if row is not None else None) or recorded.get(resource_id)
+            else:
+                valid = bool(repo and resource and resource.repository == repo.repo and resource.local_path)
+                checkout = resource.local_path if resource else None
             if row is not None:
                 valid = valid and (row.kind == "worktree" and row.work_item_id == item.id
                                    and row.owner_user_id == owner and row.resource_id == resource_id
@@ -163,13 +180,24 @@ def _locations(*, db_uri: str, owner: str, work_item_id: str) -> list[_Location]
             receipt = receipts.get(resource_id)
             result.append(_Location(
                 repo or WorkItemRepository(resource_id=resource_id, repo=resource_id, base_branch=""),
-                branch, Path(resource.local_path).expanduser() if valid and resource and resource.local_path else None,
+                branch, Path(checkout).expanduser() if valid and checkout else None,
                 row, holder, valid, branch == item.branch, (resource_id, branch) in retired,
                 receipt.branch_checkout if receipt else None,
                 receipt.branch_generation if receipt and branch == item.branch else parts.get((resource_id, branch)),
+                project_deleted,
             ))
         session.expunge_all()
     return result
+
+
+def _recorded_checkouts(*, session: Session, owner: str, work_item_id: str) -> dict[str, str]:
+    """Where each repository's checkout was, by resource id, as the work item's newest worktree of it recorded. A
+    reader's worktree counts, so a branch that never had a folder of its own still finds its checkout. The path alone
+    proves nothing: ``_snapshot`` holds the Git store there to the branch's own ``checkout_receipt``."""
+    rows = session.exec(select(FactoryWorktree).where(
+        FactoryWorktree.owner_user_id == owner, FactoryWorktree.work_item_id == work_item_id,
+    ).order_by(col(FactoryWorktree.id))).all()
+    return {row.resource_id: row.source_path for row in rows if row.resource_id and row.source_path}
 
 
 def _digest(*parts: object) -> str:
@@ -304,17 +332,12 @@ def _unpublished(*, source: Path, branch: str, base: str, tip: str) -> _Publishe
 
 
 def _remote_heads(*, source: Path, remote: str) -> list[str] | None:
-    """The ``ls-remote --heads`` lines of ``remote``, or None when the remote doesn't list its branches. A failed ask is
-    asked once more after ``_LS_REMOTE_RETRY_PAUSE``, since a remote that many checks ask at once may refuse one of them
-    for a moment. An ask that ran past its timeout is not asked again, which would double the close's wait."""
-    for attempt in range(2):
-        try:
-            return _git(source, "ls-remote", "--heads", "--", remote).stdout.splitlines()
-        except WorkspaceError as error:
-            if attempt or git_timed_out(error=error):
-                return None
-        time.sleep(_LS_REMOTE_RETRY_PAUSE)
-    return None
+    """The ``ls-remote --heads`` lines of ``remote``, or None when the remote doesn't list its branches, asked once
+    more when it refused (``ask_remote``)."""
+    try:
+        return ask_remote(lambda: _git(source, "ls-remote", "--heads", "--", remote)).stdout.splitlines()
+    except WorkspaceError:
+        return None
 
 
 def _path_parts(path: str) -> tuple[str, ...]:
@@ -625,6 +648,31 @@ def _inspect_folder(row: FactoryWorktree, *, source: Path, common: Path, branch:
         return _changes(pinned)
 
 
+def _present(path: Path) -> bool:
+    """Whether anything is at ``path``. A path that can't be read raises, so it never reads as gone."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _missing_checkout(location: _Location) -> bool:
+    """Whether a deleted project's branch has no checkout left to check: no worktree record names one, the work item
+    never recorded the Git store its branch was made in, or no repository is at the recorded path. A repository that
+    is there, even another one, is never missing."""
+    return location.project_deleted and (
+        location.source is None or location.checkout_receipt is None or not _present(location.source / ".git"))
+
+
+def _kept_folder(row: FactoryWorktree | None) -> str | None:
+    """The folder of ``row`` that a cleanup with no checkout leaves on disk: at its own path, or where a cleanup that
+    stopped half-way put it aside."""
+    if row is None:
+        return None
+    return next((str(path) for path in (_public_path(row), _review_path(row) / "checkout") if _present(path)), None)
+
+
 def _snapshot(location: _Location) -> CleanupTarget | None:
     row = location.row
     if location.retired:
@@ -632,13 +680,23 @@ def _snapshot(location: _Location) -> CleanupTarget | None:
     target = CleanupTarget(repo=location.repository.repo, resource_id=location.repository.resource_id,
                            branch=location.branch, worktree_id=row.public_id if row else None, held_by=location.held_by)
     try:
-        if not location.valid or location.source is None or not is_valid_branch_name(location.branch):
+        if not location.valid or not is_valid_branch_name(location.branch) or (
+                location.source is None and not location.project_deleted):
             raise WorkspaceError("The recorded branch or its Project checkout is unavailable.")
+        if _missing_checkout(location):
+            target.missing = True
+            target.checkout_path = str(location.source) if location.source else None
+            target.kept_folder = _kept_folder(row)
+            target.fingerprint = _digest("missing", target.checkout_path, target.worktree_id)
+            return target
         source = Path(_git(location.source, "rev-parse", "--show-toplevel").stdout.rstrip("\n"))
         common = Path(_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.rstrip("\n"))
         ref = f"refs/heads/{location.branch}"
         if location.checkout_receipt and checkout_identity(common) != location.checkout_receipt:
-            raise WorkspaceError("The Project now points to a different Git checkout. Restore the original checkout and retry.")
+            raise WorkspaceError(
+                f"A different Git checkout is now at {location.source}. Restore the original checkout and retry."
+                if location.project_deleted else
+                "The Project now points to a different Git checkout. Restore the original checkout and retry.")
         target.tip = _ref_tip(source, ref)
         generation = branch_generation(common, location.branch) if location.generation and target.tip else None
         target.preserve_ref = not (location.checkout_receipt and generation and location.generation == generation)
@@ -678,62 +736,9 @@ def _snapshot(location: _Location) -> CleanupTarget | None:
     return target
 
 
-def _checkout_key(*, location: _Location) -> str:
-    """The repository checkout whose thread runs ``location``: its resolved path, or its repository's resource id when
-    the location has no checkout or its path doesn't resolve, as with a symlink loop. The repository's locations then
-    share a thread of their own, and each one's check reports the checkout's problem."""
-    if location.source is None:
-        return location.repository.resource_id
-    try:
-        return str(location.source.resolve())
-    except (OSError, RuntimeError, ValueError):
-        return location.repository.resource_id
-
-
-def _by_checkout[T](locations: Sequence[_Location], work: Callable[[_Location], T],
-                    stop: Callable[[T], bool] = lambda _: False) -> list[T | None]:
-    """Run ``work`` on each location, one thread per repository checkout. A checkout's own locations take their turns
-    in order, since they share its refs and its worktree list. The answers keep the order of ``locations``. Once
-    ``stop`` holds for an answer, or a ``work`` raises, no location that hasn't started starts, and its answer is None.
-
-    Each check runs its own chain of Git processes, one of them a call to the remote, so a close waits on its slowest
-    checkout, not on the sum of them. The pool runs every checkout at once, up to ``MAX_PROJECT_RESOURCES``, the most
-    repositories a project holds. Every ``work`` that raises is logged, and the first of them raises here.
-    """
-    groups: dict[str, list[int]] = {}
-    for index, location in enumerate(locations):
-        groups.setdefault(_checkout_key(location=location), []).append(index)
-    answers: list[T | None] = [None] * len(locations)
-    halted = threading.Event()
-
-    def run(indexes: list[int]) -> None:
-        for index in indexes:
-            if halted.is_set():
-                return
-            try:
-                answers[index] = answer = work(locations[index])
-            except BaseException:
-                halted.set()
-                raise
-            if stop(answer):
-                halted.set()
-
-    with ThreadPoolExecutor(max_workers=max(1, min(len(groups), MAX_PROJECT_RESOURCES))) as pool:
-        futures = {pool.submit(run, indexes): indexes for indexes in groups.values()}
-    errors: list[BaseException] = []
-    for future, indexes in futures.items():
-        if (error := future.exception()) is not None:
-            logger.error("A work item's checkout check or cleanup failed", exc_info=error,
-                         extra={"resource_id": locations[indexes[0]].repository.resource_id})
-            errors.append(error)
-    if errors:
-        raise errors[0]
-    return answers
-
-
 def inspect_items(*, db_uri: str, owner: str, work_item_ids: Sequence[str]) -> dict[str, CleanupInventory]:
     """The inventory of each work item in ``work_item_ids``. One pool checks every item's checkouts together
-    (``_by_checkout``), so a bulk close waits on its slowest checkout, not on the sum of its items. The check holds
+    (``by_checkout``), so a bulk close waits on its slowest checkout, not on the sum of its items. The check holds
     each item's branch operation lock, taken in order of id, as a close takes them."""
     ordered = sorted(set(work_item_ids))
     with ExitStack() as locks:
@@ -746,7 +751,7 @@ def inspect_items(*, db_uri: str, owner: str, work_item_ids: Sequence[str]) -> d
             owners.extend(work_item_id for _ in item_locations)
             locations.extend(item_locations)
         targets: dict[str, list[CleanupTarget]] = {work_item_id: [] for work_item_id in ordered}
-        for work_item_id, target in zip(owners, _by_checkout(locations, _snapshot), strict=True):
+        for work_item_id, target in zip(owners, by_checkout(locations, _snapshot), strict=True):
             if target is not None:
                 targets[work_item_id].append(target)
         return {work_item_id: CleanupInventory(targets=found) for work_item_id, found in targets.items()}
@@ -1102,7 +1107,7 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
             return CleanupResult(status=status, remaining=CleanupInventory(targets=list(remaining.values())))
 
         checked: dict[tuple[str, str], CleanupTarget] = {}
-        for location, current in zip(locations, _by_checkout(locations, _snapshot), strict=True):
+        for location, current in zip(locations, by_checkout(locations, _snapshot), strict=True):
             if current is None:
                 remaining.pop(location.key, None)
             elif current.problem:
@@ -1131,6 +1136,9 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
                 return "changed"
             if current.held_by:
                 return "held"
+            if current.missing:
+                _mark_retired(db_uri=db_uri, work_item_id=work_item_id, location=location)
+                return "retired"
             if current.preserve_ref:
                 if location.source and (os.path.lexists(_guard_path(location)) or _guard_pending(location)):
                     try:
@@ -1158,7 +1166,7 @@ def apply_item(*, db_uri: str, owner: str, work_item_id: str, confirmed: Cleanup
             _mark_retired(db_uri=db_uri, work_item_id=work_item_id, location=location, grant=current if deleted else None)
             return "retired"
 
-        steps = _by_checkout(locations, retire, stop=lambda step: step in _STOPS)
+        steps = by_checkout(locations, retire, stop=lambda step: step in _STOPS)
         for location, step in zip(locations, steps, strict=True):
             if step == "retired":
                 del remaining[location.key]

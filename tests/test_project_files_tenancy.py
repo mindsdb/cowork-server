@@ -171,6 +171,70 @@ def test_preview_mount_takes_htm_and_refuses_other_files(client, tree):
     assert _mount(client, A, "shared.txt").status_code == 415
 
 
+# ── any spelling of `conversations` ───────────────────────────────────────
+
+@pytest.fixture(params=["conversations", "Conversations", "CONVERSATIONS"])
+def spelled(request, tree):
+    """A's workspace under one spelling. The mkdir makes a separate folder on a
+    case-sensitive disk, so a missing check fails on Linux too."""
+    workspace = tree["root"] / request.param / str(tree["conversation_id"])
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "cased.txt").write_text("A's cased notes")
+    (workspace / "cased.html").write_text("<html>A's cased page</html>")
+    return {"rel": f"{request.param}/{tree['conversation_id']}", "workspace": workspace}
+
+
+def _file_url(rel):
+    return f"/api/v1/projects/{PROJECT}/files/{rel}"
+
+
+def _listed_cased_files(client, headers):
+    res = client.get(f"/api/v1/projects/{PROJECT}/files", headers=headers)
+    assert res.status_code == 200
+    return [f["path"] for f in res.json()["files"] if f["name"] == "cased.txt"]
+
+
+def _root_mount_token(client, headers, tree):
+    (tree["root"] / "root-page.html").write_text("<html>root</html>")
+    return _mount(client, headers, "root-page.html").json()["token"]
+
+
+def test_no_route_opens_another_members_workspace_under_any_spelling(client, tree, spelled):
+    rel = spelled["rel"]
+    asset = f"/api/v1/projects/preview-asset/{_root_mount_token(client, A2, tree)}/{rel}/cased.txt"
+
+    answers = {
+        "read": client.get(_file_url(f"{rel}/cased.txt"), headers=A2),
+        "raw": _raw(client, A2, f"{rel}/cased.txt"),
+        "mount": _mount(client, A2, f"{rel}/cased.html"),
+        "asset": client.get(asset, headers=A2),
+        "put": client.put(_file_url(f"{rel}/cased.txt"), json={"content": "A2 was here"}, headers=A2),
+        "delete": client.delete(_file_url(f"{rel}/cased.txt"), headers=A2),
+    }
+
+    assert {route: res.status_code for route, res in answers.items()} == dict.fromkeys(answers, 404)
+    assert (spelled["workspace"] / "cased.txt").read_text() == "A's cased notes"
+    assert _listed_cased_files(client, A2) == []
+
+
+def test_the_owner_keeps_their_workspace_under_any_spelling(client, spelled):
+    rel = spelled["rel"]
+
+    assert client.get(_file_url(f"{rel}/cased.txt"), headers=A).json()["content"] == "A's cased notes"
+    assert _raw(client, A, f"{rel}/cased.txt").text == "A's cased notes"
+    token = _mount(client, A, f"{rel}/cased.html").json()["token"]
+    page = client.get(f"/api/v1/projects/preview-asset/{token}/cased.html", headers=A)
+    assert page.status_code == 200
+    assert "cased page" in page.text
+    assert client.put(
+        _file_url(f"{rel}/cased.txt"), json={"content": "A's edit"}, headers=A
+    ).status_code == 200
+    assert (spelled["workspace"] / "cased.txt").read_text() == "A's edit"
+    # A workspace is its conversation's files, so the project listing leaves it
+    # out under every spelling, for its owner too.
+    assert not _listed_cased_files(client, A)
+
+
 # ── the preview token ─────────────────────────────────────────────────────
 
 def test_the_token_is_random_rather_than_derived_from_the_path(client, tree):
@@ -614,4 +678,24 @@ def test_desktop_and_org_preview_tokens_keep_their_owner_rules(tmp_path):
     assert _preview(token=token, scope=owner).status_code == 200
     with pytest.raises(HTTPException) as refused:
         _preview(token=token, scope=TenantScope(org_mode=True, org_id=ORG_A, user_id=USER_A2))
+    assert refused.value.status_code == 404
+
+
+def test_a_shared_projects_workspace_token_stays_its_minters_under_another_spelling(tmp_path):
+    """The token must record the workspace whatever the spelling: without one it
+    counts as a shared root token, which anyone may use."""
+    from fastapi import HTTPException
+
+    base = _workspace_project(tmp_path)
+    workspace = base / "Conversations" / ALICE_CONV
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "page.html").write_text("<p>a</p>")
+    alice = _shared_projects_scope(partition=PARTITION_A, user=USER_A)
+    bob = _shared_projects_scope(partition=PARTITION_B, user=USER_B)
+
+    token = _mount_token(workspace / "page.html", base, alice)
+
+    assert _asset_for(token, "page.html", alice).status_code == 200
+    with pytest.raises(HTTPException) as refused:
+        _asset_for(token, "page.html", bob)
     assert refused.value.status_code == 404

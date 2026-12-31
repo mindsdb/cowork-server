@@ -33,7 +33,7 @@ from cowork.db.migrations import _model_tables
 from cowork.factory import measurement_rollup_tables  # noqa: F401  (adds its tables to the metadata)
 from cowork.factory import postgres_lineage
 from cowork.factory.models import FACTORY_METADATA
-from cowork.factory.organization_schema import organization_metadata
+from cowork.factory.organization_schema import PERSON_TABLES, organization_metadata
 from cowork.factory.postgres_lineage import FACTORY_VERSION_TABLE, PROJECT_CASCADE_TABLES, fenced_metadata
 from scripts import generate_factory_postgres_baseline as generator
 from tests.factory import postgres_databases
@@ -206,6 +206,15 @@ SHARED = {
     "factory_code_project_import_state": "the desktop's Code import, which org mode never runs",
 }
 _THE_ORGANIZATION = "(org_id = (NULLIF(current_setting('cowork.org_id'::text, true), ''::text))::uuid)"
+_THE_PERSON = "((person_id)::text = NULLIF(current_setting('cowork.user_id'::text, true), ''::text))"
+#: The tables that hold one person's settings under a key that names nobody, each with what it holds.
+PERSONS_OWN = {
+    "factory_notifier_cursor": "how far the person's window has notified them",
+    "factory_project_claude_trust": "the folders the person lets Claude Code work in",
+    "factory_project_extra_folders": "folders on the person's computer that agents may read and write",
+    "factory_project_message_sessions": "Claude Code sessions on the person's computer",
+    "factory_project_modes": "the Mode the person last picked",
+}
 
 
 def unfenced(connection: sa.Connection) -> dict[str, str]:
@@ -240,8 +249,10 @@ def unfenced(connection: sa.Connection) -> dict[str, str]:
             wrong[name] = f"a foreign key without org_id first to {parents}"
         elif not (enabled and forced):
             wrong[name] = "row-level security isn't enabled and forced"
-        elif policies.get(name) != [("PERMISSIVE", "{public}", "ALL", _THE_ORGANIZATION, _THE_ORGANIZATION)]:
-            wrong[name] = f"its policies are {policies.get(name, [])}"
+        else:
+            held_to = f"({_THE_ORGANIZATION} AND {_THE_PERSON})" if name in PERSONS_OWN else _THE_ORGANIZATION
+            if policies.get(name) != [("PERMISSIVE", "{public}", "ALL", held_to, held_to)]:
+                wrong[name] = f"its policies are {policies.get(name, [])}"
     return wrong
 
 
@@ -256,6 +267,24 @@ def test_every_factory_table_is_held_to_one_organization(unchanged):
         engine.dispose()
 
     assert names == set(FACTORY_METADATA.tables) - set(SHARED)
+
+
+def test_a_persons_own_settings_are_keyed_by_the_person_after_the_organization():
+    derived = organization_metadata(FACTORY_METADATA)
+
+    assert PERSON_TABLES == set(PERSONS_OWN)
+    assert {name: [column.name for column in table.primary_key.columns][:2] for name, table in derived.tables.items()
+            if "person_id" in table.c} == {name: ["org_id", "person_id"] for name in PERSONS_OWN}
+    # The models know nothing of it, so the desktop's file doesn't change.
+    assert [name for name in PERSONS_OWN if "person_id" in FACTORY_METADATA.tables[name].c] == []
+
+
+def test_a_second_unique_key_on_a_persons_table_is_refused():
+    metadata = sa.MetaData()
+    sa.Table("factory_project_modes", metadata, sa.Column("project_id", sa.Uuid, primary_key=True),
+             sa.Column("name", sa.String, unique=True))
+    with pytest.raises(ValueError, match="two people to one row"):
+        organization_metadata(metadata)
 
 
 def test_a_key_that_would_clear_the_organization_is_refused():

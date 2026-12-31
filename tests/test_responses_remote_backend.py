@@ -2277,6 +2277,8 @@ def test_inprocess_backend_selected_by_default(monkeypatch, backend_env):
     # the selector supplies one when the caller did not, so a directly-called
     # producer still has a discard flag to read.
     assert isinstance(called.pop("lifecycle"), TurnLifecycle)
+    # A turn without a web search hands its producer none.
+    assert called.pop("web") is None
     assert called == kwargs
 
 

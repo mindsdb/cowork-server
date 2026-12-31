@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlmodel import Session
@@ -505,6 +506,33 @@ async def test_same_org_reviewer_can_preview_but_cannot_edit_source(
         assert err.value.status_code == 403
 
 
+async def test_a_reviewer_no_sharing_rule_names_may_look_but_not_comment(
+    session, tmp_path, org_mode, monkeypatch
+):
+    """A public artifact: everyone sees it, and MindsHub holds no rule to comment under."""
+    from io import BytesIO
+
+    from fastapi import UploadFile
+
+    from cowork.api.v1.endpoints.artifact_comment_images import upload_comment_image
+    from cowork.services import artifact_visibility
+
+    row, _folder, card = await _grant_draft_review(session, tmp_path, monkeypatch)
+    monkeypatch.setattr(artifact_visibility, "settle", lambda _session, _facts: artifact_visibility.Settled())
+    with Session(session.get_bind()) as reviewer_session:
+        reviewer = _scoped(reviewer_session, ORG_A, user_id=USER_A2)
+        entry = await workspace_ep.artifact_review_entry(str(row.id), card["id"], reviewer.scope)
+
+        with pytest.raises(HTTPException) as refused:
+            await upload_comment_image(
+                str(row.id), card["id"], reviewer.scope, UploadFile(BytesIO(b"\x89PNG\r\n\x1a\n"), filename="a.png")
+            )
+
+    assert entry["capabilities"]["canPreview"] is True
+    assert entry["capabilities"]["canComment"] is False
+    assert refused.value.status_code == 403
+
+
 async def test_ungranted_draft_stays_invisible_to_a_co_member(session, tmp_path, org_mode):
     """No owner action, no access — and the refusal is a 404, so a co-member
     cannot use the review routes to learn that the artifact exists."""
@@ -649,6 +677,25 @@ async def test_fullstack_draft_preview_refuses_a_root_level_primary(
 
 
 # ── delete ────────────────────────────────────────────────────────────────
+
+async def test_a_delete_by_name_doesnt_say_whether_someone_elses_artifact_exists(session, tmp_path, org_mode):
+    from cowork.services.artifact_ownership import record_artifact_owner
+
+    row, folder = _project_with_artifact(session, tmp_path, name="mine", org_id=ORG_A, slug="dash")
+    shared = Path(row.path) / ".anton" / "artifacts" / "secret"
+    shared.parent.mkdir(parents=True)
+    folder.rename(shared)
+    record_artifact_owner(_scoped(session, ORG_A), row.id, "secret", USER_A, action="create")
+    session.commit()
+
+    for name in ("secret", "missing"):
+        with pytest.raises(HTTPException) as refused:
+            await ep.delete_artifact_for_request(
+                TenantScope(org_mode=True, org_id=ORG_A, user_id=USER_A2), name, project_id=row.id
+            )
+        assert (refused.value.status_code, refused.value.detail) == (404, "Artifact not found")
+    assert shared.exists()
+
 
 async def test_delete_by_slug_removes_the_folder(session, tmp_path, org_mode, publish_key):
     row, folder = _project_with_artifact(session, tmp_path, name="mine", org_id=ORG_A, slug="dash")
@@ -1173,4 +1220,4 @@ async def test_desktop_project_path_that_matches_nothing_yields_nothing(
     assert cards == []
 
 
-pytestmark = pytest.mark.usefixtures("granted_product_permissions", "cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "granted_product_permissions", "cleanup_tmp_projects")

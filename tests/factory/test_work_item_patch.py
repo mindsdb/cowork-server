@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlmodel import select
 
 from cowork import app_secret
 from cowork.coding.project_models import RepositoryResource
@@ -12,11 +13,14 @@ from cowork.factory.contract import FACTORY_SIGNED_IN_HEADER
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 from cowork.factory.event_stream import stream_position
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.work_item_contracts import WorkItemCreate, new_work_item_id, short_work_item_id
-from cowork.factory.work_items import (
-    create_work_item, get_work_item, record_branch, set_agent_kind_pick, start_work_item,
+from cowork.factory.models import FactoryWorkItemRepositoryRow, FactoryWorkItemRow
+from cowork.factory.work_item_contracts import (
+    PR_FIX, RepositorySelection, WorkItemCreate, WorkItemRepository, new_work_item_id, short_work_item_id,
 )
-from cowork.factory.write_path import write_transaction
+from cowork.factory.work_items import (
+    add_repository_in_transaction, create_work_item, get_work_item, record_branch, set_agent_kind_pick, start_work_item,
+)
+from cowork.factory.write_path import read_transaction, write_transaction
 from cowork.server import create_app
 from tests._launch_handoff import PROOF, TOKEN
 
@@ -226,3 +230,134 @@ def test_repositories_stay_fixed_once_a_repository_has_the_branch(
         path, headers=proof, json={"repositories": [{"resource_id": "server", "base_branch": "main"}]},
     )
     assert (based.status_code, based.json()) == (409, {"error": "repositories_fixed"})
+
+
+@pytest.fixture
+def branched_item(work_item_api, factory_home, factory_work_item_project, add_work_item_project_resources, handoff_held):
+    """A work item on ``server``, ``client`` and ``docs`` whose branch a Start recorded in ``client`` alone, with the
+    PATCH of its repositories."""
+    http, _ = work_item_api
+    for name in ("server", "client", "docs", "extra"):
+        add_work_item_project_resources(RepositoryResource(
+            id=name, name=name, source_url=f"https://github.com/example/{name}", default_branch="staging",
+        ))
+    item = create_work_item(
+        db_uri=factory_home.db_uri, owner_user_id="owner", project_id=factory_work_item_project,
+        item=WorkItemCreate(title="Three repositories", work_kind="small_fix", repositories=[
+            RepositorySelection(resource_id=name) for name in ("server", "client", "docs")
+        ]),
+    )
+    record_branch(
+        db_uri=factory_home.db_uri, owner_user_id="owner", work_item_id=item.id, branch="jdoe/wi-3-three-repositories",
+        created={"client": datetime(2026, 12, 5, tzinfo=UTC)}, checkout_receipts={"client": "receipt"},
+        generations={"client": "generation"},
+    )
+
+    def patch(*selection):
+        return http.patch(f"/api/v1/factory/work-items/{item.id}", headers={app_secret.WINDOW_PROOF_HEADER: PROOF}, json={
+            "repositories": [
+                {"resource_id": entry} if isinstance(entry, str) else {"resource_id": entry[0], "base_branch": entry[1]}
+                for entry in selection
+            ],
+        })
+
+    return item.id, patch
+
+
+def _repository_rows(home, work_item_id: str) -> list[dict]:
+    with read_transaction(db_uri=home.db_uri) as session:
+        return [row.model_dump() for row in session.exec(select(FactoryWorkItemRepositoryRow).where(
+            FactoryWorkItemRepositoryRow.work_item_id == work_item_id,
+        ).order_by(FactoryWorkItemRepositoryRow.position)).all()]
+
+
+def test_a_repository_without_the_branch_comes_off_after_another_has_it(branched_item, factory_home):
+    item_id, patch = branched_item
+    before = {row["resource_id"]: row for row in _repository_rows(factory_home, item_id)}
+    assert (before["client"]["branch_checkout"], before["client"]["branch_generation"]) == ("receipt", "generation")
+
+    removed = patch("client", "docs")
+
+    assert removed.status_code == 200, removed.text
+    assert [entry["resource_id"] for entry in removed.json()["repositories"]] == ["client", "docs"]
+    # The rows that stay are the rows that were there, with the branch each one records.
+    assert _repository_rows(factory_home, item_id) == [before["client"], before["docs"]]
+    # A repository an agent adds later still goes last.
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        added = add_repository_in_transaction(
+            session=session, owner_user_id="owner", work_item_id=item_id,
+            repository=WorkItemRepository(resource_id="extra", repo="example/extra", base_branch="staging"),
+        )
+    assert [entry.resource_id for entry in added.repositories] == ["client", "docs", "extra"]
+    assert patch("client").status_code == 200
+    assert _repository_rows(factory_home, item_id) == [before["client"]]
+
+
+@pytest.mark.parametrize("gone", [("server", "docs"), ("client",)], ids=["two-without-the-branch", "the-branched-one"])
+def test_a_repository_comes_off_after_the_project_dropped_one_that_stays(
+    branched_item, factory_home, drop_work_item_project_resources, gone,
+):
+    """A removal names every repository that stays, on its base, and takes one off at a time."""
+    item_id, patch = branched_item
+    before = {row["resource_id"]: row for row in _repository_rows(factory_home, item_id)}
+    drop_work_item_project_resources(*gone)
+
+    for kept in (("client", "docs"), ("client",)):
+        removed = patch(*((name, "staging") for name in kept))
+        assert removed.status_code == 200, removed.text
+        assert _repository_rows(factory_home, item_id) == [before[name] for name in kept]
+
+
+@pytest.mark.parametrize("selection", [
+    (("client", "staging"), ("elsewhere", "staging")), (("client", "staging"), ("client", "staging")),
+], ids=["not-in-the-project", "twice"])
+def test_a_list_the_work_item_does_not_hold_is_checked_against_the_project(branched_item, factory_home, selection):
+    item_id, patch = branched_item
+    before = _repository_rows(factory_home, item_id)
+    assert patch(*selection).status_code == 422
+    assert _repository_rows(factory_home, item_id) == before
+
+
+@pytest.mark.parametrize("selection", [
+    ("server", "client", "docs", "extra"),
+    ("client", "extra"),
+    ("server", ("client", "main"), "docs"),
+    ("client", ("docs", "main")),
+    ("client", "server", "docs"),
+    ("docs", "client"),
+    ("server", "docs"),
+    (),
+], ids=[
+    "add", "swap", "changed-base", "remove-and-change-a-base", "reorder", "remove-and-reorder", "remove-the-branched-one",
+    "empty",
+])
+def test_every_other_change_stays_refused_after_a_repository_has_the_branch(branched_item, factory_home, selection):
+    item_id, patch = branched_item
+    before = _repository_rows(factory_home, item_id)
+    refused = patch(*selection)
+    assert (refused.status_code, refused.json()) == (409, {"error": "repositories_fixed"})
+    assert _repository_rows(factory_home, item_id) == before
+
+
+def test_a_repository_whose_retired_branch_is_recorded_stays(branched_item, factory_home):
+    item_id, patch = branched_item
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        for row in session.exec(select(FactoryWorkItemRepositoryRow).where(
+            FactoryWorkItemRepositoryRow.work_item_id == item_id, FactoryWorkItemRepositoryRow.resource_id != "server",
+        )).all():
+            row.branch_created_at = datetime(2026, 12, 5, tzinfo=UTC)
+            if row.resource_id == "docs":
+                row.branch_retired_at = datetime(2026, 12, 6, tzinfo=UTC)
+            session.add(row)
+    assert (patch("server", "client").status_code, patch("server", "client").json()) == (409, {"error": "repositories_fixed"})
+    assert patch("client", "docs").status_code == 200
+
+
+def test_fix_my_pr_keeps_its_repositories_even_with_no_branch_recorded_in_one(branched_item, factory_home):
+    item_id, patch = branched_item
+    with write_transaction(db_uri=factory_home.db_uri) as session:
+        row = session.get(FactoryWorkItemRow, item_id)
+        row.work_kind, row.work_kind_fixed = PR_FIX, True
+        session.add(row)
+    refused = patch("client")
+    assert (refused.status_code, refused.json()) == (409, {"error": "repositories_fixed"})

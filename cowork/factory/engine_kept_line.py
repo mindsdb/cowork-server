@@ -13,7 +13,9 @@ leaves the card Sent. Its next start answers the card when Code queued the line,
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from typing import NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
@@ -62,7 +64,7 @@ def _refused(reason: KeptLineRefusal) -> AskError:
     return AskError(status_code=409, body={"reason": reason})
 
 
-def _refuse_blocked(*, db: Session, session_id: str) -> None:
+def refuse_blocked(*, db: Session, session_id: str) -> None:
     """Raise the refusal of an agent that can't take a line. An idle agent whose folder went to another agent reads as
     stopped too, and the user resumes that one by taking its folder back."""
     block = engine_line_block(db=db, session_id=session_id)
@@ -80,7 +82,7 @@ def _still_waits(*, db_uri: str, ask_id: str, claim: _Claim) -> bool:
         if row is None or row.state != "open" or row.sent_at != claim.sent_at:
             return False
         assert row.session_id is not None
-        _refuse_blocked(db=db, session_id=row.session_id)
+        refuse_blocked(db=db, session_id=row.session_id)
     return True
 
 
@@ -96,7 +98,7 @@ def _claim(*, db_uri: str, owner: str, ask_id: str, line: KeptLine) -> _Claim:
         assert row.session_id is not None
         if line.decision not in KeptAsk.model_validate(row.kept).actions:
             raise invalid_answer()
-        _refuse_blocked(db=db, session_id=row.session_id)
+        refuse_blocked(db=db, session_id=row.session_id)
         at = datetime.now(UTC)
         try:
             text = claim_kept_line(session=db, owner=owner, project_id=row.project_id, ask_id=ask_id,
@@ -132,26 +134,35 @@ def _refusal(error: Exception) -> KeptLineRefusal | None:
     return "folder_moved" if str(error) == RECLAIM else None
 
 
-def _give(*, db_uri: str, ask_id: str, claim: _Claim, service: EngineTexts, session_id: str,
-          credentials: EngineCredentials) -> bool:
+def desktop_engine(*, db_uri: str) -> tuple[EngineTexts, EngineCredentials]:
+    """Code and the key a line needs. Raises the route's refusal when either is missing."""
+    service = desktop_code_service(db_uri=db_uri)
+    credentials = desktop_credentials() if service is not None else None
+    if service is None or credentials is None or not credentials.minds_api_key:
+        raise _refused("line_not_sent")
+    return service, credentials
+
+
+def give_line(*, service: EngineTexts, session_id: str, text: str, credentials: EngineCredentials,
+              still_waits: Callable[[], bool]) -> bool:
     """Give Code the line, and try again after each of the ``REFUSED_MOVE_WAITS`` when the refusal may pass. False when
-    the card closed between two tries, so its line didn't go."""
+    ``still_waits`` says between two tries that nothing waits for it anymore, so the line didn't go."""
     for wait in (*REFUSED_MOVE_WAITS, None):
         try:
-            give_engine_line(service=service, session_id=session_id, text=claim.text, credentials=credentials)
+            give_engine_line(service=service, session_id=session_id, text=text, credentials=credentials)
             return True
         except (KeyError, RuntimeError, ValueError) as error:
             reason = _refusal(error)
             if reason is None and wait is None:
                 reason = "line_not_sent"
             if reason is not None:
-                logger.warning("Could not give a Factory agent its kept card's line", extra={
+                logger.warning("Could not give a Factory agent its line", extra={
                     "session_id": session_id, "reason": reason, "error_type": type(error).__name__,
                 })
                 raise _refused(reason) from error
         assert wait is not None
         time.sleep(wait)
-        if not _still_waits(db_uri=db_uri, ask_id=ask_id, claim=claim):
+        if not still_waits():
             return False
     raise AssertionError("the last try returns or raises")
 
@@ -203,12 +214,11 @@ def send_engine_kept_line(*, db_uri: str, owner: str, ask_id: str, body: object)
         claim = _claim(db_uri=db_uri, owner=owner, ask_id=ask_id, line=line)
         taken = False
         try:
-            service = desktop_code_service(db_uri=db_uri)
-            credentials = desktop_credentials() if service is not None else None
-            if service is None or credentials is None or not credentials.minds_api_key:
-                raise _refused("line_not_sent")
-            taken = _give(db_uri=db_uri, ask_id=ask_id, claim=claim, service=service, session_id=session_id,
-                          credentials=credentials)
+            service, credentials = desktop_engine(db_uri=db_uri)
+            taken = give_line(
+                service=service, session_id=session_id, text=claim.text, credentials=credentials,
+                still_waits=partial(_still_waits, db_uri=db_uri, ask_id=ask_id, claim=claim),
+            )
         finally:
             card = _settle(db_uri=db_uri, ask_id=ask_id, claim=claim, taken=taken)
             notifier_for(db_uri=db_uri).publish()

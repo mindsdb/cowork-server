@@ -330,6 +330,12 @@ class LaunchSequenceError(ValueError):
         self.status_code = status_code
 
 
+def is_sub_session_in_transaction(*, session: Session, session_id: str) -> bool:
+    """Whether the session's agent is a sub-session, from its newest launch. A session that never launched is none."""
+    latest = last_launch_state_in_transaction(session=session, session_id=session_id)
+    return latest is not None and latest[0].data.get("flow_agent") == "sub_session"
+
+
 def launch_for_sequence(*, session: Session, session_id: str, expected_seq: int | None) -> FactoryEventRow | None:
     """Resolve the newest launch and the caller's precondition in one database snapshot."""
     launches = session.exec(select(FactoryEventRow).where(
@@ -487,6 +493,8 @@ class OpenAgent(NamedTuple):
     flow_agent: FlowAgent
     #: None for an agent whose harness keeps no Agents row.
     state: str | None
+    #: The name of the agent a sub-session was started from, while that agent is open.
+    parent: str | None = None
 
 
 def _open_launches() -> SelectOfScalar[FactoryEventRow]:
@@ -592,14 +600,17 @@ def open_agents(*, db_uri: str, user_id: str, project_id: str) -> list[OpenAgent
                 FactorySessionRow.user_id == user_id, FactorySessionRow.project_id == project_id,
             ))
         }
-    return [
-        OpenAgent(
-            session_id=launch.session_id, name=names[launch.session_id],
-            flow_agent=SessionLaunchingData.model_validate(launch.data).flow_agent,
+    agents = []
+    for launch in launches:
+        if launch.session_id is None:
+            continue
+        data = SessionLaunchingData.model_validate(launch.data)
+        agents.append(OpenAgent(
+            session_id=launch.session_id, name=names[launch.session_id], flow_agent=data.flow_agent,
             state=states.get(launch.session_id),
-        )
-        for launch in launches if launch.session_id is not None
-    ]
+            parent=names.get(data.sub_session.parent_session_id) if data.sub_session is not None else None,
+        ))
+    return agents
 
 
 def active_agent_launch_in_transaction(

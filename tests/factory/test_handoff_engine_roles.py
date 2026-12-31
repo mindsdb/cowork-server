@@ -22,7 +22,7 @@ from cowork.coding.session_factory import FactoryTaskWorkspace
 from cowork.db import session as db_session
 from cowork.factory import launch_routes, work_item_branch
 from cowork.factory.contract import FACTORY_WORK_ITEMS_PATH, GO_CHECK_PATH, SESSION_END_PATH
-from cowork.factory.models import AskRow, FactorySessionRecordRow, FactoryWorkItemRow, KindOfWorkRow
+from cowork.factory.models import AskRow, FactorySessionRecordRow, FactoryWorkItemRow
 from cowork.factory.notifier import StreamNotifier
 from cowork.factory.permission_contracts import AgentFolder, EnginePermission
 from cowork.factory.permission_setting import project_permission_mode
@@ -38,6 +38,7 @@ from tests.factory import test_engine_launch
 from tests.factory.engine_plan_steps import approve_plan, open_plan, wait_for_build
 from tests.factory.test_handoff_answers import _answer, _branch_start, _gate, _only_card, _release, _start_item
 from tests.factory.test_launch_go import BEARER, DESKTOP, OWNER, WINDOW
+from tests.factory.test_no_kind_start import _engine_go
 from tests.factory.test_start_box import START
 from tests.factory.test_worktrees import commit_settings, git, make_repository, shared_settings_at
 from tests.support.coding.service_fakes import CREDS, wait_for_status, wait_for_steerable_turn
@@ -58,13 +59,18 @@ def _project_mode(factory_home, project_id: str, mode: str) -> None:
         session.add(project)
 
 
-def _engine_proposals(factory_home, project_id: str, kind: str) -> None:
-    """The kind of work's own row proposes each next agent on the Codex engine."""
-    with write_transaction(db_uri=factory_home.db_uri) as session:
-        session.add(KindOfWorkRow(
-            id=str(uuid4()), owner_user_id=OWNER, project_id=project_id, work_kind=kind,
-            harness="codex_engine", model="gpt", effort=None, ultracode=False, mode="manual",
-        ))
+async def _open_next_agent(client, home, body, kind: str, harness: str) -> str:
+    """Plan hands off on its launch harness, so exercise the card after each kind of launch."""
+    if harness == "codex_engine":
+        response = await client.post(FACTORY_WORK_ITEMS_PATH, headers=START,
+                                     json={**body, "work_kind": kind, "pick": ENGINE})
+        assert response.status_code == 201, response.text
+        receipt = response.json()
+        _engine_go(home.db_uri, ask_id=receipt["proposal_ask_id"], session_id=str(uuid4()))
+        item_id = receipt["id"]
+    else:
+        item_id, _ = await _start_item(client, body, kind)
+    return await _gate(client, item_id)
 
 
 def _parser_repository(tmp_path, add_work_item_project_resources) -> Path:
@@ -296,11 +302,8 @@ async def test_an_engine_next_agent_ask_shows_the_agents_permission_setting(
 ):
     """The Inbox shows the Code Project's mode now, which its click sends back, and warns of no skipped asks, since a
     writer builds in Ask for approval on any Project that writes."""
-    if harness == "codex_engine":
-        _engine_proposals(factory_home, body["project_id"], kind)
     async with api as client:
-        item_id, _ = await _start_item(client, body, kind)
-        ask_id = await _gate(client, item_id)
+        ask_id = await _open_next_agent(client, factory_home, body, kind, harness)
         if project_mode is None:
             with write_transaction(db_uri=factory_home.db_uri) as session:
                 session.exec(delete(Project).where(col(Project.id) == UUID(body["project_id"])))
@@ -324,11 +327,8 @@ async def test_a_next_agent_ask_carries_both_harnesses_settings_whatever_it_prop
     """The card lets the user switch harness, so a Claude Code proposal's ask shows the engine's setting and an
     engine proposal's ask names the folder Claude Code would start in."""
     original = _parser_repository(tmp_path, add_work_item_project_resources)
-    if harness == "codex_engine":
-        _engine_proposals(factory_home, body["project_id"], "feature")
     async with api as client:
-        item_id, _ = await _start_item(client, body, "feature")
-        await _gate(client, item_id)
+        await _open_next_agent(client, factory_home, body, "feature", harness)
         _project_mode(factory_home, body["project_id"], "full_access")
         state = await client.get("/api/v1/factory/state", headers=BEARER)
         assert state.status_code == 200, state.text

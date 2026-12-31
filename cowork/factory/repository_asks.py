@@ -44,7 +44,7 @@ from cowork.factory.mcp_questions import QuestionRequest
 from cowork.factory.models import FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.work_item_contracts import (
-    CLOSED_WORK_ITEM_STATES, NO_CODE_AGENTS, PR_FIX, WRITERS, WorkItem, WorkItemRepository,
+    CLOSED_WORK_ITEM_STATES, PR_FIX, WRITERS, WorkItem, WorkItemRepository,
 )
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_item_repositories import (
@@ -212,21 +212,24 @@ def _ask(*, ask_id: str, session_id: str, scope: SessionScope, request: Reposito
     )
 
 
-def _make_branch(*, db_uri: str, item: WorkItem, repository: WorkItemRepository) -> None:
-    """Make the work item's branch in the added repository from its base, as Build's branch step does."""
+def _make_branch(*, db_uri: str, item: WorkItem, repository: WorkItemRepository, ask_id: str) -> None:
+    """Make the work item's branch in the added repository from its base, as Build's branch step does, in a run of its
+    own, so nobody takes the repository off meanwhile (``branch_runs.branch_run``)."""
+    from cowork.factory.branch_runs import branch_run
     from cowork.factory.branch_worktrees import branch_operation_lock
     from cowork.factory.work_item_branch import create_repository_branches
 
     assert item.branch is not None
-    with work_item_lock(item.id), branch_operation_lock(db_uri=db_uri, work_item_id=item.id):
+    with (work_item_lock(item.id), branch_operation_lock(db_uri=db_uri, work_item_id=item.id),
+          branch_run(work_item_id=item.id, ask_id=ask_id, repositories=[repository]) as report):
         # The MCP call carries no environment of desktop main's, so Git runs in the sidecar's own.
         create_repository_branches(db_uri=db_uri, item=item, branch=item.branch, repositories=[repository],
-                                   environment=dict(os.environ))
+                                   environment=dict(os.environ), report=report)
 
 
-def _add(*, session_id: str, scope: SessionScope, target: _Target) -> RepositoryAdded:
+def _add(*, session_id: str, scope: SessionScope, target: _Target, ask_id: str) -> RepositoryAdded:
     """Add the repository to the work item, make its branch there once the work item has one, and give the caller its
-    folder."""
+    folder. ``ask_id`` is the ask the person allowed."""
     db_uri = scope.db_uri
     with write_transaction(db_uri=db_uri) as session:
         item = get_work_item_in_transaction(session=session, owner_user_id=scope.user_id, work_item_id=target.item.id)
@@ -239,12 +242,12 @@ def _add(*, session_id: str, scope: SessionScope, target: _Target) -> Repository
 
     publish_auto_log(db_uri=db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
     repository = next(repo for repo in item.repositories if repo.resource_id == target.repository.resource_id)
-    writer = scope.flow_agent not in NO_CODE_AGENTS
+    writer = scope.flow_agent in WRITERS
     if item.branch is not None and repository.branch_created_at is None and item.work_kind != PR_FIX and (
         writer or any(repo.branch_created_at for repo in item.repositories)
     ):
         try:
-            _make_branch(db_uri=db_uri, item=item, repository=repository)
+            _make_branch(db_uri=db_uri, item=item, repository=repository, ask_id=ask_id)
         except Exception:
             if writer:
                 raise
@@ -385,7 +388,8 @@ class RepositoryAddCalls:
         from cowork.factory.work_item_branch import BranchBlocked, GitFailed
 
         try:
-            return await asyncio.to_thread(_add, session_id=session_id, scope=scope, target=target)
+            return await asyncio.to_thread(_add, session_id=session_id, scope=scope, target=target,
+                                           ask_id=wait.ask_id)
         except (WorkItemClosed, WorkItemNotFound):
             raise RepositoryAddRefusal("work_item_closed: the work item closed while the ask waited.") from None
         except (WorktreeRefused, WorktreeHeld, GitFailed, BranchBlocked, WorkspaceError, OSError) as error:

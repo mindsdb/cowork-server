@@ -21,7 +21,8 @@ carries each published event to the other replicas. ``publish`` hands the relay
 a small message and never waits on it; the relay gives the other replicas'
 messages back through ``deliver_remote``. A ``doc:`` message carries no doc:
 it wakes this replica's streams of that doc (a ``NUDGE`` event), and each
-stream reads the doc from the file. A ``conv:`` message is the event itself.
+stream reads the doc from the file. A ``conv:`` message is the event itself, and
+so is a ``live:`` one: who has a doc open (``cowork.docs.live.presence``).
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ DOC_PUBLISHED = "doc.published"
 
 _DOC_PREFIX = "doc:"
 _CONV_PREFIX = "conv:"
+_LIVE_PREFIX = "live:"
 # Keys a relay message adds around the event; no event uses them.
 _ENVELOPE = ("origin", "topic")
 # Doc event types that mean the file changed: this replica's streams reread it.
@@ -129,7 +131,12 @@ class DocHub:
         if message.get("origin") == self.origin:
             return
         topic = message.get("topic")
-        if not isinstance(topic, str) or not _well_formed(message):
+        if not isinstance(topic, str):
+            return
+        if topic.startswith(_LIVE_PREFIX):
+            self._fan_out(topic, {k: v for k, v in message.items() if k not in _ENVELOPE})
+            return
+        if not _well_formed(message):
             return
         if topic.startswith(_DOC_PREFIX):
             kind = NUDGE if message.get("type") in _NUDGED else message.get("type")
@@ -206,6 +213,11 @@ hub = DocHub()
 def doc_topic(folder: Path | str) -> str:
     # Normalized without touching the disk, so it is safe on the event loop.
     return _DOC_PREFIX + os.path.normpath(os.path.abspath(folder))
+
+
+def live_topic(folder: Path | str) -> str:
+    """Who has the doc open: apart from its writes, which a caret's every move would crowd out."""
+    return _LIVE_PREFIX + doc_topic(folder).removeprefix(_DOC_PREFIX)
 
 
 def conv_topic(conversation_id: str) -> str:

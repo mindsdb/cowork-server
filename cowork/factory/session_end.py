@@ -107,6 +107,10 @@ class CloseCheck(BaseModel):
     #: The End closes the agent's work item, a General work item whose Answer this agent is
     #: (``handoffs.end_leaves_answer``), unless Close finds something else still open on it.
     closes_question: bool = False
+    #: The uncommitted files in a sub-session's folders, which its end loses: each repository's paths, at most
+    #: ``worktrees.UNCOMMITTED_FILES_MAX`` in all, and how many there are. Its commits are kept.
+    uncommitted_files: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
+    uncommitted_count: NonNegativeInt = Field(default=0, exclude_if=lambda value: not value)
 
 
 class CloseRequest(BaseModel):
@@ -174,8 +178,17 @@ def _closes_question(*, session: Session, stored: FactorySessionRow, row: Sessio
 
 
 def close_check(*, db_uri: str, session_id: str) -> CloseCheck:
+    from cowork.factory.worktrees import session_folder_rows, uncommitted_files
+
     with read_transaction(db_uri=db_uri) as session:
-        return read_close_check(session=session, session_id=session_id)
+        check = read_close_check(session=session, session_id=session_id)
+        stored = _stored_row(db=session, session_id=session_id)
+        if stored.projection["flow_agent"] != "sub_session":
+            return check
+        rows = list(session_folder_rows(session=session, owner=stored.user_id, session_id=session_id))
+        session.expunge_all()
+    files, count = uncommitted_files(rows=rows)
+    return check.model_copy(update={"uncommitted_files": files, "uncommitted_count": count})
 
 
 def _stop_engine_session(*, db_uri: str, session_id: str) -> None:

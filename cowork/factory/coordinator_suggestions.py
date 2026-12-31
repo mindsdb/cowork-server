@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, col, select
 
-from cowork.factory.ask_records import Harness, Proposal
+from cowork.factory.ask_records import Harness, SuggestedPicks
 from cowork.factory.contract import StartHarness
 from cowork.factory.events import HarnessPick
 from cowork.factory.kind_of_work import resolve_start_prefill
@@ -51,8 +51,8 @@ logger = logging.getLogger(__name__)
 
 #: Every effort a Start pick can name, lowest first, the order a depth reads a model's levels in.
 _EFFORTS: tuple[str, ...] = CODEX_START_EFFORTS
-#: The efforts a start's proposal keeps as recommended, its own field's type, which refuses a level below ``low``.
-_RECOMMENDED_EFFORT: TypeAdapter[str | None] = TypeAdapter(Proposal.model_fields["recommended_effort"].annotation)
+#: Coordinator depth only recommends levels an agent can suggest directly.
+_RECOMMENDED_EFFORT: TypeAdapter[str | None] = TypeAdapter(SuggestedPicks.model_fields["effort"].annotation)
 
 
 class WorkItemSuggestRefused(Exception):
@@ -184,13 +184,12 @@ def _apply_pick(
     """Make ``picked`` the work item's or the to-do's repositories, and say what became of them. A pick doesn't apply to
     Fix my PR, which works in its PR's repository. It applies only while the person hasn't changed the list: the list
     still holds every repository a new work item takes, or the coordinator's previous pick. It applies only until a
-    launch prepares the work item's folders or its branch exists (``work_items.RepositoriesFixed``), as the person's
-    own change does."""
+    Start makes the work item's branch or a launch prepares its folders (``work_items.RepositoriesFixed``): once the
+    branch exists in a repository, only the person takes one off."""
     if row.work_kind == PR_FIX:
         return _AppliedPick("fixed", False)
-    current = [repo.resource_id for repo in get_work_item_in_transaction(
-        session=session, owner_user_id=owner, work_item_id=row.id,
-    ).repositories]
+    held = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.id).repositories
+    current = [repo.resource_id for repo in held]
     if current == picked:
         return _AppliedPick("applied", False)
     untouched = [resource.id for resource in branchable_repositories(session=session, project_id=row.project_id)]
@@ -199,6 +198,8 @@ def _apply_pick(
                     extra={"work_item_id": row.id})
         return _AppliedPick("user_changed", False)
     try:
+        if any(repo.branch_created_at for repo in held):
+            raise RepositoriesFixed
         patch_work_item_in_transaction(
             session=session, owner_user_id=owner, work_item_id=row.id,
             patch=WorkItemPatch(repositories=[RepositorySelection(resource_id=resource_id) for resource_id in picked]),
@@ -285,8 +286,7 @@ def _depth_effort(*, depth: Depth | None, row_effort: str | None, levels: list[s
 
 
 def _recordable_effort(effort: str | None) -> str | None:
-    """``effort``, or None, the harness's own effort, for a level the start's proposal can't keep as recommended
-    (``Proposal.recommended_effort``), such as ``minimal``."""
+    """The coordinator records the harness's own effort for a level below Low."""
     try:
         return _RECOMMENDED_EFFORT.validate_python(effort)
     except ValidationError:
@@ -307,7 +307,7 @@ def suggested_recommendation(
     applies it, and a row on another harness, or a start while no menu is known, keeps the row's model. A depth maps
     onto the levels the row's harness takes for the start's model (``model_menu.model_levels``, ``_depth_effort``),
     and the row's Ultracode stays only on a model that takes Xhigh, as the window launches it (``supportedStartPick``
-    in cowork's StartPicks.tsx). An effort the proposal can't keep as recommended records the harness's own.
+    in cowork's StartPicks.tsx). A level below Low records the harness's own effort.
     None when the work item holds no suggestion, or while "Suggest each agent's picks" is off; a setting that can't
     be read raises, as the Start's own reads do."""
     row = session.get(FactoryCoordinatorSuggestionRow, item.id)

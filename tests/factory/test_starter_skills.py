@@ -29,7 +29,7 @@ STEPS = {
     "answer-question": ("Answer",),
     "pr-review": ("Read the ask", "Review", "Reconcile", "Draft comments", "Sign-off", "Post"),
 }
-AGENTS = (*STEPS, "coordinator")
+AGENTS = (*STEPS, "coordinator", "look-into")
 SHARED = {"findings-format", "cowork-review", "anton-git-pr", "work-item-format"}
 PICKS = {"recommended_harness", "recommended_model", "recommended_effort", "recommended_mode"}
 STEP_IDS = {
@@ -48,7 +48,7 @@ COORDINATOR_TOOLS = {
 #: after their provisional findings, and the agent skills that run no checks.
 CHECK_RUNNERS = ("start-work", "kickoff-ticket", "find-and-fix")
 REVIEWERS = ("review-own-pr", "pr-review")
-NO_CHECKS = ("answer-question", "coordinator")
+NO_CHECKS = ("answer-question", "coordinator", "look-into")
 READ_FACTS_FIRST = "before you run a repository's checks, read its facts with memory_read (scope repository)."
 READ_FACTS_AFTER_FINDINGS = ("after you list your provisional findings, and only then, read the repository's facts "
                              "with memory_read (scope repository)")
@@ -79,7 +79,7 @@ def in_order(text, *actions):
 
 def test_starter_catalog_is_complete_and_versioned():
     expected = set(KINDS) | set(AGENTS) | SHARED
-    assert len(expected) == 23
+    assert len(expected) == 24
     assert FACTORY_SKILL_SLUGS == expected
     assert expected <= BUILTIN_SKILL_SLUGS
     for slug in sorted(expected):
@@ -388,8 +388,8 @@ def test_start_work_opens_one_durable_sign_off_and_cowork_adds_the_draft_when_it
              "reuse its ref and url", "never request a second ticket", "existing linear issue",
              "send back attempt", "ended before the person answered its draft", "earlier draft", "any note",
              "sent_back_draft", "work_item_get", "revise that draft", "resume_card_write", "manual and auto",
-             'step_done(agent_step="sign_off", summary=<draft>)', "omit next", "end your turn",
-             "adds the draft to the work item's description when they sign off", "send back",
+             'step_done(agent_step="sign_off", summary=<draft>)', "repositories to add any the plan needs", "omit next",
+             "end your turn", "adds the draft to the work item's description when they sign off", "send back",
              "after the sign-off continuation", "linear_issue_create", "the full signed draft", "parent", "part_label",
              "user can edit the copy", "separate create the ticket card", "records the source and offers the next agent")
     # The draft's decision is the sign-off, never a question. Only the comparison before the draft asks one.
@@ -832,7 +832,10 @@ PLAN_LINE = "suggested for the build: effort high, ultracode off."
 def test_sign_off_suggests_the_next_agents_picks(name):
     body = prose(name)
     in_order(body, 'step_done(agent_step="sign_off", summary=', SIGN_OFF_PICKS,
-             "leave a field out to keep the user's own pick", "the user can change it")
+             "omitted fields keep the opening pick", "your harness and sign-in",
+             "the kind's model and effort when the harness matches",
+             "claude defaults and suggestions follow the newest release in each family",
+             "versions the user chose stay pinned unless they accept a change", "the user can change the suggestion")
     assert HAND_OFF_TAKES_THE_PICKS in body
 
 

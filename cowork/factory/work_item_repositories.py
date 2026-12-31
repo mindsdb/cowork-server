@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Sequence
+from typing import NamedTuple
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -59,6 +60,10 @@ class RepositoryWithoutRemote(WorkItemRepositoryError):
     def __init__(self, resource: RepositoryResource) -> None:
         self.repository = resource.name
         super().__init__(f"Repository {resource.name} ({resource.id}) is missing its remote repository identity")
+
+
+class NoRepositorySelected(Exception):
+    """A work item has no repository, and its Project has several a branch can go in, so the person picks."""
 
 
 def refusal_detail(*, error: WorkItemRepositoryError) -> str | dict[str, str]:
@@ -182,7 +187,7 @@ def resolve_work_item_repositories(
 
     One without a remote or a valid default branch refuses the whole item. With ``leave_out_unusable`` and no
     selection it is left out instead. A to-do's Start keeps the repositories the to-do has, so one left out joins it
-    only when the person picks it, or when the to-do has none."""
+    only when the person picks it, or when the to-do has none (``work_items.start_todo_in_transaction``)."""
     resources = project_repository_resources(session=session, project_id=project_id)
     if selection is None:
         # A new item takes every repository Factory can branch in. A checkout
@@ -235,6 +240,40 @@ def branchable_repositories(*, session: Session, project_id: str) -> list[Reposi
         resource for resource in project_repository_resources(session=session, project_id=project_id).values()
         if not runs_as_folder(resource=resource)
     ]
+
+
+def repositories_to_pick_from(*, session: Session, project_id: str) -> list[RepositoryResource]:
+    """The Project's repositories the person picks from for a work item that has none, before an agent makes its
+    branch: every one a branch can go in while there are several, and none while there is at most one. A repository
+    with no valid default branch counts too. Raises ``WorkItemProjectNotFound``."""
+    resources = branchable_repositories(session=session, project_id=project_id)
+    return resources if len(resources) > 1 else []
+
+
+class RepositoryChoices(NamedTuple):
+    usable: list[WorkItemRepository]
+    #: Why no work item can take each of the others, which the person fixes in Project settings.
+    problems: list[str]
+
+
+def repository_choices(*, session: Session, project_id: str) -> RepositoryChoices:
+    """``repositories_to_pick_from``, as the ones a work item can take and what is wrong with each other one."""
+    usable, problems = [], []
+    for resource in repositories_to_pick_from(session=session, project_id=project_id):
+        try:
+            usable.append(work_item_repository(resource=resource))
+        except WorkItemRepositoryError as error:
+            problems.append(str(error))
+    return RepositoryChoices(usable, problems)
+
+
+def only_repository(*, session: Session, project_id: str) -> list[WorkItemRepository]:
+    """The repositories of a work item that has none of its own: the one its Project has that a branch can go in, or
+    an empty list for a Project with none. Raises ``NoRepositorySelected`` when the Project has several,
+    ``WorkItemRepositoryError`` when its only one has no valid default branch, and ``WorkItemProjectNotFound``."""
+    if repositories_to_pick_from(session=session, project_id=project_id):
+        raise NoRepositorySelected
+    return resolve_work_item_repositories(session=session, project_id=project_id, selection=None)
 
 
 def repository_names(resources: list[RepositoryResource]) -> list[ProjectRepositoryName]:

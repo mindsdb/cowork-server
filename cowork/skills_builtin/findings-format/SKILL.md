@@ -2,7 +2,7 @@
 name: findings-format
 description: Record stage findings and decisions on the work item's shared Library page. Use when reporting findings, asking the user's open questions or replying to notes.
 metadata:
-  version: "8"
+  version: "9"
   cowork.builtin: "findings-format"
 ---
 
@@ -14,7 +14,7 @@ Plan submits the full ticket draft for sign-off. Cowork records the signed plan 
 
 ## The page
 
-Cowork maintains `## Signed plan` and `## Change log`. Record decisions and reasons under `## Decisions`. Under `## Findings`, add a stage heading such as `### Build` with results, evidence, uncertainties and recommendations. Label checks by stage under `## How I checked`. Keep earlier contributions and user edits.
+Cowork maintains `## Signed plan` and `## Change log`. Record decisions and reasons under `## Decisions`. Under `## Findings`, add a stage heading such as `### Build` with results, evidence, uncertainties and recommendations. Label checks by stage under `## How I checked`. A session that the user started from another agent writes under a heading with its own name, such as `### Session 1`, after that agent's section, and never changes that section. Keep earlier contributions and user edits.
 
 ## Saving and updating
 

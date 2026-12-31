@@ -101,10 +101,15 @@ def opens_with_start_line(*, db: Session, session_id: str, prompt: str | None) -
     return start is not None and prompt in {line for line in start if line is not None}
 
 
-def start_line_spans(prompt: str) -> list[PromptSpan]:
+def start_line_spans(*, db: Session, session_id: str, prompt: str) -> list[PromptSpan]:
     """Where a start line's text came from. The sidecar's own words take the line's first line, and the person's
     note follows on a line of its own (``handoffs._proposal``), so the rest is typed. A line the person edited on
-    the card is their words throughout, and its first line still shows as the start."""
+    the card is their words throughout, and its first line still shows as the start. A sub-session's first message
+    has its own parts (``sub_sessions.first_prompt_spans``)."""
+    from cowork.factory.sub_sessions import first_prompt_spans, sub_session_start_of
+
+    if (start := sub_session_start_of(session=db, session_id=session_id)) is not None:
+        return first_prompt_spans(prompt=prompt, start=start)
     head, _, note = prompt.partition("\n")
     spans = [PromptSpan(start=0, end=len(head), origin="start_line")]
     if note.strip():

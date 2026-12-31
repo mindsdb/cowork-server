@@ -1009,6 +1009,50 @@ def test_sharing_with_everyone_takes_the_share_org_permission(client, org, monke
     assert pid in {p["id"] for p in _listed(client, org, BOB)}
 
 
+def _create_for_everyone(client, org: str, user: str, **kwargs) -> dict:
+    """Make a project as the Factory's New project does."""
+    made = client.post("/api/v1/projects/", json={"name": f"factory-{uuid4().hex[:8]}", "shareWithOrganization": True},
+                       headers=_h(org, user, **kwargs))
+    assert made.status_code == 201, made.text
+    return made.json()
+
+
+def test_a_project_made_for_everyone_starts_shared_with_them_as_editors(client, org, monkeypatch):
+    mindshub_sharing_answers(monkeypatch, permissions=("artifacts.share_org",))
+    made = _create_for_everyone(client, org, ALICE)
+
+    assert (made["access"]["mode"], made["access"]["is_owner"]) == ("org", True)
+    seen = next(p for p in _listed(client, org, BOB) if p["id"] == made["id"])
+    assert (seen["access"]["mode"], seen["access"]["role"]) == ("org", "editor")
+    # A chat's project says nothing, and stays its creator's.
+    chat = _create(client, org, ALICE)
+    assert chat["access"]["mode"] == "private"
+    assert chat["id"] not in {p["id"] for p in _listed(client, org, BOB)}
+
+
+def test_a_project_made_for_everyone_stays_private_without_the_permission(client, org, monkeypatch):
+    mindshub_sharing_answers(monkeypatch, permissions=())
+    made = _create_for_everyone(client, org, ALICE)
+    assert made["access"]["mode"] == "private"
+    assert made["id"] not in {p["id"] for p in _listed(client, org, BOB)}
+
+    # An organization admin holds it.
+    assert _create_for_everyone(client, org, ALICE, admin=True)["access"]["mode"] == "org"
+
+
+def test_a_project_whose_sharing_fails_is_made_and_stays_private(client, org, monkeypatch):
+    mindshub_sharing_answers(monkeypatch, permissions=("artifacts.share_org",))
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("no audience today")
+
+    monkeypatch.setattr("cowork.api.v1.endpoints.projects.project_sharing.stage_audience", broken)
+    made = _create_for_everyone(client, org, ALICE)
+
+    assert made["access"]["mode"] == "private"
+    assert made["id"] in {p["id"] for p in _listed(client, org, ALICE)}
+
+
 def test_sharing_refuses_people_outside_the_org_and_foreign_teams(client, org, monkeypatch):
     pid = _create(client, org, ALICE)["id"]
     mindshub_sharing_answers(monkeypatch, teams=(TEAM_ENG,), members=(ALICE, BOB))
@@ -1312,7 +1356,13 @@ def test_the_project_owner_gives_someone_elses_artifact_back(client, org):
     assert not (Path(created["path"]) / ".anton" / "artifacts" / "bobs-chart").exists()
 
 
-def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted_product_permissions):
+@pytest.mark.parametrize(
+    ("mode", "owner_only", "hidden"),
+    [("restricted", True, True), ("password", False, True), ("public", False, False)],
+)
+def test_owner_only_artifacts_are_hidden_from_other_members(
+    client, org, granted_product_permissions, mode, owner_only, hidden
+):
     from cowork.models.artifact_identity import ArtifactIdentity
     from cowork.models.artifact_owner_choice import ArtifactOwnerChoice
 
@@ -1339,8 +1389,8 @@ def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted
             canonical_artifact_id=f"artifact/{artifact_id}",
         ))
         raw.add(ArtifactOwnerChoice(
-            org_id=UUID(org), artifact_key=f"artifact/{artifact_id}", access_mode="restricted",
-            published=True, owner_user_id=UUID(ALICE), owner_only=True,
+            org_id=UUID(org), artifact_key=f"artifact/{artifact_id}", access_mode=mode,
+            published=True, owner_user_id=UUID(ALICE), owner_only=owner_only,
         ))
         raw.commit()
 
@@ -1349,8 +1399,14 @@ def test_owner_only_artifacts_are_hidden_from_other_members(client, org, granted
         assert res.status_code == 200, res.text
         return {card["slug"] for card in res.json()}
 
+    def reviewed(user):
+        path = f"/api/v1/artifacts/workspace/{pid}/{artifact_id}/review"
+        return client.get(path, headers=_h(org, user)).status_code
+
     assert "secret" in listed(ALICE)
-    assert "secret" not in listed(BOB)
+    assert ("secret" not in listed(BOB)) is hidden
+    assert reviewed(ALICE) == 200
+    assert reviewed(BOB) == (404 if hidden else 200)
 
 
 def test_the_project_owner_deletes_someone_elses_artifact(client, org, monkeypatch, granted_product_permissions):
@@ -1367,9 +1423,9 @@ def test_the_project_owner_deletes_someone_elses_artifact(client, org, monkeypat
     _share_row(org, pid, ALICE, everyone=True)
     _project_root_artifact(created, org, BOB, "bobs-chart")
 
-    # Bob's own delete still works the usual way; Alice's goes through remove.
+    # Never shared, so a plain delete doesn't find it; Alice's goes through remove.
     plain = client.delete(f"/api/v1/artifacts/bobs-chart?project_id={pid}", headers=_h(org, ALICE))
-    assert plain.status_code == 403, plain.text
+    assert plain.status_code == 404, plain.text
     res = client.post(f"/api/v1/projects/{pid}/artifacts/bobs-chart/remove", json={"action": "delete"}, headers=_h(org, ALICE))
     assert res.status_code == 200, res.text
     assert res.json() == {"action": "delete", "moved_to_project_id": None}

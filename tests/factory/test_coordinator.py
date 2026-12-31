@@ -685,7 +685,8 @@ async def test_the_coordinator_and_its_proposals_open_on_no_kind_of_work_and_lau
         item=WorkItemCreate(title="Update the guide", work_kind="docs"),
     )
     # The Docs row ships in Auto, so a new Docs work item starts in Auto and its opening says so.
-    table_pick = {"harness": "claude_code", "launch_mode": "own_login", "model": "claude-sonnet-5-5", "effort": "low",
+    recommended = {**PICK, "model": "opus"}
+    table_pick = {"harness": "claude_code", "launch_mode": "own_login", "model": "sonnet", "effort": "low",
                   "ultracode": False, "mode": "auto"}
     async with api as client:
         # The table holds a Claude Code pick for the item's kind, which a Start box start would open on.
@@ -698,7 +699,8 @@ async def test_the_coordinator_and_its_proposals_open_on_no_kind_of_work_and_lau
         assert refused.status_code == 422
         assert _kinds(factory_home) == ["work_item.created"]
 
-        posted = await client.post(FACTORY_COORDINATOR_PATH, headers=START, json=_start(factory_work_item_project))
+        posted = await client.post(FACTORY_COORDINATOR_PATH, headers=START,
+                                   json=_start(factory_work_item_project, pick=recommended))
         assert posted.status_code == 201, posted.text
         coordinator_session = str(uuid4())
         launch = await check(client, session_id=coordinator_session, ask_id=posted.json()["proposal_ask_id"],
@@ -708,18 +710,18 @@ async def test_the_coordinator_and_its_proposals_open_on_no_kind_of_work_and_lau
         ask_id = _propose(factory_home, project_id=factory_work_item_project, work_item_id=docs.id)
         (card,) = read_factory_state(db_uri=factory_home.db_uri).open_asks
         assert (card.proposal.harness, card.proposal.launch_mode, card.proposal.model, card.proposal.effort) == (
-            "claude_code", "own_login", PICK["model"], PICK["effort"],
+            "claude_code", "own_login", recommended["model"], PICK["effort"],
         )
-        assert (await _start_card(client, ask_id=ask_id)).status_code == 200
+        assert (await _start_card(client, ask_id=ask_id, pick=recommended)).status_code == 200
         proposed_session = str(uuid4())
         launch = await check(client, session_id=proposed_session, ask_id=ask_id, shell_effort_override="low")
         assert (launch.status_code, launch.json()["effort"]) == (200, PICK["effort"]), launch.text
     for session_id in (coordinator_session, proposed_session):
         record = read_session_record(db_uri=factory_home.db_uri, session_id=session_id).launch
         assert (record.prefill_source, record.prefill.model, record.prefill.effort) == (
-            "recommended", PICK["model"], PICK["effort"],
+            "recommended", recommended["model"], PICK["effort"],
         )
-        assert (record.launched.model, record.launched.effort, record.took) == (PICK["model"], "low", "prefill")
+        assert (record.launched.model, record.launched.effort, record.took) == (recommended["model"], "low", "prefill")
     of_coordinator, of_proposal = [
         event.data for event in events_after(db_uri=factory_home.db_uri, after=0) if event.kind == "ask.answered"
     ]
@@ -727,7 +729,7 @@ async def test_the_coordinator_and_its_proposals_open_on_no_kind_of_work_and_lau
     # the card showed, as a hand-off's does.
     assert not {"work_kind", "prefill", "prefill_source"} & of_coordinator.keys()
     assert (of_proposal["work_kind"], of_proposal["prefill_source"], of_proposal["prefill"]) == ("docs", "recommended", {
-        "harness": "claude_code", "launch_mode": "own_login", "model": PICK["model"], "effort": PICK["effort"],
+        "harness": "claude_code", "launch_mode": "own_login", "model": recommended["model"], "effort": PICK["effort"],
         "ultracode": False, "mode": "manual",
     })
 
@@ -736,7 +738,7 @@ SONNET_LOW = {"model": "claude-sonnet-5-5", "effort": "low", "ultracode": False}
 
 
 @pytest.mark.parametrize(("saved", "pick", "opened_on", "took"), [
-    (None, {**PICK, "effort": "medium"}, ("recommended", PICK["model"], PICK["effort"]), "own_pick"),
+    (None, {**PICK, "effort": "medium"}, ("recommended", "opus", PICK["effort"]), "own_pick"),
     (SONNET_LOW, SONNET_LOW, ("user_default", "claude-sonnet-5-5", "low"), "prefill"),
     (SONNET_LOW, PICK, ("user_default", "claude-sonnet-5-5", "low"), "own_pick"),
     # A saved line with nothing picked keeps Claude Code's own model and effort.
@@ -762,7 +764,7 @@ async def test_the_coordinators_launch_records_the_defaults_its_card_opened_on(
 
 
 @pytest.mark.parametrize(("saved", "pick", "opened_on", "took"), [
-    (None, {**PICK, "effort": "medium"}, ("recommended", PICK["model"], PICK["effort"]), "own_pick"),
+    (None, {**PICK, "effort": "medium"}, ("recommended", "opus", PICK["effort"]), "own_pick"),
     (SONNET_LOW, SONNET_LOW, ("user_default", "claude-sonnet-5-5", "low"), "prefill"),
     # A saved line with nothing picked keeps Claude Code's own model and effort.
     ({"model": None, "effort": None, "ultracode": False}, PICK, ("harness_default", None, None), "own_pick"),

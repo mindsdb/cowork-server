@@ -417,7 +417,8 @@ def test_a_reviewer_reads_the_doc_without_the_owners_card(monkeypatch, tmp_path,
         return capabilities
 
     async def resolved(*_a, **_kw):
-        return SimpleNamespace(), folder, ArtifactMetadata(), False
+        # True for the project's shared root, whoever owns the doc.
+        return SimpleNamespace(), folder, ArtifactMetadata(), True
 
     monkeypatch.setattr(docs, "_resolve", resolved)
     monkeypatch.setattr(docs, "artifact_capabilities", lambda *a: reviewer)
@@ -426,6 +427,15 @@ def test_a_reviewer_reads_the_doc_without_the_owners_card(monkeypatch, tmp_path,
     got = asyncio.run(docs.get_doc("local", "0" * 32, SimpleNamespace(org_mode=False)))
     assert got["card"] is None
     assert got["capabilities"] == {**reviewer, "exportFormats": ["docx", "md", "html"], "themes": True}
+
+    # In MindsHub mode only a person the doc's rule names may comment.
+    for shared in (True, False):
+        async def named(*_a, answer=shared, **_kw):
+            return answer
+
+        monkeypatch.setattr(docs, "shared_with_caller", named)
+        got = asyncio.run(docs.get_doc("p-1", "0" * 32, SimpleNamespace(org_mode=True)))
+        assert got["capabilities"]["canComment"] is shared
 
 
 def test_only_the_owner_writes_to_a_doc(monkeypatch, tmp_path, inline_units):
