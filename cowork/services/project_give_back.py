@@ -25,19 +25,27 @@ File store work, so each runs in a file store unit (run_efs_unit).
 
 from __future__ import annotations
 
+import errno
 import logging
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID
 
+from fastapi import HTTPException
+
 from cowork.common.logger import log_context
-from cowork.common.paths import dir_lstat
+from cowork.common.paths import dir_lstat, dir_rmdir
 from cowork.models.conversation import Conversation
 from cowork.models.project import Project
 from cowork.services.project_access import audiences
 from cowork.services.projects import ProjectService, display_label
+from cowork.services.shared_resources import PERSONAL_PROJECT, PROJECT, project_resource_key
+
+if TYPE_CHECKING:
+    from cowork.services.shared_resources import SharedResourceAccess
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +88,32 @@ def personal_label(source: Project) -> str:
     return f"{PERSONAL_PREFIX}{display_label(source)}"[:_DISPLAY_NAME_MAX_LEN]
 
 
-def personal_project_for(service: ProjectService, owner_user_id: str, source: Project) -> Project:
+def _personal_project_lock(
+    access: SharedResourceAccess, owner_user_id: str, source: Project
+) -> AbstractContextManager[None]:
+    """Held around finding or making ``owner_user_id``'s ``personal-<project>``
+    for ``source``, so two give-backs never make two, and around an artifact
+    give-back's whole move, so a project it made and then removes is one no
+    other give-back found meanwhile."""
+    return access.coordination_lock(PERSONAL_PROJECT, f"{owner_user_id}:{personal_label(source)}")
+
+
+def personal_project_for(
+    service: ProjectService, owner_user_id: str, source: Project, *, access: SharedResourceAccess
+) -> Project:
     """``owner_user_id``'s own private ``personal-<project>``: theirs if they
     have one, else a new one, created by them and private (no audience row).
     Its folder gets a name of its own, as any project's does."""
+    with _personal_project_lock(access, owner_user_id, source):
+        project, _made = _find_or_make_personal_project(service, owner_user_id, source)
+    return project
+
+
+def _find_or_make_personal_project(
+    service: ProjectService, owner_user_id: str, source: Project
+) -> tuple[Project, bool]:
+    """personal_project_for under the caller's lock, and whether it made the
+    project. A made project is committed before anything moves into it."""
     label = personal_label(source)
     candidates = [
         p
@@ -95,8 +125,13 @@ def personal_project_for(service: ProjectService, owner_user_id: str, source: Pr
         for project in candidates:
             audience = by_id[project.id]
             if audience.owner_user_id == owner_user_id and audience.mode == "private":
-                return project
-    name, path = service._allocate_project_dir(service._sanitize_name(f"{PERSONAL_PREFIX}{source.name}"))
+                return project, False
+    try:
+        name, path = service._allocate_project_dir(service._sanitize_name(f"{PERSONAL_PREFIX}{source.name}"))
+    except (FileNotFoundError, ValueError) as error:
+        # A missing parent or exhausted directory names are destination
+        # failures. Only a missing source artifact should produce a 404.
+        raise OSError("Could not allocate a personal project directory") from error
     project = Project(
         name=name,
         display_name=label,
@@ -109,9 +144,68 @@ def personal_project_for(service: ProjectService, owner_user_id: str, source: Pr
         service.session.commit()
     except Exception:
         service.session.rollback()
-        service._rmtree_in_root(path)
+        try:
+            with service._root_fd() as root:
+                dir_rmdir(root, service._child_name(path))
+        except OSError:
+            logger.warning("Could not remove an uncommitted project directory", exc_info=True)
         raise
-    return project
+    return project, True
+
+
+def _locked_project(service: ProjectService, project_id: UUID) -> Project | None:
+    session = service.session
+    return session.exec(
+        session.select(Project)
+        .where(Project.id == project_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).first()
+
+
+def _remove_made_personal_project(service: ProjectService, project_id: UUID, original: dict) -> None:
+    """Remove only our untouched project. Lock its row before checking for
+    dependent records. A repository, default choice or schedule can be the
+    only sign that the recipient has already started using the project.
+
+    The move unwinds its own empty directories. A single rmdir here cannot
+    erase an upload that won the race, or a folder that actually landed.
+    """
+    from cowork.models.project_access import ProjectAccess, ProjectSelection
+    from cowork.models.project_repository import ProjectRepository
+    from cowork.models.schedule import Schedule
+    from cowork.models.task_object import TaskObject
+
+    session = service.session
+    try:
+        session.rollback()
+        project = _locked_project(service, project_id)
+        if project is None or project.model_dump() != original:
+            return
+        for model in (Conversation, Schedule, TaskObject, ProjectRepository, ProjectAccess, ProjectSelection):
+            if session.exec(session.select(model).where(model.project_id == project_id).limit(1)).first():
+                return
+        path = Path(project.path)
+        with service._root_fd() as root:
+            name = service._child_name(path)
+            session.delete(project)
+            session.flush()
+            try:
+                dir_rmdir(root, name)
+            except OSError as error:
+                if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    return
+                raise
+        session.commit()
+    except Exception:
+        logger.warning(
+            "Could not remove the personal project after a failed return",
+            exc_info=True,
+            extra=log_context(project_id=project_id),
+        )
+    finally:
+        # Includes concurrent use, a failed rmdir, and a failed flush.
+        session.rollback()
 
 
 def _move_legacy_workspace(
@@ -191,18 +285,75 @@ def give_back_artifact(
     slug: str,
     owner_user_id: str,
     *,
+    access: SharedResourceAccess,
     expected_id: str | None = None,
 ) -> Project:
     """Move one artifact of ``source``'s shared root to its owner's
     ``personal-<project>``. Returns that project. With ``expected_id``, the
-    folder must still hold that artifact when the move opens it."""
+    folder must still hold that artifact when the move opens it.
+
+    A failure leaves nothing behind: a ``personal-<project>`` this call made
+    is removed again when the artifact is gone (FileNotFoundError) or the
+    move fails. It is committed before the move, so a moved artifact always
+    sits in a project that exists, and the owner's lock is held from its
+    making to its removal, so no other give-back found it meanwhile."""
+    from cowork.models.shared_resource import SharedResourceAttribution
+    from cowork.services.artifact_move import FolderMoveRefused
+    from cowork.services.artifact_ownership import artifact_resource_key
+    from cowork.services.project_access import owns_project, project_audience
+    from cowork.services.shared_resources import ARTIFACT
     from cowork.services.task_objects import TaskObjectService
 
-    dest = personal_project_for(service, owner_user_id, source)
-    task_objects = TaskObjectService(service.session)
-    if task_objects.give_back_artifact(source, dest, slug, expected_id=expected_id) is None:
-        raise FileNotFoundError("Artifact not found")
-    return dest
+    session = service.session
+    source_id, source_path, label = source.id, source.path, personal_label(source)
+    with _personal_project_lock(access, owner_user_id, source), ExitStack() as locks:
+        dest, made = _find_or_make_personal_project(service, owner_user_id, source)
+        dest_id, dest_path = dest.id, dest.path
+        original = dest.model_dump() if made else None
+        try:
+            # Rename and delete coordinate by project id. Order both ids the
+            # same way for opposite-direction moves. Sharing locks the row.
+            ids = sorted((source_id, dest_id))
+            for project_id in ids:
+                locks.enter_context(access.coordination_lock(PROJECT, project_resource_key(project_id)))
+            # Discard the identity map's pre-wait audience and attribution.
+            # This unit has made no pending writes.
+            session.rollback()
+            projects = {pid: _locked_project(service, pid) for pid in ids}
+            current, target = projects[source_id], projects[dest_id]
+            if (
+                current is None or current.path != source_path or personal_label(current) != label
+                or not owns_project(session, current)
+                or target is None or target.path != dest_path or target.display_name != label
+                or target.created_by != owner_user_id
+            ):
+                raise FolderMoveRefused("A project changed while waiting to return the artifact")
+            audience = project_audience(session, target)
+            if audience.owner_user_id != owner_user_id or audience.mode != "private":
+                raise FolderMoveRefused("The destination is no longer private to the artifact owner")
+            # A different person could now own a new artifact at the same
+            # name. Keep the recorded owner stable through the rename.
+            owner = session.exec(
+                session.select(SharedResourceAttribution)
+                .where(
+                    SharedResourceAttribution.resource_kind == ARTIFACT,
+                    SharedResourceAttribution.resource_key == artifact_resource_key(source_id, slug),
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).first()
+            if owner is None:
+                raise FileNotFoundError("Artifact not found")
+            if owner.created_by_id != owner_user_id:
+                raise FolderMoveRefused("The recorded artifact owner changed")
+            moved = TaskObjectService(session).give_back_artifact(current, target, slug, expected_id=expected_id)
+            if moved is None:
+                raise FileNotFoundError("Artifact not found")
+            return target
+        except BaseException:
+            if original is not None:
+                _remove_made_personal_project(service, dest_id, original)
+            raise
 
 
 def _others_conversations(service: ProjectService, project: Project, actor_id: str) -> list[Conversation]:
@@ -282,7 +433,9 @@ def delete_impact(service: ProjectService, project: Project, actor_id: str) -> G
     return impact
 
 
-def give_back_for_delete(service: ProjectService, project: Project, actor_id: str) -> GiveBack:
+def give_back_for_delete(
+    service: ProjectService, project: Project, actor_id: str, *, access: SharedResourceAccess
+) -> GiveBack:
     """Give everything of other people's in ``project`` back to them, before
     the project is deleted: their conversations (with the artifacts they own),
     any other artifact they own in its shared root, and their schedules."""
@@ -291,7 +444,7 @@ def give_back_for_delete(service: ProjectService, project: Project, actor_id: st
 
     def dest_for(user_id: str) -> Project:
         if user_id not in destinations:
-            destinations[user_id] = personal_project_for(service, user_id, project)
+            destinations[user_id] = personal_project_for(service, user_id, project, access=access)
         return destinations[user_id]
 
     for conversation in _others_conversations(service, project, actor_id):
@@ -315,7 +468,9 @@ def give_back_for_delete(service: ProjectService, project: Project, actor_id: st
     return returned
 
 
-def give_back_unshared(service: ProjectService, project: Project, owner_id: str | None) -> int:
+def give_back_unshared(
+    service: ProjectService, project: Project, owner_id: str | None, *, access: SharedResourceAccess
+) -> int:
     """Give back the conversations and schedules of everyone a sharing save
     just took out of ``project``: anyone but its owner who isn't named in its audience now,
     while it isn't shared with everyone. Someone it is still shared with
@@ -329,18 +484,29 @@ def give_back_unshared(service: ProjectService, project: Project, owner_id: str 
         return 0
     keep = {u.lower() for u in audience.allowed_user_ids}
     moved = 0
-    destinations: dict[str, Project] = {}
+    destinations: dict[str, Project | None] = {}
 
-    def dest_for(user_id: str) -> Project:
+    def dest_for(user_id: str) -> Project | None:
         if user_id not in destinations:
-            destinations[user_id] = personal_project_for(service, user_id, project)
+            try:
+                destinations[user_id] = personal_project_for(service, user_id, project, access=access)
+            except HTTPException as error:
+                if error.status_code != 503:
+                    raise
+                # The audience is committed. A busy lock defers this member's
+                # return to their next listing without losing share notices.
+                logger.warning("Personal project busy after sharing", extra=log_context(project_id=project.id))
+                destinations[user_id] = None
         return destinations[user_id]
 
     for conversation in _others_conversations(service, project, owner_id or ""):
         if conversation.created_by.lower() in keep:
             continue
         try:
-            give_back_conversation(service, conversation, project, dest_for(conversation.created_by))
+            dest = dest_for(conversation.created_by)
+            if dest is None:
+                continue
+            give_back_conversation(service, conversation, project, dest)
         except OSError:
             # The conversation stays with its workspace; the person's next
             # listing gives it back (give_back_stranded).
@@ -352,8 +518,8 @@ def give_back_unshared(service: ProjectService, project: Project, owner_id: str 
             continue
         moved += 1
     for user_id in {s.created_by for s in _others_schedules(service, project, owner_id or "")}:
-        if user_id.lower() not in keep:
-            give_back_schedules(service, project, user_id, dest_for(user_id))
+        if user_id.lower() not in keep and (dest := dest_for(user_id)) is not None:
+            give_back_schedules(service, project, user_id, dest)
     service.session.commit()
     return moved
 
@@ -389,7 +555,7 @@ def stranded_project_ids(service: ProjectService, visible_ids: set[UUID]) -> set
     return {p.id for p in projects if lost_access(viewer, by_id[p.id])}
 
 
-def give_back_stranded(service: ProjectService, project_ids: set[UUID]) -> int:
+def give_back_stranded(service: ProjectService, project_ids: set[UUID], *, access: SharedResourceAccess) -> int:
     """Give the person's conversations and schedules in ``project_ids``
     (projects they can no longer see) back to their own
     ``personal-<project>``. Returns how many conversations moved. A failure
@@ -410,7 +576,7 @@ def give_back_stranded(service: ProjectService, project_ids: set[UUID]) -> int:
         if source is None:
             continue
         try:
-            dest = personal_project_for(service, user_id, source)
+            dest = personal_project_for(service, user_id, source, access=access)
             for conversation in by_project.get(project_id, []):
                 try:
                     give_back_conversation(service, conversation, source, dest)

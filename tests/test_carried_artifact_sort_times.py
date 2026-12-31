@@ -50,6 +50,7 @@ pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
 def test_returned_workspace_is_listed_after_backfill(client, org, held_roots, merge):  # noqa: F811
     from cowork.services.project_give_back import give_back_conversation, personal_project_for
     from cowork.services.projects import ProjectService
+    from test_private_projects import _access
     from test_project_files_artifact_roots import _conversation
 
     held_roots()
@@ -62,7 +63,7 @@ def test_returned_workspace_is_listed_after_backfill(client, org, held_roots, me
         session = ScopedSession(raw, TenantScope(org_mode=True, org_id=org, user_id=ALICE))
         service = ProjectService(session)
         source = session.get(Project, source_id)
-        dest = personal_project_for(service, BOB, source)
+        dest = personal_project_for(service, BOB, source, access=_access(service))
         dest_id = dest.id
         if merge:
             (Path(dest.path) / workspace).mkdir(parents=True)
