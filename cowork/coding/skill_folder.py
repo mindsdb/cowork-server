@@ -144,8 +144,15 @@ class TeamSkillFolders:
         return _document(folder, files=files, selected=request.path, content=request.content, data=data)
 
     def _folder_source(self, source_id: str, *, missing: SkillFolderRefusal) -> TeamSkillSource:
+        # A source's id is one bare name (a UUID), so ``basename`` changes none, and an id it would change names no
+        # source, which refuses as ``missing`` as below. It is here because Snyk counts a returned path leaf as a
+        # sanitizer, and then treats the source that id selects, and the clone ``discover_guidance_items`` walks, as
+        # clean.
+        key = os.path.basename(source_id)
+        if key != source_id:
+            raise SkillFolderRefused(missing)
         try:
-            source = self.library.store.get(source_id)
+            source = self.library.store.get(key)
         except KeyError as error:
             raise SkillFolderRefused(missing) from error
         if not is_local_git_source(source.repository):
