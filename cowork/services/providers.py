@@ -1216,9 +1216,9 @@ async def fetch_org_model_catalog(
 #     3. POST /api/v1/settings/raw    → SettingService.bulk_upsert
 #     4. cowork/migrations.py (first-boot .env→DB seed)
 #     5. cowork/main/minds-auth.ts (login / token refresh) — excludes models
-#   Two more write settings but only their own fixed keys: channels.py
-#   (`channels_harness`) and the `minds_model_enabled` / `minds_image_model_enabled`
-#   / `minds_model_restricted` refresh in settings.py.
+#   One more writes settings but only its own fixed keys: the
+#   `minds_model_enabled` / `minds_image_model_enabled` / `minds_model_restricted`
+#   refresh in settings.py.
 #
 #   OUT OF REACH of this gate: the standalone `anton` CLI reads models from
 #   ~/.anton/.env directly and never touches this DB (ENG-1140 covers its
@@ -1552,7 +1552,7 @@ def persist_org_model_availability(
         session, scope, prior.minds_audio_model_enabled, listing, member_restricted=restricted,
     ) or changed
     changed = persist_decision_model_map(session, scope, prior.minds_decision_model_enabled, listing) or changed
-    # No member in scope (a channel turn's refresh): only the org rows are written.
+    # No member in scope (a shared schedule's refresh): only the org rows are written.
     if not scope.user_id:
         return changed
     return persist_member_restrictions(session, scope, prior=prior, listing=listing) or changed

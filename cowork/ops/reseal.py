@@ -17,7 +17,7 @@ it:
    as a saved connection (SavedRecord), naming each path. Agent code that ran before the code
    sandbox could have planted any of them, to send these writes into another person's space. It
    also stops at a vault folder it would write in that this user doesn't own or can't write;
-3. opens every record, and every sealed setting, channel credential and live-app preview cookie,
+3. opens every record, and every sealed setting and live-app preview cookie,
    with the key file's keys and the legacy key: ``--old-key-file``, else ``COWORK_MASTER_KEY``,
    else the file at ``MASTER_KEY_PATH``. A record is sealed when it carries the mark
    SealedDataVault.save writes and each value outside its bookkeeping fields is sealed, and plain
@@ -27,13 +27,13 @@ it:
    aside: Fernet opens a token with stray whitespace around it, as a hand edit can leave, and the
    shape test refuses that, and a token cut short or sealed under a key it doesn't hold is then
    refused as one no key opens, never saved again as plain text. It stops, changing nothing, at a
-   record that is neither, and when a record, setting or credential opens with none, naming
+   record that is neither, and when a record or setting opens with none, naming
    every one; when a record, sealed, would make a file larger than the server reads
    (cowork.common.record_files.MAX_RECORD_BYTES); and when a setting outside those opens with the
-   legacy key or an older key in the key file but not with its first key. A channel plugin that
-   failed to import leaves its credentials out of cowork.services.sealing.sealed_setting_keys, and
-   such a row would stop opening once step 5 deletes the legacy key, or a rotation drops the older
-   key from the file. A preview cookie no key opens is cleared: the preview already reads one as no
+   legacy key or an older key in the key file but not with its first key.
+   Such a row, as a bot password of a removed channel in a database this release hasn't upgraded
+   yet, would stop opening once step 5 deletes the legacy key, or a rotation drops the older key
+   from the file. A preview cookie no key opens is cleared: the preview already reads one as no
    grant (cowork.services.live_app_preview);
 4. records that sealing was turned on (cowork.services.sealing.SEALING_MARKER_KEY), then writes
    every record through the sealed vault with its own ``secure_keys``, absent where it was absent,
@@ -523,8 +523,8 @@ def reseal(*, managed_vault: Path | None, old_key_file: Path | None) -> str:
                 "aren't among the settings the re-seal seals, so they would stop opening once that key goes. "
                 "It changed nothing:"
                 + _listed(settings.stranded)
-                + "\nA channel plugin that failed to import leaves its credentials out: fix the error logged above, "
-                "then run this again."
+                + "\nStart Cowork once as before, so it erases the bot passwords of the channels it no longer has "
+                "(rows named channel.*), then run this again."
             )
         cookies = session.exec(select(LiveAppPreview).where(LiveAppPreview.viewer_cookie.is_not(None))).all()
         marker = session.exec(
@@ -566,8 +566,8 @@ def reseal(*, managed_vault: Path | None, old_key_file: Path | None) -> str:
             ) from error
 
     lines = [
-        f"Sealed {len(records)} saved connection(s) in {len(found)} vault(s), {len(settings.sealed)} setting(s) and "
-        f"channel credential(s), and {len(cookies) - cleared} live-app preview cookie(s) under the key file's first key.",
+        f"Sealed {len(records)} saved connection(s) in {len(found)} vault(s), {len(settings.sealed)} setting(s) "
+        f"and {len(cookies) - cleared} live-app preview cookie(s) under the key file's first key.",
     ]
     if cleared:
         lines.append(f"Cleared {cleared} preview cookie(s) no key opened; those previews ask to sign in again.")

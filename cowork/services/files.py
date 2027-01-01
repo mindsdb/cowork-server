@@ -747,8 +747,8 @@ def upload_basename(*, name: str | None) -> str | None:
 
     Keeping only the last component stops ``../`` or an absolute path from
     leaving the file's own folder; ``.`` and ``..`` would name that folder or
-    the files root itself. Uploads and channel attachments both go through
-    here before store_file.
+    the files root itself. Uploads go through here before
+    store_file.
     """
     basename = Path(name or "").name.strip()
     return None if basename in ("", ".", "..") else basename

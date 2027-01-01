@@ -2,7 +2,7 @@
 
 With a key file, its keys alone seal and open the server's secrets, a key file
 that won't read stops the start naming the cause and line, and every sealed
-setting, channel credential and saved connection must open before the server
+setting and saved connection must open before the server
 serves. Without one, a deployment sealed earlier doesn't start, and no legacy
 key is made beside its data. Org tenancy reads no vault either way, and a
 deployment that never turned sealing on starts as it always has.
@@ -21,13 +21,9 @@ import sqlalchemy as sa
 from anton.core.datasources.data_vault import LocalDataVault
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from fastapi import FastAPI
-from sqlalchemy import create_engine
-from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel
 
 import cowork.server as server
-from cowork.channels.plugin import ChannelPlugin, CredentialField, CredentialSchema
-from cowork.channels.registry import PluginRegistry
 from cowork.common.encryption import (
     KeyFileError,
     UnopenableSettingError,
@@ -38,14 +34,11 @@ from cowork.common.encryption import (
     warn_ignored_key_settings,
 )
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
 from cowork.db.session import get_engine
 from cowork.models.setting import Setting
 from cowork.services import sealing
-from cowork.services.channels import ChannelConfigService
 from cowork.services.connectors.sealed_vault import SealedDataVault
 from cowork.services.settings import SettingService
-from tests._fakes import units_on_engine
 
 CANARY = "zx-canary-7784"
 # A person's partition folder under the shared root, which holds their vault.
@@ -191,9 +184,6 @@ def test_a_key_file_overrides_the_legacy_key_lines_in_cowork_homes_env(monkeypat
     assert settings.master_key not in caplog.text
 
 
-# ── settings and channel credentials ────────────────────────────────────────
-
-
 def test_a_setting_the_key_file_doesnt_open_raises_instead_of_reading_unset(key_file):
     foreign = Fernet(Fernet.generate_key())
     row = Setting(key="anthropic_api_key", value=foreign.encrypt(CANARY.encode()).decode())
@@ -202,39 +192,6 @@ def test_a_setting_the_key_file_doesnt_open_raises_instead_of_reading_unset(key_
         SettingService._load([row])
 
     assert "anthropic_api_key" in str(raised.value) and CANARY not in str(raised.value)
-
-
-@pytest.fixture
-def channel_service(monkeypatch):
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    SQLModel.metadata.create_all(engine)
-    units_on_engine(monkeypatch, engine)
-    registry = PluginRegistry()
-    registry.register(
-        ChannelPlugin(
-            channel_type="slack",
-            display_name="Slack",
-            factory=lambda **_kwargs: None,
-            credentials=CredentialSchema(fields=(CredentialField(name="bot_token", label="Bot token"),)),
-        )
-    )
-    session = Session(engine)
-    yield ChannelConfigService(ScopedSession(session, LOCAL_SCOPE), registry=registry), session
-    session.close()
-
-
-def test_a_channel_secret_is_sealed_under_the_key_file(key_file, channel_service):
-    service, session = channel_service
-
-    service.set_config("slack", {"bot_token": "xoxb-real"})
-
-    row = session.query(Setting).filter(Setting.key == "channel.slack.bot_token").one()
-    assert Fernet(key_file.read_bytes().strip()).decrypt(row.value.encode()) == b"xoxb-real"
-    assert service.load_credentials("slack") == {"bot_token": "xoxb-real"}
-    row.value = Fernet(Fernet.generate_key()).encrypt(b"xoxb-real").decode()
-    session.commit()
-    with pytest.raises(UnopenableSettingError, match="channel.slack.bot_token"):
-        service.load_credentials("slack")
 
 
 # ── with a key file: every sealed thing must open ───────────────────────────

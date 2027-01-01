@@ -1925,5 +1925,5 @@ def test_the_shutdown_waits_for_a_page_only_after_the_turn_keys_and_the_turns():
     # Read from the source, like the other lifespan-order tests.
     source = inspect.getsource(server.lifespan)
     steps = ["findings_sync_task.cancel()", "create_task(_revoke_turn_keys())", "await registry.shutdown()",
-             "await revoking_turn_keys", "await _cancel_and_wait(findings_sync_task)", "await app.state.channel_ingress.stop_all()"]
+             "await revoking_turn_keys", "await _cancel_and_wait(findings_sync_task)"]
     assert [source.index(step) for step in steps] == sorted(source.index(step) for step in steps)

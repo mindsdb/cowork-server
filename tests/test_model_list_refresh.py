@@ -1,6 +1,6 @@
 """Unattended turns refresh a stale saved model list first (cowork.services.model_list_refresh).
 
-A channel message or a scheduled run resolves its model from the saved
+A scheduled run resolves its model from the saved
 MindsHub model list. When that copy is older than the window it is refreshed
 from MindsHub first, so a model zero data retention now blocks is not picked.
 A failed refresh never stops the turn. A turn refused for ZDR refreshes it at once.
@@ -169,7 +169,7 @@ def test_a_zdr_refusal_refreshes_a_list_the_window_calls_fresh(session, org):
 
     assert len(org.fetched) == 1
     assert _blocked(session, scope) == [MINDS_FREE_MODEL]
-    # It counts as a refresh, so a channel turn right after asks nothing.
+    # It counts as a refresh, so a turn right after asks nothing.
     asyncio.run(refresh.refresh_saved_model_list_if_stale(scope))
     assert len(org.fetched) == 1
 
