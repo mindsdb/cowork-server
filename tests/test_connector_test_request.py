@@ -806,6 +806,50 @@ class TestAWriteApprovalRuleHoldsATestStep:
         outcome, _api = await run(with_url("https://api.example.com/v1/orders"))
         assert outcome.preview is not None
 
+    @staticmethod
+    def _refused(rule: str, path: str) -> bool:
+        """Whether ``rule``'s path refuses a POST to ``path`` on the same host."""
+        [parsed] = parse_http_write_rules(f"POST https://api.example.com{rule}")
+        step = connector_test_run._build_step("data", {"method": "POST", "url": f"https://api.example.com{path}"}, {})
+        try:
+            connector_test_run.refuse_held_step(step, (parsed,))
+        except ConnectorTestError:
+            return True
+        return False
+
+    @pytest.mark.parametrize("escaped", ["%2A", "%2a", "%3F", "%23", "%20", "%09", "%0A", "%C2%A0", "%E3%80%80"])
+    def test_an_escaped_character_in_a_rule_holds_only_itself(self, escaped):
+        """An escaped wildcard or space is one exact character, so the address one character away stays free."""
+        assert self._refused(f"/v1/{escaped}", f"/v1/{escaped}")
+        assert self._refused(f"/v1/a{escaped}b", f"/v1/a{escaped}b")
+        for other in ("x", "-", "%40", "%21"):
+            assert not self._refused(f"/v1/{escaped}", f"/v1/{other}"), other
+            assert not self._refused(f"/v1/a{escaped}b", f"/v1/a{other}b"), other
+
+    def test_an_escaped_star_holds_a_star_written_either_way(self):
+        assert self._refused("/v1/%2A", "/v1/*") and self._refused("/v1/a%2Ab", "/v1/a*b")
+
+    @pytest.mark.parametrize("escaped", ["%2A", "%3F", "%23", "%20", "%C2%A0"])
+    @pytest.mark.parametrize("rule", ["/v1/a?b", "/v1/a*b", "/v1/**", "/%76%31/a?b"])
+    def test_a_rules_own_wildcard_holds_an_escaped_character(self, rule, escaped):
+        assert self._refused(rule, f"/v1/a{escaped}b")
+
+    def test_a_plain_address_is_refused_only_when_anton_holds_it(self):
+        """Rules and addresses in plain characters have one spelling, so beyond
+        a trailing slash nothing but anton's own answer may refuse one."""
+        pick = random.Random(4545).choice
+        parts, globs = ["v1", "v2", "orders", "order", "7", "my-list", "a~b"], ["*", "**", "?rders", "v?", "order*", "*s"]
+        seen = {True: 0, False: 0}
+        for _ in range(3000):
+            path = [pick(parts) for _ in range(pick([1, 2, 3]))]
+            rule = "/" + "/".join(pick([part, part, pick(parts), pick(globs)]) for part in path)
+            url = "https://api.example.com/" + "/".join(path)
+            [parsed] = parse_http_write_rules(f"POST https://api.example.com{rule}")
+            held = any(http_write_rule_matches(parsed, method="POST", url=u) for u in (url, url + "/"))
+            assert self._refused(rule, url.removeprefix("https://api.example.com")) is held, (rule, url)
+            seen[held] += 1
+        assert min(seen.values()) > 500
+
     def test_no_combination_anton_holds_is_ever_let_through(self):
         """Rules and URLs are put together from the same pieces, so many match.
         anton's own matcher says which, on the text as written."""

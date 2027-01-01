@@ -829,9 +829,30 @@ def _decoded(text: str) -> list[str]:
     return plain + [unicodedata.normalize("NFC", each) for each in plain]
 
 
+#: Runs of escapes, unescaped together so a character of several bytes stays whole.
+_ESCAPES = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+#: Where the private-use characters that stand for a special character begin.
+_STAND_INS = 0xF0000
+
+
+def _stand_in(text: str) -> str:
+    """``text`` with each character a glob or a URL reads specially (``*``,
+    ``?``, ``#`` and whitespace) as its own private-use character, which
+    anton's matcher compares like any letter."""
+    return "".join(chr(_STAND_INS + ord(c)) if c in "*?#" or c.isspace() else c for c in text)
+
+
+def _decoded_literally(text: str) -> list[str]:
+    """``text`` unescaped, with a special character that came out of an escape
+    standing for itself; as decoded and composed."""
+    plain = _ESCAPES.sub(lambda run: _stand_in(unquote(run.group())), text)
+    return [plain, unicodedata.normalize("NFC", plain)]
+
+
 def _rule_spellings(rule: HttpWriteRule) -> list[HttpWriteRule]:
     """``rule`` as the operator wrote it, then its other spellings: the
-    host in each form, and each of those decoded and in composed Unicode.
+    host in each form, and each of those decoded and in composed Unicode. Only
+    a ``*`` or ``?`` the operator wrote unescaped is a wildcard.
 
     A spelling may only add what is held. ``**`` in the host part can reach
     into the path, so there only the text before it is rewritten.
@@ -844,10 +865,9 @@ def _rule_spellings(rule: HttpWriteRule) -> list[HttpWriteRule]:
         # What the host ends with before ``**`` is not a trailing dot or an empty port.
         end = authority[-1:] if after.startswith("**") and authority.endswith((".", ":")) else ""
         globs += [scheme + separator + _authority_in_form(authority, form) + end + after for form in _HOST_FORMS]
-    # An escaped ``*`` is one character, not a wildcard.
-    globs += [decoded for glob in globs for decoded in _decoded(re.sub("%2[Aa]", "?", glob))]
-    # A rule cannot hold a space, so a decoded one matches as any character.
-    globs = [re.sub(r"\s", "?", glob) for glob in globs]
+    globs += [decoded for glob in globs for decoded in _decoded_literally(glob)]
+    # A rule cannot hold a space, which a host's Unicode form can bring too.
+    globs = [re.sub(r"\s", lambda space: _stand_in(space.group()), glob) for glob in globs]
     return [HttpWriteRule(method=rule.method, url_glob=glob) for glob in dict.fromkeys(globs)]
 
 
@@ -867,9 +887,10 @@ def _authorities(url: httpx.URL) -> list[str]:
 def _url_spellings(step: _Step) -> list[str]:
     """The step's URL as written, then its other spellings: the path decoded
     and as written, with and without a trailing slash, under every spelling of
-    the authority. anton matches the text it is given."""
+    the authority. anton matches the text it is given. A ``*`` in an address
+    is never a wildcard, so it stands for itself however it is written."""
     written = _written_path(step.url)
-    paths = {written, *_decoded(written)}
+    paths = {written, *_decoded(written), *(_stand_in(path) for path in _decoded_literally(written))}
     paths |= {path.rstrip("/") if path.endswith("/") else path + "/" for path in paths}
     return [step.url_text, *(authority + path for authority in _authorities(step.url) for path in paths)]
 
