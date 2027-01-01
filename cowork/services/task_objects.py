@@ -718,9 +718,8 @@ def record_new_artifacts(
     sanitized line keeps only those.
     """
     org_mode = bool(getattr(session.scope, "org_mode", False))
-    # A channel conversation has no creator, and its turn end checks the
-    # listed folders even when it created none, so warn only when a created
-    # folder is left without an owner.
+    # A turn end checks the listed folders even when it created none, so warn
+    # only when a created folder is left without an owner.
     if org_mode and not creator and slugs:
         logger.warning(
             "artifact owner not recorded: conversation %s has no creator", conversation_id

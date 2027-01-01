@@ -250,7 +250,7 @@ async def test_continue_is_due_whatever_came_before_the_answer(api, factory_home
     "build_handed_off_next",
     # Debug on a Codex tab does the same.
     "debug_handed_off_next",
-    # Review's line turn hands off final without reporting its Ask for reviews step.
+    # Review's line turn hands off final, with no step to report after its Sign-off.
     "review_handed_off_final",
 ])
 async def test_a_turn_after_the_answer_ends_continue(api, factory_home, factory_work_item_project, monkeypatch, case):

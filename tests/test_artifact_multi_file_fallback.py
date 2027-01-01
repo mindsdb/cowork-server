@@ -70,21 +70,6 @@ def test_drafts_serve_as_before(no_bundle):
     assert artifact_bundle.serves_as_bundle(ArtifactMetadata.model_validate({"type": "html-app"})) is False
 
 
-def test_a_channel_turn_sends_the_page_itself(no_bundle, tmp_path):
-    from cowork.channels.runtime import TurnFile, read_turn_files
-    from cowork.services.artifact_roots import project_artifacts_base
-
-    project = tmp_path / "project"
-    project.mkdir()
-    folder = project_artifacts_base(str(project)) / "deck"
-    (folder / "assets").mkdir(parents=True)
-    (folder / "index.html").write_text(PAGE)
-    (folder / "assets" / "logo.svg").write_text(LOGO)
-    (folder / "metadata.json").write_text(json.dumps({"type": "html-app", "primary": "index.html"}))
-    files = read_turn_files(project_path=str(project), paths=[str(folder / "index.html")], max_bytes=1 << 20)
-    assert files == [TurnFile(filename="index.html", data=PAGE.encode())]
-
-
 # ── the switch ────────────────────────────────────────────────────────────
 
 

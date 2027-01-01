@@ -128,10 +128,6 @@ PUBLISH_IN_THE_PERSONS_NAME = (
     "publish an artifact, or change what a published one shows or who may open it, with the person's "
     "publishing key, so the agent makes its own content public in the person's name"
 )
-ROUTE_OUTSIDE_MESSAGES = (
-    "bind a messaging channel's outside group or thread to a project or chat, with the instructions and "
-    "trigger rule the caller wrote, so outside messages prompt the agent there"
-)
 #: A page in a desktop preview frame holding the bearer token is the caller
 #: these two keep out. They were exempt while agent code on this computer was
 #: the only bearer-only caller considered.
@@ -140,8 +136,8 @@ CHANGE_THE_PERSONS_WORK = (
     "comments, pins, comparisons or analytics in their name"
 )
 STOP_THE_PERSONS_WORK = (
-    "take down the person's publication, delete or pause a scheduled task, detach a channel binding "
-    "or a chat's folder, withdraw a picked file, take back an added message, or cancel a running turn"
+    "take down the person's publication, delete or pause a scheduled task, detach "
+    "a chat's folder, withdraw a picked file, take back an added message, or cancel a running turn"
 )
 
 #: (path, methods) -> what a caller holding the bearer token alone (agent code
@@ -156,6 +152,12 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/kind-of-work/{work_kind}", ("PUT",)): "change the harness, model and starting mode for future work",
     ("/api/v1/factory/kind-of-work/{work_kind}", ("DELETE",)): "remove the user's picks for this kind of work",
     ("/api/v1/factory/kind-of-work/{work_kind}/reset", ("POST",)): "replace a kind's picks with Factory's shipped values",
+    ("/api/v1/factory/kind-stages/{work_kind}/{flow_agent}", ("PUT",)): (
+        "change the skill a stage runs, or take away the stops at which its agent waits for the person"
+    ),
+    ("/api/v1/factory/kind-stages/{work_kind}/reset", ("POST",)): (
+        "delete the user's version of a kind, and the stops it gives the kind's stages"
+    ),
     ("/api/v1/factory/default-picks/{harness}", ("PUT",)): "change the user's harness defaults across their projects",
     ("/api/v1/factory/default-picks/{harness}", ("DELETE",)): "remove the user's harness defaults across their projects",
     ("/api/v1/factory/library/pages/{page_id}", ("DELETE",)): "archive another session's Library page, out of every list and agent read",
@@ -717,17 +719,6 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/browse/approve", ("POST",)): "approve a step the agent's browser held for the person's approval",
     ("/api/v1/browse/decline", ("POST",)): "skip a step the agent's browser held, answering for the person",
-    # Messaging channels.
-    ("/api/v1/channels/{channel_type}/config", ("PUT",)): (
-        "point a messaging channel at a workspace and token the caller supplies, so outside messages reach the agent"
-    ),
-    ("/api/v1/channels/{channel_type}/config", ("DELETE",)): "remove a messaging channel's configuration and token",
-    ("/api/v1/channels/{channel_type}/setup", ("POST",)): (
-        "start a messaging channel, so people outside the app can message the agent"
-    ),
-    ("/api/v1/channels/{channel_type}/teardown", ("POST",)): "stop a messaging channel",
-    ("/api/v1/channels/bindings", ("POST",)): ROUTE_OUTSIDE_MESSAGES,
-    ("/api/v1/channels/bindings/{binding_id}", ("PATCH",)): ROUTE_OUTSIDE_MESSAGES,
     # Anton: start or steer a chat's work, as the Code mode prompt routes do.
     ("/api/v1/responses/", ("POST",)): PROMPT_AN_ANTON_CHAT,
     ("/api/v1/responses/addon", ("POST",)): PROMPT_AN_ANTON_CHAT,
@@ -829,11 +820,6 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/publish/stats", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/stats/tracking", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/publish/stats/tracking", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
-    ("/api/v1/channels/agent", ("PUT",)): (
-        "switch the agent messaging channels run on, which detaches every channel's chats from their "
-        "conversations"
-    ),
-    ("/api/v1/channels/bindings/{binding_id}", ("DELETE",)): STOP_THE_PERSONS_WORK,
     ("/api/v1/conversations/", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/tasks/", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/conversations/{conversation_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
@@ -966,8 +952,7 @@ SIGNED_IN_ONLY = (
     "set to trust, which the desktop app never sets"
 )
 CALLER_WITHOUT_THE_PROOF = (
-    "its caller is a messaging platform, which signs the body, or a cloud pod, with its turn's key, "
-    "and neither ever holds the proof"
+    "its caller is a cloud pod, with its turn's key, which never holds the proof"
 )
 
 DESKTOP_MAIN_LAUNCH = (
@@ -1040,13 +1025,6 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/browse/tabs/close", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/browse/close", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/browse/decisions", ("POST",)): CALLER_WITHOUT_THE_PROOF,
-    # Messaging channels.
-    ("/api/v1/channels/{channel_type}/reload", ("POST",)): CHANGES_NOTHING,
-    ("/api/v1/channels/{channel_type}/test-connection", ("POST",)): CHANGES_NOTHING,
-    ("/api/v1/channels/discord/interactions", ("POST",)): CALLER_WITHOUT_THE_PROOF,
-    ("/api/v1/channels/slack/events", ("POST",)): CALLER_WITHOUT_THE_PROOF,
-    ("/api/v1/channels/telegram/webhook", ("POST",)): CALLER_WITHOUT_THE_PROOF,
-    ("/api/v1/channels/whatsapp/webhook", ("GET", "POST")): CALLER_WITHOUT_THE_PROOF,
     # Writes the sent blocks as Markdown and HTML for the person's clipboard;
     # nothing is stored. A POST only because the blocks ride in the body.
     ("/api/v1/docs/{project_ref}/{artifact_id}/clipboard", ("POST",)): CHANGES_NOTHING,

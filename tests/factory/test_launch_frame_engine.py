@@ -105,7 +105,8 @@ def test_the_part_label_comes_from_the_go_that_launched_the_session(store):
 @pytest.mark.parametrize("part_label", [None, "api"])
 def test_a_codex_builds_frame_lists_the_stops_its_launch_pinned(store, shared_context_off, part_label):
     """A Build that keeps its declared steps owns the stage, so a label no split names doesn't make it a part."""
-    steps, _ = resolve_steps(declaration="design: Design (stop), code", flow_agent="build", work_kind="feature")
+    steps, _ = resolve_steps(declaration="design: Design (stop), code", flow_agent="build", work_kind="feature",
+                             edits=False)
     session_id = launched_build(store, stage_steps=steps)
     if part_label:
         go_launched(store, session_id=session_id, part_label=part_label)

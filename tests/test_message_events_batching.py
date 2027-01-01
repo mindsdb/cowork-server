@@ -268,7 +268,7 @@ def test_replay_history_rebuilds_the_same_cells(engine, session, conversation):
     [_exec_end(), _result("late")],
 ], ids=["reset", "exec"])
 def test_replay_history_ignores_answer_committed_after_messages_read(engine, session, conversation, late_events):
-    """A channel answer can commit while a UI turn reads its replay history.
+    """Another answer can commit while a UI turn reads its replay history.
     Its events must not enter the cells until its messages enter the history."""
     original_events = [_exec_end(), _result("first")]
     question = _add_message(session, conversation, role=Role.user, content="q", seq=0, events=[])

@@ -1401,7 +1401,7 @@ async def test_a_codex_tab_in_a_plain_folder_keeps_the_steps_its_skill_declares(
     assert [step["id"] for step in launch.data["stage_steps"]] == [
         "draft", "ticket_draft", "design", "sign_off", "create_ticket",
     ]
-    assert "design (skill stop)" in go.json()["memory_md"]
+    assert 'design ("Design", skill stop)' in go.json()["memory_md"]
 
 
 async def test_the_coordinator_never_starts_as_a_codex_engine_session(api, factory_home, factory_work_item_project):

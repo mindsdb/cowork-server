@@ -85,9 +85,9 @@ def test_the_tool_serves_exactly_the_harnesses_that_get_the_sign_off_line(harnes
 
 def test_the_description_names_when_each_agent_calls_it():
     # Review pushes its fixes before its own sign-off, so a single "after your sign-off" would leave them unpushed.
-    moments = ("Build calls it once per repository after Sign off; Debug after its Fix step and Sign off; Review at"
-               " Push fixes, after its fix plan is approved, to push its fixes to the open PR or open one where none"
-               " exists.")
+    moments = ("Build calls it once per repository after Sign off; Debug after its Fix step and Sign off; Review after"
+               " its fix plan is approved and before its Sign-off, to push its fixes to the open PR or open one where"
+               " none exists.")
     assert moments in PR_CREATE_DRAFT.description
     assert "after your sign-off" not in PR_CREATE_DRAFT.description
     assert "Include test_result for this repository's changes" in PR_CREATE_DRAFT.description

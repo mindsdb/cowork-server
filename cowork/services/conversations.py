@@ -34,7 +34,6 @@ from cowork.models.project import Project
 from cowork.schemas.conversations import ConversationItemsPage
 from cowork.schemas.figure_sources import EarlierAnswer
 from cowork.schemas.responses import Role, TurnPick
-from cowork.services.channel_bindings import ChannelBindingService
 from cowork.services.schedules import ScheduleService
 from cowork.services.scratchpad_sessions import remove_conversation_sessions
 from cowork.services.task_objects import TaskObjectService
@@ -645,12 +644,10 @@ class ConversationService:
         harness: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
-        channel_type: str | None = None,
     ) -> Conversation:
         """`conversation_id` lets the caller adopt a client-allocated id —
         the composer allocates one up front so attachments can be uploaded
         against it before the first stream creates the conversation.
-        `channel_type` is set only by the channel runtime, never from a request.
 
         A task is started in a project only by its owner or an editor: a
         viewer of it is refused with ProjectRoleRefused (ENG-5283)."""
@@ -674,7 +671,6 @@ class ConversationService:
             harness=harness,
             model=model,
             reasoning_effort=reasoning_effort,
-            channel_type=channel_type,
         )
         if conversation_id is not None:
             conversation.id = conversation_id
@@ -906,15 +902,13 @@ class ConversationService:
             attachment_dirs = file_service.delete_by_purpose_for_parent_cascade(purpose)
         else:
             attachment_dirs = file_service.delete_by_purpose(purpose)
-        # Three more tables point at this conversation, and unlike the rows above
+        # Two more tables point at this conversation, and unlike the rows above
         # they are not the conversation's own data: a schedule and its runs record
-        # the conversation a run produced, and a channel binding records the one
-        # its external chat is pinned to. None of their foreign keys declares
-        # an `ondelete`, so the database refuses the delete below while any of
-        # them still points here. Each owning service releases its own link and
-        # keeps its rows, staged into this transaction.
+        # the conversation a run produced. Neither foreign key declares an
+        # `ondelete`, so the database refuses the delete below while either
+        # still points here. The owning service releases its link and keeps
+        # its rows, staged into this transaction.
         ScheduleService(self.session).release_conversation(conversation_id)
-        ChannelBindingService(self.session).release_conversation(conversation_id)
         # anton snapshots the scratchpad namespace to
         # `<project>/.anton/scratchpad-sessions/<conversation_id>/` so variables survive
         # the pad process being replaced each turn (ENG-1124). Nothing else prunes those
@@ -1321,7 +1315,7 @@ class ConversationService:
         if not messages:
             return ReplayHistory(messages=[], events=[])
         rows = self.session.exec(self._replay_events(conversation_id, event_roles=event_roles)).all()
-        # A channel answer can commit between these reads. Keep its events
+        # Another answer can commit between these reads. Keep its events
         # out until its message is part of the history we replay with them.
         message_ids = {message.id for message in messages}
         events = [

@@ -545,7 +545,7 @@ async def sync_turn_link_titles(
     A name a Factory agent gave stays off the link (hold_turn_names), unless
     this turn gave it too: *given* is names_given of its tool rows.
 
-    A channel turn's scope names no person, so nothing is owned and nothing
+    A turn whose scope names no person owns nothing, so nothing
     syncs; its next owner's turn or publish catches up."""
     if not tracked:
         return
