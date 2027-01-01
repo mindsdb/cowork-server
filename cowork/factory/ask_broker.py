@@ -655,7 +655,7 @@ def _apply_deadline(*, session: Session, row: AskRow, now: datetime, stopped_wai
         from cowork.factory.kept_asks import keep_in_transaction
 
         finish_in_transaction(session=session, row=row, state="expired", source="sidecar", at=now)
-        # The tool call that waited stops waiting, and the request stays in the user's Inbox as a kept card.
+        # The tool call that waited stops waiting, and the request stays on the agent's page as a kept card.
         keep_in_transaction(session=session, row=row, cut="timeout", reason=None)
         return window_conflict(row=row)
     if action == "tab_only":

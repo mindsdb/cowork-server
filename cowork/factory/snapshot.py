@@ -78,6 +78,7 @@ from cowork.factory.models import (
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
+from cowork.factory.reply_waits import agents_waiting_for_reply
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
     FACTORY_STATE_INCLUDES, INBOX_ORDER_ONLY_KINDS, INBOX_USER_FIELDS, RECENT_CHANGE_CARDS_LIMIT, AnswerCursor,
@@ -935,6 +936,7 @@ def _read_snapshot(
             session=session, now=now, launches={row.session_id: row.launch_seq for row in own if row.harness == "codex_tab"},
         )
         texts = texts_on_their_way(session=session, agents=[row for row in rows if row.state == "idle"])
+        replies = {} if owner_user_id is None else agents_waiting_for_reply(session=session, owner=owner_user_id)
         restarts = _picks_restarts_due(session=session, owner_user_id=owner_user_id, rows=own)
         projects = stored_projects(session=session)
         listed = {row.session_id for row in rows}
@@ -964,6 +966,7 @@ def _read_snapshot(
                                    part_label=part_labels.get(row.session_id), text_on_its_way=row.session_id in texts,
                                    picks_restart_due=row.session_id in restarts,
                                    approved_stops=approved_stops.get(row.session_id, []),
+                                   reply_wait=replies.get(row.session_id),
                                    author_id=authors.get(row.session_id))
                 for row in rows
             ],

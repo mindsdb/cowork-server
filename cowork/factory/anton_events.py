@@ -70,6 +70,7 @@ from cowork.factory.launch_memory import memory_project_path
 from cowork.factory.models import FactoryEventRow, FactorySessionRecordRow, FactorySessionRow, FactoryWorktree
 from cowork.factory.notifier import notifier_for
 from cowork.factory.plan_estimates import ANTON_PLAN_APPROVAL, plan_estimate_text
+from cowork.factory.reply_waits import ReplyQuestion
 from cowork.factory.session_launches import last_launch_state_in_transaction, launch_scope
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.stop_commands import NoSuchAgent, StaleObservation, StopObservation, observe_stop
@@ -211,6 +212,8 @@ class _AntonTurn:
         self.tray_input = tray_input
         self.reads_tray = False
         self.tray_reply: str | None = None
+        #: The question the turn's reply ended on.
+        self.question: ReplyQuestion | None = None
         self.launch = launch
         self.run_id = run_id
         #: The model and effort the turn runs on (``TurnContext.picks``).
@@ -411,7 +414,7 @@ class _AntonTurn:
                                           at=at))
         self.opened.clear()
         for event in turn_ended(scope=self.scope, run_id=self.run_id, at=at, turn_index=self.turn_index, plan=plan,
-                                code=self.failure_code, reply=self.tray_reply):
+                                code=self.failure_code, reply=self.tray_reply, question=self.question):
             write.append(event=event)
 
     def end_unstarted(self, *, write: _Write, ending: TurnEnding, code: str | None, at: datetime) -> None:
@@ -444,7 +447,9 @@ class _AntonTurn:
         elif isinstance(capture, AntonEnded):
             if capture.failed:
                 self.failure_code = capture.code
-            elif self.reads_tray:
+                return
+            self.question = capture.question
+            if self.reads_tray:
                 self.tray_reply = capture.reply
 
 

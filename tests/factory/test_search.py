@@ -576,8 +576,9 @@ def test_search_looks_up_item_labels_by_primary_key_and_avoids_per_item_subqueri
             _work_items(session=db, owner="owner", audience=None, needle="match")
         finally:
             event.remove(connection, "before_cursor_execute", capture)
-        # The agent search first reads the owner's coordinators, to leave out a deleted project's.
-        _, agent_query, item_query = queries
+        # The agent search first reads the owner's coordinators, to leave out a deleted project's. The work item search
+        # first reads what waits by itself or on the person, once for all its items.
+        _, agent_query, *_, item_query = queries
         def plan(*, query):
             statement, parameters = query
             return [row[-1] for row in connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)]

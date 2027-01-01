@@ -14,6 +14,7 @@ from cowork.factory.claude_permission_grants import displayable_tool_command
 from cowork.factory.contract import HostedHarness
 from cowork.factory.inbox_view import in_view
 from cowork.factory.measurement_contracts import TurnOpener
+from cowork.factory.reply_waits import last_question
 from cowork.factory.resume_effort import stop_effort_level
 
 if TYPE_CHECKING:
@@ -193,6 +194,7 @@ def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpene
             recurring = any(cron.get("recurring") is True for cron in payload.session_crons)
             return HookObservation(events.TurnEnded(**envelope, data=events.TurnEndedData(
                 turn_index=turn_index, reason="stop", reply=payload.last_assistant_message,
+                question=last_question(payload.last_assistant_message),
                 background_tasks=events.BackgroundTasks(count=len(payload.background_tasks), types=types),
                 session_crons=events.SessionCrons(count=len(payload.session_crons), recurring=recurring),
                 effort=stop_effort_level(payload=payload),

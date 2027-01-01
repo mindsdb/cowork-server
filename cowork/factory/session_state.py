@@ -38,6 +38,7 @@ from cowork.factory.events import (
 )
 from cowork.factory.models import FactoryEventRow
 from cowork.factory.pr_attribution import KeptBranchOwner
+from cowork.factory.reply_waits import ReplyQuestion
 from cowork.factory.session_stops import StopAttempt, apply_stop
 from cowork.factory.stage_steps import StageStep
 from cowork.factory.work_item_contracts import FlowAgent, SubSessionLink
@@ -397,6 +398,10 @@ class SessionProjection(SessionRow):
     #: reads says that the agent is still ending (``session_rows._public_row``). Any other state clears it.
     ending_process: EndingProcess | None = None
     conversation_had_turn: bool = False
+    #: The question the agent's latest turn ended on (``reply_waits``), until another turn starts.
+    reply_question: ReplyQuestion | None = None
+    #: When the agent had sat Idle on ``reply_question`` long enough to wait on the person.
+    reply_waits_since: AwareDatetime | None = None
     #: No turn runs while an ask holds the row in Needs you: the turn ended under the ask, as a sign-off's does,
     #: or the ask opened between turns. The ask's answer then leaves the row idle, not working.
     idle_under_ask: bool = False
@@ -671,7 +676,8 @@ def without_deleted_turns(row: SessionProjection, *, at: datetime) -> SessionPro
     """
     deleted = row.stop_turn_index if row.state in _TURN_STATES else row.deleted_turn_index
     row = without_waiting_report(row).model_copy(update={"turn_index": None, "deleted_turn_index": deleted,
-                                 "resume_after_seq": None, "resume_input_digest": None, "resume_confirmed_at": None})
+                                 "resume_after_seq": None, "resume_input_digest": None, "resume_confirmed_at": None,
+                                 "reply_question": None, "reply_waits_since": None})
     if row.state == "working":
         return _transition(row, "idle", "idle", at)
     return row
@@ -1171,8 +1177,26 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
         reduced = apply_stop(current=row, reduced=reduced, event=event)
     if reduced.released_asks and (reduced.conversation_count != row.conversation_count or reduced.state == "done"):
         reduced = reduced.model_copy(update={"released_asks": {}})
-    reduced = _reported(reduced, event)
+    reduced = _reply_question(current=row, reduced=_reported(reduced, event), event=event)
     return _ending_process(current=row, reduced=_past_the_deleted_turn(current=row, reduced=reduced), event=event)
+
+
+def _reply_question(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """Keep the question a turn ended on until the agent's next turn or conversation, and note when the agent waits on
+    it. An ask that holds the agent drops it, since its answer puts the agent back to work."""
+    if event.kind == "turn.ended" and reduced.state == "idle" and event.data.get("reason") == "stop":
+        asked = event.data.get("question")
+        question = None if asked is None else ReplyQuestion.model_validate(asked)
+        if question == reduced.reply_question and reduced.reply_waits_since is None:
+            return reduced
+        return reduced.model_copy(update={"reply_question": question, "reply_waits_since": None})
+    if reduced.reply_question is None:
+        return reduced
+    if reduced.state in _TURN_STATES or reduced.conversation_count != current.conversation_count:
+        return reduced.model_copy(update={"reply_question": None, "reply_waits_since": None})
+    if event.kind == "waiting.user" and reduced.state == "idle" and reduced.reply_waits_since is None:
+        return reduced.model_copy(update={"reply_waits_since": event.at})
+    return reduced
 
 
 def _ending_process(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow) -> SessionProjection:

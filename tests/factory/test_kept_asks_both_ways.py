@@ -90,7 +90,7 @@ BASE = KeptRuns.model_validate_json(
     (Path(__file__).parent / "fixtures" / f"kept_asks_both_ways_{BASE_COMMIT[:9]}.json").read_text(encoding="utf-8"),
 )
 TIMEOUT_RESULT = (
-    "ask_user: no_answer: the user didn't answer in time. The question stays in the user's Inbox, and the"
+    "ask_user: no_answer: the user didn't answer in time. The question stays on your page in Cowork, and the"
     " user's answer may come later as a message from Cowork. Don't ask the same question again."
 )
 
