@@ -159,12 +159,10 @@ TenantScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 
 def scope_for_background_context() -> TenantScope:
     """Scope for code with no request principal and no owning row to derive one
-    from (channels: an inbound webhook has no per-org routing yet, so there is
-    nothing to build a service principal out of).
+    from.
 
     Local mode → LOCAL_SCOPE (today's behavior). Org mode → fail closed: this
-    caller has no service principal available (channels are 501-gated in org
-    mode for the same reason), and org mode must never silently write unscoped
+    caller has no service principal available, and org mode must never silently write unscoped
     rows that users can't see. Fail loud instead of creating invisible data.
     See `service_principal_for` for callers that DO have an owning row.
     """

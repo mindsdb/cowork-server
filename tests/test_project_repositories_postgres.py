@@ -34,7 +34,6 @@ from cowork.services.project_repositories import (
     location_key,
 )
 from cowork.services.projects import ProjectService
-from tests.test_channel_binding_delete import postgres_engine  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.postgres_service
 

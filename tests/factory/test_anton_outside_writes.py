@@ -153,7 +153,7 @@ async def test_the_browser_rule_reaches_antons_config_for_a_factory_turn_only(de
     monkeypatch.setattr(browser, "BrowserConfig", lambda **values: passed.append(values) or SimpleNamespace(**values))
 
     async def config(**asks) -> object:
-        return await harness._browser_config(None, channel_context=None, conversation_id="c", project_id="p", **asks)
+        return await harness._browser_config(None, conversation_id="c", project_id="p", **asks)
 
     assert await config(ask_every_control=True) is not None
     assert await config() is not None
@@ -165,7 +165,7 @@ async def test_a_factory_turns_browser_config_asks_on_every_control(desktop_brow
     """From the turn, through the app's own browser, to the config anton reads."""
 
     async def config(**asks) -> BrowserConfig:
-        return await harness._browser_config(None, channel_context=None, conversation_id="c", project_id="p", **asks)
+        return await harness._browser_config(None, conversation_id="c", project_id="p", **asks)
 
     assert (await config(ask_every_control=True)).ask_every_control is True
     assert (await config()).ask_every_control is False
