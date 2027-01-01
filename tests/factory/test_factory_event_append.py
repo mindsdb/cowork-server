@@ -465,7 +465,8 @@ EVERY_KIND: list[ev.FactoryEvent] = [
     ev.MailWakeObserved(**SESSION, source="hook", prompt_id="native-wake", data=ev.MailWakeObservedData(turn_index=1)),
     ev.MailWakeBlocked(**SESSION, source="sidecar", data=ev.MailWakeBlockedData(
         mail_id="mail_1", to_session_id="s-2", reason="permission_class")),
-    ev.SubSessionReportAsked(**SESSION, data=ev.SubSessionReportAskedData(to="parent")),
+    ev.SubSessionReportAsked(**SESSION, data=ev.SubSessionReportAskedData(to="parent", line="Send your report.")),
+    ev.SubSessionReportLine(**SESSION, data=ev.SubSessionReportLineData(state="given")),
     ev.MailRead(**SESSION, source="mcp", data=ev.MailReadData(mail_id="mail_1")),
     ev.MemoryProposed(**SESSION, source="mcp", data=ev.MemoryProposedData(
         result="pending", quote_passed=True, slot="rules", scope="project", quote_turn_id="t-1", ask_id="rule-1")),

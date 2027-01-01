@@ -30,12 +30,12 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from pydantic import BaseModel, Field
@@ -73,6 +73,7 @@ from cowork.factory.session_launches import (
     is_sub_session_in_transaction,
     last_launch_state_in_transaction,
     launch_for_sequence,
+    stored_projection,
 )
 from cowork.factory.work_item_contracts import (
     CODE_FIRST_AGENTS, DETACHED_AGENTS, WRITERS, FlowAgent, SubSessionStart, WorkItem, WorkItemRepository, WorkKind,
@@ -881,6 +882,16 @@ def managed_engine_workspace_paths(session_id: str, folders: Sequence[TaskWorksp
     return tuple(paths)
 
 
+def engine_writes_own_folders(*, db_uri: str | None, session_id: str) -> bool:
+    """Whether the session is a sub-session that may write, so its engine may change its own detached folders. Every
+    other agent with detached folders only reads them, whatever mode its task runs in."""
+    if db_uri is None:
+        return False
+    with read_transaction(db_uri=db_uri) as session:
+        row = stored_projection(session=session, session_id=session_id)
+    return row is not None and row.sub_session is not None and row.sub_session.may_write
+
+
 class ReaderMoved(WorktreeRefused):
     """A reader's detached checkout left the revision Factory prepared it at: another commit, or a branch."""
 
@@ -1207,6 +1218,17 @@ def parent_folders(*, session: Session, item: WorkItem) -> ParentFolders:
     return _folders_kind(item=item, project=_project(session, project_id=item.project_id))
 
 
+def _listed_head(*, listing: str, folder: PurePath) -> str | None:
+    """The commit ``git worktree list --porcelain -z`` names for ``folder``, or None when it lists no such folder or no
+    commit. It compares paths, since Git on Windows writes a folder with forward slashes."""
+    for entry in listing.split("\0\0"):
+        fields = dict(line.partition(" ")[::2] for line in entry.strip("\0").split("\0"))
+        if "worktree" in fields and type(folder)(fields["worktree"]) == folder:
+            head = fields.get("HEAD", "")
+            return head if _COMMIT.fullmatch(head) and set(head) != {"0"} else None
+    return None
+
+
 def _worktree_head(manager: WorkspaceManager, *, source_path: str | None, path: str) -> str | None:
     """The commit a worktree stands at, as its repository records it, which it still does for a folder that was
     deleted by hand. None when the repository is gone or no longer knows the worktree."""
@@ -1216,13 +1238,7 @@ def _worktree_head(manager: WorkspaceManager, *, source_path: str | None, path: 
     if listed.returncode != 0:
         return None
     # Git records a worktree's path with its links resolved, and a deleted folder's parent still resolves.
-    at = str(Path(path).parent.resolve() / Path(path).name)
-    for entry in listed.stdout.split("\0\0"):
-        fields = dict(line.partition(" ")[::2] for line in entry.strip("\0").split("\0"))
-        if fields.get("worktree") == at:
-            head = fields.get("HEAD", "")
-            return head if _COMMIT.fullmatch(head) and set(head) != {"0"} else None
-    return None
+    return _listed_head(listing=listed.stdout, folder=Path(path).parent.resolve() / Path(path).name)
 
 
 def sub_session_commits(
@@ -1272,22 +1288,58 @@ def sub_session_commits(
     return SubSessionSource(folders=folders, commits=commits, names=names, setup=setup, parent_paths=parent_paths)
 
 
-#: The most uncommitted files End agent's confirm lists.
+#: The most uncommitted files End agent's confirm, and the confirm of its work item's close, list for one agent.
 UNCOMMITTED_FILES_MAX = 20
 
 
-def uncommitted_files(*, rows: Sequence[FactoryWorktree]) -> tuple[list[str], int]:
-    """The uncommitted files of these worktrees, the first ``UNCOMMITTED_FILES_MAX`` by path, and how many there are.
-    Runs Git, so call it outside a transaction. A folder Git can't read counts none."""
-    files: list[str] = []
-    for row in rows:
-        if row.kind != "worktree" or row.removed_at is not None or not Path(row.path).is_dir():
-            continue
+def folder_names(*, session: Session, project_id: str) -> dict[str, str]:
+    """Each of the Project's repositories' names by its resource id, or none once the Project is deleted."""
+    try:
+        resources = project_repositories(session, project_id=project_id)
+    except WorkItemNotFound:
+        return {}
+    return {resource_id: resource.name for resource_id, resource in resources.items()}
+
+
+class UncommittedFiles(NamedTuple):
+    #: By path. Each starts with its repository when the agent has several folders.
+    files: list[str]
+    #: The folders that could not be read, by repository, so nobody knows what they hold.
+    unread: list[str]
+
+
+def _folder_files(row: FactoryWorktree) -> list[str]:
+    """What a folder Cowork made holds that no commit does: a worktree's uncommitted files, or every file of a private
+    folder, which has no Git. Raises ``WorkspaceError`` or ``OSError`` for a folder that can't be read."""
+    folder = Path(row.path)
+    if row.kind == "worktree":
         status = _manager(_row_root(row)).git.run(
-            Path(row.path), "status", "--porcelain", "--no-renames", "--untracked-files=all", "-z", check=False)
-        if status.returncode == 0:
-            files += [entry[3:] for entry in status.stdout.split("\0") if entry]
-    return files[:UNCOMMITTED_FILES_MAX], len(files)
+            folder, "status", "--porcelain", "--no-renames", "--untracked-files=all", "-z")
+        return [entry[3:] for entry in status.stdout.split("\0") if entry]
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    return [(Path(parent) / name).relative_to(folder).as_posix()
+            for parent, _, names in os.walk(folder, onerror=unreadable) for name in names]
+
+
+def uncommitted_files(*, rows: Sequence[FactoryWorktree], names: Mapping[str, str]) -> UncommittedFiles:
+    """The files that go with these folders and that no commit holds. ``names`` holds each repository's name by its
+    resource id. Runs Git, so call it outside a transaction."""
+    rows = [row for row in rows if row.kind != "project_folder" and row.removed_at is None and Path(row.path).is_dir()]
+    files: list[str] = []
+    unread: list[str] = []
+    for row in rows:
+        name = names.get(row.resource_id or "", Path(row.path).name)
+        try:
+            held = _folder_files(row)
+        except (WorkspaceError, OSError):
+            logger.warning("Could not read the uncommitted files of a working folder", exc_info=True)
+            unread.append(name)
+            continue
+        files += [f"{name} · {path}" for path in held] if len(rows) > 1 else held
+    return UncommittedFiles(files=sorted(files), unread=sorted(unread))
 
 
 def _sub_session_ref(row: FactoryWorktree) -> str:
@@ -1303,6 +1355,9 @@ def _keep_commits(manager: WorkspaceManager, *, db_uri: str, row: FactoryWorktre
         return
     head = _worktree_head(manager, source_path=row.source_path, path=row.path)
     if head is None:
+        if os.path.isdir(row.path) and not os.path.islink(row.path):
+            raise WorktreeRefused("checkout_failed", f"Git could not read the last commit of {row.path}")
+        # The folder is gone and its repository no longer knows it, so the row's commit is the last one known.
         return
     try:
         manager.git.run(Path(row.source_path), "update-ref", _sub_session_ref(row), head)
@@ -1315,6 +1370,52 @@ def _keep_commits(manager: WorkspaceManager, *, db_uri: str, row: FactoryWorktre
         if stored is not None:
             stored.commit = head
     row.commit = head
+
+
+def _sub_session_files_ref(row: FactoryWorktree) -> str:
+    """The Git ref that keeps the uncommitted files of a sub-session that ended on its own."""
+    return f"refs/cowork/sub-session-files/{managed_key(f'{row.session_id}/{row.resource_id}')}"
+
+
+def _keep_files(manager: WorkspaceManager, row: FactoryWorktree) -> None:
+    """Before the folder of a sub-session that ended on its own goes, as at ``/exit``, keep its uncommitted files under
+    ``_sub_session_files_ref``, since nobody was shown what goes. A restore puts them back. Files that can't be read or
+    kept stop the removal. Call it after ``_keep_commits``, which records the folder's commit on the row."""
+    if row.kind != "worktree" or row.source_path is None or row.commit is None or not Path(row.path).is_dir():
+        return
+    try:
+        if _folder_files(row):
+            saved = manager.save_files(Path(row.path), row.commit)
+            manager.git.run(Path(row.source_path), "update-ref", _sub_session_files_ref(row), saved)
+    except WorkspaceError as error:
+        raise WorktreeRefused("checkout_failed", str(error)) from error
+
+
+def _put_back_files(manager: WorkspaceManager, row: FactoryWorktree) -> None:
+    """Give a sub-session's restored folder the files ``_keep_files`` kept. Their ref stays until the whole restore is
+    recorded, since one that fails removes the folder again."""
+    if row.source_path is None:
+        return
+    try:
+        saved = manager.git.run(
+            Path(row.source_path), "rev-parse", "--verify", "--quiet", _sub_session_files_ref(row), check=False)
+        if saved.returncode == 0:
+            manager.put_back_files(Path(row.path), saved.stdout.strip())
+    except WorkspaceError as error:
+        raise WorktreeRefused("checkout_failed", str(error)) from error
+
+
+def forget_kept_work(*, db_uri: str, owner_user_id: str, session_id: str) -> None:
+    """Drop the refs that keep a sub-session's commits and files, once its records are deleted and nothing can bring it
+    back. A folder still on disk holds its own commit and files, and a repository that is gone has no refs to drop."""
+    with read_transaction(db_uri=db_uri) as session:
+        rows = _session_rows(session, owner_user_id=owner_user_id, session_id=session_id)
+        session.expunge_all()
+    for row in rows:
+        if row.kind != "worktree" or row.source_path is None or not Path(row.source_path).is_dir():
+            continue
+        for ref in (_sub_session_ref(row), _sub_session_files_ref(row)):
+            _manager(_row_root(row)).git.run(Path(row.source_path), "update-ref", "-d", ref)
 
 
 class AddedFolder(BaseModel):
@@ -1752,6 +1853,10 @@ def _restore_locked(
                     targets.append(_Target(row=row, resource=_resource(repositories, row)))
                 entries.append(_entry(row, source_dirty=_source_dirty(manager, row.source_path), reused=True))
                 continue
+            if sub_session and row.removed_at is None:
+                # The person deleted the folder by hand. Its repository still knows where it stood, and a restore that
+                # stops after the row reads removed never looks again.
+                _keep_commits(manager, db_uri=db_uri, row=row)
             if row.removed_at is None:
                 # Recorded before the folder is made again, so a restore that
                 # stops part way leaves a removed row, which the next restore
@@ -1766,14 +1871,13 @@ def _restore_locked(
                 entries.append(_entry(row, source_dirty=False, reused=False))
                 continue
             resource = _resource(repositories, row)
-            if sub_session and row.removed_at is None:
-                # The person deleted the folder by hand. Its repository still knows where it stood.
-                _keep_commits(manager, db_uri=db_uri, row=row)
             _clear_left_folder(manager, session_id=session_id, name=resource.id, source_path=row.source_path)
             checkout = _readd(manager, row=row, resource=resource)
             row.source_path = checkout.root
             row.prepared_at = None if sets_up else datetime.now(UTC)
             readded.append((manager, row))
+            if sub_session:
+                _put_back_files(manager, row)
             if sets_up:
                 targets.append(_Target(row=row, resource=resource))
             entries.append(_entry(row, source_dirty=checkout.dirty, reused=False))
@@ -1784,6 +1888,10 @@ def _restore_locked(
                 _MadeFolder(name=_folder_name(row), checkout=row.source_path, path=row.path),
             ])
         raise
+    if sub_session:
+        for manager, row in readded:
+            if row.kind == "worktree" and row.source_path is not None:
+                manager.git.run(Path(row.source_path), "update-ref", "-d", _sub_session_files_ref(row), check=False)
     if targets:
         setup = _prepare(
             db_uri=db_uri, code=project.code, targets=targets, environment=environment,
@@ -1941,6 +2049,9 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
             if not rows:
                 raise SessionNotFound
             sub_session = is_sub_session_in_transaction(session=session, session_id=session_id)
+            # End agent and the work item's close list what they lose before the person confirms. No other end does.
+            ended = last_launch_state_in_transaction(session=session, session_id=session_id)
+            keeps_files = sub_session and ended is not None and not ended_by_user_in_transaction(session=session, launch=ended[0])
             session.expunge_all()
         managers_to_prune: set[WorkspaceManager] = set()
         removed: list[str] = []
@@ -1954,6 +2065,8 @@ def release_worktrees(*, db_uri: str, owner_user_id: str, session_id: str, expec
                 continue
             if sub_session:
                 _keep_commits(manager, db_uri=db_uri, row=row)
+            if keeps_files:
+                _keep_files(manager, row)
             _remove(manager, row)
             assert row.id is not None
             _mark_removed(db_uri=db_uri, row_id=row.id, owner_user_id=owner_user_id, work_item_id=row.work_item_id)

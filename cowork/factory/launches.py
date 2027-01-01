@@ -1201,7 +1201,10 @@ def go_write_in_transaction(
     elif sub_session is not None:
         from cowork.factory.sub_sessions import sub_session_name
 
-        name = sub_session_name(session=session, row=row, link=sub_session.link)
+        name = sub_session_name(
+            session=session, user_id=row.user_id, project_id=row.project_id, work_item_id=row.work_item_id,
+            link=sub_session.link,
+        )
     else:
         name = unique_launch_name(
             session=session, user_id=row.user_id, project_id=row.project_id,
@@ -1490,7 +1493,7 @@ def fail_launch(
                 and (expected_opened_seq is None or go.opened_seq == expected_opened_seq)
                 and not go_item_closed(session=db, row=go)):
             proposal = proposal_of(row=go)
-            if proposal is not None and proposal.flow_agent in ("coordinator", "sub_session") and go.note_continuation is None:
+            if proposal is not None and proposal.flow_agent == "coordinator" and go.note_continuation is None:
                 withdraw_in_transaction(session=db, row=go, reason=reason)
             else:
                 auto_log_page_id = reopen_launch_ask(session=db, row=go, reason=reason, folder=folder)

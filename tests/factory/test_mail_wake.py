@@ -363,7 +363,15 @@ def _as_sub_session_of(*, agent, parent):
 
 def _press_report(*, agent):
     append_event(db_uri=agent.scope.db_uri, event=events.SubSessionReportAsked(
-        **_envelope(agent), data=events.SubSessionReportAskedData(to="parent"),
+        **_envelope(agent), data=events.SubSessionReportAskedData(to="parent", line="Send Build your report now"),
+    ))
+
+
+def _report_turn(*, agent, index):
+    """The turn the press's line opens."""
+    append_event(db_uri=agent.scope.db_uri, event=events.TurnStarted(
+        **_envelope(agent), source="hook", data=events.TurnStartedData(
+            turn_index=index, opened_by="user", prompt="Send Build your report now"),
     ))
 
 
@@ -377,9 +385,12 @@ async def test_a_pressed_report_wakes_a_bypass_parent_once_and_other_mail_stays_
     assert _row(agent=parent)["mail_badge"] == "permission_class" and not waiting.done()
     _press_report(agent=child)
     mailroom.clock.advance(1)
+    _, queued = await mailroom.send("start-12", "start-13", "sent while the line waits")
+    assert _row(agent=parent)["mail_holds"][queued["id"]] == "permission_class" and not waiting.done()
+    _report_turn(agent=child, index=7)
     _, report = await mailroom.send("start-12", "start-13", "the report")
     assert (await asyncio.wait_for(waiting, 5))["exit_code"] == 2
-    assert _row(agent=child)["sub_session_report"]["mail_id"] == report["id"]
+    assert _row(agent=child)["asked_reports"] == [report["id"]]
     assert mailroom.row(report["id"]).announced_at is not None
     _finish(agent=parent, index=2)
     again = await _arm(room=mailroom, agent=parent)
@@ -398,9 +409,10 @@ async def test_a_pressed_report_opens_no_other_agents_mail_and_no_other_receiver
     _as_sub_session_of(agent=child, parent=mailroom.agents["start-15"])
     waiting = await _arm(room=mailroom, agent=parent)
     _press_report(agent=child)
+    _report_turn(agent=child, index=7)
     await mailroom.send("start-12", "start-13", "not its parent")
     assert _row(agent=parent)["mail_badge"] == "permission_class" and not waiting.done()
-    assert _row(agent=child)["sub_session_report"]["mail_id"] is None
+    assert _row(agent=child)["asked_reports"] == []
     end(parent.scope, parent.session_id)
     assert await asyncio.wait_for(waiting, 5) == QUIET
 
