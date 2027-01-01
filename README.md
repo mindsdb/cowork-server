@@ -1058,7 +1058,8 @@ stays legal: a `minds-cloud` probe then goes to the vendor host, and an
 `openai-compatible` one answers `missing base URL`, which is what it did before this
 guard. A key the caller supplied skips this guard, since nothing stored is at
 risk. On the hosted server, the public-address rule in the next section still
-applies to it.
+applies to it. That server also ignores a stored `minds_url` and calls MindsHub at its
+environment's own address.
 On a self-hosted server (`COWORK_DEPLOYMENT_KIND=self-hosted`) a `minds-cloud` stored
 key has one host, the operator's `MINDS_URL` (or a stored `minds_url`): saved cards and
 the default host don't count. A probe that omits the URL goes there, and without either

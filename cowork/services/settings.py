@@ -10,6 +10,7 @@ from sqlmodel import Session, select
 from cowork.app_secret import desktop_minds_api_origin
 from cowork.common.encryption import UnopenableSettingError, decrypt, encrypt, sealing_keys
 from cowork.common.event_clock import approvals_off_ms
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.settings.runtime_credential import get_minds_credential
 from cowork.common.settings.user_settings import (
     BUDGET_SETTING_KEYS,
@@ -250,7 +251,7 @@ class SettingService:
 
     @staticmethod
     def _effective_settings(data: dict[str, Any]) -> UserSettings:
-        """Use the desktop's launch destinations for saved and pending settings."""
+        """Use the desktop's launch destinations, and a hosted server's own MindsHub, for saved and pending settings."""
         origin = desktop_minds_api_origin()
         if origin is not None:
             from cowork.services.providers import publish_url_for_desktop_origin
@@ -261,6 +262,10 @@ class SettingService:
                 if name in data and data[name] != value:
                     logger.debug("Ignoring %s in settings because the desktop supplied the MindsHub host", name)
                 data[name] = value
+        elif get_app_settings().tenancy_mode == "org":
+            # The deployment names its MindsHub, and the field's default is that
+            # address, as for turns.
+            data.pop("minds_url", None)
         return UserSettings(**data)
 
     @staticmethod
