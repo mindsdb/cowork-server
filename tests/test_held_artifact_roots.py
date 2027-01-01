@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from _artifact_sharing import artifacts_shared_with_the_org  # noqa: F401
 from sqlalchemy import delete
 from sqlmodel import Session, select
 
@@ -52,7 +53,7 @@ from test_router_probe_lifespan import boot  # noqa: F401  (a fixture)
 from tests._artifact_rows import sort_sentinel
 from tests._logging_assertions import assert_log_fields
 
-pytestmark = pytest.mark.usefixtures("cleanup_tmp_projects")
+pytestmark = pytest.mark.usefixtures("artifacts_shared_with_the_org", "cleanup_tmp_projects")
 
 OWNER = "11111111-1111-4111-8111-111111111111"
 CO_MEMBER = "22222222-2222-4222-8222-222222222222"
@@ -883,8 +884,7 @@ def test_a_delete_by_old_folder_name_finds_what_the_list_shows(tmp_path, org_dep
 def test_held_root_rows_never_returns_a_co_members_legacy_row(tmp_path, org_deployment, backfill_pending):
     """The query reads every shared root's row, and a legacy root's only for
     a conversation the caller owns, by the plan's owner rule: a scope with no
-    user, such as a channel turn's, owns the conversations no member
-    created."""
+    user owns the conversations no member created."""
     org_id = str(uuid4())
     project = make_project(tmp_path, org_id)
     owners, co_members, nobodys = (make_conversation(project, user) for user in (OWNER, CO_MEMBER, None))

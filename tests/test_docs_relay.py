@@ -58,6 +58,21 @@ async def _subscribed(relay: DocRelay, server) -> None:
     raise AssertionError("the relay never subscribed")
 
 
+async def test_a_write_tells_the_other_replica_whose_it_was_and_which_blocks_it_wrote():
+    here, there, sent = DocHub(), DocHub(), []
+    here.attach(sent.append)
+    queue = there.subscribe("doc:/plan")
+    wrote = {"by": "agent", "touched": {"t_1": ["b_1"]}}
+    here.publish("doc:/plan", {"type": "doc.updated", "rev": 3, **wrote, "doc": {"rev": 3}})
+    # Too many blocks to name, or not a doc's own shape: the reader falls back to the file.
+    here.publish("doc:/plan", {"type": "doc.updated", "rev": 4, "by": "agent", "touched": {"t_1": ["b"] * 501}})
+    for message in (*sent, {**sent[0], "rev": 5, "wrote": {"by": "agent", "touched": {"t_1": "b_1"}}}):
+        there.deliver_remote(message)
+    await asyncio.sleep(0)
+    assert [(e["rev"], e.get("wrote")) for e in _drain(queue)] == [(3, wrote), (4, None), (5, None)]
+    assert "doc" not in sent[0]
+
+
 async def test_publish_returns_before_the_relay_touches_redis(server, tmp_path, monkeypatch):
     from cowork.turnqueue import redis_client
 

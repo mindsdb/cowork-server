@@ -2,8 +2,8 @@
 
 A doc is addressed like every other artifact workspace route: the project
 (``projectId`` or ``local``) and the artifact's UUID. Reading needs review
-access; every write needs ``artifact.manage`` and ownership, exactly as a
-source edit through the artifact workspace does.
+access; an edit needs ``artifact.manage`` and the doc to be the person's own or
+shared with them as an editor (``cowork.docs.access``). Its history is the owner's.
 
 Writes from the editor and from the agent's tools go to the doc's writer
 (``cowork.docs.writer``), so the person typing and the agent writing are
@@ -19,41 +19,47 @@ import json
 import logging
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field, model_validator
 
-from cowork.api.v1.artifact_scope import review_artifact_for_request, scoped_project_id_for_request
+from cowork.api.v1.artifact_scope import review_artifact_for_request, scoped_project_id_for_request, shared_with_caller
 from cowork.api.v1.content_disposition import attachment_disposition
 from cowork.api.v1.endpoints.artifact_workspace import ArtifactIdDep
 from cowork.api.v1.permissions import AuthenticatedInOrgMode, WindowProof, require
 from cowork.db.scoped import SYSTEM_SCOPE, ScopedSession, TenantScope, get_tenant_scope
 from cowork.db.units import FilesystemBusy, run_db, run_efs
-from cowork.docs import republish
+from cowork.docs import live, republish
+from cowork.docs.access import may_edit, may_run_agent
 from cowork.docs.export import CONVERTED_FORMATS, MEDIA_TYPES, clipboard, export_bytes, export_filename, offered_formats
 from cowork.services.artifact_export import ExportRefusal, ExportRefused, export_slot, org_export_refused
 from cowork.services.artifact_identity import opened_artifact_folder
 from cowork.services.render_pdf_client import RenderPdfFailed
+from cowork.docs import applied
 from cowork.docs.applied import without_applied
+from cowork.docs.changelog import State, get_changelog
 from cowork.docs.history import LIST_LIMIT, LIST_MAX, list_versions, read_version, restore_change
 from cowork.docs.hub import NUDGE, conv_topic, doc_topic, hub
 from cowork.docs.images import MAX_IMAGE_BYTES, store_image
 from cowork.docs.listing import record_new_doc
+from cowork.docs.live.tokens import TOKEN_TTL_S, LiveClaims, get_token_store
 from cowork.docs.model import MAX_BLOCKS_PER_TAB, DocError
 from cowork.docs.ops import MAX_OPS
-from cowork.docs.service import create_doc, ops_change
-from cowork.docs.store import doc_file, is_doc_folder, load_doc, page_is_behind
+from cowork.docs.service import changes_since, create_doc, last_seq, ops_change, shown_to
+from cowork.docs.store import doc_mtime, is_doc_folder, load_doc, page_is_behind, read_doc
 from cowork.docs.writer import Edit, page_behind, submit
 from cowork.models.conversation import Conversation
+from cowork.realtime.tickets import TicketStoreUnavailable
 from cowork.services.artifact_ownership import record_artifact_owner
 from cowork.services.artifact_permissions import artifact_capabilities, current_capabilities, require_artifact_owner
 from cowork.services.artifact_roots import plan_project_roots, readable_sources
 from cowork.services.artifacts import card_for_folder, origin_conversation_id
 from cowork.services.conversations import ConversationService
+from cowork.services import product_permissions
 from cowork.services.product_permissions import require_product_permission
 
 logger = logging.getLogger(__name__)
@@ -70,6 +76,11 @@ _PENDING_REREADS = 4
 
 _STATUS_FOR_CODE = {
     "stale": status.HTTP_409_CONFLICT,
+    # An edit made on an older doc (cowork.docs.rebase) that can't be carried over to this one.
+    "gone": status.HTTP_409_CONFLICT,
+    "changed": status.HTTP_409_CONFLICT,
+    "reload": status.HTTP_409_CONFLICT,
+    "unknown": status.HTTP_409_CONFLICT,
     "no_doc": status.HTTP_404_NOT_FOUND,
     "no_version": status.HTTP_404_NOT_FOUND,
     "too_big": status.HTTP_413_CONTENT_TOO_LARGE,
@@ -86,15 +97,24 @@ def _doc_error(err: DocError) -> HTTPException:
 
 
 async def _resolve(scope: TenantScope, project_ref: str, artifact_id: str, *, write: bool):
-    """(source, folder, metadata, is_own) for a doc the caller may read, or may write."""
-    source, folder, metadata, is_own = await review_artifact_for_request(scope, project_ref, artifact_id)
+    """The resolved artifact (source, folder, metadata, is_own) of a doc the caller may read, or may write."""
+    found = await review_artifact_for_request(scope, project_ref, artifact_id)
+    source, folder, _metadata, is_own = found
     if not await run_efs(partial(is_doc_folder, folder), scope=scope):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="This artifact is not a doc")
     if write:
         if not is_own:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the doc's owner can edit it")
         await run_db(lambda unit: require_artifact_owner(unit, source, folder.name), scope=scope)
-    return source, folder, metadata, is_own
+    return found
+
+
+async def _resolve_to_edit(scope: TenantScope, project_ref: str, artifact_id: str):
+    """(source, folder) of a doc the caller may edit, as its owner or as an editor of it."""
+    source, folder, _metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    if not is_own or not await may_edit(scope, source, folder, artifact_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the doc's owner and editors can edit it")
+    return source, folder
 
 
 def _project_id(source) -> str | None:
@@ -235,21 +255,35 @@ async def conversation_doc_events(
 
 
 @router.get("/{project_ref}/{artifact_id}")
-async def get_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantScope = Depends(get_tenant_scope)):
-    source, folder, metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+async def get_doc(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    scope: TenantScope = Depends(get_tenant_scope),
+    clientId: Annotated[str | None, Query(max_length=100)] = None,
+):
+    """The doc. With ``clientId`` also what that client needs to go on editing it: the
+    file's ``hash``, the ``lastSeq`` of its edits the doc holds, and the newest rev among
+    the clients no longer kept track of (``evictedRev``)."""
+    found = await _resolve(scope, project_ref, artifact_id, write=False)
+    source, folder, metadata, _is_own = found
     try:
-        doc, behind = await run_efs(lambda: (load_doc(folder), page_is_behind(folder)), scope=scope)
+        (doc, state), behind = await run_efs(lambda: (read_doc(folder), page_is_behind(folder)), scope=scope)
     except DocError as err:
         raise _doc_error(err) from err
     if behind:
         page_behind(folder, scope=scope)
-    capabilities = await current_capabilities(
-        scope, await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope))
+    capabilities = await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope)
+    is_owner = capabilities["canEdit"]
+    if scope.org_mode and not is_owner:
+        # MindsHub takes a comment only from people the artifact's rule names.
+        shared = await shared_with_caller(scope, found, artifact_id=artifact_id)
+        capabilities = {**capabilities, "canComment": shared}
+    capabilities = await current_capabilities(scope, capabilities)
     # A doc's export is a download, a reader's as much as its owner's: what this deployment converts.
     # "themes": this server keeps a doc's theme and takes set_theme, so the editor may offer them.
     capabilities = {**capabilities, "exportFormats": offered_formats(org_mode=bool(scope.org_mode)), "themes": True}
     # The card carries the share's access (its password, the invited emails): the owner's alone.
-    card = await run_efs(partial(_card, scope, source, folder), scope=scope) if is_own else None
+    card = await run_efs(partial(_card, scope, source, folder), scope=scope) if is_owner else None
     return {
         "artifactId": artifact_id,
         "slug": folder.name,
@@ -257,7 +291,22 @@ async def get_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantSco
         "card": card,
         "capabilities": capabilities,
         "originConversationId": origin_conversation_id(metadata),
+        **({"hash": state.hash, "lastSeq": last_seq(doc, [], scope.user_id, clientId), "evictedRev": applied.evicted_rev(doc)}
+           if clientId else {}),
     }
+
+
+async def _changes(folder: Path, base: State, scope: TenantScope, client_id: str) -> dict[str, Any]:
+    """What was applied after ``base``: {coedit, lastSeq, batches}, with ``reload`` in place of
+    the batches when the doc has to be read again. ``coedit`` is whether editing together is
+    on; while it is off there is no log, so every answer is a reload."""
+    log = get_changelog()
+    if log is None:
+        return {"coedit": False, "reload": True}
+    now = await run_efs(partial(changes_since, folder, base, log), scope=scope)
+    batches = shown_to(now.batches or [], scope.user_id, client_id)
+    return {"coedit": True, "lastSeq": last_seq(now.doc, batches, scope.user_id, client_id),
+            **({"reload": True} if now.batches is None else {"batches": batches})}
 
 
 class _OpsBody(BaseModel):
@@ -265,22 +314,84 @@ class _OpsBody(BaseModel):
     tab: str | None = Field(default=None, max_length=100)
     ifRev: int | None = None
     clientId: str | None = Field(default=None, max_length=100)
+    # An editor that edits together with others numbers its edits and names the doc each
+    # was made on; it sends all three or none.
+    seq: int | None = Field(default=None, ge=1)
+    baseRev: int | None = Field(default=None, ge=0)
+    baseHash: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def _numbered_whole(self) -> _OpsBody:
+        numbered = [self.seq is not None, self.baseRev is not None, self.baseHash is not None]
+        if any(numbered) and not (all(numbered) and self.clientId):
+            raise ValueError("seq, baseRev and baseHash go together, with a clientId")
+        return self
+
+    def base(self) -> State | None:
+        return State(self.baseRev, self.baseHash) if self.baseRev is not None and self.baseHash is not None else None
 
 
 @router.post("/{project_ref}/{artifact_id}/ops", dependencies=[Depends(require(WindowProof))])
 async def edit_doc(
     project_ref: str, artifact_id: ArtifactIdDep, body: _OpsBody, scope: TenantScope = Depends(get_tenant_scope)
 ):
+    """Apply the person's ops. Answers the doc and ``undo``; to a numbered edit, what was
+    applied since the doc it was made on instead, itself included (``_changes``)."""
     await require_product_permission(scope, "artifact.manage")
-    source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
+    source, folder = await _resolve_to_edit(scope, project_ref, artifact_id)
+    base = body.base()
     try:
         written = await submit(folder, Edit(
-            ops_change(body.ops, tab=body.tab, by="user", if_rev=body.ifRev), by="user", scope=scope,
-            client_id=body.clientId, project_id=_project_id(source),
+            ops_change(body.ops, tab=body.tab, by="user", if_rev=body.ifRev, base=base,
+                       user_id=scope.user_id, client_id=body.clientId),
+            by="user", scope=scope, client_id=body.clientId, seq=body.seq, base=base, project_id=_project_id(source),
         ))
+        if base is not None and body.clientId:
+            told = await _changes(folder, base, scope, body.clientId)
+            return {**told, "undo": (written.result or {}).get("undo")}
     except DocError as err:
         raise _doc_error(err) from err
     return {"doc": without_applied(written.latest), **(written.result or {})}
+
+
+@router.get("/{project_ref}/{artifact_id}/changes")
+async def doc_changes(
+    project_ref: str,
+    artifact_id: ArtifactIdDep,
+    clientId: str = Query(min_length=1, max_length=100),
+    rev: int = Query(ge=0),
+    hash: str = Query(min_length=1, max_length=64),
+    scope: TenantScope = Depends(get_tenant_scope),
+):
+    """What was applied to the doc after the state (``rev``, ``hash``) the client has."""
+    source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    try:
+        told = await _changes(folder, State(rev, hash), scope, clientId)
+    except DocError as err:
+        raise _doc_error(err) from err
+    capabilities = await run_db(lambda unit: artifact_capabilities(unit, source, folder.name), scope=scope)
+    if not capabilities["canEdit"]:
+        return told  # an editor's right was told by /live, and each edit checks it
+    return {**told, "canEdit": (await current_capabilities(scope, capabilities))["canEdit"]}
+
+
+@router.post("/{project_ref}/{artifact_id}/live", dependencies=[Depends(require(WindowProof))])
+async def join_doc(project_ref: str, artifact_id: ArtifactIdDep, scope: TenantScope = Depends(get_tenant_scope)):
+    """Whether this doc is edited together here and, if so, a one-time token that opens it on
+    the caller's realtime connection (``cowork.docs.live``)."""
+    source, folder, _metadata, is_own = await _resolve(scope, project_ref, artifact_id, write=False)
+    if not live.available():
+        return {"coedit": False}
+    can_edit = (is_own and await may_edit(scope, source, folder, artifact_id)
+                and await product_permissions.has_product_permission(scope, "artifact.manage"))
+    claims = LiveClaims(user_id=scope.user_id, org_id=scope.org_id, artifact_id=artifact_id,
+                        project_id=_project_id(source), folder=str(folder), can_edit=can_edit)
+    try:
+        token = await get_token_store().put(claims, ttl_s=TOKEN_TTL_S)
+    except TicketStoreUnavailable:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="ticket_store_unavailable") from None
+    return JSONResponse({"coedit": True, "canEdit": can_edit, "canAskAgent": can_edit and await may_run_agent(scope, source),
+                         "token": token}, headers={"Cache-Control": "no-store"})
 
 
 async def _body_within(request: Request, limit: int) -> bytes:
@@ -302,7 +413,7 @@ async def add_doc_image(
     The editor then puts it in the doc with an ordinary edit.
     """
     await require_product_permission(scope, "artifact.manage")
-    _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
+    _source, folder = await _resolve_to_edit(scope, project_ref, artifact_id)
     data = await _body_within(request, MAX_IMAGE_BYTES)
     try:
         src = await run_efs(partial(store_image, folder, data), scope=scope)
@@ -421,7 +532,7 @@ async def doc_clipboard(
 
 # ---------------------------------------------------------------- history
 #
-# The owner's alone, like writing: a version can hold what was later taken out.
+# The owner's alone, an editor's not: a version can hold what was later taken out.
 
 
 @router.get("/{project_ref}/{artifact_id}/history")
@@ -434,7 +545,7 @@ async def doc_history(
     """The doc now and its kept versions, newest first: who made each, when, and what changed."""
     _source, folder, _metadata, _is_own = await _resolve(scope, project_ref, artifact_id, write=True)
     try:
-        return await run_efs(lambda: list_versions(folder, limit=limit), scope=scope)
+        return await run_efs(lambda: list_versions(folder, limit=limit, user_id=scope.user_id), scope=scope)
     except DocError as err:
         raise _doc_error(err) from err
 
@@ -483,13 +594,6 @@ def _frame(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _mtime(folder: Path) -> int:
-    try:
-        return doc_file(folder).stat().st_mtime_ns
-    except OSError:
-        return 0
-
-
 def _latest_write(doc: dict[str, Any]) -> tuple[dict[str, list[str]], str]:
     """For a write the hub never announced: the blocks it touched, and who wrote them."""
     touched: dict[str, list[str]] = {}
@@ -505,9 +609,10 @@ def _latest_write(doc: dict[str, Any]) -> tuple[dict[str, list[str]], str]:
     return touched, by
 
 
-def _updated_frame(doc: dict[str, Any], *, client_id: str | None = None) -> str:
-    """``doc.updated`` for a write this stream learned of from the file, not from its own hub."""
-    touched, by = _latest_write(doc)
+def _updated_frame(doc: dict[str, Any], *, client_id: str | None = None, wrote: dict[str, Any] | None = None) -> str:
+    """``doc.updated`` for a write this stream learned of from the file, not from its own hub.
+    ``wrote``: whose it was and which blocks, when the replica that wrote it said so."""
+    touched, by = (wrote["touched"], wrote["by"]) if wrote else _latest_write(doc)
     data = {"type": "doc.updated", "rev": doc["rev"], "by": by, "doc": without_applied(doc), "touched": touched, "removed": {}}
     if client_id:
         data["clientId"] = client_id
@@ -529,7 +634,7 @@ async def _nudged(
     Neither moves ``last_rev`` or ``last_mtime``.
     """
     try:
-        mtime = await run_efs(partial(_mtime, folder), scope=scope)
+        mtime = await run_efs(partial(doc_mtime, folder), scope=scope)
         doc = await run_efs(partial(load_doc, folder), scope=scope)
     except (DocError, FilesystemBusy):
         return None, last_rev, last_mtime, pending_rev
@@ -540,7 +645,7 @@ async def _nudged(
         return None, last_rev, last_mtime, pending_rev
     if doc["rev"] <= last_rev:
         return None, last_rev, mtime, pending_rev
-    return _updated_frame(doc, client_id=event.get("clientId")), doc["rev"], mtime, pending_rev
+    return _updated_frame(doc, client_id=event.get("clientId"), wrote=event.get("wrote")), doc["rev"], mtime, pending_rev
 
 
 def _sse(
@@ -566,7 +671,7 @@ def _sse(
     async def poll_mtime(last: int) -> int:
         # A busy file store skips one poll rather than ending the stream.
         try:
-            return await run_efs(partial(_mtime, initial), scope=scope)
+            return await run_efs(partial(doc_mtime, initial), scope=scope)
         except FilesystemBusy:
             return last
 

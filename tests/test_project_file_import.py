@@ -246,6 +246,20 @@ def test_conflicts_are_refused_before_anything_is_written(tmp_path, files, exist
     assert _tree(tmp_path) == before
 
 
+@pytest.mark.parametrize("part", ["", ".", "..", "/absolute", "nested/file", r"nested\file", "a\x00b"])
+def test_invalid_components_below_a_missing_folder_are_refused_before_disk_checks(tmp_path, monkeypatch, part):
+    def unexpected_stat(parent, name):
+        pytest.fail(f"Checked {name!r} on disk before validating the whole import")
+
+    monkeypatch.setattr(project_files, "dir_lstat", unexpected_stat)
+    targets = [("valid.txt",), ("Missing", part)]
+    with project_files.pinned_dir(tmp_path) as root, pytest.raises(_ImportConflict):
+        with _ProjectImport(root, targets) as writer:
+            writer.check()
+
+    assert _tree(tmp_path) == {}
+
+
 def test_a_target_more_than_32_folders_deep_is_refused(tmp_path):
     deep = "/".join(["d"] * 32) + "/f.txt"
 

@@ -1539,7 +1539,7 @@ def test_the_pod_gets_only_visible_skills_with_always_on_first(org):
 
 
 def test_a_turn_without_a_viewer_gets_only_skills_shared_with_everyone_always_on(org):
-    """No caller credential (a scheduled or channel turn): the fail-closed
+    """No caller credential (a scheduled turn): the fail-closed
     viewer's set, so only skills shared with everyone apply always on, and no team-only
     skill is there to recall."""
     _turn_fixture(org)
@@ -1983,6 +1983,7 @@ def test_the_producer_sends_the_skills_block(monkeypatch):
         monkeypatch.setattr(producer, "_mint_oauth_block", oauth)
         monkeypatch.setattr(producer, "_mint_datasource_block", datasource)
         gen = producer.stream_remote_replies(
+            memory_writable=True,
             conversation_id="c", org_id=ORG_ID, user_id=BOB, input_text="hi", model="m",
             llm=producer.TurnLlm(block={"api_key": "k"}, turn_key_id=None, ttl_seconds=1200), skills=skills,
         )

@@ -6,7 +6,7 @@ import logging
 import os
 import stat
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -34,7 +34,6 @@ from cowork.models.project import Project
 from cowork.schemas.conversations import ConversationItemsPage
 from cowork.schemas.figure_sources import EarlierAnswer
 from cowork.schemas.responses import Role, TurnPick
-from cowork.services.channel_bindings import ChannelBindingService
 from cowork.services.schedules import ScheduleService
 from cowork.services.scratchpad_sessions import remove_conversation_sessions
 from cowork.services.task_objects import TaskObjectService
@@ -165,6 +164,10 @@ class ConversationDeleteStage:
     conversation_id: UUID
     attachment_dirs: tuple[Path, ...]
     project_path: str | None
+    #: Org mode: the record of the conversation's copy of its project's files
+    #: (cowork.services.project_file_copy.stage_project_files), kept outside
+    #: the project.
+    copy_record: Path | None = None
 
 
 def _is_tool_row(content) -> bool:
@@ -605,12 +608,10 @@ class ConversationService:
         harness: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
-        channel_type: str | None = None,
     ) -> Conversation:
         """`conversation_id` lets the caller adopt a client-allocated id —
         the composer allocates one up front so attachments can be uploaded
         against it before the first stream creates the conversation.
-        `channel_type` is set only by the channel runtime, never from a request.
 
         A task is started in a project only by its owner or an editor: a
         viewer of it is refused with ProjectRoleRefused (ENG-5283)."""
@@ -634,7 +635,6 @@ class ConversationService:
             harness=harness,
             model=model,
             reasoning_effort=reasoning_effort,
-            channel_type=channel_type,
         )
         if conversation_id is not None:
             conversation.id = conversation_id
@@ -663,6 +663,9 @@ class ConversationService:
             raise ValueError("Conversation not found")
         if topic is not None:
             conversation.topic = topic
+        # Org mode: the folder of the project the conversation leaves, which
+        # holds its cloud turns' copy of that project's files.
+        left_path: str | None = None
         if project_id is not None:
             # Anchor the move target: the project must be visible in scope,
             # and to the caller (ENG-4943), who must be its owner or an
@@ -676,10 +679,23 @@ class ConversationService:
             if visible_project_or_none(self.session, project_id) is None:
                 raise ValueError("Project not found")
             require_project_editor(self.session, project_id, refusal=VIEWER_RUN_REFUSAL)
+            if (
+                self.session.scope.org_mode
+                and conversation.project_id != project_id
+                and conversation.project is not None
+            ):
+                left_path = conversation.project.path
             conversation.project_id = project_id
         self.session.add(conversation)
         self.session.commit()
         self.session.refresh(conversation)
+        if left_path is not None:
+            from cowork.services.project_file_copy import remove_project_files_copy
+
+            # After the commit, so a move that fails keeps its copy. Its
+            # turns now copy the new project's files into the new project's
+            # folder, and nothing else would remove the old copy.
+            remove_project_files_copy(left_path, conversation_id, scope=self.session.scope)
         return conversation
 
     def record_turn_picks(
@@ -763,9 +779,10 @@ class ConversationService:
         their own conversation.
 
         ``cleanup_project_files=False`` deletes the rows and the attachments'
-        files but leaves the conversation's folders in its project alone, for
-        a caller that knows none were made and runs off the file store's
-        threads, such as the scheduler's discard of a run that never started."""
+        files but leaves the conversation's folders in its project, and the
+        record of its project files copy, alone, for a caller that knows none
+        were made and runs off the file store's threads, such as the
+        scheduler's discard of a run that never started."""
         conversation = self._owned(conversation_id)
         if conversation is None:
             return False
@@ -817,10 +834,8 @@ class ConversationService:
         # THIS transaction (single commit below, so a crash can't leave a
         # half-deleted "ghost" conversation), then unlink the bytes only after
         # the commit succeeds.
-        from cowork.services.files import (
-            FileService,
-            attachment_purpose,
-        )
+        from cowork.services.files import FileService, attachment_purpose
+        from cowork.services.project_file_copy import copy_record_path
 
         file_service = FileService(self.session)
         purpose = attachment_purpose(str(conversation_id))
@@ -828,15 +843,13 @@ class ConversationService:
             attachment_dirs = file_service.delete_by_purpose_for_parent_cascade(purpose)
         else:
             attachment_dirs = file_service.delete_by_purpose(purpose)
-        # Three more tables point at this conversation, and unlike the rows above
+        # Two more tables point at this conversation, and unlike the rows above
         # they are not the conversation's own data: a schedule and its runs record
-        # the conversation a run produced, and a channel binding records the one
-        # its external chat is pinned to. None of their foreign keys declares
-        # an `ondelete`, so the database refuses the delete below while any of
-        # them still points here. Each owning service releases its own link and
-        # keeps its rows, staged into this transaction.
+        # the conversation a run produced. Neither foreign key declares an
+        # `ondelete`, so the database refuses the delete below while either
+        # still points here. The owning service releases its link and keeps
+        # its rows, staged into this transaction.
         ScheduleService(self.session).release_conversation(conversation_id)
-        ChannelBindingService(self.session).release_conversation(conversation_id)
         # anton snapshots the scratchpad namespace to
         # `<project>/.anton/scratchpad-sessions/<conversation_id>/` so variables survive
         # the pad process being replaced each turn (ENG-1124). Nothing else prunes those
@@ -853,6 +866,10 @@ class ConversationService:
             conversation_id=conversation_id,
             attachment_dirs=tuple(attachment_dirs),
             project_path=session_project_path,
+            copy_record=(
+                copy_record_path(self.session.scope, conversation_id)
+                if self.session.scope.org_mode else None
+            ),
         )
 
     @staticmethod
@@ -862,16 +879,18 @@ class ConversationService:
         cleanup_project_files: bool = True,
     ) -> None:
         """Remove external state only after the staged DB transaction commits."""
-        from cowork.services.files import (
-            remove_conversation_workspace_dir,
-            unlink_file_dirs,
-        )
+        from cowork.services.files import remove_conversation_workspace_dir, unlink_file_dirs
+        from cowork.services.project_file_copy import remove_copy_record
 
         # Its buffers and turn-index entry outlive the rows otherwise: on the
         # Redis backend /in-flight keeps naming a turn whose conversation is
         # gone, and a reused turn_id would replay a deleted turn's answer.
         _discard_conversation_streams(stage.conversation_id)
         unlink_file_dirs(list(stage.attachment_dirs))
+        # Outside the project, so a project delete, which skips the
+        # per-conversation cleanup below, removes it too.
+        if stage.copy_record is not None:
+            remove_copy_record(stage.copy_record)
         if cleanup_project_files:
             remove_conversation_sessions(stage.project_path, stage.conversation_id)
             # Also drop the per-conversation workspace (staged attachments +
@@ -889,6 +908,9 @@ class ConversationService:
                 conversation,
                 include_org_attachments=False,
             )
+            if not cleanup_project_files:
+                # Rows only: no turn ran, so no copy and no record were made.
+                stage = replace(stage, copy_record=None)
             self.session.commit()
         except Exception:
             self.session.rollback()
@@ -1227,7 +1249,7 @@ class ConversationService:
         if not messages:
             return ReplayHistory(messages=[], events=[])
         rows = self.session.exec(self._replay_events(conversation_id, event_roles=event_roles)).all()
-        # A channel answer can commit between these reads. Keep its events
+        # Another answer can commit between these reads. Keep its events
         # out until its message is part of the history we replay with them.
         message_ids = {message.id for message in messages}
         events = [

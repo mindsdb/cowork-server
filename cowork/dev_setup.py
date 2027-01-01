@@ -44,14 +44,20 @@ def _distribute_skill_links() -> None:
     partitioned (MindsHub mode, or single-tenant mode keeping skills per
     person) nothing is fanned out: each turn links its own skills.
     """
-    from cowork.services.skill_links import reconcile_all, skill_partitions_enabled
+    from cowork.services.skill_links import reconcile_all, remove_skill_links, skill_partitions_enabled
 
     if skill_partitions_enabled():
         return
     from cowork.db.scoped import LOCAL_SCOPE
     from cowork.services.skills import SkillService
 
-    reconcile_all(SkillService(LOCAL_SCOPE).list_skills())
+    store = SkillService(LOCAL_SCOPE)
+    reconcile_all(store.list_skills())
+    # On the desktop a skill folder that isn't the user's is left out of the
+    # list (SkillService._is_the_users_skill), and its links go too: an older
+    # build may have linked it into every project, where each turn reads it.
+    for slug in store.skills_left_out():
+        remove_skill_links(slug)
 
 
 def run_dev_setup() -> None:

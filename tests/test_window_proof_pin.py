@@ -128,10 +128,6 @@ PUBLISH_IN_THE_PERSONS_NAME = (
     "publish an artifact, or change what a published one shows or who may open it, with the person's "
     "publishing key, so the agent makes its own content public in the person's name"
 )
-ROUTE_OUTSIDE_MESSAGES = (
-    "bind a messaging channel's outside group or thread to a project or chat, with the instructions and "
-    "trigger rule the caller wrote, so outside messages prompt the agent there"
-)
 #: A page in a desktop preview frame holding the bearer token is the caller
 #: these two keep out. They were exempt while agent code on this computer was
 #: the only bearer-only caller considered.
@@ -140,8 +136,8 @@ CHANGE_THE_PERSONS_WORK = (
     "comments, pins, comparisons or analytics in their name"
 )
 STOP_THE_PERSONS_WORK = (
-    "take down the person's publication, delete or pause a scheduled task, detach a channel binding "
-    "or a chat's folder, withdraw a picked file, take back an added message, or cancel a running turn"
+    "take down the person's publication, delete or pause a scheduled task, detach "
+    "a chat's folder, withdraw a picked file, take back an added message, or cancel a running turn"
 )
 
 #: (path, methods) -> what a caller holding the bearer token alone (agent code
@@ -318,9 +314,6 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/runtime-credential/computer", ("DELETE",)): (
         "drop the Mac's computer bridge the desktop app registered, so the widget's turns lose the computer tool"
     ),
-    ("/api/v1/voice/consult/outcome", ("POST",)): (
-        "turn a voice fix into a lesson in the person's memory, which later voice prompts read"
-    ),
     ("/api/v1/ws/tickets", ("POST",)): (
         "mint the single-use ticket that opens the realtime WebSocket as this window's user"
     ),
@@ -395,17 +388,6 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ),
     ("/api/v1/browse/approve", ("POST",)): "approve a step the agent's browser held for the person's approval",
     ("/api/v1/browse/decline", ("POST",)): "skip a step the agent's browser held, answering for the person",
-    # Messaging channels.
-    ("/api/v1/channels/{channel_type}/config", ("PUT",)): (
-        "point a messaging channel at a workspace and token the caller supplies, so outside messages reach the agent"
-    ),
-    ("/api/v1/channels/{channel_type}/config", ("DELETE",)): "remove a messaging channel's configuration and token",
-    ("/api/v1/channels/{channel_type}/setup", ("POST",)): (
-        "start a messaging channel, so people outside the app can message the agent"
-    ),
-    ("/api/v1/channels/{channel_type}/teardown", ("POST",)): "stop a messaging channel",
-    ("/api/v1/channels/bindings", ("POST",)): ROUTE_OUTSIDE_MESSAGES,
-    ("/api/v1/channels/bindings/{binding_id}", ("PATCH",)): ROUTE_OUTSIDE_MESSAGES,
     # Anton: start or steer a chat's work, as the Code mode prompt routes do.
     ("/api/v1/responses/", ("POST",)): PROMPT_AN_ANTON_CHAT,
     ("/api/v1/responses/addon", ("POST",)): PROMPT_AN_ANTON_CHAT,
@@ -455,6 +437,9 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
         PUBLISH_IN_THE_PERSONS_NAME
     ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/ops", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
+    ("/api/v1/docs/{project_ref}/{artifact_id}/live", ("POST",)): (
+        "a token that edits a doc over the realtime connection, as its ops route does"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/history/{rev}/restore", ("POST",)): PUBLISH_IN_THE_PERSONS_NAME,
     # Anton: the person's own doc themes, which the agent is never given (set_theme is the person's alone).
     ("/api/v1/doc-themes/", ("POST",)): "save a doc theme in the person's list, which only the person's editor writes",
@@ -502,11 +487,6 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/publish/stats", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/artifacts/workspace/{project_ref}/{artifact_id}/stats/tracking", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
     ("/api/v1/publish/stats/tracking", ("PUT",)): PUBLISH_IN_THE_PERSONS_NAME,
-    ("/api/v1/channels/agent", ("PUT",)): (
-        "switch the agent messaging channels run on, which detaches every channel's chats from their "
-        "conversations"
-    ),
-    ("/api/v1/channels/bindings/{binding_id}", ("DELETE",)): STOP_THE_PERSONS_WORK,
     ("/api/v1/conversations/", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/tasks/", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/conversations/{conversation_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
@@ -537,6 +517,22 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/pins/{item_id}/visit", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/pins/{item_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/docs/", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    # A generated clip bills the person per second, and keeping one writes an artifact (ENG-6075).
+    ("/api/v1/videos/", ("POST",)): (
+        "start a video clip in the person's name, billed to them per generated second"
+    ),
+    ("/api/v1/videos/{video_id}/artifact", ("POST",)): CHANGE_THE_PERSONS_WORK,
+    ("/api/v1/videos/{video_id}/media-link", ("POST",)): (
+        "hand out a link that plays the person's clip to whoever holds it, as a draft link does"
+    ),
+    # A relay ticket opens a socket that speaks in the person's name, billed per character (ENG-6109).
+    ("/api/v1/voice/relay/tickets", ("POST",)): (
+        "open the speech relay in the person's name, billed to them per character spoken"
+    ),
+    # A spoken preview bills the person per character (ENG-6108).
+    ("/api/v1/audio/voices/{voice_id}/preview", ("POST",)): (
+        "speak a line in the person's name, billed to them per character"
+    ),
     ("/api/v1/docs/{project_ref}/{artifact_id}/images", ("POST",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("PATCH",)): CHANGE_THE_PERSONS_WORK,
     ("/api/v1/projects/{project_id}", ("DELETE",)): CHANGE_THE_PERSONS_WORK,
@@ -621,8 +617,7 @@ SIGNED_IN_ONLY = (
     "set to trust, which the desktop app never sets"
 )
 CALLER_WITHOUT_THE_PROOF = (
-    "its caller is a messaging platform, which signs the body, or a cloud pod, with its turn's key, "
-    "and neither ever holds the proof"
+    "its caller is a cloud pod, with its turn's key, which never holds the proof"
 )
 
 #: (path, methods) -> why a write route outside Code mode doesn't declare
@@ -655,13 +650,6 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/browse/tabs/close", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/browse/close", ("POST",)): ORG_TENANCY_ONLY,
     ("/api/v1/browse/decisions", ("POST",)): CALLER_WITHOUT_THE_PROOF,
-    # Messaging channels.
-    ("/api/v1/channels/{channel_type}/reload", ("POST",)): CHANGES_NOTHING,
-    ("/api/v1/channels/{channel_type}/test-connection", ("POST",)): CHANGES_NOTHING,
-    ("/api/v1/channels/discord/interactions", ("POST",)): CALLER_WITHOUT_THE_PROOF,
-    ("/api/v1/channels/slack/events", ("POST",)): CALLER_WITHOUT_THE_PROOF,
-    ("/api/v1/channels/telegram/webhook", ("POST",)): CALLER_WITHOUT_THE_PROOF,
-    ("/api/v1/channels/whatsapp/webhook", ("GET", "POST")): CALLER_WITHOUT_THE_PROOF,
     # Writes the sent blocks as Markdown and HTML for the person's clipboard;
     # nothing is stored. A POST only because the blocks ride in the body.
     ("/api/v1/docs/{project_ref}/{artifact_id}/clipboard", ("POST",)): CHANGES_NOTHING,
@@ -698,6 +686,7 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/settings/validate", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-providers", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/test-decision-model", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/settings/test-web-search", ("POST",)): CHANGES_NOTHING,
     ("/api/v1/settings/validate-provider", ("POST",)): CHANGES_NOTHING,
     # Skills: sharing needs a signed-in person. The rest ask for the proof.
     ("/api/v1/skills/{skill_id}/sharing", ("PUT",)): SIGNED_IN_ONLY,
@@ -722,12 +711,15 @@ WRITES_WITHOUT_THE_PROOF: dict[tuple[str, tuple[str, ...]], str] = {
     # Voice.
     ("/api/v1/voice/session", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/operate", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/consult", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/extract", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/voice/v2/{job}", ("POST",)): ASKS_A_MODEL,
+    ("/api/v1/voice/v2/plan", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/v2/confirm", ("POST",)): ASKS_A_MODEL,
     ("/api/v1/voice/next", ("POST",)): ASKS_A_MODEL,
-    ("/api/v1/decide", ("POST",)): ASKS_A_MODEL,
+    # Earlier apps' voice computer control: a fixed 410.
+    ("/api/v1/voice/consult", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/consult/outcome", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/extract", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/voice/v2/{job}", ("POST",)): CHANGES_NOTHING,
+    ("/api/v1/decide", ("POST",)): CHANGES_NOTHING,
 }
 
 
@@ -847,8 +839,13 @@ def test_the_proof_set_is_small_enough_to_read(proof_routes):
     217: the realtime WebSocket's ticket route.
     218: the preview check answer, which a page in a preview frame could otherwise send to keep its own edit.
     220: the two routes that hand out preview-listener links.
-    221: Windows sandbox setup for a new task, which shows an administrator prompt."""
-    assert len(proof_routes) <= 221, (
+    221: Windows sandbox setup for a new task, which shows an administrator prompt.
+    222: the token that opens a doc for editing on the realtime connection.
+    224: starting a generated video clip, billed per second, and keeping one as an artifact (ENG-6075).
+    225: the link that plays a generated clip in a <video> (ENG-6075).
+    226: the voice picker's spoken preview, billed per character (ENG-6108).
+    227: the ticket that opens a call's speech relay, billed per character (ENG-6109)."""
+    assert len(proof_routes) <= 227, (
         f"{len(proof_routes)} routes now ask for the window proof. If that is "
         "right, raise the bound in the same commit that explains why."
     )

@@ -770,8 +770,7 @@ def turn_block(
 
     None when this deployment has no router, when the person turned the
     browser off or it can't run (``browser_runs``), and for a turn with no
-    person behind it: an organization's channel turn, which comes from a chat
-    anyone in it can write to, while the browser holds one person's sign-ins.
+    person behind it, while the browser holds one person's sign-ins.
 
     When the organization set up a decision model of its own, the block also
     names this server's decisions proxy (``decisions_proxy``: its URL and the
@@ -826,6 +825,23 @@ def _decisions_block(decisions: Any) -> dict:
             extra={"event": "desktop_browser_decisions_refused"},
         )
         return {}
+
+
+_lessons_missing_logged = False
+
+
+def site_lessons_config_class() -> Any | None:
+    """anton's ``SiteLessonsConfig``, or None on an anton that predates it.
+    Logged once, at debug: turns then run without site lessons."""
+    global _lessons_missing_logged
+    try:
+        from anton.core.browser.config import SiteLessonsConfig
+    except ImportError:
+        if not _lessons_missing_logged:
+            _lessons_missing_logged = True
+            logger.debug("installed anton has no site lessons; turns run without them")
+        return None
+    return SiteLessonsConfig
 
 
 def desktop_browser_config(

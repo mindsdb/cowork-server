@@ -358,6 +358,7 @@ _IMPORT_TIME_PATHS = r"""
 import json, os
 from pathlib import Path
 
+from cowork.common.settings import app_settings
 from cowork.common.settings.app_settings import Settings
 import cowork.migrations as migrations
 import cowork.api.v1.endpoints.settings as settings_api
@@ -370,10 +371,10 @@ from cowork.db.scoped import LOCAL_SCOPE
 paths = {
     # model_config, not _env_file_chain(): this is the value pydantic-settings
     # reads, so appending a shared path straight to model_config cannot slip
-    # past this probe.
+    # past this probe. On the desktop the files it reads checked count too.
     "dotenv_chain": [
         str(p) for p in (Settings.model_config.get("env_file") or ()) if os.path.isabs(str(p))
-    ],
+    ] + [str(p) for p in app_settings._SETTINGS_FILES_READ_CHECKED],
     "migrations_env": [str(migrations._ENV_PATH)],
     "settings_endpoint_env": [str(settings_api._ENV_PATH)],
     "memory_sources": [str(p) for p, _ in memory_migration._MIGRATION_SOURCES],
@@ -473,6 +474,7 @@ _PER_ORGANIZATION_OVERRIDES = {
     "COWORK_CODING_DIR",
     "ANTON_SKILLS_ROOT_DIR",
     "ANTON_COWORK_STATE_DIR",
+    "COWORK_SITE_LESSONS_DIR",
 }
 
 
@@ -510,6 +512,20 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
         # A refusal root, not a store: no working folder may overlap any of
         # Cowork's data, whichever organization's stores sit under it.
         ("cowork/services/conversation_folders.py", "_store_roots.raw", "cowork_home()"),
+        # Not stores either: the desktop's start gate judges the whole home,
+        # whichever organization's stores sit under it, and its scratch
+        # folder, before anything reads them, and again where a .env file the
+        # start loads moved them.
+        (_APP_SETTINGS_PATH, "_start_gate", "cowork_home()"),
+        (_APP_SETTINGS_PATH, "_data_folders_read_afresh.home", "cowork_home()"),
+        # Also not a store: a project outside the whole home, whichever
+        # organization's stores sit under it, gets its skills/ checked, since
+        # the desktop's one-time pass covers only what is inside it.
+        (
+            "cowork/services/skill_links.py",
+            "checks_project_skills",
+            "not Path(os.path.realpath(base)).is_relative_to(os.path.realpath(cowork_home()))",
+        ),
         # The desktop sandbox denies the whole account root, every
         # organization's stores included, and keeps one person's temp files
         # and package caches in a folder under it.
@@ -525,6 +541,14 @@ _ACCOUNT_LEVEL_COWORK_HOME_CALLS = Counter(
             "cowork/code_sandbox.py",
             "_sandbox_root",
             "scoped_storage_root(cowork_home() / 'sandbox', scope, store='sandbox')",
+        ),
+        # What a cloud turn's copy of its project's files holds. Only a cloud
+        # turn copies them, so the desktop never writes it, and an org
+        # deployment keys it per organization through scoped_storage_root.
+        (
+            "cowork/services/project_file_copy.py",
+            "copy_records_root",
+            "scoped_storage_root(cowork_home() / 'project-file-copies', scope, store='project-file-copies')",
         ),
         ("cowork/code_sandbox.py", "_forbidden_roots.forbidden", "cowork_home()"),
         ("cowork/code_sandbox.py", "_trusted_roots", "cowork_home()"),
@@ -562,6 +586,12 @@ _PER_ORGANIZATION_COWORK_HOME_CALLS = {
         (_APP_SETTINGS_PATH, "ConnectorSettings.vault_dir", "str(cowork_home() / 'data-vault')", "COWORK_VAULT_DIR"),
         (_APP_SETTINGS_PATH, "MemorySettings.root_dir", "str(cowork_home() / 'memory')", "COWORK_MEMORY_DIR"),
         (_APP_SETTINGS_PATH, "StreamSettings.dir", "str(cowork_home() / 'streams')", "COWORK_STREAMS_DIR"),
+        (
+            _APP_SETTINGS_PATH,
+            "AppSettings.site_lessons_dir",
+            "str(cowork_home() / 'site_lessons')",
+            "COWORK_SITE_LESSONS_DIR",
+        ),
         (
             "cowork/harnesses/anton_harness/settings.py",
             "AntonHarnessSettings.skills_root_dir",
@@ -766,6 +796,7 @@ def test_every_per_organization_override_is_a_real_knob(monkeypatch, tmp_path):
         "ConnectorSettings.vault_dir": lambda: AppSettings(_env_file=None).connector.vault_dir,
         "MemorySettings.root_dir": lambda: AppSettings(_env_file=None).memory.root_dir,
         "StreamSettings.dir": lambda: StreamSettings(_env_file=None).dir,
+        "AppSettings.site_lessons_dir": lambda: AppSettings(_env_file=None).site_lessons_dir,
         "AntonHarnessSettings.skills_root_dir": lambda: AntonHarnessSettings(
             _env_file=None
         ).skills_root_dir,

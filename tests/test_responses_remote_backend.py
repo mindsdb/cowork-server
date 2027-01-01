@@ -270,18 +270,24 @@ async def _no_earlier_answers(*, conversation_id, scope):
     return ()
 
 
+def _writable_memory_target(session, conv_id, workspace):
+    return responses_mod._TurnMemoryTarget(workspace.project_id if workspace else None, "/projects/example", True)
+
+
 def _remote_handler(monkeypatch, saved):
     """Handler wired for _produce_remote with the DB layer faked out."""
     handler = _handler()
     handler.principal = object()
     monkeypatch.setattr(ResponsesHandler, "_remote_seed_history", staticmethod(lambda session, conv_id: ([], None)))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory_target", staticmethod(_writable_memory_target))
 
     class FakeConversationService:
         def __init__(self, session):
             pass
 
         def get_conversation(self, conv_id):
-            return object()
+            # In no project, so staging copies no project files.
+            return SimpleNamespace(project=None)
 
         def save_user_message(self, conv_id, content, created_at=None, *, pending=False):
             saved["user"] = content
@@ -397,16 +403,6 @@ async def test_the_producer_task_scrubs_the_job_history_with_the_requests_regist
 
 
 def test_remote_memory_filters_out_personal_global_tier(monkeypatch):
-    project = SimpleNamespace(path="/current/project")
-
-    class FakeConversationService:
-        def __init__(self, session):
-            pass
-
-        def get_conversation(self, conv_id):
-            return SimpleNamespace(project=project)
-
-    monkeypatch.setattr(responses_mod, "ConversationService", FakeConversationService)
     monkeypatch.setattr(
         responses_mod,
         "build_turn_memory",
@@ -416,7 +412,7 @@ def test_remote_memory_filters_out_personal_global_tier(monkeypatch):
         },
     )
 
-    assert ResponsesHandler._remote_memory(_FakeScoped(), uuid4()) == {
+    assert ResponsesHandler._remote_memory(_FakeScoped(), uuid4(), "/current/project") == {
         "project": {"rules": "shared", "lessons": "learned"}
     }
 
@@ -426,7 +422,7 @@ async def test_produce_remote_passes_project_memory_to_turnqueue(monkeypatch):
     saved = {}
     handler = _remote_handler(monkeypatch, saved)
     expected = {"project": {"rules": "shared", "lessons": "learned"}}
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: expected))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: expected))
     captured = {}
 
     async def fake_replies(**kwargs):
@@ -456,7 +452,7 @@ async def test_memory_off_remote_turn_sends_no_project_memory_block(monkeypatch)
     saved = {}
     handler = _remote_handler(monkeypatch, saved)
     stored = {"project": {"rules": "shared", "lessons": "learned"}}
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: stored))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: stored))
     captured = {}
 
     async def fake_replies(**kwargs):
@@ -747,7 +743,7 @@ def test_persist_turn_memory_refetches_under_project_lock(monkeypatch):
     )
 
     entries = [{"text": "remember", "kind": "always", "scope": "project"}]
-    ResponsesHandler._persist_turn_memory(FakeSession(), uuid4(), entries, object())
+    ResponsesHandler._persist_turn_memory(FakeSession(), uuid4(), entries, object(), str(project_id))
 
     assert events == [
         "conversation",
@@ -803,7 +799,7 @@ def memory_write_fakes(monkeypatch):
     monkeypatch.setattr(responses_mod, "ConversationService", FakeConversationService)
     monkeypatch.setattr(responses_mod, "apply_turn_memory", fake_apply)
     monkeypatch.setattr(shared_resources, "SharedResourceAccess", FakeAccess)
-    return SimpleNamespace(session=FakeSession(), written=written, project_id=project_id)
+    return SimpleNamespace(session=FakeSession(), written=written, project_id=str(project_id))
 
 
 @pytest.mark.parametrize(
@@ -820,7 +816,7 @@ def test_memory_off_drops_what_the_pod_asked_to_remember(monkeypatch, memory_wri
     monkeypatch.setattr(responses_mod, "get_user_settings", lambda scope=None: settings)
     entries = [{"text": "remember", "kind": "always", "scope": "project"}]
 
-    ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object())
+    ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object(), memory_write_fakes.project_id)
 
     assert memory_write_fakes.written == []
 
@@ -835,9 +831,74 @@ def test_memory_on_still_writes(monkeypatch, memory_write_fakes, mode):
     )
     entries = [{"text": "remember", "kind": "always", "scope": "project"}]
 
-    ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object())
+    ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object(), memory_write_fakes.project_id)
 
     assert memory_write_fakes.written == [entries]
+
+
+def test_a_memory_write_logs_its_count_and_conversation_as_fields(monkeypatch, memory_write_fakes, caplog):
+    """The deployments' JSON log keeps a line's static message and drops its
+    template values, so the write's INFO line carries how many entries it
+    applied and the conversation as fields, with no template values."""
+    from cowork.common.structured_logging import make_formatter
+
+    monkeypatch.setattr(
+        responses_mod, "get_user_settings",
+        lambda scope=None: SimpleNamespace(memory_enabled=True, memory_mode="autopilot"),
+    )
+    conv_id = uuid4()
+    entries = [
+        {"text": "remember", "kind": "always", "scope": "project"},
+        {"text": "and this", "kind": "lesson", "scope": "global"},
+    ]
+
+    with caplog.at_level(logging.INFO, logger=responses_mod.logger.name):
+        ResponsesHandler._persist_turn_memory(memory_write_fakes.session, conv_id, entries, object(), memory_write_fakes.project_id)
+
+    [record] = [
+        r for r in caplog.records if r.name == responses_mod.logger.name and r.levelno == logging.INFO
+    ]
+    assert record.args == ()
+    line = json.loads(make_formatter().format(record))
+    assert (line["message"], line["count"], line["conversation_id"]) == (
+        "[responses] applied the memory entries a remote turn sent", 2, str(conv_id),
+    )
+
+
+def test_switching_memory_off_takes_effect_on_the_next_turn(memory_write_fakes):
+    from cowork.common.settings.user_settings import UserSettings, use_turn_settings
+
+    session = memory_write_fakes.session
+    settings = UserSettings.model_construct(memory_enabled=True, memory_mode="autopilot")
+    entries = [{"text": "Use teal", "kind": "always", "scope": "project"}]
+    args = session, uuid4(), entries, object(), memory_write_fakes.project_id
+    with use_turn_settings(session.scope, settings):
+        next_settings = settings.model_copy(update={"memory_enabled": False})
+        assert ResponsesHandler._persist_turn_memory(*args) is not None
+    with use_turn_settings(session.scope, next_settings):
+        assert ResponsesHandler._persist_turn_memory(*args) is None
+    assert memory_write_fakes.written == [entries]
+
+
+def test_refused_project_write_does_not_count_toward_compaction(monkeypatch, memory_write_fakes):
+    from cowork.services.memory import TurnMemoryWrite
+
+    monkeypatch.setattr(responses_mod, "get_user_settings",
+                        lambda scope: SimpleNamespace(memory_enabled=True, memory_mode="autopilot"))
+    entries = [
+        {"text": "Team format", "kind": "always", "scope": "project"},
+        {"text": "Use teal", "kind": "always", "scope": "global"},
+    ]
+
+    def write_personal_only(scope, path, items, **kwargs):
+        assert path is None
+        return 1
+
+    monkeypatch.setattr(responses_mod, "apply_turn_memory", write_personal_only)
+    saved = ResponsesHandler._persist_turn_memory(
+        memory_write_fakes.session, uuid4(), entries, object(), str(uuid4()),
+    )
+    assert saved == TurnMemoryWrite(UUID(memory_write_fakes.project_id), personal=1, project=0)
 
 
 def test_a_failed_settings_read_writes_nothing(monkeypatch, memory_write_fakes):
@@ -849,7 +910,7 @@ def test_a_failed_settings_read_writes_nothing(monkeypatch, memory_write_fakes):
     monkeypatch.setattr(responses_mod, "get_user_settings", raising)
     entries = [{"text": "remember", "kind": "always", "scope": "project"}]
 
-    ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object())
+    ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object(), memory_write_fakes.project_id)
 
     assert memory_write_fakes.written == []
 
@@ -867,9 +928,11 @@ def test_persist_turn_memory_reports_where_the_entries_went(monkeypatch, memory_
         {"text": "not a memory"},
     ]
 
-    written = ResponsesHandler._persist_turn_memory(memory_write_fakes.session, uuid4(), entries, object())
+    written = ResponsesHandler._persist_turn_memory(
+        memory_write_fakes.session, uuid4(), entries, object(), memory_write_fakes.project_id,
+    )
 
-    assert written == TurnMemoryWrite(project_id=memory_write_fakes.project_id, personal=1, project=1)
+    assert written == TurnMemoryWrite(project_id=UUID(memory_write_fakes.project_id), personal=1, project=1)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -889,7 +952,7 @@ async def test_a_saved_turn_memory_starts_compaction_only_when_switched_on(monke
 
     await responses_mod.save_turn_memory(
         conv_id=uuid4(), entries=[{"text": "remember"}], principal=principal,
-        scope=_FakeScope(), request_id="turn-1",
+        scope=_FakeScope(), request_id="turn-1", dispatch_project_id=None,
     )
 
     if not enabled:
@@ -917,7 +980,7 @@ async def test_a_failed_memory_save_starts_no_compaction(monkeypatch, outcome):
 
     await responses_mod.save_turn_memory(
         conv_id=uuid4(), entries=[{"text": "remember"}], principal=None,
-        scope=_FakeScope(), request_id="turn-1",
+        scope=_FakeScope(), request_id="turn-1", dispatch_project_id=None,
     )
 
     assert started == []
@@ -937,10 +1000,12 @@ def _units_on_the_test_database(monkeypatch, *, scope=None):
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_during_staging_waits_for_it_and_saves_nothing(monkeypatch):
+async def test_a_cancel_during_staging_waits_for_it_and_keeps_the_question(monkeypatch):
     """Staging runs as a unit in a worker thread. A Stop that lands while it
     runs waits for it: the producer never unwinds while the unit still holds
-    its session. The question was not saved yet, so nothing is."""
+    its session. The question is saved before staging, which copies the
+    project's files and can take seconds, so the Stop keeps it, answered as
+    it stands."""
     import asyncio
     from threading import Event
 
@@ -972,7 +1037,8 @@ async def test_a_cancel_during_staging_waits_for_it_and_saves_nothing(monkeypatc
     await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
 
     assert buffer.frames == ["CLOSE:cancelled"]
-    assert saved == {}
+    assert saved["user"] == "hi"
+    assert saved["finalized_id"] == saved["user_id"]
 
 
 @pytest.mark.asyncio
@@ -990,7 +1056,7 @@ async def test_a_cancel_during_a_memory_save_waits_for_it_then_saves_the_turn(mo
     release = Event()
     applied = []
 
-    def blocking_persist(session, conv_id, entries, principal):
+    def blocking_persist(session, conv_id, entries, principal, dispatch_project_id):
         started.set()
         release.wait(timeout=5)
         applied.append((entries, principal))
@@ -1031,7 +1097,7 @@ def _no_workspace_or_memory_units(monkeypatch):
     block do nothing.
     The fake unit session cannot run them, and each would log an error."""
     monkeypatch.setattr(ResponsesHandler, "_stage_remote_workspace_files", staticmethod(lambda session, conv_id: None))
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: {}))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: {}))
     monkeypatch.setattr(ResponsesHandler, "_remote_workspace", staticmethod(lambda session, conv_id: None))
     monkeypatch.setattr(ResponsesHandler, "_remote_agent_files", staticmethod(lambda session, conv_id, *, workspace: None))
     monkeypatch.setattr(responses_mod, "remote_turn_skills", lambda session, conv_id, *, viewer=None: {})
@@ -1072,7 +1138,7 @@ async def test_every_remote_unit_runs_in_the_turns_tenant_scope(monkeypatch, tmp
         )),
     )
     monkeypatch.setattr(
-        ResponsesHandler, "_persist_turn_memory", staticmethod(lambda session, conv_id, entries, principal: None),
+        ResponsesHandler, "_persist_turn_memory", staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: None),
     )
     monkeypatch.setattr(
         ResponsesHandler, "_persist_remote_compaction", staticmethod(lambda session, *, conv_id, data, seed_info: None),
@@ -1348,6 +1414,35 @@ async def test_a_record_that_waits_for_the_database_at_shutdowns_last_wait_names
     assert buffer.frames[-1] == "CLOSE:completed"
 
 
+async def _hold_a_share(*, scope, share: int, stall) -> list[asyncio.Task]:
+    """``share`` file store calls in ``scope``, each running and stuck until
+    ``stall`` is set, the way calls stuck on a stalled mount hold a share."""
+    import threading
+
+    from cowork.db import units
+
+    running = threading.Semaphore(0)
+
+    def stuck():
+        running.release()
+        stall.wait(timeout=30)
+
+    held = [asyncio.create_task(units.run_efs(stuck, scope=scope)) for _ in range(share)]
+    for _ in held:
+        assert await asyncio.to_thread(running.acquire, True, 5)
+    return held
+
+
+async def _until_the_turn_end_waits_for_the_share(*, scope) -> None:
+    from cowork.db import units
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while units._efs_share(scope).statistics().tasks_waiting == 0:
+        assert loop.time() < deadline, "the turn's end never waited for the share"
+        await asyncio.sleep(0.01)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("cleanup_tmp_projects")
 @pytest.mark.parametrize(
@@ -1370,7 +1465,6 @@ async def test_a_record_whose_diff_a_stall_holds_at_shutdowns_last_wait_names_th
     from cowork.db.scoped import TenantScope
     from cowork.services import task_objects
     from test_artifact_ownership import make_conversation, make_project, project_root, write_artifact
-    from test_remote_turn import _hold_a_share, _until_the_turn_end_waits_for_the_share
 
     org_id, creator = str(uuid4()), str(uuid4())
     scope = TenantScope(org_mode=True, org_id=org_id, user_id=creator)
@@ -1423,6 +1517,153 @@ async def test_a_record_whose_diff_a_stall_holds_at_shutdowns_last_wait_names_th
     assert_log_fields(
         logged.output(), event="shutdown_turn_record_lost", conversation_id=str(conversation_id),
         project_id=str(project.id), touched=named,
+    )
+
+
+@pytest.mark.usefixtures("cleanup_tmp_projects")
+def test_a_shutdown_waits_at_its_end_for_a_turn_record_a_stall_held_and_keeps_its_rows(monkeypatch, tmp_path):
+    """The member's file store share is held by calls stuck on a stalled
+    mount, so a web turn's end waits for a slot. The pod shuts down: the turn
+    is cancelled, and the stall clears 0.5 s into the teardown's last wait.
+    The event loop then closes, as uvicorn's asyncio.run closes it, and the
+    turn's task_objects and owner rows exist."""
+    import threading
+
+    import cowork.db.session as db_session
+    from cowork.db import units
+    from cowork.db.scoped import TenantScope
+    from cowork.models.task_object import TaskObject
+    from cowork.services import artifact_ownership as ownership
+    from cowork.services import task_objects
+    from test_artifact_ownership import make_conversation, make_project, project_root, write_artifact
+
+    org_id, creator = str(uuid4()), str(uuid4())
+    scope = TenantScope(org_mode=True, org_id=org_id, user_id=creator)
+    project = make_project(tmp_path, org_id)
+    conversation_id = make_conversation(project, creator)
+    source = project_root(project)
+    slug = "sales-report"
+    handler = _remote_handler(monkeypatch, {})
+    _units_on_the_test_database(monkeypatch, scope=scope)
+    monkeypatch.setattr(
+        ResponsesHandler, "_remote_artifacts_context",
+        staticmethod(lambda session, conv_id: _RemoteArtifactsDir(
+            base=source.base, project_id=str(project.id), project_name=project.name, creator=creator,
+        )),
+    )
+
+    async def no_publish(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(task_objects, "publish_and_card_turn_artifacts", no_publish)
+    stall = threading.Event()
+    held: list[asyncio.Task] = []
+
+    async def fake_replies(**kwargs):
+        yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
+        write_artifact(source.base, slug, conversation=conversation_id)
+        held.extend(await _hold_a_share(scope=scope, share=db_session.settings.storage.efs_share, stall=stall))
+        yield "turn_completed", {}
+
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", fake_replies)
+
+    async def shut_down_during_a_stall():
+        turn = asyncio.create_task(handler._produce_remote(
+            conv_id=conversation_id, input_text="hi", original_content="hi",
+            model="anton", harness_id="anton", buffer=_RecBuffer(),
+        ))
+        try:
+            await _until_the_turn_end_waits_for_the_share(scope=scope)
+            turn.cancel()
+            _, unfinished = await asyncio.wait([turn], timeout=0.1)
+            assert unfinished, "the turn ended before its record had a slot"
+            asyncio.get_running_loop().call_later(0.5, stall.set)
+            await units.drain_turn_end_records(timeout=units.TURN_END_RECORD_DRAIN_SECONDS)
+        finally:
+            stall.set()
+
+    asyncio.run(shut_down_during_a_stall())
+
+    with units.unit_session(scope=scope) as session:
+        indexed = session.exec(
+            session.select(TaskObject).where(TaskObject.conversation_id == conversation_id, TaskObject.ref == slug)
+        ).all()
+        owner = ownership.resolve_artifact_owner(session, source, slug)
+    assert (len(indexed), owner) == (1, ownership.OwnerResolution(creator, "recorded"))
+
+
+def _encoded_size(text: str) -> int:
+    """How many bytes the console writes for ``text``: UTF-8, with a lone
+    surrogate, such as a folder name's byte that is not UTF-8, escaped."""
+    return len(text.encode("utf-8", "backslashreplace"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fill", ["x", "漢", "😀", "\x01", "\udcff"], ids=["ascii", "cjk", "emoji", "control", "not_utf8"],
+)
+async def test_the_line_for_a_cut_record_stays_bounded_whatever_the_pod_named(caplog, owned_logger, fill):
+    """A record holds 1,000 names of 255 characters, the most a pod's list
+    may carry (TurnCompleted), and one 5 MB name besides. Past its 4-digit
+    prefix each name repeats one character: ASCII, a 3-byte CJK one, a
+    4-byte emoji, a control character JSON escapes to 6 bytes, or a byte
+    that is not UTF-8, as a folder name the diff found may hold, which the
+    console writes escaped. The shutdown cuts the record at its last wait.
+    The record and the line the console prints keep the conversation and
+    the project, `count`, how many names the record held, and the first
+    names in sorted order, none longer than 255 characters: at most
+    TURN_END_RECORD_NAMES_LOGGED, and only as many as fit in
+    TURN_END_RECORD_TOUCHED_BYTES as the line encodes them. The line stays
+    under the 16 KiB a container runtime splits a line at."""
+    from cowork.db import units
+    from cowork.turnqueue.models import MAX_ARTIFACT_NAME_CHARS, MAX_ARTIFACTS_TOUCHED
+
+    logged = owned_logger(units.logger.name)
+    names = [f"{n:04d}".ljust(MAX_ARTIFACT_NAME_CHARS, fill) for n in range(MAX_ARTIFACTS_TOUCHED)]
+    huge = "0" * 5_000_000
+    conv_id, project_id = uuid4(), str(uuid4())
+    release = asyncio.Event()
+
+    async def stuck() -> None:
+        await release.wait()
+
+    turn = asyncio.create_task(units.run_turn_end_record(
+        work=stuck(),
+        record=units.TurnEndRecord(
+            conversation_id=conv_id, project_id=project_id, touched=tuple(sorted([*names, huge])),
+        ),
+    ))
+    try:
+        await asyncio.sleep(0)
+        await units.drain_turn_end_records(timeout=0.1)
+    finally:
+        release.set()
+        await turn
+
+    [lost] = [
+        record for record in caplog.records
+        if record.name == units.logger.name and getattr(record, "event", None) == "shutdown_turn_record_lost"
+    ]
+    [line] = [line for line in logged.output().splitlines() if "shutdown_turn_record_lost" in line]
+    assert _encoded_size(line) < 16 * 1024
+    assert lost.levelno == logging.ERROR
+    assert (lost.conversation_id, lost.project_id, lost.count) == (str(conv_id), project_id, len(names) + 1)
+
+    def logged_size(kept: list[str]) -> int:
+        return sum(_encoded_size(json.dumps(name, ensure_ascii=False)) + 1 for name in kept)
+
+    ordered = sorted(names)
+    kept = lost.touched
+    assert 0 < len(kept) <= units.TURN_END_RECORD_NAMES_LOGGED
+    assert kept == ordered[:len(kept)]
+    assert logged_size(kept) <= units.TURN_END_RECORD_TOUCHED_BYTES
+    assert (
+        len(kept) == units.TURN_END_RECORD_NAMES_LOGGED
+        or logged_size(ordered[:len(kept) + 1]) > units.TURN_END_RECORD_TOUCHED_BYTES
+    )
+    assert_log_fields(
+        line, event="shutdown_turn_record_lost", conversation_id=str(conv_id), project_id=project_id,
+        touched=kept, count=len(names) + 1,
     )
 
 
@@ -2277,6 +2518,8 @@ def test_inprocess_backend_selected_by_default(monkeypatch, backend_env):
     # the selector supplies one when the caller did not, so a directly-called
     # producer still has a discard flag to read.
     assert isinstance(called.pop("lifecycle"), TurnLifecycle)
+    # A turn without a web search hands its producer none.
+    assert called.pop("web") is None
     assert called == kwargs
 
 
@@ -2338,7 +2581,7 @@ async def test_produce_remote_streams_desktop_step_vocabulary(monkeypatch):
 
     saved = {}
     handler = _remote_handler(monkeypatch, saved)
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: None))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: None))
 
     async def fake_replies(**kwargs):
         yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
@@ -2411,7 +2654,7 @@ async def test_produce_remote_gives_a_figures_step_the_project_path_of_the_file_
     (workspace / "stock.csv").write_text("part,site,qty\nP100,S1,250\n")
     saved = {}
     handler = _remote_handler(monkeypatch, saved)
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: None))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: None))
     monkeypatch.setattr(ResponsesHandler, "_remote_agent_files", staticmethod(
         lambda session, conv_id, *, workspace: AgentFiles.in_cloud_pod(
             tmp_path, conversation_id=conv_id, workspace_rel_path=None,
@@ -2445,7 +2688,7 @@ async def test_produce_remote_gives_a_figures_step_the_project_path_of_the_file_
 
 def _figure_sources_handler(monkeypatch, saved):
     handler = _remote_handler(monkeypatch, saved)
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: None))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: None))
     monkeypatch.setattr(ResponsesHandler, "_remote_agent_files", staticmethod(lambda session, conv_id, *, workspace: None))
     return handler
 
@@ -2799,7 +3042,7 @@ def test_stage_remote_workspace_files_seeds_builtin_skills(monkeypatch):
             pass
 
         def get_conversation(self, conv_id):
-            return SimpleNamespace(project=SimpleNamespace(path="/tmp/proj"))
+            return SimpleNamespace(project=SimpleNamespace(path="/tmp/proj", id=uuid4()))
 
     monkeypatch.setattr(responses_mod, "ConversationService", FakeConversationService)
     monkeypatch.setattr(responses_mod, "SkillService", FakeSkillService)
@@ -2828,7 +3071,7 @@ async def test_produce_remote_surfaces_a_skill_draft_as_a_card(monkeypatch):
 
     saved = {}
     handler = _remote_handler(monkeypatch, saved)
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: None))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: None))
 
     async def fake_replies(**kwargs):
         yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
@@ -2879,7 +3122,7 @@ async def test_a_bad_draft_does_not_break_the_turn(monkeypatch):
 
     saved = {}
     handler = _remote_handler(monkeypatch, saved)
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: None))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: None))
 
     async def fake_replies(**kwargs):
         yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
@@ -3057,8 +3300,9 @@ def test_a_remote_turns_inputs_look_up_the_workspace_once(monkeypatch):
 
     monkeypatch.setattr(ResponsesHandler, "_remote_seed_history", staticmethod(lambda session, conv_id: ([], None)))
     monkeypatch.setattr(ResponsesHandler, "_remote_artifacts_context", staticmethod(lambda session, conv_id: None))
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: None))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: None))
     monkeypatch.setattr(ResponsesHandler, "_remote_started_at", staticmethod(lambda session, conv_id: None))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory_target", staticmethod(_writable_memory_target))
     monkeypatch.setattr(ResponsesHandler, "_remote_workspace", staticmethod(remote_workspace))
     monkeypatch.setattr(ResponsesHandler, "_remote_agent_files", staticmethod(remote_agent_files))
 
@@ -3849,7 +4093,7 @@ async def test_a_forced_continuation_persists_only_the_replacement(monkeypatch):
     stream: the reloaded conversation has to show what the user saw."""
     saved = {}
     handler = _remote_handler(monkeypatch, saved)
-    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id: {}))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory", staticmethod(lambda session, conv_id, project_path: {}))
 
     async def fake_replies(**kwargs):
         yield "turn_delta", {"text": "SUPERSEDED"}
@@ -3881,13 +4125,15 @@ def _remote_handler_with_message_id(monkeypatch, saved, *, assistant_message_id)
     handler = _handler()
     handler.principal = object()
     monkeypatch.setattr(ResponsesHandler, "_remote_seed_history", staticmethod(lambda session, conv_id: ([], None)))
+    monkeypatch.setattr(ResponsesHandler, "_remote_memory_target", staticmethod(_writable_memory_target))
 
     class FakeConversationService:
         def __init__(self, session):
             pass
 
         def get_conversation(self, conv_id):
-            return object()
+            # In no project, so staging copies no project files.
+            return SimpleNamespace(project=None)
 
         def save_user_message(self, conv_id, content, created_at=None, *, pending=False):
             saved["user"] = content
@@ -4925,6 +5171,145 @@ async def test_a_stop_while_the_diff_holds_an_artifacts_revision_lock_waits_for_
     assert let_go and closed and let_go[0] <= closed[0], "the stream ended while the diff held the lock"
     assert not (folder / ".revisions" / ".lock").exists()
     assert turn.recorded == [["mine"]]
+
+
+async def _a_turn_whose_staging_raises(
+    monkeypatch, error: Exception, *, conv_id: UUID | None = None,
+) -> tuple[dict, dict]:
+    """Run one remote turn whose staging (the copy of the project's files
+    included) raises ``error``. Returns the streamed response.failed payload
+    and what the turn saved."""
+    saved = {}
+    handler = _remote_handler(monkeypatch, saved)
+
+    async def refused(*, conv_id, scope):
+        raise error
+
+    async def pod_replies(**kwargs):
+        raise AssertionError("the pod must not be asked when staging failed")
+        yield  # an async generator, like the real one
+
+    monkeypatch.setattr(responses_mod, "stage_remote_workspace", refused)
+    monkeypatch.setattr(responses_mod, "stream_remote_replies", pod_replies)
+    buffer = _RecBuffer()
+    await handler._produce_remote(
+        conv_id=conv_id or uuid4(), input_text="hi", original_content="hi",
+        model="anton", harness_id="anton", buffer=buffer,
+    )
+    failed = [f for f in buffer.frames if "response.failed" in f]
+    assert len(failed) == 1 and buffer.frames[-1] == "CLOSE:error", buffer.frames
+    return json.loads(failed[0].split("data: ", 1)[1].strip()), saved
+
+
+@pytest.mark.asyncio
+async def test_a_busy_file_store_at_staging_ends_the_turn_as_server_busy(monkeypatch):
+    """A file store with no free slot for the copy is the same wait as a full
+    pool: the frame says server_busy with the wait, so the client offers a
+    retry once it passes. The question was saved first, so it stays."""
+    from cowork.db.units import FilesystemBusy
+    from cowork.handlers.turn_errors import SERVER_BUSY_CODE, server_busy_message
+
+    monkeypatch.setattr(responses_mod, "busy_retry_seconds", lambda: 5)
+    monkeypatch.setattr("cowork.handlers.turn_errors.busy_retry_seconds", lambda: 5)
+    failed, saved = await _a_turn_whose_staging_raises(
+        monkeypatch, FilesystemBusy("no project files copy slot freed within POOL_TIMEOUT"),
+    )
+
+    assert (failed["code"], failed["error"], failed["retry_after"]) == (
+        SERVER_BUSY_CODE, server_busy_message(5), 5,
+    )
+    assert failed["retry_at"]
+    assert saved["user"] == "hi" and saved["finalized_id"] == saved["user_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_project_files_copy_says_so_and_keeps_the_question(monkeypatch):
+    """A copy that could not finish or be emptied refuses the turn with its
+    own sentence, not the generic one, on the generic code the client draws
+    as the sentence alone. The question was saved first, so it stays."""
+    from cowork.handlers.turn_errors import GENERIC_TURN_ERROR_CODE, PROJECT_FILES_REFUSED_MESSAGE
+    from cowork.services.project_file_copy import ProjectFilesRefusal, ProjectFilesRefused
+
+    failed, saved = await _a_turn_whose_staging_raises(
+        monkeypatch, ProjectFilesRefused(uuid4(), ProjectFilesRefusal.NOT_EMPTIED),
+    )
+
+    assert (failed["code"], failed["error"]) == (GENERIC_TURN_ERROR_CODE, PROJECT_FILES_REFUSED_MESSAGE)
+    assert "retry_after" not in failed
+    assert saved["user"] == "hi" and saved["finalized_id"] == saved["user_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_turns_warning_names_its_conversation_and_refusal_as_fields(monkeypatch, caplog):
+    """The deployments' JSON log keeps a line's static message and drops its
+    template values, and a line with an exception among them keeps only its
+    type. So the refused turn's WARNING carries the conversation, the
+    correlation and the refusal as fields, with no template values."""
+    from cowork.common.structured_logging import make_formatter
+    from cowork.services.project_file_copy import ProjectFilesRefusal, ProjectFilesRefused
+
+    conv_id = uuid4()
+    with caplog.at_level(logging.WARNING, logger=responses_mod.logger.name):
+        await _a_turn_whose_staging_raises(
+            monkeypatch, ProjectFilesRefused(conv_id, ProjectFilesRefusal.NOT_A_PROJECT), conv_id=conv_id,
+        )
+
+    [record] = [
+        r for r in caplog.records
+        if r.name == responses_mod.logger.name and getattr(r, "event", None) == "remote_turn_refused"
+    ]
+    assert (record.levelname, record.args) == ("WARNING", ())
+    line = json.loads(make_formatter().format(record))
+    assert (line["conversation_id"], line["refusal"]) == (str(conv_id), "not_a_project")
+    assert line["request_id"]
+    assert line["message"] == "[responses] remote turn refused: its copy of the project's files was refused"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", ["file_store", "pool"])
+async def test_a_busy_turns_warning_names_its_conversation_and_correlation_as_fields(monkeypatch, caplog, busy):
+    """The deployments' JSON log keeps a line's static message and drops its
+    template values, so the WARNING of a turn that found no free database
+    connection or file store slot carries its conversation and correlation
+    as fields, with no template values. A file store refusal also names the
+    limit that ran out and whose share it was."""
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    from cowork.common.structured_logging import make_formatter
+    from cowork.db.units import FilesystemBusy
+
+    error = (
+        FilesystemBusy(
+            "no project files copy slot freed within POOL_TIMEOUT", limiter="run_efs_copy", share="org:org-1:copy",
+        )
+        if busy == "file_store"
+        else PoolTimeoutError("QueuePool limit reached")
+    )
+    conv_id = uuid4()
+    with caplog.at_level(logging.WARNING, logger=responses_mod.logger.name):
+        failed, _saved = await _a_turn_whose_staging_raises(monkeypatch, error, conv_id=conv_id)
+
+    [record] = [
+        r for r in caplog.records
+        if r.name == responses_mod.logger.name and getattr(r, "event", None) == "remote_turn_busy"
+    ]
+    assert (record.levelname, record.args) == ("WARNING", ())
+    line = json.loads(make_formatter().format(record))
+    assert (line["conversation_id"], line["request_id"]) == (str(conv_id), failed["request_id"])
+    assert line["message"] == "[responses] remote turn found no free database connection or file store slot"
+    expected = ("run_efs_copy", "org:org-1:copy") if busy == "file_store" else (None, None)
+    assert (line.get("limiter"), line.get("share")) == expected
+
+
+def test_a_busy_file_store_maps_to_server_busy():
+    """friendly_turn_error answers a file store with no free slot as it
+    answers a full pool."""
+    from cowork.db.units import FilesystemBusy
+    from cowork.handlers.turn_errors import SERVER_BUSY_CODE, friendly_turn_error
+
+    code, message = friendly_turn_error(FilesystemBusy("no file store slot freed within POOL_TIMEOUT"))
+
+    assert code == SERVER_BUSY_CODE and message.startswith("Cowork is busy.")
 
 
 @pytest.mark.asyncio
