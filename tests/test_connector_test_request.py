@@ -33,6 +33,7 @@ CLIENT_ID = "planner-client"
 ISSUED = "tok_issued_0123456789abcdef"
 #: A credential the data step issues, which the test has not seen before.
 FRESH = "fresh_issued_9876543210fedcba"
+BASE64 = "dGhpcyBpcyBhIHRva2VuIHZhbA=="
 ROWS = [{"sku": "A-1", "qty": 4, "price": 12.5}, {"sku": "B-2", "qty": 1, "price": 3.0}]
 
 CLIENT_REQUEST = {
@@ -1051,16 +1052,20 @@ class TestTheAnswerMustLookLikeData:
         {"token": FRESH, "expires_in": 3600, "scope": "read"}, {"status": "ok", "token": FRESH},
         {"success": True, "data": {"token": FRESH}}, {"apiKey": FRESH}, [{"jwt": FRESH}],
         {"token": {"value": FRESH, "id": 7}}, {"session_token": FRESH, "message": "signed in"},
-        FRESH,
+        {"token": FRESH, "scopes": ["read", "write"]}, {"token": FRESH, "created_at": "2027-01-01T00:00:00Z"},
+        {"secret_key": FRESH}, {"privateKey": FRESH}, FRESH, BASE64,
     ], ids=["token with its details", "beside a status", "nested", "api key", "in a list", "parts of a token",
-            "beside a message", "bare json string"])
+            "beside a message", "beside a list of scopes", "beside its date", "secret key", "private key",
+            "bare json string", "bare base64"])
     async def test_an_answer_of_credentials_alone_is_not_data(self, body):
         await refused("holds only credentials", api=Api(raw=json.dumps(body).encode()))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("body", [
-        FRESH, f"access_token={FRESH}&token_type=bearer", f"token={FRESH}&expires_in=3600\n",
-    ], ids=["bare token", "form-encoded access token", "form-encoded token"])
+        FRESH, BASE64, BASE64.replace("A==", "Hh="), f"Bearer {FRESH}", f"1|{FRESH}", f"sk:{FRESH}",
+        f"token={FRESH}", f"token={FRESH}&expires_in=3600\n",
+    ], ids=["bare token", "base64 with two signs", "base64 with one sign", "bearer token", "numbered token",
+            "prefixed token", "form-encoded token", "form-encoded token with its expiry"])
     async def test_credentials_in_plain_text_are_not_data(self, body):
         await refused("holds only credentials", api=Api(raw=body.encode()))
 
@@ -1076,14 +1081,44 @@ class TestTheAnswerMustLookLikeData:
         assert outcome.preview is not None
 
     @pytest.mark.asyncio
-    async def test_plain_text_rows_still_pass(self):
-        outcome, _ = await run(api=Api(raw=b"sku,qty\nA-1,2\nA-2,5\n"))
+    @pytest.mark.parametrize("raw", [
+        "\ufeff" + json.dumps({"access_token": FRESH}), f"access_token={FRESH}&token_type=bearer",
+        json.dumps({"access_token": FRESH}) + "\n" + json.dumps({"expires_in": 3600}) + "\n",
+    ], ids=["after a byte-order mark", "form-encoded", "one object per line"])
+    async def test_a_token_is_found_however_the_answer_is_written(self, raw):
+        await refused("a token, not data", api=Api(raw=raw.encode()))
+
+    @pytest.mark.asyncio
+    async def test_an_empty_answer_after_a_byte_order_mark_is_refused(self):
+        await refused("empty answer", api=Api(raw="\ufeff \n".encode()))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [None, "", False, {}, []])
+    async def test_rows_with_an_empty_token_column_still_pass(self, value):
+        outcome, _ = await run(api=Api(data=[{"user": "ada", "refresh_token": value}]))
         assert outcome.preview is not None
 
     @pytest.mark.asyncio
-    async def test_a_credential_under_an_unknown_name_is_left_to_the_person(self):
-        """A known limit: nothing tells this value from data, so the preview shows it."""
-        outcome, _ = await run(api=Api(data={"result": FRESH}))
+    @pytest.mark.parametrize("raw", [
+        "sku,qty\nA-1,2\nA-2,5\n", "id,name,created_at_timestamp", "https://example.com/files/report-2027-01.csv",
+        "status=ok&count=12&region=eu-west", "report=orders-of-january",
+    ], ids=["csv", "csv header", "web address", "form fields", "one form field"])
+    async def test_data_in_plain_text_still_passes(self, raw):
+        outcome, _ = await run(api=Api(raw=raw.encode()))
+        assert outcome.preview is not None
+
+    @pytest.mark.asyncio
+    async def test_one_object_per_line_is_previewed_as_rows(self):
+        outcome, _ = await run(api=Api(raw="\n".join(json.dumps(row) for row in ROWS).encode()))
+        assert outcome.preview.item_count == 2 and json.loads(outcome.preview.first_item) == ROWS[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", [
+        json.dumps({"result": FRESH}), json.dumps([FRESH]), f"<t><access_token>{FRESH}</access_token></t>",
+    ], ids=["unknown name", "list of strings", "xml"])
+    async def test_a_credential_that_looks_like_data_is_left_to_the_person(self, raw):
+        """Known limits: an id or a name can look the same, so the preview shows it."""
+        outcome, _ = await run(api=Api(raw=raw.encode()))
         assert outcome.preview is not None
 
     @pytest.mark.asyncio
