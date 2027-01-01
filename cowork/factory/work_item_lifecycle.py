@@ -32,7 +32,7 @@ from cowork.factory.handoffs import read_stage_sign_off, starts_on_their_way, wr
 from cowork.factory.inbox_new import read_waiting_line
 from cowork.factory.lifecycle_contracts import (
     Action, AgentDoing, BulkChange, Confirmation, LifecycleResult, LocalBranch, LocalFile, MissingCheckout, OpenAsk,
-    RunningAgent, Unavailable,
+    RunningAgent, SessionFiles, Unavailable,
 )
 from cowork.factory.lifecycle_receipt import (
     CleanupReceipt, FirstStart, LifecycleReceipt, ReceiptFolder, read_receipt, stored_receipt,
@@ -47,13 +47,16 @@ from cowork.factory.models import (
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, SessionProjection
 from cowork.factory.stop_commands import lifecycle_stop_capability
-from cowork.factory.work_item_cleanup import CleanupInventory, apply_item, inspect_items, restore_item
+from cowork.factory.work_item_cleanup import (
+    CleanupInventory, SessionFolders, apply_item, inspect_items, inspect_session_folders, restore_item,
+)
 from cowork.factory.work_item_close_ends import close_ends, processless_ends, undo_toast_ends
 from cowork.factory.work_item_contracts import WorkItem, short_work_item_id
 from cowork.factory.work_item_lock import work_item_lock
 from cowork.factory.work_items import (
     WorkItemNotFound, _change_in_transaction, _dropped_from, _owned_row, _read, get_work_item, get_work_item_in_transaction,
 )
+from cowork.factory.worktrees import UNCOMMITTED_FILES_MAX
 from cowork.factory.write_path import read_transaction, write_transaction, writer_lock
 
 
@@ -77,6 +80,8 @@ class Check:
     finished: list[SessionProjection] = field(default_factory=list)
     #: What holds each of the ``agents``, by session id.
     holds: dict[str, AgentDoing] = field(default_factory=dict)
+    #: The sub-sessions whose end loses files no commit holds.
+    session_folders: list[SessionFolders] = field(default_factory=list)
 
 
 def _lifecycle_ask(ask: AskRow) -> bool:
@@ -122,7 +127,8 @@ def _todo_check(*, item: WorkItem, action: Action) -> Check:
     raise InvalidTransition(item.state)
 
 
-def _check(session: Session, *, item: WorkItem, action: Action, inventory: CleanupInventory | None) -> Check:
+def _check(session: Session, *, item: WorkItem, action: Action, inventory: CleanupInventory | None,
+           session_folders: Sequence[SessionFolders] = ()) -> Check:
     if item.item_type == "todo":
         return _todo_check(item=item, action=action)
     if item.item_type != "work_item":
@@ -137,7 +143,7 @@ def _check(session: Session, *, item: WorkItem, action: Action, inventory: Clean
         holds = {agent.session_id: hold for agent in agents
                  if (hold := agent_hold(session=session, owner=item.owner_user_id, agent=agent)) is not None}
         return Check(item, _asks(session, item, action), [agent for agent in agents if agent.session_id in holds], inventory,
-                     False, [agent for agent in agents if agent.session_id not in holds], holds)
+                     False, [agent for agent in agents if agent.session_id not in holds], holds, list(session_folders))
     raise InvalidTransition(item.state)
 
 
@@ -161,9 +167,14 @@ def _findings(checks: list[Check], action: Action, selection: str) -> tuple[Life
             result.missing_checkouts.extend(MissingCheckout(work_item_id=item_id, **m) for m in inventory.missing_checkouts)
             result.unavailable.extend(Unavailable(work_item_id=item_id, reason=p) for p in inventory.unavailable)
             targets = [t.model_dump(mode="json", exclude={"held_by"}) for t in inventory.targets]
+        result.session_files.extend(SessionFiles(
+            work_item_id=item_id, session_id=entry.session_id, number=entry.number,
+            files=entry.held.files[:UNCOMMITTED_FILES_MAX], count=len(entry.held.files), unread_folders=entry.held.unread,
+        ) for entry in check.session_folders)
         facts.append((item_id, check.item.state, check.item.title, check.item.updated_at.isoformat(), check.item.pending_close, targets,
                       [(a.ask_id, a.opened_seq, a.summary) for a in asks],
-                      [(a.session_id, a.name, a.harness, a.launch_seq, lifecycle_stop_capability(a)) for a in check.agents]))
+                      [(a.session_id, a.name, a.harness, a.launch_seq, lifecycle_stop_capability(a)) for a in check.agents],
+                      [(entry.session_id, entry.held.files, entry.held.unread) for entry in check.session_folders]))
     token = hashlib.sha256(json.dumps([selection, facts], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return result, token
 
@@ -545,6 +556,8 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
             restore_item(db_uri=db_uri, owner=owner, work_item_id=item_id, confirmed=approved)
         # One pool checks every selected item's checkouts together, on this thread, which holds each item's locks.
         inventories = inspect_items(db_uri=db_uri, owner=owner, work_item_ids=checkouts) if action != "reopen" else {}
+        session_folders = (inspect_session_folders(db_uri=db_uri, owner=owner, work_item_ids=checkouts)
+                           if action != "reopen" else {})
         with write_transaction(db_uri=db_uri) as db:
             current_rows = [_owned_row(session=db, owner_user_id=owner, work_item_id=i) for i in ordered]
             replay = _replay(db, current_rows, ids, action, choice, request_scope)
@@ -561,10 +574,11 @@ def transition(*, db_uri: str, owner: str, ids: list[str], action: Action, choic
                     # Start made a to-do a work item after the first read skipped its checkouts, so this check
                     # would run with no inventory. The window reads the item again.
                     return LifecycleResult(kind="stale")
-                checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id)))
+                checks.append(_check(db, item=_read(session=db, row=row), action=action, inventory=inventories.get(item_id),
+                                     session_folders=session_folders.get(item_id, ())))
             result, token = _findings(checks, action, request_scope if choice.close_handoff else selection)
-            hazards = (result.open_asks or result.running_agents or result.uncommitted_files or result.unpushed_branches
-                       or result.missing_checkouts)
+            hazards = (result.open_asks or result.running_agents or result.uncommitted_files or result.session_files
+                       or result.unpushed_branches or result.missing_checkouts)
             stale = choice.confirm and choice.confirmation_token != token
             prompted = any(c.cleanup_only or (action == "done" and c.item.pending_close == "merge") for c in checks)
             if result.unavailable or stale or ((hazards or prompted) and not choice.confirm):

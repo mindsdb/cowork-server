@@ -96,7 +96,7 @@ from cowork.factory.kept_asks import (
     KeptAnswerInvalid, card_holds_record, claim_kept_line, clear_kept_sent, settle_kept_record_in_transaction,
 )
 from cowork.factory.sign_off_line import claim_typed_line, queued_line_still_due
-from cowork.factory.sub_session_reports import ask_for_report_in_transaction
+from cowork.factory.sub_session_reports import ask_for_report_in_transaction, report_line_moved_in_transaction
 from cowork.factory.tray import (
     TRAY_SENDING_TIMEOUT,
     QueueOutcome,
@@ -497,6 +497,11 @@ def write_send_record(
             _close(record=record, state=write.state, reason=write.reason)
         if not repeat and settle_kept_record_in_transaction(session=session, record=record):
             kept_changed = True
+        report_moved = not repeat and record.box == "sub_session_report" and record.state != "queued"
+        if report_moved:
+            report_line_moved_in_transaction(
+                session=session, session_id=record.session_id, state="given" if record.state == "written" else "dropped",
+            )
         # A fixed line is shown nowhere after its typing, so its moves write no event.
         if before is not None and record.state != before and record.box not in _FIXED_LINE_BOXES:
             changes.append(record_changed(record=record, source="window"))
@@ -511,7 +516,7 @@ def write_send_record(
         answered = _answer(record=record, delivered=delivered, reads=reads)
     if card_closed:
         raise SendRecordError(code="send_record_closed")
-    if changes:
+    if changes or report_moved:
         notifier_for(db_uri=db_uri).publish()
     if (write.state == "written" and write.box == "mail_delivery") or kept_changed:
         notifier_for(db_uri=db_uri).publish_state_change()
@@ -726,6 +731,8 @@ def queued_sends(*, db_uri: str, owner_user_id: str) -> QueuedSends:
                 _close(record=typed, state="written", reason=None)
                 _acknowledge_written_mail(session=session, record=typed)
                 settle_kept_record_in_transaction(session=session, record=typed)
+                if typed.box == "sub_session_report":
+                    report_line_moved_in_transaction(session=session, session_id=typed.session_id, state="given")
                 closed_at_typing = True
             else:
                 _type(session=session, record=typed, at=typed.typed_at)

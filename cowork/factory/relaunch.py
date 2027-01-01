@@ -159,7 +159,7 @@ from cowork.factory.session_launches import (
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.standards import desktop_library_folders, effective_memory_folder
 from cowork.factory.starter_skills import AGENT_SKILLS
-from cowork.factory.sub_sessions import sub_session_launch, sub_session_start_of
+from cowork.factory.sub_sessions import sub_session_launch, sub_session_name, sub_session_start_of
 from cowork.factory.team_guidance import TeamGuidance, read_team_guidance, team_bindings
 from cowork.factory.tray import (
     TrayError, TrayStale, check_reopen_in_transaction, check_reopen_send, reopen_send_in_transaction,
@@ -691,6 +691,9 @@ def _relaunch_in_transaction(
         name = unique_launch_name(
             session=session, user_id=launch.user_id, project_id=launch.project_id, flow_agent=started.flow_agent,
             work_item_id=item.id,
+        ) if started.sub_session is None else sub_session_name(
+            session=session, user_id=launch.user_id, project_id=launch.project_id, work_item_id=item.id,
+            link=started.sub_session,
         )
     launch_pick = started.launch
     if launch_pick is not None and (request.launch_mode is not None or launch_pick.launched.launch_mode != launch_mode):
