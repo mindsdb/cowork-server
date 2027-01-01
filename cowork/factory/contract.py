@@ -1149,6 +1149,24 @@ class SessionContinueSent(BaseModel):
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 ASK_MORE_TIME_PATH = "/api/v1/factory/asks/{ask_id}/more-time"
 
+#: A Start of a next agent whose folder another agent still works in, kept on its open ask
+#: (``cowork.factory.queued_starts``): PUT queues it, DELETE cancels it, and PUT on the hold keeps it from starting
+#: until the person clicks. Desktop main reads the ones it can start at ``FACTORY_QUEUED_STARTS_PATH``, which writes
+#: nothing. Mirrored in cowork's src/shared/factory-queued-start.ts.
+QUEUED_START_PATH = "/api/v1/factory/asks/{ask_id}/queued-start"
+QUEUED_START_HOLD_PATH = QUEUED_START_PATH + "/hold"
+FACTORY_QUEUED_STARTS_PATH = "/api/v1/factory/queued-starts"
+#: The most one queued Start may hold once encoded: a start line at its own bound, and the click's checks.
+QUEUED_START_MAX_BYTES = 1_048_576
+#: Why the PUT queues nothing, beside the 404 and the 422 an answer gets. Mirrored there as ``QUEUE_START_REFUSALS``.
+QueueStartRefusal = Literal[
+    "ask_closed", "ask_reopened", "go_changed", "not_open", "sign_off_required", "linear_ticket_due",
+    "code_worktree_unavailable", "already_queued", "not_queueable",
+]
+#: Why a go marked with its queue records nothing: ``queue_changed`` once the queue was canceled, replaced or held or
+#: its ask moved on, and ``queue_waits`` while its folder isn't free. Mirrored there as ``QUEUED_GO_REFUSALS``.
+QueuedGoRefusal = Literal["queue_changed", "queue_waits"]
+
 #: The History of an agent's page and a work item's page: the signed-in
 #: account's closed asks of one work item or one agent, newest first
 #: (``cowork.factory.schemas.AnswerHistory``). Mirrored in cowork's
@@ -3051,6 +3069,9 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="GET", path="/api/v1/factory/asks/{ask_id}/hunks"),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/asks/{ask_id}/memory-change/diff"),
     FactorySignedInRoute(method="POST", path=ASK_MORE_TIME_PATH),
+    FactorySignedInRoute(method="DELETE", path=QUEUED_START_PATH),
+    FactorySignedInRoute(method="PUT", path=QUEUED_START_PATH),
+    FactorySignedInRoute(method="PUT", path=QUEUED_START_HOLD_PATH),
     FactorySignedInRoute(method="GET", path="/api/v1/factory/asks/{ask_id}/rules/{index}/source"),
     FactorySignedInRoute(method="POST", path="/api/v1/factory/asks/{ask_id}/undo"),
     FactorySignedInRoute(method="POST", path=FACTORY_COORDINATOR_PATH),

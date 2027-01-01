@@ -78,6 +78,8 @@ class PrepareRequest(BaseModel):
     ask_id: str | None = None
     opened_seq: int | None = None
     expected_holder_session_id: SessionId | None = None
+    #: The person's Start takes the folder from an agent that left a task running, which the start ends.
+    take_background: bool = False
     env: dict[EnvironmentName, EnvironmentValue]
 
     @model_validator(mode="after")
@@ -95,6 +97,8 @@ class PreviewRequest(BaseModel):
     work_item_id: str
     flow_agent: FlowAgent
     part_label: str | None = None
+    #: As ``PrepareRequest.take_background``, for the folder that Start would read.
+    take_background: bool = False
 
 
 class ReacquireRequest(BaseModel):
@@ -269,7 +273,7 @@ async def prepare(body: PrepareRequest, db_uri: RegistrationStore) -> PreparedFo
             prepare_worktrees, db_uri=db_uri, owner_user_id=owner, session_id=body.session_id,
             work_item_id=body.work_item_id, flow_agent=body.flow_agent, environment=body.env, retry_setup=body.retry_setup,
             part_label=body.part_label, ask_id=body.ask_id, opened_seq=body.opened_seq,
-            expected_holder_session_id=body.expected_holder_session_id,
+            expected_holder_session_id=body.expected_holder_session_id, take_background=body.take_background,
         ))
     except AntonTooOld as refusal:
         await _reopen_refused_anton_go(body=body, owner=owner, db_uri=db_uri, reason="anton_too_old")

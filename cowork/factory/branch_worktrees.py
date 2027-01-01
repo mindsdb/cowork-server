@@ -51,6 +51,8 @@ logger = logging.getLogger(__name__)
 
 #: A holder in one of these states is between turns, so Start can stop it and take its folder.
 _TRANSFERABLE = frozenset({"idle", "stopped", "interrupted", "failed"})
+#: With ``take_background``, the person's Start also takes the folder from an agent that left a task running.
+_TRANSFERABLE_WITH_TASKS = _TRANSFERABLE | {"waiting_outside"}
 #: The most changed files the Start box lists for one repository.
 UNCOMMITTED_LIMIT = 20
 
@@ -198,7 +200,7 @@ def _projection(session: Session, session_id: str) -> SessionProjection | None:
 
 
 def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBranchWorktree],
-            incoming: str | None, continues: str | None = None) -> Holder:
+            incoming: str | None, continues: str | None = None, take_background: bool = False) -> Holder:
     """Who holds these trees besides ``incoming``. Without ``db_uri`` only the names are right: an engine's
     running operation can't be seen, so ``holder_busy`` is only what the projection says."""
     ids = sorted({t.holder_session_id for t in trees if t.holder_session_id and t.holder_session_id != incoming})
@@ -209,7 +211,8 @@ def _holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBran
         col(FactoryBranchLease.confirmed).is_(False),
         col(FactoryBranchLease.worktree_id).in_([tree.worktree_id for tree in trees]),
     ).limit(1)).first()
-    return agents_as_holder(session=session, db_uri=db_uri, ids=ids, preparing=preparing is not None, continues=continues)
+    return agents_as_holder(session=session, db_uri=db_uri, ids=ids, preparing=preparing is not None, continues=continues,
+                            transferable=_TRANSFERABLE_WITH_TASKS if take_background else _TRANSFERABLE)
 
 
 def agents_as_holder(*, session: Session, db_uri: str | None, ids: Sequence[str], preparing: bool = False,
@@ -268,24 +271,26 @@ def _handover(*, db_uri: str, holder: Holder, expected: str | None) -> Iterator[
 
 
 def _stop_and_transfer(*, session: Session, db_uri: str, trees: Sequence[FactoryBranchWorktree], incoming: str,
-                       expected: str | None, continues: str | None = None) -> None:
-    holder = _holder(session=session, db_uri=db_uri, trees=trees, incoming=incoming, continues=continues)
+                       expected: str | None, continues: str | None = None, take_background: bool = False) -> None:
+    holder = _holder(session=session, db_uri=db_uri, trees=trees, incoming=incoming, continues=continues,
+                     take_background=take_background)
     if holder.holder_busy or expected != holder.holder_session_id:
         # Repeated prepare of the same session retains the original hand-off.
         if all(tree.holder_session_id == incoming for tree in trees) and trees:
             return
         raise _held(holder, "holder_changed")
-    stop_idle_holder(session=session, holder=holder)
+    stop_idle_holder(session=session, holder=holder, with_tasks=take_background)
     for tree in trees:
         tree.holder_session_id = incoming
 
 
-def stop_idle_holder(*, session: Session, holder: Holder) -> None:
-    """Record the Stop of an idle holder whose branch another agent takes, so it accepts no more work."""
+def stop_idle_holder(*, session: Session, holder: Holder, with_tasks: bool = False) -> None:
+    """Record the Stop of an idle holder whose branch another agent takes, so it accepts no more work. ``with_tasks``
+    also stops one that left a task running (``_TRANSFERABLE_WITH_TASKS``)."""
     if not holder.holder_session_id:
         return
     current = session.get(FactorySessionRow, holder.holder_session_id)
-    if current and current.projection["state"] == "idle":
+    if current and current.projection["state"] in ({"idle", "waiting_outside"} if with_tasks else {"idle"}):
         # The incoming agent's go takes the folders, so the sidecar asks for this Stop, not the user.
         claim_stop(session, current, request=StopRequest(session_id=current.session_id), ready_only=False,
                    at=datetime.now(UTC), requested_by="sidecar")
@@ -614,28 +619,44 @@ def _paths(*, manager: WorkspaceManager, row: FactoryWorktree, branch: str, conf
     return manager.source_change_paths(folder)
 
 
+def _opening_holder(*, session: Session, db_uri: str | None, trees: Sequence[FactoryBranchWorktree], ask: AskRow,
+                    take_background: bool = False) -> Holder:
+    """Who holds ``trees`` for the agent ``ask`` opens, leaving out that opening's own unconfirmed reservation."""
+    # An unlaunched prepare can be retried after a crash or lost response.
+    # A different session still encounters its exclusive lease at prepare.
+    own_reservation = session.exec(
+        select(FactoryBranchLease.session_id).join(
+            FactoryBranchWorktree, FactoryBranchWorktree.worktree_id == FactoryBranchLease.worktree_id,
+        ).where(FactoryBranchLease.ask_id == ask.ask_id, FactoryBranchLease.opened_seq == ask.opened_seq,
+                FactoryBranchWorktree.holder_session_id == FactoryBranchLease.session_id,
+                col(FactoryBranchLease.confirmed).is_(False)).limit(1)
+    ).first()
+    return _holder(session=session, db_uri=db_uri, trees=trees, incoming=own_reservation, continues=_continues(ask),
+                   take_background=take_background)
+
+
+def opening_holder(*, session: Session, db_uri: str | None, item: WorkItem, ask: AskRow) -> Holder:
+    """Who holds the folders of the writer that the next-agent ``ask`` opens on ``item``, as its preview says, with no
+    Git. Raises ``WorktreeRefused`` for an agent that takes no branch folder."""
+    proposal = Proposal.model_validate(ask.proposal)
+    branch, repos = _selection(item=item, flow_agent=proposal.flow_agent, part_label=proposal.part_label)
+    pairs = _trees(session=session, item=item, branch=branch, repos=repos)
+    return _opening_holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], ask=ask)
+
+
 def preview(*, db_uri: str, owner: str, work_item_id: str, ask_id: str, opened_seq: int,
-            flow_agent: FlowAgent, part_label: str | None) -> WorktreePreview:
+            flow_agent: FlowAgent, part_label: str | None, take_background: bool = False) -> WorktreePreview:
     """What Start would take over. The Start box asks often, so this holds no branch lock, writes only to
-    save new port numbers, and runs Git outside every transaction."""
+    save new port numbers, and runs Git outside every transaction. ``take_background`` reads the folder for a Start
+    that ends the tasks its holder left running."""
     with read_transaction(db_uri=db_uri) as session:
         item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=work_item_id)
         ask = _opening(session=session, item=item, flow_agent=flow_agent, ask_id=ask_id, opened_seq=opened_seq,
                        preparing=False, part_label=part_label)
-        continues = _continues(ask)
         branch, repos = _selection(item=item, flow_agent=flow_agent, part_label=part_label)
         pairs = _trees(session=session, item=item, branch=branch, repos=repos)
-        # An unlaunched prepare can be retried after a crash or lost response.
-        # A different session still encounters its exclusive lease at prepare.
-        own_reservation = session.exec(
-            select(FactoryBranchLease.session_id).join(
-                FactoryBranchWorktree, FactoryBranchWorktree.worktree_id == FactoryBranchLease.worktree_id,
-            ).where(FactoryBranchLease.ask_id == ask_id, FactoryBranchLease.opened_seq == opened_seq,
-                    FactoryBranchWorktree.holder_session_id == FactoryBranchLease.session_id,
-                    col(FactoryBranchLease.confirmed).is_(False)).limit(1)
-        ).first()
-        holder = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], incoming=own_reservation,
-                         continues=continues)
+        holder = _opening_holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()], ask=ask,
+                                 take_background=take_background)
         code = wt._project(session, project_id=item.project_id).code
         if ask.go_pick and GoPick.model_validate(ask.go_pick).harness == "anton":
             _check_anton_ports(code.environment.port_names)
@@ -764,7 +785,8 @@ def _compensate(*, made: list[Checkout]) -> None:
 
 
 def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow_agent: FlowAgent, part_label: str | None,
-            ask_id: str, opened_seq: int, expected: str | None, environment: dict[str, str], retry_setup: bool) -> wt.PreparedFolders:
+            ask_id: str, opened_seq: int, expected: str | None, environment: dict[str, str], retry_setup: bool,
+            take_background: bool = False) -> wt.PreparedFolders:
     deadline = wt._setup_deadline()
     with wt.session_worktree_lock(session_id), ExitStack() as preparation:
         with branch_operation_lock(db_uri=db_uri, work_item_id=work_item_id):
@@ -800,7 +822,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                 )):
                     raise wt.WorktreeRefused("checkout_failed", "The session's workspace selection has changed")
                 held = _holder(session=session, db_uri=db_uri, trees=[tree for tree, _ in pairs.values()],
-                               incoming=session_id, continues=continues)
+                               incoming=session_id, continues=continues, take_background=take_background)
                 if leases and any(entry.lease.confirmed and entry.tree.holder_session_id != session_id for entry in leases):
                     raise _held(held, "worktree_not_acquired")
                 if held.holder_busy or (held.holder_session_id != expected and not leases):
@@ -856,7 +878,7 @@ def prepare(*, db_uri: str, owner: str, session_id: str, work_item_id: str, flow
                     pairs = _trees(session=session, item=item, branch=branch, repos=repos)
                     trees = [tree for tree, _ in pairs.values()]
                     _stop_and_transfer(session=session, db_uri=db_uri, trees=trees, incoming=session_id,
-                                       expected=expected, continues=continues)
+                                       expected=expected, continues=continues, take_background=take_background)
                     ports = acquire_ports(session=session, code=code, session_id=session_id, ask_id=ask_id,
                                           opened_seq=opened_seq, part_label=part_label)
                     if part_label is not None:

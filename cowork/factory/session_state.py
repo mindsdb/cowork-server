@@ -382,6 +382,8 @@ class SessionProjection(SessionRow):
     #: reads says that the agent is still ending (``session_rows._public_row``). Any other state clears it.
     ending_process: EndingProcess | None = None
     conversation_had_turn: bool = False
+    #: What the latest Claude Stop hook's first background task runs (``events.BackgroundTasks.name``).
+    background_task: str | None = None
     #: No turn runs while an ask holds the row in Needs you: the turn ended under the ask, as a sign-off's does,
     #: or the ask opened between turns. The ask's answer then leaves the row idle, not working.
     idle_under_ask: bool = False
@@ -1001,6 +1003,7 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         )
         row = row.model_copy(update={
             "background_tasks": background.background_tasks, "recurring_crons": background.recurring_crons,
+            "background_task": name if isinstance(tasks, dict) and isinstance(name := tasks.get("name"), str) else None,
             "pending_wakeups": wakeups if type(wakeups) is int and wakeups > 0 else 0,
         })
     if row.state == "needs_you":

@@ -487,6 +487,9 @@ class AskRow(FactoryModel, table=True):
     #: The Library page this ask's agent may update: the Start box's first agent's, or
     #: a hand-off's run again of that agent (``cowork.factory.library_update``).
     update_page_id: str | None = None
+    #: The person's Start of a next agent whose folder another agent still works in (``queued_starts.QueuedStart``);
+    #: NULL on every other ask, and once the ask closes.
+    queued_start: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: ``GoPick`` as JSON; NULL until a go is recorded.
     go_pick: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: The prior session's launch whose reviewed resume note supplies this opening.

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 
 from pydantic import JsonValue
 
-from cowork.coding.redaction import REDACTED, sanitize_reporting_cuts
+from cowork.coding.redaction import REDACTED, redact_text, sanitize_reporting_cuts
 from cowork.factory import events, hook_inputs
 from cowork.factory.claude_permission_grants import displayable_tool_command
 from cowork.factory.contract import HostedHarness
@@ -18,6 +18,9 @@ from cowork.factory.resume_effort import stop_effort_level
 
 if TYPE_CHECKING:
     from cowork.factory.hooks import ReceivedHook
+
+#: The most of a background task's command or description that an event keeps.
+TASK_NAME_MAX_CHARS = 200
 
 
 class HookEnvelope(TypedDict):
@@ -178,6 +181,18 @@ def tool_used_data(
     ), cut_fields)
 
 
+def _task_name(tasks: list[dict[str, JsonValue]]) -> str | None:
+    """One line that names the first of ``tasks`` which says what it runs, cut at ``TASK_NAME_MAX_CHARS``. Secrets are
+    redacted before the cut, which could leave half of one that nothing recognizes."""
+    for task in tasks:
+        for field in ("command", "description"):
+            words = task.get(field)
+            if isinstance(words, str) and words.strip():
+                line = redact_text(words.strip()).splitlines()[0]
+                return line if len(line) <= TASK_NAME_MAX_CHARS else line[:TASK_NAME_MAX_CHARS - 1] + "…"
+    return None
+
+
 def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpener = "user") -> HookObservation | None:
     """Map one observation, or None when it maps to no event. The caller resolves lifecycle boundaries and assigns
     the durable turn index."""
@@ -193,7 +208,8 @@ def map_observation(hook: ReceivedHook, *, turn_index: int, opened_by: TurnOpene
             recurring = any(cron.get("recurring") is True for cron in payload.session_crons)
             return HookObservation(events.TurnEnded(**envelope, data=events.TurnEndedData(
                 turn_index=turn_index, reason="stop", reply=payload.last_assistant_message,
-                background_tasks=events.BackgroundTasks(count=len(payload.background_tasks), types=types),
+                background_tasks=events.BackgroundTasks(count=len(payload.background_tasks), types=types,
+                                                        name=_task_name(payload.background_tasks)),
                 session_crons=events.SessionCrons(count=len(payload.session_crons), recurring=recurring),
                 effort=stop_effort_level(payload=payload),
             )))
