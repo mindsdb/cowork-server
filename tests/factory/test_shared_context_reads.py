@@ -302,7 +302,7 @@ async def test_a_shared_report_links_its_latest_edit_to_the_marked_whole_page(sh
     async def append(token, line):
         head = await shared.call("library_read", token=token, address=page_id)
         await shared.write(token=token, title=head["title"], page_id=page_id, base_version=head["version"],
-                           markdown=head["markdown"].replace("## Findings\n", f"## Findings\n\n{line}\n", 1))
+                           markdown=f"{head['markdown']}\n{line}\n")
 
     await append(writer, "Checked all rows.")
     await append(writer, "Finished Build.")

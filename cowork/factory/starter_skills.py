@@ -125,6 +125,6 @@ def approval_instruction(flow_agent: FlowAgent, *, harness: "Harness") -> str:
     skill = ", as start-work says" if factory_skills_reach(harness) else ""
     return (
         ' Open the draft\'s sign-off with step_done(agent_step="sign_off", summary=<draft>)'
-        f"{skill}. Omit next and end your turn. Cowork adds the draft to the work item's description and opens the "
+        f"{skill}. Omit next and end your turn. Cowork saves the draft as the work item's User story and opens the "
         "next prompt when the person signs off."
     )

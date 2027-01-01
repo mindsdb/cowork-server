@@ -527,7 +527,7 @@ async def test_a_run_again_of_an_update_agent_updates_the_same_page(api, body, f
             f"and follow them. Then update Library page {page_id}: read it with library_read, "
             "and save a new version with library_write, its page_id and the base_version you read. "
             "Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
-            "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next "
+            "Omit next and end your turn. Cowork saves the draft as the work item's User story and opens the next "
             "prompt when the person signs off."
         )
         assert (await _answer(client, rerun, "start", pick=PICK)).status_code == 200
@@ -825,7 +825,7 @@ async def test_a_start_work_redo_reads_the_note_and_needs_its_own_sign_off(api, 
         assert draft.ask_id != revised.ask_id and (await _answer(client, draft, "sign_off")).status_code == 409
         assert (await _answer(client, revised, "sign_off")).status_code == 200
         successor = _only_card(factory_home)
-        assert (successor.proposal.flow_agent, successor.summary) == ("build", revised.summary)
+        assert (successor.proposal.flow_agent, successor.summary) == ("build", "The signed plan is version 2 of the User story.")
 
 
 async def test_a_signed_off_draft_can_advance_after_its_process_exits(api, body, factory_home):
@@ -840,7 +840,7 @@ async def test_a_signed_off_draft_can_advance_after_its_process_exits(api, body,
         assert _only_card(factory_home).ask_id == draft.ask_id
         assert (await _answer(client, draft, "sign_off")).status_code == 200
         successor = _only_card(factory_home)
-        assert (successor.proposal.flow_agent, successor.summary) == ("answer", draft.summary)
+        assert (successor.proposal.flow_agent, successor.summary) == ("answer", "The signed plan is version 2 of the User story.")
         assert (await _answer(client, successor, "start", pick=PICK)).status_code == 200
         await _launch(client, successor.ask_id)
 
@@ -864,7 +864,7 @@ async def test_a_legacy_clicked_but_unused_handoff_cannot_launch_and_accepts_a_r
         assert _row(factory_home, legacy.ask_id).state == "withdrawn"
         assert (await _answer(client, draft, "sign_off")).status_code == 200
         successor = _only_card(factory_home)
-        assert successor.ask_id != legacy.ask_id and successor.summary == draft.summary
+        assert successor.ask_id != legacy.ask_id and successor.summary == "The signed plan is version 2 of the User story."
         assert (await check(client, session_id=str(uuid4()), ask_id=legacy.ask_id)).status_code == 404
         assert (await _answer(client, successor, "start", pick=PICK)).status_code == 200
         await _launch(client, successor.ask_id)

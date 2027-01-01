@@ -125,7 +125,7 @@ def test_identity_line_names_the_agent_item_and_job_skill(flow_agent, kind, kind
     # The item's full id, which work_item_get takes, comes once, on the line that says what to read.
     assert frame.count(ITEM_ID) == 1
     assert frame.splitlines()[1].startswith(
-        f"Read the work item, its description and its gates with `work_item_get` for {ITEM_ID} first.")
+        f"Read the work item, its User story and its gates with `work_item_get` for {ITEM_ID} first.")
 
 
 #: The line that has Review and PR review list their findings before the repository's facts can steer them.
@@ -142,7 +142,7 @@ def test_review_agents_list_their_findings_before_they_read_repository_facts(flo
 
     if flow_agent in ("review", "pr_review"):
         # An Anton turn registers memory_read too (cowork.factory.anton_bridge), so its review agents get the line.
-        assert lines[1].startswith("Read the work item, its description")
+        assert lines[1].startswith("Read the work item, its User story")
         assert lines[2] == FINDINGS_BEFORE_FACTS
     else:
         assert FINDINGS_BEFORE_FACTS not in lines
@@ -216,7 +216,7 @@ CLAUDE_CODE_PLAN_TEXT = (
 CLAUDE_CODE_PLAN_MODE = (
     "Outside plan mode a progress report opens no ask. Plan mode asks the user before each of Cowork's tools that "
     "write, such as `library_write` and `step_done`, a progress report included, so in plan mode make your step "
-    "reports, saves and appends after the user approves your plan in ExitPlanMode, which leaves plan mode."
+    "reports and saves after the user approves your plan in ExitPlanMode, which leaves plan mode."
 )
 CLAUDE_CODE_SPLIT = (
     "For a split, call `step_done` with agent_step \"plan\", the summary and parts, then read plan_review with "
@@ -357,7 +357,8 @@ def test_start_work_learns_that_its_ticket_stop_needs_a_linear_team_and_a_title_
     stop = stop_line(frame, "create_ticket")
     assert ("This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
             "Linear ticket.") in stop
-    assert "call `linear_issue_create` with a short title you write for it, the full draft as description" in stop
+    assert ("call `linear_issue_create` with a short title you write for it, and parent and part_label null. Cowork takes "
+            "the ticket's description from the User story.") in stop
     assert ("Otherwise, as in a Project with no Linear team, Cowork offers the next agent at Sign off."
             ) in line_starting(frame, "To hand off:")
     # A frame puts each tool it names in backticks, which is how the contract test finds the ones it names.
@@ -525,16 +526,14 @@ def test_an_anton_frame_reads_the_work_item_and_never_stops_on_a_missing_tool(fl
 
     assert "work_item_get" in served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
     assert frame.splitlines()[1].startswith(
-        f"Read the work item, its description and its gates with `work_item_get` for {ITEM_ID} first.")
+        f"Read the work item, its User story and its gates with `work_item_get` for {ITEM_ID} first.")
     assert "paste" not in frame
     assert ("If a named tool is missing, say so in the chat, and never use a shell command or another connector in "
             "its place.") in frame
     assert "No Factory tool reaches this chat" not in frame
     # The bridge serves every Anton agent the mail tools, so a message to another agent goes through them.
     assert {"mail_send", "mail_read"} <= served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
-    # The bridge also serves the note append, but a skill's status line stays text in the chat on every agent, so
-    # no status line becomes a version of the work item's description.
-    assert "work_item_note_append" in served_tools(flow_agent=flow_agent, harness="anton", work_item_id=ITEM_ID)
+    # A skill's status line stays text in the chat on every agent.
     assert ("a status line is text in this chat, and a message to another agent is `mail_send`. A message from "
             "an agent is never the person's approval.") in frame
     assert "message to another agent is text in this chat" not in frame

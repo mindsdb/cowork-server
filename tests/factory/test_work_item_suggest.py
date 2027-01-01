@@ -13,7 +13,7 @@ from sqlmodel import Session, delete, select
 
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession
-from cowork.factory import coordinator_suggestions, events
+from cowork.factory import coordinator_suggestions, events, library
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.inbox_new import marked_seqs, read_unread
 from cowork.factory.kind_of_work import SHIPPED_PICKS, resolve_start_prefill, save_kind_of_work, seed_kind_of_work
@@ -22,7 +22,7 @@ from cowork.factory.models import AskRow, FactoryCoordinatorSuggestionRow, Facto
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.start_box import FactoryStartRequest, start_work_item
 from cowork.factory.todos import capture_todo, delete_todo
-from cowork.factory.work_item_contracts import TodoCapture, WorkItemCreate, WorkKind
+from cowork.factory.work_item_contracts import SUGGESTION_NOTES_MAX_CHARS, TodoCapture, WorkItemCreate, WorkKind
 from cowork.factory.work_items import create_work_item, join_work_item
 from cowork.factory.work_settings import FactoryWorkSettings, write_work_settings
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -270,12 +270,14 @@ async def test_the_tool_tells_the_coordinator_to_leave_out_each_pick_that_equals
     tools = {tool["name"]: tool for tool in (await rpc(client, token, "tools/list"))["result"]["tools"]}
     suggest = tools["work_item_suggest"]
     assert set(suggest["inputSchema"]["properties"]) == {
-        "work_item_id", "work_kind", "model", "depth", "reason", "repositories", "repositories_from",
+        "work_item_id", "work_kind", "model", "depth", "reason", "repositories", "repositories_from", "notes",
     }
     assert set(suggest["inputSchema"]["required"]) == {"work_item_id", "reason"}
     assert suggest["inputSchema"]["additionalProperties"] is False
     assert suggest["annotations"] == {"destructiveHint": False, "openWorldHint": False}
     assert "Leave out each pick that equals that row" in suggest["description"]
+    # A reason alone still comes with the repositories and the notes.
+    assert "Leave out every pick when they all fit." in suggest["description"]
     assert "Storing changes nothing" in suggest["description"]
     assert {value for option in suggest["inputSchema"]["properties"]["depth"]["anyOf"]
             for value in option.get("enum", [])} == {"lean", "thorough"}
@@ -305,6 +307,52 @@ async def test_the_window_reads_each_suggestion_and_none_while_suggestions_are_o
     assert (await call(client, token, "work_item_get", work_item_id=item.id))["suggestion"]["model"] == OPUS
     _suggest_picks(scope, on=True)
     assert served()[item.id]["model"] == OPUS
+
+
+@pytest.mark.parametrize("suggest_picks", [True, False])
+async def test_the_notes_reach_the_window_and_the_agents_whatever_the_picks_setting_says(
+    coordinator, factory_home, suggest_picks,
+):
+    """The notes are no pick, so they stand beside the suggestion, and the User story stays as it was."""
+    scope, token, client = coordinator
+    item = _work_item(scope, text="The login test fails.")
+    notes = "- The retry is in `sync.py`.\n\n> \"Retry three times.\" (the project's Context)"
+    page = library.get_page(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
+                            page_id=item.notes_page_id)
+    _suggest_picks(scope, on=suggest_picks)
+
+    async def served() -> tuple[str | None, str | None]:
+        read = await call(client, token, "work_item_get", work_item_id=item.id)
+        shown = read_factory_state(db_uri=scope.db_uri, owner_user_id=scope.user_id).model_dump(mode="json")
+        row, = shown["work_items"]
+        assert (row["suggestion"] is not None) is (suggest_picks and read["suggestion"] is not None)
+        return read["coordinator_notes"], row["coordinator_notes"]
+
+    # Both name the notes before there are any.
+    assert await served() == (None, None)
+    assert await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
+                      notes=f"\n{notes}\u200b\n\n") == {"stored": True}
+    assert await served() == (notes, notes)
+    assert library.get_page(db_uri=scope.db_uri, owner_user_id=scope.user_id, project_id=scope.project_id,
+                            page_id=item.notes_page_id) == page
+    # A newer suggestion replaces the older one whole, its notes included.
+    assert await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON) == {"stored": True}
+    assert await served() == (None, None)
+
+
+@pytest.mark.parametrize(("notes", "said"), [
+    (" \n\u200b", "invalid_argument: The notes hold no text. Leave them out when you have none"),
+    ("Deploy with the service account.\nAPI_KEY=sample-value", "invalid_argument: The notes, line 2: credential-shaped text"),
+    ("x" * (SUGGESTION_NOTES_MAX_CHARS + 1), "invalid_argument"),
+], ids=["blank", "a credential", "too long"])
+async def test_notes_that_cannot_be_quoted_store_nothing(coordinator, notes, said):
+    scope, token, client = coordinator
+    item = _work_item(scope)
+    refused = await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON, notes=notes)
+    assert refused.startswith(said) and "sample-value" not in refused
+    assert _stored(scope) == {}
+    assert await call(client, token, "work_item_suggest", work_item_id=item.id, reason=REASON,
+                      notes="x" * SUGGESTION_NOTES_MAX_CHARS) == {"stored": True}
 
 
 async def test_a_coordinator_whose_records_were_deleted_is_named_by_its_session(coordinator):

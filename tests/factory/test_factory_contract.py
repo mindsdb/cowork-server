@@ -89,7 +89,7 @@ def test_the_mirrored_values():
     assert contract.ERROR_CODE_HEADER == "X-MindsHub-Error-Code"
     assert get_args(contract.SaveRefusal) == (
         "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
-        "too_large", "store_busy", "disk_full",
+        "user_story_signed", "too_large", "store_busy", "disk_full",
     )
     assert get_args(contract.FirstReadRefusal) == (
         "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_missing",
@@ -1927,6 +1927,7 @@ def test_the_coordinator_prepares_new_work_values():
     ]
     assert get_args(Depth) == ("lean", "thorough")
     assert SnapshotWorkItem.model_fields["suggestion"].default is None
+    assert SnapshotWorkItem.model_fields["coordinator_notes"].annotation == str | None
     assert "coordinator-prepares-new-work" in factory_api_markers()
     assert (FACTORY_API_MARKERS_DIR / "coordinator-prepares-new-work.md").read_text(encoding="utf-8") == (
         "work_item_suggest stores the coordinator's suggestion for a work item or a to-do, PUT "

@@ -19,7 +19,9 @@ from cowork.factory.event_stream import append_in_transaction, commit_work_item_
 from cowork.factory.events import WorkItemChanged, WorkItemChanges, WorkItemCreated
 from cowork.factory.findings_document import findings_page_id
 from cowork.factory.first_start import reopen_for_kind
-from cowork.factory.library import create_work_item_note, ensure_findings_page, publish_auto_log, publish_pending_page
+from cowork.factory.library import (
+    create_work_item_note, ensure_findings_page, publish_auto_log, publish_pending_page, record_converted,
+)
 from cowork.factory.models import (
     AskRow,
     FactoryCoordinatorSuggestionRow,
@@ -311,6 +313,7 @@ def create_work_item_in_transaction(
     record = _read(session=session, row=row)
     if record.item_type == "work_item":
         ensure_findings_page(session=session, item=record, at=now)
+        record_converted(session=session, item=record)
     append_in_transaction(session=session, event=WorkItemCreated(
         user_id=owner_user_id, project_id=record.project_id, work_item_id=record.id, data=record,
     ))
@@ -366,6 +369,7 @@ def start_todo_in_transaction(
 
     started = _change_in_transaction(session=session, owner_user_id=owner_user_id, work_item_id=work_item_id, apply=apply)
     ensure_findings_page(session=session, item=started, at=datetime.now(UTC))
+    record_converted(session=session, item=started)
     return started
 
 
@@ -544,8 +548,8 @@ def add_linear_source_in_transaction(
 
 
 def _set_title(*, session: Session, row: FactoryWorkItemRow, title: str, title_from: TitleFrom) -> None:
-    """The one place that changes a work item's title once it exists. Its note page takes the same title. File names
-    stay as they were made."""
+    """The one place that changes a work item's title once it exists. Its User story takes the same title, and so
+    does a to-do's note. File names stay as they were made."""
     row.title, row.title_from = title, title_from
     note = session.get(LibraryPageRow, row.notes_page_id) if row.notes_page_id is not None else None
     if note is not None:

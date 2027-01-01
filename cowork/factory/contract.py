@@ -64,13 +64,15 @@ AnswerRefusal = Literal["moved_on", "hold_lost"]
 
 #: The code of each refusal that a save from the window's editor, or a
 #: restore, answers with a status of its own: a page file it won't replace
-#: (409), a body over ``LIBRARY_MAX_BODY_BYTES`` (413), a store another
-#: process holds (503), and a disk without room (507).
+#: (409), a save of a User story from a version before the plan the user
+#: signed off (409 ``user_story_signed``, with ``signed_version``; a restore
+#: never answers it), a body over ``LIBRARY_MAX_BODY_BYTES`` (413), a store
+#: another process holds (503), and a disk without room (507).
 #: Mirrored in cowork's src/renderer/cowork/factory/library/usePageSave.ts
 #: among ``SIDECAR_REASONS``.
 SaveRefusal = Literal[
     "page_file_unreadable", "page_file_link", "page_file_too_large", "page_file_not_text", "page_file_read_only",
-    "too_large", "store_busy", "disk_full",
+    "user_story_signed", "too_large", "store_busy", "disk_full",
 ]
 
 #: The code of each refusal that the first read of a Library page with no
@@ -679,34 +681,37 @@ ASK_PLAN_MAX_CHARS = 32_768
 
 #: The most characters of Start work's draft a hand-off ask shows, and so
 #: the longest draft Start work submits: the person reads the draft whole
-#: before signing off, and their Sign off adds it to the work item's
-#: description as they read it. ``step_done`` refuses a longer draft, or
+#: before signing off, and their Sign off saves it as the work item's
+#: User story as they read it. ``step_done`` refuses a longer draft, or
 #: one redaction changes, with ``draft_not_shown_in_full``.
 START_DRAFT_MAX_CHARS = 65_536
 
-#: The ``LibraryError`` codes that refuse Start work's Sign off when the work
-#: item's description can't take the signed draft
-#: (``handoff_answers._add_signed_draft``). The answer route sends the code
-#: as the reason of a 409, ``{"reason": code}``. The codes say that the
-#: description's file isn't text, became a link, is past the Library's size
-#: limit or can't be read, that the draft would take the description past that
-#: limit (``invalid_argument``), or that the work item has no description page
-#: (``not_found``). The set holds every code that
-#: ``library.append_to_work_item_note`` and the functions it calls raise.
+#: The ``LibraryError`` codes that refuse an answer whose text the work item's
+#: User story can't take: Plan's Sign off or Stop here
+#: (``handoff_answers._save_signed_draft``), and a Create that carries the
+#: user's edit on a Linear ticket's card (``linear_writes.answer_linear``).
+#: The answer route sends the code as the reason of a 409,
+#: ``{"reason": code}``, and the ask stays open. The codes say that the page's
+#: file isn't text, became a link, is past the Library's size limit or can't
+#: be read, that the text is past that limit (``invalid_argument``), or that
+#: the work item has no User story (``not_found``). The set holds every code
+#: that ``library.save_signed_user_story`` and the functions it calls raise.
 #: Mirrored in cowork's src/shared/factory-contract.ts.
 START_DRAFT_SIGN_OFF_REFUSALS: frozenset[str] = frozenset({
     "page_file_not_text", "page_file_link", "page_file_too_large", "page_file_unreadable", "invalid_argument",
     "not_found",
 })
 
-#: The same Library reason can refer to the description or to the shared findings file.
+#: The same Library reason can refer to the User story or to the shared findings file.
 FINDINGS_WRITE_REFUSAL_STATUS = 409
 FINDINGS_WRITE_REFUSAL_DETAIL = "findings"
 
 #: Why the answer route refuses a Linear card, as the body's ``reason``. ``linear_changed``, with 409: the Project's
-#: team or connection, or the work item's priority, changed since the card opened. ``linear_text_refused``, with 422:
-#: the title or the description is blank, past its limit, or holds text Cowork hides as a credential. The card stays
-#: open after both. Mirrored in cowork's src/shared/factory-contract.ts.
+#: team or connection, or the work item's priority, changed since the card opened, or the answer names another
+#: version of the User story than the ticket's card shows now. ``linear_text_refused``, with 422: the title or the
+#: description is blank, past its limit, or holds text Cowork hides as a credential. The card stays open after both.
+#: A Create whose edit the User story can't take answers a code of ``START_DRAFT_SIGN_OFF_REFUSALS`` with 409.
+#: Mirrored in cowork's src/shared/factory-contract.ts.
 LINEAR_ANSWER_REFUSALS = ("linear_changed", "linear_text_refused")
 
 #: The most notes one send carries. Mirrored in cowork's
@@ -2289,7 +2294,7 @@ class GoCheckAnswer(BaseModel):
     library_folders: list[str]
     #: The folders the agent reads and never writes, each by its real path:
     #: the project's Library ``images/``, which holds the images its work
-    #: item's description links (``cowork.factory.library.agent_images_folder``),
+    #: item's User story links (``cowork.factory.library.agent_images_folder``),
     #: whatever Shared context says. Desktop main gives each to the tab to read.
     #: Left out when empty: for a Codex engine session and an Anton agent,
     #: whose runtime grants the folder itself, and when the folder can't be

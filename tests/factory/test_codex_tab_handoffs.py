@@ -153,7 +153,7 @@ async def test_the_start_box_records_a_codex_tabs_line_with_no_factory_skill(api
     assert _row(factory_home, ask_id).go_start_line == (
         f"Plan on work item {short_work_item_id(item_id)} (docs). Read it with work_item_get for {item_id}. "
         "Then prepare the ticket draft. Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>). "
-        "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the next prompt "
+        "Omit next and end your turn. Cowork saves the draft as the work item's User story and opens the next prompt "
         "when the person signs off."
     )
     assert item_of(factory_home, item_id).prompts[-1].text == _row(factory_home, ask_id).go_start_line
@@ -174,7 +174,7 @@ async def test_the_start_box_names_the_skills_again_when_the_click_leaves_a_code
     assert row.go_start_line == row.proposal["start_line_heads"]["claude_code"]
     assert "load your Factory skills docs and start-work (in Claude Code," in row.go_start_line
     assert row.go_start_line.endswith(
-        "as start-work says. Omit next and end your turn. Cowork adds the draft to the work item's description and "
+        "as start-work says. Omit next and end your turn. Cowork saves the draft as the work item's User story and "
         "opens the next prompt when the person signs off."
     )
 

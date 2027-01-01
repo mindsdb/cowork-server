@@ -71,8 +71,7 @@ async def save_stage(client, token, item_id, page_id, stage, finding, decision, 
     record = await mcp.library_call(client, token, "work_item_get", work_item_id=item_id)
     assert record["findings_page_id"] == page_id
     current = await mcp.library_call(client, token, "library_read", address=page_id)
-    markdown = current["markdown"].replace("## Findings\n", f"## Findings\n\n### {stage}\n\n{finding}\n", 1)
-    markdown = markdown.replace("## Decisions\n", f"## Decisions\n\n- {stage}: {decision}\n", 1)
+    markdown = f"{current['markdown']}\n## {stage}\n\n{finding}\n\n### Decisions\n\n- {decision}\n"
     if question:
         markdown += f"\n## Needs your word\n\n- [q1] {question}\n"
     saved = await mcp.library_call(client, token, "library_write", page_id=page_id, kind="findings",
@@ -106,7 +105,9 @@ async def test_one_record_survives_three_stages_and_retried_handoffs(
                          "Preserve the cursor because the initial attempt advanced it.")
         await sign_off(web, client, plan_token, factory_home, linear.DRAFT)
         signed = await mcp.library_call(client, plan_token, "library_read", address=page_id)
-        assert linear.DRAFT in signed["markdown"].split("## Signed plan\n", 1)[1].split("\n## ", 1)[0]
+        assert linear.DRAFT not in signed["markdown"] and "## Signed plan" not in signed["markdown"]
+        story = await mcp.library_call(client, plan_token, "work_item_get", work_item_id=item_id)
+        assert story["user_story"] == {"version": 2, "markdown": linear.DRAFT}
 
         if linked:
             ticket = await linear.create_ticket(web, client, scope=scope, token=plan_token)
@@ -159,15 +160,21 @@ async def test_one_record_survives_three_stages_and_retried_handoffs(
         for expected in ("The retry loses the cursor.", "The failing check now passes.",
                          "The replay recovered every row.", "  **Answer (user):** Keep seven days."):
             assert expected in markdown
-        decisions = markdown.split("## Decisions\n", 1)[1].split("\n## ", 1)[0]
-        assert "because the initial attempt advanced it." in decisions
-        assert "until the replacement is acknowledged." in decisions
-        assert "because it covers the missing rows." in decisions
+        assert [line for line in markdown.splitlines() if line.startswith("## ")] == [
+            "## Plan", "## Build", "## Review", "## Needs your word", "## Change log",
+        ]
+        for stage, decision in (("Plan", "because the initial attempt advanced it."),
+                                ("Build", "until the replacement is acknowledged."),
+                                ("Review", "because it covers the missing rows.")):
+            own = markdown.split(f"\n## {stage}\n", 1)[1].split("\n## ", 1)[0]
+            assert decision in own.split("\n### Decisions\n", 1)[1]
         log = markdown.split("## Change log\n", 1)[1].split("\n## ", 1)[0]
         entries = [line for line in log.splitlines() if line.strip()]
         assert len(entries) == 3
         for label in ("Plan", "Build", "Review"):
             assert sum(f"· {label}:" in line for line in entries) == 1
+        assert sum("Plan: Signed off as version 2 of the User story." in line for line in entries) == 1
+        assert linear.DRAFT not in markdown
 
         if linked:
             synced = await web.post(route + "/retry", headers=start.START)

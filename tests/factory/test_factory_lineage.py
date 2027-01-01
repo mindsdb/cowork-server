@@ -1736,13 +1736,16 @@ def test_the_trust_folders_revision_gives_each_hosted_tab_an_empty_list_and_each
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
                 ("factory_events", "turn_index"), ("factory_work_items", "title_from"),
+                ("factory_coordinator_suggestions", "notes"), ("page_versions", "agent_state_lines"),
                 ("factory_session_records", "parent_session_id"),
             }
             command.downgrade(config, "f9385735928f@-1")
             assert all_columns(connection) == before - {
                 ("asks", "go_start_line_without_plugin"), ("asks", "launch_failure_folder"), ("asks", "skill_step_id"),
                 ("factory_hosted_tabs", "trust_folders"), ("factory_events", "turn_index"),
-                ("factory_work_items", "title_from"), ("factory_session_records", "parent_session_id"),
+                ("factory_work_items", "title_from"), ("factory_coordinator_suggestions", "notes"),
+                ("page_versions", "agent_state_lines"),
+                ("factory_session_records", "parent_session_id"),
             }
     finally:
         engine.dispose()
@@ -1803,7 +1806,9 @@ def test_the_claude_trust_rollback_drops_its_branch_alone_and_leaves_factory_m0s
             } - MESSAGE_SESSION_MAIL_COLUMNS - {
                 ("factory_hosted_tabs", "trust_folders"), ("asks", "go_start_line_without_plugin"),
                 ("asks", "launch_failure_folder"), ("asks", "skill_step_id"), ("factory_events", "turn_index"),
-                ("factory_work_items", "title_from"), ("factory_session_records", "parent_session_id"),
+                ("factory_work_items", "title_from"), ("factory_coordinator_suggestions", "notes"),
+                ("page_versions", "agent_state_lines"),
+                ("factory_session_records", "parent_session_id"),
             } | {("factory_session_rows", "coordinator_first_started_at")}
             assert connection.exec_driver_sql("SELECT mode FROM factory_project_modes").fetchall() == [("auto",)]
             assert connection.exec_driver_sql(
@@ -1842,10 +1847,12 @@ def test_the_message_sessions_rollback_drops_its_tables_and_columns_alone_and_ke
             head_columns = all_columns(connection)
             command.downgrade(config, rollback)
             before = all_columns(connection)
-            # The revisions of the turn index, of who a title came from, of the branch volumes and of a sub-session's
-            # parent sit above this one, so what they add goes and comes back with it.
+            # The revisions of the turn index, of who a title came from, of the User story pages, of the branch volumes and
+            # of a sub-session's parent sit above this one, so what they add goes and comes back with it.
             dropped = MESSAGE_SESSION_MAIL_COLUMNS | {
-                ("factory_events", "turn_index"), ("factory_work_items", "title_from"), ("factory_session_records", "parent_session_id"),
+                ("factory_events", "turn_index"), ("factory_work_items", "title_from"),
+                ("factory_coordinator_suggestions", "notes"), ("page_versions", "agent_state_lines"),
+                ("factory_session_records", "parent_session_id"),
             }
             assert before == {col for col in head_columns
                               if col[0] not in MESSAGE_SESSION_TABLES | {"factory_branch_volumes"}} - dropped

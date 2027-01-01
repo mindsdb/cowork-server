@@ -170,6 +170,10 @@ class SnapshotWorkItem(WorkItem):
     #: The project coordinator's newest suggestion for the work item or to-do (``coordinator_suggestions``), or
     #: None, as always while "Suggest each agent's picks" is off.
     suggestion: CoordinatorSuggestion | None = None
+    #: What the project coordinator noted for Plan, in Markdown, or None where it noted nothing: an agent's reading of
+    #: the work, never the user's words. Plan's start line quotes them. They are no pick, so "Suggest each agent's
+    #: picks" hides none of them (``coordinator_suggestions.coordinator_notes``).
+    coordinator_notes: str | None = None
     #: Whether the Linear ticket that a signed Plan waits for can still be created (``handoffs.takes_linear_ticket``).
     #: It says so only while the item is in progress at Plan, where that wait happens, and is False on every other item.
     takes_linear_ticket: bool
@@ -189,6 +193,9 @@ class SnapshotWorkItem(WorkItem):
     done_stage_session: str | None = None
     #: The hand-off the person can close instead of starting its successor, echoed to the Done route.
     close_handoff: CloseHandoff | None = None
+    #: The version of the item's User story that holds the plan the person signed off last
+    #: (``user_story.signed_story_versions``), or None before a sign-off.
+    signed_story_version: int | None = None
     #: The work item is another person's, and the ``prompts`` that person typed were left out of it.
     prompt_hidden: bool = Field(default=False, exclude_if=lambda value: not value)
 

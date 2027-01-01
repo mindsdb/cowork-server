@@ -166,8 +166,8 @@ async def test_the_page_opens_the_next_agents_ask_once_and_names_the_ask_that_ho
         assert (row.ask_id, row.source, row.session_id, row.kind) == (ask_id, "window", first, "next_agent")
         # Start work's signed draft is its report, so the card says a report was written.
         assert row.handoff == {"kind": "next", "flow_agent": "start_work", "report_written": True, "redo_of": None}
-        # Filled from the agent before it: Start work's signed draft, and the kind's picks.
-        assert row.summary == "Answer the question in the ticket"
+        # Filled from the agent before it: which version of the User story holds the signed plan, and the kind's picks.
+        assert row.summary == "The signed plan is version 2 of the User story."
         assert row.proposal["flow_agent"] == "answer"
         assert row.proposal["start_line"].startswith(
             f"Answer on work item {short_work_item_id(item_id)} (general). Read it with work_item_get for {item_id}"

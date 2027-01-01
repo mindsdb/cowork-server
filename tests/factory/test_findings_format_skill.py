@@ -20,9 +20,7 @@ HEADER = re.compile(r"<!-- findings-fixture open: (?P<open>[^·]*?) · closed: (
 KEY = re.compile(r"q[1-9][0-9]*")
 ANSWER = "  **Answer (user):**"
 CLOSING_LINE = "Each of these needs you in the Inbox, and your answer is written back here."
-SECTION_HEADINGS = (
-    "## Signed plan", "## Decisions", "## Change log", "## Findings",
-)
+SECTION_HEADINGS = ("## Build", "### Decisions", "### How I checked", "## Earlier description", "## Change log")
 
 
 def skill_body() -> str:
@@ -60,7 +58,7 @@ def test_each_sample_page_lists_its_open_and_closed_keys(name):
     open_keys, closed_keys = listed_keys(text)
     assert open_keys, name
     # Cowork shows the title above the page, so the Markdown opens with the first section.
-    assert text.split("\n")[1] == "## What I found", name
+    assert text.split("\n")[1].startswith("## "), name
     assert not re.search(r"^# ", text, flags=re.M), name
     assert all(KEY.fullmatch(key) for key in open_keys + closed_keys), name
     assert not set(open_keys) & set(closed_keys), name
@@ -116,8 +114,13 @@ def test_all_stages_edit_the_same_findings_page_at_its_current_version():
     assert "read the page with `library_read` immediately before saving" in body
     assert "existing `page_id`, the `version` you read as `base_version`" in body
     assert "the reasons for its decisions before hand-off" in body
-    assert "Keep earlier contributions" in body
-    assert "adds the change log entry for each completed hand-off" in body
+    assert "Write in your own stage's section" in body
+    assert "Keep the other stages' sections, `## Earlier description` and user edits as they are" in body
+    # The signed plan is the User story, so no stage copies it into the page.
+    assert "Cowork saves the signed draft as the work item's User story, so never copy it here" in body
+    assert "adds the change log entry for each sign-off and hand-off" in body
+    for shared in ("## Signed plan", "## Decisions", "## Findings", "## How I checked"):
+        assert f"`{shared}`" not in body, shared
 
 
 def test_the_skill_keeps_keys_and_never_writes_the_users_answer():
@@ -140,14 +143,13 @@ def test_the_skill_sends_blocking_questions_through_ask_user():
 
 def test_replies_cite_the_passage_and_the_sends_thread_on_the_shared_page():
     body = skill_body()
-    replies = next(example for example in markdown_examples(body) if example.startswith("## Replies to your notes\n"))
+    replies = next(example for example in markdown_examples(body) if example.startswith("### Replies to your notes\n"))
     assert re.search(r"^\*\*Passage 1\*\* · \[the send's thread\]\(library:pg_\w+#snd_\w+\)$", replies, flags=re.M)
     assert re.search(r"^> ", replies, flags=re.M)
     assert re.search(r"^You: ", replies, flags=re.M)
     assert re.search(r"^Build: ", replies, flags=re.M)
-    assert "right before `## How I checked`" in body
+    assert "at the end of your stage's section of the Findings, under `### Replies to your notes`" in body
     assert "Quote the passage's text with `>` at the start of each line" in body
     assert "With `tray_read`, use each note's `number`" in body
     assert "the address on the message's `Thread:` line" in body
-    assert "append your answer to the work item's findings page" in body
     assert replies in page("answered_item.md")

@@ -10,6 +10,7 @@ from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.factory import events
 from cowork.factory.claude_hook_adapter import store_hook
 from cowork.factory.contract import GoCheckRequest, HostedTabExit, HostedTabSpawned
+from cowork.factory.coordinator_notes import with_coordinator_notes
 from cowork.factory.event_stream import append_event, events_after
 from cowork.factory.hook_inputs import HOOK_INPUT
 from cowork.factory.hooks import ReceivedHook
@@ -460,6 +461,13 @@ def test_the_start_line_without_cowork_skills_opens_the_first_hook_turn(process,
     opener = events_after(db_uri=process.scope.db_uri, after=process.scope.launch_seq)[-1]
     assert (opener.kind, opener.data["opened_by"]) == ("turn.started", "start_line")
 
+#: Plan's first start line on a work item the coordinator prepared. Its notes are an agent's words.
+WITH_NOTES = with_coordinator_notes(
+    start_line="Plan on work item 3f2a1c (feature). Read it with work_item_get.", notes="Keep the old API.",
+    harness="claude_code",
+)
+
+
 @pytest.mark.parametrize(("line", "spans"), [
     ("Plan on work item 3f2a1c (feature). Read it with work_item_get.",
      [{"start": 0, "end": 63, "origin": "start_line"}]),
@@ -467,9 +475,11 @@ def test_the_start_line_without_cowork_skills_opens_the_first_hook_turn(process,
      [{"start": 0, "end": 63, "origin": "start_line"}, {"start": 64, "end": 81, "origin": "typed"}]),
     ("Plan on work item 3f2a1c (feature). Read it with work_item_get.\n  ",
      [{"start": 0, "end": 63, "origin": "start_line"}]),
+    (WITH_NOTES, [{"start": 0, "end": len(WITH_NOTES), "origin": "start_line"}]),
 ])
 def test_the_start_lines_note_is_the_persons_typed_text(process, store, line, spans):
-    """The sidecar's words take the start line's first line, and a note the person added follows on its own line."""
+    """The sidecar's words take the start line's first line, and a note the person added follows on its own line. The
+    coordinator's notes are never the person's."""
     with write_transaction(db_uri=store.db_uri) as db:
         db.get(AskRow, ASK).go_start_line = line
     send(process, "SessionStart", source="startup")

@@ -41,7 +41,7 @@ from cowork.factory.contract import (
     supports_launch_mode,
 )
 from cowork.factory.coordinator import coordinator_project, coordinator_start_line, project_coordinator_launch
-from cowork.factory.coordinator_suggestions import suggested_recommendation
+from cowork.factory.coordinator_suggestions import coordinator_notes, suggested_recommendation
 from cowork.factory.events import MemoryLevel
 from cowork.factory.first_start import (
     FactoryFirstStart, FactoryLaunchOpening, FactoryStartPick, displayed_pick, first_agent, first_proposal,
@@ -53,7 +53,7 @@ from cowork.factory.go_records import (
 from cowork.factory.kind_of_work import resolve_start_prefill, starting_mode
 from cowork.factory.kind_pick_contract import StartPrefill
 from cowork.factory.library import (
-    LibraryError, note_image_files, publish_pending_page, save_note_text_in_transaction,
+    LibraryError, is_current_coordinator, note_image_files, publish_pending_page, save_note_text_in_transaction,
 )
 from cowork.factory.library_contracts import PageId
 from cowork.factory.library_update import check_update_page
@@ -63,7 +63,6 @@ from cowork.factory.notifier import notifier_for
 from cowork.factory.pr_fix_start import PrFixRefused, PrFixTarget, check_own_pr
 from cowork.factory.project_modes import remember_mode
 from cowork.factory.schemas import FactoryStartedRows
-from cowork.factory.session_launches import active_agent_launch_in_transaction
 from cowork.factory.short_title import short_title
 from cowork.factory.source_titles import StartSources, clean_title, read_source_title, read_start_sources
 from cowork.factory.ticket_ids import WEB_ADDRESS
@@ -595,11 +594,12 @@ def _record_click(
             row.proposal = proposal.model_dump(mode="json")
         item = remaining
     if not coordinator and not by_coordinator and item is not None:
-        # The user never edits this line, and the description can change while the card waits. So the go's line names
-        # the images the description links now, and the first agent's skills for the harness the click picked.
+        # The user never edits this line, and the User story and the coordinator's suggestion can change while the card
+        # waits. So the go's line names the images the User story links now, the first agent's skills for the harness
+        # the click picked, and the coordinator's newest notes for Plan.
         start_line = first_proposal(
             item=item, pick=pick, images=note_image_files(session=session, page_id=item.notes_page_id),
-            update_page_id=row.update_page_id,
+            update_page_id=row.update_page_id, notes=coordinator_notes(session=session, work_item_ids=[item.id]).get(item.id),
         ).start_line
         _record_suggestion(session=session, db_uri=db_uri, row=row, proposal=proposal, item=item)
     try:
@@ -839,10 +839,7 @@ class CoordinatorWorkItemRefused(Exception):
 
 
 def _check_current_coordinator(*, session: Session, owner: str, project_id: str, session_id: str) -> None:
-    current = active_agent_launch_in_transaction(
-        session=session, user_id=owner, project_id=project_id, flow_agent="coordinator",
-    )
-    if current is None or current.session_id != session_id:
+    if not is_current_coordinator(session=session, owner_user_id=owner, project_id=project_id, session_id=session_id):
         # A coordinator that a replacement took over from keeps running until it ends, and adds nothing.
         raise CoordinatorWorkItemRefused("wrong_agent")
 

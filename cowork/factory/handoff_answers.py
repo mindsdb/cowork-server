@@ -3,7 +3,6 @@ the work item's page."""
 
 import logging
 from contextlib import nullcontext
-from datetime import UTC, datetime
 from typing import Annotated, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
@@ -26,10 +25,13 @@ from cowork.factory.go_records import (
     CODEX_START_LINE_SHELL, AutoGoNeedsClick, CodexStartLineShell, GoPermissionChanged, GoPickInvalid,
     claude_command_line, codex_shell_line, engine_go_holds, record_go_in_transaction,
 )
-from cowork.factory.library import LibraryError, append_to_work_item_note, publish_auto_log, publish_pending_page
+from cowork.factory.library import (
+    LibraryError, UserStorySaved, keep_file_edit_before_answer, publish_auto_log, publish_pending_page,
+    save_signed_user_story,
+)
 from cowork.factory.library_update import update_page_of
 from cowork.factory.models import (
-    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow,
+    AskRow, FactoryEventRow, FactoryHostedTab, FactoryLaunchCancellation, FactorySessionRecordRow, FactoryWorkItemRow,
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import (
@@ -344,37 +346,29 @@ def _settle(*, session: Session, row: AskRow, decision: str, auto: AutoAnswer | 
 
 
 class _Decided(NamedTuple):
-    """A window decision: the hand-off ask it settled, the next ask it opened, if any, and the work item's
-    description when the decision added Start work's signed draft to it."""
+    """A window decision: the hand-off ask it settled, the next ask it opened, if any, and the work item's User story
+    when the decision saved Start work's signed draft as it."""
 
     settled: Ask
     opened: Ask | None
-    #: The description's page, which the caller publishes once its write commits.
-    note_page_id: str | None = None
+    #: The User story's page, which the caller publishes once its write commits.
+    story_page_id: str | None = None
     #: True when the decision settled nothing and opened the sign-off again instead, with what its answers lead to
     #: now (``handoffs.reopen_sign_off``). The caller refuses the click once that write commits.
     reopened: bool = False
 
 
-def _add_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> str:
-    """Add the draft the person just signed off to the work item's description, in the answer's write, and answer
-    the description's page. The draft is the sign-off's summary as the person read it, whole and under no
-    heading. Its version's actor is Start work's session, which wrote it, and its ``report.written`` carries the
-    source ``window``, as the answer that causes it does. A description that can't take the draft refuses the
-    Sign off with 409 and the ``LibraryError`` code as its reason, which ``contract.START_DRAFT_SIGN_OFF_REFUSALS``
-    lists, and the sign-off stays open.
-
-    The description holds one ticket: when it still holds the draft the person signed off before this one, once and
-    as Cowork added it, this draft takes that draft's place in the same one version, which History can undo. A
-    description that holds the earlier draft edited, twice or not at all takes this draft at its end."""
+def _save_signed_draft(*, session: Session, row: AskRow, item: WorkItem) -> UserStorySaved:
+    """Save the draft the person just signed off as the work item's User story, in the answer's write
+    (``save_signed_user_story``). The draft is the sign-off's summary as the person read it, whole. A page that can't
+    take it refuses the answer with 409 and the ``LibraryError`` code as its reason, which
+    ``contract.START_DRAFT_SIGN_OFF_REFUSALS`` lists, and the sign-off stays open."""
     assert row.session_id is not None and row.harness is not None
-    earlier = handoffs.signed_draft_in_transaction(session=session, item=item, excluding=row.ask_id)
     try:
-        return append_to_work_item_note(
-            session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
-            page_id=item.notes_page_id, markdown=row.summary, session_id=row.session_id, harness=row.harness,
-            source="window", replacing=earlier.draft if earlier is not None else None,
-        ).page_id
+        return save_signed_user_story(
+            session=session, item=item, draft=row.summary, ask_id=row.ask_id, session_id=row.session_id,
+            harness=row.harness,
+        )
     except LibraryError as error:
         raise AskError(status_code=409, body={"reason": error.code}) from None
 
@@ -398,9 +392,9 @@ def _ended_before_sign_off(*, session: Session, session_id: str) -> bool:
 
 
 def after_linear_ticket_created(*, session: Session, item: WorkItem, session_id: str) -> None:
-    """Offer the successor using the signed draft and picks, in the write that attaches its Linear receipt. A Plan that
-    ended while Linear created the ticket has its ended card open by now. That card offers only a run again, since
-    the ticket was still due, so the successor's ask takes its place."""
+    """Offer the successor on the signed plan, with the picks its sign-off kept, in the write that attaches its Linear
+    receipt. A Plan that ended while Linear created the ticket has its ended card open by now. That card offers only a
+    run again, since the ticket was still due, so the successor's ask takes its place."""
     signed = handoffs.approved_start_draft(session=session, item=item, subject_session_id=session_id)
     if (item.state != "in_progress" or item.flow_step != "start_work" or signed is None
             or not signed.handoff.get("linear_ticket_due")
@@ -415,7 +409,8 @@ def after_linear_ticket_created(*, session: Session, item: WorkItem, session_id:
     handoffs.open_next_in_transaction(
         session=session, item=item, subject_session_id=session_id,
         next_agent=handoffs.following_agent(work_kind=item.work_kind, flow_agent="start_work"),
-        summary=signed.summary, suggested=Handoff.model_validate(signed.handoff).suggested,
+        summary=handoffs.signed_plan_pointer(session=session, item=item),
+        suggested=Handoff.model_validate(signed.handoff).suggested,
     )
 
 
@@ -527,11 +522,12 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
                 raise AskError(status_code=409, body={"reason": "wrong_agent"})
             then = handoffs.sign_off_then(session=session, item=item, flow_agent=handoff.flow_agent,
                                           launch=subject[0], suggested=handoff.suggested)
-            if handoff.then is not None and handoffs.sign_off_buttons(then) != handoffs.sign_off_buttons(handoff.then):
+            if handoff.then is not None and not handoffs.card_says(session=session, item=item, shown=handoff.then, now=then):
                 # The work item changed after the buttons were named, as by a change of its kind or of its Project's
                 # Linear team, so the click would do what no button said. The sign-off opens again with the new
                 # ``then``, and the click is refused once that write commits. A changed pick alone names no other
-                # button, so the click goes on (``sign_off_buttons``).
+                # button, and the user's next edit under the line that names one changes no line (``card_says``), so
+                # the click goes on.
                 handoffs.reopen_sign_off(session=session, row=row, then=then)
                 return _Decided(settled=ask_from_row(row=row), opened=None, reopened=True)
             if choice.decision == "sign_off" and then is not None:
@@ -579,15 +575,16 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # A Not now, or an ended card's Rerun or Start, records the level its card showed, as a Start's go does.
         row.memory_level = choice.memory_level
     _settle(session=session, row=row, decision=choice.decision, auto=auto)
-    note_page_id = None
+    # A Send back's ask keeps the summary of the sign-off it answers.
+    summary = "" if choice.decision == "rerun" else row.summary
+    story_page_id = None
     if handoff.kind == "sign_off" and handoff.flow_agent == "start_work" and choice.decision in ("sign_off", "stop_here"):
-        # A sign-off takes one answer, so a draft enters the description once. Stop here adds it as Sign off does, so
-        # the closed work item's page keeps Plan's plan. A Send back adds nothing.
-        note_page_id = _add_signed_draft(session=session, row=row, item=item)
-        from cowork.factory.library import save_findings_plan
-
-        save_findings_plan(session=session, item=item, signed_plan=row.summary, session_id=row.session_id,
-                           at=datetime.now(UTC), sign_off_id=f"plan:{row.ask_id}")
+        # A sign-off takes one answer, so it makes one version. Stop here saves the plan as Sign off does, so the
+        # closed work item's User story is Plan's plan. A Send back saves nothing.
+        story = _save_signed_draft(session=session, row=row, item=item)
+        story_page_id = story.page_id
+        handoffs.record_plan_sign_off(session=session, item=item, signed=row, version=story.version)
+        summary = handoffs.signed_plan_pointer(session=session, item=item)
     if handoff.kind == "sign_off" and choice.decision == "stop_here":
         handoffs.record_document_handoff(session=session, item=item, stage=handoff.flow_agent,
                                          session_id=row.session_id, summary="Signed off and stopped here.")
@@ -604,12 +601,12 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
         # The ended card's Rerun and a Send back are the user's own calls, as the card's Start is, so the go on
         # the ask they open records "user". A Send back's ask starts its agent at once (``Handoff.sent_back``).
         opened = handoffs.open_next_in_transaction(
-            session=session, item=item, subject_session_id=row.session_id, next_agent=next_agent,
-            summary="" if choice.decision == "rerun" else row.summary, redo_of=redo_of, note=choice.note,
+            session=session, item=item, subject_session_id=row.session_id, next_agent=next_agent, summary=summary,
+            redo_of=redo_of, note=choice.note,
             update_page_id=update_page_id, source="window" if handoff.kind == "ended" or sent_back else "sidecar",
             suggested=suggested, sent_back=sent_back,
         )
-    return _Decided(settled=ask_from_row(row=row), opened=opened, note_page_id=note_page_id)
+    return _Decided(settled=ask_from_row(row=row), opened=opened, story_page_id=story_page_id)
 
 
 def _answerable_handoff(*, row: AskRow, handoff: Handoff) -> bool:
@@ -642,11 +639,25 @@ def _continue_skill_step(*, db_uri: str, session: Session, owner: str, row: AskR
     return ask_from_row(row=row)
 
 
+def _story_a_sign_off_replaces(*, session: Session, row: AskRow | None) -> str | None:
+    """The page whose text the plan of the open Plan sign-off ``row`` would replace, or None for any other ask."""
+    if (row is None or row.kind != "sign_off" or row.state != "open" or row.handoff is None
+            or Handoff.model_validate(row.handoff).flow_agent != "start_work"):
+        return None
+    item = session.get(FactoryWorkItemRow, row.work_item_id)
+    return item.notes_page_id if item is not None else None
+
+
 def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
     with read_transaction(db_uri=db_uri) as reader:
         subject = reader.get(AskRow, ask_id)
         work_item_id = subject.work_item_id if subject and subject.user_id == owner else None
-    note_page_id = None
+        edited_page_id = _story_a_sign_off_replaces(session=reader, row=subject) if work_item_id else None
+    if edited_page_id is not None:
+        # An edit of the file that no read has kept yet becomes a version now, so the sign-off names it and opens
+        # again (``SignOffThen.replaces_edit``) instead of replacing it unseen.
+        keep_file_edit_before_answer(db_uri=db_uri, page_id=edited_page_id)
+    story_page_id = None
     reopened = False
     try:
         with (work_item_lock(work_item_id) if work_item_id else nullcontext()), write_transaction(db_uri=db_uri) as session:
@@ -669,12 +680,12 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
                 try:
                     decided = _decide(session=session, row=row, handoff=handoff, item=item, body=body)
                 except LibraryError as error:
-                    # Description refusals are translated by _add_signed_draft. The signed
-                    # plan and the hand-off log share a different file. Roll back both writes.
+                    # _save_signed_draft translates the User story's refusals. The hand-off log
+                    # is in the findings' own file. Roll back both writes.
                     raise AskError(status_code=FINDINGS_WRITE_REFUSAL_STATUS, body={
                         "detail": FINDINGS_WRITE_REFUSAL_DETAIL, "reason": error.code,
                     }) from None
-                ask, note_page_id, reopened = decided.settled, decided.note_page_id, decided.reopened
+                ask, story_page_id, reopened = decided.settled, decided.story_page_id, decided.reopened
     except CodexStartLineShell:
         raise _codex_start_line_shell() from None
     except ValidationError as error:
@@ -696,8 +707,8 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
         # The sign-off opened again with what its answers lead to now, in the write that just committed, so the
         # window draws its new buttons and the person clicks again.
         raise AskError(status_code=409, body={"reason": "ask_reopened"})
-    if note_page_id is not None:
-        publish_pending_page(db_uri=db_uri, page_id=note_page_id)
+    if story_page_id is not None:
+        publish_pending_page(db_uri=db_uri, page_id=story_page_id)
     return ask
 
 

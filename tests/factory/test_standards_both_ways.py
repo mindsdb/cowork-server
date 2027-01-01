@@ -7,10 +7,9 @@ only by those lines. 4ce9ed78f names the factory-m0 commit this tree had merged 
 commit that produces the file: an export of 4ce9ed78f gives the Claude Code texts without the plan mode lines, so a
 recapture runs in the tree that adds the fixture.
 The test reads Review's and PR review's sign-off stop and Plan's ticket approval in the head's words,
-each frame's sentence on the work item note's append, which the head's sidecar serves and the base's did not, with
-Claude Code's plan mode line, which names appends (both_ways_frame.with_head_note_append), and Start work's hand-off
-summary, which carries the ticket draft only (both_ways_frame.with_head_plan_hand_off). Start work's frame names no
-append, so it keeps the base's words there but for its plan mode line.
+the User story's name and each frame's sentence on its update, which the head's sidecar serves and the base's did not
+(both_ways_frame.with_head_user_story), and Start work's hand-off summary, which carries the ticket draft only
+(both_ways_frame.with_head_plan_hand_off). Start work's and PR review's frames name no update.
 
 With no standard saved, every agent gets the base's memory.md and engine instructions byte for byte, but for the memory
 proposal instruction that ends an engine session's instructions, whose lines on repository facts came after the base
@@ -58,8 +57,8 @@ from cowork.harnesses.memory.registry import STANDARD_REGISTRY, StandardSlot
 from tests.factory.both_ways_draft_prs import with_draft_pr_hand_off
 from tests.factory.both_ways_frame import (
     REACH_OTHER_AGENTS, with_default_factory_instructions, with_head_reads_apart,
-    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_send_back,
-    with_head_review_end, with_head_shared_review, with_head_sign_off_and_ticket,
+    with_head_names, with_head_plan_hand_off, with_head_review_end, with_head_send_back,
+    with_head_shared_review, with_head_sign_off_and_ticket, with_head_user_story,
 )
 from tests.factory.both_ways_standards import (  # noqa: F401 - anton_store and starts are fixtures
     ANTON_AGENTS,
@@ -127,7 +126,7 @@ def _with_head_instruction(launch: StandardsLaunch) -> StandardsLaunch:
 
 #: The frame's line that reads the work item, which the head's Review and PR review frames follow with
 #: ``FINDINGS_BEFORE_FACTS``.
-READ_ITEM_LINE = "Read the work item, its description and its gates"
+READ_ITEM_LINE = "Read the work item, its User story and its gates"
 
 
 def with_review_findings(text: str, *, agent: str) -> str:
@@ -170,10 +169,10 @@ def _with_draft_pr_hand_off(launch: StandardsLaunch) -> StandardsLaunch:
     })
 
 
-def _with_head_note_append(launch: StandardsLaunch) -> StandardsLaunch:
-    """``launch`` with the head's mentions of the note's append, in the text that holds its frame."""
+def _with_head_user_story(launch: StandardsLaunch) -> StandardsLaunch:
+    """``launch`` with the head's mentions of the User story, in the text that holds its frame."""
     return launch.model_copy(update={
-        field: with_head_note_append(text, agent=launch.case.flow_agent) for field in FRAME_FIELDS
+        field: with_head_user_story(text, agent=launch.case.flow_agent) for field in FRAME_FIELDS
         if (text := getattr(launch, field)) is not None
     })
 
@@ -222,7 +221,7 @@ def _with_head_review_end(launch: StandardsLaunch) -> StandardsLaunch:
 def _base(case: StandardsCase) -> list[StandardsLaunch]:
     # The historical draft PR substitution recognizes Review by its original summary.
     launches = [_with_head_review_end(_with_head_shared_review(_with_head_reads_apart(_with_answer_end(_with_head_frame(_with_draft_pr_hand_off(
-                    _with_head_instruction(_with_head_note_append(launch))))))))
+                    _with_head_instruction(_with_head_user_story(launch))))))))
                 for launch in BASE.launches if launch.case == case]
     # The runtime's engine instructions carry the rules. Its go still returns empty memory_md.
     field = "engine_instructions" if case.harness == "codex_engine" else "memory_md"

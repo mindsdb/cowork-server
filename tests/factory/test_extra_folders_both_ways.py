@@ -2,10 +2,10 @@
 Project mode, through the routes desktop calls (both_ways_extra_folders.py). The base launches come from the fixture
 below, which the same module captured in an export of c65d15d95, the factory-m0 commit this branch merged in last.
 Its hand-off lines also name `resume_card_write`, and its Review launches include the approval for GitHub thread actions.
-The test reads Review's sign-off stop and Plan's ticket approval in the head's words, each frame's
-sentence on the work item note's append, which the head's sidecar serves and the base's did not
-(both_ways_frame.with_head_note_append), and Start work's hand-off summary, which carries the ticket draft only
-(both_ways_frame.with_head_plan_hand_off). Start work's frame names no append, so it keeps the base's words there.
+The test reads Review's sign-off stop and Plan's ticket approval in the head's words, the User story's name and each
+frame's sentence on its update, which the head's sidecar serves and the base's did not
+(both_ways_frame.with_head_user_story), and Start work's hand-off summary, which carries the ticket draft only
+(both_ways_frame.with_head_plan_hand_off). Start work's frame names no update.
 Build's and Review's frames gained the sentence that has them load the shared review skill
 (both_ways_frame.with_head_shared_review). Review's frame lost its last stop, Ask for reviews, and gained a line on
 the PR's threads (both_ways_frame.with_head_review_end). A title's own double quotes read as single ones inside the frame's
@@ -50,8 +50,8 @@ from tests.factory.both_ways_extra_folders import (
 )
 from tests.factory.both_ways_frame import (
     with_default_factory_instructions,
-    with_head_names, with_head_note_append, with_head_plan_hand_off, with_head_review_end, with_head_send_back,
-    with_head_shared_review, with_head_sign_off_and_ticket, with_head_title_quotes,
+    with_head_names, with_head_plan_hand_off, with_head_review_end, with_head_send_back, with_head_shared_review,
+    with_head_sign_off_and_ticket, with_head_title_quotes, with_head_user_story,
 )
 from tests.factory.test_standards_both_ways import with_review_findings
 from tests.factory.test_start_box import START
@@ -87,12 +87,12 @@ def _with_repository_facts(launch: EngineLaunch) -> EngineLaunch:
     })
 
 
-def _with_head_note_append(launch: EngineLaunch) -> EngineLaunch:
-    """Add the note append instruction, the shared review skill's sentence and the shared safety rules to both copies of
+def _with_head_user_story(launch: EngineLaunch) -> EngineLaunch:
+    """Add the User story's name and update, the shared review skill's sentence and the shared safety rules to both copies of
     the launch instructions."""
     def updated(text: str) -> str:
         text = with_head_title_quotes(text)
-        text = with_head_shared_review(with_head_note_append(text, agent=launch.agent), agent=launch.agent)
+        text = with_head_shared_review(with_head_user_story(text, agent=launch.agent), agent=launch.agent)
         return with_default_factory_instructions(text, agent=launch.agent)
 
     return launch.model_copy(update={
@@ -279,7 +279,7 @@ def _base(mode: PermissionMode) -> EngineLaunches:
     return run.model_copy(update={"launches": [
         _with_question_wait(_with_plan_tool_and_command_approvals(_with_task_model_header(
             _with_head_review_end(_with_review_findings(_with_draft_pr_hand_off(_with_repository_facts(
-                _with_head_note_append(launch))))),
+                _with_head_user_story(launch))))),
         )))
         for launch in run.launches
     ]})

@@ -25,7 +25,7 @@ from tests.factory.test_handoffs import running
 from tests.factory.test_launch_go import DESKTOP, OWNER
 from tests.factory.test_next_agent_http import _next
 from tests.factory.test_start_box import START, api, body  # noqa: F401 - api and body are fixtures
-from tests.factory.test_work_item_note_append import note_text
+from tests.factory.test_work_item_note_append import note_text, versions
 
 caller = mcp.caller
 
@@ -65,7 +65,13 @@ async def test_stop_here_after_plan_keeps_its_draft_opens_no_build_and_offers_th
         handoff = Handoff.model_validate(signed.handoff)
         assert (handoff.linear_ticket_due, handoff.continue_line) == (False, False)
         assert _next_gates(db_uri, item_id) == []
-        assert note_text(factory_home, item.notes_page_id).endswith(f"\n\n{DRAFT}")
+        # Stop here saves the plan as Sign off does: one new version by Plan, over the request at version 1.
+        assert note_text(factory_home, item.notes_page_id) == DRAFT
+        assert versions(factory_home, item.notes_page_id) == [(1, None, "user", OWNER), (2, 1, "session", plan)]
+        findings = note_text(factory_home, item.findings_page_id)
+        assert findings.count(
+            "Plan: Signed off as version 2 of the User story. The user stopped the work item here.") == 1
+        assert findings.count("· Plan:") == 1 and DRAFT not in findings
         shown = reference(plan, sign_off.opened_seq, "build", None)
         held = snapshot(db_uri, item_id)
         # No Sign off that Build's Start counts, so the page offers no Start of Build either.
@@ -274,7 +280,8 @@ async def test_a_stop_here_on_plan_holds_until_the_work_item_reopens(api, body, 
             started = await _next(web, item_id, "build")
             assert started.status_code == 201, started.text
             build, = _next_gates(db_uri, item_id)
-            assert (build.proposal.flow_agent, build.summary) == ("build", DRAFT)
+            assert (build.proposal.flow_agent, build.summary) == (
+                "build", "The signed plan is version 2 of the User story.")
         else:
             refused = await _next(web, item_id, "build")
             assert (refused.status_code, refused.json()) == (409, {"error": "sign_off_required"})

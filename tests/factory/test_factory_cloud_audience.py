@@ -204,9 +204,14 @@ def test_a_teammates_window_is_told_nothing_it_would_act_on(crew):
     work = crew.work(crew.project())
     crew.cloud.everything(
         f"UPDATE factory_work_items SET pending_close = 'cleanup', snoozed_until = now() WHERE id = '{work.item}'")
+    crew.cloud.everything(
+        "INSERT INTO factory_coordinator_suggestions (org_id, work_item_id, reason, notes, session_id, stored_at)"
+        f" VALUES ('{ACME}', '{work.item}', 'A small fix', 'Read auth.py first.', '{AGENT}', now())")
 
     (own_item,), (item,) = (crew.get(EVERYONE, person).json()["work_items"] for person in (ANA, BEN))
     assert (own_item["pending_close"], own_item["snoozed_until"] is None) == ("cleanup", False)
+    # Plan's start line quotes the notes, and only the author's window starts Plan.
+    assert (own_item["coordinator_notes"], item["coordinator_notes"]) == ("Read auth.py first.", None)
     assert (item["pending_close"], item["snoozed_until"], item["suggestion"], item["start_sign_off"],
             item["close_handoff"], item["takes_linear_ticket"]) == (None, None, None, None, None, False)
     state = crew.get(EVERYONE, BEN).json()

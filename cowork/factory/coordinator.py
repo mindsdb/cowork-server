@@ -209,15 +209,16 @@ def coordinator_start_line(*, label: str) -> str:
         "library_write and kind log for each close, drop, reopen or hand-off, and check work_item_list's done and "
         "dropped work items against the Log. Keep Context's Repositories section equal to work_item_list's "
         "project.repositories, and never write the README. "
-        f'When the user types "{prepare}", the user just created that work item: read it with work_item_get, add '
-        "what you know about it to its description with work_item_note_append, and store your suggestion with "
-        "work_item_suggest, with the repositories its work needs from work_item_get's project_repositories: read "
+        f'When the user types "{prepare}", the user just created that work item: read it with work_item_get and '
+        "store your suggestion with work_item_suggest, with what you know about it as notes for Plan. Leave its User "
+        "story as the user wrote it, and add text there with work_item_note_append only when the user asks you to. "
+        "Send the repositories its work needs from work_item_get's project_repositories too: read "
         "its linked ticket, its Start text and the project's Context, pick the fewest repositories the work changes, "
         "and say which you read in repositories_from. Give as the reason one plain sentence on what the work changes, "
         "since its card shows it as what Plan will do. "
         f'When the user types "{suggest}", the user just added that to-do: read it with '
-        "work_item_get and store your suggestion with work_item_suggest, with its repositories and its reason as for "
-        "a work item. Each line names the item by its short id, "
+        "work_item_get and store your suggestion with work_item_suggest, with its repositories, its reason and your "
+        "notes for Plan as for a work item. Each line names the item by its short id, "
         "the first eight characters of the id work_item_list gives, and neither asks you to start anything. "
         "On either line, first store a suggestion with work_item_suggest for every other unstarted work item and open "
         "to-do of this project that has none, then answer the line, so one added while you were stopped or not running "

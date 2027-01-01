@@ -2,7 +2,7 @@
 name: cowork-review
 description: Check a Factory change against its work item and report verified findings.
 metadata:
-  version: "2"
+  version: "3"
   cowork.builtin: "cowork-review"
 ---
 
@@ -16,7 +16,7 @@ For each finding, give the location, the user-visible consequence, the evidence,
 
 Run this pass on the diff of each changed repository against its base, on every kind of work, with or without an open PR, even when nothing mentions security. Build runs it before its sign-off. Review runs it for the fix plan, and again on its own repairs before it pushes them.
 
-First list what the diff makes reachable or changes access to: routes, commands, jobs, webhooks, queries, files, outgoing requests, returned or logged fields, settings, permissions and credentials. Read the removed lines as closely as the added ones. Then read each commit's own diff with `git log -p <base>..HEAD`, since a key that a later commit removed is still in the branch and gets published with it. When the list is empty, write “Vulnerability pass: nothing in this diff to check” under `## How I checked`, and go on with the review. Otherwise check the list for these five:
+First list what the diff makes reachable or changes access to: routes, commands, jobs, webhooks, queries, files, outgoing requests, returned or logged fields, settings, permissions and credentials. Read the removed lines as closely as the added ones. Then read each commit's own diff with `git log -p <base>..HEAD`, since a key that a later commit removed is still in the branch and gets published with it. When the list is empty, write “Vulnerability pass: nothing in this diff to check” under `### How I checked` in your stage's section, and go on with the review. Otherwise check the list for these five:
 
 - **Access:** someone can reach data or an action without the sign-in or permission it needs, one user can reach another's, or a caller can set a field such as a role or an owner.
 - **Input:** text a caller controls, stored text and model output included, reaches a query, command, template, file path, parser or outgoing request with nothing that binds, escapes or limits it.
@@ -24,7 +24,7 @@ First list what the diff makes reachable or changes access to: routes, commands,
 - **Exposure:** a response, error, log or cache gives its reader more than that reader may see.
 - **Weakened guard:** the diff removes, loosens or moves a check, or opens a setting, such as a certificate check, an allowed origin, debug mode or a CI job's secrets.
 
-Raise a finding only when you can show all four parts, each at its file and line: the entry point, the caller or input an attacker controls, the path from there to the harm, and the missing guard. Before you call a guard missing, look outside the diff: the router and where it is mounted, middleware, shared dependencies, the helper the code calls, and configuration. Say where you looked. When the code can't settle a point, such as a sign-in check in a proxy outside the repository, list it under `## How I checked` as not settled, with what would settle it.
+Raise a finding only when you can show all four parts, each at its file and line: the entry point, the caller or input an attacker controls, the path from there to the harm, and the missing guard. Before you call a guard missing, look outside the diff: the router and where it is mounted, middleware, shared dependencies, the helper the code calls, and configuration. Say where you looked. When the code can't settle a point, such as a sign-in check in a proxy outside the repository, list it under `### How I checked` as not settled, with what would settle it.
 
 For a secret, give its file, line and variable name, and never copy its value, even where a page format asks for the whole line. In Build, take it out of the commits before anything is pushed. When you can't, or when it was already pushed, stop and tell the person that it must be rotated.
 

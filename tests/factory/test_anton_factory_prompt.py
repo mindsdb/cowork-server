@@ -231,7 +231,7 @@ def test_a_factory_agent_also_reaches_its_working_folders_and_the_shared_folder(
     assert "any items that are attached to the conversation and the files in the working folders below," in with_folders
     assert "and the files in the shared folder at `/srv/shared`," in sandboxed
     assert harness._SHARED_FOLDER_USE in sandboxed
-    # The project's Library images/, which the work item's description links, is the agent's to read, never to change.
+    # The project's Library images/, which the work item's User story links, is the agent's to read, never to change.
     assert ("attached to the conversation, the images in `/store/library/p1/images`, which you may read only, and the "
             "artifacts") in images
     assert "images" not in plain

@@ -271,22 +271,26 @@ def _mentions_a_file(*, text: str) -> bool:
     return _MENTION_AT.search(tray_text(text=text)) is not None
 
 
+def inert_text(*, text: str, harness: str) -> str:
+    """``text`` as a message quotes it: with no hidden character, no "@" Claude Code reads as a file mention and no
+    "$" Codex reads as a skill. A Codex tab's word joiners come after ``tray_text``, which would remove them."""
+    quoted = inert_mentions(text=tray_text(text=text))
+    return _CODEX_DOLLAR.sub("$" + WORD_JOINER, quoted) if harness in ("codex_tab", "codex_engine") else quoted
+
+
 def page_passage(*, anchor: Anchor, harness: TrayRecipientHarness) -> str:
-    """The anchor's passage as the message quotes it, an image's alt text
-    included, with no "@" Claude Code reads as a file mention. A selection
-    over the quote's limit keeps its start and its end. A Codex tab's word
-    joiners come after ``tray_text``, which would remove them."""
+    """The anchor's passage as the message quotes it (``quoted_passage``), an
+    image's alt text included. A selection over the quote's limit keeps its
+    start and its end."""
     return quoted_passage(start=anchor.quote, end=anchor.end_quote, harness=harness)
 
 
 def quoted_passage(*, start: str, end: str | None, harness: TrayRecipientHarness) -> str:
-    """Text an agent reads as data, as a fence quotes it: ``start``, and after an ellipsis the ``end`` of a selection
-    that was cut. Nothing in it reads as a file mention, or in Codex as a skill."""
-    passage = inert_mentions(text=tray_text(text=start))
+    """Text an agent reads as data, as a fence quotes it (``inert_text``): ``start``, and after an ellipsis the
+    ``end`` of a selection that was cut."""
+    passage = inert_text(text=start, harness=harness)
     if end is not None:
-        passage = f"{passage}\n{_ELLIPSIS}\n{inert_mentions(text=tray_text(text=end))}"
-    if harness in ("codex_tab", "codex_engine"):
-        passage = _CODEX_DOLLAR.sub("$" + WORD_JOINER, passage)
+        passage = f"{passage}\n{_ELLIPSIS}\n{inert_text(text=end, harness=harness)}"
     return passage
 
 

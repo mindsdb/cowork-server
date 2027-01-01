@@ -3122,7 +3122,7 @@ class AntonHarness:
             ]
             read_only_dirs += anton_settings.skills_extra_roots
             if factory_workspace is not None:
-                # The project's pasted images, which the work item's description links.
+                # The project's pasted images, which the work item's User story links.
                 read_only_dirs += factory_workspace.read_folders
             attachment_dirs = [Path(row.path).parent for row in attachment_rows or () if row.path]
             # None with the sandbox off, and then not passed at all. Built in a

@@ -77,7 +77,7 @@ def test_create_publishes_the_description_with_the_item(store, factory_home, tex
 
     page = get_page(**scope, project_id=project, page_id=item.notes_page_id)
     expected = f"Investigate login\n\n{url}" if text is None else text
-    assert (page.kind, page.version, page.work_item_id, page.body_markdown) == ("note", 1, item.id, expected)
+    assert (page.kind, page.version, page.work_item_id, page.body_markdown) == ("user_story", 1, item.id, expected)
     assert (factory_home.home / "library" / project / page.path).read_bytes() == expected.encode("utf-8")
     event, = events_after(db_uri=scope["db_uri"], after=0)
     assert event.data["notes_page_id"] == page.page_id

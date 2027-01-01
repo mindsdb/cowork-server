@@ -2,7 +2,7 @@
 
 import logging
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,6 +21,8 @@ from cowork.factory import library
 from cowork.factory.connector_reads import LINEAR_TEAM_MISSING
 from cowork.factory.contract import LIBRARY_MAX_BODY_BYTES, LIBRARY_MAX_FILE_BYTES
 from cowork.factory.findings_document import shared_findings
+from cowork.factory.findings_stages import with_sections_added_since
+from cowork.factory.handoffs import stage_names
 from cowork.factory.library_contracts import PageActor
 from cowork.factory.library_files import store_pasted_image
 from cowork.factory.library_linear_contracts import ApprovedUpload, LibrarySyncState, PageSyncTarget, SyncProgress
@@ -359,13 +361,14 @@ class _ConflictHistory:
                 PageVersionRow.page_id == page_id, PageVersionRow.version > self.common,
                 PageVersionRow.version <= self.head,
             ).order_by(PageVersionRow.version)).all()
+            places = _places(db, target)
             common = text(self.common)
             candidate = text(self.retained) if self.retained is not None else common
             if self.retained_base is not None:
-                candidate = _apply_local_edits(text(self.retained_base), candidate, common)
+                candidate = _with_local_edits(base=text(self.retained_base), local=candidate, remote=common, places=places)
             for save in saves:
                 base = text(save.base_version) if save.base_version is not None else common
-                candidate = _apply_local_edits(base, text(save.version), candidate)
+                candidate = _with_local_edits(base=base, local=text(save.version), remote=candidate, places=places)
             if isinstance(target, PageSyncTarget):
                 path = library._stored_path(page=db.get(LibraryPageRow, page_id))
                 candidate = keep_shared_images(markdown=candidate, shared=read, page_path=path)
@@ -1182,6 +1185,33 @@ def _apply_local_edits(base: str, local: str, remote: str) -> str:
     return text if not remote or remote.endswith("\n") else text.removesuffix("\n")
 
 
+class _Places(NamedTuple):
+    """Where a new section goes on a work item's Findings (``with_section``)."""
+
+    #: The work item's stages, in flow order.
+    stages: tuple[str, ...]
+    #: The agents above each session, its stage first.
+    sessions: Mapping[str, Sequence[str]]
+
+
+def _places(db: Session, target: Target) -> _Places | None:
+    """Where the sections go on the Findings that ``target`` syncs. None for a Library page, which has no stages."""
+    if isinstance(target, PageSyncTarget):
+        return None
+    item = get_work_item_in_transaction(session=db, owner_user_id=target.owner_user_id, work_item_id=target.work_item_id)
+    return _Places(stages=tuple(stage_names(item).values()), sessions=library._session_places(session=db, item=item))
+
+
+def _with_local_edits(*, base: str, local: str, remote: str, places: _Places | None) -> str:
+    """``remote`` with the local edits applied (``_apply_local_edits``). On a work item's Findings, a section that
+    ``remote`` added stays too: a stage's first section and the change log can go in at the very line where the user
+    adds text, and that is no edit of the user's."""
+    merged = _apply_local_edits(base, local, remote)
+    if places is None:
+        return merged
+    return with_sections_added_since(merged, base=base, other=remote, stages=places.stages, sessions=places.sessions)
+
+
 def resolve_conflict(*, db_uri: str, owner_user_id: str, work_item_id: str, local_version: int,
                      common_version: int, apply: bool, shown: SyncTarget) -> SyncState:
     with linear_write_lock(work_item_id=work_item_id, target="findings"):
@@ -1209,10 +1239,11 @@ def settle_conflict(*, db_uri: str, target: Target, provider: DocumentProvider, 
             remote = _version(db, target.page_id, common_version)
             base = (_version(db, target.page_id, row.conflict_base_version)
                     if row.conflict_base_version is not None else None)
+            places = _places(db, target)
         if isinstance(target, PageSyncTarget):
             body, remote = inline_references(markdown=body), inline_references(markdown=remote)
             base = None if base is None else inline_references(markdown=base)
-        merged = body if base is None else _apply_local_edits(base, body, remote)
+        merged = body if base is None else _with_local_edits(base=base, local=body, remote=remote, places=places)
         if isinstance(target, PageSyncTarget):
             merged = keep_shared_images(markdown=merged, shared=[body, remote], page_path=path)
         chosen = merged.encode("utf-8")

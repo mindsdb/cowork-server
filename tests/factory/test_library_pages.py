@@ -832,7 +832,7 @@ def test_migration_backfills_the_note_in_the_database_and_recovers_its_file(fact
     assert list_pages(**query, work_item_id="wi_7") == []
     note, = list_pages(**query, work_item_id=work_item_id)
     assert (note.page_id, note.work_item_id, note.work_item_title) == (page_id, work_item_id, "Café")
-    assert note.kind == "note" and note.writer_session_id is None
+    assert note.kind == "user_story" and note.writer_session_id is None
     assert note.body_markdown == "Café\n\nhttps://example.test/path"
     assert _file(home=factory_home, page=note).read_bytes() == note.body_markdown.encode()
     assert Path(note.path).name.startswith("2026-11-15-caf-")
@@ -861,7 +861,7 @@ def test_replaying_an_old_store_on_another_day_reuses_its_published_note_and_fin
     start.after_public_migrations(db_uri=factory_home.db_uri)
     assert factory_home.rows(sql="SELECT kind, page_id, path FROM library_pages ORDER BY kind") == original
     (findings_kind, findings_page_id, findings_path), (note_kind, page_id, relative_path) = original
-    assert (findings_kind, note_kind) == ("findings", "note")
+    assert (findings_kind, note_kind) == ("findings", "user_story")
     (work_item_id,), = factory_home.rows(sql="SELECT id FROM factory_work_items")
     assert work_item_id != previous_item
     restored = work_items.get_work_item(db_uri=factory_home.db_uri, owner_user_id=OWNER, work_item_id=work_item_id)

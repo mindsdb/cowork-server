@@ -45,12 +45,25 @@ FIXTURE = Path(__file__).parent / "fixtures" / f"sub_sessions_both_ways_{BASE_CO
 #: Review ends at its sign-off at the head, where the base went on to Ask for reviews.
 REVIEW_ENDS = ('"agent_step": "ask_for_reviews"', '"agent_step": "sign_off"')
 BASE = Walks.model_validate_json(FIXTURE.read_text(encoding="utf-8").replace(*REVIEW_ENDS))
-BASE_WALKS: dict[str, Walk] = {entry.cell.id: entry for entry in BASE.walks}
+
+
+def _with_the_user_storys_tools(base: Walk) -> Walk:
+    """``base`` with what an agent is offered since a work item's description became its User story: only the
+    coordinator adds text to one, and Build and Review change its State and its checkboxes. test_user_story_both_ways.py
+    measures that change itself."""
+    gained = {"user_story_update"} if base.cell.agent != "start_work" else set()
+    return base.model_copy(update={
+        "tools": sorted({*base.tools} - {"work_item_note_append"} | gained),
+        "calls": base.calls | {"work_item_note_append": "wrong_agent"},
+    })
+
+
+BASE_WALKS: dict[str, Walk] = {entry.cell.id: _with_the_user_storys_tools(entry) for entry in BASE.walks}
 
 State = Literal["starting", "runs", "asks", "ended"]
 STATES: tuple[State, ...] = get_args(State)
 #: The tools an agent of a stage is offered and a sub-session is not.
-STAGE_TOOLS = {"step_done", "work_item_note_append", "linear_issue_update", "repository_add"}
+STAGE_TOOLS = {"step_done", "linear_issue_update", "repository_add"}
 #: What a sub-session's own calls of ``CALLS`` are refused with. Every other call is taken.
 REFUSED = {"estimate_set": "wrong_agent", "work_item_note_append": "wrong_agent", "repository_add": "not_your_work_item",
            "linear_issue_update": "not_allowed"}
@@ -152,9 +165,12 @@ async def test_what_a_sub_session_is_refused_its_parent_may_still_do(desk, cell:
     base = BASE_WALKS[cell.id]
     draft_pr = {tool for tool in base.tools if tool == "pr_create_draft"}
     estimate = {tool for tool in base.tools if tool == "estimate_set"}
-    assert set(base.tools) - set(await offered(desk=desk, token=agent.token)) >= STAGE_TOOLS | draft_pr | estimate
+    story = {tool for tool in base.tools if tool == "user_story_update"}
+    assert set(base.tools) - set(await offered(desk=desk, token=agent.token)) >= STAGE_TOOLS | draft_pr | estimate | story
     answers = {tool: await call(desk=desk, token=agent.token, item=item, tool=tool) for tool in CALLS}
     assert {tool: answer for tool, answer in answers.items() if answer != "ok"} == REFUSED
     assert await library_call(desk.hooks, agent.token, "step_done", agent_step="sign_off", summary="Done") == "wrong_agent"
+    refused = await library_call(desk.hooks, agent.token, "user_story_update", state="Done")
+    assert refused.startswith("wrong_agent: ")
     # The same calls from the agent it was started from answer as they did before sub-sessions.
     assert {tool: await call(desk=desk, token=item.agent.token, item=item, tool=tool) for tool in CALLS} == base.calls

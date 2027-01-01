@@ -299,7 +299,8 @@ def _pages(*, session: Session, owner: str, audience: Audience | None, q: str) -
     ).select_from(page.outerjoin(FactoryWorkItemRow.__table__, _item_link(
         author=page.c.owner_user_id, project=page.c.project_id, item_id=page.c.work_item_id,
     ))).where(
-        readable(audience=audience, reader=owner, author=page.c.owner_user_id, project_id=page.c.project_id), listed(), page.c.kind.not_in(("note", "resume")),
+        readable(audience=audience, reader=owner, author=page.c.owner_user_id, project_id=page.c.project_id),
+        listed(), page.c.kind.not_in(("user_story", "resume")),
         page_text_matches(session=session, q=q),
     ).order_by(page.c.kind == IMAGE_KIND, page.c.updated_at.desc(), page.c.page_id).limit(_GROUP_LIMIT)
     rows = session.execute(query).mappings().all()

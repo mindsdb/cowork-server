@@ -73,10 +73,15 @@ class ReachesPeopleAnswer(_Body):
 
 class LinearTicketAnswer(ReachesPeopleAnswer):
     """The go on a Linear ticket's card: the whole text the person read, with their edits. The limits are on
-    ``linear_contracts.LinearDraft``, so a text past them gets its own refusal (``linear_writes.answer_linear``)."""
+    ``linear_contracts.LinearDraft``, so a text past them gets its own refusal (``linear_writes.answer_linear``).
+
+    ``story_version`` is the version of the User story that the card showed (``LinearTicketCard.story_version``). An
+    answer that names another one, or none, is refused with ``linear_changed``, since the person's text may be an
+    edit of a text the User story no longer holds."""
 
     title: str
     description: str
+    story_version: int | None = None
 
 
 class PlanAnswer(_Body):

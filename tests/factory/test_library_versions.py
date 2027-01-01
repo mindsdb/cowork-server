@@ -1079,5 +1079,5 @@ def test_a_save_to_a_work_items_note_page_writes_it(
     saved = _save(library_api=library_api, page_id=item.notes_page_id, base_version=1, body=body)
     assert saved.json() == {"page_id": item.notes_page_id, "version": 2, "concurrent_with": None}
     detail = library_api.get(f"{PAGES}/{item.notes_page_id}").json()
-    assert (detail["kind"], detail["body_markdown"], detail["work_item_id"]) == ("note", body, item.id)
+    assert (detail["kind"], detail["body_markdown"], detail["work_item_id"]) == ("user_story", body, item.id)
     assert path.read_bytes() == body.encode()

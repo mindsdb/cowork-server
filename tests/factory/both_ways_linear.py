@@ -172,6 +172,8 @@ async def scenario(*, case, caller, project, monkeypatch):
         body = {"decision": decision}
         if (getattr(row, "linear_write", None) or {}).get("kind") == "ticket" and decision == "allow_once":
             body.update(title="Edited retry ticket", description=CREATE["description"])
+            if "story_version" in row.linear_write:
+                body["story_version"] = row.linear_write["story_version"]
         return get_ask_broker(db_uri=scope.db_uri).answer(ask_id=row.ask_id, body=body, owner_for_mcp=lambda: scope.user_id)
 
     if case in FREE and case != "read_after_deny":

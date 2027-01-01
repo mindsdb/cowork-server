@@ -517,7 +517,7 @@ def test_a_project_image_is_stored_under_images_by_a_uuid4_hex_and_answers_its_n
     assert STORED_NAME.fullmatch(name)
     assert uuid.UUID(hex=name.removesuffix(".png")).version == 4
     image = _project_images(factory_home=factory_home, project_id=project) / name
-    # The link is the one a work item's note page, at ``note/<day>-<slug>-<page id>.md``, gives the image.
+    # The link is the one a work item's User story, at ``note/<day>-<slug>-<page id>.md``, gives the image.
     assert stored == {
         "path": f"images/{name}", "link": f"../images/{name}", "size": len(PNG), "media_type": "image/png",
         "absolute_path": str(image),

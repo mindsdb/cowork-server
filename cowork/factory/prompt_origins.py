@@ -16,6 +16,7 @@ from sqlmodel import Session, col, select
 
 from cowork.api.v1.permissions import WindowProof, require
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.factory.coordinator_notes import holds_coordinator_notes
 from cowork.factory.events import PromptSpan, TurnStarted, TurnStartedData
 from cowork.factory.input_contracts import EngineSubmission, TerminalPosition, TerminalSubmission, WindowSpan
 from cowork.factory.models import AskRow, FactoryClaudeHookState, FactoryEventRow, FactoryPromptSubmission, FactoryHostedTab
@@ -103,14 +104,17 @@ def opens_with_start_line(*, db: Session, session_id: str, prompt: str | None) -
 
 def start_line_spans(*, db: Session, session_id: str, prompt: str) -> list[PromptSpan]:
     """Where a start line's text came from. The sidecar's own words take the line's first line, and the person's
-    note follows on a line of its own (``handoffs._proposal``), so the rest is typed. A line the person edited on
-    the card is their words throughout, and its first line still shows as the start. A sub-session's first message
-    has its own parts (``sub_sessions.first_prompt_spans``)."""
+    note follows on a line of its own (``handoffs._proposal``), so the rest is typed. The coordinator's notes in
+    Plan's first line are an agent's words, so a line that holds them has none of the person's. A line the person
+    edited on the card is their words throughout, and its first line still shows as the start. A sub-session's
+    first message has its own parts (``sub_sessions.first_prompt_spans``)."""
     from cowork.factory.sub_sessions import first_prompt_spans, sub_session_start_of
 
     if (start := sub_session_start_of(session=db, session_id=session_id)) is not None:
         return first_prompt_spans(prompt=prompt, start=start)
     head, _, note = prompt.partition("\n")
+    if holds_coordinator_notes(note):
+        return [PromptSpan(start=0, end=len(prompt), origin="start_line")]
     spans = [PromptSpan(start=0, end=len(head), origin="start_line")]
     if note.strip():
         spans.append(PromptSpan(start=len(head) + 1, end=len(prompt), origin="typed"))

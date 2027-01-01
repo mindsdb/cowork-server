@@ -57,7 +57,7 @@ from cowork.factory.ask_records import (
 from cowork.factory.change_decisions import current_work_items, undo_available
 from cowork.factory.contract import FIRST_AGENTS, AnswerHistoryWithdrawal
 from cowork.factory.coordinator_lifecycle import reviewing_replacement
-from cowork.factory.coordinator_suggestions import window_suggestions
+from cowork.factory.coordinator_suggestions import coordinator_notes, window_suggestions
 from cowork.factory.deleted_projects import StoredProjects, stored_projects
 from cowork.factory.dialect import json_type_of
 from cowork.factory.launch_frame import launch_part_labels
@@ -92,6 +92,7 @@ from cowork.factory.session_rows import (
 from cowork.factory.session_state import SessionProjection, SessionRow
 from cowork.factory.sign_off_line import lines_on_their_way
 from cowork.factory.suggested_picks import read_anton_on_mindshub
+from cowork.factory.user_story import signed_story_versions
 from cowork.factory.work_item_contracts import CLOSED_WORK_ITEM_STATES, PR_FIX, CloseHandoff, FlowAgent, WorkItem, WorkKind
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction, read_listed_work_items
 from cowork.factory.worktrees import AgentFolders
@@ -790,8 +791,10 @@ def _work_items(
         only=only,
     )
     suggestions = window_suggestions(session=session, owner=owner_user_id, items=items)
+    notes = coordinator_notes(session=session, work_item_ids=[item.id for item in items])
     starts = starts_on_their_way(session=session, owner_user_id=owner_user_id)
     under_way = handoffs_under_way(session=session, owner_user_id=owner_user_id, starts=starts)
+    signed_stories = signed_story_versions(session=session, work_item_ids=[item.id for item in items])
     result = []
     for item in items:
         stage = read_stage_sign_off(session=session, item=item)
@@ -800,6 +803,7 @@ def _work_items(
         result.append(SnapshotWorkItem(
             **item.model_dump(exclude={"repositories"}), repositories=item.repositories,
             changed_seq=changed.get(item.id, 0), suggestion=suggestions.get(item.id),
+            coordinator_notes=notes.get(item.id),
             # Only an item in progress at Plan waits for its ticket, so no other item's Project is read.
             takes_linear_ticket=(item.state == "in_progress" and item.flow_step == "start_work"
                                  and takes_linear_ticket(session=session, item=item)),
@@ -808,6 +812,7 @@ def _work_items(
                 session_id=stage.subject, ask_id=denied.ask_id, opened_seq=denied.opened_seq,
             ) if denied is not None and stage is not None else None,
             done_stage_session=done_stage_session(session=session, item=item, stage=stage),
+            signed_story_version=signed_stories.get(item.id),
         ))
     return result
 

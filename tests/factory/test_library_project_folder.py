@@ -157,9 +157,10 @@ def test_a_page_of_every_kind_lands_in_the_projects_own_folder_and_the_store_get
 
     for kind, page_id in pages.items():
         path = _row(db_uri=factory_home.db_uri, page_id=page_id).path
-        assert path.startswith(f"{kind}/") and created_page_id(path=path) == page_id
+        folder = "note" if kind == "user_story" else kind
+        assert path.startswith(f"{folder}/") and created_page_id(path=path) == page_id
         assert (own_folder.folder / path).read_bytes() == f"# {kind}\n".encode()
-    assert sorted(child.name for child in own_folder.folder.iterdir()) == sorted(PAGE_KINDS)
+    assert sorted(child.name for child in own_folder.folder.iterdir()) == sorted({*PAGE_KINDS, "note"} - {"user_story"})
     assert not (factory_home.home / "library").exists()
     assert factory_home.rows(sql="SELECT COUNT(*) FROM library_pages WHERE pending_version IS NOT NULL") == [(0,)]
 
@@ -459,7 +460,7 @@ def earlier_pages(factory_home, factory_work_item_project, monkeypatch) -> dict[
     project_id = factory_work_item_project
     finding = _store_page(db_uri=db_uri, project_id=project_id, kind="findings", body=b"finding v1")
     _save(db_uri=db_uri, page_id=finding, body=b"finding v2")
-    _store_page(db_uri=db_uri, project_id=project_id, kind="note", body=b"the description")
+    _store_page(db_uri=db_uri, project_id=project_id, kind="user_story", body=b"the description")
     trashed = _store_page(db_uri=db_uri, project_id=project_id, kind="source", body=b"a source")
     library.trash_page(db_uri=db_uri, owner_user_id=OWNER, page_id=trashed)
     plan = _store_page(db_uri=db_uri, project_id=project_id, kind="plan", body=b"plan v1")
@@ -868,6 +869,8 @@ HEX = "0123456789abcdef" * 2
 @pytest.mark.parametrize("path", [
     "findings/2026-12-04-login-flake.md",
     f"reports/2026-12-04-login-flake-pg_{HEX}.md",
+    # The kind's folder is note, so no path starts with its own name.
+    f"user_story/2026-12-04-login-flake-pg_{HEX}.md",
     f"Findings/2026-12-04-login-flake-pg_{HEX}.md",
     f"findings/2026-12-04-Login-flake-pg_{HEX}.md",
     f"findings/sub/2026-12-04-login-pg_{HEX}.md",

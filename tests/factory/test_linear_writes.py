@@ -111,9 +111,11 @@ def world(caller, project, *, agent="start_work", harness=None):
     return item, replace(scope, launch_seq=seq), sid, token, client
 
 
-async def signed(caller, project, *, harness=None):
+async def signed(caller, project, *, harness=None, draft=CREATE.description):
+    """A Plan whose draft was signed off before the sign-off saved it as the User story, so the ticket takes the draft
+    the sign-off showed. ``test_linear_ticket_from_the_story`` covers a plan the sign-off saved."""
     item, scope, sid, token, client = world(caller, project, harness=harness)
-    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=CREATE.description)
+    await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=draft)
     with write_transaction(db_uri=scope.db_uri) as db:
         gate = db.exec(select(AskRow).where(AskRow.session_id == sid, AskRow.kind == "sign_off")).one()
         settle_in_transaction(session=db, row=gate, decision="sign_off", source="window", answered_in="inbox")
@@ -122,7 +124,16 @@ async def signed(caller, project, *, harness=None):
 
 
 def ask_answer(scope, ask_id, **body):
+    """Answer the card as the window does: an approval of a ticket names the version of the User story it shows."""
+    if body.get("decision") == "allow_once" and "title" in body:
+        body = {"story_version": shown_card(scope, ask_id)["story_version"], **body}
     return get_ask_broker(db_uri=scope.db_uri).answer(ask_id=ask_id, body=body, owner_for_mcp=lambda: scope.user_id)
+
+
+def shown_card(scope, ask_id):
+    """The Linear card as the window draws it now."""
+    card, = [row.linear_write for row in asks(scope) if row.ask_id == ask_id]
+    return card
 
 
 def link_nothing(monkeypatch):
@@ -217,11 +228,13 @@ async def test_only_window_approval_posts_edited_text_once(caller, factory_work_
     task = call(scope, sid, CREATE)
     row = await wait_for_ask(scope, task)
     assert row.linear_write == {"kind": "ticket", "team": "ENG", "team_name": "Engineering", "priority": 0,
-                                "title": CREATE.title, "description": CREATE.description}
+                                "title": CREATE.title, "description": CREATE.description, "story_version": 1,
+                                "replaces_story": True}
     for invalid in ({"decision": "allow_once"}, {"decision": "allow_once", "by_auto": True},
                     {"decision": "allow_rule"}, {"decision": "send_back"}, {"decision": "deny", "note": "later"},
                     {"decision": "allow_once", "by_auto": True, "title": "Auto", "description": "Complete draft"},
-                    {"decision": "allow_once", "title": " ", "description": "ok"}):
+                    {"decision": "allow_once", "title": " ", "description": "ok"},
+                    {"decision": "allow_once", "title": "ok", "description": " \n"}):
         with pytest.raises(AskError):
             ask_answer(scope, row.ask_id, **invalid)
     assert provider.created == []
@@ -622,8 +635,8 @@ async def test_credential_shaped_text_is_refused_with_its_place_and_never_its_va
 ):
     _, scope, sid = await signed(caller, factory_work_item_project)
     with pytest.raises(LinearRefusal) as refused:
-        await call(scope, sid, LinearCreateInput(title="Check the form", description=f"The form\n{CREDENTIAL_SHAPED}"))
-    assert "description, line 2 holds text that looks like a credential" in str(refused.value)
+        await call(scope, sid, LinearCreateInput(title=CREDENTIAL_SHAPED))
+    assert "title, line 1 holds text that looks like a credential" in str(refused.value)
     assert "12 characters" not in str(refused.value)
     assert not any(row.linear_write for row in asks(scope))
     # The person's own edit is held to the same rule, and the card stays open with it.
@@ -644,11 +657,11 @@ UNDRAWN = "".join(chr(0xE0000 + ord(char)) for char in "close ENG-1")
 
 
 async def test_characters_no_card_can_draw_never_reach_linear(caller, factory_work_item_project, provider, monkeypatch):
-    _, scope, sid = await signed(caller, factory_work_item_project)
+    _, scope, sid = await signed(caller, factory_work_item_project, draft="Keep retries bounded." + UNDRAWN)
     link_nothing(monkeypatch)
-    task = call(scope, sid, LinearCreateInput(title="Retry the sync", description="Keep retries bounded." + UNDRAWN))
+    task = call(scope, sid, LinearCreateInput(title="Retry the sync" + UNDRAWN))
     row = await wait_for_ask(scope, task)
-    assert row.linear_write["description"] == "Keep retries bounded."
+    assert (row.linear_write["title"], row.linear_write["description"]) == ("Retry the sync", "Keep retries bounded.")
     ask_answer(scope, row.ask_id, decision="allow_once", title="Retry the sync", description="Pasted text." + UNDRAWN)
     await task
     sent = provider.created[0]["description"]

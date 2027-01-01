@@ -859,6 +859,8 @@ class FactoryCoordinatorSuggestionRow(FactoryModel, table=True):
     repositories: list[str] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
     #: What the pick came from (``RepositoriesFrom``); None with no pick.
     repositories_from: str | None = None
+    #: What the coordinator noted for the work item's Plan, in Markdown; None for no notes.
+    notes: str | None = None
     #: The coordinator session that stored it.
     session_id: str
     stored_at: datetime = Field(sa_type=UTCDateTime)
@@ -1724,13 +1726,15 @@ class PageBlobRow(FactoryModel, table=True):
 
 
 class FactoryFindingsHandoff(FactoryModel, table=True):
-    """An accepted plan or hand-off already written to a findings document."""
+    """An accepted plan or hand-off already written to a findings document, or, on a work item's User story, that the
+    work item's pages have their present form (``library.USER_STORY_CONVERTED``)."""
 
     __tablename__ = "factory_findings_handoffs"
 
     page_id: str = Field(foreign_key="library_pages.page_id", ondelete="CASCADE", primary_key=True)
     handoff_id: str = Field(primary_key=True)
-    #: For a signed plan, the version holding the exact block the sidecar inserted.
+    #: The version of the page whose Signed plan section holds a signed plan's quote exactly as a sign-off wrote it.
+    #: Only a sign-off of an earlier build set it.
     signed_plan_version: int | None = None
 
 
@@ -1755,15 +1759,26 @@ class PageVersionRow(FactoryModel, table=True):
     #: id the window gave a save from its editor or a restore, so the same
     #: save or restore sent again answers with this version
     #: (``save_page_version``, ``restore_page_version``); the Start's request
-    #: id for a description its Start box edited, or that the person started
+    #: id for a User story its Start box edited, or that the person started
     #: from as the box showed it; and a new id for a resume confirm's edit of
     #: a resume card, or for its confirm over the card as the window showed
     #: it (``_save_as_user`` and ``confirm_shown_text_in_transaction`` in
-    #: ``cowork/factory/library.py``). None for every version Cowork or an
-    #: outside writer wrote on its own, an Inbox answer included, so a version
+    #: ``cowork/factory/library.py``). On a work item's User story it is also
+    #: the id of the ask whose answer saved the text: the Plan sign-off of the
+    #: plan the version holds (``save_signed_user_story``, or
+    #: ``cowork.factory.user_story_conversion`` for a plan an earlier build
+    #: signed), which finds the signed version
+    #: (``cowork.factory.user_story``), or the Linear ticket's card whose
+    #: description the person edited. None for every version Cowork
+    #: or an outside writer wrote on its own, an Inbox answer included, so a version
     #: with one holds the person's own word on its text
     #: (``outside_edit_in_own_folder``).
     save_id: str | None = None
+    #: How many lines of a User story's State section are the agent's own in this version, counted from the section's
+    #: first line of text (``cowork.factory.user_story_text.state_lines``). Set only on a version in which an agent
+    #: wrote State: an update of State, and a signed plan, whose whole State it counts. The lines below them, and each
+    #: line a version without it adds, are the user's (``cowork.factory.user_story.agent_state_version``).
+    agent_state_lines: int | None = None
 
 
 #: The FTS5 table that holds the words of each page ``LibraryPageTextRow``

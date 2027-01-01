@@ -103,7 +103,8 @@ async def test_codex_start_work_calls_cowork_tools_and_edits_nothing(
             before_click = len(requests)
             assert (await _answer(client, draft, "sign_off")).status_code == 200
             successor = _only_card(factory_home)
-            assert (successor.proposal.flow_agent, successor.summary) == ("answer", draft.summary)
+            assert (successor.proposal.flow_agent, successor.summary) == (
+                "answer", "The signed plan is version 2 of the User story.")
             assert len(requests) == before_click
 
     reports = factory_home.rows(

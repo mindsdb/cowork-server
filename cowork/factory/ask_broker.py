@@ -36,7 +36,9 @@ from cowork.factory.events import (
     AskSentData, AskWithdrawn, AskWithdrawnData,
     END_AGENT_REASON, ENGINE_INTERRUPTION_REASONS, USER_END_REASONS, EventSource, FactoryEvent, HarnessPick,
 )
-from cowork.factory.models import AskRow, EngineAdapterCursor, FactoryEventRow, FactoryHostedTab, FactorySessionRow
+from cowork.factory.models import (
+    AskRow, EngineAdapterCursor, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow,
+)
 from cowork.factory.notifier import notifier_for
 from cowork.factory.session_launches import session_boundary
 from cowork.factory.session_state import INACTIVE_SESSION_STATES, WAITING_ASK_KINDS, SessionProjection
@@ -1233,23 +1235,23 @@ class AskBroker:
         return _Reservation(ask_from_row(row=row), hold=hold, body=validated.body, auto_log_page_id=auto_log_page_id)
 
     def _keep_page_file(self, *, ask_id: str) -> None:
-        """Keep an edit someone made in a page question's file as its own version, in its own write, before the
-        answer's write reads the page. That version's read may close the ask, and the close then stays even
-        though the answer is refused."""
+        """Keep an edit someone made in the file of the page an open ask reads, in its own write, before the answer's
+        write reads the page: a page question's page, or the User story a Linear ticket's card shows. The version may
+        close the question, or change the card, and that stays even though the answer is refused."""
         with read_transaction(db_uri=self.db_uri) as session:
             row = session.get(AskRow, ask_id)
-            page_id = row.page_id if row is not None and _from_page(row=row) and row.state == "open" else None
+            page_id = None
+            if row is not None and row.state == "open":
+                if _from_page(row=row):
+                    page_id = row.page_id
+                elif row.linear_write is not None and row.linear_write["kind"] == "ticket":
+                    item = session.get(FactoryWorkItemRow, row.work_item_id)
+                    page_id = item.notes_page_id if item is not None else None
         if page_id is None:
             return
-        from cowork.factory.library import PageLocationError, check_page_file
+        from cowork.factory.library import keep_file_edit_before_answer
 
-        try:
-            check_page_file(db_uri=self.db_uri, page_id=page_id)
-        except (OSError, PageLocationError):
-            # The answer's own check refuses a file it can't read or place, with its reason.
-            logger.warning("Could not check a page question's file before its answer", extra={
-                "event": "operation_failed", "operation": "check_page_file",
-            })
+        keep_file_edit_before_answer(db_uri=self.db_uri, page_id=page_id)
 
     def answer(self, *, ask_id: str, body: object, owner_for_mcp: Callable[[], str] | None = None) -> Ask:
         with writer_lock(db_uri=self.db_uri):

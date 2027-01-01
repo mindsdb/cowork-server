@@ -8,8 +8,8 @@ each with its reason, and no cell may newly refuse a work item that holds a kind
 Every other cell, every flow of a work item with a kind from its Start among them, behaves as at the base.
 
 Start work's draft instructions are read in the head's words (``with_head_draft_line``). The base's line
-told Start work to save its findings and its draft before the sign-off. The head's says that Cowork adds the draft to the
-work item's description when the person signs off. The fixture keeps the base's text, and a cell whose start line
+told Start work to save its findings and its draft before the sign-off. The head's says that Cowork saves the draft as the
+work item's User story when the person signs off. The fixture keeps the base's text, and a cell whose start line
 differs in any other word still counts as changed.
 
 To capture the base again, export 73dd01a8174d with `git archive`, copy both_ways_kind_gates.py into its
@@ -74,9 +74,9 @@ def _base_draft_sentence(*, skill: str) -> str:
 
 
 def _head_draft_sentence(*, skill: str) -> str:
-    """How the head's start line tells it, now that the person's Sign off adds the draft to the description."""
+    """How the head's start line tells it, now that the person's Sign off saves the draft as the User story."""
     return (' Open the draft\'s sign-off with step_done(agent_step="sign_off", summary=<draft>)'
-            f"{skill}. Omit next and end your turn. Cowork adds the draft to the work item's description and opens the "
+            f"{skill}. Omit next and end your turn. Cowork saves the draft as the work item's User story and opens the "
             "next prompt when the person signs off.")
 
 

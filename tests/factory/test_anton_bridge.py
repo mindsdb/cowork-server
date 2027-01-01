@@ -246,7 +246,7 @@ def test_every_tool_the_prompt_line_names_exists(store, factory_work_item_projec
 def _pages(store) -> list[tuple]:
     """Each analysis page and its head, including the shared work-item findings."""
     with read_transaction(db_uri=store.db_uri) as db:
-        rows = db.exec(select(LibraryPageRow).where(LibraryPageRow.kind != "note")
+        rows = db.exec(select(LibraryPageRow).where(LibraryPageRow.kind != "user_story")
                        .order_by(col(LibraryPageRow.created_at))).all()
         return [
             (row.page_id, row.owner_user_id, row.project_id, row.work_item_id, row.writer_session_id, row.head_version)

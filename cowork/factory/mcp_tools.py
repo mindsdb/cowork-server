@@ -14,6 +14,7 @@ from itertools import accumulate, islice
 from typing import Annotated, Any, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from sqlmodel import Session
 
 from cowork.capability_tokens import CapabilityRecord, SessionScope
 from cowork.coding.integrations import DeveloperIntegrationService
@@ -29,7 +30,7 @@ from cowork.factory.contract import (
     START_DRAFT_MAX_CHARS, WORK_ITEM_CHANGES_PER_CARD, ModelId,
 )
 from cowork.factory.coordinator_suggestions import (
-    WorkItemSuggestRefused, read_kind_rows, read_suggestion, store_suggestion,
+    WorkItemSuggestRefused, read_coordinator_words, read_kind_rows, store_suggestion,
 )
 from cowork.factory.draft_prs import (
     DRAFT_PR_AGENTS, DRAFT_PR_TITLE_MAX_CHARS, DRAFT_PR_TOOL, PUSH_ALLOWANCE_SECONDS, DraftPrInput, DraftPrRefusal,
@@ -39,19 +40,23 @@ from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.event_stream import append_event
 from cowork.factory.events import FlowAgent, SecurityDenied, SecurityDeniedData, SessionLaunchingData
 from cowork.factory.handoffs import (
-    HandoffError, StepDoneInput, approved_start_draft, flow_agents, linear_ticket_pending, read_gate_decisions,
-    read_sent_back_draft, read_signed_draft, step_done,
+    HandoffError, StepDoneInput, _first_redacted_line, approved_start_draft, current_flow_session, flow_agents,
+    linear_ticket_pending, read_gate_decisions, read_own_request, read_sent_back_draft, read_signed_draft,
+    signed_draft_in_transaction, step_done,
 )
 from cowork.factory.library import (
     LibraryError,
-    append_to_work_item_note,
+    _outside_edit_in_own_folder_in_transaction,
+    change_user_story,
     get_agent_page,
     get_page,
     get_page_version,
     get_project_page,
+    is_current_coordinator,
     library_roots,
     linked_image_files,
     outside_edit_in_own_folder,
+    page_version_markdown_in_transaction,
     publish_pending_page,
     write_page,
     write_resume_card,
@@ -82,6 +87,7 @@ from cowork.factory.mail import (
 from cowork.factory.memory_instructions import MEMORY_PROPOSAL_INSTRUCTION
 from cowork.factory.memory_reads import REPOSITORY_READ_BYTES, REPOSITORY_READ_LINES, MemoryReadInput, read_memory
 from cowork.factory.model_menu import model_menu
+from cowork.factory.models import LibraryPageRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.repository_asks import FOLDER_ALLOWANCE_SECONDS, RepositoryAddRefusal, repository_add_calls
 from cowork.factory.rule_proposals import RuleProposalInput, RuleRefusal, propose
@@ -109,9 +115,14 @@ from cowork.factory.tray import (
     send_key,
 )
 from cowork.factory.tray_message import tray_text
+from cowork.factory.user_story import StoryUpdate, agent_state_version
+from cowork.factory.user_story_text import (
+    AcceptanceCheck, StoryUpdateRefused, state_lines, with_added_text, with_update,
+)
 from cowork.factory.work_item_contracts import (
-    ORIGIN_URL_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS, TODO_TEXT_MAX_CHARS, Depth, RepositoriesFrom,
-    RepositoriesOutcome, STAGE_AGENTS, SourceLink, TodoTitle, WorkItem, WorkItemState, WorkItemSummary, WorkKind, short_work_item_id,
+    CLOSED_WORK_ITEM_STATES, ORIGIN_URL_MAX_CHARS, STAGE_AGENTS, SUGGESTION_NOTES_MAX_CHARS, SUGGESTION_REASON_MAX_CHARS,
+    TODO_TEXT_MAX_CHARS, Depth, RepositoriesFrom, RepositoriesOutcome, SourceLink, TodoTitle, WorkItem, WorkItemState,
+    WorkItemSummary, WorkKind, short_work_item_id,
 )
 from cowork.factory.work_item_repositories import (
     WorkItemProjectNotFound,
@@ -128,6 +139,17 @@ from cowork.services.project_repositories import ProjectRepositoryService
 from cowork.services.projects import display_label
 
 
+def _credential_refusal(*, field: str, text: str) -> str | None:
+    """Why ``text`` can't be saved while a line of it reads as a credential, as a Plan's draft can't be, or None. It
+    names the line and never the value."""
+    hidden = _first_redacted_line(draft=text)
+    if hidden is None:
+        return None
+    number, name = hidden
+    after = f" after `{name}`" if name else ""
+    return f"{field}, line {number}: credential-shaped text{after}. Rephrase that line so no value follows a name"
+
+
 class ToolInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -136,11 +158,12 @@ class SessionGetInput(ToolInput):
     name: str | None = Field(default=None, min_length=1, description="An open agent's name in this project.")
 
 
-#: The longest cursor ``work_item_get`` takes: the note's version and a
+#: The longest cursor ``work_item_get`` takes: the User story's version and a
 #: position in the text it sends in parts, each in base 36, and a check of the
 #: drafts the read sends, parted by underscores. Five base-36 digits count to
-#: 60,466,175, far past any version a note reaches and past any position, since
-#: a note holds at most 2 MiB and each draft 65,536 characters.
+#: 60,466,175, far past any version a page reaches and past any position, since
+#: each text is a version of a page, at most 2 MiB, or a draft of 65,536
+#: characters.
 WORK_ITEM_GET_CURSOR_MAX_CHARS = 16
 _BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 _WORK_ITEM_GET_CURSOR = re.compile(r"(0|[1-9a-z][0-9a-z]{0,4})_(0|[1-9a-z][0-9a-z]{0,4})_([0-9a-f]{4})")
@@ -158,7 +181,7 @@ class WorkItemGetInput(ToolInput):
     )
     cursor: str | None = Field(
         default=None, min_length=1, max_length=WORK_ITEM_GET_CURSOR_MAX_CHARS,
-        description="The next cursor of the previous answer, to read the rest of the description and its drafts.",
+        description="The next cursor of the previous answer, to read the rest of the User story and its drafts.",
     )
 
 
@@ -243,11 +266,11 @@ class LibraryText(ToolResult):
 
 
 class WorkItemNote(LibraryText):
-    """A work item's description, as ``work_item_get`` answers it under ``note``."""
+    """A work item's User story, as ``work_item_get`` answers it under ``user_story``."""
 
     version: int
     markdown: str
-    #: The absolute path of each pasted image the description links that the project's Library folder holds
+    #: The absolute path of each pasted image the User story links that the project's Library folder holds
     #: (``library.linked_image_files``), which the agent opens with its own file tools. Left out when there are none.
     images: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
 
@@ -333,8 +356,8 @@ class WorkItemNoteAppendInput(ToolInput):
     # The page bound counts UTF-8 bytes, and each character takes at least one, so text of more characters than the
     # bound can never fit. The model refuses it before the append takes the write lock.
     markdown: str = Field(min_length=1, max_length=LIBRARY_MAX_BODY_BYTES, description=(
-        "The Markdown to add after the description's text. Cowork adds no heading and no name, so write any heading"
-        " you want it to carry. The description with your text holds up to 2 MiB of UTF-8."
+        "The Markdown to add to the User story. Cowork adds no heading and no name, so write any heading the user"
+        " wants it to carry. The User story with your text holds up to 2 MiB of UTF-8."
     ))
 
     @field_validator("markdown")
@@ -342,12 +365,59 @@ class WorkItemNoteAppendInput(ToolInput):
     def _readable_markdown(cls, value: str) -> str:
         if not value.strip() or "\x00" in value:
             raise ValueError("The Markdown is blank or holds a NUL character")
+        if (refused := _credential_refusal(field="The Markdown", text=tray_text(text=value))) is not None:
+            raise ValueError(refused)
         return value
 
 
 class WorkItemNoteAppendResult(ToolResult):
-    #: The note's version this append made.
+    #: The User story's version this append made.
     version: int
+
+
+#: State says in a few lines where the work stands. Its details belong in the Findings.
+STATE_MAX_CHARS = 2_000
+
+
+class UserStoryUpdateInput(ToolInput):
+    state: str | None = Field(default=None, description=(
+        "Your whole text of the State section, in Markdown without its heading or a level 1 or 2 heading: in a few"
+        f" lines, where the work stands, its PRs and what is still open. At most {STATE_MAX_CHARS:,} characters. Leave"
+        " it out to keep the section as it is."
+    ))
+    checks: list[AcceptanceCheck] = Field(default=[], max_length=200, description=(
+        "The acceptance criteria whose checkboxes you tick or clear."
+    ))
+
+    @field_validator("state")
+    @classmethod
+    def _short_and_showable(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value) > STATE_MAX_CHARS:
+            raise ValueError(f"State holds {len(value):,} characters. Keep it within {STATE_MAX_CHARS:,}, and put the"
+                             " details in your section of the Findings")
+        if (refused := _credential_refusal(field="State", text=tray_text(text=value))) is not None:
+            raise ValueError(refused)
+        return value
+
+    @model_validator(mode="after")
+    def _changes_something(self) -> "UserStoryUpdateInput":
+        if self.state is None and not self.checks:
+            raise ValueError("Send state, checks or both")
+        return self
+
+
+class UserStoryUpdateResult(ToolResult):
+    #: The marker of page text here that someone other than the user may have written (``_reads_as_reference_data``).
+    trust: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    instruction: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    #: The User story's version that holds the update: a new one, or its newest when the update changed nothing.
+    version: int
+    #: The user's own text under State, which the update kept below the agents'. None when they typed none there.
+    kept_user_text: str | None
+    #: The whole text of each criterion the update ticked by a beginning alone, left out when there is none.
+    ticked_in_full: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WorkItemSuggestInput(ToolInput):
@@ -381,6 +451,23 @@ class WorkItemSuggestInput(ToolInput):
         "With repositories: what you picked them from, ticket for the linked ticket, start_text for the user's"
         " Start text, context for the project's Context."
     ))
+    notes: str | None = Field(default=None, max_length=SUGGESTION_NOTES_MAX_CHARS, description=(
+        "What you know about the work that its User story doesn't say, for the Plan agent, in Markdown. Put text you"
+        " copied from a page, an issue, a comment or a file in a block quote and name its source. Plan's start line"
+        " quotes the notes as your reading, and its card shows them folded under the reason."
+    ))
+
+    @field_validator("notes")
+    @classmethod
+    def _readable_notes(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        notes = tray_text(text=value).strip()
+        if not notes:
+            raise ValueError("The notes hold no text. Leave them out when you have none")
+        if (refused := _credential_refusal(field="The notes", text=notes)) is not None:
+            raise ValueError(refused)
+        return notes
 
     @field_validator("reason")
     @classmethod
@@ -436,10 +523,11 @@ class RepositoryAddResult(ToolResult):
 
 
 class WorkItemCreateInput(ToolInput):
-    # A work item's title also names its note page, so it takes a to-do's title rules.
+    # A work item's title also names its User story, so it takes a to-do's title rules.
     title: TodoTitle = Field(description="The work item's title: one line, as the user would write it.")
     description: str = Field(min_length=1, max_length=TODO_TEXT_MAX_CHARS, description=(
-        "The work item's description in Markdown: what the user asked for, in their words, and what you know about it."
+        "The work item's User story in Markdown: what the user asked for, in their words. What you know about it goes in"
+        " the notes of work_item_suggest."
     ))
     source_url: str | None = Field(default=None, min_length=1, max_length=ORIGIN_URL_MAX_CHARS, description=(
         "Optional: an https link to the Linear issue, or the GitHub issue or pull request, the work item is about."
@@ -699,8 +787,8 @@ def _work_item_propose(caller: Caller, args: ChangeProposalInput) -> WorkItemPro
 
 
 class _GetCursor(NamedTuple):
-    """Where a later part of a ``work_item_get`` read starts: the note's version its first part read, or 0 for a work
-    item with no note, the position in the text the read sends in parts, and the check of the drafts it sends
+    """Where a later part of a ``work_item_get`` read starts: the User story's version its first part read, or 0 for a
+    work item with no User story, the position in the text the read sends in parts, and the check of the drafts it sends
     (``_drafts_check``)."""
 
     version: int
@@ -727,17 +815,18 @@ def _get_cursor(*, cursor: str | None) -> _GetCursor | None:
 
 
 def _drafts_check(*, texts: Mapping[str, str]) -> str:
-    """Four hex digits of the drafts one ``work_item_get`` read sends, as it sends them, which its cursor carries. The
-    cursor pins the note by its version, but a draft is read again for each part, so a later part compares this
-    check, and a Send back or a Sign off between two parts refuses the read instead of mixing two drafts in it."""
-    drafts = [texts.get("sent_back_draft"), texts.get("signed_draft")]
+    """Four hex digits of the drafts and the request one ``work_item_get`` read sends, as it sends them, which its
+    cursor carries. The cursor pins the User story by its version, but these are read again for each part, so a later
+    part compares this check, and a Send back, a Sign off or an edit between two parts refuses the read instead of
+    mixing two texts in it."""
+    drafts = [texts.get(field) for field in ("sent_back_draft", "signed_draft", "request")]
     return sha256(json.dumps(drafts).encode()).hexdigest()[:4]
 
 
 def _note_read(*, caller: Caller, item: WorkItem, version: int | None) -> WorkItemNote | None:
-    """The item's note at its head, or at ``version`` for a later part of a read, so every part of one read holds
-    the same version's text even after an append, with the images that version's text links. None for an item with
-    no note."""
+    """The item's User story at its head, or at ``version`` for a later part of a read, so every part of one read
+    holds the same version's text even after a save, with the images that version's text links. None for an item with
+    no User story."""
     scope = caller.scope
     if item.notes_page_id is None:
         if version not in (None, 0):
@@ -837,17 +926,21 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
     # A draft the person sent back, or never answered before its agent ended, is in no page, so the Start work agent
     # that runs after it reads it here.
     sent_back = read_sent_back_draft(db_uri=scope.db_uri, item=item) if scope.flow_agent == "start_work" else None
-    # The person's Sign off is their word on the draft it added, so beside a description that reads as reference
-    # data the agent reads that draft unmarked. The description holds it under no heading, beside the person's
-    # request and agents' notes, so the Plan that creates its ticket reads it here too.
-    signed = (read_signed_draft(db_uri=scope.db_uri, item=item)
-              if (note is not None and note.trust is not None) or _creates_signed_ticket(caller=caller, item=item)
-              else None)
+    # The person's Sign off is their word on the plan it saved, and so is each version they wrote after it, so beside a
+    # User story that reads as reference data the agent reads the newest of them unmarked. The Plan that creates the
+    # ticket reads its signed draft here too.
+    untrusted = note is not None and note.trust is not None
+    signed = (read_signed_draft(db_uri=scope.db_uri, item=item, with_later_edits=untrusted)
+              if untrusted or _creates_signed_ticket(caller=caller, item=item) else None)
+    # Before a plan is signed off, the person's word is their own request, which Plan reads beside such a User story.
+    request = (read_own_request(db_uri=scope.db_uri, item=item)
+               if untrusted and signed is None and scope.flow_agent == "start_work" else None)
     # The text that can pass one answer's budget comes in parts, in the order the agent joins them.
     texts = {field: tray_text(text=text) for field, text in (
-        ("note", None if note is None else note.markdown),
+        ("user_story", None if note is None else note.markdown),
         ("sent_back_draft", None if sent_back is None else sent_back.draft),
         ("signed_draft", None if signed is None else signed.draft),
+        ("request", request),
     ) if text is not None}
     total = sum(len(text) for text in texts.values())
     version = 0 if note is None else note.version
@@ -859,10 +952,10 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         raise ToolRefusal("invalid_argument")
 
     def carried(field: str, share: str) -> dict:
-        if field == "note":
+        if field == "user_story":
             assert note is not None
             return note.model_copy(update={"markdown": share}).answer()
-        return {"draft": share}
+        return {"markdown": share} if field == "request" else {"draft": share}
 
     def following(end: int) -> str | None:
         return f"{_base36(version)}_{_base36(end)}_{drafts}" if end < total else None
@@ -877,7 +970,7 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         return answer(_part_end(texts=texts, start=start, answer=answer))
 
     decisions = read_gate_decisions(db_uri=scope.db_uri, item=item, session_id=caller.session_id)
-    suggestion = read_suggestion(db_uri=scope.db_uri, item=item)
+    suggestion, coordinator_notes = read_coordinator_words(db_uri=scope.db_uri, item=item)
     # The coordinator compares its suggestion with each kind's row and picks its model from the menu, which no other
     # agent needs.
     picks = {}
@@ -901,8 +994,9 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         "prs": [pr.model_dump(include={"repo", "number", "state", "ci", "merge_after"}) for pr in item.prs],
     })
     after = _without_hidden_text({
-        # The coordinator's own suggestion, whatever "Suggest each agent's picks" says.
+        # The coordinator's own suggestion and notes, whatever "Suggest each agent's picks" says.
         "suggestion": suggestion.model_dump(mode="json") if suggestion is not None else None,
+        "coordinator_notes": coordinator_notes,
         **picks,
     })
     sent_with = None if sent_back is None or sent_back.note is None else tray_text(text=sent_back.note)
@@ -912,9 +1006,10 @@ def _work_item_get(caller: Caller, args: WorkItemGetInput) -> dict:
         fields = {field: carried(field, shares.get(field, "")) for field in texts}
         return {
             **before,
-            "note": fields.get("note"),
+            "user_story": fields.get("user_story"),
             **({"sent_back_draft": {**fields["sent_back_draft"], "note": sent_with}} if sent_back is not None else {}),
             **({"signed_draft": fields["signed_draft"]} if signed is not None else {}),
+            **({"request": fields["request"]} if request is not None else {}),
             **after,
             "next": following(end),
         }
@@ -957,17 +1052,34 @@ def _resume_card_write(caller: Caller, args: ResumeCardWriteInput) -> ResumeCard
     return ResumeCardWriteResult(page_id=written.page_id, version=written.version)
 
 
+def _story_refusal(*, session: Session, item: WorkItem, refusal: StoryUpdateRefused) -> ToolRefusal:
+    """What the agent gets for ``refusal`` of a change to ``item``'s User story: with the reference data marker's
+    instruction when it quotes a page that may hold someone else's words. The write itself reads that, since the
+    refusal takes back the outside edit the write just kept."""
+    page = session.get(LibraryPageRow, item.notes_page_id) if refusal.quotes_page else None
+    if page is not None and _outside_edit_in_own_folder_in_transaction(
+        session=session, page=page, version=page.head_version,
+    ):
+        return ToolRefusal(f"{refusal.agent_text()} {UNTRUSTED_REFERENCE['instruction']}")
+    return ToolRefusal(refusal.agent_text())
+
+
 def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> WorkItemNoteAppendResult:
     scope = caller.scope
     try:
         allowed = _agent_work_item(caller=caller, work_item_id=args.work_item_id)
     except ToolRefusal as refusal:
-        # An append to a description that isn't the caller's is refused as library_write's save of a page that isn't
+        # An append to a User story that isn't the caller's is refused as library_write's save of a page that isn't
         # its own is. A to-do's refusal below is no such attempt: the coordinator reaches it by a mistake.
         _record_denial(caller, route="work_item_note_append", reason=str(refusal))
         raise
     # One write holds the read of the head and the save, so two appends at once both land, each as its own version.
     with write_transaction(db_uri=scope.db_uri) as session:
+        if not is_current_coordinator(
+            session=session, owner_user_id=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
+        ):
+            # A coordinator that a replacement took over from keeps running until it ends, and adds nothing.
+            raise ToolRefusal("wrong_agent")
         try:
             item = get_work_item_in_transaction(
                 session=session, owner_user_id=allowed.owner_user_id, work_item_id=allowed.id,
@@ -978,14 +1090,76 @@ def _work_item_note_append(caller: Caller, args: WorkItemNoteAppendInput) -> Wor
             # A to-do runs no agent, and the person alone keeps its note until their Start makes it a work item.
             # The write reads the type, so the note it saves is a work item's at that moment.
             raise ToolRefusal("not_your_work_item")
-        appended = append_to_work_item_note(
-            session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
-            page_id=item.notes_page_id, markdown=args.markdown, session_id=caller.session_id, harness=scope.harness,
-            source="mcp",
-        )
+        try:
+            appended = change_user_story(
+                session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
+                page_id=item.notes_page_id, change=lambda head: StoryUpdate(with_added_text(markdown=head, text=args.markdown)),
+                session_id=caller.session_id, harness=scope.harness,
+            )
+        except StoryUpdateRefused as refusal:
+            raise _story_refusal(session=session, item=item, refusal=refusal) from None
     notifier_for(db_uri=scope.db_uri).publish()
     publish_pending_page(db_uri=scope.db_uri, page_id=appended.page_id)
     return WorkItemNoteAppendResult(version=appended.version)
+
+
+def _user_story_update(caller: Caller, args: UserStoryUpdateInput) -> UserStoryUpdateResult:
+    scope = caller.scope
+    assert scope.work_item_id is not None
+    with write_transaction(db_uri=scope.db_uri) as session:
+        try:
+            item = get_work_item_in_transaction(
+                session=session, owner_user_id=scope.user_id, work_item_id=scope.work_item_id,
+            )
+        except WorkItemNotFound:
+            raise ToolRefusal("not_your_work_item") from None
+        if item.state in CLOSED_WORK_ITEM_STATES:
+            raise ToolRefusal(
+                f"work_item_closed: The work item is {item.state}, so its User story takes no update. Record your work in"
+                " your section of the Findings with library_write."
+            )
+        # A Build that owns its split plan stays its stage's agent while the parts' Builds run beside it.
+        if current_flow_session(session=session, item=item, whole_stage=True) != caller.session_id:
+            raise ToolRefusal(
+                "wrong_agent: Only the agent that runs the work item's current stage updates its User story, and no"
+                " agent of one part does. Record your work in your section of the Findings with library_write."
+            )
+        if signed_draft_in_transaction(session=session, item=item) is None:
+            raise ToolRefusal(
+                "plan_not_signed: The User story holds the user's request, and no plan with a State section or"
+                " acceptance criteria. Record your work in your section of the Findings with library_write."
+            )
+        update: StoryUpdate | None = None
+
+        def change(head: str) -> StoryUpdate:
+            nonlocal update
+            assert item.notes_page_id is not None
+            wrote = agent_state_version(session=session, page_id=item.notes_page_id)
+            text = None if wrote is None else page_version_markdown_in_transaction(
+                session=session, page_id=item.notes_page_id, version=wrote.version,
+            )
+            agent = [] if wrote is None or text is None else state_lines(text)[:wrote.lines]
+            update = with_update(markdown=head, state=args.state, checks=args.checks, agent=agent)
+            return update
+
+        try:
+            saved = change_user_story(
+                session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
+                page_id=item.notes_page_id, change=change, session_id=caller.session_id, harness=scope.harness,
+            )
+        except StoryUpdateRefused as refusal:
+            raise _story_refusal(session=session, item=item, refusal=refusal) from None
+    notifier_for(db_uri=scope.db_uri).publish()
+    publish_pending_page(db_uri=scope.db_uri, page_id=saved.page_id)
+    kept, ticked = (update.kept_user_text, update.ticked_in_full) if update else (None, ())
+    if kept is None and not ticked:
+        return UserStoryUpdateResult(version=saved.version, kept_user_text=None)
+    others = outside_edit_in_own_folder(db_uri=scope.db_uri, page_id=saved.page_id, version=saved.version)
+    return UserStoryUpdateResult(
+        **(UNTRUSTED_REFERENCE if others else {}), version=saved.version,
+        kept_user_text=None if kept is None else tray_text(text=kept),
+        ticked_in_full=[tray_text(text=criterion) for criterion in ticked] or None,
+    )
 
 
 def _work_item_suggest(caller: Caller, args: WorkItemSuggestInput) -> WorkItemSuggestResult:
@@ -995,6 +1169,7 @@ def _work_item_suggest(caller: Caller, args: WorkItemSuggestInput) -> WorkItemSu
             db_uri=scope.db_uri, owner=scope.user_id, project_id=scope.project_id, session_id=caller.session_id,
             work_item_id=args.work_item_id, work_kind=args.work_kind, model=args.model, depth=args.depth,
             reason=args.reason, repositories=args.repositories, repositories_from=args.repositories_from,
+            notes=args.notes,
         )
     except WorkItemSuggestRefused as refusal:
         raise ToolRefusal(str(refusal)) from None
@@ -1107,7 +1282,7 @@ def _reads_as_reference_data(*, db_uri: str, page: PageDetail, version: int) -> 
     file there, such as a top-level context.md the coordinator reads as
     ``project:context``, whose version 1 is that file whatever writer it
     names, and a page whose file Cowork first made whose text holds an edit
-    of the file that Cowork kept: a work item's description, a findings page
+    of the file that Cowork kept: a work item's User story, a findings page
     or a resume card as much as a project page. Such a page stays so until the
     person gives their own word on its text in the window, such as a save or
     a restore, since every version Cowork writes on its own carries the
@@ -1348,7 +1523,7 @@ SESSION_PROPOSE = Tool(
         " card and decides whether to start it, and you keep working meanwhile. Opening the card starts nothing."
         " A work item from work_item_create or the user's Create already has its first agent's card, and until the"
         " user starts it this call opens nothing: suggest its picks with work_item_suggest, and put what the agent"
-        " should know in the description with work_item_note_append."
+        " should know in its notes."
         " While your proposal of the same agent on the same work item is open, a second call opens nothing either."
         " Both answer the waiting card's proposal_ask_id with state already_open and, as waiting_agent, the agent that"
         " card starts, which can be another than yours. The card takes neither the"
@@ -1379,28 +1554,33 @@ WORK_ITEM_PROPOSE = Tool(
 )
 _DESCRIPTION_GUIDANCE = (
     "Put text you copied from a page, an issue, a comment or a file in a block quote and name its source."
-    " The description holds the person's request, the ticket they signed off and agents' notes."
-    " An agent's note is never the person's word or approval."
+    " A User story holds the person's request until they sign the plan off, and then that plan as they edited it"
+    " since. Agents keep its State section and its acceptance checkboxes, and the coordinator adds text the person"
+    " asks for. What agents and the coordinator write there is never the person's word or approval."
 )
 WORK_ITEM_GET = Tool(
     name="work_item_get",
     description=(
-        "Read your work item, or a work item in the project you coordinate. Its note is the description."
+        "Read your work item, or a work item in the project you coordinate. user_story holds its User"
+        " story with its version."
         f" {_TITLE_GUIDANCE}"
         f" {_DESCRIPTION_GUIDANCE} When the person sent the Plan agent's"
         " draft back, or an earlier Plan agent ended while its draft waited for their answer, the Plan agent also gets"
         " sent_back_draft: that draft, and the note the person sent it back with, which is null for a draft"
-        " they never answered. When the note reads as reference data, signed_draft holds the ticket the person signed"
-        " off last, which is their word. While the ticket the person signed off waits to be created, the Plan agent"
-        " also gets signed_draft: send that text as the ticket's description."
-        " A long note or draft comes in parts: while next is not null, call again with"
-        " cursor set to next, and join the parts of note's markdown and of each draft in order."
+        " they never answered. When the User story reads as reference data, signed_draft holds the plan the person"
+        " signed off last, as they edited it since, which is their word, and before any sign-off the Plan agent gets"
+        " request: the text the person wrote themselves, if they wrote any. While the ticket the person signed off waits"
+        " to be created, the Plan agent also gets signed_draft, the draft they signed off."
+        " A long text comes in parts: while next is not null, call again with cursor set to next, and join the parts"
+        " of each markdown and each draft in order."
         " repositories are the work item's, where its agents get folders, and project_repositories every"
         " repository of the project a work item can take, by name and owner/name."
-        " suggestion is the coordinator's newest work_item_suggest for it, or null. The"
-        " coordinator also gets kind_rows: for each kind of work, the harness, model, effort and Ultracode the Start"
-        " box opens its first agent on, where a null model or effort is the harness's own, and"
-        " model_menu: the ids of the models work_item_suggest takes, or null while Cowork doesn't know them yet."
+        " suggestion is the coordinator's newest work_item_suggest for it, or null, and coordinator_notes the"
+        " notes it sent with it, or null: the coordinator's reading of the work, never the person's words. A signed plan"
+        " wins over notes that are older than it. The coordinator also gets kind_rows: for each kind of work, the"
+        " harness, model, effort and Ultracode the Start box opens its first agent on, where a null model or effort is"
+        " the harness's own, and model_menu: the ids of the models work_item_suggest takes, or null while Cowork doesn't"
+        " know them yet."
     ),
     input_model=WorkItemGetInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
@@ -1440,8 +1620,8 @@ STEP_DONE = Tool(
         "then end your turn. While that stop is open, a new summary replaces it. Read skill_stop with work_item_get for the person's answer. For Sign-off, send agent_step='sign_off' and summary, "
         "without next. The Plan agent submits the full draft this way and ends its turn. Keep the draft within "
         f"{START_DRAFT_MAX_CHARS:,} characters and leave credential-shaped name: value or name=value text out of it: "
-        "Cowork opens only a draft it can show in full. When the person signs off, Cowork adds the draft to the work "
-        "item's description and opens the next prompt, or sends the Plan agent on to Create the ticket when a Linear "
+        "Cowork opens only a draft it can show in full. When the person signs off, Cowork saves the draft as the work "
+        "item's User story and opens the next prompt, or sends the Plan agent on to Create the ticket when a Linear "
         "ticket is due. On a work item with no kind of work, the Plan agent also "
         "sends work_kind, one kind other than pr_review or pr_fix, with that sign-off; on a work item with a kind, work_kind "
         "changes nothing. When the Plan agent's plan names a repository the work item lacks, it also sends "
@@ -1516,9 +1696,12 @@ SESSION_FINDINGS = Tool(
 LIBRARY_WRITE = Tool(
     name="library_write",
     description=(
-        "Save work-item findings to the findings_page_id from work_item_get with the base_version you read. Create a report or save a new version of your existing page with its base_version. The coordinator also"
-        " saves its project's Context and State with kind context or state and the base_version it read, and adds"
-        " one Log entry per call with kind log. The README is the user's page."
+        "Save work-item findings to the findings_page_id from work_item_get with the base_version you read."
+        " Write your own section, named for your stage, such as ## Build, or for your session, such as ## Session 1, and"
+        " Needs your word: every other section, the title and the Change log stay as they are. Create a report or save a"
+        " new version of your existing page with its base_version. The coordinator also saves its project's Context and"
+        " State with kind context or state and the base_version it read, and adds one Log entry per call with kind log."
+        " The README is the user's page."
     ),
     input_model=LibraryWriteInput,
     allowed_agents=frozenset(get_args(FlowAgent)),
@@ -1539,22 +1722,60 @@ RESUME_CARD_WRITE = Tool(
 WORK_ITEM_NOTE_APPEND = Tool(
     name="work_item_note_append",
     description=(
-        "Add Markdown to the end of your work item's description, or of a work item's in the project you"
-        " coordinate: a few lines of what changed, once, before your sign-off. The Plan agent never appends its"
-        " draft, because Cowork adds it when the person signs off, and it appends only what the person asks for in"
-        " the chat."
+        "Add Markdown to the User story of a work item in the project you coordinate, only when the user asks you to"
+        " add it. What you know about the work goes in the notes of work_item_suggest, never here. The text goes before"
+        " the State section, or at the end when there is none. Text that starts with a State heading goes at the end of"
+        " the State section instead, where the agents' updates keep it. Text that is only checkbox items, with or without"
+        " its own Acceptance criteria heading, goes at the end of that section when the User story has one, where Build"
+        " can check it."
         f" {_DESCRIPTION_GUIDANCE} Each call saves one new version that keeps"
-        " everything the description held, so it takes no base_version, and appends made at the same time all land."
-        " Returns the description's new version; read it back with work_item_get. If a call returns neither a version"
-        " nor a refusal code, as when it times out, read the description with work_item_get before you append the"
+        " everything the User story held, so it takes no base_version, and appends made at the same time all land."
+        " Returns the User story's new version; read it back with work_item_get. If a call returns neither a version"
+        " nor a refusal code, as when it times out, read the User story with work_item_get before you append the"
         " same text again. A to-do refuses the append with not_your_work_item: the person alone keeps a to-do's note."
     ),
     input_model=WorkItemNoteAppendInput,
-    allowed_agents=STAGE_AGENTS | {"coordinator"},
+    allowed_agents=frozenset({"coordinator"}),
     annotations={"destructiveHint": False, "openWorldHint": False},
     handler=_work_item_note_append,
-    needs_factory_context=True,
     explains_invalid_arguments=True,
+    # An agent whose frame came from an earlier build still calls it, and reads where its text goes instead.
+    scope_refusal=(
+        "wrong_agent: Only the coordinator adds text to a User story, when the user asks it to. For a line the user"
+        " asked you for, tell them to type it on the page or to ask the coordinator. Build, Debug, Review and Answer"
+        " update its State and its acceptance checkboxes with user_story_update. Record anything else in your section of"
+        " the Findings with library_write."
+    ),
+)
+
+USER_STORY_UPDATE = Tool(
+    name="user_story_update",
+    description=(
+        "Update the User story of your work item while you run its current stage. state replaces the whole text that"
+        " agents wrote in its State section: in a few lines, where the work stands, with links to its PRs and what is"
+        " still open. The user's own text under State stays below yours and comes back as kept_user_text, null when"
+        " there is none, and it may be a reply to act on. checks tick or clear the checkboxes under Acceptance"
+        " criteria. Call it once before your sign-off, or before your hand-off when you have none, and tick only what"
+        " you checked. The user writes the rest of the page, so nothing else on it changes, and your work goes in your"
+        " section of the Findings. Name each criterion by its text in the User story, as work_item_get reads it: a"
+        " check that fits no checkbox, or several, refuses the whole call and lists the choices. The user may have made"
+        " a criterion longer since you read it, so each one you tick by its start comes back whole in ticked_in_full:"
+        " read it, and clear its checkbox when it asks for more than you checked. A plan with no State section gets one"
+        " at its end. The call changes the newest text, so it takes no base_version. Returns the User story's version,"
+        " which stays the same when the call changes nothing. Refused with plan_not_signed when the user signed no plan"
+        " off."
+    ),
+    input_model=UserStoryUpdateInput,
+    allowed_agents=frozenset({"build", "debug", "review", "answer"}),
+    annotations={"destructiveHint": False, "openWorldHint": False},
+    handler=_user_story_update,
+    requires_work_item=True,
+    explains_invalid_arguments=True,
+    scope_refusal=(
+        "wrong_agent: Build, Debug, Review and Answer update the User story's State and acceptance checkboxes. Plan"
+        " writes them in its draft. The coordinator adds text the user asks for with work_item_note_append. Any other"
+        " agent records its work in its own section of the Findings with library_write."
+    ),
 )
 
 WORK_ITEM_SUGGEST = Tool(
@@ -1566,12 +1787,13 @@ WORK_ITEM_SUGGEST = Tool(
         " for the kind the user picked or else the kind you suggest, and work_item_get's kind_rows lists each kind's"
         " row, and its model_menu each model you can suggest. Leave out each pick that equals that row: work_kind when"
         " the item has a kind, model when the row's model fits, and depth when the row's effort and Ultracode fit."
-        " Send only the reason when every pick fits. Pick"
+        " Leave out every pick when they all fit. Pick"
         " thorough for a change across several modules, a security change, or work you can't size, and"
         " lean otherwise. Also pick the repositories the work needs from the ticket, the Start text"
         " and the project's Context, with repositories_from naming which: Plan and each later agent get folders only"
-        " in them, so pick the fewest the work needs, and an agent can ask to add one later. A newer call replaces"
-        " your older suggestion. Your repositories become the work item's or the to-do's at once while the user hasn't"
+        " in them, so pick the fewest the work needs, and an agent can ask to add one later. Put what you know about"
+        " the work in notes, for the Plan agent, and leave the User story as the user wrote it. A newer call replaces"
+        " your older suggestion, its notes included. Your repositories become the work item's or the to-do's at once while the user hasn't"
         " changed its list or started it, and its card lists them. The answer's repositories says applied, or why its"
         " list stays: user_changed, started, or fixed by its branch or PR, so never tell the user it has your"
         " repositories then. Storing changes nothing else: no kind, pick or mode"
@@ -1743,7 +1965,8 @@ _LINEAR_REFUSALS = (
 LINEAR_WRITES = (
     Tool(name=LINEAR_CREATE_TOOL, description=(
         "Create the work item's Linear ticket as Plan, at Create the ticket after the person signs off the draft: send"
-        " a title, the full signed_draft from work_item_get as description, and null parent and part_label. As Build,"
+        " a title, and null parent and part_label. Cowork fills in the ticket's description from the User story, which"
+        " holds the plan the person signed off, and ignores a description you send. As Build,"
         " create a split part's sub-issue once the approved split has written its parts: send parent, the work item's"
         " own ticket such as ENG-12, and part_label together. A split's parts share one card, and each sub-issue gets"
         " the text it shows. The person sees the complete text in Cowork and may edit a ticket's title and description"
@@ -1905,7 +2128,8 @@ TOOLS = {
     tool.name: tool
     for tool in (
         SESSION_GET, SESSION_LIST, WORK_ITEM_GET, WORK_ITEM_LIST, SESSION_PROPOSE, WORK_ITEM_PROPOSE, STEP_DONE,
-        LIBRARY_READ, PROJECT_CONTEXT, SESSION_FINDINGS, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, WORK_ITEM_SUGGEST, WORK_ITEM_CREATE,
+        LIBRARY_READ, PROJECT_CONTEXT, SESSION_FINDINGS, LIBRARY_WRITE, RESUME_CARD_WRITE, WORK_ITEM_NOTE_APPEND, USER_STORY_UPDATE,
+        WORK_ITEM_SUGGEST, WORK_ITEM_CREATE,
         TRAY_READ,
         MEMORY_PROPOSE, MEMORY_READ,
         *CONNECTOR_READS, SESSION_CLOSE, *MAIL_TOOLS, ASK_USER, PR_CREATE_DRAFT, *LINEAR_WRITES, ESTIMATE_SET,

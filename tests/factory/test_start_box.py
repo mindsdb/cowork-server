@@ -77,7 +77,7 @@ SKILLS_LINE = {
 # Start work's line ends with its approval and its hand-off, after what it saves; PR review's has none.
 APPROVAL_LINE = {
     "small_fix": (" Open the draft's sign-off with step_done(agent_step=\"sign_off\", summary=<draft>), as start-work says. "
-                  "Omit next and end your turn. Cowork adds the draft to the work item's description and opens the "
+                  "Omit next and end your turn. Cowork saves the draft as the work item's User story and opens the "
                   "next prompt when the person signs off."),
     "pr_review": "",
 }
@@ -499,7 +499,7 @@ async def test_the_first_start_line_names_each_image_the_description_links_on_ev
         receipt = posted.json()
         launch = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
-    sentence = f" Its description links an image: '{chart}'. Open it with your file tools."
+    sentence = f" Its User story links an image: '{chart}'. Open it with your file tools."
     assert launch.json()["start_line"] == (
         f"Plan on work item {short_work_item_id(receipt['id'])} (small fix). "
         f"Read it with work_item_get for {receipt['id']}, {SKILLS_LINE['small_fix']}.{sentence} "
@@ -537,14 +537,14 @@ async def test_the_cards_start_names_an_image_added_after_the_create(api, body, 
         launch = await check(client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"])
         assert launch.status_code == 200, launch.text
     assert launch.json()["start_line"].count(
-        f" Its description links an image: '{chart}'. Open it with your file tools.") == 1
+        f" Its User story links an image: '{chart}'. Open it with your file tools.") == 1
 
 
 def test_the_start_line_quotes_each_image_path_as_a_shell_reads_it(tmp_path):
     first, second = tmp_path / "Team's Library" / "images" / "a.png", tmp_path / "b.png"
     assert first_start.images_instruction([]) == ""
     assert first_start.images_instruction([first, second]) == (
-        f" Its description links 2 images: '{tmp_path}/Team'\\''s Library/images/a.png', '{second}'."
+        f" Its User story links 2 images: '{tmp_path}/Team'\\''s Library/images/a.png', '{second}'."
         " Open each with your file tools."
     )
 

@@ -272,7 +272,7 @@ def test_the_ignore_files_name_images_as_they_name_notes(
 
 
 @pytest.mark.parametrize(("path", "kind", "body"), [
-    ("shot.png", "source", None), ("plan.md", "image", None), ("shot.PNG", "note", None),
+    ("shot.png", "source", None), ("plan.md", "image", None), ("shot.PNG", "user_story", None),
     # A body would become version 1, which an image never has.
     ("shot.png", "image", TEXT),
 ])

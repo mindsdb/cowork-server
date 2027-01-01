@@ -821,9 +821,11 @@ async def test_a_codex_tab_reopen_takes_the_notes_as_its_prompt_and_its_first_pr
         assert (await client.post(SESSION_END_PATH.format(session_id=session_id), headers=DESKTOP)).status_code == 204
         await exit_tab(client, session_id=session_id, seq=seq, quitting=False, exit_code=None)
         if oversize:
-            notes = [(await client.post(FACTORY_TRAY_NOTES_PATH, headers=TRAY, json=note_body(
-                page_id=page.page_id, note="字" * 4000, version=page.version,
-            ))).json() for _ in range(100)]
+            first = await add_note(client=client, page_id=page.page_id)
+            bodies = [note_body(page_id=page.page_id, note="字" * 4000, version=page.version) for _ in range(100)]
+            notes = [(await client.post(FACTORY_TRAY_NOTES_PATH, headers=TRAY, json={
+                **body, "anchor": first["anchor"],
+            })).json() for body in bodies]
         else:
             notes = [await add_note(client=client, page_id=page.page_id)]
         answer = (await send_notes(client=client, page_id=page.page_id, notes=notes)).json()

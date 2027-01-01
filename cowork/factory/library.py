@@ -10,11 +10,12 @@ import shutil
 import sqlite3
 import stat
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, NamedTuple
 from uuid import UUID, uuid4
@@ -70,12 +71,19 @@ from cowork.factory.library_contracts import (
     initial_path,
     names_image_file,
     one_line_summary,
+    page_folder,
     summary_line,
 )
 from cowork.factory.findings_asks import same_question, sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
 from cowork.factory.findings_section import (
-    _visible_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
+    _LEADING_BLANK_LINES, SECTION_HEADING, _appended_text, _line_ends_before_an_append, _visible_lines, merged_questions,
+    page_lines, question_keys, read_needs_your_word, section_body, section_headings, sections, unclosed_block_end,
+    with_answer,
+)
+from cowork.factory.findings_stages import (
+    EARLIER_DESCRIPTION, SESSION_HEADING, dated_decisions, demoted, holds_only_dated_decisions, lines_around_report,
+    section_text, with_decisions, with_report_in_the_old_layout, with_section,
 )
 from cowork.factory.library_linear_state import Ticket, page_syncs
 from cowork.factory.library_listing import folder_tree_page, listed
@@ -109,6 +117,7 @@ from cowork.factory.session_rows import agents_row_name
 from cowork.factory.shared_context import SHARED_PAGE_KINDS, shared_context_enabled
 from cowork.factory.source_page_body import inline_text
 from cowork.factory.tray_joins import answer_sends_with_outside_edit, answer_sends_with_version
+from cowork.factory.user_story import StoryUpdate, signed_story_version
 from cowork.factory.watch_inventory import FileStamp, child_stamp
 from cowork.factory.watched_files import (
     FileRead,
@@ -120,7 +129,7 @@ from cowork.factory.watched_files import (
     read_named_file,
     read_named_file_snapshot,
 )
-from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItem
+from cowork.factory.work_item_contracts import FlowAgent, SubSessionLink, WorkItem
 from cowork.factory.write_path import publish_library_page_after_commit, read_transaction, startup_sessions, write_transaction
 from cowork.models.project import Project
 from cowork.services.artifact_files import MAX_PATH_PARTS
@@ -136,7 +145,7 @@ logger = logging.getLogger(__name__)
 #: The Versions panel's summary of a version that writes an Inbox answer back under its item.
 ANSWER_WRITTEN_BACK_SUMMARY = "Answer written back"
 #: The Versions panel's summaries of a version that records the person's word on the text the window showed them
-#: (``confirm_shown_text_in_transaction``): a description they started a to-do from, and a resume card they resumed
+#: (``confirm_shown_text_in_transaction``): a User story they started a to-do from, and a resume card they resumed
 #: an agent from.
 STARTED_FROM_SHOWN_SUMMARY = "Started from this text"
 RESUMED_FROM_SHOWN_SUMMARY = "Resumed from this card"
@@ -269,6 +278,7 @@ def stored_file_stamp(*, page: LibraryPageRow) -> FileStamp | None:
 def _append_version_to_history(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor, base_version: int | None,
     at: datetime, restored_from: int | None = None, summary: str | None = None, save_id: str | None = None,
+    agent_state_lines: int | None = None,
 ) -> int:
     """Allocate the next immutable version. The caller installs the visible head in the same transaction."""
     digest = save_body_blob(session=session, body=body)
@@ -278,6 +288,7 @@ def _append_version_to_history(
     session.add(PageVersionRow(
         page_id=page.page_id, version=page.head_version, sha256=digest, actor=actor.model_dump(),
         base_version=base_version, created_at=at, restored_from=restored_from, summary=summary, save_id=save_id,
+        agent_state_lines=agent_state_lines,
     ))
     return page.head_version
 
@@ -285,7 +296,7 @@ def _append_version_to_history(
 def _save_version(
     *, session: Session, page: LibraryPageRow, body: bytes, actor: PageActor,
     base_version: int | None, at: datetime, restored_from: int | None = None, summary: str | None = None,
-    save_id: str | None = None, writer_save: bool = False, keep_read: bool = False,
+    save_id: str | None = None, writer_save: bool = False, keep_read: bool = False, agent_state_lines: int | None = None,
 ) -> SavedVersion:
     """Store ``body`` as the page's new head.
 
@@ -305,7 +316,8 @@ def _save_version(
     hold the new head yet. A caller that knows the file holds it keeps the
     stamp again after.
     The new head's text replaces the page's words in the word index
-    (``replace_page_text``).
+    (``replace_page_text``). A User story's new head goes on its work item's
+    open Linear ticket card too (``refresh_ticket_story_in_transaction``).
     """
     page.updated_at = at
     if actor.kind == "session" and restored_from is None and not keep_read:
@@ -313,10 +325,14 @@ def _save_version(
     store_file_stamp(session=session, page=page, stamp=None)
     version = _append_version_to_history(session=session, page=page, body=body, actor=actor,
                                          base_version=base_version, at=at, restored_from=restored_from,
-                                         summary=summary, save_id=save_id)
+                                         summary=summary, save_id=save_id, agent_state_lines=agent_state_lines)
     page.pending_version = version if pages_have_files() else None
     markdown = _markdown(body=body)
     replace_page_text(session=session, page_id=page.page_id, text=markdown)
+    if page.kind == "user_story":
+        from cowork.factory.linear_writes import refresh_ticket_story_in_transaction
+
+        refresh_ticket_story_in_transaction(db=session, page=page)
     synced = sync_page_asks_in_transaction(
         session=session, page=page, markdown=markdown, crossing_base=base_version if writer_save else None,
         contributor=actor.id if actor.kind == "session" else None,
@@ -339,13 +355,34 @@ def _save_version(
     return SavedVersion(version=version, moved=True)
 
 
+class UserStoryHead(NamedTuple):
+    page_id: str
+    version: int
+    markdown: str
+
+
+def read_user_story_in_transaction(*, session: Session, item: WorkItem) -> UserStoryHead | None:
+    """The work item's User story at its head, in the caller's transaction, or None for a work item with no such
+    page."""
+    page = session.get(LibraryPageRow, item.notes_page_id) if item.notes_page_id is not None else None
+    if page is None:
+        return None
+    return UserStoryHead(page.page_id, page.head_version, _markdown(body=_head_body(session=session, page=page)))
+
+
+def page_version_markdown_in_transaction(*, session: Session, page_id: str, version: int) -> str | None:
+    """The text of one version of a page, in the caller's transaction, or None for a version the page doesn't have."""
+    body = _version_body(session=session, page_id=page_id, version=version)
+    return None if body is None else _markdown(body=body)
+
+
 def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: str | None) -> str:
-    """Add the description inside the item's own create transaction."""
+    """Add the User story inside the item's own create transaction."""
     markdown = text if text is not None else description_markdown(title=row.title, urls=(source["url"] for source in row.sources))
     body = _body_bytes(markdown=markdown)
     page = _new_page(
         owner_user_id=row.owner_user_id, project_id=row.project_id, work_item_id=row.id,
-        title=row.title, kind="note", at=row.created_at,
+        title=row.title, kind="user_story", at=row.created_at,
     )
     _save_version(
         session=session, page=page, body=body, actor=PageActor(kind="user", id=row.owner_user_id),
@@ -358,20 +395,20 @@ def create_work_item_note(*, session: Session, row: FactoryWorkItemRow, text: st
 def save_note_text_in_transaction(
     *, session: Session, owner_user_id: str, page_id: str, markdown: str, base_version: int | None, save_id: str,
 ) -> int | None:
-    """Save ``markdown`` as the owner's work item note's new head, by the user, in the caller's write, as a save
-    from the window's editor writes it (``_save_as_user``), with ``save_id``, the id the window gave the Start.
-    ``base_version`` is the note version the text was read at, and None bases it on the head. A base older than the
-    head lands on top of the newer version and keeps its base, as a window save with that base does, so the newer
-    edit stays in the note's versions.
+    """Save ``markdown`` as the new head of the owner's page ``page_id``, a to-do's note at its Start or a work item's
+    User story from its ticket's card, by the user, in the caller's write, as a save from the window's editor writes it
+    (``_save_as_user``), with ``save_id``, the id of that Start or card. ``base_version`` is the page's version the text
+    was read at, and None bases it on the head. A base older than the head lands on top of the newer version and keeps
+    its base, as a window save with that base does, so the newer edit stays in the page's versions.
 
     The head's own text on the base the window showed is the person's word on that text: when it holds an outside
     edit, the Start records it as theirs (``confirm_shown_text_in_transaction``), so the agent follows the
-    description the person started it from, an edit they made in their own editor included.
+    User story the person started it from, an edit they made in their own editor included.
 
     Returns the new version, or None when the person changed nothing and nothing was recorded: the text is the
     head's, or, with an older base, that base's own. The caller publishes the pending version after its commit.
     Raises ``LibraryError`` with a code in ``work_item_contracts.TODO_NOTE_REFUSALS``: ``invalid_argument`` for a
-    base the note doesn't have, and the file refusals of ``_keep_outside_edit_before_save``."""
+    base the page doesn't have, and the file refusals of ``_keep_outside_edit_before_save``."""
     page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
     base = page.head_version if base_version is None else base_version
     body = _body_bytes(markdown=markdown)
@@ -427,7 +464,7 @@ def confirm_shown_text_in_transaction(
 def delete_work_item_note_in_transaction(
     *, session: Session, page: LibraryPageRow, marked: "SetAsideMarker | None",
 ) -> None:
-    """Delete a work item's note for good with its work item, in the caller's write: its file, its versions, its row
+    """Delete a to-do's note for good with the to-do, in the caller's write: its file, its versions, its row
     and each of its blobs that no other version names (``delete_page``). In a project's own Library folder, the file
     of a note Cowork made there (``file_origin`` ``cowork``) goes only while it holds a version Cowork wrote, checked on
     the very file under ``marked``, the hidden name ``settle_and_mark_in_transaction`` recorded in a write before; a file it
@@ -764,17 +801,18 @@ def _stored_path(*, page: LibraryPageRow) -> str:
 
 
 def _store_page_location(*, store: Path, page: LibraryPageRow) -> PageLocation:
-    """A page's file in the store's Library folder: exactly ``<kind>/<name>``
-    in its project's folder there."""
+    """A page's file in the store's Library folder: exactly ``<kind's folder>/<name>``
+    (``page_folder``) in its project's folder there."""
     parts = PurePosixPath(_stored_path(page=page)).parts
-    if (len(parts) != 2 or parts[0] != page.kind or page.kind not in PAGE_KINDS
+    folder = page_folder(kind=page.kind)
+    if (len(parts) != 2 or parts[0] != folder or page.kind not in PAGE_KINDS
             or not all(is_child_name(name) for name in (page.project_id, *parts))):
         raise PageLocationError("invalid stored Library file path")
     # The check above already holds every part to one bare name, so ``basename``
     # changes nothing. It is here because Snyk counts a returned path leaf as a
     # sanitizer and does not count a check that refuses.
     return PageLocation(
-        folder=_store_folder(store=store, project_id=os.path.basename(page.project_id)).below(os.path.basename(page.kind)),
+        folder=_store_folder(store=store, project_id=os.path.basename(page.project_id)).below(os.path.basename(folder)),
         name=os.path.basename(parts[1]),
     )
 
@@ -875,7 +913,8 @@ def kind_folders(*, roots: LibraryRoots, project_id: str) -> list["WatchedFolder
     # sanitizer and does not count a check that refuses.
     project_id = os.path.basename(project_id)
     project = _store_folder(store=roots.store, project_id=project_id)
-    return [WatchedFolder(project_id=project_id, folder=project.below(kind), relative=kind) for kind in PAGE_KINDS]
+    folders = [page_folder(kind=kind) for kind in PAGE_KINDS]
+    return [WatchedFolder(project_id=project_id, folder=project.below(folder), relative=folder) for folder in folders]
 
 
 def _location(*, session: Session, page: LibraryPageRow) -> PageLocation:
@@ -1878,6 +1917,18 @@ def capture_outside_edits(*, db_uri: str) -> None:
                 return
 
 
+def keep_file_edit_before_answer(*, db_uri: str, page_id: str) -> None:
+    """Keep an edit someone made in the page's file as its own version, in its own write, before the write of an
+    answer that depends on the page's text (``check_page_file``). That version stays even though it can refuse the
+    answer. A file Cowork can't read or place is left to the answer's own check, which refuses it with its reason."""
+    try:
+        check_page_file(db_uri=db_uri, page_id=page_id)
+    except (OSError, PageLocationError):
+        logger.warning("Could not check a page's file before an answer", extra={
+            "event": "operation_failed", "operation": "check_page_file",
+        })
+
+
 def check_page_file(*, db_uri: str, page_id: str, notify: bool = True, keep_unread: bool = False) -> OutsideCheck:
     """Finish the page's pending write, then keep its file as an ``external``
     version when it changed outside Cowork. Runs on every open and read.
@@ -2056,119 +2107,157 @@ def _keep_outside_edit_before_save(*, session: Session, page: LibraryPageRow, at
     return read.snapshot
 
 
-class NoteAppended(NamedTuple):
-    #: The work item's note, which the caller publishes once its write commits.
+class UserStorySaved(NamedTuple):
+    #: The work item's User story, which the caller publishes once its write commits.
     page_id: str
-    #: The version the append made.
+    #: The version the save made.
     version: int
 
 
-#: The blank lines a text starts with, each with its line end. The first line that holds text keeps its indent.
-_LEADING_BLANK_LINES = re.compile(r"\A(?:[ \t]*(?:\r\n|\r|\n))+")
-
-
-def _appended_text(*, markdown: str) -> str:
-    """``markdown`` as an append to a work item's note stores it: without the blank lines it starts with, and with
-    a code fence or an HTML comment it leaves open closed at its end, by a line of that fence's own marker or by
-    ``-->`` (``unclosed_block_end``). So a fence or a comment one append cut short never takes a later append, and
-    the note's other text is never touched."""
-    text = _LEADING_BLANK_LINES.sub("", markdown)
-    end = unclosed_block_end(text)
-    if end is None:
-        return text
-    return text + ("" if text.endswith(("\n", "\r")) else "\n") + end
-
-
-def _line_ends_before_an_append(*, head: str) -> str:
-    """The line ends that leave one blank line between ``head`` and an appended text: none after a head that ends
-    in a blank line, one after a head that ends in a line end, and two after any other head. A blank line is empty
-    or holds whitespace only."""
-    if not head.endswith(("\r", "\n")):
-        return "\n\n"
-    before = head[:-2] if head.endswith("\r\n") else head[:-1]
-    last_line = before[max(before.rfind("\n"), before.rfind("\r")) + 1:]
-    if not last_line.strip():
-        return ""
-    # A line feed after a lone carriage return would join it as a single CRLF.
-    return "\r" if head.endswith("\r") else "\n"
-
-
-def _replace_draft(*, head: str, earlier: str, added: str) -> str | None:
-    """Replace a unique draft between blank lines or at the page edges. A phrase inside an edited paragraph
-    belongs to the person. Keep any line ends after the draft, adding only those the old draft supplied."""
-    start = head.find(earlier)
-    if start < 0 or start != head.rfind(earlier):
+def _draft_span(*, head: str, draft: str) -> tuple[int, int] | None:
+    """Where ``head`` holds a signed draft that an earlier sign-off appended to it (``_appended_text``): once, between
+    blank lines or at the page's edges. None for a draft it holds twice or not at all, and for one inside an edited
+    paragraph, which belongs to the person."""
+    if draft not in head:
+        # An editor or git can give every line of the page's file another line end, which changes no word of the draft.
+        draft = ("\r\n" if "\r\n" in head else "\n").join(page_lines(draft))
+    if draft not in head and head.rstrip().endswith(draft.rstrip()):
+        # An editor can also take line ends off the end of the file.
+        draft = draft.rstrip()
+    start = head.find(draft)
+    if start < 0 or start != head.rfind(draft):
         return None
-    before, after = head[:start], head[start + len(earlier):]
-    if before and _line_ends_before_an_append(head=before):
-        return None
-    if not after:
-        return before + added
-    blanks = _LEADING_BLANK_LINES.match(after)
-    end = blanks.end() if blanks else 0
-    if _line_ends_before_an_append(head=earlier + after[:end]):
-        return None
-    missing = _line_ends_before_an_append(head=added + after[:end])
-    return before + added + after[:end] + missing + after[end:]
+    before, after = head[:start], head[start + len(draft):]
+    if before:
+        # The sign-off that added the draft took a line above it with no visible text for a blank one.
+        *_, above, own = ("", *page_lines(before))
+        if own or above.strip():
+            return None
+    if after.strip():
+        blanks = _LEADING_BLANK_LINES.match(after)
+        if _line_ends_before_an_append(head=draft + after[:blanks.end() if blanks else 0]):
+            return None
+    return start, start + len(draft)
 
 
-def append_to_work_item_note(
-    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, page_id: str | None, markdown: str,
-    session_id: str, harness: Harness, source: EventSource, replacing: str | None = None,
-) -> NoteAppended:
-    """Append ``markdown`` to the work item's note, its description, as one version in the caller's write, and
-    answer the note's page and that version.
-
-    ``page_id`` is the work item's ``notes_page_id``. Any other page, a page of another owner, project or work
-    item, or no page, refuses with ``not_found``. An edit made to the note's file outside Cowork is kept first as
-    its own version, as before any save. The text goes in as ``_appended_text`` stores it, with no heading and no
-    attribution. The new body is the head's own bytes, the line ends that leave one blank line after them
-    (``_line_ends_before_an_append``) and that text; an empty head takes the text alone. A body past
-    ``LIBRARY_MAX_BODY_BYTES`` refuses with ``invalid_argument``. Every refusal is a ``LibraryError`` raised before
-    the save, so a caller that lets it end its write changes nothing.
-
-    ``replacing`` is a text an earlier append added, which the new text replaces: when the head holds it as a separate block,
-    exactly once as ``_appended_text`` stored it, the new body is the head with that one place holding the new text
-    instead, and the rest of the head as it was. A head that holds it twice or not at all, as after the person
-    edited it, takes the new text at its end.
-
-    The version's actor is the session ``session_id``, and the same write appends that session's
-    ``report.written`` with ``report_kind`` ``note``, ``source`` and the name of the session's launch. An agent's
-    append over MCP (``source`` ``mcp``) is its save of the description, so it answers each send on the description
-    whose reading turn is open, as a ``library_write`` save does (``answer_sends_with_version``). The note waits
-    behind its pending marker until the caller publishes it once the write commits (``publish_pending_page``)."""
+def _own_user_story(
+    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, page_id: str | None,
+) -> LibraryPageRow:
+    """The work item's User story, from its ``notes_page_id``. Any other page, a page of another owner, project or
+    work item, or no page, refuses with ``not_found``."""
     page = session.get(LibraryPageRow, page_id) if page_id is not None else None
     if page is None or (page.owner_user_id, page.project_id, page.work_item_id, page.kind) != (
-        owner_user_id, project_id, work_item_id, "note",
+        owner_user_id, project_id, work_item_id, "user_story",
     ):
         raise LibraryError("not_found")
-    at = datetime.now(UTC)
-    _keep_outside_edit_before_save(session=session, page=page, at=at)
-    head = _markdown(body=_head_body(session=session, page=page))
-    added = _appended_text(markdown=markdown)
-    earlier = _appended_text(markdown=replacing) if replacing is not None else ""
-    body = _replace_draft(head=head, earlier=earlier, added=added) if earlier.strip() else None
-    if body is None:
-        body = head + _line_ends_before_an_append(head=head) + added if head else added
+    return page
+
+
+def _save_user_story_by_session(
+    *, session: Session, page: LibraryPageRow, body: bytes, session_id: str, harness: Harness, source: EventSource,
+    at: datetime, agent_state_lines: int | None, summary: str | None = None, save_id: str | None = None,
+) -> UserStorySaved:
+    """Save ``body`` as the User story's new head by the session ``session_id``, and append that session's
+    ``report.written`` in the same write, with ``report_kind`` ``user_story``, ``source`` and the name of the
+    session's launch. The page waits behind its pending marker until the caller publishes it once the write commits
+    (``publish_pending_page``)."""
     saved = _save_version(
-        session=session, page=page, body=_body_bytes(markdown=body),
-        actor=PageActor(kind="session", id=session_id), base_version=page.head_version, at=at,
+        session=session, page=page, body=body, actor=PageActor(kind="session", id=session_id),
+        base_version=page.head_version, at=at, summary=summary, save_id=save_id, agent_state_lines=agent_state_lines,
     )
     actor_name = session.exec(_launch_name(
-        user_id=owner_user_id, project_id=project_id, session_id=session_id, before=at,
+        user_id=page.owner_user_id, project_id=page.project_id, session_id=session_id, before=at,
     )).first()
     append_in_transaction(session=session, event=ReportWritten(
-        user_id=owner_user_id, project_id=project_id, session_id=session_id, harness=harness,
-        work_item_id=work_item_id, source=source, data=ReportWrittenData(
+        user_id=page.owner_user_id, project_id=page.project_id, session_id=session_id, harness=harness,
+        work_item_id=page.work_item_id, source=source, data=ReportWrittenData(
             page_id=page.page_id, report_kind=page.kind, version=saved.version, actor_name=actor_name,
         ),
     ))
-    if source == "mcp":
-        # A Sign off is the person's click, not a save in the agent's turn, so it answers no send.
-        answer_sends_with_version(
-            session=session, page=page, session_id=session_id, version=saved.version, markdown=body,
-        )
-    return NoteAppended(page_id=page.page_id, version=saved.version)
+    return UserStorySaved(page_id=page.page_id, version=saved.version)
+
+
+def change_user_story(
+    *, session: Session, owner_user_id: str, project_id: str, work_item_id: str, page_id: str | None,
+    change: Callable[[str], StoryUpdate], session_id: str, harness: Harness,
+) -> UserStorySaved:
+    """Save what ``change`` makes of the work item's User story as one version in the caller's write, for an agent
+    over MCP, and answer the page and that version. Text that ``change`` returns as it was makes no version, and the
+    answer names the head.
+
+    ``page_id`` is the work item's ``notes_page_id`` (``_own_user_story``). An edit made to the page's file outside
+    Cowork is kept first as its own version, as before any save, so ``change`` reads the text as it stands now. A
+    body past ``LIBRARY_MAX_BODY_BYTES`` refuses with ``invalid_argument``. Every refusal, ``change``'s own included,
+    is raised before the save, so a caller that lets it end its write changes nothing.
+
+    The save answers each send on the page whose reading turn is open, as a ``library_write`` save does
+    (``answer_sends_with_version``)."""
+    page = _own_user_story(
+        session=session, owner_user_id=owner_user_id, project_id=project_id, work_item_id=work_item_id, page_id=page_id,
+    )
+    at = datetime.now(UTC)
+    _keep_outside_edit_before_save(session=session, page=page, at=at)
+    head = _markdown(body=_head_body(session=session, page=page))
+    update = change(head)
+    if update.markdown == head:
+        return UserStorySaved(page_id=page.page_id, version=page.head_version)
+    saved = _save_user_story_by_session(
+        session=session, page=page, body=_body_bytes(markdown=update.markdown), session_id=session_id, harness=harness,
+        source="mcp", at=at, agent_state_lines=update.agent_state_lines,
+    )
+    answer_sends_with_version(
+        session=session, page=page, session_id=session_id, version=saved.version, markdown=update.markdown,
+    )
+    return saved
+
+
+def save_signed_user_story(
+    *, session: Session, item: WorkItem, draft: str, ask_id: str, session_id: str, harness: Harness,
+) -> UserStorySaved:
+    """Save the draft the user just signed off as the whole body of the work item's User story, as one version in the
+    answer's write, and answer the page and that version.
+
+    The version's actor is Plan's session, which wrote the draft, and its ``save_id`` is ``ask_id``, the sign-off's
+    id, which marks the text as the user's word and the version as the signed one (``signed_story_versions``). Its
+    State counts whole as Plan's text (``PageVersionRow.agent_state_lines``). What the page held before stays in its
+    versions, with an edit made to its file outside Cowork kept first as its own.
+    Its ``report.written`` carries the source ``window``, as the answer that causes it does, and it answers no send,
+    since a Sign off is the user's click and not a save in the agent's turn.
+
+    Every refusal is a ``LibraryError`` raised before the save, so a caller that lets it end its write changes
+    nothing."""
+    from cowork.factory.user_story_text import state_lines
+
+    page = _own_user_story(
+        session=session, owner_user_id=item.owner_user_id, project_id=item.project_id, work_item_id=item.id,
+        page_id=item.notes_page_id,
+    )
+    at = datetime.now(UTC)
+    _keep_outside_edit_before_save(session=session, page=page, at=at)
+    return _save_user_story_by_session(
+        session=session, page=page, body=_body_bytes(markdown=draft), session_id=session_id, harness=harness,
+        source="window", at=at, summary="Plan signed off", save_id=ask_id, agent_state_lines=len(state_lines(draft)),
+    )
+
+
+#: The receipt of a work item whose pages have their present form (``cowork.factory.user_story_conversion``): the
+#: User story holds the signed plan alone, and the Findings hold no copy of it.
+USER_STORY_CONVERTED = "user-story:converted"
+
+
+def converted_receipt_page(*, work_item_id: str, notes_page_id: str | None) -> str:
+    """The page that keeps a work item's receipt ``USER_STORY_CONVERTED``: its User story, which the user can't delete,
+    as they can its Findings. A work item with no User story keeps it on its Findings."""
+    return notes_page_id or findings_page_id(work_item_id)
+
+
+def record_converted(*, session: Session, item: WorkItem | FactoryWorkItemRow) -> None:
+    """Give the work item the receipt ``USER_STORY_CONVERTED`` in the caller's write, so no start moves text of its
+    pages: a work item made now, and one whose conversion ends in this write."""
+    session.add(FactoryFindingsHandoff(
+        page_id=converted_receipt_page(work_item_id=item.id, notes_page_id=item.notes_page_id),
+        handoff_id=USER_STORY_CONVERTED,
+    ))
 
 
 def _findings_heading(title: str) -> str:
@@ -2176,12 +2265,11 @@ def _findings_heading(title: str) -> str:
 
 
 def _findings_template(title: str) -> str:
-    return f"{_findings_heading(title)}\n\n## Signed plan\n\n## Decisions\n\n## Findings\n\n## Change log\n"
+    """The Findings page before any stage writes to it, which is its title alone."""
+    return f"{_findings_heading(title)}\n"
 
 
-def ensure_findings_page(
-    *, session: Session, item: WorkItem | FactoryWorkItemRow, at: datetime,
-) -> LibraryPageRow:
+def ensure_findings_page(*, session: Session, item: WorkItem | FactoryWorkItemRow, at: datetime) -> LibraryPageRow:
     """Create the work item's stable Library copy inside the caller's write.
 
     Older reports stay at their original paths and page IDs with their versions,
@@ -2239,21 +2327,10 @@ def _with_findings_section(*, body: str, heading: str) -> str:
     return body + _line_ends_before_an_append(head=body) + heading + "\n"
 
 
-def _insert_findings_text(*, body: str, heading: str, text: str) -> str:
-    """Insert an entry under its heading, keeping the rest of the page byte for byte."""
-    from cowork.factory.library_folder import heading_line
-
-    body = _with_findings_section(body=body, heading=heading)
-    lines = body.splitlines(keepends=True)
-    anchor = heading_line(lines=[line.rstrip("\r\n") for line in lines], heading=heading)
-    assert anchor is not None
-    newline = "\r\n" if "\r\n" in body else "\n"
-    lines[anchor] = lines[anchor].rstrip("\r\n") + newline * 2 + text + newline * 2
-    return "".join(lines)
-
-
 _HANDOFF_LINE = re.compile(r"^ {0,3}\*\*\d{4}-\d\d-\d\d [^*\r\n]+\*\* · [^:\r\n]+:")
-_MANAGED_FINDINGS = {"## Signed plan", "## Change log"}
+#: The sections that stages share on a page in the old layout, each stage under its own ``### <Stage>`` heading.
+_SHARED_BY_STAGES = ("## Findings", "## Decisions", "## How I checked", "## TLDR and the combined answer")
+_OLD_LAYOUT = ("## Signed plan", *_SHARED_BY_STAGES)
 
 
 def _after_log(extra: str) -> str:
@@ -2304,213 +2381,309 @@ def _keep_other_stages(*, original: str, proposed: str, stage: str) -> str:
     return proposed
 
 
-def _standalone_report(*, head: str, markdown: str, stage: str, after: str | None, same_writer: bool) -> str:
-    """Replace only the writer's stage when an older agent resubmits its own report. A new stage goes under ``after``,
-    and under the sessions that already follow it, or on top."""
-    if not markdown.strip():
-        return head
-    # A report title must not end the shared Findings section.
-    lines = markdown.splitlines(keepends=True)
-    for index, line in _visible_lines(lines=[part.rstrip("\r\n") for part in lines]):
-        if re.match(r"^ {0,3}#{1,3}[ \t]", line):
-            lines[index] = re.sub(r"^ {0,3}#{1,3}", "####", lines[index])
-    contribution = _appended_text(markdown="".join(lines))
-    report = f"### {stage}\n\n{contribution}"
-    parts = list(sections(markdown=head, stages=True))
-    in_findings = False
-    matches = []
-    place = None
-    for index, (name, _) in enumerate(parts):
-        if not name.startswith("### "):
-            in_findings = name == "## Findings"
-        elif in_findings and name == f"### {stage}":
-            matches.append(index)
-        elif in_findings and place is None and after is not None and name == f"### {after}":
-            place = index
-    if not matches:
-        while place is not None and place + 1 < len(parts) and re.fullmatch(r"### Session \d+", parts[place + 1][0]):
-            place += 1
-        if place is None or unclosed_block_end(parts[place][1]) is not None:
-            return _insert_findings_text(body=head, heading="## Findings", text=report)
-        name, text = parts[place]
-        parts[place] = (name, text + _line_ends_before_an_append(head=text) + report + "\n\n")
-        return "".join(text for _, text in parts)
-    if len(matches) != 1 or not same_writer:
-        raise LibraryError("invalid_argument", action="Read the full findings page and edit only your contribution.")
-    parts[matches[0]] = ("", report + _line_ends_before_an_append(head=report))
-    return "".join(text for _, text in parts)
+def _intro(parts: list[tuple[str, str]]) -> tuple[str, str]:
+    """The title heading that opens a page and the text between it and the page's first section, from the page's
+    sections above that one."""
+    text = _LEADING_BLANK_LINES.sub("", "".join(text for _, text in parts))
+    if len(parts) > 1 and not parts[0][1].strip():
+        return parts[1][0], section_body(text)
+    return "", "\n".join(page_lines(text)).rstrip()
 
 
-def _findings_place(*, session: Session, session_id: str, flow_agent: FlowAgent) -> tuple[str, str | None]:
-    """The heading of an agent's part of the shared findings, and the one it follows. A sub-session has its own name,
-    such as "Session 1", so its report never replaces its parent's, and it follows its parent's part."""
+def _added_below(*, kept: str, sent: str) -> str | None:
+    """What ``sent`` adds below ``kept``, or None when it changes ``kept``. Leaving ``kept`` out adds nothing."""
+    if not sent or sent == kept:
+        return ""
+    if not kept:
+        return sent
+    return sent[len(kept):] if sent.startswith(kept + "\n") else None
+
+
+def _require_questions_read(*, page: str, head: str, sent: Sequence[str]) -> None:
+    """Refuse a save that turns the Findings page ``head`` into ``page`` unless Cowork reads there every question and
+    every answer that it read in ``head`` and that it reads in ``sent``, the save's ``## Needs your word`` sections. A
+    question that ``head`` holds and Cowork didn't read there, such as one in a second section, may stay unread. It
+    reads one question for each key, so no save adds a second one under a key either."""
+    def unreadable(key: str, text: str) -> LibraryError:
+        return LibraryError("invalid_argument", action=(
+            f'With this save, Cowork couldn\'t read "- [{key}] {text}" or its answer under {SECTION_HEADING}.'
+            " Give each question a key of its own, and close every code block above it."
+        ))
+
+    def read(markdown: str) -> dict[tuple[str, str], bool]:
+        return {(item.key, item.text): item.answered for item in read_needs_your_word(markdown, shared=True)}
+
+    kept = read(page)
+    before = read(head)
+    unread = {
+        question for name, text in sections(markdown=head) if name == SECTION_HEADING
+        for question in read(f"{SECTION_HEADING}\n\n{section_body(text)}") if question not in before
+    }
+    for asked in (before, *(read(f"{SECTION_HEADING}\n\n{text}") for text in sent)):
+        for question, answered in asked.items():
+            still_read = question in kept and (kept[question] or not answered)
+            if not still_read and question not in unread:
+                raise unreadable(*question)
+    questions_left = question_keys(page)
+    uses, uses_before = (Counter(key for key, _ in questions) for questions in (questions_left, question_keys(head)))
+    for key, text in reversed(questions_left):
+        if uses[key] > max(1, uses_before[key]):
+            raise unreadable(key, text)
+
+
+def _session_places(*, session: Session, item: WorkItem | FactoryWorkItemRow) -> dict[str, tuple[str, ...]]:
+    """The heading of each of ``item``'s sub-sessions on the shared findings, with the headings of the agents it started
+    under, its stage's first. A failed start frees its number, so the newest session with a number has its heading."""
+    from cowork.factory.handoffs import stage_names
+
+    names = stage_names(item)
+    projections = session.exec(select(FactorySessionRow.projection).join(
+        FactoryWorkItemMember, col(FactoryWorkItemMember.session_id) == col(FactorySessionRow.session_id),
+    ).where(FactoryWorkItemMember.work_item_id == item.id).order_by(col(FactoryWorkItemMember.id)))
+    links = [SubSessionLink.model_validate(row["sub_session"]) for row in projections if row.get("sub_session")]
+    return {link.title: (names[link.root_agent], *link.session_titles[:-1]) for link in links}
+
+
+def _findings_place(
+    *, session: Session, item: WorkItem | FactoryWorkItemRow, session_id: str, flow_agent: FlowAgent,
+) -> tuple[str, dict[str, tuple[str, ...]]]:
+    """The heading of an agent's part of ``item``'s shared findings, and where its sessions' parts belong
+    (``_session_places``). A sub-session has its own name, such as "Session 1", so its report never replaces its
+    parent's."""
+    from cowork.factory.handoffs import stage_names
+
     link = None
     if flow_agent == "sub_session" and (row := stored_projection(session=session, session_id=session_id)) is not None:
         link = row.sub_session
-    return (link.title, link.parent_title) if link is not None else (FLOW_AGENT_LABELS[flow_agent], None)
+    return link.title if link is not None else stage_names(item)[flow_agent], _session_places(session=session, item=item)
+
+
+def _wrote_report(*, session: Session, page: LibraryPageRow, session_id: str, stage: str, old_layout: bool) -> bool:
+    """Whether the agent ``session_id`` wrote each line of the stage's report as it stands on the page
+    (``lines_around_report``), so its next whole report can replace that one.
+
+    A line belongs to the newest version that brought it into the report. It isn't the agent's when the agent's save
+    took it in from another part of the page, as a code block left open does with the sections below it."""
+    own = PageActor(kind="session", id=session_id)
+    left: frozenset[str] = frozenset()
+    writer, newer = None, None
+    for version, actor in session.exec(
+        select(PageVersionRow.version, PageVersionRow.actor).where(PageVersionRow.page_id == page.page_id)
+        .order_by(col(PageVersionRow.version).desc())
+    ).all():
+        body = _version_body(session=session, page_id=page.page_id, version=version)
+        lines = lines_around_report(_markdown(body=body or b""), stage=stage, old_layout=old_layout)
+        if newer is None:
+            left = lines.report
+        else:
+            brought = left - lines.report
+            if brought and (writer != own or brought & (lines.rest - newer.rest)):
+                return False
+            left &= lines.report
+        if not left:
+            return True
+        writer, newer = PageActor.model_validate(actor), lines
+    return writer == own
 
 
 def _agent_findings_markdown(
-    *, head: str, markdown: str, stage: str, after: str | None, same_writer: bool, blank: bool,
+    *, head: str, markdown: str, stage: str, stages: Sequence[str], sessions: Mapping[str, Sequence[str]],
+    wrote_report: Callable[[bool], bool],
 ) -> str:
-    """Keep other stages and human edits when a report supplies only part of the shared page."""
-    saved: dict[str, deque[str]] = {}
-    before = list(sections(markdown=head))
-    for heading, text in before:
-        if heading.startswith("## "):
-            saved.setdefault(heading, deque()).append(text)
+    """The Findings page ``head`` with the changes an agent's save of ``markdown`` may make: to the section of its own
+    ``stage``, one of the work item's ``stages`` or a sub-session's own name, and to the user's questions, which stay
+    in one section (``merged_questions``). A save that would leave one of them unread is refused
+    (``_require_questions_read``). ``sessions`` says where a new section goes among the sessions' (``_session_places``).
+
+    The page is built from ``head``, so its title, its order and every section the save leaves out stay. A save that
+    changes the section of another stage or of a session, the earlier description or the text above the first section
+    is refused, and Cowork's own sections stay as they are whatever the save says of them. Text that belongs to none
+    of the page's sections, such as a whole report or lines after the change log, goes in the writer's section
+    (``demoted``). A decision Cowork recorded there stays when the writer rewrites the section. A page in the old
+    layout, with its stages under shared sections, takes changes there too (``_keep_other_stages``).
+
+    A whole report takes the place of the writer's last one, also in the old layout
+    (``with_report_in_the_old_layout``). ``wrote_report`` says whether the writer wrote each line of the stage's report as
+    it stands, in the old layout or not (``_wrote_report``). A report with a line that someone else wrote stays: a whole
+    report that would replace it is refused, and in the old layout the new one goes in the writer's own section."""
+    own = f"## {stage}"
+    others = {f"## {name}" for name in (*stages, EARLIER_DESCRIPTION) if name != stage}
+
+    def refused(name: str) -> LibraryError:
+        return LibraryError("invalid_argument", action=f"Keep {name} as it is and write only under {own}.")
+
+    page = list(sections(markdown=head))
     incoming = list(sections(markdown=markdown))
-    if not any(name.startswith("## ") for name, _ in incoming):
-        if (blank or same_writer and not saved) and markdown.strip():
-            return markdown
-        return _standalone_report(head=head, markdown=markdown, stage=stage, after=after, same_writer=same_writer)
-    result = []
-    appended = ""
-    for heading, text in incoming:
-        group = saved.get(heading)
-        original = group.popleft() if group else None
-        if heading in _MANAGED_FINDINGS:
-            if original is None:
-                continue
-            # Match the log itself. The same report may have edited Decisions above it.
-            if heading == "## Change log" and text != original:
-                extra = text[len(original):]
-                if text.startswith(original) and (original.endswith(("\r", "\n")) or extra.startswith(("\r", "\n"))):
-                    appended += _after_log(extra)
-                elif any(name == f"### {stage}" for name, _ in sections(markdown=text, stages=True)):
-                    raise LibraryError("invalid_argument", action="Keep the change log intact and write under Findings.")
-            text = original
-        elif original is not None and original != text:
-            if heading in ("## Findings", "## Decisions", "## How I checked", "## TLDR and the combined answer"):
-                text = _keep_other_stages(original=original, proposed=text, stage=stage)
-            if heading in ("## Earlier findings", "## Needs your word", "## Decisions"):
-                # Do not silently erase existing links, keyed questions, answers or decision lists.
-                entries = {line.strip() for line in text.splitlines()}
-                for line in section_body(original).splitlines():
-                    if line.lstrip().startswith(("- ", "* ", "+ ", "**Answer (user):**")) and line.strip() not in entries:
-                        raise LibraryError("invalid_argument", action=f"Keep the existing entries under {heading}.")
-        if result and result[-1] and not result[-1].endswith(("\r", "\n")):
-            result.append("\n\n")
-        result.append(text)
+    first = next((index for index, (name, _) in enumerate(page) if name.startswith("## ")), len(page))
+    sent_first = next((index for index, (name, _) in enumerate(incoming) if name.startswith("## ")), len(incoming))
+    places: dict[str, deque[int]] = {}
+    for index, (name, _) in enumerate(page[first:], start=first):
+        places.setdefault(name, deque()).append(index)
+    old_layout = any(name in places for name in _OLD_LAYOUT)
+    # Without a section of the page, the text is a report of its own.
+    edits_page = any(name == own or name in places for name, _ in incoming)
 
-    # A managed-only edit, including a removed empty heading or changed
-    # trailing whitespace, must not count as a report at hand-off.
-    def editable(parts: list[tuple[str, str]]) -> list[str]:
-        contents = (section_body(text) if name else text.strip() for name, text in parts if name not in _MANAGED_FINDINGS)
-        return [content for content in contents if content]
+    title, intro = _intro(page[:first])
+    sent_title, sent_intro = _intro(incoming[:sent_first])
+    if not edits_page and sent_title != title:
+        sent_intro = "".join(text for _, text in incoming[:sent_first])
+    added = _added_below(kept=intro, sent=sent_intro)
+    if added is None and edits_page:
+        raise refused("the text above the first section")
+    loose = [sent_intro if added is None else added]
 
-    if not appended.strip():
-        report = editable(incoming)
-        if not report or report == editable(before):
-            return head
+    texts = [text for _, text in page]
+    new_sections: dict[int, list[str]] = {}
+    own_text = ""
+    questions: list[str] = []
+    previous = first - 1
+    for name, text in incoming[sent_first:]:
+        group = places.get(name)
+        index = group.popleft() if group else None
+        sent = section_body(text)
+        kept = section_body(texts[index]) if index is not None else ""
+        if name == own and not own_text:
+            own_text = sent
+        elif name == own and index is None:
+            loose.append(sent)
+        elif name == "## Signed plan" or name == "## Change log" and index is None and name in places:
+            pass
+        elif name == "## Change log":
+            added = _added_below(kept=kept, sent=sent)
+            if added is not None:
+                loose.append(_after_log(added))
+            elif any(part == f"### {stage}" for part, _ in sections(markdown=text, stages=True)):
+                raise refused(name)
+        elif name in others or SESSION_HEADING.fullmatch(name):
+            added = _added_below(kept=kept, sent=sent)
+            if added is None or added and index is None:
+                raise refused(name)
+            loose.append(added)
+        elif name == SECTION_HEADING:
+            questions.append(sent)
+        elif index is not None:
+            if sent != kept:
+                # A block the save leaves open would take in the sections below it.
+                texts[index] = _appended_text(
+                    markdown=_changed_section(name=name, original=texts[index], proposed=text, stage=stage))
+        elif old_layout:
+            new_sections.setdefault(previous, []).append(_appended_text(markdown=text))
+        else:
+            loose.append(text)
+        previous = previous if index is None else index
 
-    body = "".join(result)
-    # An older writer's original report may still precede the first H2,
-    # even after a hand-off has added its own sections below the report.
-    if not same_writer or saved:
-        preamble = []
-        for name, text in before:
-            if name.startswith("## "):
-                break
-            content = section_body(text) if name else text.strip()
-            if content:
-                preamble.append(text)
-        prior = "".join(preamble)
-        if prior and prior.rstrip() not in body:
-            prior = _appended_text(markdown=prior)
-            body = prior + _line_ends_before_an_append(head=prior) + body
-    # Omitted, populated sections survive a partial report. Leave an older
-    # writer's plain report free of the blank template's empty headings.
-    missing = [text for group in saved.values() for text in group if section_body(text)]
-    if missing:
-        end = unclosed_block_end(body)
-        if end is not None:
-            body += "\n" + end
-        body += _line_ends_before_an_append(head=body) + "\n\n".join(missing)
-    if appended.strip():
-        body = _insert_findings_text(body=body, heading="## Findings", text=_appended_text(markdown=appended))
+    asked = [index for index, (name, _) in enumerate(page) if name == SECTION_HEADING]
+    question_text = ""
+    if questions:
+        # The page keeps one such section, with the entries of each one in the save and of any the save leaves out.
+        question_text = _changed_section(
+            name=SECTION_HEADING, original="".join(texts[index] for index in asked), stage=stage,
+            proposed=merged_questions([*questions, *(section_body(texts[index]) for index in asked[len(questions):])]),
+        )
+        for index in asked[1:]:
+            texts[index] = ""
+
+    result: list[str] = []
+    for index, text in enumerate(texts):
+        for part in (text, *new_sections.get(index, ())):
+            if result and result[-1] and not result[-1].endswith(("\r", "\n")):
+                result.append("\n\n")
+            result.append(part)
+    body = with_section("".join(result), title=SECTION_HEADING.removeprefix("## "), text=question_text, stages=stages)
+
+    current = section_text(head, title=stage)
+    sent_loose = "\n\n".join(_LEADING_BLANK_LINES.sub("", part).rstrip() for part in loose if part.strip())
+    report = demoted(sent_loose)
+    if report and not own_text:
+        if edits_page:
+            own_text = current
+        elif not holds_only_dated_decisions(current):
+            if not wrote_report(False):
+                raise LibraryError("invalid_argument", action="Read the full findings page and edit only your contribution.")
+        elif old_layout and wrote_report(True):
+            replaced = with_report_in_the_old_layout(body, stage=stage, report=demoted(sent_loose, highest=4))
+            if replaced is not None:
+                body, report = replaced, ""
+    if report:
+        own_text = f"{_appended_text(markdown=own_text)}\n\n{report}" if own_text else report
+    if own_text and own_text != current:
+        written = dated_decisions(own_text)
+        recorded = [entry for entry in dated_decisions(current) if entry not in written]
+        body = with_section(
+            body, title=stage, text=with_decisions(own_text, entries=recorded), stages=stages, sessions=sessions,
+        )
+    _require_questions_read(page=body, head=head, sent=questions)
     return body
 
 
-def _signed_block(body: str) -> tuple[int, int] | None:
-    """The opening blockquote under Signed plan, with the surrounding text left untouched."""
-    from cowork.factory.library_folder import heading_line
-
-    lines = body.splitlines(keepends=True)
-    heading = heading_line(lines=[line.rstrip("\r\n") for line in lines], heading="## Signed plan")
-    if heading is None:
-        return None
-    start = heading + 1
-    while start < len(lines) and not lines[start].strip():
-        start += 1
-    end = start
-    while end < len(lines) and lines[end].startswith("> "):
-        end += 1
-    if end == start:
-        return None
-    offset = sum(map(len, lines[:start]))
-    return offset, offset + len("".join(lines[start:end]).rstrip("\r\n"))
+def _changed_section(*, name: str, original: str, proposed: str, stage: str) -> str:
+    """A section of the page that no single stage owns, as an agent's save changes it."""
+    text = proposed
+    if name in _SHARED_BY_STAGES:
+        text = _keep_other_stages(original=original, proposed=proposed, stage=stage)
+    if name in ("## Earlier findings", SECTION_HEADING, "## Decisions"):
+        # Do not silently erase existing links, keyed questions, answers or decision lists.
+        entries = {line.strip() for line in text.splitlines()}
+        for line in section_body(original).splitlines():
+            if line.lstrip().startswith(("- ", "* ", "+ ", "**Answer (user):**")) and line.strip() not in entries:
+                raise LibraryError("invalid_argument", action=f"Keep the existing entries under {name}.")
+    return text
 
 
-def _with_signed_plan(*, session: Session, page: LibraryPageRow, body: str, quoted: str) -> str:
-    """Replace our previous signed block only if the person left its text intact."""
-    current = _signed_block(body)
+def _signed_blocks(body: str) -> list[tuple[int, int]]:
+    """Where each blockquote under Signed plan stands in ``body``, in page order, without its last line's end. A quote
+    inside a code fence or a comment is left out."""
+    ended = body.splitlines(keepends=True)
+    lines = [line.rstrip("\r\n") for line in ended]
+    headings = section_headings(lines=lines)
+    start = next((index + 1 for index, name in headings if name == "## Signed plan"), len(lines))
+    end = next((index for index, _ in headings), len(lines))
+    offsets = [0, *accumulate(map(len, ended))]
+    blocks: list[tuple[int, int]] = []
+    below = None
+    for index, line in _visible_lines(lines=lines[:end], start=start):
+        if line.startswith("> "):
+            first = blocks.pop()[0] if index == below else offsets[index]
+            blocks.append((first, offsets[index] + len(line)))
+            below = index + 1
+    return blocks
+
+
+def _untouched_signed_block(*, session: Session, page: LibraryPageRow, body: str) -> tuple[int, int] | None:
+    """Where ``body``, the findings page's text, holds the quote of the plan under Signed plan as the sign-off that
+    wrote it left it (``FactoryFindingsHandoff.signed_plan_version``), also below a line someone wrote there. None
+    when it holds none or more than one, and when someone edited it."""
     prior = session.exec(select(FactoryFindingsHandoff.signed_plan_version).where(
         FactoryFindingsHandoff.page_id == page.page_id,
         col(FactoryFindingsHandoff.signed_plan_version).is_not(None),
     ).order_by(col(FactoryFindingsHandoff.signed_plan_version).desc()).limit(1)).first()
-    if current is not None and prior is not None:
-        previous = _version_body(session=session, page_id=page.page_id, version=prior)
-        earlier = _markdown(body=previous) if previous is not None else ""
-        original = _signed_block(earlier)
-        start, end = current
-        if original and body[start:end].splitlines() == earlier[original[0]:original[1]].splitlines():
-            return body[:start] + quoted + body[end:]
-        quoted += "\n\n**Earlier plan notes**"
-    return _insert_findings_text(body=body, heading="## Signed plan", text=quoted)
+    previous = None if prior is None else _version_body(session=session, page_id=page.page_id, version=prior)
+    if previous is None:
+        return None
+    earlier = _markdown(body=previous)
+    # The sign-off wrote its quote above everything else in the section.
+    quote = next((earlier[slice(*block)].splitlines() for block in _signed_blocks(earlier)), None)
+    found = [block for block in _signed_blocks(body) if body[slice(*block)].splitlines() == quote]
+    return found[0] if len(found) == 1 else None
 
 
 def _findings_receipt(*, session: Session, page: LibraryPageRow, key: str) -> bool:
     return session.get(FactoryFindingsHandoff, (page.page_id, key)) is not None
 
 
-def save_findings_plan(
-    *, session: Session, item: WorkItem | FactoryWorkItemRow, signed_plan: str, session_id: str,
-    at: datetime, sign_off_id: str,
-) -> str:
-    """Store the accepted text on sign-off, even if no successor or Linear ticket exists yet."""
-    page = ensure_findings_page(session=session, item=item, at=at)
-    if _findings_receipt(session=session, page=page, key=sign_off_id):
-        return page.page_id
-    _keep_outside_edit_before_save(session=session, page=page, at=at)
-    body = _markdown(body=_head_body(session=session, page=page))
-    # Quote the complete signed text. Its headings and checklists stay inside the ticket draft.
-    quoted = "\n".join("> " + line for line in signed_plan.splitlines())
-    body = _with_signed_plan(session=session, page=page, body=body, quoted=quoted)
-    saved = _save_version(
-        session=session, page=page, body=_body_bytes(markdown=body),
-        actor=PageActor(kind="session", id=session_id), base_version=page.head_version,
-        at=at, summary="Plan signed off",
-    )
-    session.add(FactoryFindingsHandoff(page_id=page.page_id, handoff_id=sign_off_id, signed_plan_version=saved.version))
-    publish_library_page_after_commit(session=session, page_id=page.page_id)
-    return page.page_id
-
-
 def append_findings_handoff(
     *, session: Session, item: WorkItem | FactoryWorkItemRow, stage: FlowAgent, handoff_id: str,
-    summary: str, signed_plan: str | None, session_id: str, at: datetime,
+    summary: str, session_id: str, at: datetime,
 ) -> str:
     """Save the accepted hand-off once, even after edits or a retry following a restart."""
+    from cowork.factory.handoffs import stage_names
+
     page = ensure_findings_page(session=session, item=item, at=at)
     if _findings_receipt(session=session, page=page, key=handoff_id):
         return page.page_id
-    if signed_plan:
-        save_findings_plan(session=session, item=item, signed_plan=signed_plan, session_id=session_id,
-                           at=at, sign_off_id=f"plan:{handoff_id}")
     _keep_outside_edit_before_save(session=session, page=page, at=at)
     body = _markdown(body=_head_body(session=session, page=page))
-    label = FLOW_AGENT_LABELS[stage]
+    label = stage_names(item)[stage]
     entry = f"{label}: {summary_line(markdown=summary, title='Hand-off completed')}"
     body = _with_log_entry(
         body=_with_findings_section(body=body, heading="## Change log"), entry=inline_text(entry),
@@ -2550,9 +2723,12 @@ def auto_log_value(*, text: str, markdown: bool) -> str:
 
 
 def append_auto_decision(
-    *, session: Session, item: WorkItem, line: str, summary: str, at: datetime,
+    *, session: Session, item: WorkItem, stage: FlowAgent, line: str, summary: str, at: datetime,
 ) -> str:
-    """Add Auto's dated decision under Decisions in the same document as the stages."""
+    """Add Auto's dated decision to the work item's Findings, newest first under ``### Decisions`` in the section of
+    ``stage``, the agent whose ask Auto answered."""
+    from cowork.factory.handoffs import stage_names
+
     page = ensure_findings_page(session=session, item=item, at=at)
     _keep_outside_edit_before_save(session=session, page=page, at=at)
     body = _markdown(body=_head_body(session=session, page=page))
@@ -2562,9 +2738,11 @@ def append_auto_decision(
         if first.rstrip("\r") == _findings_heading(page.title):
             body = _findings_heading(current_title) + ("\r" if first.endswith("\r") else "") + newline + rest
         page.title = current_title
-    markdown = _with_log_entry(
-        body=_with_findings_section(body=body, heading="## Decisions"), entry=" ".join(line.split()),
-        stamp=at.astimezone().strftime("%Y-%m-%d %H:%M"), under="## Decisions",
+    names = stage_names(item)
+    entry = f"**{at.astimezone().strftime('%Y-%m-%d %H:%M')}** · {' '.join(line.split())}"
+    markdown = with_section(
+        body, title=names[stage], stages=tuple(names.values()), sessions=_session_places(session=session, item=item),
+        text=with_decisions(section_text(body, title=names[stage]), entries=[entry]),
     )
     _save_version(session=session, page=page, body=_body_bytes(markdown=markdown), actor=PageActor(kind="auto", id=None),
                   base_version=page.head_version, at=at, summary=" ".join(summary.split()))
@@ -2822,6 +3000,17 @@ def _member_findings(
     return ensure_findings_page(session=session, item=item, at=at)
 
 
+def _story_is_not_yours(*, flow_agent: FlowAgent) -> LibraryError:
+    """The refusal of a ``library_write`` save of a User story, with the tools that change one."""
+    action = (
+        "The user writes the User story. Add only text the user asks you to add, with work_item_note_append."
+        if flow_agent == "coordinator" else
+        "The user writes the User story. Build, Debug, Review and Answer change only its State and its acceptance"
+        " checkboxes, with user_story_update. Record anything else in your section of the Findings."
+    )
+    return LibraryError("not_your_page", action=action)
+
+
 def write_page(
     *, db_uri: str, owner_user_id: str, project_id: str, session_id: str, flow_agent: FlowAgent, harness: Harness,
     work_item_id: str | None, kind: str, title: str, markdown: str, page_id: str | None = None,
@@ -2832,6 +3021,8 @@ def write_page(
     update. The project's coordinator also saves the project's Context, State
     and Log (``_write_project_page``). Every other page, and every other
     session's save of those, refuses with ``not_your_page``."""
+    from cowork.factory.handoffs import stage_names
+
     if kind not in PAGE_KINDS and kind != "prompt":
         raise LibraryError("invalid_argument", kinds=list(PAGE_KINDS))
     if flow_agent == "coordinator" and kind in _COORDINATOR_KINDS:
@@ -2894,6 +3085,11 @@ def write_page(
                 # reads as gone, as library_read answers, and the save is no
                 # attempt on another writer's page.
                 raise LibraryError("not_found")
+            named = session.get(LibraryPageRow, page_id) if page_id is not None else None
+            if kind == "user_story" or named is not None and (
+                named.owner_user_id, named.project_id, named.kind,
+            ) == (owner_user_id, project_id, "user_story"):
+                raise _story_is_not_yours(flow_agent=flow_agent)
             if page_id is not None or kind not in ANALYSIS_KINDS:
                 raise LibraryError("not_your_page")
             if base_version is not None:
@@ -2919,13 +3115,14 @@ def write_page(
                     raise LibraryError("base_version_stale", head_version=page.head_version, page_id=page.page_id)
                 previous = _head_body(session=session, page=page)
                 head = _markdown(body=previous)
-                # A plain report can replace the untouched template, then the
-                # writer's own plain text. Once shared, it updates just its stage.
-                stage, after = _findings_place(session=session, session_id=session_id, flow_agent=flow_agent)
+                item = session.exec(select(FactoryWorkItemRow).where(FactoryWorkItemRow.id == page.work_item_id)).one()
+                stage, sessions = _findings_place(
+                    session=session, item=item, session_id=session_id, flow_agent=flow_agent,
+                )
                 markdown = _agent_findings_markdown(
-                    head=head, markdown=markdown, stage=stage, after=after,
-                    blank=head == _findings_template(page.title),
-                    same_writer=_head_actor(session=session, page=page) == PageActor(kind="session", id=session_id),
+                    head=head, markdown=markdown, stage=stage, stages=tuple(stage_names(item).values()), sessions=sessions,
+                    wrote_report=lambda old_layout: _wrote_report(
+                        session=session, page=page, session_id=session_id, stage=stage, old_layout=old_layout),
                 )
                 body = _body_bytes(markdown=markdown)
                 if body == previous:
@@ -3095,7 +3292,7 @@ def _list_items(
     for page, writer_name, answered_at in rows:
         title = items.get((page.project_id, page.work_item_id))
         extra = {"is_findings_document": True} if page.page_id in findings else {}
-        if include_note_body and page.kind == "note":
+        if include_note_body and page.kind == "user_story":
             extra["body_markdown"] = _markdown(body=_head_body(session=session, page=page))
         summary = LibraryPage.model_validate(page)
         if contributor := contributors.get(page.page_id):
@@ -3213,7 +3410,7 @@ def list_pages(
                 wrote = or_(wrote, and_(LibraryPageRow.page_id == item_findings_id(session=session, work_item_id=member_item), version))
             query = query.where(wrote)
         if work_item_id is None:
-            query = query.where(LibraryPageRow.kind != "note")
+            query = query.where(LibraryPageRow.kind != "user_story")
         else:
             query = query.where(LibraryPageRow.work_item_id == work_item_id)
         if kinds:
@@ -3329,7 +3526,7 @@ def get_agent_page(
     *, db_uri: str, owner_user_id: str, project_id: str, page_id: str, session_id: str,
     work_item_id: str | None, coordinator: bool,
 ) -> PageDetail:
-    """Select only the caller's own page, its work item's description, one of
+    """Select only the caller's own page, its work item's User story, one of
     its Cowork project's ``source`` pages or the page it was started to update
     (``cowork.factory.library_update``) before reading the body. The user adds
     a source page for the project's agents to read; ``library_read`` marks its
@@ -3350,7 +3547,7 @@ def get_agent_page(
         )
     query = _page_query(owner_user_id=owner_user_id, project_id=project_id)
     readable_pages = [
-        LibraryPageRow.writer_session_id == session_id, and_(LibraryPageRow.kind == "note", note_item.exists()),
+        LibraryPageRow.writer_session_id == session_id, and_(LibraryPageRow.kind == "user_story", note_item.exists()),
         LibraryPageRow.kind == "source",
         and_(col(LibraryPageRow.kind).in_(SHARED_PAGE_KINDS), shared_context_enabled(project_id=project_id)),
     ]
@@ -3444,7 +3641,7 @@ def _outside_edit_in_own_folder_in_transaction(*, session: Session, page: Librar
 
     The store's Library folder sits in Cowork's own data folder, which no
     teammate's commit or sync writes, so an outside edit of a page there,
-    such as the person's own clarification of a work item's description in
+    such as the person's own clarification of a work item's User story in
     their editor, reads as it did, and still does after the project's
     Library folder Save. So an outside edit counts only when Cowork kept it
     after the Save (``FactoryProjectLibraryFolder.saved_at``), as the Save
@@ -3539,7 +3736,7 @@ def _unread_refusal(*, state: str | None) -> LibraryError:
 def _read_page(*, db_uri: str, page_id: str, query: Select) -> PageDetail:
     """The page's head, after its pending write and any outside edit of its
     file are kept (the window's open, MCP ``library_read`` and a work item's
-    note all read through here). A page whose text Cowork hasn't read yet
+    User story all read through here). A page whose text Cowork hasn't read yet
     takes its file as version 1 here (``check_page_file``), and one whose
     file the check can't keep has no text to answer, so the read refuses
     (``_unread_refusal``). When SQLite stopped that check, the read refuses
@@ -3926,6 +4123,18 @@ def _earlier_save(*, session: Session, page: LibraryPageRow, save_id: str, body:
     return PageWriteResult(page_id=page.page_id, version=earlier.version, concurrent_with=replaced if raced else None)
 
 
+def _refuse_a_story_older_than_its_signed_plan(*, session: Session, page: LibraryPageRow, base_version: int) -> None:
+    """Refuse with ``user_story_signed``, naming the signed version, a save of a User story that started from a
+    version before the plan the user signed off last (``signed_story_version``). Its text never held that plan, so the
+    save would take the plan off the page's head. A restore is the user's own choice of an earlier version, so it goes
+    through."""
+    if page.kind != "user_story" or page.work_item_id is None:
+        return
+    signed = signed_story_version(session=session, work_item_id=page.work_item_id)
+    if signed is not None and base_version < signed:
+        raise LibraryError("user_story_signed", signed_version=signed)
+
+
 def save_page_version(
     *, db_uri: str, owner_user_id: str, page_id: str, base_version: int, markdown: str, summary: str | None,
     save_id: str,
@@ -3941,8 +4150,10 @@ def save_page_version(
 
     ``base_version`` is the version the editor started from. Like an agent's
     save, a save is never refused because the head moved: ``concurrent_with``
-    names the head it landed on. The body's UTF-8 bytes are kept as given, so
-    a byte order mark and CRLF line endings stay in the version and the file.
+    names the head it landed on. Only a User story whose plan the user signed
+    off after that version refuses it (``user_story_signed``). The body's UTF-8
+    bytes are kept as given, so a byte order mark and CRLF line endings stay in
+    the version and the file.
     Text that isn't valid Unicode refuses with ``invalid_argument``, and a
     body over ``LIBRARY_MAX_BODY_BYTES`` with ``too_large`` and its size and
     the limit. A file the publish couldn't write refuses before any version is
@@ -3961,6 +4172,7 @@ def save_page_version(
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
         result = _earlier_save(session=session, page=page, save_id=save_id, body=body)
         if result is None:
+            _refuse_a_story_older_than_its_signed_plan(session=session, page=page, base_version=base_version)
             _refuse_a_file_the_save_cannot_write(session=session, page=page, size=len(body))
             result = _save_as_user(
                 session=session, owner_user_id=owner_user_id, page=page, body=body,
@@ -4072,7 +4284,7 @@ def take_out_of_trash(*, session: Session, db_uri: str, roots: LibraryRoots, pag
 def trash_page(*, db_uri: str, owner_user_id: str, page_id: str) -> None:
     """Archive a listed page. Its versions and its file stay where they are
     until Restore, or until the user deletes the page with
-    ``delete_archived``. A work item's note and the project's own pages
+    ``delete_archived``. A work item's User story and the project's own pages
     refuse with ``kind_not_deletable``."""
     with write_transaction(db_uri=db_uri) as session:
         page = owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
@@ -4737,7 +4949,7 @@ def linked_image_files(*, roots: LibraryRoots, project_id: str, page_path: str, 
             return ()
         if error.errno in (errno.EACCES, errno.EPERM):
             logger.warning(
-                "Could not read the images folder a work item's description links",
+                "Could not read the images folder a work item's User story links",
                 extra={"event": "factory_library_images_unreadable", "error_class": type(error).__name__},
             )
             return ()
@@ -4747,9 +4959,9 @@ def linked_image_files(*, roots: LibraryRoots, project_id: str, page_path: str, 
 
 
 def note_image_files(*, session: Session, page_id: str | None) -> tuple[Path, ...]:
-    """``linked_image_files`` for the head of work item note ``page_id``,
+    """``linked_image_files`` for the head of the User story ``page_id``,
     read in the caller's transaction for the store ``session`` is bound to,
-    or none for a work item with no note."""
+    or none for a work item with no User story."""
     page = session.get(LibraryPageRow, page_id) if page_id is not None else None
     if page is None:
         return ()
@@ -5043,7 +5255,7 @@ def copy_pages_into_folder_in_transaction(
     is the store's Library folder, where the project's pages' files are
     until the copy.
 
-    Every page of the project counts: each kind, ``note`` and ``resume``
+    Every page of the project counts: each kind, ``user_story`` and ``resume``
     among them, and the archived pages. First each page's file in the store
     keeps an edit no check has kept yet as a version
     (``_keep_store_file_edit``), so the copy writes it. Each target is then

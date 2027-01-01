@@ -22,12 +22,13 @@ from cowork.factory.contract import (
     FACTORY_SEND_RECORD_PATH, FACTORY_SUB_SESSIONS_PATH, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH,
     SESSION_SUB_SESSION_PATH, SESSION_SUB_SESSION_REPORT_PATH,
 )
-from cowork.factory import events
+from cowork.factory import events, library
 from cowork.factory.event_stream import append_event
+from cowork.factory.findings_document import findings_page_id
 from cowork.factory.handoffs import current_flow_session, starts_on_their_way
 from cowork.factory.inbox_new import _waits_for_nothing
 from cowork.factory.launches import GoRefused
-from cowork.factory.library import _agent_findings_markdown, _findings_place
+from cowork.factory.library import LibraryError, _agent_findings_markdown, _findings_place
 from cowork.factory.measurement_rollups import Estimate, _ratio, sub_session_hours
 from cowork.factory.models import (
     FACTORY_METADATA, AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow,
@@ -394,8 +395,26 @@ async def test_a_session_of_a_session_leaves_every_agent_above_it_alone(build):
 async def test_its_report_gets_a_findings_section_of_its_own(build):
     session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
     with read_transaction(db_uri=build.db_uri) as db:
-        assert _findings_place(session=db, session_id=session_id, flow_agent="sub_session") == ("Session 1", "Build")
-        assert _findings_place(session=db, session_id=build.session_id, flow_agent="build") == ("Build", None)
+        item = db.get(FactoryWorkItemRow, build.item_id)
+        for writer, flow_agent, title in ((session_id, "sub_session", "Session 1"), (build.session_id, "build", "Build")):
+            assert _findings_place(session=db, item=item, session_id=writer, flow_agent=flow_agent) == (
+                title, {"Session 1": ("Build",)})
+
+
+async def test_agents_that_report_after_their_sessions_stand_above_them(build):
+    first, *_ = await _launch(build, (await _start(build, build.session_id)).json())
+    second, *_ = await _launch(build, (await _start(build, first)).json())
+    page_id = findings_page_id(build.item_id)
+    for session_id, flow_agent in ((build.start_work, "start_work"), (second, "sub_session"), (build.session_id, "build"),
+                                   (first, "sub_session")):
+        library.write_page(
+            db_uri=build.db_uri, owner_user_id=OWNER, project_id=_projection(build, session_id).project_id,
+            session_id=session_id, flow_agent=flow_agent, harness="claude_code", work_item_id=build.item_id,
+            kind="findings", title="Findings", markdown="What it found.",
+        )
+    page = library.get_page(db_uri=build.db_uri, owner_user_id=OWNER, page_id=page_id).body_markdown
+    assert [line for line in page.splitlines() if line.startswith("## ") and line != "## Change log"] == [
+        "## Plan", "## Build", "## Session 1", "## Session 2"]
 
 
 @pytest.mark.parametrize("folder", ["project_folders", "private_folder"])
@@ -446,30 +465,47 @@ async def test_the_coordinator_takes_no_sub_session(build):
     assert (refused.status_code, refused.json()["reason"]) == (409, "coordinator")
 
 
-def _with_report(head: str, stage: str, after: str) -> str:
+#: The agents above each session, its stage first. Session 3 started from Session 1.
+SESSIONS = {"Session 1": ("Build",), "Session 2": ("Plan",), "Session 3": ("Build", "Session 1"), "Session 4": ("Build",),
+            "Session 5": ("Review",)}
+
+
+def _with_report(head: str, stage: str) -> str:
     return _agent_findings_markdown(
-        head=head, markdown=f"What {stage} found.", stage=stage, after=after, same_writer=False, blank=False)
+        head=head, markdown=f"What {stage} found.", stage=stage, stages=("Plan", "Build", "Review"), sessions=SESSIONS,
+        wrote_report=lambda old_layout: False)
 
 
 def test_its_findings_section_follows_its_parents():
-    page = "# Findings\n\n## Findings\n\n### Build\n\nThe retry has no limit.\n\n### Plan\n\nThe plan.\n\n## Change log\n"
-    for number, after in ((1, "Build"), (2, "Plan"), (3, "Session 1"), (4, "Build"), (5, "Review")):
-        page = _with_report(page, f"Session {number}", after)
-    # With no section of its parent's to follow, a report opens the findings, as every other agent's does.
+    page = "# Findings\n\n## Plan\n\nThe plan.\n\n## Build\n\nThe retry has no limit.\n\n## Change log\n"
+    for title in SESSIONS:
+        page = _with_report(page, title)
+    # With no section of its stage's to follow, a report goes in that stage's place.
     assert [line for line in page.splitlines() if line.startswith("#")] == [
-        "# Findings", "## Findings", "### Session 5", "### Build", "### Session 1", "### Session 3", "### Session 4",
-        "### Plan", "### Session 2", "## Change log"]
-    assert "The retry has no limit.\n\n### Session 1\n\nWhat Session 1 found.\n\n" in page
+        "# Findings", "## Plan", "## Session 2", "## Build", "## Session 1", "## Session 3", "## Session 4",
+        "## Session 5", "## Change log"]
+    assert "The retry has no limit.\n\n## Session 1\n\nWhat Session 1 found.\n\n" in page
 
 
-def test_a_heading_outside_the_findings_is_not_its_parents_section():
-    page = "# Findings\n\n## Plan\n\n### Build\n\nWhat Build will do.\n\n## Findings\n\n### Build\n\nDone.\n"
-    assert [line for line in _with_report(page, "Session 1", "Build").splitlines() if line.startswith("#")] == [
-        "# Findings", "## Plan", "### Build", "## Findings", "### Build", "### Session 1"]
-    # With no section of its parent's in the findings, it opens them.
-    page = "# Findings\n\n## Plan\n\n### Build\n\nWhat Build will do.\n\n## Findings\n\n### Plan\n\nDone.\n"
-    assert [line for line in _with_report(page, "Session 1", "Build").splitlines() if line.startswith("#")] == [
-        "# Findings", "## Plan", "### Build", "## Findings", "### Session 1", "### Plan"]
+def test_a_session_and_its_parent_never_change_each_others_section():
+    page = _with_report("# Findings\n\n## Build\n\nThe retry has no limit.\n", "Session 1")
+    for stage, theirs in (("Session 1", "The retry has no limit."), ("Build", "What Session 1 found.")):
+        with pytest.raises(LibraryError) as refused:
+            _agent_findings_markdown(
+                head=page, markdown=page.replace(theirs, "Rewritten."), stage=stage, stages=("Plan", "Build", "Review"),
+                sessions=SESSIONS, wrote_report=lambda old_layout: False)
+        assert refused.value.code == "invalid_argument"
+
+
+def test_a_heading_inside_another_section_is_not_its_parents_section():
+    plan = "# Findings\n\n## Plan\n\n### Build\n\nWhat Build will do.\n\n### Risks\n\nNone.\n\n"
+    page = _with_report(f"{plan}## Build\n\nDone.\n\n## Review\n\nFine.\n", "Session 1")
+    assert [line for line in page.splitlines() if line.startswith("#")] == [
+        "# Findings", "## Plan", "### Build", "### Risks", "## Build", "## Session 1", "## Review"]
+    # With no section of its parent's, it goes in that stage's place.
+    page = _with_report(f"{plan}## Review\n\nFine.\n", "Session 1")
+    assert [line for line in page.splitlines() if line.startswith("#")] == [
+        "# Findings", "## Plan", "### Build", "### Risks", "## Session 1", "## Review"]
 
 
 async def test_the_agent_list_names_its_parent_while_that_agent_is_open(build):
