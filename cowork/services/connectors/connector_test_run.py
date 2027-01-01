@@ -66,18 +66,18 @@ _TOKEN_KEYS = frozenset({"accesstoken", "idtoken", "refreshtoken", "tokentype"})
 #: Names whose value is a credential; ``key`` and ``id`` are left out, since rows use them.
 _CREDENTIAL_NAMES = frozenset({
     "token", "apikey", "apitoken", "authtoken", "sessiontoken", "bearertoken", "jwt", "clientsecret", "secret", "password",
-    "secretkey", "privatekey", "accesskey", "sessionid",
+    "secretkey", "privatekey", "accesskey",
 })
 #: Names that describe a credential or an answer, so a value under one is not data on its own.
 _DETAIL_NAMES = frozenset({
     "expiresin", "expiresat", "expires", "issuedat", "createdat", "updatedat", "scope", "scopes",
-    "status", "success", "ok", "message", "code",
+    "type", "status", "success", "ok", "message", "code",
 })
-#: Text that is one unbroken credential, as base64 or with a prefix, and never a web address.
-_BARE_CREDENTIAL = re.compile(r"(?:bearer\s+)?(?![a-z][a-z0-9+.-]*://)[^\s,;<>{}\[\]\"'\\]{20,}", re.IGNORECASE)
+#: Text that is one unbroken credential, maybe after ``Bearer`` or a short prefix, never a web address.
+_BARE_CREDENTIAL = re.compile(r"(?:bearer\s+|[a-z0-9]{1,8}[|:](?!//))?[a-z0-9._~+/=-]{20,}", re.IGNORECASE)
 #: Text written as form fields. A lone name whose value is only ``=`` is a base64 credential's padding.
 _FORM_FIELDS = re.compile(r"[\w.%~+-]+=[^&\s=][^&\s]*|[\w.%~+-]+=[^&\s]*(?:&[\w.%~+-]+=[^&\s]*)+")
-_ONLY_CREDENTIALS = "The data step's answer holds only credentials, not data."
+_ONLY_CREDENTIALS = "The data step's answer holds no data besides credentials."
 _RESOLVER: Callable[..., list[tuple]] = socket.getaddrinfo
 
 #: Ranges a member may allow for one test. Everything else that is not public
@@ -511,18 +511,6 @@ def _plain_name(key: Any) -> str:
     return re.sub("[_-]", "", str(key)).lower()
 
 
-def _has_token_object(value: Any) -> bool:
-    """Whether any object in ``value`` holds a value under a token key, in any case style."""
-    if isinstance(value, dict):
-        return any(
-            _plain_name(key) in _TOKEN_KEYS and not (_is_blank(item) or _is_empty(item)) or _has_token_object(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, list):
-        return any(_has_token_object(v) for v in value)
-    return False
-
-
 def _is_empty(value: Any) -> bool:
     """Whether ``value`` holds no data: nothing, or only empty items."""
     if value in (None, "", [], {}):
@@ -555,13 +543,16 @@ def _holds_no_data(value: Any) -> bool:
 
 
 def _leaf_kinds(value: Any, kind: str = "data") -> Iterable[str]:
-    """What each filled value is: ``credential`` under a credential name,
-    however deep, ``detail`` under a detail name, alone or in a list, else ``data``."""
+    """What an answer's values are. A filled token key is ``token`` at any depth,
+    and every other credential name is ``credential``, filled or not. Any other
+    filled value is ``detail`` under a detail name, else ``data``."""
     if isinstance(value, dict):
         for key, item in value.items():
             name = _plain_name(key)
-            if kind == "credential" or name in _CREDENTIAL_NAMES:
-                yield from _leaf_kinds(item, "credential")
+            if name in _TOKEN_KEYS or name in _CREDENTIAL_NAMES:
+                filled = not (_is_blank(item) or _is_empty(item))
+                yield "token" if filled and name in _TOKEN_KEYS else "credential"
+                yield from (inner for inner in _leaf_kinds(item) if inner == "token")
             else:
                 yield from _leaf_kinds(item, "detail" if name in _DETAIL_NAMES else "data")
     elif isinstance(value, list):
@@ -572,15 +563,15 @@ def _leaf_kinds(value: Any, kind: str = "data") -> Iterable[str]:
 
 
 def _read_answer(text: str) -> Any:
-    """An answer's value: its JSON, a list when it is one JSON object per line, else the text itself."""
+    """An answer's value: its JSON, a list when it is one JSON value per line, else the text itself."""
     try:
         return json.loads(text)
     except ValueError:
-        lines = [line for line in text.splitlines() if line.strip()]
-    if len(lines) > 1 and all(line.lstrip().startswith("{") for line in lines):
+        lines = [line for line in text.split("\n") if line.strip()]
+    if len(lines) > 1:
         try:
             return [json.loads(line) for line in lines]
-        except ValueError:
+        except (ValueError, RecursionError):
             return text
     return text
 
@@ -596,9 +587,9 @@ def _credential_refusal(answer: Any) -> str | None:
         if not _FORM_FIELDS.fullmatch(text):
             return _ONLY_CREDENTIALS if _BARE_CREDENTIAL.fullmatch(text) else None
         answer = dict(parse_qsl(text))
-    if _has_token_object(answer):
-        return "The data step's answer is a token, not data."
     kinds = set(_leaf_kinds(answer))
+    if "token" in kinds:
+        return "The data step's answer is a token, not data."
     return _ONLY_CREDENTIALS if "credential" in kinds and "data" not in kinds else None
 
 

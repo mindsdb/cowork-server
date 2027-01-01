@@ -1043,7 +1043,8 @@ class TestTheAnswerMustLookLikeData:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("body", [
         {"refresh_token": FRESH}, {"refreshToken": FRESH, "expires_in": 3600}, {"rows": ROWS, "refresh-token": FRESH},
-    ], ids=["alone", "camel case with its expiry", "beside rows"])
+        {"rows": ROWS, "token": {"refresh_token": FRESH}},
+    ], ids=["alone", "camel case with its expiry", "beside rows", "inside a token beside rows"])
     async def test_a_fresh_refresh_token_is_not_data(self, body):
         await refused("a token, not data", api=Api(data=body))
 
@@ -1053,29 +1054,56 @@ class TestTheAnswerMustLookLikeData:
         {"success": True, "data": {"token": FRESH}}, {"apiKey": FRESH}, [{"jwt": FRESH}],
         {"token": {"value": FRESH, "id": 7}}, {"session_token": FRESH, "message": "signed in"},
         {"token": FRESH, "scopes": ["read", "write"]}, {"token": FRESH, "created_at": "2027-01-01T00:00:00Z"},
-        {"secret_key": FRESH}, {"privateKey": FRESH}, FRESH, BASE64,
+        {"type": "bearer", "token": FRESH}, {"privateKey": FRESH}, FRESH, BASE64,
     ], ids=["token with its details", "beside a status", "nested", "api key", "in a list", "parts of a token",
-            "beside a message", "beside a list of scopes", "beside its date", "secret key", "private key",
+            "beside a message", "beside a list of scopes", "beside its date", "beside its type", "camel case",
             "bare json string", "bare base64"])
     async def test_an_answer_of_credentials_alone_is_not_data(self, body):
-        await refused("holds only credentials", api=Api(raw=json.dumps(body).encode()))
+        await refused("no data besides credentials", api=Api(raw=json.dumps(body).encode()))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", [
+        "token", "api_key", "api_token", "auth_token", "session_token", "bearer_token", "jwt", "client_secret", "secret",
+        "password", "secret_key", "private_key", "access_key",
+    ])
+    async def test_each_credential_name_alone_is_not_data(self, name):
+        await refused("no data besides credentials", api=Api(data={name: FRESH}))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", [
+        "expires_in", "expires_at", "expires", "issued_at", "created_at", "updated_at", "scope", "scopes",
+        "type", "status", "success", "ok", "message", "code",
+    ])
+    async def test_each_detail_beside_a_credential_is_not_data(self, name):
+        await refused("no data besides credentials", api=Api(data={"token": FRESH, name: "x"}))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [
+        {"access_token": None}, {"success": False, "access_token": None, "message": "invalid credentials"},
+        {"refresh_token": "", "expires_in": 0}, {"data": [{"token": None, "status": "denied"}]}, {"id_token": {}, "code": 7},
+    ], ids=["alone", "failed sign-in", "empty string", "nested", "empty object"])
+    async def test_an_empty_credential_without_data_is_refused(self, body):
+        with pytest.raises(ConnectorTestError, match="holds no data"):
+            await run(api=Api(data=body))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("body", [
         FRESH, BASE64, BASE64.replace("A==", "Hh="), f"Bearer {FRESH}", f"1|{FRESH}", f"sk:{FRESH}",
-        f"token={FRESH}", f"token={FRESH}&expires_in=3600\n",
+        f"bearer {FRESH}", "a" * 20, f"token={FRESH}", f"token={FRESH}&expires_in=3600\n",
     ], ids=["bare token", "base64 with two signs", "base64 with one sign", "bearer token", "numbered token",
-            "prefixed token", "form-encoded token", "form-encoded token with its expiry"])
+            "prefixed token", "lower case bearer", "shortest token", "form-encoded token", "form-encoded token with its expiry"])
     async def test_credentials_in_plain_text_are_not_data(self, body):
-        await refused("holds only credentials", api=Api(raw=body.encode()))
+        await refused("no data besides credentials", api=Api(raw=body.encode()))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("body", [
         {"items": ROWS, "next_page_token": FRESH}, {"rows": ROWS, "nextToken": FRESH}, {"rows": ROWS, "token": FRESH},
         [{"key": "PROJ-1"}], {"status": "ok"}, {"scope": "read", "expires_in": 3600}, {"status": {"id": 7}, "token": FRESH},
         "3 orders waiting to be shipped",
+        [{"session_id": "s-1", "message": "Where is my order?", "created_at": "2027-01-01"}],
+        [{"type": "order", "status": "open"}],
     ], ids=["page token", "camel page token", "token beside rows", "issue key", "status alone", "details without a token",
-            "record named status", "sentence"])
+            "record named status", "sentence", "chat rows", "rows of details"])
     async def test_data_beside_a_token_still_passes(self, body):
         outcome, _ = await run(api=Api(raw=json.dumps(body).encode()))
         assert outcome.preview is not None
@@ -1084,7 +1112,9 @@ class TestTheAnswerMustLookLikeData:
     @pytest.mark.parametrize("raw", [
         "\ufeff" + json.dumps({"access_token": FRESH}), f"access_token={FRESH}&token_type=bearer",
         json.dumps({"access_token": FRESH}) + "\n" + json.dumps({"expires_in": 3600}) + "\n",
-    ], ids=["after a byte-order mark", "form-encoded", "one object per line"])
+        json.dumps([{"access_token": FRESH}]) + "\n" + json.dumps([{"access_token": FRESH}]),
+        json.dumps({"access_token": FRESH, "note": "a\u2028b"}, ensure_ascii=False) + "\n" + json.dumps({"expires_in": 3600}),
+    ], ids=["after a byte-order mark", "form-encoded", "one object per line", "one list per line", "a line separator inside a value"])
     async def test_a_token_is_found_however_the_answer_is_written(self, raw):
         await refused("a token, not data", api=Api(raw=raw.encode()))
 
@@ -1101,8 +1131,11 @@ class TestTheAnswerMustLookLikeData:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("raw", [
         "sku,qty\nA-1,2\nA-2,5\n", "id,name,created_at_timestamp", "https://example.com/files/report-2027-01.csv",
-        "status=ok&count=12&region=eu-west", "report=orders-of-january",
-    ], ids=["csv", "csv header", "web address", "form fields", "one form field"])
+        "status=ok&count=12&region=eu-west", "report=orders-of-january", "a" * 19, "2027-01-01T00:00:00.000+00:00",
+        "someone.with.a.long.name@example.com", "sku|qty|price|colour|stock", "arn:aws:s3:::example-bucket/reports/january",
+        "\u672c\u65e5\u306e\u6ce8\u6587\u306f\u4e09\u4ef6\u3042\u308a\u307e\u3059" * 2, '{"a": 1}\n{"a":' + "[" * 200_000,
+    ], ids=["csv", "csv header", "web address", "form fields", "one form field", "short word", "time", "e-mail address",
+            "piped names", "resource name", "japanese", "line nested too deep"])
     async def test_data_in_plain_text_still_passes(self, raw):
         outcome, _ = await run(api=Api(raw=raw.encode()))
         assert outcome.preview is not None
@@ -1115,7 +1148,8 @@ class TestTheAnswerMustLookLikeData:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("raw", [
         json.dumps({"result": FRESH}), json.dumps([FRESH]), f"<t><access_token>{FRESH}</access_token></t>",
-    ], ids=["unknown name", "list of strings", "xml"])
+        json.dumps({"token": FRESH, "token_id": 7}), f"name,token\nada,{FRESH}",
+    ], ids=["unknown name", "list of strings", "xml", "beside another field", "csv"])
     async def test_a_credential_that_looks_like_data_is_left_to_the_person(self, raw):
         """Known limits: an id or a name can look the same, so the preview shows it."""
         outcome, _ = await run(api=Api(raw=raw.encode()))
