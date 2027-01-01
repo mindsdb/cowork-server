@@ -735,10 +735,10 @@ def test_the_status_says_a_pc_needs_a_newer_agent(client, zdr, live_voice, anton
     assert _status(client)["reason"] == "unsupported_platform"
 
 
-def _turn_config(user, *, channel_context=None, zdr=ZdrState.OFF):
+def _turn_config(user, *, zdr=ZdrState.OFF):
     from cowork.harnesses.anton_harness.harness import _computer_config
 
-    return asyncio.run(_computer_config(user, channel_context=channel_context, zdr=zdr))
+    return asyncio.run(_computer_config(user, zdr=zdr))
 
 
 def test_a_turn_gets_the_bridge_as_antons_computer_config(anton_has_computer):
@@ -750,18 +750,15 @@ def test_a_turn_gets_the_bridge_as_antons_computer_config(anton_has_computer):
     assert config.key.get_secret_value() == KEY and KEY not in repr(config)
 
 
-@pytest.mark.parametrize("missing", ["setting", "bridge", "zdr_on", "zdr_unknown", "channel", "org"])
+@pytest.mark.parametrize("missing", ["setting", "bridge", "zdr_on", "zdr_unknown", "org"])
 def test_a_turn_gets_no_computer_unless_every_condition_holds(anton_has_computer, monkeypatch, org_switch, missing):
-    from cowork.harnesses.base import ChannelContext
-
     monkeypatch.setattr(svc, "zdr_blocks", lambda user, state: state is not ZdrState.OFF)
     org_switch.off = missing == "org"
     if missing != "bridge":
         runtime_credential.set_computer_bridge(BRIDGE)
     user = _settings(computer_control_enabled=missing != "setting")
     zdr = {"zdr_on": ZdrState.ON, "zdr_unknown": ZdrState.UNKNOWN}.get(missing, ZdrState.OFF)
-    channel = ChannelContext("slack") if missing == "channel" else None
-    assert _turn_config(user, channel_context=channel, zdr=zdr) is None
+    assert _turn_config(user, zdr=zdr) is None
 
 
 def test_without_the_turns_zdr_read_the_harness_reads_it(anton_has_computer, monkeypatch):

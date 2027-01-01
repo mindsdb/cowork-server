@@ -198,22 +198,17 @@ def quiet_lifespan(monkeypatch):
     do with turns stubbed, as tests/turn_shutdown_process_app.py does."""
     import cowork.coding.service as coding_service
 
-    async def _noop(*args, **kwargs):
-        return None
-
     async def _no_model_map():
         return False
 
-    async def _start_channels(app):
-        app.state.channel_ingress = SimpleNamespace(stop_all=_noop)
-        app.state.channel_adapters = SimpleNamespace(shutdown=_noop)
+    async def _noop(*args, **kwargs):
+        return None
 
     monkeypatch.setattr(server, "run_dev_setup", lambda: None)
     monkeypatch.setattr(server, "consume_pending_credential_clear", lambda *args: None)
     monkeypatch.setattr(server, "_warm_agent_runtime", lambda: None)
     monkeypatch.setattr(server, "_warm_model_map_on_boot", _no_model_map)
     monkeypatch.setattr(server, "start_scheduler", lambda: None)
-    monkeypatch.setattr(server, "_start_channels", _start_channels)
     monkeypatch.setattr(server, "_run_artifact_owner_backfill", _noop)
     monkeypatch.setattr(coding_service, "get_coding_service", lambda: SimpleNamespace(close_all=lambda: None))
 
@@ -441,14 +436,14 @@ async def test_turn_keys_are_revoked_even_when_a_later_teardown_step_raises(monk
     monkeypatch.setattr(inference_key, "revoke_all_inference_keys", revoked.append)
 
     async def _fails():
-        raise RuntimeError("adapter shutdown failed")
+        raise RuntimeError("bot close failed")
 
     app = FastAPI()
     runtime_credential.set_minds_credential("session-jwt")
     try:
-        with pytest.raises(RuntimeError, match="adapter shutdown failed"):
+        with pytest.raises(RuntimeError, match="bot close failed"):
             async with server.lifespan(app):
-                app.state.channel_adapters = SimpleNamespace(shutdown=_fails)
+                app.state.teams_bot = SimpleNamespace(aclose=_fails)
     finally:
         held = runtime_credential.get_minds_credential()
         runtime_credential.clear_minds_credential()

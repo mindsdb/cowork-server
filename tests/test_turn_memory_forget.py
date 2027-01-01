@@ -19,7 +19,6 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
 import cowork.handlers.responses as responses_mod
-import cowork.turnqueue.remote_turn as remote_turn_mod
 from cowork.common.settings.app_settings import get_app_settings
 from cowork.common.structured_logging import make_formatter
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope
@@ -39,8 +38,6 @@ from cowork.services.shared_resources import (
     SharedResourceAccess,
     project_memory_resource_key,
 )
-from cowork.turnqueue.remote_turn import remote_turn_events
-from tests.test_remote_turn import _drain, _fake_handler
 from tests.test_responses_remote_backend import _no_workspace_or_memory_units, _remote_handler
 
 
@@ -58,7 +55,7 @@ def _loggers_on(monkeypatch):
     default disable_existing_loggers=True) leaves every logger built before
     it disabled for the rest of the session, and caplog then captures
     nothing from it."""
-    for logger in (memory_mod.logger, responses_mod.logger, remote_turn_mod.logger):
+    for logger in (memory_mod.logger, responses_mod.logger):
         monkeypatch.setattr(logger, "disabled", False)
 
 
@@ -841,69 +838,3 @@ async def test_a_web_turn_applies_the_pods_forget_request(monkeypatch, forget_fi
     applied = [("forget", forget, handler.principal, project_id), ("memory", remember, handler.principal, project_id)]
     assert calls == (applied if forget_first else applied[::-1])
     assert frames[-1] == "CLOSE:completed"
-
-
-async def test_a_channel_turn_applies_the_pods_forget_request(monkeypatch):
-    """Outside org tenancy a channel turn changes memory with no principal,
-    the removal and the write in the order the pod sent them."""
-    from cowork.turnqueue.producer import RemoteWorkspace
-
-    project_id = str(uuid4())
-    workspace = RemoteWorkspace(project_id=project_id, workspace_rel_path="projects/main")
-    calls: list = []
-    _fake_handler(
-        monkeypatch, remote_workspace=lambda s, c: workspace,
-        persist_turn_memory=lambda session, conv_id, entries, principal, dispatch_project_id: calls.append(("memory", entries, principal, dispatch_project_id)),
-    )
-    monkeypatch.setattr(
-        responses_mod.ResponsesHandler, "_persist_turn_memory_forget",
-        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: calls.append(("forget", entries, principal, dispatch_project_id))),
-    )
-    forget = [{"text": "Reply in Spanish", "scope": "global"}]
-    remember = [{"text": "Use metric units", "kind": "always", "scope": "global"}]
-
-    async def fake_replies(**kwargs):
-        yield "progress", {"phase": "workspace_authorized", "workspace_mode": "persistent"}
-        yield "turn_memory_forget", {"entries": forget}
-        yield "turn_memory", {"entries": remember}
-        yield "turn_completed", {}
-
-    monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
-
-    _events, failure = await _drain(remote_turn_events(
-        scope=LOCAL_SCOPE, conv_id=uuid4(), org_id=None, user_id=None,
-        input_text="forget that", model="anton", turn_rows=[],
-    ))
-
-    assert failure is None
-    assert calls == [("forget", forget, None, project_id), ("memory", remember, None, project_id)]
-
-
-async def test_an_org_channel_turn_removes_nothing_and_says_so_at_info(monkeypatch, caplog):
-    """An organization's channel turn has no member, so neither tier takes a
-    removal: the same INFO line as for its memory, and no removal."""
-    calls: list = []
-    _fake_handler(monkeypatch)
-    monkeypatch.setattr(
-        responses_mod.ResponsesHandler, "_persist_turn_memory_forget",
-        staticmethod(lambda session, conv_id, entries, principal, dispatch_project_id: calls.append(entries)),
-    )
-
-    async def fake_replies(**kwargs):
-        yield "turn_memory_forget", {"entries": [{"text": "Reply in Spanish"}]}
-        yield "turn_completed", {}
-
-    monkeypatch.setattr(remote_turn_mod, "stream_remote_replies", fake_replies)
-
-    with caplog.at_level(logging.INFO):
-        _events, failure = await _drain(remote_turn_events(
-            scope=TenantScope(org_mode=True, org_id="org-123"), conv_id=uuid4(), org_id="org-123",
-            user_id=None, input_text="forget that", model="anton", turn_rows=[],
-        ))
-
-    assert failure is None
-    assert calls == []
-    assert [
-        r.getMessage() for r in caplog.records
-        if r.name == remote_turn_mod.logger.name and r.levelno == logging.INFO
-    ] == ["channel turn memory not saved: an organization's channel turn has no member"]

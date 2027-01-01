@@ -379,8 +379,8 @@ def test_the_tool_and_the_stop_route_key_the_same_owner():
 # ── the desktop tool: every gate ──
 
 
-@pytest.mark.parametrize("gate", ["not_desktop", "no_bridge", "old_bridge", "computer_off", "org_off", "zdr",
-                                  "channel", "not_interactive", "none"])
+@pytest.mark.parametrize("gate", ["not_desktop", "no_bridge", "old_bridge", "computer_off", "org_off", "zdr", "not_interactive",
+                                  "none"])
 async def test_the_desktop_tool_is_offered_only_where_the_computer_tool_would_be(monkeypatch, gate):
     from cowork.harnesses.anton_harness import harness
     from cowork.services import computer
@@ -396,7 +396,7 @@ async def test_the_desktop_tool_is_offered_only_where_the_computer_tool_would_be
     monkeypatch.setattr(computer, "organization_off", org_off)
     user = _user(computer_control_enabled=gate != "computer_off")
     offered = await harness._desktop_tool_offered(
-        user, channel_context=object() if gate == "channel" else None, interactive=gate != "not_interactive",
+        user, interactive=gate != "not_interactive",
         zdr=ZdrState.ON if gate == "zdr" else ZdrState.OFF)
     assert offered is (gate == "none")
 

@@ -1,5 +1,5 @@
 """`tool_messages` is opt-in: only the cowork UI renders a tool's message to
-the user. Channel bots and the non-streaming API get only the answer text."""
+the user. The non-streaming API gets only the answer text."""
 from __future__ import annotations
 
 import asyncio

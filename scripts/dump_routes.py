@@ -6,9 +6,8 @@ run with the same tenancy mode the map is scoped to (org):
     COWORK_TENANCY_MODE=org python -m scripts.dump_routes > /tmp/cowork_routes.csv
 
 `cowork.server.create_app()` runs at import time and branches its route set on
-`COWORK_TENANCY_MODE` (default: `local`). Local mode mounts channel-plugin
-webhook routers (`_install_channels` in `cowork/server.py`) that an org
-deployment never exposes, so running this without `COWORK_TENANCY_MODE=org`
+`COWORK_TENANCY_MODE` (default: `local`). Local mode can mount
+routes an org deployment never exposes, so running this without `COWORK_TENANCY_MODE=org`
 set dumps a superset of the surface the map's cowork section is scoped to.
 
 Columns (`path, methods, permission, checks`). The first three match auth's,

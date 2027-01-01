@@ -2319,13 +2319,15 @@ def _standalone_report(*, head: str, markdown: str, stage: str, after: str | Non
     parts = list(sections(markdown=head, stages=True))
     in_findings = False
     matches = []
+    place = None
     for index, (name, _) in enumerate(parts):
         if not name.startswith("### "):
             in_findings = name == "## Findings"
         elif in_findings and name == f"### {stage}":
             matches.append(index)
+        elif in_findings and place is None and after is not None and name == f"### {after}":
+            place = index
     if not matches:
-        place = next((index for index, (name, _) in enumerate(parts) if after is not None and name == f"### {after}"), None)
         while place is not None and place + 1 < len(parts) and re.fullmatch(r"### Session \d+", parts[place + 1][0]):
             place += 1
         if place is None or unclosed_block_end(parts[place][1]) is not None:

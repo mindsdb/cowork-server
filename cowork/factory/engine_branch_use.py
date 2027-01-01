@@ -136,13 +136,16 @@ def park_idle_engine(*, db_uri: str, session_id: str) -> None:
 
 
 def grant_factory_branch_writes(config: "EngineSessionConfig", granted: set[Path], managed: set[Path]) -> None:
-    """Grant a writing engine write access to its verified branch checkouts, in every mode that writes.
+    """Grant a writing engine write access to its verified checkouts, in every mode that writes: the branch checkouts
+    it holds, and the detached folders of a sub-session that may write (``factory_writes_own_folders``).
 
     ``factory_workspaces`` names a branch checkout only while the session holds that branch, so the mode sets
     only what the sandbox lets the task do there, never whether the session may use the folder. A Read only
-    task reads its folders through the Factory's read grant instead.
+    task reads its folders through the Factory's read grant instead, and any other agent's detached folder gets no
+    write grant in any mode.
     """
     if config.factory_mcp and config.permission_mode != PermissionMode.read_only:
-        paths = {path for path in map(Path, config.factory_workspaces) if is_factory_branch_key(path.parent.name)}
+        paths = {path for path in map(Path, config.factory_workspaces)
+                 if config.factory_writes_own_folders or is_factory_branch_key(path.parent.name)}
         granted.update(paths)
         managed.update(paths)

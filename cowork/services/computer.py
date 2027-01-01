@@ -13,7 +13,7 @@ browser. Nothing here calls the bridge: only anton does, in-process.
 A turn gets the tool only when every one of these holds
 (``computer_reason``): the request says ``computer: true``, anton has the
 tool, the person turned ``computer_control_enabled`` on, the app registered a
-bridge, the turn is no channel turn, the organization didn't turn the agent's
+bridge, the organization didn't turn the agent's
 browser off (its switch stands for the computer's too, for now), and the
 account is not under zero data retention, since the tool sends screenshots of
 the computer to the model. Such a turn always goes to the agent: the route gate

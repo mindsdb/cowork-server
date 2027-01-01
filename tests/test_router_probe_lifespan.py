@@ -53,8 +53,6 @@ async def test_factory_desktop_read_is_ready_while_turns_wait_for_shared_imports
     monkeypatch.setattr("cowork.handlers.responses.ResponsesHandler", turn_handler)
     reached = asyncio.Event()
     monkeypatch.setattr(responses, "_refuse_while_answering", AsyncMock(side_effect=lambda **kw: reached.set()))
-    channel = app.state.channel_runtime
-    monkeypatch.setattr(channel, "_handle_locked", AsyncMock())
     monkeypatch.setattr(scheduler, "execute_schedule", AsyncMock())
     monkeypatch.setattr(scheduler._admission, "release", lambda: None)
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 44000))
@@ -75,21 +73,17 @@ async def test_factory_desktop_read_is_ready_while_turns_wait_for_shared_imports
                 reached.clear()
                 waiting = post()
                 scheduled = asyncio.create_task(scheduler.run_admitted(None, agent_warmup=scheduled_task[0]))
-                event = SimpleNamespace(address=SimpleNamespace(platform_id="fixture", thread_id="test"))
-                inbound = asyncio.create_task(channel.handle("fixture", event))
                 await asyncio.wait_for(reached.wait(), 1)
                 version = await client.get("/api/v1/factory/version")
                 assert version.status_code == 200 and version.json()["rule_cards"]
                 assert not waiting.done() and not requests
                 scheduler.execute_schedule.assert_not_awaited()
-                channel._handle_locked.assert_not_awaited()
             finally:
                 release.set()
             assert (await waiting).json() == {"answer": "ready"}
-            await asyncio.gather(scheduled, inbound)
+            await scheduled
             assert requests == ["constructed"]
             scheduler.execute_schedule.assert_awaited_once()
-            channel._handle_locked.assert_awaited_once()
     assert app.state.agent_warmup is None
 
 
@@ -250,9 +244,7 @@ def boot(monkeypatch):
     monkeypatch.setattr(server, "_warm_agent_runtime", lambda: None)
     monkeypatch.setattr(server, "_warm_model_map_on_boot", AsyncMock(return_value=False))
     monkeypatch.setattr(server, "start_scheduler", lambda: None)
-    monkeypatch.setattr(server, "_start_channels", AsyncMock())
     monkeypatch.setattr(server, "_run_artifact_owner_backfill", AsyncMock())
-    monkeypatch.setattr("cowork.channels.ingress.start_reconciler", lambda *args: None)
     # The sweep walks every project left in the shared test DB by earlier tests;
     # on a slow runner that alone outran the probe test's 2 s budget.
     monkeypatch.setattr(
@@ -303,10 +295,10 @@ async def test_probe_starts_after_bootstrap_without_blocking_and_is_drained_at_s
             await asyncio.sleep(0)
             stopped.set()
 
-    async def stop_ingress():
+    async def drain_pushes(**_kwargs):
         assert stopped.is_set()
 
-    monkeypatch.setattr(app.state.channel_ingress, "stop_all", stop_ingress)
+    monkeypatch.setattr("cowork.services.push.dispatch.drain_background_tasks", drain_pushes)
     probe_module.run_router_startup_probe.side_effect = waiting_probe
     # The limit only catches a hang: startup also starts and awaits Factory's
     # hook listener, which takes more than 2 s on a loaded runner.

@@ -89,7 +89,6 @@ from cowork.turnqueue.models import (
 )
 from cowork.streaming.cancellation import stop_controller_turn
 from cowork.streaming.liveness import WORKER_ALIVE_PHASE
-from cowork.streaming.turn_index import record_channel_turn
 from cowork.turnqueue.redis_client import (
     REDIS_BLOCK_MS,
     cancel_cause_key,
@@ -407,7 +406,7 @@ def _build_llm_block(
 
 
 class TurnLlm(NamedTuple):
-    """A web or channel turn's llm block, with what the job needs to know about its key."""
+    """A turn's llm block, with what the job needs to know about its key."""
 
     block: dict
     #: The key's public prefix, which auth binds datasource and custom API
@@ -991,7 +990,7 @@ async def _mint_custom_api_block(*, scope: TenantScope, correlation_id: str, tur
     """The member's custom API connections for this turn, with grants bound to its turn key.
 
     None, logged, when the turn cannot carry them: outside org mode, the
-    setting off, no turn key prefix (a channel turn), no producer key, a
+    setting off, no turn key prefix, no producer key, a
     listing that failed or contradicts itself, or a grant call auth refused.
     The turn then runs without custom connections. Only a grant answer that
     contradicts this turn fails it.
@@ -1511,7 +1510,7 @@ def step_stream_events(data: dict) -> list:
     # `addon` steps (ENG-4194) are relayed only after a check this sync
     # mapping can't make: that the addon is one this server accepted for the
     # turn (turnqueue.addons.relay_addon_step, which the web turn's relay
-    # calls). A channel turn takes no mid-task messages, so it renders none.
+    # calls).
     # `ask_user_answer_rejected` is the pod's verdict on one answer; only
     # /answer reads it (turnqueue/answers.py), nothing renders it.
     return []
@@ -1752,10 +1751,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     when the worker goes quiet past the idle timeout).
     `correlation_id`/`llm` reuse a turn key the routing gate already minted
     (mint_turn_llm), with its prefix and the lifetime auth minted it for.
-    `interactive` tells the pod it may ask `ask_user` questions (web UI turns;
-    channel turns never).
+    `interactive` tells the pod it may ask `ask_user` questions (web UI turns).
     `tool_messages` tells the pod the client renders a tool's message to the
-    user (the cowork UI does; channel turns never).
+    user (the cowork UI does).
     `memory_writable` tells the pod whether this server applies the memory
     saves and removals it sends (cowork.handlers.responses.turn_memory_writable);
     with False its memory tools answer that memory is read-only. Required, so
@@ -1767,14 +1765,14 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     `preview_checks` lets the pod's artifact editor ask the app's open
     preview whether an edit runs (ENG-4227, turnqueue/preview_checks.py).
     Only with `interactive`: the answer reaches the pod on the stdin an
-    interactive turn keeps open. Channel turns never.
+    interactive turn keeps open.
     `host_tools` are tools this server runs for the pod
     (turnqueue/host_tools.py), sent only with `interactive`: their answers
     reach the pod on the stdin an interactive turn keeps open, and only for
     a persistent workspace: the doc tools write into the project's folder from
     this server whatever the pod mounts, but without artifact.manage the
     caller may not change artifacts, and the turn end records nothing for a
-    workspace that is not persistent. Channel turns never send them.
+    workspace that is not persistent.
     `writable_artifacts` are the slugs of the project's artifacts the turn's
     user owns, newest first (artifact_writable). scratchpad-controller
     mounts them writable when it keeps the shared artifacts root read-only.
@@ -1816,8 +1814,7 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
             else "ephemeral"
         )
     except product_permissions.ProductPermissionUnavailable as exc:
-        # Raised to every caller, a channel turn and a scheduled run among
-        # them, so it is logged here, before any of them answers it.
+        # Raised to every caller, a scheduled run among them, so it is logged here, before any of them answers it.
         product_permissions.report_permission_unavailable(exc)
         raise
     r = get_redis()
@@ -1989,9 +1986,9 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
     from cowork.db.units import run_on_unit_threads
 
     # The organization's Jev opt-out and per-task limits, read here so every
-    # remote turn carries them: web UI, scheduled and channel turns alike. Off
-    # the loop: a turn with no settings snapshot, such as a channel turn, reads
-    # them through a session of its own.
+    # remote turn carries them: web UI and scheduled turns alike. Off the
+    # loop: a turn with no settings snapshot reads them through a session of
+    # its own.
     turn_settings = await run_on_unit_threads(partial(get_user_settings, scope))
     jev_decisions = getattr(turn_settings, "jev_decisions_enabled", True) is not False
     jev_classify = getattr(turn_settings, "jev_classify_enabled", True) is not False
@@ -2092,8 +2089,8 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
               "preview_policy": preview_policy(),
               **({"memory": memory_block} if memory_block else {}),
               # False when this server drops every memory save and removal
-              # the turn sends: memory off, its mode "off", a comparison side
-              # or an organization's channel turn. The pod's memory tools then
+              # the turn sends: memory off, its mode "off" or a comparison
+              # side. The pod's memory tools then
               # answer read-only. A controller or pod that predates the field
               # keeps memory writable, as before.
               "memory_writable": memory_writable,
@@ -2159,17 +2156,6 @@ async def stream_remote_replies(*, conversation_id: str, org_id: str | None,
         params=params,
     )
     last_id = await enqueue_job(r=r, job=job, jobs_stream=settings.jobs_stream, turn_id=str(turn_id))
-    # Any replica can now find this turn: its turn_id to open the buffer, its
-    # correlation_id to cancel it, its org to authorize the caller. Recorded
-    # here rather than after the first buffer record, because this generator
-    # does not own the buffer; _shared_turn covers the gap between the two.
-    # A turn with a run id was recorded by RunRegistry.start, which holds the
-    # conversation's claim; one without is skipped while such a run holds it.
-    if run_id is None:
-        await record_channel_turn(
-            conversation_id=conversation_id, turn_id=turn_id, correlation_id=corr,
-            org_id=org_id, user_id=user_id, client=r,
-        )
 
     authorized_workspace_mode = None
     idle_timeout = settings.reply_idle_timeout_seconds

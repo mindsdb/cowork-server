@@ -78,7 +78,7 @@ def changer_for(scope: TenantScope | None, *, resource: PersonalResource) -> Cha
 def turn_changer_for(scope: TenantScope | None, *, resource: PersonalResource) -> Changer | None:
     """Who creates and changes ``resource`` in an agent turn under ``scope``:
     the person, as changer_for has it. A turn with no person, such as a
-    scheduled run where schedules are shared or a channel's turn, is no
+    scheduled run where schedules are shared, is no
     operator: in the deployment's base store it changes nothing that already
     exists, and what it creates records no creator."""
     changer = changer_for(scope, resource=resource)
