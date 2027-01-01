@@ -586,7 +586,7 @@ def _credential_refusal(answer: Any) -> str | None:
         text = answer.strip()
         if not _FORM_FIELDS.fullmatch(text):
             return _ONLY_CREDENTIALS if _BARE_CREDENTIAL.fullmatch(text) else None
-        answer = dict(parse_qsl(text))
+        answer = dict(parse_qsl(text, keep_blank_values=True))
     kinds = set(_leaf_kinds(answer))
     if "token" in kinds:
         return "The data step's answer is a token, not data."
@@ -666,7 +666,7 @@ def judge(
     refusal = _credential_refusal(parsed)
     if refusal is not None:
         raise ConnectorTestError(refusal)
-    if any(guard.echoes(s) for s in _walk(parsed)):
+    if guard.echoes(text) or any(guard.echoes(s) for s in _walk(parsed)):
         raise ConnectorTestError("The data step's answer repeats a credential, so it was not shown.")
     counter = [0]
     masked = _mask(parsed, guard, counter)

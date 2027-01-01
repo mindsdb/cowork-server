@@ -1087,6 +1087,11 @@ class TestTheAnswerMustLookLikeData:
             await run(api=Api(data=body))
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", ["access_token=&status=failed", "token=&message=denied", "access_token=&token_type="])
+    async def test_an_empty_credential_in_form_fields_is_refused(self, raw):
+        await refused("no data besides credentials", api=Api(raw=raw.encode()))
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("body", [
         FRESH, BASE64, BASE64.replace("A==", "Hh="), f"Bearer {FRESH}", f"1|{FRESH}", f"sk:{FRESH}",
         f"bearer {FRESH}", "a" * 20, f"token={FRESH}", f"token={FRESH}&expires_in=3600\n",
@@ -1131,10 +1136,10 @@ class TestTheAnswerMustLookLikeData:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("raw", [
         "sku,qty\nA-1,2\nA-2,5\n", "id,name,created_at_timestamp", "https://example.com/files/report-2027-01.csv",
-        "status=ok&count=12&region=eu-west", "report=orders-of-january", "a" * 19, "2027-01-01T00:00:00.000+00:00",
+        "status=ok&count=12&region=eu-west", "report=orders-of-january", "access_token=&count=3", "abcdefghi:" + "a" * 20, "a" * 19, "2027-01-01T00:00:00.000+00:00",
         "someone.with.a.long.name@example.com", "sku|qty|price|colour|stock", "arn:aws:s3:::example-bucket/reports/january",
         "\u672c\u65e5\u306e\u6ce8\u6587\u306f\u4e09\u4ef6\u3042\u308a\u307e\u3059" * 2, '{"a": 1}\n{"a":' + "[" * 200_000,
-    ], ids=["csv", "csv header", "web address", "form fields", "one form field", "short word", "time", "e-mail address",
+    ], ids=["csv", "csv header", "web address", "form fields", "one form field", "empty token beside a field", "long prefix", "short word", "time", "e-mail address",
             "piped names", "resource name", "japanese", "line nested too deep"])
     async def test_data_in_plain_text_still_passes(self, raw):
         outcome, _ = await run(api=Api(raw=raw.encode()))
@@ -1199,6 +1204,12 @@ class TestCredentialsNeverComeBack:
     async def test_an_echoed_secret_refuses_the_answer(self, echo):
         raw = ('{"rows": [{"sku": "A-1", "note": "' + echo + '"}]}').encode()
         await refused("repeats a credential", api=Api(raw=raw))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", ["123456.50\n7", '{"balance": 123456.50}'], ids=["one value per line", "one object"])
+    async def test_a_secret_written_as_a_number_refuses_the_answer(self, raw):
+        with pytest.raises(ConnectorTestError, match="repeats a credential"):
+            await run(values={**VALUES, "client_secret": "123456.50"}, api=Api(raw=raw.encode()))
 
     @pytest.mark.asyncio
     async def test_a_secret_used_as_a_key_refuses_the_answer(self):
