@@ -239,7 +239,7 @@ def test_the_mirrored_tray_values():
     assert contract.FACTORY_TRAY_PREVIEW_PATH == "/api/v1/factory/library/tray/preview"
     assert contract.TRAY_CODEX_ENGINE_MAX_CHARS == 200_000
     assert contract.TRAY_CODEX_TAB_MAX_CHARS == 1_048_576
-    assert contract.TRAY_CODEX_TAB_PROMPT_MAX_BYTES == 262_144
+    assert contract.TRAY_CODEX_TAB_PROMPT_MAX_BYTES == 120_000
     assert contract.TRAY_TYPED_MAX_CHARS == 16_000
     assert contract.TRAY_NOTE_MAX_CHARS == 4_000
     assert contract.TRAY_SEND_MAX_NOTES == 200
