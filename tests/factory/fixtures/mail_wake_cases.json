@@ -1,0 +1,13 @@
+[
+  {"name":"ordinary-to-ordinary","sender_harness":"claude_code","sender_mode":"default","receiver_mode":"default","bypass_available":false,"exit_code":2},
+  {"name":"ordinary-to-plan","sender_harness":"claude_code","sender_mode":"default","receiver_mode":"plan","bypass_available":false,"exit_code":2},
+  {"name":"ordinary-to-plan-with-bypass","sender_harness":"claude_code","sender_mode":"default","receiver_mode":"plan","bypass_available":true,"exit_code":0},
+  {"name":"ordinary-to-legacy-plan","sender_harness":"claude_code","sender_mode":"default","receiver_mode":"plan","bypass_available":null,"exit_code":0},
+  {"name":"ordinary-to-bypass","sender_harness":"claude_code","sender_mode":"default","receiver_mode":"bypassPermissions","bypass_available":false,"exit_code":0},
+  {"name":"bypass-to-bypass","sender_harness":"claude_code","sender_mode":"bypassPermissions","receiver_mode":"bypassPermissions","bypass_available":true,"exit_code":2},
+  {"name":"plan-sender-to-bypass","sender_harness":"claude_code","sender_mode":"plan","receiver_mode":"bypassPermissions","bypass_available":true,"exit_code":0},
+  {"name":"anton-to-bypass","sender_harness":"anton","sender_mode":null,"receiver_mode":"bypassPermissions","bypass_available":true,"exit_code":0},
+  {"name":"codex-hook-bypass-to-bypass","sender_harness":"codex_tab","sender_mode":"bypassPermissions","receiver_mode":"bypassPermissions","bypass_available":true,"exit_code":2},
+  {"name":"codex-engine-approved-workspace","sender_harness":"codex_engine","sender_mode":"workspace","receiver_mode":"bypassPermissions","bypass_available":true,"exit_code":2},
+  {"name":"codex-engine-supervised","sender_harness":"codex_engine","sender_mode":"supervised","receiver_mode":"bypassPermissions","bypass_available":true,"exit_code":0}
+]

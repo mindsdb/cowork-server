@@ -27,7 +27,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 
 from redis.exceptions import RedisError
@@ -48,6 +48,10 @@ from cowork.turnqueue.addons import (
 )
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from cowork.factory.anton_events import AntonTurnObserver
+
 
 # Why POST /addon queued a message rather than add it to the running turn.
 # The app keeps a queued message as the next task either way; the reason is
@@ -331,6 +335,7 @@ async def _ask_jev(
     refusal = await _staged(deadline, "jev_timeout", partial(
         _jev_refusal,
         conversation_id=channel.conversation_id,
+        **({"usage_observer": channel.usage_observer} if channel.usage_observer is not None else {}),
         task=channel.task,
         progress=channel.progress(),
         added=channel.added_texts(),
@@ -349,6 +354,7 @@ async def _ask_jev(
 async def _jev_refusal(
     *, conversation_id: str, task: str, progress: list[str], added: list[str], text: str, scope: TenantScope,
     deadline: float | None = None, queue_settings: TurnQueueSettings | None = None, org_bearer: str = "",
+    usage_observer: AntonTurnObserver | None = None,
 ) -> dict | None:
     """Ask Jev whether *text* belongs to the running task. None when it does,
     else the queued response saying why not. *queue_settings* is the
@@ -405,6 +411,7 @@ async def _jev_refusal(
             target=target, model=model, conversation_id=conversation_id,
             task=task, progress=progress, added=added, text=text, queue_settings=queue_settings,
             timeout_s=timeout_s,
+            **({"usage_observer": usage_observer} if usage_observer is not None else {}),
         )
     finally:
         if minted_for is not None:
@@ -439,6 +446,7 @@ def minted_key_ttl(settings: TurnQueueSettings) -> int:
 async def _ask_jev_with(
     *, target: jev_route.JevTarget, model: str, conversation_id: str, task: str,
     progress: list[str], added: list[str], text: str, queue_settings: TurnQueueSettings, timeout_s: float,
+    usage_observer: AntonTurnObserver | None = None,
 ) -> dict | None:
     # Scrubbed like the route gate's history: the state leaves this server.
     # The task and each added message are cut to MAX_ADDON_CHARS (the new
@@ -464,6 +472,7 @@ async def _ask_jev_with(
             model=model,
             timeout_seconds=timeout_s,
             min_p_add=queue_settings.addon_min_p_add,
+            **({"usage_observer": usage_observer} if usage_observer is not None else {}),
         )
     finally:
         reset_trace_context(token)

@@ -20,6 +20,7 @@ def test_new_untracked_file_is_reported_once_before_completion(tmp_path: Path) -
     session._finish_cancel_watchdog = Mock()
     session._reap_turn_commands = Mock()
     session._goal_states = {}
+    session._compaction_states = {}
     session._file_baselines = {"turn": {repo: untracked(repo)}}
     (repo / "ignored.txt").write_text("ignored")
     (repo / "local-only.txt").write_text("LOCAL")

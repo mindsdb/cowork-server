@@ -1226,6 +1226,8 @@ async def test_a_remote_answer_holds_no_connection_while_the_pod_answers(monkeyp
     are awaited. The memory, compaction and artifact the pod reports are
     saved, and every checkout, the end-of-turn artifact index included, runs
     off the event loop's thread, one per thread."""
+    # This turn saves memory, which is off by default.
+    monkeypatch.setenv("MEMORY_MODE", "autopilot")
     _turns_go_to_the_remote_backend(monkeypatch)
     engine = _app_engine()
     pool = engine.pool

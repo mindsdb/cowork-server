@@ -6,6 +6,8 @@ import sqlalchemy as sa
 from anton.core.tools.skill_format import AgentSkill
 from sqlmodel import Field
 
+from cowork.factory.starter_skills import FACTORY_BUILTIN_ORIGIN, FACTORY_SKILL_SLUGS
+
 from .base import BaseSQLModel
 
 
@@ -25,6 +27,11 @@ META_MANAGED_BY = "managed_by"
 # In MindsHub mode it is also the scope's person, and tells a skill made
 # since sharing from one that predates it when the skill has no skill_access
 # row. Who a skill is shared with is that row's (cowork.models.skill_access).
+
+
+def is_factory_skill(metadata: dict[str, str]) -> bool:
+    """Both a shipped starter and its personal copies carry the original built-in's slug."""
+    return metadata.get(FACTORY_BUILTIN_ORIGIN) in FACTORY_SKILL_SLUGS
 
 
 class Skill(AgentSkill):

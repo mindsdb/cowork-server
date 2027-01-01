@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -150,8 +150,9 @@ def effective_access_mode(root: Path, engine: str, name: str, fields: dict) -> s
     return mode if mode in ACCESS_MODES else "read"
 
 
-def _secure_keys_naming_token(secure_keys: Any, fields: dict) -> list[str] | None:
-    """A record's ``secure_keys`` that anton reads as covering a held token.
+def secure_keys_naming(*, secure_keys: Any, fields: Mapping[str, Any], names: Iterable[str]) -> list[str] | None:
+    """A record's ``secure_keys`` that anton reads as covering each of
+    ``names`` the record's ``fields`` hold, such as a held token.
 
     anton takes an explicit list as authoritative, so a token it doesn't name
     would be neither scrubbed nor withheld. Agent code can write the file:
@@ -159,9 +160,8 @@ def _secure_keys_naming_token(secure_keys: Any, fields: dict) -> list[str] | Non
     treats every field named like a token as secret."""
     if not isinstance(secure_keys, list) or not all(isinstance(key, str) for key in secure_keys):
         return None
-    if "access_token" in fields and "access_token" not in secure_keys:
-        return [*secure_keys, "access_token"]
-    return secure_keys
+    missing = [name for name in dict.fromkeys(names) if name in fields and name not in secure_keys]
+    return [*secure_keys, *missing] if missing else secure_keys
 
 
 class AppHeldVault(FilteredDataVault):
@@ -255,7 +255,8 @@ class AppHeldVault(FilteredDataVault):
             # The token is here for the scrub; its expiry would only make the
             # agent's listing name a variable no environment has.
             fields.pop("expires_at", None)
-        return {**record, "fields": fields, "secure_keys": _secure_keys_naming_token(record.get("secure_keys"), fields)}
+        secure_keys = secure_keys_naming(secure_keys=record.get("secure_keys"), fields=fields, names=("access_token",))
+        return {**record, "fields": fields, "secure_keys": secure_keys}
 
     def for_connecting(self) -> AppHeldVault:
         """The connecting view anton's connect_new_datasource matches against,

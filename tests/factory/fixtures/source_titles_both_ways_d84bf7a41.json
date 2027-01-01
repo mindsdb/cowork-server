@@ -1,0 +1,390 @@
+{
+ "commit": "d84bf7a41c316f1da4fe6b270a2d4c2bf301216d",
+ "outcomes": [
+  {
+   "text": "https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "ENG-1234"
+   ],
+   "title": "ENG-1234"
+  },
+  {
+   "text": "https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows\n\nContinue this ticket from a stopped session. Read its report first.",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "ENG-1234"
+   ],
+   "title": "Continue this ticket from a stopped session."
+  },
+  {
+   "text": "Pick this up and keep the old CSV format: https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "ENG-1234"
+   ],
+   "title": "Pick this up and keep the old CSV format"
+  },
+  {
+   "text": "[ENG-1234 Export drops empty rows](https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows)",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "ENG-1234"
+   ],
+   "title": "[ENG-1234 Export drops empty…"
+  },
+  {
+   "text": "https://github.com/acme/alpha/issues/7",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "acme/alpha#7"
+   ],
+   "title": "acme/alpha#7"
+  },
+  {
+   "text": "https://github.com/acme/alpha/issues/7\nOnly the UTF-16 half. Leave the rest.",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "acme/alpha#7"
+   ],
+   "title": "Only the UTF-16 half."
+  },
+  {
+   "text": "https://github.com/acme/alpha/pull/4",
+   "kind": "pr_review",
+   "stopped_on": [],
+   "links": [
+    "acme/alpha#4"
+   ],
+   "title": "acme/alpha#4"
+  },
+  {
+   "text": "https://github.com/acme/alpha/pull/4\nLook hard at the redirect's allow list.",
+   "kind": "pr_review",
+   "stopped_on": [],
+   "links": [
+    "acme/alpha#4"
+   ],
+   "title": "Look hard at the redirect's allow list."
+  },
+  {
+   "text": "https://github.com/acme/alpha/pull/4",
+   "kind": "pr_fix",
+   "stopped_on": [],
+   "links": [
+    "acme/alpha#4"
+   ],
+   "title": "acme/alpha#4"
+  },
+  {
+   "text": "https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows\nhttps://github.com/acme/alpha/issues/7",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "ENG-1234",
+    "acme/alpha#7"
+   ],
+   "title": "https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows"
+  },
+  {
+   "text": "https://github.com/acme/alpha/issues/7\nhttps://linear.app/acme/issue/ENG-1234/export-drops-empty-rows",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "acme/alpha#7",
+    "ENG-1234"
+   ],
+   "title": "https://github.com/acme/alpha/issues/7"
+  },
+  {
+   "text": "ENG-1234",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "ENG-1234"
+  },
+  {
+   "text": "eng-1234",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "eng-1234"
+  },
+  {
+   "text": "Fix ENG-1234",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Fix ENG-1234"
+  },
+  {
+   "text": "Fix ENG-1234 before the release.",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Fix ENG-1234 before the release."
+  },
+  {
+   "text": "ENG-1234: the export drops empty rows",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "ENG-1234: the export drops empty rows"
+  },
+  {
+   "text": "**ENG-1234** the export drops empty rows",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "**ENG-1234** the export drops empty rows"
+  },
+  {
+   "text": "Work on ENG-1234. Keep the public API as it is and add a test for the last row.",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Work on ENG-1234."
+  },
+  {
+   "text": "The export drops empty rows.\n\nTicket: ENG-1234",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "The export drops empty rows."
+  },
+  {
+   "text": "The export drops empty rows.\n\nENG-1234",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "The export drops empty rows."
+  },
+  {
+   "text": "ENG-1234\nENG-1235",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "ENG-1234"
+  },
+  {
+   "text": "Fix ENG-1234 and ENG-1235",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Fix ENG-1234 and ENG-1235"
+  },
+  {
+   "text": "work on eng-1234",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "work on eng-1234"
+  },
+  {
+   "text": "ENG-1234 https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "ENG-1234"
+   ],
+   "title": "ENG-1234 https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows"
+  },
+  {
+   "text": "Decode UTF-8 and UTF-16 the same way for ENG-1234",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Decode UTF-8 and UTF-16 the same way for ENG-1234"
+  },
+  {
+   "text": "Fix ENG-1234.\n\nRelated:\n- ENG-9",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Fix ENG-1234."
+  },
+  {
+   "text": "ENG-1234\n\nIt broke when ENG-9 landed.",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "ENG-1234"
+  },
+  {
+   "text": "ENG-99999",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "ENG-99999"
+  },
+  {
+   "text": "Fix ENG-99999 before the release",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Fix ENG-99999 before the release"
+  },
+  {
+   "text": "OPS-77",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "OPS-77"
+  },
+  {
+   "text": "ENG-1234\nENG-99999",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "ENG-1234"
+  },
+  {
+   "text": "Decode UTF-8 file names in the importer",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Decode UTF-8 file names in the importer"
+  },
+  {
+   "text": "Replace SHA-1 with SHA-256 in the upload check",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Replace SHA-1 with SHA-256 in the upload check"
+  },
+  {
+   "text": "Write every date as ISO-8601",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Write every date as ISO-8601"
+  },
+  {
+   "text": "Move the summary step to GPT-5",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Move the summary step to GPT-5"
+  },
+  {
+   "text": "Patch CVE-2026-1234 in the image parser",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Patch CVE-2026-1234 in the image parser"
+  },
+  {
+   "text": "Rebase feat/ENG-1234-export on factory-m0 and fix the conflicts",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Rebase feat/ENG-1234-export on factory-m0 and fix the conflicts"
+  },
+  {
+   "text": "Rename the `ENG-1234` fixture to `ENG-1`",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Rename the `ENG-1234` fixture to `ENG-1`"
+  },
+  {
+   "text": "Find why this fails:\n```\nERROR sync ENG-1234 timed out\n```",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Find why this fails:"
+  },
+  {
+   "text": "Write the release notes from this log:\na1b2c3 fix: rows (ENG-1234)\nd4e5f6 feat: retry (ENG-1235)",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Write the release notes from this log:"
+  },
+  {
+   "text": "The HTTP-404 page shows no way back",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "The HTTP-404 page shows no way back"
+  },
+  {
+   "text": "Add CSV export, the same way ENG-9 did it for JSON",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Add CSV export, the same way ENG-9 did it for JSON"
+  },
+  {
+   "text": "Follow-up to ENG-9: the export also needs a header row",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Follow-up to ENG-9: the export also needs a header row"
+  },
+  {
+   "text": "Revert what ENG-1235 changed in the retry loop",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Revert what ENG-1235 changed in the retry loop"
+  },
+  {
+   "text": "https://linear.app/acme/issue/ENG-1234/export-drops-empty-rows\nIt broke when ENG-9 landed.",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [
+    "ENG-1234"
+   ],
+   "title": "It broke when ENG-9 landed."
+  },
+  {
+   "text": "Build the CSV export. Out of scope: ENG-9",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Build the CSV export."
+  },
+  {
+   "text": "The export drops empty rows. It started on Monday.",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "The export drops empty rows."
+  },
+  {
+   "text": "Add a dark mode toggle to Settings",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "Add a dark mode toggle to Settings"
+  },
+  {
+   "text": "Why does the sync job run twice?",
+   "kind": "general",
+   "stopped_on": [],
+   "links": [],
+   "title": "Why does the sync job run twice?"
+  },
+  {
+   "text": "![ENG-1234 screenshot](../images/a.png)\nThe button overlaps the title",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "The button overlaps the title"
+  },
+  {
+   "text": "See https://example.com/ENG-1234 for the old behavior and restore it",
+   "kind": "small_fix",
+   "stopped_on": [],
+   "links": [],
+   "title": "See https://example.com/ENG-1234 for the old behavior and restore it"
+  }
+ ]
+}

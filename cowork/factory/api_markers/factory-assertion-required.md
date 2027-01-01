@@ -1,0 +1,1 @@
+Every route in `FACTORY_SIGNED_IN_ROUTES`, the contract's list of the routes that need desktop main's `X-Cowork-Factory-Signed-In: 1`, answers 401 `factory_assertion_required` when the sidecar holds a Factory owner and the request lacks that header, and keeps 401 `signed_in_account_required` for a sidecar with no owner.

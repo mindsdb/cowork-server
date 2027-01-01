@@ -1,0 +1,259 @@
+{
+ "commit": "08fd3765f18f11e1ebacb1ca72f56eabf7f3a361",
+ "runs": [
+  {
+   "case": "expires_claude_code",
+   "steps": [
+    "question's call: no answer, and it stays in the Inbox"
+   ],
+   "cards": [
+    "question"
+   ]
+  },
+  {
+   "case": "expires_codex_tab",
+   "steps": [
+    "question's call: no answer, and it stays in the Inbox"
+   ],
+   "cards": [
+    "question"
+   ]
+  },
+  {
+   "case": "expires_codex_engine",
+   "steps": [
+    "question's call: no answer"
+   ],
+   "cards": []
+  },
+  {
+   "case": "answered_in_time_claude_code",
+   "steps": [
+    "question: open, 4 minutes left",
+    "answer question: open",
+    "question's call: answered"
+   ],
+   "cards": []
+  },
+  {
+   "case": "answered_in_time_codex_tab",
+   "steps": [
+    "question: open, 4 minutes left",
+    "answer question: open",
+    "question's call: answered"
+   ],
+   "cards": []
+  },
+  {
+   "case": "answered_in_time_codex_engine",
+   "steps": [
+    "question: open, 4 minutes left",
+    "answer question: open",
+    "question's call: answered"
+   ],
+   "cards": []
+  },
+  {
+   "case": "crash_codex_engine",
+   "steps": [
+    "crash",
+    "question: withdrawn"
+   ],
+   "cards": []
+  },
+  {
+   "case": "held_by_a_question_claude_code",
+   "steps": [
+    "answer first: open",
+    "first's call: answered",
+    "question: open, 6 minutes left",
+    "question: expired",
+    "answer question: 409",
+    "question's call: no answer, and it stays in the Inbox"
+   ],
+   "cards": [
+    "question"
+   ]
+  },
+  {
+   "case": "held_by_a_question_codex_tab",
+   "steps": [
+    "answer first: open",
+    "first's call: answered",
+    "question: open, 6 minutes left",
+    "question: expired",
+    "answer question: 409",
+    "question's call: no answer, and it stays in the Inbox"
+   ],
+   "cards": [
+    "question"
+   ]
+  },
+  {
+   "case": "held_by_a_question_codex_engine",
+   "steps": [
+    "answer first: open",
+    "first's call: answered",
+    "question: open, 6 minutes left",
+    "question: expired",
+    "answer question: 409",
+    "question's call: no answer"
+   ],
+   "cards": []
+  },
+  {
+   "case": "held_by_an_expiring_request_codex_tab",
+   "steps": [
+    "draft_pr: expired",
+    "question: open, 0 minutes left",
+    "question: expired",
+    "answer question: 409",
+    "question's call: no answer, and it stays in the Inbox"
+   ],
+   "cards": [
+    "draft_pr",
+    "question"
+   ]
+  },
+  {
+   "case": "held_by_an_expiring_request_codex_engine",
+   "steps": [
+    "draft_pr: expired",
+    "question: open, 0 minutes left",
+    "question: expired",
+    "answer question: 409",
+    "question's call: no answer"
+   ],
+   "cards": []
+  },
+  {
+   "case": "held_for_hours_by_a_sign_off",
+   "steps": [
+    "question: expired",
+    "question: expired",
+    "question's call: no answer, and it stays in the Inbox"
+   ],
+   "cards": [
+    "question"
+   ]
+  },
+  {
+   "case": "released_and_left",
+   "steps": [
+    "answer first: open",
+    "first's call: answered",
+    "question's call: no answer"
+   ],
+   "cards": []
+  },
+  {
+   "case": "held_for_a_day",
+   "steps": [
+    "question: expired",
+    "question's call: no answer, and it stays in the Inbox",
+    "sign_off: open, its time not started"
+   ],
+   "cards": [
+    "question"
+   ]
+  },
+  {
+   "case": "three_in_line",
+   "steps": [
+    "answer first: open",
+    "first's call: answered",
+    "second: open, 2 minutes left",
+    "third: open, 2 minutes left",
+    "second's call: no answer",
+    "third: expired",
+    "third's call: no answer"
+   ],
+   "cards": []
+  },
+  {
+   "case": "restart_while_held",
+   "steps": [
+    "crash",
+    "retry: expired",
+    "retry's call: no answer, and it stays in the Inbox"
+   ],
+   "cards": [
+    "retry"
+   ]
+  },
+  {
+   "case": "older_tab",
+   "steps": [
+    "answer first: open",
+    "first's call: answered",
+    "question: open, 10 minutes left",
+    "question's call: no answer, and it stays in the Inbox"
+   ],
+   "cards": [
+    "question"
+   ]
+  },
+  {
+   "case": "later_asks",
+   "steps": [
+    "question: open, 6 minutes left",
+    "later's call: no answer",
+    "question: open, 6 minutes left",
+    "answer question: open",
+    "question's call: answered"
+   ],
+   "cards": []
+  },
+  {
+   "case": "asks_that_hold_nothing",
+   "steps": [
+    "question: open, 10 minutes left",
+    "answer question: open",
+    "question's call: answered"
+   ],
+   "cards": []
+  },
+  {
+   "case": "question_after_a_kept_card",
+   "steps": [
+    "first's call: no answer, and it stays in the Inbox",
+    "question: open, 10 minutes left",
+    "answer question: open",
+    "question's call: answered"
+   ],
+   "cards": [
+    "first"
+   ]
+  },
+  {
+   "case": "canceled_while_held",
+   "steps": [
+    "question's call: no answer",
+    "answer first: open",
+    "first's call: answered"
+   ],
+   "cards": []
+  },
+  {
+   "case": "end_agent_while_held",
+   "steps": [
+    "End agent: 204",
+    "ask_user: no_answer",
+    "exit receipt: 204",
+    "question: withdrawn"
+   ],
+   "cards": []
+  },
+  {
+   "case": "engine_requests",
+   "steps": [
+    "crash",
+    "draft_pr: expired",
+    "linear: expired",
+    "draft_pr_again: withdrawn",
+    "linear_again: withdrawn"
+   ],
+   "cards": []
+  }
+ ]
+}

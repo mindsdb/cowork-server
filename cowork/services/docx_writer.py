@@ -38,7 +38,7 @@ from docx.text.run import Run
 from lxml.etree import ParserError, XMLSyntaxError
 from lxml.html import HtmlElement
 
-from cowork.schemas.artifact_export import InlinedDocument
+from cowork.schemas.artifact_export import MAX_TITLE_LENGTH, InlinedDocument
 from cowork.services.artifact_inline import (
     GIF_SIGNATURES,
     JPEG_SIGNATURE,
@@ -64,8 +64,6 @@ MAX_TABLE_NESTING = 32
 MAX_LIST_LEVEL = 3
 # Word's highest list start number.
 MAX_LIST_NUMBER = 32_767
-# python-docx refuses a core property longer than 255 characters.
-MAX_TITLE_LENGTH = 255
 LINK_SCHEMES = frozenset({"http", "https", "mailto"})
 MONOSPACE_FONT = "Courier New"
 # The paragraph that ends a document whose tables lost cells to the limits above.

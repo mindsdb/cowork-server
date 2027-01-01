@@ -263,3 +263,15 @@ def test_a_chat_with_no_picks_still_returns_none(client, harness):
     for body in _saved_picks(client, conv_id):
         assert body["model"] is None
         assert body["reasoningEffort"] is None
+
+
+def test_a_chat_created_with_its_picks_keeps_both(client):
+    """A chat created ahead of its first send, as Factory creates an agent's,
+    keeps the effort beside the model, so the composer sends both."""
+    created = client.post("/api/v1/conversations/", json={
+        "topic": "agent", "model": "picked-model", "reasoningEffort": "high",
+    })
+    assert created.status_code == 201, created.text
+    assert (created.json()["model"], created.json()["reasoningEffort"]) == ("picked-model", "high")
+    read = client.get(f"/api/v1/conversations/{created.json()['id']}").json()
+    assert (read["model"], read["reasoningEffort"]) == ("picked-model", "high")

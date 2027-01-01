@@ -67,6 +67,14 @@ CLOUD_QUESTION_ANSWER = (
 )
 
 
+def _check_caches() -> Path | None:
+    """Where checks and commit hooks cache, below ``XDG_CACHE_HOME`` when it names a folder. An agent's pod sets it to its
+    own disk, since the runtime's root there is the branch's volume, which downloads would fill. None keeps the caches
+    in the root."""
+    cache = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    return cache / "mindshub-code" / "check-caches" if cache.is_absolute() else None
+
+
 class CodeOnlyRuntime:
     """Prepare isolated workspaces and run an agent without a desktop UI."""
 
@@ -83,7 +91,7 @@ class CodeOnlyRuntime:
         self.root = root
         self.client = client
         self.registry = registry
-        self.workspaces = ProjectWorkspaceManager(WorkspaceManager(root / "coding"))
+        self.workspaces = ProjectWorkspaceManager(WorkspaceManager(root / "coding", check_caches=_check_caches()))
         self._approval_lock = threading.Lock()
         self._approval_waiters: dict[str, tuple[threading.Event, dict[str, str]]] = {}
         self._pending_commands: list[RuntimeCommand] = []
@@ -465,6 +473,8 @@ class CodeOnlyRuntime:
             return None
         if command == "review":
             return session.start_review()
+        if command == "compact":
+            return session.start_compaction()
         return session.start_turn(str(
             start.payload.get("engine_prompt")
             or start.payload.get("prompt")
@@ -479,16 +489,6 @@ class CodeOnlyRuntime:
         goal_action: str,
         goal_objective: str | None,
     ) -> bool:
-        if command == "compact":
-            session.compact()
-            self._compacting = True
-            self._emit_session_event(
-                lease,
-                "Compaction started",
-                "Codex compacted this task's context for future turns.",
-                {"command": "compact"},
-            )
-            return True
         if command == "status":
             goal = session.goal_status()
             goal_line = goal_status_text(goal) if goal else "Goal: none"

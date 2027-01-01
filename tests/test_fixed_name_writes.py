@@ -31,6 +31,7 @@ import os
 import stat
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1349,41 +1350,6 @@ def _code_project(project_id: str, folder: Path):
 
 
 @posix_only
-def test_a_code_project_transaction_writes_nothing_through_its_old_journal_temporary_name(tmp_path):
-    from cowork.coding.project_store import CodeProjectStore
-
-    store = CodeProjectStore(tmp_path / "coding")
-    for project_id in ("first", "second"):
-        store.create(_code_project(project_id, tmp_path / project_id))
-    target = _plant_link(store.root / ".transaction.tmp", tmp_path)
-
-    store.update_many({
-        "first": lambda project: setattr(project, "name", "Changed first"),
-        "second": lambda project: setattr(project, "name", "Changed second"),
-    })
-
-    assert not target.exists()
-    assert store.get("second").name == "Changed second"
-
-
-@posix_only
-def test_a_code_project_recovery_writes_nothing_through_its_old_restore_temporary_name(tmp_path):
-    from cowork.coding.project_store import CodeProjectStore
-
-    store = CodeProjectStore(tmp_path / "coding")
-    before = store.create(_code_project("first", tmp_path / "first")).model_dump(mode="json")
-    journal = {"schema_version": 1, "entries": [{"project_id": "first", "before": before, "stage": None}]}
-    (store.root / ".transaction.json").write_text(json.dumps(journal), encoding="utf-8")
-    target = _plant_link(store.root / ".first.restore.tmp", tmp_path)
-
-    recovered = CodeProjectStore(tmp_path / "coding")
-
-    assert not target.exists()
-    assert recovered.get("first").name == "First"
-    assert not (store.root / "first.json").is_symlink()
-
-
-@posix_only
 def test_a_control_plane_transaction_writes_nothing_through_its_old_journal_temporary_name(tmp_path):
     from cowork.coding.control_models import CodeTask, ExecutionWorkspace, TaskRun
     from cowork.coding.control_store import LocalControlPlaneStore
@@ -1478,17 +1444,19 @@ def test_a_playbook_clone_goes_through_no_link_at_its_old_staging_name(tmp_path)
     branch = _git(source, "branch", "--show-current")
     root = tmp_path / "coding"
     store = CodeProjectStore(root)
-    store.create(_code_project("playbook-project", tmp_path / "project"))
+    # The store takes a UUID as its own Code Project id, never a legacy one.
+    project_id = str(uuid.uuid4())
+    store.create(_code_project(project_id, tmp_path / "project"))
     playbooks = PlaybookService(root, store)
     # An empty folder another account owns and can read and write.
     elsewhere = tmp_path / "another-accounts-folder"
     elsewhere.mkdir()
-    (playbooks.root / ".playbook-project.next").symlink_to(elsewhere, target_is_directory=True)
+    (playbooks.root / f".{project_id}.next").symlink_to(elsewhere, target_is_directory=True)
 
-    status = playbooks.configure("playbook-project", str(source), branch)
+    status = playbooks.configure(project_id, str(source), branch)
 
     assert list(elsewhere.iterdir()) == []
-    cache = Path(store.get("playbook-project").playbook.cache_path)
+    cache = Path(store.get(project_id).playbook.cache_path)
     assert not cache.is_symlink() and (cache / "AGENTS.md").is_file()
     assert {item.kind for item in status.items} == {"instructions"}
 
@@ -2199,12 +2167,14 @@ def test_a_playbook_cache_takes_the_folder_mode_its_clone_gave_it(launcher, tmp_
     branch = _git(source, "branch", "--show-current")
     root = tmp_path / "coding"
     store = CodeProjectStore(root)
-    store.create(_code_project("playbook-project", tmp_path / "project"))
+    # The store takes a UUID as its own Code Project id, never a legacy one.
+    project_id = str(uuid.uuid4())
+    store.create(_code_project(project_id, tmp_path / "project"))
     previous = os.umask(0o022)
     try:
-        PlaybookService(root, store).configure("playbook-project", str(source), branch)
+        PlaybookService(root, store).configure(project_id, str(source), branch)
     finally:
         os.umask(previous)
 
-    cache = Path(store.get("playbook-project").playbook.cache_path)
+    cache = Path(store.get(project_id).playbook.cache_path)
     assert stat.S_IMODE(cache.lstat().st_mode) == 0o755

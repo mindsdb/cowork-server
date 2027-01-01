@@ -1,0 +1,201 @@
+{
+  "commit": "989f2786c04f32b30dab7da346c17e3478daebb8",
+  "outcomes": [
+    {
+      "cell": "Coordinator: Stop while idle",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Coordinator: Pause all while idle",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Coordinator: Stop while background work runs",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Coordinator: Pause in a turn, its note written",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped_wrote_note",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped_wrote_note",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Coordinator: Stop in a turn",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Coordinator: Pause while its turn still runs",
+      "stopped": {
+        "state": "stopping",
+        "line": "stopping_wrap_up",
+        "action": "stop_now"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopping",
+        "line": "stopping_wrap_up",
+        "action": "stop_now"
+      }
+    },
+    {
+      "cell": "Coordinator: idle, with no Stop",
+      "stopped": {
+        "state": "idle",
+        "line": "idle",
+        "action": null
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "idle",
+        "line": "idle",
+        "action": null
+      }
+    },
+    {
+      "cell": "Coordinator: Stop while idle, then the user's own prompt",
+      "stopped": {
+        "state": "working",
+        "line": "working",
+        "action": null
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "working",
+        "line": "working",
+        "action": null
+      }
+    },
+    {
+      "cell": "Coordinator: Stop before its process is reported",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Coordinator: Stop after its process quit with the app",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Codex coordinator: Stop while idle",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Build agent: Stop while idle",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Build agent: Stop in a turn",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    },
+    {
+      "cell": "Review agent: Stop while background work runs",
+      "stopped": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      },
+      "process_ends": false,
+      "settled": {
+        "state": "stopped",
+        "line": "stopped",
+        "action": "resume"
+      }
+    }
+  ]
+}

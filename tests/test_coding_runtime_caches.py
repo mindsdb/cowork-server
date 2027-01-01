@@ -72,7 +72,7 @@ def test_completed_operation_results_evict_the_oldest_entries() -> None:
 
 
 def test_session_locks_are_evicted_once_no_caller_holds_them(tmp_path: Path) -> None:
-    manager = RuntimeManager(tmp_path, CodingEngineRegistry(), lambda *_args: {})
+    manager = RuntimeManager(tmp_path, CodingEngineRegistry(), lambda _session_id: lambda *_args: {})
     lock = manager.session_lock("session-1")
     with lock:
         assert manager.session_lock("session-1") is lock

@@ -1,0 +1,605 @@
+{
+ "commit": "8f2262eae2a0aadc45d1cbcb2b142aa432546ed2",
+ "openings": {
+  "prefill:claude_code:none": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:no_project": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:kind_feature": {
+   "source": "kind_of_work_table",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": "claude-opus-5-5",
+   "effort": "high",
+   "ultracode": false
+  },
+  "prefill:claude_code:kind_tests": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:kind_general": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:project_default": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:saved": {
+   "source": "user_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": "claude-sonnet-5-5",
+   "effort": "low",
+   "ultracode": false
+  },
+  "prefill:claude_code:saved_effort_only": {
+   "source": "user_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": "low",
+   "ultracode": false
+  },
+  "prefill:claude_code:saved_blank": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:saved_unstartable": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:menu_lacks_model": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:menu_lacks_effort": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:menu_of_another_harness": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:claude_code:catalog_lacks_effort": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:none": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:no_project": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:kind_feature": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:kind_tests": {
+   "source": "kind_of_work_table",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": "gpt-sol-6-1",
+   "effort": "medium",
+   "ultracode": false
+  },
+  "prefill:codex_engine:kind_general": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:project_default": {
+   "source": "project_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": "project-model",
+   "effort": "high",
+   "ultracode": false
+  },
+  "prefill:codex_engine:saved": {
+   "source": "user_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": "gpt-sol-6-1",
+   "effort": "high",
+   "ultracode": false
+  },
+  "prefill:codex_engine:saved_effort_only": {
+   "source": "user_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": "high",
+   "ultracode": false
+  },
+  "prefill:codex_engine:saved_blank": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:saved_unstartable": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:menu_lacks_model": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:menu_lacks_effort": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:menu_of_another_harness": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_engine:catalog_lacks_effort": {
+   "source": "harness_default",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:none": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:no_project": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:kind_feature": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:kind_tests": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:kind_general": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:project_default": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:saved": {
+   "source": "user_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": "gpt-6.1-sol",
+   "effort": "high",
+   "ultracode": false
+  },
+  "prefill:codex_tab:saved_effort_only": {
+   "source": "user_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": "high",
+   "ultracode": false
+  },
+  "prefill:codex_tab:saved_blank": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:saved_unstartable": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:menu_lacks_model": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:menu_lacks_effort": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:menu_of_another_harness": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:codex_tab:catalog_lacks_effort": {
+   "source": "harness_default",
+   "harness": "codex_tab",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:none": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:no_project": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:kind_feature": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:kind_tests": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:kind_general": {
+   "source": "kind_of_work_table",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": "claude-sonnet-5-5",
+   "effort": "medium",
+   "ultracode": false
+  },
+  "prefill:anton:project_default": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:saved": {
+   "source": "user_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": "claude-sonnet-5-5",
+   "effort": "low",
+   "ultracode": false
+  },
+  "prefill:anton:saved_effort_only": {
+   "source": "user_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": "low",
+   "ultracode": false
+  },
+  "prefill:anton:saved_blank": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:saved_unstartable": {
+   "source": "user_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": "claude-sonnet-5-5",
+   "effort": "turbo",
+   "ultracode": false
+  },
+  "prefill:anton:menu_lacks_model": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:menu_lacks_effort": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:menu_of_another_harness": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:anton:catalog_lacks_effort": {
+   "source": "harness_default",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:none": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:no_project": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:kind_feature": {
+   "source": "kind_of_work_table",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": "claude-opus-5-5",
+   "effort": "high",
+   "ultracode": false
+  },
+  "prefill:any:kind_tests": {
+   "source": "kind_of_work_table",
+   "harness": "codex_engine",
+   "launch_mode": null,
+   "model": "gpt-sol-6-1",
+   "effort": "medium",
+   "ultracode": false
+  },
+  "prefill:any:kind_general": {
+   "source": "kind_of_work_table",
+   "harness": "anton",
+   "launch_mode": null,
+   "model": "claude-sonnet-5-5",
+   "effort": "medium",
+   "ultracode": false
+  },
+  "prefill:any:project_default": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:saved": {
+   "source": "user_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": "claude-sonnet-5-5",
+   "effort": "low",
+   "ultracode": false
+  },
+  "prefill:any:saved_effort_only": {
+   "source": "user_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": "low",
+   "ultracode": false
+  },
+  "prefill:any:saved_blank": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:saved_unstartable": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:menu_lacks_model": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:menu_lacks_effort": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:menu_of_another_harness": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "prefill:any:catalog_lacks_effort": {
+   "source": "harness_default",
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "proposal:none": {
+   "source": null,
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "proposal:saved": {
+   "source": null,
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "proposal:saved_blank": {
+   "source": null,
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "proposal:saved_unstartable": {
+   "source": null,
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  },
+  "proposal:menu_lacks_model": {
+   "source": null,
+   "harness": "claude_code",
+   "launch_mode": "own_login",
+   "model": null,
+   "effort": null,
+   "ultracode": false
+  }
+ }
+}

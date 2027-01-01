@@ -48,6 +48,8 @@ from cowork.harnesses.anton_harness.figure_sources import (
 )
 from cowork.schemas.figure_sources import EarlierAnswer, FigureOrigin
 from cowork.schemas.responses import (
+    AskUserOption,
+    AskUserQuestion,
     IncompleteDetails,
     Response,
     ResponseOutput,
@@ -60,6 +62,7 @@ from cowork.streaming.addons import TurnAddon
 from cowork.streaming.liveness import MODEL_WAIT_PHASE, model_wait_sse
 
 if TYPE_CHECKING:
+    from cowork.factory.worktree_file_routes import SessionWorkingFolders
     from cowork.harnesses.anton_harness.web_sources import TurnSources
 
 logger = logging.getLogger(__name__)
@@ -181,12 +184,17 @@ class TurnContext:
     doesn't write is marked as an earlier answer's when one of those answers
     wrote it in the same form with an origin other than none
     (figure_sources.mark_repeated_figures); nothing of that answer is
-    copied."""
+    copied.
+
+    ``working_folders`` is a Factory agent's turn's: the working folders its
+    session was given, outside the project, where the agent saves an image
+    ``generate_image`` draws in its checkout. None for any other turn."""
 
     question: str
     files: AgentFiles | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
     earlier_answers: tuple[EarlierAnswer, ...] = ()
+    working_folders: SessionWorkingFolders | None = None
 
 
 @dataclass(frozen=True)
@@ -808,7 +816,9 @@ def _image_project_path(literal: str, files: AgentFiles) -> str | None:
     return project_path if shared is not None and shared.path is not None else None
 
 
-def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
+def generated_images(
+    content: str, files: AgentFiles, *, working_folders: SessionWorkingFolders | None = None,
+) -> list[dict[str, str]]:
     """The images a ``generate_image`` result names, as project files the UI
     can fetch (``GET /projects/{name}/files-raw/{path}``): ``[{"path": ...}]``.
 
@@ -820,6 +830,11 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
     that resolves to no image file in the project, an attachment included, is
     left out, and a result that is not a JSON object or list (a refusal, an
     error) names none.
+
+    In a Factory agent's turn, an image outside the project that lies in one
+    of ``working_folders`` is named by its absolute path, which the agent tab
+    reads through the session's worktree file route
+    (``cowork.factory.worktree_file_routes.get_worktree_file``).
     """
     try:
         parsed = json.loads(content)
@@ -830,7 +845,7 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
         for literal in names:
             if not literal.lower().endswith(_IMAGE_SUFFIXES):
                 continue
-            path = _image_project_path(literal, files)
+            path = _shown_image_path(literal, files=files, working_folders=working_folders)
             if path is None:
                 continue
             if {"path": path} not in images:
@@ -839,6 +854,19 @@ def generated_images(content: str, files: AgentFiles) -> list[dict[str, str]]:
         if len(images) >= _MAX_IMAGES_PER_RESULT:
             break
     return images
+
+
+def _shown_image_path(
+    literal: str, *, files: AgentFiles, working_folders: SessionWorkingFolders | None,
+) -> str | None:
+    """The path the UI reads the image ``literal`` names by: its project path
+    (``_image_project_path``), or in a Factory agent's turn, for a file outside
+    the project, its absolute path in one of the session's working folders.
+    None for an attachment and for any other place."""
+    path = _image_project_path(literal, files)
+    if path is not None or working_folders is None or files.reported_file(literal) is not None:
+        return path
+    return working_folders.served_path(literal)
 
 
 async def format_responses_stream(
@@ -1154,14 +1182,19 @@ async def format_responses_stream(
             # The result's path is the one the agent's OS read: the project's
             # on the desktop, but a mount of the conversation's folder on a cloud
             # pod, which the UI cannot map. So the files it names are also
-            # given as project paths, the ones files-raw serves. Always present,
-            # empty when none resolves to an image in the project, so the UI
-            # shows nothing rather than guessing from the raw path, which on a
-            # pod can name a different file at the project root.
+            # given as project paths, the ones files-raw serves, or for a
+            # Factory agent's checkout the absolute paths its worktree file
+            # route serves. Always present, empty when none resolves to an
+            # image the UI can read, so the UI shows nothing rather than
+            # guessing from the raw path, which on a pod can name a different
+            # file at the project root.
             images: list[dict[str, str]] = []
             if turn_context.files is not None:
                 try:
-                    images = await asyncio.to_thread(generated_images, event.content, turn_context.files)
+                    images = await asyncio.to_thread(
+                        generated_images, event.content, turn_context.files,
+                        working_folders=turn_context.working_folders,
+                    )
                 except Exception:
                     # Never fail the turn over showing an image: the content
                     # still names the file.
@@ -1264,6 +1297,13 @@ async def format_responses_stream(
             is_draft_notice = phase_str in ("skill_draft_dropped", "connector_draft_dropped")
             is_tool_progress = phase_str == "tool_progress"
             is_tool_done = phase_str == "tool_done" and event.id in progress_tool_ids
+            # The tool_done of a call that streamed no progress. It keeps the
+            # plain progress role, which the chat reads only to close a
+            # browser step it drew (responseStreamAdapter.js) and otherwise
+            # ignores. It carries the tool's ok, from which Factory counts
+            # the call (cowork.factory.anton_capture), and is never throttled,
+            # so neither the chat nor Factory loses a call's end.
+            is_plain_tool_done = phase_str == "tool_done" and bool(event.id) and not is_tool_done
 
             if is_tool_progress and not event.id:
                 # Can't correlate to a step at all — drop it before it
@@ -1295,6 +1335,7 @@ async def format_responses_stream(
                 never_throttle = (
                     is_scratchpad_phase
                     or is_tool_done
+                    or is_plain_tool_done
                     or is_tool_progress
                     or is_rate_limited_notice
                     or is_draft_notice
@@ -1342,7 +1383,7 @@ async def format_responses_stream(
                     else:
                         label = PHASE_LABELS.get(event.phase, event.phase)
                         msg = f"{label}: {event.message}" if event.message else label
-                        yield _event("response.in_progress", {
+                        payload = {
                             "type": "response.in_progress",
                             "sequence_number": seq,
                             "thought_role": Role.thought_progress.value,
@@ -1351,7 +1392,10 @@ async def format_responses_stream(
                             "message": event.message,
                             "eta_seconds": getattr(event, "eta_seconds", None),
                             "tool_use_id": getattr(event, "id", None) or "",
-                        })
+                        }
+                        if is_plain_tool_done:
+                            payload["ok"] = getattr(event, "ok", None)
+                        yield _event("response.in_progress", payload)
 
         elif isinstance(event, StreamReasoningDelta):
             # The model's own reasoning text — NOT part of the final answer.
@@ -1409,21 +1453,15 @@ async def format_responses_stream(
         elif isinstance(event, StreamAskUser):
             seq += 1
             request = event.request
+            question = AskUserQuestion(
+                question_id=event.id, prompt=request.prompt, summary=getattr(request, "summary", "") or "",
+                select=request.select, allow_custom=request.allow_custom, timeout_s=request.timeout_s,
+                options=[AskUserOption(value=o.value, label=o.label, detail=o.detail) for o in request.options],
+            )
             yield _event("response.ask_user", {
                 "type": "response.ask_user",
                 "sequence_number": seq,
-                "question_id": event.id,
-                "prompt": request.prompt,
-                # An approval card's change in one line, which a scheduled
-                # run's record names when nobody approved it.
-                **({"summary": request.summary} if getattr(request, "summary", "") else {}),
-                "select": request.select,
-                "allow_custom": request.allow_custom,
-                "timeout_s": request.timeout_s,
-                "options": [
-                    {"value": o.value, "label": o.label, "detail": o.detail}
-                    for o in request.options
-                ],
+                **question.model_dump(),
             })
 
         elif isinstance(event, StreamAskUserAnswered):

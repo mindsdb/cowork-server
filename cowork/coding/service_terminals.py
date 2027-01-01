@@ -10,6 +10,7 @@ from cowork.coding.contracts import (
 )
 from cowork.coding.engines.base import EngineCredentials
 from cowork.coding.terminal_service import TaskTerminalService
+from cowork.factory.engine_branch_use import guard_engine_operation
 
 
 class CodingTerminalOperations:
@@ -46,6 +47,7 @@ class CodingTerminalOperations:
     ) -> TerminalPage:
         return self.task_terminals.wait(session_id, terminal_id, after, timeout, stop=stop)
 
+    @guard_engine_operation
     def start_terminal_tab(
         self,
         session_id: str,
@@ -58,6 +60,7 @@ class CodingTerminalOperations:
         self.ensure_workspace(session_id)
         return self.task_terminals.start(session_id, terminal_id, credentials, cols, rows, shell)
 
+    @guard_engine_operation
     def write_terminal_tab(self, session_id: str, terminal_id: str, data_base64: str) -> TerminalPage:
         return self.task_terminals.write(session_id, terminal_id, data_base64)
 
@@ -83,6 +86,7 @@ class CodingTerminalOperations:
     ) -> TerminalPage:
         return self.task_terminals.legacy_wait(session_id, after, timeout, stop=stop)
 
+    @guard_engine_operation
     def start_terminal(
         self,
         session_id: str,
@@ -94,6 +98,7 @@ class CodingTerminalOperations:
         self.ensure_workspace(session_id)
         return self.task_terminals.legacy_start(session_id, credentials, cols, rows, shell)
 
+    @guard_engine_operation
     def write_terminal(self, session_id: str, data_base64: str) -> TerminalPage:
         return self.task_terminals.legacy_write(session_id, data_base64)
 

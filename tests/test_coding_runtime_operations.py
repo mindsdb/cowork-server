@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.support.coding.service_fakes import git, repository
+from tests.support.git_https import git_https_remote, plant_credential_helper
 
 from cowork.coding.contracts import PermissionMode, TaskWorkspace, WorkspaceKind
 from cowork.coding.control_models import CodeTask, RunStatus, RuntimeCommand, TaskRun
@@ -275,3 +276,17 @@ def test_remote_push_refuses_lfs_before_publishing(publish_operation) -> None:
     assert result is None
     assert "Git LFS" in error
     assert runner.run(remote, "for-each-ref").stdout == ""
+
+
+def test_remote_push_authenticates_with_the_runtimes_own_git_credentials(
+    publish_operation, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operations, payload, repo, _, _ = publish_operation
+    planted = plant_credential_helper(folder=tmp_path, monkeypatch=monkeypatch, variable="GIT_CONFIG_GLOBAL")
+    with git_https_remote(folder=tmp_path / "remote") as github:
+        url = f"{github.origin}/acme/app.git"
+        git(repo, "remote", "set-url", "origin", url)
+        result, error = operations.execute(operation(0, {**payload, "remote_url": url}))
+
+    assert result is None and error
+    assert "get" in planted.asked.read_text(encoding="utf-8").split()

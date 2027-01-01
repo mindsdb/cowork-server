@@ -22,6 +22,7 @@ from cowork.coding.contracts import (
     PendingApproval,
     SessionStatus,
     TaskWorkspace,
+    local_only_reason,
 )
 from cowork.coding.control_models import (
     RecoveryPlan,
@@ -219,9 +220,9 @@ class RemoteExecutionCoordinator:
         if not session.run_id:
             raise RuntimeError("This task does not have a recoverable run")
         plan = self.control.recovery_plan(session.run_id)
-        if session.task_mode == "plan":
+        if session.runs_only_here:
             # An older server may already have assigned this run to a worker.
-            # Only an existing workspace on this computer can reopen in Plan.
+            # Only an existing workspace on this computer can reopen it.
             plan.options = [
                 option for option in plan.options
                 if option.computer.id == self.control.local_computer.id and option.mode == "restore"
@@ -248,8 +249,8 @@ class RemoteExecutionCoordinator:
         if run.status not in {RunStatus.interrupted, RunStatus.failed, RunStatus.recovering}:
             raise RuntimeError("This task does not need to be restored")
         local_id = self.control.local_computer.id
-        if session.task_mode == "plan" and (run.computer_id != local_id or computer_id not in {None, local_id}):
-            raise RuntimeError("Plan mode can only reopen its original workspace on this computer")
+        if session.runs_only_here and (run.computer_id != local_id or computer_id not in {None, local_id}):
+            raise RuntimeError(f"{local_only_reason(session.task_mode)} can only reopen its original workspace on this computer")
         refresh_agent_session = (
             is_context_exhaustion_error(session.last_error)
             or is_context_exhaustion_error(run.last_error)
@@ -265,7 +266,7 @@ class RemoteExecutionCoordinator:
         )
         target = computer_id or run.computer_id
         if not any(item.id == target for item in eligible):
-            if session.task_mode != "plan" and computer_id is None and len(eligible) == 1:
+            if not session.runs_only_here and computer_id is None and len(eligible) == 1:
                 target = eligible[0].id
             else:
                 raise RuntimeError("The selected computer is unavailable to restore this task")
@@ -450,10 +451,12 @@ class RemoteExecutionCoordinator:
             return None
         run, lease_id = acquired
         session = self.store.load_session(run.task_id)
-        if session.task_mode == "plan":
-            # A previous server could already have queued a Plan run for a
+        if session.runs_only_here:
+            # A previous server could already have queued this run for a
             # worker. Close that assignment before issuing an engine lease.
-            self.control.set_run_status(run.id, RunStatus.failed, error="Plan mode requires a workspace on this computer.")
+            self.control.set_run_status(
+                run.id, RunStatus.failed, error=f"{local_only_reason(session.task_mode)} requires a workspace on this computer.",
+            )
             return None
         task = self.control.store.get_task(run.task_id)
         runtime_project = self.control.runtime_project_for_task(task, computer_id)

@@ -114,6 +114,8 @@ async def test_a_progressing_turn_is_not_reaped_past_the_window(monkeypatch):
     records. This is the `ask_user`/long-deliberation case — each frame (a
     question, an answer's continuation) resets the idle window, so human wait
     never accumulates toward the bound."""
+    # This turn saves memory, which is off by default.
+    monkeypatch.setenv("MEMORY_MODE", "autopilot")
     monkeypatch.setattr(_REGISTRY_MODULE, "_MAX_TURN_IDLE_SECONDS", 0.05)
     buffer = _FakeBuffer()
 

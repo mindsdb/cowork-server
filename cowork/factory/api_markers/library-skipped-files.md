@@ -1,0 +1,1 @@
+Save and Look for new files answer `skipped_files` beside the exact `unlisted_files` count: each Markdown file the listing found but made no page for, with its `path` and its `reason` (`too_large`, `unreadable` or `name`), sorted by path and capped at 1,000.

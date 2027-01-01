@@ -1,0 +1,97 @@
+{
+  "commit": "6480c0e9b3d1f9e74c328e98aa3bc175911067b3",
+  "outcomes": [
+    {
+      "cell": "a pick of model, effort and Ultracode while idle",
+      "outcome": "restarts"
+    },
+    {
+      "cell": "a pick of only the model while idle",
+      "outcome": "restarts"
+    },
+    {
+      "cell": "a pick of only the effort while idle",
+      "outcome": "restarts"
+    },
+    {
+      "cell": "a pick of only Ultracode while idle",
+      "outcome": "restarts"
+    },
+    {
+      "cell": "a pick mid-turn, once the turn ended",
+      "outcome": "restarts"
+    },
+    {
+      "cell": "a message in Cowork's own queue",
+      "outcome": "restarts"
+    },
+    {
+      "cell": "a message typed an hour ago that no turn took",
+      "outcome": "restarts"
+    },
+    {
+      "cell": "a pick mid-turn, while the turn runs",
+      "outcome": "waits"
+    },
+    {
+      "cell": "a pick while idle, then a new turn",
+      "outcome": "waits"
+    },
+    {
+      "cell": "a background task still runs",
+      "outcome": "waits"
+    },
+    {
+      "cell": "a wakeup is scheduled",
+      "outcome": "waits"
+    },
+    {
+      "cell": "a cron repeats",
+      "outcome": "waits"
+    },
+    {
+      "cell": "a question is open",
+      "outcome": "waits"
+    },
+    {
+      "cell": "the agent needs an answer in its Terminal",
+      "outcome": "waits"
+    },
+    {
+      "cell": "the agent waits on something outside",
+      "outcome": "waits"
+    },
+    {
+      "cell": "the agent hit a usage limit",
+      "outcome": "waits"
+    },
+    {
+      "cell": "a Stop is under way",
+      "outcome": "waits"
+    },
+    {
+      "cell": "the user stopped the agent",
+      "outcome": "waits"
+    },
+    {
+      "cell": "Cowork typed a message a moment ago",
+      "outcome": "waits"
+    },
+    {
+      "cell": "a pick back to what runs",
+      "outcome": "waits"
+    },
+    {
+      "cell": "no pick",
+      "outcome": "waits"
+    },
+    {
+      "cell": "already restarted on the pick",
+      "outcome": "waits"
+    },
+    {
+      "cell": "a coordinator",
+      "outcome": "waits"
+    }
+  ]
+}

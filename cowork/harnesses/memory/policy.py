@@ -102,11 +102,9 @@ def resolve_memory_policy(*, scope: TenantScope | None = None) -> MemoryPolicy:
     return memory_policy(memory_enabled=get_user_settings(scope).memory_enabled)
 
 
-def memory_reads_off(*, memory_enabled: bool, memory_mode: str) -> bool:
-    """Whether a turn's own settings mean learned memory is not read: the
-    desktop and hosted org mode's ``memory_enabled``/``memory_mode`` pair,
-    not the deployment-level MemoryPolicy above."""
-    return not memory_enabled or memory_mode == "off"
+def memory_reads_off(*, memory_enabled: bool, memory_mode: str, read_in_off_mode: bool = False) -> bool:
+    """The master switch controls every read. Factory can read approved rules in Off mode."""
+    return not memory_enabled or (memory_mode == "off" and not read_in_off_mode)
 
 
 def memory_start_warning() -> str | None:

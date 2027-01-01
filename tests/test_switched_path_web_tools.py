@@ -11,6 +11,9 @@ the Responses flavor too, keeps the native web tools that flavor provides.
 """
 from types import SimpleNamespace
 
+# Imported before any test here swaps anton's CoreSettings for a stand-in: the first import of
+# anton.config.settings builds AntonSettings on whatever CoreSettings is then, and keeps it.
+import anton.config.settings  # noqa: F401
 import pytest
 from pydantic import SecretStr
 

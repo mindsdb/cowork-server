@@ -4669,7 +4669,7 @@ def test_the_skill_fan_out_respects_an_adopted_projects_sharing_mode(
     monkeypatch.setattr(skill_links, "_canon_root", lambda: canon)
     monkeypatch.setattr(skill_links, "_project_dirs", lambda: [])
     monkeypatch.setattr(skill_links, "_external_project_dirs", lambda: {"adopted": adopted})
-    skill = SimpleNamespace(name="mine", enabled=True, projects=[])
+    skill = SimpleNamespace(name="mine", enabled=True, projects=[], metadata={})
 
     if fan_out == "boot":
         skill_links.reconcile_all([skill])

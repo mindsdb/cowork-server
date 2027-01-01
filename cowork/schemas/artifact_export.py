@@ -19,6 +19,12 @@ ExportFormat = Literal["html", "docx", "pdf"]
 # Google Slides in the deck's own task. The export route converts none of them.
 DeckExportFormat = Literal["pdf", "pptx", "google-slides"]
 PdfEngine = Literal["render"]
+RenderPdfFailureStatus = Literal[413, 422, 502, 503, 504]
+
+MARKDOWN_SOURCES = frozenset({".md", ".markdown"})
+HTML_SOURCES = frozenset({".html", ".htm"})
+# python-docx refuses a core property longer than 255 characters.
+MAX_TITLE_LENGTH = 255
 
 # An omitted reference keeps at most this many characters, so one hostile
 # attribute can't grow the record without bound.
@@ -107,6 +113,21 @@ class InlinedDocument(BaseModel):
     omitted: list[OmittedReference]
     inlined_bytes: int  # what max_total_bytes counted: each inlined use at its source size
     scripts_dropped: bool
+
+
+class RenderPdfFailed(Exception):
+    """No usable PDF came back. ``status`` is what the export route answers.
+
+    The message says why, for the log. It never carries the render service's
+    own text, which the exported page can influence, and neither does its
+    cause: it is raised ``from None``, because httpx, pydantic and pypdf errors
+    quote the bytes they couldn't read, and a log call with ``exc_info``
+    prints the whole chain.
+    """
+
+    def __init__(self, *, status: RenderPdfFailureStatus, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
 
 
 class RenderPdfRequest(BaseModel, extra="forbid", strict=True):

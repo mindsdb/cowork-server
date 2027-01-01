@@ -39,7 +39,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from cowork.common.paths import cowork_home
+from cowork.common.paths import cowork_data_by_prefix, cowork_data_locations, cowork_home, shared_cowork_home
 from cowork.common.settings.app_settings import get_app_settings
 
 if TYPE_CHECKING:
@@ -61,49 +61,33 @@ def desktop_sandbox_on() -> bool:
     )
 
 
-#: Every build kind's data home (cowork's channels.ts), and the folder the
-#: installer stages server credentials in for one account.
-_DATA_HOMES = (".cowork", ".cowork-dev", ".cowork-preview", ".cowork-stable", ".cowork-provision")
-#: Electron's user data for every build kind. prod's is frozen to `anton`.
-_ELECTRON_PROFILES = (
-    "anton", "cowork", "MindsHub Cowork", "MindsHub Cowork (Dev)",
-    "MindsHub Cowork (Preview)", "MindsHub Cowork (Staging)",
-)
-#: Where a pkg installed with nobody signed in stages server credentials for every account.
-_SYSTEM_PROVISION = Path("/Library/Application Support/MindsHub Cowork/.provision")
-
-
 def _windows_denied_roots(home: Path) -> list[Path]:
     """Every place Cowork keeps private state on Windows, present or not.
 
     Electron's user data sits in the roaming AppData; the OAuth tokens sit in
     the Credential Manager, which an AppContainer can't open at all.
     """
-    user = Path.home()
-    appdata = Path(os.environ.get("APPDATA") or user / "AppData" / "Roaming")
-    roots = [home, user / ".anton"]
-    roots += [user / name for name in _DATA_HOMES]
-    roots += [appdata / name for name in _ELECTRON_PROFILES]
-    roots += sorted(user.glob(".cowork*"))
-    roots += sorted(appdata.glob("MindsHub Cowork*")) if appdata.is_dir() else []
+    shared = shared_cowork_home()
+    roots = [home, *([] if shared is None else [shared])]
+    roots += [*cowork_data_locations(platform="win32"), *cowork_data_by_prefix(platform="win32")]
     return list(dict.fromkeys(roots))
 
 
 def _denied_roots(home: Path) -> list[Path]:
     """Every place Cowork keeps private state, present or not.
 
-    Seatbelt denies a path that does not exist yet, so a home or profile that
-    another build creates while a cell runs is denied from the start. Folders
-    found on disk with the same prefixes are added too, for homes a developer
-    made by hand.
+    Cowork's data at the names every build gives it comes from
+    ``cowork_data_locations``, beside the login keychains. Seatbelt denies a
+    path that does not exist yet, so a home or profile that another build
+    creates while a cell runs is denied from the start. Folders found on disk
+    with the same prefixes are added too, for homes a developer made by hand
+    (``cowork_data_by_prefix``). A second account's sidecar runs on its own
+    root inside the desktop's shared home, so the shared home desktop main
+    names (``shared_cowork_home``) is denied too, wherever a developer put it.
     """
-    user = Path.home()
-    support = user / "Library" / "Application Support"
-    roots = [home, user / "Library" / "Keychains", user / ".anton", _SYSTEM_PROVISION]
-    roots += [user / name for name in _DATA_HOMES]
-    roots += [support / name for name in _ELECTRON_PROFILES]
-    roots += sorted(user.glob(".cowork*"))
-    roots += sorted(support.glob("MindsHub Cowork*")) if support.is_dir() else []
+    shared = shared_cowork_home()
+    roots = [home, *([] if shared is None else [shared]), Path.home() / "Library" / "Keychains"]
+    roots += [*cowork_data_locations(platform="darwin"), *cowork_data_by_prefix(platform="darwin")]
     return list(dict.fromkeys(roots))
 
 
@@ -124,7 +108,8 @@ def _runtime_dirs() -> list[Path]:
 
 
 def build_seatbelt_sandbox(
-    *, project_dir: Path, read_only_dirs: Iterable[Path] = (), attachment_dirs: Iterable[Path] = ()
+    *, project_dir: Path, read_only_dirs: Iterable[Path] = (), attachment_dirs: Iterable[Path] = (),
+    worktree_dirs: tuple[Path, ...] = (),
 ) -> SeatbeltSandbox | None:
     """The sandbox one session's agent code runs under, or None when it is off.
 
@@ -159,6 +144,7 @@ def build_seatbelt_sandbox(
         denied_roots=tuple(denied),
         read_only_dirs=tuple(read_only),
         attachment_dirs=tuple(attachments),
+        **({"worktree_dirs": worktree_dirs} if worktree_dirs else {}),
     )
 
 

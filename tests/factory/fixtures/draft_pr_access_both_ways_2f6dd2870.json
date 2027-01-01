@@ -1,0 +1,1385 @@
+{
+ "commit": "2f6dd2870f5bb8ece224ac18921b417cc01f4b3d",
+ "runs": [
+  {
+   "case": "no_connection",
+   "harness": "claude_code",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "no_connection",
+   "harness": "codex_tab",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "no_connection",
+   "harness": "codex_engine",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "two_connections_none_picked",
+   "harness": "claude_code",
+   "results": [
+    "connection_ambiguous: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "two_connections_none_picked",
+   "harness": "codex_tab",
+   "results": [
+    "connection_ambiguous: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "two_connections_none_picked",
+   "harness": "codex_engine",
+   "results": [
+    "connection_ambiguous: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "read_only_push",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "contents: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "read_only_push",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "contents: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "read_only_push",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "contents: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "expired_sign_in",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "expired_sign_in",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "expired_sign_in",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "organization_blocks_the_app",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: The acme organization on GitHub hasn't let this project's GitHub connection in. An owner of acme can approve Cowork's GitHub app under Third-party access, or the user can authorize the token for the organization's single sign-on. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "organization: The acme organization on GitHub hasn't let this project's GitHub connection in. An owner of acme can approve Cowork's GitHub app under Third-party access, or the user can authorize the token for the organization's single sign-on."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "organization_blocks_the_app",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: The acme organization on GitHub hasn't let this project's GitHub connection in. An owner of acme can approve Cowork's GitHub app under Third-party access, or the user can authorize the token for the organization's single sign-on. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "organization: The acme organization on GitHub hasn't let this project's GitHub connection in. An owner of acme can approve Cowork's GitHub app under Third-party access, or the user can authorize the token for the organization's single sign-on."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "organization_blocks_the_app",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: The acme organization on GitHub hasn't let this project's GitHub connection in. An owner of acme can approve Cowork's GitHub app under Third-party access, or the user can authorize the token for the organization's single sign-on. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "organization: The acme organization on GitHub hasn't let this project's GitHub connection in. An owner of acme can approve Cowork's GitHub app under Third-party access, or the user can authorize the token for the organization's single sign-on."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "workflow_file",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push a change to a GitHub Actions workflow file in acme/alpha. Its token needs Workflows: Read and write, or the workflow scope on a classic token. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "workflow: This project's GitHub connection can't push a change to a GitHub Actions workflow file in acme/alpha. Its token needs Workflows: Read and write, or the workflow scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "workflow_file",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push a change to a GitHub Actions workflow file in acme/alpha. Its token needs Workflows: Read and write, or the workflow scope on a classic token. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "workflow: This project's GitHub connection can't push a change to a GitHub Actions workflow file in acme/alpha. Its token needs Workflows: Read and write, or the workflow scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "workflow_file",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push a change to a GitHub Actions workflow file in acme/alpha. Its token needs Workflows: Read and write, or the workflow scope on a classic token. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "workflow: This project's GitHub connection can't push a change to a GitHub Actions workflow file in acme/alpha. Its token needs Workflows: Read and write, or the workflow scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_permission_missing",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_permission_missing",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_permission_missing",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_scope_missing",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_scope_missing",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_scope_missing",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_unknown_refusal",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_unknown_refusal",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_unknown_refusal",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_read_permission_missing",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_read_permission_missing",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_read_permission_missing",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "pull_requests: The push landed, but this project's GitHub connection can't open a PR on acme/alpha. Its token needs Pull requests: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_read_scope_missing",
+   "harness": "claude_code",
+   "results": [
+    "provider_unavailable"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: provider_unavailable"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_read_scope_missing",
+   "harness": "codex_tab",
+   "results": [
+    "provider_unavailable"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: provider_unavailable"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "pr_read_scope_missing",
+   "harness": "codex_engine",
+   "results": [
+    "provider_unavailable"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: provider_unavailable"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "read_with_no_connection",
+   "harness": "claude_code",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection. Pick one in Project settings"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "read_with_no_connection",
+   "harness": "codex_tab",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection. Pick one in Project settings"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "read_with_no_connection",
+   "harness": "codex_engine",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection. Pick one in Project settings"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "archived_in_the_name",
+   "harness": "claude_code",
+   "results": [
+    "push_failed: fatal: unable to access 'https://127.0.0.1:52605/acme/archived-docs.git/': The requested URL returned error: 403"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: fatal: unable to access 'https://127.0.0.1:52605/acme/archived-docs.git/': The requested URL returned error: 403"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "archived_in_the_name",
+   "harness": "codex_tab",
+   "results": [
+    "push_failed: fatal: unable to access 'https://127.0.0.1:52625/acme/archived-docs.git/': The requested URL returned error: 403"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: fatal: unable to access 'https://127.0.0.1:52625/acme/archived-docs.git/': The requested URL returned error: 403"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "archived_in_the_name",
+   "harness": "codex_engine",
+   "results": [
+    "push_failed: fatal: unable to access 'https://127.0.0.1:52641/acme/archived-docs.git/': The requested URL returned error: 403"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: fatal: unable to access 'https://127.0.0.1:52641/acme/archived-docs.git/': The requested URL returned error: 403"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "deleted_connection",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "deleted_connection",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "deleted_connection",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "needs_reconnect",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "needs_reconnect",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "needs_reconnect",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "not_github",
+   "harness": "claude_code",
+   "results": [
+    "push_failed: The repository remote does not match this Code Project's GitHub connection"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: The repository remote does not match this Code Project's GitHub connection"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "not_github",
+   "harness": "codex_tab",
+   "results": [
+    "push_failed: The repository remote does not match this Code Project's GitHub connection"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: The repository remote does not match this Code Project's GitHub connection"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "not_github",
+   "harness": "codex_engine",
+   "results": [
+    "push_failed: The repository remote does not match this Code Project's GitHub connection"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: The repository remote does not match this Code Project's GitHub connection"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "push_permission_false",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "contents: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "push_permission_false",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "contents: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "push_permission_false",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "contents: This project's GitHub connection can't push to acme/alpha. Its account needs write access to the repository, and its token needs Contents: Read and write, or the repo scope on a classic token."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "repository_read_signed_out",
+   "harness": "claude_code",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "repository_read_signed_out",
+   "harness": "codex_tab",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "repository_read_signed_out",
+   "harness": "codex_engine",
+   "results": [
+    "no_write_access: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "sign_in: GitHub no longer accepts this project's GitHub connection for acme/alpha. The user can reconnect GitHub in Connect Apps and Data."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "managed_rules_only",
+   "harness": "claude_code",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "managed_rules_only",
+   "harness": "codex_tab",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "managed_rules_only",
+   "harness": "codex_engine",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing."
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "connected_after_a_refusal",
+   "harness": "claude_code",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it.",
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "connected_after_a_refusal",
+   "harness": "codex_tab",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Tell the user what is missing. For this repository you may now push work/feature with `git push` and open the draft PR with `gh pr create --draft --head work/feature`, each as a plain command: the user is asked before each one. Stop if they deny it.",
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "connected_after_a_refusal",
+   "harness": "codex_engine",
+   "results": [
+    "connection_missing: acme/alpha has no GitHub connection in this project, so Cowork can't push to it. The user can pick one in Project settings. Don't push with git or gh: here neither would ask the user first. Keep the commits local and tell the user what is missing.",
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "allow",
+   "harness": "claude_code",
+   "results": [
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "allow",
+   "harness": "codex_tab",
+   "results": [
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "allow",
+   "harness": "codex_engine",
+   "results": [
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "allow_twice",
+   "harness": "claude_code",
+   "results": [
+    "acme/alpha#100 draft",
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once",
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 2,
+   "posts": 1
+  },
+  {
+   "case": "allow_twice",
+   "harness": "codex_tab",
+   "results": [
+    "acme/alpha#100 draft",
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once",
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 2,
+   "posts": 1
+  },
+  {
+   "case": "allow_twice",
+   "harness": "codex_engine",
+   "results": [
+    "acme/alpha#100 draft",
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once",
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 2,
+   "posts": 1
+  },
+  {
+   "case": "one_connection_not_picked",
+   "harness": "claude_code",
+   "results": [
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "one_connection_not_picked",
+   "harness": "codex_tab",
+   "results": [
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "one_connection_not_picked",
+   "harness": "codex_engine",
+   "results": [
+    "acme/alpha#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "other_repository",
+   "harness": "claude_code",
+   "results": [
+    "acme/beta#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "other_repository",
+   "harness": "codex_tab",
+   "results": [
+    "acme/beta#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "other_repository",
+   "harness": "codex_engine",
+   "results": [
+    "acme/beta#100 draft"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [],
+   "pushes": 1,
+   "posts": 1
+  },
+  {
+   "case": "deny",
+   "harness": "claude_code",
+   "results": [
+    "ask_denied"
+   ],
+   "asks": [
+    "open deny"
+   ],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "deny",
+   "harness": "codex_tab",
+   "results": [
+    "ask_denied"
+   ],
+   "asks": [
+    "answered deny"
+   ],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "deny",
+   "harness": "codex_engine",
+   "results": [
+    "ask_denied"
+   ],
+   "asks": [
+    "answered deny"
+   ],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "unanswered",
+   "harness": "claude_code",
+   "results": [
+    "no_answer"
+   ],
+   "asks": [
+    "expired None"
+   ],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "unanswered",
+   "harness": "codex_tab",
+   "results": [
+    "no_answer"
+   ],
+   "asks": [
+    "expired None"
+   ],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "unanswered",
+   "harness": "codex_engine",
+   "results": [
+    "no_answer"
+   ],
+   "asks": [
+    "expired None"
+   ],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "branch_rule",
+   "harness": "claude_code",
+   "results": [
+    "push_failed: remote: policy: denied"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: policy: denied"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "branch_rule",
+   "harness": "codex_tab",
+   "results": [
+    "push_failed: remote: policy: denied"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: policy: denied"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "branch_rule",
+   "harness": "codex_engine",
+   "results": [
+    "push_failed: remote: policy: denied"
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: policy: denied"
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "rate_limit",
+   "harness": "claude_code",
+   "results": [
+    "provider_unavailable: GitHub refused the draft PR: API rate limit exceeded for user ID 1."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: GitHub refused the draft PR: API rate limit exceeded for user ID 1."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "rate_limit",
+   "harness": "codex_tab",
+   "results": [
+    "provider_unavailable: GitHub refused the draft PR: API rate limit exceeded for user ID 1."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: GitHub refused the draft PR: API rate limit exceeded for user ID 1."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "rate_limit",
+   "harness": "codex_engine",
+   "results": [
+    "provider_unavailable: GitHub refused the draft PR: API rate limit exceeded for user ID 1."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: GitHub refused the draft PR: API rate limit exceeded for user ID 1."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "archived_push",
+   "harness": "claude_code",
+   "results": [
+    "push_failed: remote: This repository was archived so it is read-only."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: This repository was archived so it is read-only."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "archived_push",
+   "harness": "codex_tab",
+   "results": [
+    "push_failed: remote: This repository was archived so it is read-only."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: This repository was archived so it is read-only."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "archived_push",
+   "harness": "codex_engine",
+   "results": [
+    "push_failed: remote: This repository was archived so it is read-only."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: This repository was archived so it is read-only."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "archived_pr",
+   "harness": "claude_code",
+   "results": [
+    "provider_unavailable: GitHub refused the draft PR: Repository was archived so is read-only."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: GitHub refused the draft PR: Repository was archived so is read-only."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "archived_pr",
+   "harness": "codex_tab",
+   "results": [
+    "provider_unavailable: GitHub refused the draft PR: Repository was archived so is read-only."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: GitHub refused the draft PR: Repository was archived so is read-only."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "archived_pr",
+   "harness": "codex_engine",
+   "results": [
+    "provider_unavailable: GitHub refused the draft PR: Repository was archived so is read-only."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: GitHub refused the draft PR: Repository was archived so is read-only."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "network_not_allowed",
+   "harness": "claude_code",
+   "results": [
+    "push_failed: remote: Although you appear to have the correct authorization credentials, the `acme` organization has an IP allow list enabled, and your IP address is not permitted to access this resource."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: Although you appear to have the correct authorization credentials, the `acme` organization has an IP allow list enabled, and your IP address is not permitted to access this resource."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "network_not_allowed",
+   "harness": "codex_tab",
+   "results": [
+    "push_failed: remote: Although you appear to have the correct authorization credentials, the `acme` organization has an IP allow list enabled, and your IP address is not permitted to access this resource."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: Although you appear to have the correct authorization credentials, the `acme` organization has an IP allow list enabled, and your IP address is not permitted to access this resource."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "network_not_allowed",
+   "harness": "codex_engine",
+   "results": [
+    "push_failed: remote: Although you appear to have the correct authorization credentials, the `acme` organization has an IP allow list enabled, and your IP address is not permitted to access this resource."
+   ],
+   "asks": [
+    "answered allow_once"
+   ],
+   "failures": [
+    "None: remote: Although you appear to have the correct authorization credentials, the `acme` organization has an IP allow list enabled, and your IP address is not permitted to access this resource."
+   ],
+   "pushes": 1,
+   "posts": 0
+  },
+  {
+   "case": "unknown_repository",
+   "harness": "claude_code",
+   "results": [
+    "unknown_repository"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "unknown_repository",
+   "harness": "codex_tab",
+   "results": [
+    "unknown_repository"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "unknown_repository",
+   "harness": "codex_engine",
+   "results": [
+    "unknown_repository"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "read_outside_the_project",
+   "harness": "claude_code",
+   "results": [
+    "out_of_scope"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "read_outside_the_project",
+   "harness": "codex_tab",
+   "results": [
+    "out_of_scope"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  },
+  {
+   "case": "read_outside_the_project",
+   "harness": "codex_engine",
+   "results": [
+    "out_of_scope"
+   ],
+   "asks": [],
+   "failures": [],
+   "pushes": 0,
+   "posts": 0
+  }
+ ]
+}

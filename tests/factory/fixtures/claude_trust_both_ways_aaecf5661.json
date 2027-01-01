@@ -1,0 +1,2116 @@
+{
+  "commit": "aaecf5661",
+  "tree": "base-aaecf5661",
+  "relaunch_dirs": {
+    "unanswered": [
+      "repo_02",
+      "repo_03",
+      "repo_04",
+      "repo_05",
+      "repo_06",
+      "repo_07",
+      "repo_08",
+      "repo_09",
+      "repo_10",
+      "repo_11",
+      "repo_12",
+      "repo_13",
+      "repo_14",
+      "repo_15",
+      "repo_16",
+      "repo_17"
+    ],
+    "all_yes": [
+      "repo_02",
+      "repo_03",
+      "repo_04",
+      "repo_05",
+      "repo_06",
+      "repo_07",
+      "repo_08",
+      "repo_09",
+      "repo_10",
+      "repo_11",
+      "repo_12",
+      "repo_13",
+      "repo_14",
+      "repo_15",
+      "repo_16",
+      "repo_17"
+    ],
+    "one_no": [
+      "repo_02",
+      "repo_03",
+      "repo_04",
+      "repo_05",
+      "repo_06",
+      "repo_07",
+      "repo_08",
+      "repo_09",
+      "repo_10",
+      "repo_11",
+      "repo_12",
+      "repo_13",
+      "repo_14",
+      "repo_15",
+      "repo_16",
+      "repo_17"
+    ],
+    "folder_no": [
+      "repo_02",
+      "repo_03",
+      "repo_04",
+      "repo_05",
+      "repo_06",
+      "repo_07",
+      "repo_08",
+      "repo_09",
+      "repo_10",
+      "repo_11",
+      "repo_12",
+      "repo_13",
+      "repo_14",
+      "repo_15",
+      "repo_16",
+      "repo_17"
+    ],
+    "working_no": [
+      "repo_02",
+      "repo_03",
+      "repo_04",
+      "repo_05",
+      "repo_06",
+      "repo_07",
+      "repo_08",
+      "repo_09",
+      "repo_10",
+      "repo_11",
+      "repo_12",
+      "repo_13",
+      "repo_14",
+      "repo_15",
+      "repo_16",
+      "repo_17"
+    ],
+    "mixed": [
+      "repo_02",
+      "repo_03",
+      "repo_04",
+      "repo_05",
+      "repo_06",
+      "repo_07",
+      "repo_08",
+      "repo_09",
+      "repo_10",
+      "repo_11",
+      "repo_12",
+      "repo_13",
+      "repo_14",
+      "repo_15",
+      "repo_16",
+      "repo_17"
+    ]
+  },
+  "outcomes": [
+    {
+      "cell": {
+        "harness": "claude_code",
+        "answers": "unanswered",
+        "id": "claude_code/unanswered"
+      },
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      },
+      "start_again": {
+        "status": 409,
+        "refusal": "not_startable_again"
+      }
+    },
+    {
+      "cell": {
+        "harness": "claude_code",
+        "answers": "all_yes",
+        "id": "claude_code/all_yes"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      },
+      "start_again": {
+        "status": 409,
+        "refusal": "not_startable_again"
+      }
+    },
+    {
+      "cell": {
+        "harness": "claude_code",
+        "answers": "one_no",
+        "id": "claude_code/one_no"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      },
+      "start_again": {
+        "status": 409,
+        "refusal": "not_startable_again"
+      }
+    },
+    {
+      "cell": {
+        "harness": "claude_code",
+        "answers": "folder_no",
+        "id": "claude_code/folder_no"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      },
+      "start_again": {
+        "status": 409,
+        "refusal": "not_startable_again"
+      }
+    },
+    {
+      "cell": {
+        "harness": "claude_code",
+        "answers": "working_no",
+        "id": "claude_code/working_no"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      },
+      "start_again": {
+        "status": 409,
+        "refusal": "not_startable_again"
+      }
+    },
+    {
+      "cell": {
+        "harness": "claude_code",
+        "answers": "mixed",
+        "id": "claude_code/mixed"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      },
+      "start_again": {
+        "status": 409,
+        "refusal": "not_startable_again"
+      }
+    },
+    {
+      "cell": {
+        "harness": "codex_tab",
+        "answers": "unanswered",
+        "id": "codex_tab/unanswered"
+      },
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      }
+    },
+    {
+      "cell": {
+        "harness": "codex_tab",
+        "answers": "all_yes",
+        "id": "codex_tab/all_yes"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      }
+    },
+    {
+      "cell": {
+        "harness": "codex_tab",
+        "answers": "one_no",
+        "id": "codex_tab/one_no"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      }
+    },
+    {
+      "cell": {
+        "harness": "codex_tab",
+        "answers": "folder_no",
+        "id": "codex_tab/folder_no"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      }
+    },
+    {
+      "cell": {
+        "harness": "codex_tab",
+        "answers": "working_no",
+        "id": "codex_tab/working_no"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      }
+    },
+    {
+      "cell": {
+        "harness": "codex_tab",
+        "answers": "mixed",
+        "id": "codex_tab/mixed"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      }
+    },
+    {
+      "cell": {
+        "harness": "claude_code",
+        "answers": "all_yes",
+        "declined_after_go": "repo_05",
+        "id": "claude_code/all_yes/declined_after_go=repo_05"
+      },
+      "answers_saved": 404,
+      "go": {
+        "extra_folders": [
+          "extra:factory-notes",
+          "extra:Prompts Folder"
+        ]
+      },
+      "declined_after_go": 404,
+      "spawns": {
+        "exact": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 204
+        },
+        "declined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "undeclined_left_out": {
+          "folders": [
+            "repo_01",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "not_leased": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17",
+            "other:elsewhere"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        },
+        "twice": {
+          "folders": [
+            "repo_01",
+            "repo_02",
+            "repo_02",
+            "repo_03",
+            "repo_04",
+            "repo_05",
+            "repo_06",
+            "repo_07",
+            "repo_08",
+            "repo_09",
+            "repo_10",
+            "repo_11",
+            "repo_12",
+            "repo_13",
+            "repo_14",
+            "repo_15",
+            "repo_16",
+            "repo_17"
+          ],
+          "status": 404,
+          "refusal": "launch_ended"
+        }
+      },
+      "restore": {
+        "status": 200,
+        "cwd": "repo_01",
+        "extra_dirs": [
+          "repo_02",
+          "repo_03",
+          "repo_04",
+          "repo_05",
+          "repo_06",
+          "repo_07",
+          "repo_08",
+          "repo_09",
+          "repo_10",
+          "repo_11",
+          "repo_12",
+          "repo_13",
+          "repo_14",
+          "repo_15",
+          "repo_16",
+          "repo_17"
+        ]
+      },
+      "start_again": {
+        "status": 409,
+        "refusal": "not_startable_again"
+      }
+    }
+  ]
+}

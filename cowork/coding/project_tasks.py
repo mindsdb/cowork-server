@@ -121,7 +121,7 @@ class ProjectTaskOperations:
             checks = self.project_workspaces.check_policy(
                 session.project_id or session.id,
                 session.effective_permission_mode,
-                session.network_access,
+                session.effective_network_access,
             )
             if session.workspaces:
                 states = self.project_workspaces.commit(session.workspaces, message, checks)
@@ -212,7 +212,7 @@ class ProjectTaskOperations:
                 policy=self.project_workspaces.check_policy(
                     project.id,
                     session.effective_permission_mode,
-                    session.network_access,
+                    session.effective_network_access,
                 ),
             )
             for result in results:

@@ -210,6 +210,38 @@ class TestToolProgressRoleMapping:
         assert done[0]["content"] == "tool_done: web_search"
         assert not [e for e in events if e.get("thought_role") == "thought.tool_call.end"]
 
+    async def test_tool_done_without_any_progress_is_never_throttled_and_carries_the_ok_verdict(self, monkeypatch):
+        """Factory counts a call that streamed no progress from this frame's
+        ok, and the chat closes a browser step on it, so it is sent even
+        right after another progress line, and saved with the turn."""
+        clock = {"t": 100.0}
+        monkeypatch.setattr(sf.time, "time", lambda: clock["t"])
+        sunk: list[tuple[str, dict]] = []
+        chunks = [
+            c async for c in format_responses_stream(
+                _timed(
+                    clock,
+                    (100.0, StreamToolUseStart(id="tc_3", name="browser")),
+                    (100.0, StreamToolUseEnd(id="tc_3")),
+                    (100.0, StreamTaskProgress(phase="tool_start", message="browser")),
+                    (100.1, StreamTaskProgress(phase="tool_done", message="browser", id="tc_3", ok=False)),
+                    (100.3, StreamTaskProgress(phase="analyzing", message="Analyzing results...")),
+                ),
+                model="claude-sonnet-4-6",
+                event_sink=lambda event_type, data: sunk.append((event_type, data)),
+            )
+        ]
+        events = _parse_sse(chunks)
+
+        done, = [e for e in events if e.get("phase") == "tool_done"]
+        assert (done["thought_role"], done["tool_use_id"], done["ok"]) == ("thought.progress", "tc_3", False)
+        assert [d for _, d in sunk if d.get("phase") == "tool_done"] == [done]
+        # 100.3 - 100.0 >= PROGRESS_THROTTLE: the next ordinary phase is
+        # emitted because the tool_done did not become the throttle anchor.
+        assert len([e for e in events if e.get("phase") == "analyzing"]) == 1
+        # Only a tool_done carries ok.
+        assert all("ok" not in e for e in events if e.get("phase") == "tool_start")
+
 
 class TestModelWaitKeepAlive:
     async def test_a_model_wait_frame_is_never_throttled_saved_or_made_the_anchor(self, monkeypatch):

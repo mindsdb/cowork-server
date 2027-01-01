@@ -9,13 +9,17 @@ from cowork.schemas.connectors import ConnectionDetailResponse, ConnectionSummar
 from cowork.services.connectors import app_held, slack_rest
 from cowork.services.connectors.custom_mcp import is_custom_mcp
 from cowork.services.connectors.identity import (
+    GITHUB_PR_REFUSAL_FIELD,
     VAULT_KEEP_SENTINEL as _SENTINEL,
     connection_display_name,
+    connection_label,
+    fine_grained_github_token,
+    preserve_github_pr_refusal,
 )
 from cowork.services.connectors.layered_vault import CREATED_BY_FIELD, LayeredDataVault
 from cowork.services.connectors.persist import own_vault_root, vault_for_scope
 from cowork.services.connectors.specs._registry import registry
-from cowork.services.connectors.vault_lock import discard_lock, lock_for
+from cowork.services.connectors.vault_lock import lock_for
 
 
 class ConnectionsService:
@@ -105,7 +109,7 @@ class ConnectionsService:
             fields = fields or {}
             if is_custom_mcp(engine):
                 fields = self._held_custom_fields(name)
-            user_label = str(fields.get("_user_label", "")).strip() or str(fields.get("_label", "")).strip() or None
+            user_label = connection_label(fields)
             method = fields.get("_method")
             access_mode = None
             # A custom MCP connection runs the tools the user picked, so no
@@ -129,6 +133,9 @@ class ConnectionsService:
                 shared=self._is_shared_in(vault, engine, name),
                 method=method,
                 access_mode=access_mode,
+                github_pr_permission_refused=(
+                    True if engine == "github" and fields.get(GITHUB_PR_REFUSAL_FIELD) == "true" else None
+                ),
             ))
         return result
 
@@ -175,7 +182,7 @@ class ConnectionsService:
                 masked_keys.append(key)
 
         display_name = connection_display_name(fields, engine)
-        user_label = str(fields.get("_user_label", "")).strip() or str(fields.get("_label", "")).strip() or None
+        user_label = connection_label(fields)
         # Pop both out of `fields` (still needed — see below), just without
         # re-adding either as `fields["label"]`/`fields["user_label"]` the way
         # the old code echoed `_label`. `fields` is echoed back to the
@@ -191,6 +198,8 @@ class ConnectionsService:
         fields.pop("_label", None)
         # Who created it is the vault's bookkeeping, not a credential field.
         fields.pop(CREATED_BY_FIELD, None)
+        if engine == "github":
+            fields.pop(GITHUB_PR_REFUSAL_FIELD, None)
         return ConnectionDetailResponse(
             engine=record.get("engine", engine),
             name=record.get("name", name),
@@ -221,6 +230,21 @@ class ConnectionsService:
             own_vault_root(self.scope), engine, name, dict(record.get("fields") or {}), keys=("access_token",)
         )
 
+    def mark_github_pr_permission_refusal(self, name: str, *, token: str) -> None:
+        """Remember a refusal only on the editable connection whose current token made the request."""
+        vault = self._vault()
+        with self._lock("github", name):
+            if not self._can_change_in(vault, "github", name):
+                return
+            record = self._read_record(vault, "github", name)
+            if record is None:
+                return
+            fields = dict(record.get("fields") or {})
+            if not token or fine_grained_github_token(fields) != token or fields.get(GITHUB_PR_REFUSAL_FIELD) == "true":
+                return
+            fields[GITHUB_PR_REFUSAL_FIELD] = "true"
+            vault.save("github", name, fields, secure_keys=record.get("secure_keys"))
+
     def patch_token(self, engine: str, name: str, updates: dict) -> bool:
         """Merge ``updates`` into an existing vault entry's fields.
 
@@ -245,6 +269,8 @@ class ConnectionsService:
             fields = dict(record.get("fields") or {})
             secure_keys = record.get("secure_keys")
             fields.update(updates)
+            if engine == "github":
+                preserve_github_pr_refusal(record.get("fields") or {}, fields)
             vault.save(engine, name, fields, secure_keys=secure_keys)
             return True
 
@@ -383,10 +409,10 @@ class ConnectionsService:
         return picked_by_connection
 
     def delete(self, engine: str, name: str) -> bool:
-        deleted = self._vault().delete(engine, name)
-        discard_lock(vault_root=own_vault_root(self.scope), engine=engine, name=name)
-        app_held.release(own_vault_root(self.scope), engine, name)
-        return deleted
+        with self._lock(engine, name):
+            deleted = self._vault().delete(engine, name)
+            app_held.release(own_vault_root(self.scope), engine, name)
+            return deleted
 
     def method(self, engine: str, name: str) -> str | None:
         """The connection's ``_method``; raises LookupError when it doesn't exist."""

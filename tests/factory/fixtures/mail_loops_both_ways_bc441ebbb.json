@@ -1,0 +1,131 @@
+{
+ "commit": "bc441ebbb",
+ "outcomes": [
+  {
+   "cell": "one long turn the user opened",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "a finished background task opens each turn",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "a scheduled wakeup opens each turn",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "a recurring cron opens each turn",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "an autonomous loop opens each turn",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "another Claude Code session's message opens each turn",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "Auto signs off and Cowork types the line on",
+   "woke": 6,
+   "sent": 6,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "Auto answers asks of both agents",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "two agents answer each other",
+   "woke": 6,
+   "sent": 8,
+   "outcome": "stops"
+  },
+  {
+   "cell": "background tasks answer in place of the woken turn",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "three exchanges in one turn",
+   "woke": 3,
+   "sent": 3,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "one turn messages eight agents",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "eight agents answer the one that asked them",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "the user prompts the sender for each message",
+   "woke": 8,
+   "sent": 8,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "after a stop, the user prompts the sender mid-turn",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "after a stop, the user prompts the recipient",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "after a stop, the user answers the sender's ask in the Inbox",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "after a stop, the user answers the recipient's ask in the tab",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "after a stop, the user signs off and Cowork types the line on",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "the user pastes a background task's notice each time",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  },
+  {
+   "cell": "the user types the text of a cron each time",
+   "woke": 5,
+   "sent": 5,
+   "outcome": "wakes"
+  }
+ ]
+}

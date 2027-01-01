@@ -1,0 +1,37 @@
+{
+ "commit": "62c673035",
+ "cells": {
+  "8,192 characters": {
+   "shown": "whole",
+   "after_submission": "<description>\n\n## Plan draft\n\n<draft>",
+   "sign_off": "200",
+   "after_sign_off": "<description>\n\n## Plan draft\n\n<draft>",
+   "versions": 2
+  },
+  "8,193 characters": {
+   "refused": "draft_not_shown_in_full: Shorten the draft or remove credential-shaped text.",
+   "after_submission": "<description>",
+   "versions": 1
+  },
+  "9,000 characters": {
+   "refused": "draft_not_shown_in_full: Shorten the draft or remove credential-shaped text.",
+   "after_submission": "<description>",
+   "versions": 1
+  },
+  "65,536 characters": {
+   "refused": "draft_not_shown_in_full: Shorten the draft or remove credential-shaped text.",
+   "after_submission": "<description>",
+   "versions": 1
+  },
+  "65,537 characters": {
+   "refused": "draft_not_shown_in_full: Shorten the draft or remove credential-shaped text.",
+   "after_submission": "<description>",
+   "versions": 1
+  },
+  "a credential-shaped line": {
+   "refused": "draft_not_shown_in_full: Shorten the draft or remove credential-shaped text.",
+   "after_submission": "<description>",
+   "versions": 1
+  }
+ }
+}

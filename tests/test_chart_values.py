@@ -314,6 +314,17 @@ def test_datasource_methods_are_offered_exactly_where_the_gate_passed(base):
         )
 
 
+def test_no_values_file_offers_the_factory_to_an_organization(base):
+    """An organization's id stays out of this public repository, so every
+    environment reads its list from the cluster, and offers the Factory to
+    nobody until the key is there (README.md, "Required cluster secrets")."""
+    assert _entry(base, "COWORK_FACTORY_CLOUD_ORG_IDS") == _Env(
+        name="COWORK_FACTORY_CLOUD_ORG_IDS", secret="mindsdb-secrets", key="COWORK_FACTORY_CLOUD_ORG_IDS", optional=True,
+    )
+    for env_values in ENVIRONMENTS:
+        assert not [e for e in _env(env_values) if e.name == "COWORK_FACTORY_CLOUD_ORG_IDS"], env_values.name
+
+
 def test_the_gateway_address_is_the_service_name_and_is_set(base):
     """An address, not a permission: it does nothing while the feature is off,
     and without it a saved connection is never checked and waits forever. The

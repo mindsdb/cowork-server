@@ -1019,6 +1019,50 @@ def test_sharing_with_everyone_takes_the_share_org_permission(client, org, monke
     assert pid in {p["id"] for p in _listed(client, org, BOB)}
 
 
+def _create_for_everyone(client, org: str, user: str, **kwargs) -> dict:
+    """Make a project as the Factory's New project does."""
+    made = client.post("/api/v1/projects/", json={"name": f"factory-{uuid4().hex[:8]}", "shareWithOrganization": True},
+                       headers=_h(org, user, **kwargs))
+    assert made.status_code == 201, made.text
+    return made.json()
+
+
+def test_a_project_made_for_everyone_starts_shared_with_them_as_editors(client, org, monkeypatch):
+    mindshub_sharing_answers(monkeypatch, permissions=("artifacts.share_org",))
+    made = _create_for_everyone(client, org, ALICE)
+
+    assert (made["access"]["mode"], made["access"]["is_owner"]) == ("org", True)
+    seen = next(p for p in _listed(client, org, BOB) if p["id"] == made["id"])
+    assert (seen["access"]["mode"], seen["access"]["role"]) == ("org", "editor")
+    # A chat's project says nothing, and stays its creator's.
+    chat = _create(client, org, ALICE)
+    assert chat["access"]["mode"] == "private"
+    assert chat["id"] not in {p["id"] for p in _listed(client, org, BOB)}
+
+
+def test_a_project_made_for_everyone_stays_private_without_the_permission(client, org, monkeypatch):
+    mindshub_sharing_answers(monkeypatch, permissions=())
+    made = _create_for_everyone(client, org, ALICE)
+    assert made["access"]["mode"] == "private"
+    assert made["id"] not in {p["id"] for p in _listed(client, org, BOB)}
+
+    # An organization admin holds it.
+    assert _create_for_everyone(client, org, ALICE, admin=True)["access"]["mode"] == "org"
+
+
+def test_a_project_whose_sharing_fails_is_made_and_stays_private(client, org, monkeypatch):
+    mindshub_sharing_answers(monkeypatch, permissions=("artifacts.share_org",))
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("no audience today")
+
+    monkeypatch.setattr("cowork.api.v1.endpoints.projects.project_sharing.stage_audience", broken)
+    made = _create_for_everyone(client, org, ALICE)
+
+    assert made["access"]["mode"] == "private"
+    assert made["id"] in {p["id"] for p in _listed(client, org, ALICE)}
+
+
 def test_sharing_refuses_people_outside_the_org_and_foreign_teams(client, org, monkeypatch):
     pid = _create(client, org, ALICE)["id"]
     mindshub_sharing_answers(monkeypatch, teams=(TEAM_ENG,), members=(ALICE, BOB))

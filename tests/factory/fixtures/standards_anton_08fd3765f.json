@@ -1,0 +1,53 @@
+{
+  "commit": "08fd3765f18f11e1ebacb1ca72f56eabf7f3a361",
+  "turns": [
+    {
+      "flow_agent": "start_work",
+      "standards_saved": false,
+      "turn": "first",
+      "standards": ""
+    },
+    {
+      "flow_agent": "start_work",
+      "standards_saved": false,
+      "turn": "next",
+      "standards": ""
+    },
+    {
+      "flow_agent": "build",
+      "standards_saved": false,
+      "turn": "first",
+      "standards": ""
+    },
+    {
+      "flow_agent": "build",
+      "standards_saved": false,
+      "turn": "next",
+      "standards": ""
+    },
+    {
+      "flow_agent": "start_work",
+      "standards_saved": true,
+      "turn": "first",
+      "standards": "# Your standards\n\nWhere one of the rules in your memory below conflicts with a standard, follow the rule.\n\n## Writing register\nWrite full sentences."
+    },
+    {
+      "flow_agent": "start_work",
+      "standards_saved": true,
+      "turn": "next",
+      "standards": "# Your standards\n\nWhere one of the rules in your memory below conflicts with a standard, follow the rule.\n\n## Writing register\nWrite full sentences."
+    },
+    {
+      "flow_agent": "build",
+      "standards_saved": true,
+      "turn": "first",
+      "standards": "# Your standards\n\nWhere one of the rules in your memory below conflicts with a standard, follow the rule.\n\n## Coding standards\nPrefer typed models over loose dicts.\n\n## Writing register\nWrite full sentences."
+    },
+    {
+      "flow_agent": "build",
+      "standards_saved": true,
+      "turn": "next",
+      "standards": "# Your standards\n\nWhere one of the rules in your memory below conflicts with a standard, follow the rule.\n\n## Coding standards\nPrefer typed models over loose dicts.\n\n## Writing register\nWrite full sentences."
+    }
+  ]
+}

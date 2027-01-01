@@ -36,6 +36,9 @@ from cowork.common.paths import (
 )
 from cowork.common.settings.app_settings import get_export_pdf_settings
 from cowork.schemas.artifact_export import (
+    HTML_SOURCES,
+    MARKDOWN_SOURCES,
+    MAX_TITLE_LENGTH,
     DeckExportFormat,
     ExportFormat,
     ExportPdfSettings,
@@ -43,16 +46,14 @@ from cowork.schemas.artifact_export import (
     InlineLimits,
     OmittedReason,
 )
-from cowork.schemas.export_child import ChildLimits, ConvertRequest
+from cowork.schemas.export_child import ChildLimits, Conversion, ConvertRequest
 from cowork.services import artifact_files
 from cowork.services.artifact_identity import (
     _read_no_follow,
     _write_metadata,
     opened_artifact_folder,
 )
-from cowork.services.artifact_inline import folder_reader
 from cowork.services.artifact_metadata import ArtifactMetadata, MetadataNotAnObject
-from cowork.services.docx_writer import MAX_TITLE_LENGTH
 from cowork.services.artifacts import (
     ProjectArtifacts,
     _is_single_named_file,
@@ -63,13 +64,11 @@ from cowork.services.artifacts import (
     draft_url_for,
     serve_url_for,
 )
-from cowork.services.export_child import HTML_SOURCES, MARKDOWN_SOURCES, Conversion
-from cowork.services.export_runner import ConversionBusy, ConversionOverrun, convert_in_child
-from cowork.services.render_pdf_client import RenderServicePdf, pdf_request
 
 if TYPE_CHECKING:
     from cowork.db.scoped import TenantScope
     from cowork.schemas.artifact_card import ArtifactCard
+    from cowork.services.render_pdf_client import RenderServicePdf
 
 
 # HTML export is offered only where it makes a new document: an HTML source
@@ -366,6 +365,8 @@ async def export_slot(
 
 
 def _pdf_client() -> RenderServicePdf:
+    from cowork.services.render_pdf_client import RenderServicePdf
+
     return RenderServicePdf(settings=export_pdf_settings())
 
 
@@ -377,6 +378,8 @@ def _render_pdf(*, source_name: str, html: str) -> bytes:
     waits while the loop does the network I/O. ``RenderPdfFailed`` carries
     the status the route answers.
     """
+    from cowork.services.render_pdf_client import pdf_request
+
     request = pdf_request(source_name=source_name, html=html)
     client = _pdf_client()
     return anyio.from_thread.run(lambda: client.render(request=request))
@@ -409,6 +412,9 @@ def _convert(
     stopped, or Markdown ``render_markdown`` refuses, is answered as a source
     over its read bound is, and nothing is written.
     """
+    from cowork.services.artifact_inline import folder_reader
+    from cowork.services.export_runner import ConversionBusy, ConversionOverrun, convert_in_child
+
     try:
         return convert_in_child(
             request=request,

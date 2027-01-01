@@ -36,9 +36,9 @@ from cowork.db.units import FilesystemBusy, run_db, run_efs
 from cowork.docs import live, republish
 from cowork.docs.access import may_edit, may_run_agent
 from cowork.docs.export import CONVERTED_FORMATS, MEDIA_TYPES, clipboard, export_bytes, export_filename, offered_formats
+from cowork.schemas.artifact_export import RenderPdfFailed
 from cowork.services.artifact_export import ExportRefusal, ExportRefused, export_slot, org_export_refused
 from cowork.services.artifact_identity import opened_artifact_folder
-from cowork.services.render_pdf_client import RenderPdfFailed
 from cowork.docs import applied
 from cowork.docs.applied import without_applied
 from cowork.docs.changelog import State, get_changelog

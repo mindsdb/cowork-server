@@ -464,6 +464,8 @@ class ConnectionSummaryResponse(BaseModel):
     # when healthy. Lets the catalogue card show a warning without requiring
     # the client to fetch each connection's full detail first.
     status: str | None = None
+    # A draft PR hit a permission refusal with this connection's current fine-grained GitHub token.
+    github_pr_permission_refused: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     # The connection's connector is a custom one built in Cowork.
     custom: bool = False
     # The caller can't change it: the operator's own, or one someone else

@@ -237,6 +237,10 @@ class ManagedSkills(NamedTuple):
     # the server's user can't stat still reserves its name, so a create under it
     # is refused rather than clobbering the operator's skill.
     reserved: frozenset[str]
+    # Why the root itself couldn't be listed, a FileNotFoundError for a
+    # missing root included; None when it was. A Factory launch refuses on it,
+    # since any name may be the operator's (cowork.coding.skill_layers).
+    listing_error: OSError | None = None
 
 
 def readonly_skill_dirs(root: Path) -> ManagedSkills:
@@ -248,16 +252,17 @@ def readonly_skill_dirs(root: Path) -> ManagedSkills:
     turn or a share change: it is logged with its path and the ``chmod``
     remedy, left out of ``readable``, and kept in ``reserved`` so its name
     stays taken. Empty, with nothing logged, when ``root`` is missing or is
-    not a directory."""
+    not a directory. An empty answer for a root that couldn't be listed
+    carries the error in ``listing_error``."""
     try:
         entries = sorted(root.iterdir())
-    except (FileNotFoundError, NotADirectoryError):
-        return ManagedSkills({}, frozenset())
+    except (FileNotFoundError, NotADirectoryError) as error:
+        return ManagedSkills({}, frozenset(), error)
     except OSError as error:
         logger.error(
             "read-only skill root %s can't be listed (%s); run `chmod -R a+rX` on it", root, error
         )
-        return ManagedSkills({}, frozenset())
+        return ManagedSkills({}, frozenset(), error)
     readable: dict[str, Path] = {}
     reserved: set[str] = set()
     for entry in entries:

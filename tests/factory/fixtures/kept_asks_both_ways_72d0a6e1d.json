@@ -1,0 +1,988 @@
+{
+ "commit": "72d0a6e1d56ab6bd249be20dcd38b7762192b82d",
+ "runs": [
+  {
+   "case": "plan_quit_restore",
+   "results": [
+    "answer earlier_1: open",
+    "ask_user: answered",
+    "answer earlier_2: open",
+    "ask_user: answered",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "earlier_1",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    },
+    {
+     "name": "earlier_2",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    },
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "question_crash_restore",
+   "results": [
+    "crash",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Cowork restarted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "dialog_quit",
+   "results": [
+    "exit receipt: 204"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "dialog",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "draft_pr_quit",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "draft_pr",
+     "kind": "reaches_people",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "linear_crash_restore",
+   "results": [
+    "crash",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "linear",
+     "kind": "reaches_people",
+     "state": "withdrawn",
+     "reasons": [
+      "Cowork restarted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "question_deadline",
+   "results": [
+    "ask_user: no_answer"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "expired",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "draft_pr_deadline",
+   "results": [],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "draft_pr",
+     "kind": "reaches_people",
+     "state": "expired",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "resume_after_nonzero_exit",
+   "results": [
+    "exit receipt: 204",
+    "resume: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent ended"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "unconfirmed_answer_quit",
+   "results": [
+    "answer question: open",
+    "ask_user: answered",
+    "exit receipt: 204"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "two_asks_quit",
+   "results": [
+    "answer earlier_1: open",
+    "ask_user: answered",
+    "ask_user: no_answer",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "earlier_1",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    },
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent disconnected"
+     ]
+    },
+    {
+     "name": "draft_pr",
+     "kind": "reaches_people",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "quit_twice",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "esc_ask_user",
+   "results": [
+    "ask_user: no_answer",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "answered_in_tab",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "end_agent_plan",
+   "results": [
+    "End agent: 204",
+    "exit receipt: 204"
+   ],
+   "inbox": [
+    {
+     "kind": "next_agent",
+     "of": "next_agent",
+     "state": "open",
+     "answerable": true,
+     "cut": null,
+     "actions": null
+    }
+   ],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent ended"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "exit_then_resume",
+   "results": [
+    "ask_user: no_answer",
+    "exit receipt: 204",
+    "resume: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent disconnected"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "clear",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Conversation ended"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "answered_in_tab",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "dialog",
+     "kind": "question",
+     "state": "answered_in_tab",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "page_question_quit",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [
+    {
+     "kind": "question",
+     "of": "page_question",
+     "state": "open",
+     "answerable": true,
+     "cut": null,
+     "actions": null
+    }
+   ],
+   "asks": [
+    {
+     "name": "page_question",
+     "kind": "question",
+     "state": "open",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "secret_crash_restore",
+   "results": [
+    "crash",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "secret",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Cowork restarted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "subagent_dialog_quit",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "subagent_plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "engine_deadline",
+   "results": [
+    "ask_user: no_answer"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "expired",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "sign_off_quit",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [
+    {
+     "kind": "sign_off",
+     "of": "sign_off",
+     "state": "open",
+     "answerable": true,
+     "cut": null,
+     "actions": null
+    }
+   ],
+   "asks": [
+    {
+     "name": "sign_off",
+     "kind": "sign_off",
+     "state": "open",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "answered_retry_quit",
+   "results": [
+    "crash",
+    "answer retry: open",
+    "ask_user: answered",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Cowork restarted"
+     ]
+    },
+    {
+     "name": "retry",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "reopen_after_end_agent",
+   "results": [
+    "End agent: 204",
+    "exit receipt: 204",
+    "reopen: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent ended"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "new_plan_after_restore",
+   "results": [
+    "crash",
+    "restore: 200"
+   ],
+   "inbox": [
+    {
+     "kind": "plan_review",
+     "of": "new_plan",
+     "state": "open",
+     "answerable": true,
+     "cut": null,
+     "actions": null
+    }
+   ],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent relaunched"
+     ]
+    },
+    {
+     "name": "new_plan",
+     "kind": "plan_review",
+     "state": "open",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "dismiss_then_restore",
+   "results": [
+    "crash",
+    "restore: 200",
+    "dismissed 0 kept cards",
+    "crash",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent relaunched"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "idle_quit_long_run",
+   "results": [
+    "answer earlier_1: open",
+    "ask_user: answered",
+    "answer earlier_2: open",
+    "ask_user: answered",
+    "answer earlier_3: open",
+    "ask_user: answered",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "earlier_1",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    },
+    {
+     "name": "earlier_2",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    },
+    {
+     "name": "earlier_3",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "permission_quit",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "permission",
+     "kind": "permission",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "codex_tab_question_quit",
+   "results": [
+    "ask_user: no_answer",
+    "exit receipt: 204"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent disconnected"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "earlier_cut_then_new_turn",
+   "results": [
+    "ask_user: no_answer",
+    "crash",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent disconnected"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "stop_then_quit_resume",
+   "results": [
+    "Stop: 200",
+    "exit receipt: 204",
+    "resume: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "answered_in_tab",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "answered_before_deadline",
+   "results": [
+    "answer question: open",
+    "ask_user: answered"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "two_agents_quit",
+   "results": [
+    "exit receipt: 204",
+    "ask_user: no_answer",
+    "exit receipt: 204",
+    "restore: 200",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent interrupted"
+     ]
+    },
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent disconnected"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "sub_issues_quit",
+   "results": [
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [
+    {
+     "kind": "reaches_people",
+     "of": "sub_issues",
+     "state": "open",
+     "answerable": true,
+     "cut": null,
+     "actions": null
+    }
+   ],
+   "asks": [
+    {
+     "name": "sub_issues",
+     "kind": "reaches_people",
+     "state": "open",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "end_agent_after_restore",
+   "results": [
+    "crash",
+    "restore: 200",
+    "End agent: 204",
+    "exit receipt: 204"
+   ],
+   "inbox": [
+    {
+     "kind": "next_agent",
+     "of": "next_agent",
+     "state": "open",
+     "answerable": true,
+     "cut": null,
+     "actions": null
+    }
+   ],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent relaunched"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "plan_approved_then_quit",
+   "results": [
+    "answer plan: open",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "answered",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "drop_with_plan_open",
+   "results": [
+    "drop: closed True",
+    "Stop: 200",
+    "close end: 204",
+    "exit receipt: 204"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent ended"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "done_after_restore",
+   "results": [
+    "crash",
+    "restore: 200",
+    "done: closed True",
+    "Stop: 200",
+    "close end: 204",
+    "exit receipt: 204"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent relaunched"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "unanswered_retry_quit",
+   "results": [
+    "crash",
+    "ask_user: no_answer",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Cowork restarted"
+     ]
+    },
+    {
+     "name": "retry",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent disconnected"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "crash_twice",
+   "results": [
+    "crash",
+    "restore: 200",
+    "crash",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "plan",
+     "kind": "plan_review",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent relaunched"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "codex_tab_answered_quit",
+   "results": [
+    "answer question: open",
+    "ask_user: answered",
+    "exit receipt: 204"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "answered",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "mcp_reconnect_then_crash",
+   "results": [
+    "ask_user: no_answer",
+    "crash",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent disconnected"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "mcp_reconnect_then_quit",
+   "results": [
+    "ask_user: no_answer",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "question",
+     "kind": "question",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent disconnected"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "linear_deadline",
+   "results": [],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "linear",
+     "kind": "reaches_people",
+     "state": "expired",
+     "reasons": []
+    }
+   ]
+  },
+  {
+   "case": "linear_end_agent",
+   "results": [
+    "End agent: 204",
+    "exit receipt: 204"
+   ],
+   "inbox": [
+    {
+     "kind": "next_agent",
+     "of": "next_agent",
+     "state": "open",
+     "answerable": true,
+     "cut": null,
+     "actions": null
+    }
+   ],
+   "asks": [
+    {
+     "name": "linear",
+     "kind": "reaches_people",
+     "state": "withdrawn",
+     "reasons": [
+      "Agent ended"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "esc_draft_pr_call",
+   "results": [
+    "pr_create_draft: no_answer",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "draft_pr",
+     "kind": "reaches_people",
+     "state": "withdrawn",
+     "reasons": [
+      "Hold lost"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "draft_pr_call_quit",
+   "results": [
+    "pr_create_draft: no_answer",
+    "exit receipt: 204",
+    "restore: 200"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "draft_pr",
+     "kind": "reaches_people",
+     "state": "withdrawn",
+     "reasons": [
+      "Hold lost"
+     ]
+    }
+   ]
+  },
+  {
+   "case": "draft_pr_call_deadline",
+   "results": [
+    "pr_create_draft: no_answer"
+   ],
+   "inbox": [],
+   "asks": [
+    {
+     "name": "draft_pr",
+     "kind": "reaches_people",
+     "state": "expired",
+     "reasons": []
+    }
+   ]
+  }
+ ]
+}

@@ -19,6 +19,7 @@ import logging
 import os
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
@@ -745,11 +746,16 @@ def test_a_remote_turns_staging_never_makes_the_artifacts_folder_through_a_link(
     assert anton.is_symlink()
 
 
-def test_a_remote_turns_memory_save_runs_on_the_file_store_threads(org_conversation):
+def test_a_remote_turns_memory_save_runs_on_the_file_store_threads(org_conversation, monkeypatch):
     """The real memory save, apply_turn_memory included: the entry lands in
     the member's memory store, and the guard finds no file store work off
     run_efs."""
     text = f"The team reads charts, not tables ({uuid4().hex[:8]})."
+    # The save honors the member's Memory mode, which is off by default.
+    monkeypatch.setattr(
+        responses_mod, "get_user_settings",
+        lambda scope=None: SimpleNamespace(memory_enabled=True, memory_mode="autopilot"),
+    )
 
     with blocking_guard.watching() as found:
         asyncio.run(save_turn_memory(

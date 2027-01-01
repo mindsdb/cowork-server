@@ -29,7 +29,10 @@ import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from cowork.factory.anton_events import AntonTurnObserver
 
 logger = logging.getLogger(__name__)
 
@@ -137,9 +140,11 @@ class AddonChannel:
         *,
         task: str,
         progress: Callable[[], list[str]],
+        usage_observer: AntonTurnObserver | None = None,
     ) -> None:
         self.conversation_id = conversation_id
         self.task = task
+        self.usage_observer = usage_observer
         self._session = session
         self._progress = progress
         self._addons: dict[str, _Addon] = {}
@@ -273,12 +278,13 @@ class AddonRegistry:
         *,
         task: str,
         progress: Callable[[], list[str]],
+        usage_observer: AntonTurnObserver | None = None,
     ) -> AddonChannel | None:
         """A channel for the turn *session* runs, or None when its anton is
         too old to take messages mid-turn."""
         if not supports_addons(session):
             return None
-        channel = AddonChannel(conversation_id, session, task=task, progress=progress)
+        channel = AddonChannel(conversation_id, session, task=task, progress=progress, usage_observer=usage_observer)
         self._by_cid[conversation_id] = channel
         return channel
 

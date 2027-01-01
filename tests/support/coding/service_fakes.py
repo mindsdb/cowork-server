@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from cowork.coding.contracts import (
@@ -41,9 +42,11 @@ def repository(tmp_path: Path) -> Path:
     return repo
 
 
-def wait_for_status(service: CodingService, session_id: str, status: SessionStatus) -> CodingSession:
+def wait_for_status(
+    service: CodingService, session_id: str, status: SessionStatus, *, timeout: float = HANG_SECONDS,
+) -> CodingSession:
     """Wait for a task to reach ``status`` and return it as it is then."""
-    deadline = time.monotonic() + HANG_SECONDS
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         session = service.get_session(session_id)
         if session.status == status:
@@ -115,7 +118,7 @@ def wait_for_steerable_turn(service: CodingService, session_id: str) -> None:
     its id. A steer sent in that gap is held for the turn instead of reaching
     the engine, so a test that needs the engine's answer waits here first.
     """
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + HANG_SECONDS
     while time.monotonic() < deadline:
         running = service._running.get(session_id)
         if running is not None and running.engine is not None and running.turn_id:
@@ -125,15 +128,19 @@ def wait_for_steerable_turn(service: CodingService, session_id: str) -> None:
 
 
 def wait_for_steers(engine: FakeEngine) -> None:
-    deadline = time.monotonic() + 1
+    deadline = time.monotonic() + HANG_SECONDS
     while time.monotonic() < deadline and not engine.steers:
         time.sleep(0.01)
 
 
 class FakeSession:
-    def __init__(self, engine: FakeEngine, existing: str | None) -> None:
+    def __init__(
+        self, engine: FakeEngine, existing: str | None, on_closed: Callable[[FakeSession], None] | None = None,
+    ) -> None:
         self.engine = engine
         self._session_id = existing or "engine-session-1"
+        self._closed = False
+        self._on_closed = on_closed
         self.cancelled = threading.Event()
 
     @property
@@ -142,7 +149,7 @@ class FakeSession:
 
     @property
     def is_closed(self) -> bool:
-        return self.engine.is_closed
+        return self._closed
 
     def start_turn(self, prompt: str, attachments=()) -> str:
         self.engine.prompts.append(prompt)
@@ -181,16 +188,33 @@ class FakeSession:
         self.engine.started.set()
         return f"review-{self.engine.reviews}"
 
+    def start_compaction(self) -> str:
+        self.engine.compactions += 1
+        return f"compact-{self.engine.compactions}"
+
     def events(self, turn_id: str):
         if self.engine.events_error:
             raise RuntimeError(self.engine.events_error_message)
         if self.engine.block_until_release:
             self.engine.release_events.wait(timeout=self.engine.release_timeout)
-        if self.engine.events_error_when_closed and self.engine.is_closed:
+        if self.engine.events_error_when_closed and self.is_closed:
             # As the Codex SDK's stream does once its client closes.
             raise RuntimeError("transport closed")
+        if turn_id.startswith("compact-"):
+            # As the Codex adapter streams a /compact's own turn.
+            if self.engine.block_compact:
+                self.engine.compact_started.set()
+                self.engine.release_compact.wait(timeout=2)
+            yield CodingEvent(type=EventType.tool, title="Context compaction", phase="completed", item_id="compaction",
+                              turn_id=turn_id, data={"type": "contextCompaction", "trigger": "manual"})
+            yield CodingEvent(type=EventType.session, title="Task completed", turn_id=turn_id,
+                              data={"status": "completed"})
+            return
         if self.engine.block_until_cancel:
-            self.cancelled.wait(timeout=2)
+            # Every test that blocks a turn cancels it. The bound only stops a
+            # leaked turn from hanging the run; a short one let a loaded
+            # machine end the turn before the test's own cancel.
+            self.cancelled.wait(timeout=60)
             yield CodingEvent(type=EventType.session, data={"status": "interrupted"})
             return
         yield CodingEvent(type=EventType.agent_message, text="done", item_id="message-1")
@@ -210,12 +234,6 @@ class FakeSession:
     def cancel(self, turn_id: str) -> None:
         self.engine.cancels.append(turn_id)
         self.cancelled.set()
-
-    def compact(self) -> None:
-        if self.engine.block_compact:
-            self.engine.compact_started.set()
-            self.engine.release_compact.wait(timeout=2)
-        self.engine.compactions += 1
 
     def goal_status(self):
         return self.engine.goal
@@ -248,10 +266,12 @@ class FakeSession:
         self.engine.terminal_stops.append(process_id)
 
     def close(self) -> None:
-        if not self.engine.is_closed:
-            self.engine.is_closed = True
+        if not self._closed:
+            self._closed = True
             self.engine.closed += 1
             self.engine.release_events.set()
+            if self._on_closed is not None:
+                self._on_closed(self)
 
 
 class FakeEngine:
@@ -293,7 +313,6 @@ class FakeEngine:
         self.steer_attachments = []
         self.cancels: list[str] = []
         self.closed = 0
-        self.is_closed = False
         self.terminal_process_id: str | None = None
         self.terminal_process_ids: list[str] = []
         self.terminal_size: tuple[int, int] | None = None
@@ -336,7 +355,10 @@ class FakeEngine:
         self.opened.set()
         if self.block_open:
             self.release_open.wait(timeout=2)
-        return FakeSession(self, existing_session_id)
+        session = FakeSession(self, existing_session_id, kwargs.get("on_closed"))
+        if kwargs["config"].fork_from_thread_id:
+            session._session_id = session.fork(kwargs["workspace"], kwargs["config"].additional_dirs)
+        return session
 
     def discover_models(self, _credentials: EngineCredentials) -> list[str]:
         return ["fake-model"]

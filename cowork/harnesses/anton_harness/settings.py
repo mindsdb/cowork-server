@@ -18,6 +18,7 @@ from cowork.common.private_project import (
 )
 from cowork.common.settings import Settings
 from cowork.common.settings.app_settings import default_publish_url, settings_files_read_checked
+from cowork.factory.permission_contracts import AntonWriteApproval
 
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,11 @@ _ONLY_ANTON_READS_IT = (
     "read it as on, from a .env file anton reads: .env or .anton/.env in the working "
     "folder, ~/.anton/.env or ~/.cowork/.env. Remove it there to leave the setting off."
 )
+
+
+def _write_approval_on(anton_settings) -> bool:
+    """Whether ``anton_settings`` read ANTON_WRITE_APPROVAL as on. False for an anton without the setting."""
+    return getattr(anton_settings, "write_approval", False) is True
 
 
 def make_anton_home_private() -> None:
@@ -488,7 +494,21 @@ def _anton_reads_write_approval() -> bool:
     ANTON_WRITE_APPROVAL as on. False for an anton without the setting."""
     from anton.config.settings import AntonSettings
 
-    return getattr(AntonSettings(), "write_approval", False) is True
+    return _write_approval_on(AntonSettings())
+
+
+def anton_write_approval() -> AntonWriteApproval | None:
+    """How this server's Anton turns hold a write for the person's approval, or None when anton's settings can't be
+    read, such as for a value they refuse or an anton that can't be imported."""
+    try:
+        from anton.config.settings import AntonSettings
+
+        anton_settings = AntonSettings()
+        return AntonWriteApproval(on=_write_approval_on(anton_settings),
+                                  unchecked=getattr(anton_settings, "write_approval_unchecked", None))
+    except (ImportError, OSError, ValueError):
+        # A ValidationError, from anton's settings or from the model, is a ValueError.
+        return None
 
 
 def check_write_approval_startup(

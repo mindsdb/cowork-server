@@ -19,6 +19,7 @@ from fastapi import FastAPI
 
 from cowork import server
 from cowork.common.structured_logging import make_formatter
+from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR
 
 from draft_host_support import events
 
@@ -127,3 +128,29 @@ def test_the_boot_length_counts_from_process_start(caplog):
 
     [finished] = events(caplog, "startup_finished")
     assert finished.duration_ms >= int(process_age * 1000)
+
+
+@pytest.mark.parametrize(
+    ("owner", "present"),
+    [("factory-owner-7f3a9c", True), ("", False), (None, False)],
+    ids=["owner", "signed-out-window", "outside-the-desktop"],
+)
+def test_the_line_says_whether_the_sidecar_holds_a_factory_owner_and_never_names_it(
+    caplog, monkeypatch, owner, present,
+):
+    """A 401 ``signed_in_account_required`` later in the log reads against this line: with no owner, every
+    signed-in route answers it."""
+    caplog.set_level(logging.WARNING)
+    if owner is None:
+        monkeypatch.delenv(FACTORY_OWNER_USER_ID_VAR, raising=False)
+    else:
+        monkeypatch.setenv(FACTORY_OWNER_USER_ID_VAR, owner)
+
+    server._StartupClock().finished()
+
+    [finished] = events(caplog, "startup_finished")
+    assert finished.factory_owner_present is present
+    rendered = make_formatter().format(finished)
+    assert json.loads(rendered)["factory_owner_present"] is present
+    if owner:
+        assert owner not in rendered

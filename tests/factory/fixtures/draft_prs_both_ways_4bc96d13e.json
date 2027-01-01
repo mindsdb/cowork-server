@@ -1,0 +1,371 @@
+{
+ "commit": "4bc96d13e62633f7b3db109b6874c28ef90330e4",
+ "runs": [
+  {
+   "case": "build_allow",
+   "results": [
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "build_deny",
+   "results": [
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "repeat_call",
+   "results": [
+    "error: Unknown tool",
+    "error: Unknown tool"
+   ],
+   "calls": 2,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "review_after_build",
+   "results": [
+    "error: Unknown tool",
+    "error: Unknown tool"
+   ],
+   "calls": 2,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "closed_pr",
+   "results": [
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "wrong_caller",
+   "results": [
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "private_name",
+   "results": [
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "push_failed_in_one_of_two",
+   "results": [
+    "error: Unknown tool",
+    "error: Unknown tool"
+   ],
+   "calls": 2,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "terminal_allow_only",
+   "results": [
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "answered_in_tab",
+     "decision": null,
+     "answerable_in": [
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "tab_restart_with_ask_open",
+   "results": [
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "answered_in_tab",
+     "decision": null,
+     "answerable_in": [
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "tab_window_allow",
+   "results": [
+    "window refused: hold_lost",
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "open",
+     "decision": null,
+     "answerable_in": [
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "subagent_window_allow",
+   "results": [
+    "window refused: hold_lost",
+    "error: Unknown tool"
+   ],
+   "calls": 1,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "open",
+     "decision": null,
+     "answerable_in": [
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "build_sign_off",
+   "results": [
+    "ok",
+    "Sign off offers review",
+    "Sign off line: send_record_closed",
+    "error: Unknown tool",
+    "ok",
+    "the hand-off offers review"
+   ],
+   "calls": 1,
+   "asks": [
+    {
+     "kind": "sign_off",
+     "source": "sidecar",
+     "state": "answered",
+     "decision": "sign_off",
+     "answerable_in": [
+      "inbox",
+      "tab"
+     ]
+    },
+    {
+     "kind": "next_agent",
+     "source": "sidecar",
+     "state": "open",
+     "decision": null,
+     "answerable_in": [
+      "inbox",
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "unrelated_tool",
+   "results": [
+    "ok"
+   ],
+   "calls": 0,
+   "asks": [],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "ask_user_expires",
+   "results": [
+    "no_answer"
+   ],
+   "calls": 0,
+   "asks": [
+    {
+     "kind": "question",
+     "source": "mcp",
+     "state": "expired",
+     "decision": null,
+     "answerable_in": [
+      "inbox",
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "tab_git_push",
+   "results": [
+    "allow"
+   ],
+   "calls": 0,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "open",
+     "decision": "allow_once",
+     "answerable_in": [
+      "inbox",
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "tab_git_push_hook_drops",
+   "results": [],
+   "calls": 0,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "open",
+     "decision": null,
+     "answerable_in": [
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "bash_agent_list_closes",
+   "results": [],
+   "calls": 0,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "answered_in_tab",
+     "decision": null,
+     "answerable_in": [
+      "inbox",
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "bash_prompt_closes",
+   "results": [],
+   "calls": 0,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "answered_in_tab",
+     "decision": null,
+     "answerable_in": [
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "bash_restart",
+   "results": [],
+   "calls": 0,
+   "asks": [
+    {
+     "kind": "permission",
+     "source": "hook",
+     "state": "open",
+     "decision": null,
+     "answerable_in": [
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  },
+  {
+   "case": "auto_other_ask",
+   "results": [],
+   "calls": 0,
+   "asks": [
+    {
+     "kind": "question",
+     "source": "hook",
+     "state": "open",
+     "decision": null,
+     "answerable_in": [
+      "inbox",
+      "tab"
+     ]
+    }
+   ],
+   "pushes": 0,
+   "pushed": [],
+   "posts": 0
+  }
+ ]
+}

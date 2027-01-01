@@ -1,11 +1,33 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
-_SCP_STYLE = re.compile(r"^[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):([^\s]+)$")
+SCP_REMOTE = re.compile(r"^[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):([^\s]+)$")
+_INVALID_REF = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")
 ALLOWED_GIT_PROTOCOLS = "file:https:ssh"
+
+
+class GitConfigEntry(NamedTuple):
+    """One Git setting passed in the environment. Git reads it at the command line's scope, after every config file,
+    so it overrides them."""
+
+    key: str
+    value: str
+
+
+def with_git_config(*, environment: Mapping[str, str], entries: Sequence[GitConfigEntry]) -> dict[str, str]:
+    """``environment`` with ``entries`` added after the ``GIT_CONFIG_KEY_<n>`` and ``GIT_CONFIG_VALUE_<n>`` pairs it
+    already holds."""
+    count = int(environment.get("GIT_CONFIG_COUNT", "0"))
+    added: dict[str, str] = {"GIT_CONFIG_COUNT": str(count + len(entries))}
+    for index, entry in enumerate(entries, start=count):
+        added[f"GIT_CONFIG_KEY_{index}"] = entry.key
+        added[f"GIT_CONFIG_VALUE_{index}"] = entry.value
+    return {**environment, **added}
 
 
 def validate_git_source(value: str) -> str:
@@ -28,7 +50,7 @@ def validate_git_source(value: str) -> str:
         return source
     if source.startswith("\\\\"):
         raise ValueError("network filesystem repository URLs are not supported")
-    if _SCP_STYLE.fullmatch(source):
+    if SCP_REMOTE.fullmatch(source):
         return source
 
     parsed = urlparse(source)
@@ -47,3 +69,39 @@ def is_absolute_machine_path(value: str) -> bool:
 
 def is_local_git_source(value: str) -> bool:
     return is_absolute_machine_path(value.strip())
+
+
+def is_valid_branch_name(name: str) -> bool:
+    """Apply Git's check-ref-format --branch rules for literal names without starting Git under the store's write lock."""
+    return (
+        name != "HEAD"
+        and not name.startswith("-")
+        and not name.endswith(".")
+        and not _INVALID_REF.search(name)
+        and all(part and not part.startswith(".") and not part.endswith(".lock") for part in name.split("/"))
+    )
+
+
+#: The options of ``git`` before its command that read the next word as their value, as Git 2.54 parses them.
+GIT_OPTIONS_WITH_A_VALUE = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source", "--shallow-file",
+})
+
+
+class GitCommandLine(NamedTuple):
+    """A ``git`` command line, split where Git's command starts."""
+
+    #: The options Git reads before its command, with their values, such as ``--no-replace-objects`` and
+    #: ``-c core.fsmonitor=false``.
+    options: tuple[str, ...]
+    #: The command and its own arguments, such as ``("status", "--porcelain")``. Empty when only options follow
+    #: ``git``, as in ``git --version``.
+    command: tuple[str, ...]
+
+
+def split_git_command(arguments: Sequence[str]) -> GitCommandLine:
+    """``arguments``, the words after ``git``, split into the options before Git's command and the command."""
+    position = 0
+    while position < len(arguments) and arguments[position].startswith("-"):
+        position += 2 if arguments[position] in GIT_OPTIONS_WITH_A_VALUE else 1
+    return GitCommandLine(options=tuple(arguments[:position]), command=tuple(arguments[position:]))

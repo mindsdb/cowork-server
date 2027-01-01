@@ -195,6 +195,43 @@ def _listed(scoped, scope: TenantScope) -> dict[str, dict]:
     return {skill["id"]: skill for skill in skills_ep._list_skills(scoped(scope), principal=None, viewer=None)["skills"]}
 
 
+def test_marked_managed_shared_and_personal_skills_report_factory_only(sharing, scoped):
+    for slug, root in (("my-docs", SkillService(ALICE).root), ("managed-docs", sharing.skills_dir)):
+        folder = root / slug
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {slug}\ndescription: Documentation\nmetadata:\n  cowork.builtin: docs\n---\nBody.\n"
+        )
+    _write_list([_entry(sub=SUB_A, partition=PARTITION_A, skill="my-docs")])
+    for scope in (ALICE, BOB):
+        listed = _listed(scoped, scope)
+        assert listed["my-docs"]["factoryOnly"] and not listed["my-docs"]["isBuiltin"]
+        assert listed["managed-docs"]["factoryOnly"] and listed["managed-docs"]["isBuiltin"]
+        assert listed["docs"]["factoryOnly"] and listed["docs"]["isBuiltin"]
+        assert "factoryOnly" not in listed["docx"]
+
+
+def test_an_existing_ordinary_registry_share_survives_factory_seeding(trusted, scoped, stores):
+    source = SkillService(ALICE).root / "docs"
+    source.mkdir(parents=True)
+    (source / "SKILL.md").write_text(_skill_md("docs", "Alice's docs.", created_by=SUB_A))
+    _write_list([_entry(sub=SUB_A, partition=PARTITION_A, skill="docs")])
+    entries = _listed(scoped, BOB)
+    assert entries["docs"]["shared"] and entries["docs"]["declarative"].strip() == "Alice's docs."
+    assert "factoryOnly" not in entries["docs"]
+    assert entries["cowork-factory:docs"]["isBuiltin"]
+    assert entries["cowork-factory:docs"]["declarative"] != entries["docs"]["declarative"]
+    ordinary = stores / "ordinary"
+    shared = stores / "shared-turn"
+    link_turn_skills(scope=BOB, project_name="general", skills_dir=ordinary, shared_skills_dir=shared)
+    assert "docs" not in _links(ordinary)
+    assert _links(shared)["docs"] == source
+    owner = _listed(scoped, ALICE)["docs"]
+    assert owner["capabilities"]["canShare"] and not owner["capabilities"]["canEdit"]
+    _set_sharing(scoped, ALICE, ALICE_PRINCIPAL, "docs", shared=False)
+    assert _listed(scoped, BOB)["docs"]["isBuiltin"]
+
+
 def _set_sharing(scoped, scope: TenantScope, principal: Principal, slug: str, *, shared: bool) -> dict:
     return skills_ep._set_personal_skill_sharing(slug, shared, scoped(scope), principal)
 

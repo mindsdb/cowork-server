@@ -141,6 +141,25 @@ def test_the_route_hands_over_and_clears():
     assert runtime_credential.get_minds_credential() is None
 
 
+def test_every_push_that_sets_a_credential_sends_the_build_turns_due(monkeypatch):
+    """A Codex writer's plan go waits for the key a push carries (cowork.factory.engine_plan_go), so every push
+    that sets a credential runs the sweep after its response, an API key that replaces a sign-in included.
+    Sign-out runs none."""
+    from cowork.api.v1.endpoints import runtime_credential as credential_endpoint
+    from cowork.server import create_app
+
+    sweeps = []
+    monkeypatch.setattr(credential_endpoint, "_send_due_build_turns",
+                        lambda: sweeps.append(runtime_credential.get_minds_credential()))
+    # A key that replaces a sign-in revokes the sign-in's turn keys at MindsHub.
+    monkeypatch.setattr(credential_endpoint, "revoke_all_inference_keys", lambda _token: None)
+    client = TestClient(create_app(), client=("127.0.0.1", 40000))
+
+    for value in ("signed-in", "mdb_manual", ""):
+        assert client.put("/api/v1/runtime-credential/minds", json={"value": value}).status_code == 200
+    assert sweeps == ["signed-in", "mdb_manual"]
+
+
 def test_the_route_refuses_a_caller_that_is_not_loopback():
     # The route accepts a bearer token, so a network-exposed deployment must
     # not let a remote peer choose which credential the agent spends.

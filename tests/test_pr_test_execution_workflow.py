@@ -45,7 +45,7 @@ PREVIEW_SUITE_GROUP = {
 }
 # Every variable the terminal step reads, as a passing fresh run on a PR into staging sets them.
 PR_TESTS_ENV = dict(
-    BASE="staging", ORDINARY="false", ORDINARY_RESULT="skipped", ORDINARY_URL="", SUPERSEDED="",
+    BASE="staging", FACTORY_CONTRACT="skipped", FACTORY_LINEAGE="success", WINDOW_PROOF_GROWTH="success", ORDINARY="false", ORDINARY_RESULT="skipped", ORDINARY_URL="", SUPERSEDED="",
     REUSE="false", PROMOTION_RESULT="skipped", STAGING_URL="", AGGREGATE_URL="",
     UNITS="success", SERVICES="success", WHEELS="success", CODEQL="success", LINT="success", FINAL_LOCK="skipped",
 )
@@ -82,6 +82,12 @@ def run_shell(script, env):
         ({"UNITS": "cancelled"}, False),
         ({"SERVICES": "skipped"}, False),
         ({"WHEELS": "failure"}, False),
+        ({"BASE": "factory-m0", "CODEQL": "skipped", "FACTORY_CONTRACT": "success"}, True),
+        ({"BASE": "factory-m0", "CODEQL": "skipped", "FACTORY_CONTRACT": "failure"}, False),
+        ({"BASE": "factory-m0", "CODEQL": "skipped", "FACTORY_CONTRACT": "skipped"}, False),
+        ({"FACTORY_LINEAGE": "failure"}, False),
+        ({"WINDOW_PROOF_GROWTH": "failure"}, False),
+        ({"WINDOW_PROOF_GROWTH": "skipped"}, False),
         ({"BASE": "main", "FINAL_LOCK": "skipped"}, False),
         ({"LINT": "failure"}, False),
         # CodeQL skips only on a PR into factory-m0, whose own copy of this result also reads FACTORY_CONTRACT.
@@ -272,7 +278,11 @@ def test_a_forwarded_release_names_its_aggregate_job():
 def test_fresh_groups_name_jobs_that_only_a_fresh_label_run_creates():
     caller = jobs("dev-build-deploy.yml")
     fresh_groups = flag_values(verifier_argv("ordinary-evidence"), "--pr-fresh-group")
-    assert fresh_groups == ["run-unit-tests / unit-tests", "run-service-tests / service-tests"]
+    assert fresh_groups == [
+        "run-unit-tests / unit-tests",
+        "run-service-tests / service-tests",
+        "run-service-tests / factory-postgres",
+    ]
     for name in fresh_groups:
         job_id, inner = name.split(" / ")
         called = jobs(Path(caller[job_id]["uses"]).name)
@@ -514,3 +524,109 @@ def test_the_environment_comment_reads_the_deploy_label_in_any_case(tmp_path, la
     })
     assert result.returncode == 0, result.stderr
     assert output.read_text() == f"status={status}\n"
+
+
+# Points the step's cowork remote at a local repository, fails the first FAILURES
+# calls of the git command FAILING names, skips the waits, and passes every other
+# call through.
+# Actions runs a bash step with -e and pipefail.
+COWORK_REMOTE_STUB = (
+    "set -eo pipefail\n"
+    "sleep() { :; }\n"
+    'git() { if [[ "$*" == "-C tooling remote add origin https://github.com/mindsdb/cowork.git" ]]; then '
+    'command git -C tooling remote add origin "$COWORK_URL"; '
+    'elif [[ "$3" == "$FAILING" && $FAILURES -gt 0 ]]; then FAILURES=$((FAILURES - 1)); return 128; '
+    'else command git "$@"; fi; }\n'
+)
+PAIRED_SCRIPT = "scripts/factory_paired_contract.py"
+
+
+def factory_contract_steps():
+    return {step.get("name"): step for step in jobs("dev-build-deploy.yml")["factory-contract"]["steps"]}
+
+
+def cowork_origin(*, tmp_path, branches):
+    """A local cowork whose branches each hold the given script text, or none."""
+    origin = tmp_path / "cowork-origin"
+    identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid",
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid"}
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(origin), *args], check=True, capture_output=True, env={**os.environ, **identity})
+
+    origin.mkdir()
+    git("init", "-q", "-b", "root")
+    git("config", "uploadpack.allowFilter", "true")
+    git("config", "uploadpack.allowAnySHA1InWant", "true")
+    git("commit", "-q", "--allow-empty", "-m", "root")
+    for branch, script in branches.items():
+        git("checkout", "-q", "-b", branch, "root")
+        if script is not None:
+            (origin / "scripts").mkdir(exist_ok=True)
+            (origin / PAIRED_SCRIPT).write_text(script)
+            git("add", "-A")
+            git("commit", "-q", "-m", branch)
+    return origin.as_uri()
+
+
+def fetch_paired_script(*, tmp_path, branches, failing="", failures=0):
+    step = factory_contract_steps()["Fetch the paired-test script from cowork"]
+    return subprocess.run(
+        ["bash", "-c", COWORK_REMOTE_STUB + step["run"]], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={**os.environ, "FAILING": failing, "FAILURES": str(failures),
+             "COWORK_URL": cowork_origin(tmp_path=tmp_path, branches=branches)},
+    )
+
+
+@pytest.mark.parametrize(("failing", "failures"), [("", 0), ("fetch", 2), ("show", 2)])
+def test_factory_contract_takes_the_script_from_coworks_factory_m0(tmp_path, failing, failures):
+    result = fetch_paired_script(
+        tmp_path=tmp_path, branches={"factory-m0": "m0\n", "ci/paired-change": "branch\n"},
+        failing=failing, failures=failures,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "factory_paired_contract.py").read_text() == "m0\n"
+    assert result.stdout.startswith("Paired-test script from cowork factory-m0 at ")
+
+
+def test_factory_contract_names_a_script_that_coworks_factory_m0_lacks(tmp_path):
+    result = fetch_paired_script(tmp_path=tmp_path, branches={"factory-m0": None, "ci/paired-change": "branch\n"})
+    assert result.returncode == 1
+    assert "cowork's factory-m0 has no scripts/factory_paired_contract.py" in result.stdout
+    assert not (tmp_path / "factory_paired_contract.py").exists()
+
+
+@pytest.mark.parametrize("failing", ["fetch", "show"])
+def test_factory_contract_fails_when_it_cannot_download_the_script(tmp_path, failing):
+    result = fetch_paired_script(tmp_path=tmp_path, branches={"factory-m0": "m0\n"}, failing=failing, failures=3)
+    assert result.returncode == 1
+    assert "Paired-test script from cowork" not in result.stdout
+
+
+def test_factory_contract_merges_both_sides_before_it_installs():
+    steps = jobs("dev-build-deploy.yml")["factory-contract"]["steps"]
+    named = factory_contract_steps()
+    merge = named["Merge each side with its factory-m0"]
+    assert merge["env"] == {"PR_HEAD": "${{ github.event.pull_request.head.sha }}", "HEAD_REF": "${{ github.head_ref }}"}
+    assert merge["run"] == (
+        'python3 factory_paired_contract.py prepare --pr-side cowork-server --server-head "$PR_HEAD"'
+        ' --pair-branch "$HEAD_REF"'
+    )
+    order = [step.get("name") or step["uses"].split("@")[0] for step in steps]
+    assert order == [
+        "Fetch the paired-test script from cowork", "Merge each side with its factory-m0", "actions/setup-node",
+        "astral-sh/setup-uv", "Run the paired Factory tests",
+    ]
+    assert named["Run the paired Factory tests"]["run"] == "python3 factory_paired_contract.py test"
+
+
+def test_factory_contract_cannot_fail_and_leave_pr_tests_green():
+    job = jobs("dev-build-deploy.yml")["factory-contract"]
+    assert job["if"] == "github.base_ref == 'factory-m0'"
+    assert "permissions" not in job
+    for part in (job, *job["steps"]):
+        assert "continue-on-error" not in part
+    assert [step for step in job["steps"] if "if" in step] == []
+    pr_tests = jobs("dev-build-deploy.yml")["pr-tests"]
+    assert "factory-contract" in pr_tests["needs"]
+    assert pr_tests["steps"][0]["env"]["FACTORY_CONTRACT"] == "${{ needs.factory-contract.result }}"

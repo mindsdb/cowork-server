@@ -1,0 +1,7475 @@
+{
+ "commit": "22c9d7560f77f89d7cbe922f2c90d832c0db9e4f",
+ "runs": [
+  {
+   "cell": "empty list, Plan's sign-off: no repository",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200 no_repository",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 no_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Plan's sign-off: one repository",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Plan's sign-off: two repositories",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Plan's sign-off: sixteen repositories",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free",
+      "delta": "free",
+      "repo-05": "free",
+      "repo-06": "free",
+      "repo-07": "free",
+      "repo-08": "free",
+      "repo-09": "free",
+      "repo-10": "free",
+      "repo-11": "free",
+      "repo-12": "free",
+      "repo-13": "free",
+      "repo-14": "free",
+      "repo-15": "free",
+      "repo-16": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1,
+      "delta": 1,
+      "repo-05": 1,
+      "repo-06": 1,
+      "repo-07": 1,
+      "repo-08": 1,
+      "repo-09": 1,
+      "repo-10": 1,
+      "repo-11": 1,
+      "repo-12": 1,
+      "repo-13": 1,
+      "repo-14": 1,
+      "repo-15": 1,
+      "repo-16": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created",
+      "repo-05": "created",
+      "repo-06": "created",
+      "repo-07": "created",
+      "repo-08": "created",
+      "repo-09": "created",
+      "repo-10": "created",
+      "repo-11": "created",
+      "repo-12": "created",
+      "repo-13": "created",
+      "repo-14": "created",
+      "repo-15": "created",
+      "repo-16": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2,
+      "delta": 2,
+      "repo-05": 2,
+      "repo-06": 2,
+      "repo-07": 2,
+      "repo-08": 2,
+      "repo-09": 2,
+      "repo-10": 2,
+      "repo-11": 2,
+      "repo-12": 2,
+      "repo-13": 2,
+      "repo-14": 2,
+      "repo-15": 2,
+      "repo-16": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base",
+      "repo-05": "base",
+      "repo-06": "base",
+      "repo-07": "base",
+      "repo-08": "base",
+      "repo-09": "base",
+      "repo-10": "base",
+      "repo-11": "base",
+      "repo-12": "base",
+      "repo-13": "base",
+      "repo-14": "base",
+      "repo-15": "base",
+      "repo-16": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Plan's sign-off: two folders with no remote",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200 no_remote_repository",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 no_remote_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Plan's sign-off: one repository and a folder",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Plan's sign-off: one repository with no default branch",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200 no_repository",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 no_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Plan's sign-off: two repositories, one with no default branch",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200 no_repository",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 no_repository",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha",
+     "answer": "200",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: no repository",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201"
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "a private folder": "with no repository"
+     }
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "Start",
+     "answer": "409 no_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: one repository",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: two repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: sixteen repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree",
+      "gamma": "in a worktree",
+      "delta": "in a worktree",
+      "repo-05": "in a worktree",
+      "repo-06": "in a worktree",
+      "repo-07": "in a worktree",
+      "repo-08": "in a worktree",
+      "repo-09": "in a worktree",
+      "repo-10": "in a worktree",
+      "repo-11": "in a worktree",
+      "repo-12": "in a worktree",
+      "repo-13": "in a worktree",
+      "repo-14": "in a worktree",
+      "repo-15": "in a worktree",
+      "repo-16": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ]
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok",
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created",
+      "repo-05": "created",
+      "repo-06": "created",
+      "repo-07": "created",
+      "repo-08": "created",
+      "repo-09": "created",
+      "repo-10": "created",
+      "repo-11": "created",
+      "repo-12": "created",
+      "repo-13": "created",
+      "repo-14": "created",
+      "repo-15": "created",
+      "repo-16": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2,
+      "delta": 2,
+      "repo-05": 2,
+      "repo-06": 2,
+      "repo-07": 2,
+      "repo-08": 2,
+      "repo-09": 2,
+      "repo-10": 2,
+      "repo-11": 2,
+      "repo-12": 2,
+      "repo-13": 2,
+      "repo-14": 2,
+      "repo-15": 2,
+      "repo-16": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base",
+      "repo-05": "base",
+      "repo-06": "base",
+      "repo-07": "base",
+      "repo-08": "base",
+      "repo-09": "base",
+      "repo-10": "base",
+      "repo-11": "base",
+      "repo-12": "base",
+      "repo-13": "base",
+      "repo-14": "base",
+      "repo-15": "base",
+      "repo-16": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: two folders with no remote",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201"
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "docs": "in its own folder",
+      "notes": "in its own folder"
+     }
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "Start",
+     "answer": "409 no_remote_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: one repository and a folder",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: one repository with no default branch",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "422 Repository alpha (alpha) is missing its default branch"
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: two repositories, one with no default branch",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "422 Repository beta (beta) is missing its default branch"
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Build's start by hand: no repository",
+   "steps": [
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200 no_repository",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 no_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Build's start by hand: one repository",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": false
+    },
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Build's start by hand: two repositories",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": false
+    },
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Build's start by hand: sixteen repositories",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": false
+    },
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free",
+      "delta": "free",
+      "repo-05": "free",
+      "repo-06": "free",
+      "repo-07": "free",
+      "repo-08": "free",
+      "repo-09": "free",
+      "repo-10": "free",
+      "repo-11": "free",
+      "repo-12": "free",
+      "repo-13": "free",
+      "repo-14": "free",
+      "repo-15": "free",
+      "repo-16": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1,
+      "delta": 1,
+      "repo-05": 1,
+      "repo-06": 1,
+      "repo-07": 1,
+      "repo-08": 1,
+      "repo-09": 1,
+      "repo-10": 1,
+      "repo-11": 1,
+      "repo-12": 1,
+      "repo-13": 1,
+      "repo-14": 1,
+      "repo-15": 1,
+      "repo-16": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created",
+      "repo-05": "created",
+      "repo-06": "created",
+      "repo-07": "created",
+      "repo-08": "created",
+      "repo-09": "created",
+      "repo-10": "created",
+      "repo-11": "created",
+      "repo-12": "created",
+      "repo-13": "created",
+      "repo-14": "created",
+      "repo-15": "created",
+      "repo-16": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2,
+      "delta": 2,
+      "repo-05": 2,
+      "repo-06": 2,
+      "repo-07": 2,
+      "repo-08": 2,
+      "repo-09": 2,
+      "repo-10": 2,
+      "repo-11": 2,
+      "repo-12": 2,
+      "repo-13": 2,
+      "repo-14": 2,
+      "repo-15": 2,
+      "repo-16": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base",
+      "repo-05": "base",
+      "repo-06": "base",
+      "repo-07": "base",
+      "repo-08": "base",
+      "repo-09": "base",
+      "repo-10": "base",
+      "repo-11": "base",
+      "repo-12": "base",
+      "repo-13": "base",
+      "repo-14": "base",
+      "repo-15": "base",
+      "repo-16": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Build's start by hand: two folders with no remote",
+   "steps": [
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200 no_remote_repository",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 no_remote_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Build's start by hand: one repository and a folder",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": false
+    },
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Auto: no repository",
+   "steps": [
+    {
+     "does": "read Auto's offer",
+     "answer": "offers a start",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Auto starts",
+     "answer": "409 no_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Auto: one repository",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "read Auto's offer",
+     "answer": "offers a start",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Auto starts",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Auto: two repositories",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "read Auto's offer",
+     "answer": "offers a start",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Auto starts",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Auto: sixteen repositories",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "read Auto's offer",
+     "answer": "offers a start",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Auto starts",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created",
+      "repo-05": "created",
+      "repo-06": "created",
+      "repo-07": "created",
+      "repo-08": "created",
+      "repo-09": "created",
+      "repo-10": "created",
+      "repo-11": "created",
+      "repo-12": "created",
+      "repo-13": "created",
+      "repo-14": "created",
+      "repo-15": "created",
+      "repo-16": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2,
+      "delta": 2,
+      "repo-05": 2,
+      "repo-06": 2,
+      "repo-07": 2,
+      "repo-08": 2,
+      "repo-09": 2,
+      "repo-10": 2,
+      "repo-11": 2,
+      "repo-12": 2,
+      "repo-13": 2,
+      "repo-14": 2,
+      "repo-15": 2,
+      "repo-16": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base",
+      "repo-05": "base",
+      "repo-06": "base",
+      "repo-07": "base",
+      "repo-08": "base",
+      "repo-09": "base",
+      "repo-10": "base",
+      "repo-11": "base",
+      "repo-12": "base",
+      "repo-13": "base",
+      "repo-14": "base",
+      "repo-15": "base",
+      "repo-16": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Auto: two folders with no remote",
+   "steps": [
+    {
+     "does": "read Auto's offer",
+     "answer": "offers a start",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Auto starts",
+     "answer": "409 no_remote_repository",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Auto: one repository and a folder",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "read Auto's offer",
+     "answer": "offers a start",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Auto starts",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, Plan's sign-off: two repositories, Debug next",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1
+     },
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: one repository, no kind yet",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Plan signs off, as feature",
+     "answer": "ok",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: two repositories, no kind yet",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Plan signs off, as feature",
+     "answer": "ok",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: two repositories the to-do was captured with",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "empty list, a to-do's start: two repositories, neither with a default branch",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "422 Repository alpha (alpha) is missing its default branch"
+    }
+   ]
+  },
+  {
+   "cell": "a to-do's first agent: Plan of a feature, one repository",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "held": [
+      "alpha"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "a to-do's first agent: Plan of docs, one repository",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "held": [
+      "alpha"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "a to-do's first agent: Plan of a feature, two repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "a to-do's first agent: a PR review, two repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make PR review's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "a to-do's first agent: Plan of docs, two repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "a to-do's first agent: Plan of ops, two repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "a to-do's first agent: Plan of an architecture change, two repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "a to-do's first agent: Plan with no kind yet, two repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "remotes: all alive",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree",
+      "gamma": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: sixteen, all alive",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created",
+      "repo-05": "created",
+      "repo-06": "created",
+      "repo-07": "created",
+      "repo-08": "created",
+      "repo-09": "created",
+      "repo-10": "created",
+      "repo-11": "created",
+      "repo-12": "created",
+      "repo-13": "created",
+      "repo-14": "created",
+      "repo-15": "created",
+      "repo-16": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2,
+      "delta": 2,
+      "repo-05": 2,
+      "repo-06": 2,
+      "repo-07": 2,
+      "repo-08": 2,
+      "repo-09": 2,
+      "repo-10": 2,
+      "repo-11": 2,
+      "repo-12": 2,
+      "repo-13": 2,
+      "repo-14": 2,
+      "repo-15": 2,
+      "repo-16": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base",
+      "repo-05": "base",
+      "repo-06": "base",
+      "repo-07": "base",
+      "repo-08": "base",
+      "repo-09": "base",
+      "repo-10": "base",
+      "repo-11": "base",
+      "repo-12": "base",
+      "repo-13": "base",
+      "repo-14": "base",
+      "repo-15": "base",
+      "repo-16": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: sixteen on one host that takes ten calls at once",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created",
+      "repo-05": "created",
+      "repo-06": "created",
+      "repo-07": "created",
+      "repo-08": "created",
+      "repo-09": "created",
+      "repo-10": "created",
+      "repo-11": "created",
+      "repo-12": "created",
+      "repo-13": "created",
+      "repo-14": "created",
+      "repo-15": "created",
+      "repo-16": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2,
+      "delta": 2,
+      "repo-05": 2,
+      "repo-06": 2,
+      "repo-07": 2,
+      "repo-08": 2,
+      "repo-09": 2,
+      "repo-10": 2,
+      "repo-11": 2,
+      "repo-12": 2,
+      "repo-13": 2,
+      "repo-14": 2,
+      "repo-15": 2,
+      "repo-16": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base",
+      "repo-05": "base",
+      "repo-06": "base",
+      "repo-07": "base",
+      "repo-08": "base",
+      "repo-09": "base",
+      "repo-10": "base",
+      "repo-11": "base",
+      "repo-12": "base",
+      "repo-13": "base",
+      "repo-14": "base",
+      "repo-15": "base",
+      "repo-16": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06",
+      "repo-07",
+      "repo-08",
+      "repo-09",
+      "repo-10",
+      "repo-11",
+      "repo-12",
+      "repo-13",
+      "repo-14",
+      "repo-15",
+      "repo-16"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: six on one host that takes four calls at once",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created",
+      "repo-05": "created",
+      "repo-06": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06"
+     ],
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base",
+      "repo-05": "base",
+      "repo-06": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+      "repo-05",
+      "repo-06"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: one slow",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: a dead one the work item doesn't hold",
+   "steps": [
+    {
+     "does": "pick alpha, beta",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: one that refuses the check once",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "free"
+     },
+     "words": [
+      "Connection closed by remote host / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "Connection closed by remote host / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: one that refuses the fetch once",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "Connection closed by remote host / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: one dead remote, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "free"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: one dead remote, then taken off",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "free"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha, gamma",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: two dead remotes, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "unreachable"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists.",
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: two dead remotes, then taken off",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "unreachable"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists.",
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha",
+     "answer": "200",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: a remote that hangs, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "free"
+     },
+     "words": [
+      "Git could not run: Command [Git's command line] timed out"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "Git could not run: Command [Git's command line] timed out"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: a remote that hangs, then taken off",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "free"
+     },
+     "words": [
+      "Git could not run: Command [Git's command line] timed out"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "Git could not run: Command [Git's command line] timed out"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha, gamma",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: a remote that refuses the fetch, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "Connection closed by remote host / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: a remote that refuses the fetch, then taken off",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "Connection closed by remote host / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha, gamma",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: a base branch gone from its remote, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: couldn't find remote ref refs/heads/staging"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: a base branch gone from its remote, then taken off",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: couldn't find remote ref refs/heads/staging"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha, gamma",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: two base branches gone, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "alpha": "failed"
+     },
+     "words": [
+      "fatal: couldn't find remote ref refs/heads/staging"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: two base branches gone, then taken off",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "free",
+      "gamma": "free"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "alpha": "failed"
+     },
+     "words": [
+      "fatal: couldn't find remote ref refs/heads/staging"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick beta",
+     "answer": "200",
+     "held": [
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "beta": "created"
+     },
+     "git_in": [
+      "beta"
+     ],
+     "fetched": [
+      "beta"
+     ],
+     "remote_calls": {
+      "beta": 2
+     },
+     "branches": {
+      "beta": "base"
+     },
+     "held": [
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: a dead remote and a base branch gone, each taken off",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "free"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha, gamma",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "gamma": "failed"
+     },
+     "words": [
+      "fatal: couldn't find remote ref refs/heads/staging"
+     ],
+     "git_in": [
+      "alpha",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "gamma": 2
+     },
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha",
+     "answer": "200",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: one that refuses with a link to open, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "free"
+     },
+     "words": [
+      "ERROR: The 'example' organization has enabled or enforced SAML SSO. / To access this repository, visit https://github.com/orgs/example/sso?authorization_request=AB12CD34EF56 and try again. / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "ERROR: The 'example' organization has enabled or enforced SAML SSO. / To access this repository, visit https://github.com/orgs/example/sso?authorization_request=AB12CD34EF56 and try again. / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "remotes: one whose words hold its URL's token, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "unreachable",
+      "gamma": "free"
+     },
+     "words": [
+      "fatal: could not read Password for 'https://hunter2-secret@github.com': terminal prompts disabled / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: could not read Password for 'https://hunter2-secret@github.com': terminal prompts disabled / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one taken off before any branch",
+   "steps": [
+    {
+     "does": "pick alpha, gamma",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: the last one taken off before any branch",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one added before any branch",
+   "steps": [
+    {
+     "does": "pick alpha, beta, gamma, delta",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created",
+      "delta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2,
+      "delta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base",
+      "delta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma",
+      "delta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: a new order before any branch",
+   "steps": [
+    {
+     "does": "pick gamma, beta, alpha",
+     "answer": "200",
+     "held": [
+      "gamma",
+      "beta",
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "gamma": "created",
+      "beta": "created",
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "gamma",
+      "beta",
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: another base before any branch",
+   "steps": [
+    {
+     "does": "pick alpha, beta, gamma on main",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "stale base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: none, and the Start stops after one branch",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "beta": "failed"
+     },
+     "words": [
+      "fatal: update_ref failed for ref 'refs/heads/jdoe/retry-the-sync-job': cannot lock ref 'refs/heads/jdoe/retry-the-sync-job'"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one without the branch taken off after another has it",
+   "steps": [
+    {
+     "does": "pick alpha, gamma",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree",
+      "gamma": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: both without the branch taken off after another has it",
+   "steps": [
+    {
+     "does": "pick alpha",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one taken off while the first Start runs",
+   "steps": [
+    {
+     "does": "pick alpha, beta",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "alpha": "failed"
+     },
+     "words": [
+      "Cowork made the branch but could not record it, so it removed it again"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one taken off while a Start runs after another has the branch",
+   "steps": [
+    {
+     "does": "pick alpha, beta",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one taken off while an Allow once makes its branch",
+   "steps": [
+    {
+     "does": "pick alpha, beta",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "the agent asks for gamma",
+     "answer": "ok",
+     "git_in": [
+      "gamma"
+     ],
+     "fetched": [
+      "gamma"
+     ],
+     "remote_calls": {
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: the same list after a branch exists",
+   "steps": [
+    {
+     "does": "pick alpha, beta, gamma",
+     "answer": "200",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: the same list after every branch exists",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "pick alpha, beta",
+     "answer": "200",
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: the one with the branch taken off",
+   "steps": [
+    {
+     "does": "pick beta, gamma",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one taken off after every branch exists",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "pick alpha",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: every one taken off after a branch exists",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one added after a branch exists",
+   "steps": [
+    {
+     "does": "pick alpha, beta, gamma, delta",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one swapped after a branch exists",
+   "steps": [
+    {
+     "does": "pick alpha, delta",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: a new order after a branch exists",
+   "steps": [
+    {
+     "does": "pick gamma, beta, alpha",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one taken off in a new order after a branch exists",
+   "steps": [
+    {
+     "does": "pick gamma, alpha",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: another base after a branch exists",
+   "steps": [
+    {
+     "does": "pick alpha, beta, gamma on main",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a changed list: one taken off with another base after a branch exists",
+   "steps": [
+    {
+     "does": "pick alpha, gamma on main",
+     "answer": "409 repositories_fixed",
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: one named for an empty list",
+   "steps": [
+    {
+     "does": "Plan signs off, naming beta",
+     "answer": "ok",
+     "held": [
+      "beta"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "beta": "created"
+     },
+     "git_in": [
+      "beta"
+     ],
+     "fetched": [
+      "beta"
+     ],
+     "remote_calls": {
+      "beta": 2
+     },
+     "branches": {
+      "beta": "base"
+     },
+     "held": [
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: one named beside the list's own",
+   "steps": [
+    {
+     "does": "Plan signs off, naming beta",
+     "answer": "ok",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: none named, the list has one",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: none named, a General work item",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: none named, General picked at the sign-off",
+   "steps": [
+    {
+     "does": "Plan signs off, as general",
+     "answer": "ok"
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: none named, then one",
+   "steps": [
+    {
+     "does": "Plan signs off",
+     "answer": "ok"
+    },
+    {
+     "does": "Plan signs off, naming beta",
+     "answer": "ok",
+     "held": [
+      "beta"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "beta": "created"
+     },
+     "git_in": [
+      "beta"
+     ],
+     "fetched": [
+      "beta"
+     ],
+     "remote_calls": {
+      "beta": 2
+     },
+     "branches": {
+      "beta": "base"
+     },
+     "held": [
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: none named, Debug picked at the sign-off",
+   "steps": [
+    {
+     "does": "Plan signs off, as debug",
+     "answer": "ok"
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: an unusable one named, then a usable one",
+   "steps": [
+    {
+     "does": "Plan signs off, naming beta",
+     "answer": "the tool fails with a 500"
+    },
+    {
+     "does": "Plan signs off, naming alpha",
+     "answer": "ok",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Plan's sign-off: an unknown one named, then a known one",
+   "steps": [
+    {
+     "does": "Plan signs off, naming omega",
+     "answer": "refused invalid_argument",
+     "words": [
+      "'omega' is not a repository of this project. Name one of: alpha, beta."
+     ]
+    },
+    {
+     "does": "Plan signs off, naming alpha",
+     "answer": "ok",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: an untouched list",
+   "steps": [
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok applied",
+     "held": [
+      "beta"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: its own earlier pick",
+   "steps": [
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok applied",
+     "held": [
+      "beta"
+     ]
+    },
+    {
+     "does": "the coordinator picks gamma",
+     "answer": "ok applied",
+     "held": [
+      "gamma"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: a list nobody filled",
+   "steps": [
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok user_changed"
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: a to-do's list nobody filled",
+   "steps": [
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok user_changed"
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: a list the person changed",
+   "steps": [
+    {
+     "does": "pick alpha",
+     "answer": "200",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok user_changed",
+     "held": [
+      "alpha"
+     ]
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: a list the person emptied",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200"
+    },
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok user_changed"
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: a list the person emptied after Plan's Start",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200"
+    },
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok started"
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: a list with its branch",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok started",
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "the coordinator's pick: Fix my PR",
+   "steps": [
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok fixed",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: a retired branch",
+   "steps": [
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 3
+     },
+     "branches": {
+      "alpha": "its own commits"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: two retired branches, the same list",
+   "steps": [
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha, beta",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 3,
+      "beta": 3
+     },
+     "branches": {
+      "alpha": "its own commits",
+      "beta": "its own commits"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: a retired branch whose remote refuses once",
+   "steps": [
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 3
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: a retired branch whose remote refuses twice",
+   "steps": [
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "alpha": "failed"
+     },
+     "words": [
+      "Connection closed by remote host / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 3
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 3
+     },
+     "branches": {
+      "alpha": "its own commits"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: one with a retired branch taken off",
+   "steps": [
+    {
+     "does": "Start on the page",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick alpha",
+     "answer": "409 repositories_fixed",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: two repositories on one checkout",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "mirror": "free"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "held": [
+      "alpha",
+      "mirror"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "mirror": "failed"
+     },
+     "words": [
+      "fatal: update_ref failed for ref 'refs/heads/jdoe/retry-the-sync-job': cannot lock ref 'refs/heads/jdoe/retry-the-sync-job'"
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 4
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "mirror"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "own",
+      "mirror": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "branches": {
+      "alpha": "base"
+     },
+     "held": [
+      "alpha",
+      "mirror"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: a name the remote holds, then another",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "taken",
+      "gamma": "free"
+     },
+     "words": [
+      "origin has refs/heads/jdoe/retry-the-sync-job: a branch named 'jdoe/retry-the-sync-job' already exists"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 branch_taken",
+     "repositories": {
+      "alpha": "free",
+      "beta": "taken",
+      "gamma": "free"
+     },
+     "words": [
+      "origin has refs/heads/jdoe/retry-the-sync-job: a branch named 'jdoe/retry-the-sync-job' already exists"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: a name the checkout holds, then another",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "taken",
+      "gamma": "free"
+     },
+     "words": [
+      "a branch named 'jdoe/retry-the-sync-job' already exists"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "gamma": 1
+     },
+     "branches": {
+      "beta": "stale base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 branch_taken",
+     "repositories": {
+      "alpha": "free",
+      "beta": "taken",
+      "gamma": "free"
+     },
+     "words": [
+      "a branch named 'jdoe/retry-the-sync-job' already exists"
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "gamma": 1
+     },
+     "branches": {
+      "beta": "stale base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: a name the remote holds beside a dead remote",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "taken",
+      "gamma": "unreachable"
+     },
+     "words": [
+      "origin has refs/heads/jdoe/retry-the-sync-job: a branch named 'jdoe/retry-the-sync-job' already exists",
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 branch_taken",
+     "repositories": {
+      "alpha": "free",
+      "beta": "taken",
+      "gamma": "unreachable"
+     },
+     "words": [
+      "origin has refs/heads/jdoe/retry-the-sync-job: a branch named 'jdoe/retry-the-sync-job' already exists",
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 1,
+      "beta": 1,
+      "gamma": 1
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created",
+      "gamma": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "fetched": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2,
+      "gamma": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base",
+      "gamma": "base"
+     },
+     "held": [
+      "alpha",
+      "beta",
+      "gamma"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "checkouts and names: a checkout that is gone, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free",
+      "beta": "missing"
+     },
+     "words": [
+      "The checkout of beta at <folder>/beta is missing"
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 repository_missing",
+     "repositories": {
+      "alpha": "free",
+      "beta": "missing"
+     },
+     "words": [
+      "The checkout of beta at <folder>/beta is missing"
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created",
+      "beta": "created"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "fetched": [
+      "alpha",
+      "beta"
+     ],
+     "remote_calls": {
+      "alpha": 2,
+      "beta": 2
+     },
+     "branches": {
+      "alpha": "base",
+      "beta": "base"
+     },
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Fix my PR: a PR branch the checkout lacks",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "free"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "pr head"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Fix my PR: a PR branch behind the PR",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "behind"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "branches": {
+      "alpha": "elsewhere"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "pr head"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Fix my PR: a PR branch checked out",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "checked_out"
+     },
+     "words": [
+      "'fix/login' is checked out at '<folder>/alpha'"
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "branches": {
+      "alpha": "elsewhere"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 branch_checked_out",
+     "repositories": {
+      "alpha": "checked_out"
+     },
+     "words": [
+      "'fix/login' is checked out at '<folder>/alpha'"
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "branches": {
+      "alpha": "elsewhere"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "Fix my PR: a PR branch with commits of its own",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "diverged"
+     },
+     "words": [
+      "'fix/login' has commits that origin/fix/login doesn't"
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "branches": {
+      "alpha": "elsewhere"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "409 branch_diverged",
+     "repositories": {
+      "alpha": "diverged"
+     },
+     "words": [
+      "'fix/login' has commits that origin/fix/login doesn't"
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "branches": {
+      "alpha": "elsewhere"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "Fix my PR: a dead remote, then back",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "unreachable"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "alpha": "failed"
+     },
+     "words": [
+      "fatal: '<folder>/absent.git' does not appear to be a git repository / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "pr head"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Fix my PR: a remote that refuses once",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "repositories": {
+      "alpha": "unreachable"
+     },
+     "words": [
+      "Connection closed by remote host / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "503 git_failed",
+     "repositories": {
+      "alpha": "failed"
+     },
+     "words": [
+      "Connection closed by remote host / fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists."
+     ],
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 1
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "pr head"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "Fix my PR: another list",
+   "steps": [
+    {
+     "does": "pick beta",
+     "answer": "409 repositories_fixed",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "pick none",
+     "answer": "409 repositories_fixed",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "repositories": {
+      "alpha": "created"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "fetched": [
+      "alpha"
+     ],
+     "remote_calls": {
+      "alpha": 2
+     },
+     "branches": {
+      "alpha": "pr head"
+     },
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: two repositories",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: one taken off",
+   "steps": [
+    {
+     "does": "pick alpha",
+     "answer": "200",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "held": [
+      "alpha"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: an empty list",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "check",
+     "answer": "200",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "a private folder": "with no repository"
+     },
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: an empty list in Auto",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200",
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "read Auto's offer",
+     "answer": "offers a start",
+     "go": false,
+     "ask_open": true
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: a dead remote",
+   "steps": [
+    {
+     "does": "check",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": false,
+     "ask_open": true
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: a to-do in a project with one repository",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok",
+     "held": [
+      "alpha"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree"
+     },
+     "git_in": [
+      "alpha"
+     ],
+     "held": [
+      "alpha"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: a to-do in a project with two repositories",
+   "steps": [
+    {
+     "does": "start the to-do",
+     "answer": "201",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Plan signs off",
+     "answer": "ok",
+     "held": [
+      "alpha",
+      "beta"
+     ]
+    },
+    {
+     "does": "Start",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: one taken off while its agent starts",
+   "steps": [
+    {
+     "does": "Start",
+     "answer": "200",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "make its folders",
+     "answer": "200",
+     "repositories": {
+      "alpha": "in a worktree",
+      "beta": "in a worktree"
+     },
+     "git_in": [
+      "alpha",
+      "beta"
+     ],
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    },
+    {
+     "does": "pick alpha",
+     "answer": "409 repositories_fixed",
+     "held": [
+      "alpha",
+      "beta"
+     ],
+     "go": true,
+     "ask_open": false
+    }
+   ]
+  },
+  {
+   "cell": "a General work item: the coordinator's pick on a list the person emptied",
+   "steps": [
+    {
+     "does": "pick none",
+     "answer": "200"
+    },
+    {
+     "does": "the coordinator picks beta",
+     "answer": "ok user_changed"
+    },
+    {
+     "does": "make Plan's folders",
+     "answer": "200",
+     "repositories": {
+      "a private folder": "with no repository"
+     }
+    }
+   ]
+  }
+ ]
+}

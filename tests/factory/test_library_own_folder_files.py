@@ -1,0 +1,445 @@
+"""Images, Restore file, editor saves, and tray joins in a project's own Library folder."""
+
+import asyncio
+import hashlib
+import os
+import subprocess
+import sys
+from contextlib import suppress
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import quote
+from uuid import uuid4
+
+import pytest
+
+from cowork.factory import library, library_watcher, write_path
+from cowork.factory.contract import FACTORY_LIBRARY_PAGES_PATH
+from cowork.factory.library import LibraryError
+from cowork.factory.library_contracts import PageActor
+from cowork.factory.models import LibraryPageRow
+from cowork.factory.write_path import read_transaction, write_transaction
+from tests.factory.conftest import _set_folder
+from tests.factory.test_library_project_folder import LISTED, OWNER, PNG, _list_file, _put, _row
+from tests.factory.test_library_watcher import _until
+
+POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="links and permission bits on POSIX")
+
+#: Writable folders on volumes that fold case, separated by ``os.pathsep``,
+#: such as mounted HFS+, exFAT and FAT32 disk images on a Mac.
+FOLDING_VOLUMES_VAR = "COWORK_TEST_FOLDING_VOLUMES"
+
+
+def _own_folder(*, db_uri: str, project_id: str, tmp_path: Path) -> Path:
+    folder = tmp_path / "Team notes"
+    folder.mkdir()
+    _set_folder(db_uri=db_uri, project_id=project_id, folder=folder)
+    return folder
+
+
+def _listed(*, db_uri: str, project_id: str, folder: Path, path: str, body: bytes) -> tuple[str, Path]:
+    """A file the user keeps in the folder, and the page a listing made for it."""
+    file = _put(folder=folder, path=path, body=body)
+    return _list_file(db_uri=db_uri, project_id=project_id, path=path, body=body), file
+
+
+def _versions(*, home, page_id: str) -> list[tuple[int, str]]:
+    return home.rows(
+        sql="SELECT version, actor ->> 'kind' FROM page_versions WHERE page_id = ? ORDER BY version",
+        parameters=(page_id,),
+    )
+
+
+def _edit(*, file: Path, body: bytes) -> None:
+    """Save the file as an editor does: a temporary file renamed over it."""
+    temporary = file.with_name(f".{file.name}.swp")
+    temporary.write_bytes(body)
+    temporary.replace(file)
+
+
+def _factory_alembic(*arguments: str, db_uri: str) -> subprocess.CompletedProcess[str]:
+    """The factory lineage's alembic command line on the database ``DATABASE_URI`` names, as FACTORY.md has a
+    person run the rollback: ``alembic -c cowork/factory/alembic.ini <arguments>``, from the repository's root."""
+    write_path.dispose_engines()
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", "cowork/factory/alembic.ini", *arguments],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=False,
+        env={**os.environ, "DATABASE_URI": db_uri},
+    )
+
+
+@pytest.mark.usefixtures("handoff_held")
+def test_a_listed_page_at_depth_shows_the_image_beside_it(factory_home, factory_work_item_project, tmp_path, library_api):
+    db_uri = factory_home.db_uri
+    folder = _own_folder(db_uri=db_uri, project_id=factory_work_item_project, tmp_path=tmp_path)
+    page_id, file = _listed(
+        db_uri=db_uri, project_id=factory_work_item_project, folder=folder, path=LISTED, body=b"![chart](chart.png)\n",
+    )
+    (file.parent / "chart.png").write_bytes(PNG)
+
+    # The window resolves ``chart.png`` against the page's own folder in the project's folder.
+    image = f"{Path(LISTED).parent.as_posix()}/chart.png"
+    response = library_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/files/{quote(image)}")
+
+    assert (response.status_code, response.headers["content-type"], response.content) == (200, "image/png", PNG)
+    beside_the_folder = library_api.get(f"{FACTORY_LIBRARY_PAGES_PATH}/{page_id}/files/chart.png")
+    assert (beside_the_folder.status_code, beside_the_folder.json()) == (404, {"detail": "not_found"})
+
+
+def test_a_missing_listed_file_reads_as_missing_and_restore_file_writes_the_head_back(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=LISTED, body=b"# Kept\n")
+    # The user removes the file's folder, and the folder above it.
+    (file.parent / file.name).unlink()
+    file.parent.rmdir()
+    file.parent.parent.rmdir()
+
+    listed = library.list_pages(db_uri=db_uri, owner_user_id=OWNER, project_id=project)
+    assert [(item.page_id, item.file_missing) for item in listed] == [(page_id, True)]
+    detail = library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+    assert (detail.file_state, detail.body_markdown) == ("missing", "# Kept\n")
+
+    library.restore_page_file(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, confirmed=False)
+
+    assert file.read_bytes() == b"# Kept\n"
+    assert library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id).file_state == "ok"
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "external")]
+
+
+def test_restore_file_never_replaces_a_file_that_lands_after_the_check(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """Restore file writes a missing file only where no name is by the
+    rename, so a file the user's editor or a git checkout puts there after
+    the check stays as it is."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=LISTED, body=b"# Kept\n")
+    file.unlink()
+    check = library._capture_outside_edit
+
+    def lands_after_the_check(**arguments):
+        outside = check(**arguments)
+        file.write_bytes(b"# The user's own words\n")
+        return outside
+
+    monkeypatch.setattr(library, "_capture_outside_edit", lands_after_the_check)
+    with pytest.raises(LibraryError) as refused:
+        library.restore_page_file(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, confirmed=False)
+
+    assert refused.value.code == "page_file_unwritable"
+    assert file.read_bytes() == b"# The user's own words\n"
+    assert sorted(entry.name for entry in file.parent.iterdir()) == [file.name]
+
+
+def _pending(*, db_uri: str, page_id: str, body: bytes) -> None:
+    """Save the coordinator's next version of a page and leave it unpublished."""
+    with write_transaction(db_uri=db_uri) as session:
+        page = session.get(LibraryPageRow, page_id)
+        library._save_version(
+            session=session, page=page, body=body, actor=PageActor(kind="user", id=OWNER),
+            base_version=page.head_version, at=datetime.now(UTC),
+        )
+
+
+def _lands_after_the_check(*, monkeypatch, file: Path, body: bytes) -> None:
+    """Write ``body`` to ``file`` as an editor's save, right after the outside-change check under the writer lock."""
+    check = library._capture_outside_edit
+
+    def lands(**arguments):
+        outside = check(**arguments)
+        _edit(file=file, body=body)
+        return outside
+
+    monkeypatch.setattr(library, "_capture_outside_edit", lands)
+
+
+@pytest.mark.parametrize("before", ["missing", "unchanged"])
+def test_a_pending_publish_never_replaces_a_file_that_lands_or_changes_after_its_check(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch, before,
+):
+    """A missing file is written only where no name is by the rename, and a
+    file that held a stored version is read again right before the rename.
+    Either way the user's words stay, the write waits, and the next check
+    keeps them as an ``external`` version."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path="context.md", body=b"# Context\n")
+    if before == "missing":
+        file.unlink()
+    _pending(db_uri=db_uri, page_id=page_id, body=b"# Context\n\nThe coordinator's line.\n")
+    words = b"# Context\n\nThe user's own words.\n"
+    with monkeypatch.context() as patch:
+        _lands_after_the_check(monkeypatch=patch, file=file, body=words)
+        library.publish_pending_page(db_uri=db_uri, page_id=page_id)
+
+    assert file.read_bytes() == words
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is not None
+    assert library.check_page_file(db_uri=db_uri, page_id=page_id) == "kept"
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "external"), (2, "user"), (3, "external")]
+    assert file.read_bytes() == words
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+
+
+def test_restore_file_never_replaces_a_file_that_changes_after_the_check(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """With a pending write, Restore file writes the head over a file that
+    holds a stored version, only while it still holds one right before the
+    rename."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=LISTED, body=b"# Kept\n")
+    _pending(db_uri=db_uri, page_id=page_id, body=b"# Kept\n\nThe coordinator's line.\n")
+    _lands_after_the_check(monkeypatch=monkeypatch, file=file, body=b"# The user's own words\n")
+
+    with pytest.raises(LibraryError) as refused:
+        library.restore_page_file(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, confirmed=False)
+
+    assert refused.value.code == "page_file_unwritable"
+    assert file.read_bytes() == b"# The user's own words\n"
+
+
+def test_restore_file_never_makes_the_projects_folder_again(factory_home, factory_work_item_project, tmp_path):
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=LISTED, body=b"# Kept\n")
+    moved = folder.rename(tmp_path / "Moved notes")
+
+    with pytest.raises(LibraryError) as refused:
+        library.restore_page_file(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, confirmed=True)
+
+    assert refused.value.code == "page_file_unwritable"
+    assert not folder.exists()
+    assert (moved / LISTED).read_bytes() == b"# Kept\n"
+
+
+# --- The editor's save and the tray's joins ----------------------------------
+
+
+#: A listed file below two folders of the project's own Library folder, which
+#: no path in the store's Library folder (``<kind>/<name>``) can name.
+AT_DEPTH = "reports/2026/x.md"
+
+
+def _save(*, db_uri: str, page_id: str, base_version: int, markdown: str):
+    """A save from the window's editor."""
+    return library.save_page_version(
+        db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, base_version=base_version, markdown=markdown,
+        summary=None, save_id=str(uuid4()),
+    )
+
+
+@pytest.mark.parametrize("write", ["save", "restore"])
+def test_a_save_or_a_restore_from_the_window_writes_a_listed_page_at_depth_in_the_projects_own_folder(
+    factory_home, factory_work_item_project, tmp_path, write,
+):
+    """The editor's save and a version's restore check the page's file where
+    every read and publish places it, in the project's own Library folder at
+    the page's path, and the publish writes it there."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+
+    saved = _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+    if write == "restore":
+        saved = library.restore_page_version(
+            db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, version=1, base_version=2, restore_id=str(uuid4()),
+        )
+
+    assert saved.version == (2 if write == "save" else 3)
+    assert file.read_bytes() == (b"# Second\n" if write == "save" else b"# First\n")
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+    assert not (library.store_library_folder(db_uri=db_uri) / project).exists()
+
+
+@POSIX_ONLY
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes a read-only folder")
+def test_a_save_from_the_window_refuses_a_read_only_folder_at_depth_in_the_projects_own_folder(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """The editor's save checks the folder that holds the page's file in the
+    project's own Library folder, so a folder the publish can't rename in
+    refuses before any version is added."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+    file.parent.chmod(0o555)
+    try:
+        with pytest.raises(LibraryError) as refused:
+            _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+    finally:
+        file.parent.chmod(0o755)
+
+    assert refused.value.code == "page_file_read_only"
+    assert _versions(home=factory_home, page_id=page_id) == [(1, "external")]
+    assert file.read_bytes() == b"# First\n"
+
+
+async def _publish_when_the_folder_returns(*, home, page_id: str, project: str, by: str) -> None:
+    """Let ``by`` publish a page's pending write after its project's own
+    Library folder came back: the running watch, an open, a list or the
+    next start."""
+    if by == "open":
+        library.get_page(db_uri=home.db_uri, owner_user_id=OWNER, page_id=page_id)
+    elif by == "list":
+        library.list_pages(db_uri=home.db_uri, owner_user_id=OWNER, project_id=project)
+    elif by == "start":
+        library.recover_pending_pages(db_uri=home.db_uri)
+    else:
+        await _until(lambda: _row(db_uri=home.db_uri, page_id=page_id).pending_version is None, timeout=30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by", [pytest.param("watch", marks=pytest.mark.sqlite_only), "open", "list", "start"])
+async def test_a_save_while_the_projects_own_folder_is_unplugged_waits_and_publishes_once_it_is_back(
+    watched_home, factory_work_item_project, tmp_path, by,
+):
+    """The project's own Library folder sits on a drive the user unplugged,
+    so the folder and the drive's folder above it are gone. A save from the
+    window keeps its version, which waits behind its pending marker, and
+    neither the save nor an open while the drive is away makes a folder where
+    the drive was. Once the drive is back, the running watch publishes the
+    version, and so do an open, a list and the next start, over the file
+    that still holds the version before it."""
+    db_uri = watched_home.db_uri
+    project = factory_work_item_project
+    drive = tmp_path / "Work SSD"
+    folder = drive / "Team notes"
+    folder.mkdir(parents=True)
+    _set_folder(db_uri=db_uri, project_id=project, folder=folder)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+    unplugged = drive.rename(tmp_path / "Work SSD, unplugged")
+    watch = asyncio.create_task(library_watcher.watch_library(db_uri=db_uri)) if by == "watch" else None
+    try:
+        if watch is not None:
+            await _until(lambda: db_uri in library_watcher._active, timeout=30)
+            watcher = library_watcher._active[db_uri]
+            await _until(lambda: file.parent in watcher.missing_page_folders, timeout=30)
+
+        saved = _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+        away = library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+
+        assert (saved.version, away.version, away.body_markdown) == (2, 2, "# Second\n")
+        assert _row(db_uri=db_uri, page_id=page_id).pending_version == 2
+        assert not drive.exists()
+        assert (unplugged / "Team notes" / AT_DEPTH).read_bytes() == b"# First\n"
+
+        unplugged.rename(drive)
+        await _publish_when_the_folder_returns(home=watched_home, page_id=page_id, project=project, by=by)
+    finally:
+        if watch is not None:
+            watch.cancel()
+            with suppress(asyncio.CancelledError):
+                await watch
+
+    assert file.read_bytes() == b"# Second\n"
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+    assert _versions(home=watched_home, page_id=page_id) == [(1, "external"), (2, "user")]
+
+
+@POSIX_ONLY
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes a read-only folder")
+@pytest.mark.parametrize("write", ["save", "restore"])
+@pytest.mark.parametrize("disk", ["read_only_mount_folder", "room_for_one_copy"])
+def test_a_save_while_the_projects_own_folder_is_unplugged_checks_no_folder_above_it(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch, write, disk,
+):
+    """The project's own Library folder sits on a drive the user unplugged,
+    and the system removed the drive's mount point, so the nearest folder
+    that exists is the one that held the mount, as ``/Volumes``. The publish
+    never writes there, since Cowork never makes the project's own folder,
+    so the window's save and restore keep their version as a pending write,
+    as an agent's save does. They do so when that folder is read-only, as
+    ``/Volumes`` is to the user, and when its disk, the store's, holds room
+    for the store's copy of the body but not for a second one."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    mounts = tmp_path / "Volumes"
+    drive = mounts / "Work SSD"
+    folder = drive / "Team notes"
+    folder.mkdir(parents=True)
+    _set_folder(db_uri=db_uri, project_id=project, folder=folder)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+    if write == "restore":
+        _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+    body = b"# Second\n" if write == "save" else b"# First\n"
+    real_usage = library.shutil.disk_usage
+
+    def one_copy_free(path):
+        return real_usage(path)._replace(free=len(body) + library._SAVE_DISK_MARGIN_BYTES + len(body) // 2)
+
+    unplugged = drive.rename(tmp_path / "Work SSD, unplugged")
+    if disk == "read_only_mount_folder":
+        mounts.chmod(0o555)
+    try:
+        with monkeypatch.context() as patch:
+            if disk == "room_for_one_copy":
+                patch.setattr(library.shutil, "disk_usage", one_copy_free)
+            if write == "save":
+                saved = _save(db_uri=db_uri, page_id=page_id, base_version=1, markdown="# Second\n")
+            else:
+                saved = library.restore_page_version(
+                    db_uri=db_uri, owner_user_id=OWNER, page_id=page_id, version=1, base_version=2,
+                    restore_id=str(uuid4()),
+                )
+    finally:
+        mounts.chmod(0o755)
+
+    assert saved.version == (2 if write == "save" else 3)
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version == saved.version
+    assert not drive.exists()
+
+    unplugged.rename(drive)
+    library.get_page(db_uri=db_uri, owner_user_id=OWNER, page_id=page_id)
+
+    assert file.read_bytes() == body
+    assert _row(db_uri=db_uri, page_id=page_id).pending_version is None
+
+
+def test_the_tray_edit_step_join_finds_a_listed_page_at_depth_in_the_projects_own_folder(
+    factory_home, factory_work_item_project, tmp_path,
+):
+    """The join at a recipient's Edit step names the page's file, and reads
+    its digest, where the Library publishes it: in the project's own Library
+    folder at the page's path."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+
+    with read_transaction(db_uri=db_uri) as session:
+        page = session.get(LibraryPageRow, page_id)
+        assert library.page_file_path(session=session, page=page) == file
+        assert library.page_file_sha256(session=session, page=page) == hashlib.sha256(b"# First\n").hexdigest()
+
+
+def test_an_outside_edit_of_a_listed_page_at_depth_joins_the_tray_by_its_file_in_the_projects_own_folder(
+    factory_home, factory_work_item_project, tmp_path, monkeypatch,
+):
+    """The kept edit's tray join matches the recipient's Edit steps by the
+    file the edit landed in, in the project's own Library folder at the
+    page's path."""
+    db_uri = factory_home.db_uri
+    project = factory_work_item_project
+    folder = _own_folder(db_uri=db_uri, project_id=project, tmp_path=tmp_path)
+    page_id, file = _listed(db_uri=db_uri, project_id=project, folder=folder, path=AT_DEPTH, body=b"# First\n")
+    joined: list[Path] = []
+    monkeypatch.setattr(
+        library, "answer_sends_with_outside_edit", lambda **arguments: joined.append(arguments["file"]),
+    )
+
+    _edit(file=file, body=b"# First\n\nThe writer's line.\n")
+
+    assert library.check_page_file(db_uri=db_uri, page_id=page_id) == "kept"
+    assert joined == [file]

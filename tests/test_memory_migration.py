@@ -59,6 +59,25 @@ def test_migration_copies_legacy_files(db_session, memory_root, tmp_path, monkey
     assert migrate_harness_memory_to_shared(db_session) is False
 
 
+def test_first_start_defers_a_refused_tier_and_ignores_legacy_links(db_session, memory_root, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    memory_root.symlink_to(other, target_is_directory=True)
+    source = tmp_path / "old/memory"
+    source.mkdir(parents=True)
+    (source / "rules.md").write_text("Legacy rule")
+    (source / "lessons.md").symlink_to(source / "rules.md")
+    monkeypatch.setattr("cowork.harnesses.memory.migration._MIGRATION_SOURCES", [
+        (source / "rules.md", MemorySlot.RULES), (source / "lessons.md", MemorySlot.LESSONS),
+    ])
+    assert migrate_harness_memory_to_shared(db_session) is False
+    assert list(other.iterdir()) == []
+    memory_root.unlink()
+    assert migrate_harness_memory_to_shared(db_session) is True
+    assert (memory_root / "rules.md").read_text() == "Legacy rule\n"
+    assert (memory_root / "lessons.md").read_bytes() == b""
+
+
 def test_migration_skips_when_canonical_slot_already_has_content(
     db_session, memory_root, tmp_path, monkeypatch
 ):

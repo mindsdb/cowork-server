@@ -26,9 +26,10 @@ def add_extension_response(
     response: Any,
     *,
     skill_roots: Sequence[str | Path] = (),
+    hidden_skill_paths: frozenset[Path] = frozenset(),
 ) -> None:
     if kind == "skills":
-        _add_skills(inventory, response, skill_roots)
+        _add_skills(inventory, response, skill_roots, hidden_skill_paths)
     elif kind == "mcp":
         _add_mcp_servers(inventory, response)
     elif kind == "hooks":
@@ -39,13 +40,17 @@ def add_extension_response(
         _add_plugins(inventory, response)
 
 
-def _add_skills(inventory: ExtensionInventory, response: Any, skill_roots: Sequence[str | Path]) -> None:
+def _add_skills(
+    inventory: ExtensionInventory, response: Any, skill_roots: Sequence[str | Path], hidden_skill_paths: frozenset[Path],
+) -> None:
     roots = [Path(root).expanduser().resolve() for root in skill_roots]
     user_root = codex_config.user_skills_root().expanduser().resolve()
     surviving: dict[str, ExtensionEntry] = {}
     for group in response.data:
         for skill in group.skills:
             path = _path_text(skill.path)
+            if path is not None and Path(path) in hidden_skill_paths:
+                continue
             entry = ExtensionEntry(
                 id=skill.name,
                 label=skill.name,

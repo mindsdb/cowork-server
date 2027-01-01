@@ -51,7 +51,7 @@ def store(personal_deployment, monkeypatch, tmp_path):
         calls.append(kwargs)
         return [{"report_id": report, "view_url": url} for report, url in inventory.items()]
 
-    monkeypatch.setattr(backfill, "list_published", listing)
+    monkeypatch.setattr("anton.publisher.list_published", listing)
 
     class Store:
         def page(self, *, trust="project", report_id=None, partition=None, user=None, nested=False):
@@ -191,7 +191,7 @@ def test_inventory_must_confirm_both_the_exact_id_and_exact_view_url(store, monk
     elif inventory == "different_url":
         store.inventory[page.report_id] = page.url.replace("viewer.example", "old-viewer.example")
     else:
-        monkeypatch.setattr(backfill, "list_published", lambda **kwargs: [
+        monkeypatch.setattr("anton.publisher.list_published", lambda **kwargs: [
             {"report_id": page.report_id, "view_url": page.url},
             {"report_id": page.report_id, "view_url": page.url + "other"},
         ])
@@ -204,7 +204,7 @@ def test_publisher_failure_writes_nothing_and_restart_retries_without_exposing_i
     with monkeypatch.context() as failure:
         def unavailable(**kwargs):
             raise RuntimeError("private-key-and-publisher-body")
-        failure.setattr(backfill, "list_published", unavailable)
+        failure.setattr("anton.publisher.list_published", unavailable)
         with pytest.raises(backfill.PublishedPageBackfillUnavailable) as caught:
             store.run()
         assert "private-key-and-publisher-body" not in str(caught.value)
