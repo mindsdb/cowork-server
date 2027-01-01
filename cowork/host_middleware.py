@@ -48,7 +48,7 @@ class RebindingHostMiddleware:
         self._allowed_hosts = frozenset(
             trusted_hosts.hostname(host) for host in allowed_hosts if not _is_ip_literal(host)
         ) - {""}
-        # Signed channel webhooks, the same set the bearer layer exempts.
+        # Routes that check their own caller, the same set the bearer layer exempts.
         # create_app keeps filling it while mounting routes, before any request.
         self._exempt_paths = exempt_paths
 

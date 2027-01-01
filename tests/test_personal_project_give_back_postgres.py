@@ -36,7 +36,6 @@ from cowork.services.shared_resources import (
     advisory_lock_key,
 )
 from cowork.services.task_objects import TaskObjectService
-from tests.test_channel_binding_delete import postgres_engine  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.postgres_service
 

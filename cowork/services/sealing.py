@@ -3,8 +3,8 @@
 Sealing is opt-in: with no key file set, the server stores connections and
 settings as it always has. Two checks make the switch fail closed:
 
-* With a key file, every sealed setting, channel credential and saved
-  connection must open with it, and every connection must carry the sealed
+* With a key file, every sealed setting and saved connection
+  must open with it, and every connection must carry the sealed
   mark, before the server serves anything (refuse_unopenable_sealed_data).
 * Without one, the server refuses to start where sealing was turned on, so it
   never reads sealed values as missing or makes a new legacy key beside them
@@ -161,19 +161,8 @@ def refuse_sealed_state_without_key_file() -> None:
 
 
 def sealed_setting_keys() -> frozenset[str]:
-    """The settings keys whose rows the server stores sealed: each sensitive setting and each
-    first-party channel's secret credential.
-
-    It loads the channel plugins into a registry of its own, so the re-seal command, which never
-    builds the app, reads the same set as the server's start check. The process-wide registry
-    fills only in create_app (cowork.server._install_channels), and stays as it is."""
-    from cowork.channels.registry import PluginRegistry, load_first_party_plugins
-    from cowork.services.channels import secret_credential_keys
-
-    registry = PluginRegistry()
-    load_first_party_plugins(registry)
-    sensitive = frozenset(key for key in UserSettings.model_fields if UserSettings.field_is_sensitive(key))
-    return sensitive | secret_credential_keys(registry=registry)
+    """The settings keys whose rows the server stores sealed: each sensitive setting."""
+    return frozenset(key for key in UserSettings.model_fields if UserSettings.field_is_sensitive(key))
 
 
 def row_name(row: Setting) -> str:
@@ -187,9 +176,9 @@ def row_name(row: Setting) -> str:
 
 
 def refuse_unopenable_sealed_data() -> None:
-    """With a key file set, refuse to start unless every sealed setting and
-    channel credential opens with it, and, on a local deployment, every saved
-    connection is sealed and opens with it. Names every one that fails."""
+    """With a key file set, refuse to start unless every sealed setting
+    opens with it, and, on a local deployment, every saved connection is
+    sealed and opens with it. Names every one that fails."""
     keys = sealing_keys()
     if keys is None:
         return

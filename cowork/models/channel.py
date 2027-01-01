@@ -93,20 +93,16 @@ class ChannelBinding(BaseSQLModel, table=True):
         default=None,
         sa_column=sa.Column(
             sa.Uuid(),
-            # SET NULL, not CASCADE: deleting a project must not delete
-            # someone's Slack/Telegram route. The runtime already treats a null
-            # as "use the default project" -- `binding.anton_project_id or
-            # self._resolve_default_project_id(scoped)` at runtime.py:357 and
-            # :417 -- so the binding survives the project and keeps working
-            # (ENG-2357).
+            # SET NULL, not CASCADE: the archived row outlives its project.
             sa.ForeignKey("projects.id", ondelete="SET NULL"),
             nullable=True,
         ),
         description="Project context this channel routes into",
     )
+    # No foreign key since f73ba3db8974, so a binding never blocks a
+    # conversation delete; the table is dropped once nothing writes it.
     anton_conversation_id: UUID | None = Field(
         default=None,
-        foreign_key="conversations.id",
         description="Conversation this binding is pinned to, when one external chat == one conversation",
     )
 

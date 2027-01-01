@@ -2,9 +2,8 @@
 
 The app's SQLite enforces foreign keys (cowork.db.connection_rules.APP_RULES),
 as PostgreSQL does, so a message whose conversation is gone is refused. A
-remote turn's question (_save_remote_question) and a channel turn's end-of-turn
-saves (AntonChannelRuntime._save_turn_row) log that at warning, with the
-conversation's id and never the message, and drop the row; the turn goes on.
+remote turn's question (_save_remote_question) logs that at warning, with the
+conversation's id and never the message, and drops the row; the turn goes on.
 Any other refusal still raises. The run a deleted schedule's slot would start
 is tests/test_schedule_cloud_hardening.py's.
 """
@@ -20,8 +19,6 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
-from cowork.channels import runtime as channel_runtime
-from cowork.channels.runtime import AntonChannelRuntime
 from cowork.db.scoped import LOCAL_SCOPE, unsafe_unscoped_session
 from cowork.db.units import run_db
 from cowork.handlers import responses as responses_mod
@@ -69,8 +66,7 @@ def _unique_refusal() -> IntegrityError:
 @pytest.fixture
 def dropped_lines(monkeypatch, caplog):
     """The warning lines a logger here wrote."""
-    for logger in (responses_mod.logger, channel_runtime.log):
-        caplog.set_level(logging.WARNING, logger=logger.name)
+    caplog.set_level(logging.WARNING, logger=responses_mod.logger.name)
 
     def lines(logger: logging.Logger) -> list[logging.LogRecord]:
         return [record for record in caplog.records if record.name == logger.name and record.levelno >= logging.WARNING]
@@ -111,38 +107,3 @@ async def test_a_remote_question_refused_for_another_reason_still_raises(monkeyp
             scope=LOCAL_SCOPE,
         )
     assert dropped_lines(responses_mod.logger) == []
-
-
-@pytest.mark.parametrize("what", ["question", "answer"])
-async def test_a_channel_turns_save_for_a_deleted_conversation_is_dropped_and_logged(dropped_lines, what):
-    """Both end-of-turn saves go through _save_turn_row, the question's from
-    the turn's `finally`, so a turn whose conversation was deleted while it
-    ran still ends and delivers its reply."""
-    conversation_id = await _deleted_conversation()
-
-    await AntonChannelRuntime._save_turn_row(
-        conversation_id=conversation_id,
-        save=lambda session: ConversationService(session).save_user_message(conversation_id, QUESTION),
-        scope=LOCAL_SCOPE,
-        what=what,
-    )
-
-    assert await _messages(conversation_id) == []
-    [line] = dropped_lines(channel_runtime.log)
-    assert (line.levelname, line.event, line.step, line.conversation_id) == (
-        "WARNING", "turn_row_dropped", f"save_{what}", str(conversation_id),
-    )
-    assert QUESTION not in repr(vars(line))
-
-
-async def test_a_channel_turns_save_refused_for_another_reason_still_raises(dropped_lines):
-    conversation_id = await _deleted_conversation()
-
-    def refused(session):
-        raise _unique_refusal()
-
-    with pytest.raises(IntegrityError):
-        await AntonChannelRuntime._save_turn_row(
-            conversation_id=conversation_id, save=refused, scope=LOCAL_SCOPE, what="question",
-        )
-    assert dropped_lines(channel_runtime.log) == []
