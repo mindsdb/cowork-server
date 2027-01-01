@@ -1058,7 +1058,8 @@ stays legal: a `minds-cloud` probe then goes to the vendor host, and an
 `openai-compatible` one answers `missing base URL`, which is what it did before this
 guard. A key the caller supplied skips this guard, since nothing stored is at
 risk. On the hosted server, the public-address rule in the next section still
-applies to it.
+applies to it. That server also ignores a stored `minds_url` and calls MindsHub at its
+environment's own address.
 On a self-hosted server (`COWORK_DEPLOYMENT_KIND=self-hosted`) a `minds-cloud` stored
 key has one host, the operator's `MINDS_URL` (or a stored `minds_url`): saved cards and
 the default host don't count. A probe that omits the URL goes there, and without either
@@ -1486,7 +1487,7 @@ Look for the events `router_startup_probe_passed`, at INFO, and `router_startup_
 
 | Variable | Harness | Description |
 |----------|---------|-------------|
-| `ANTON_PUBLISH_URL` | Anton | Artifact publish endpoint. Pointed anywhere but MindsHub's service, it takes HTML and Markdown only: sharing a full-stack app is refused before anything is uploaded, because that upload carries the app's connection credentials. The startup load of `cowork-server` never adds it to the environment, though settings still read it from the `.env` files in their chain, the startup file included when it is one of them |
+| `ANTON_PUBLISH_URL` | Anton | Artifact publish endpoint. Pointed anywhere but MindsHub's service, it takes HTML and Markdown only: sharing a full-stack app is refused before anything is uploaded, because that upload carries the app's connection credentials. The startup load of `cowork-server` never adds it to the environment, though settings still read it from the `.env` files in their chain, the startup file included when it is one of them. In MindsHub mode it, or with it unset the environment's own publish host, is the only address publishes, statistics and take-downs use: a stored `publish_url` is ignored, and saving one answers 400 |
 | `ANTON_WEB_SEARCH_ENABLED` | Anton | A false value (`0`, `false`, `no`, `off`) in the server's environment turns the agent's web search off for every session this server runs. It never turns it on. Turns in a MindsHub-mode pod don't read it |
 | `ANTON_WEB_FETCH_ENABLED` | Anton | The same switch for the agent's web page fetch |
 | `ANTON_INTERNET_RESEARCH_ENABLED` | Anton | A false value removes the agent's web tools, the scratchpad's `web_search()` helper, and the internet guidance in its prompt, so the agent answers from the connected data. It is a rule for the agent, not a network block: code the agent runs can still reach the network unless the deployment blocks egress. Like the two above, it never turns anything on |

@@ -36,7 +36,7 @@ from cowork.common.paths import cowork_home, pod_local_only
 # Imported for its side effect on the module namespace as well as its use:
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
-from cowork.common.settings.app_settings import get_app_settings  # noqa: F401
+from cowork.common.settings.app_settings import default_minds_url, get_app_settings  # noqa: F401
 from cowork.services.artifact_bundle import multi_file_kwargs
 
 from cowork.models.artifact_owner_choice import AccessMode
@@ -1008,6 +1008,10 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     A self-hosted server never derives one: without 1. or 2. it answers
     ``("", "")`` and callers refuse with ``PublishUrlMissing``, taking a page
     down included: the link a publish record names is no opt-in.
+
+    A hosted server (org tenancy) uses 1., else the host derived from its own
+    environment's MindsHub endpoint. The deployment names its publisher, so no
+    stored setting does.
     """
     desktop = desktop_minds_credentials(settings=settings)
     if desktop is not None:
@@ -1024,8 +1028,11 @@ def _resolve_publish_endpoint(settings) -> tuple[str, str]:
     else:
         endpoint, api_key = settings.minds_url, _secret_str(settings.minds_api_key)
     api_key = _shared_publish_token() or api_key
+    stored_publish_url = settings.publish_url
+    if _org_mode():
+        stored_publish_url, endpoint = "", default_minds_url()
     publish_url = normalize_publish_url(
-        env_publish_url or settings.publish_url or publish_url_for_endpoint(endpoint)
+        env_publish_url or stored_publish_url or publish_url_for_endpoint(endpoint)
     )
     return publish_url, api_key
 

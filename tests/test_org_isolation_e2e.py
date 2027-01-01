@@ -677,6 +677,31 @@ def test_org_refuses_an_own_model_provider_and_allows_moving_back_to_mindshub(cl
     assert recovered.status_code == 200
 
 
+def test_org_cannot_save_a_publish_url_and_can_clear_one(client, isolated_settings_database):
+    from cowork.db.session import get_open_session
+    from cowork.models.setting import Setting
+
+    publisher = "https://publisher.example.test"
+    single = client.put("/api/v1/settings/publish_url", json={"value": publisher}, headers=A_ADMIN)
+    bulk = client.put(
+        "/api/v1/settings/", json={"values": {"greeting": "hi", "publish_url": publisher}}, headers=A_ADMIN,
+    )
+    raw = client.post("/api/v1/settings/raw", json={"content": f"ANTON_PUBLISH_URL={publisher}"}, headers=A_ADMIN)
+    assert (single.status_code, bulk.status_code) == (400, 400)
+    assert "publish_url" in single.json()["detail"]
+    assert raw.status_code in (403, 404)
+    assert _setting(client, A, "greeting")["value"] != "hi"  # all-or-nothing
+    assert _setting(client, A, "publish_url")["is_set"] is False
+
+    with get_open_session() as session:
+        session.add(Setting(key="publish_url", value=publisher, scope="org", org_id=ORG_A))
+        session.commit()
+    assert client.put("/api/v1/settings/publish_url", json={"value": ""}, headers=A_ADMIN).status_code == 200
+    assert _setting(client, A, "publish_url")["value"] == ""
+    assert client.delete("/api/v1/settings/publish_url", headers=A_ADMIN).status_code == 200
+    assert _setting(client, A, "publish_url")["is_set"] is False
+
+
 def test_org_settings_writes_require_admin_role(client):
     # a plain member (no manage-organization role) cannot change org config...
     assert client.put("/api/v1/settings/minds_url", json={"value": "http://x"}, headers=A).status_code == 403

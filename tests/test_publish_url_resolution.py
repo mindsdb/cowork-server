@@ -18,8 +18,12 @@ from cowork import app_secret
 from cowork.api.v1.endpoints import artifacts as artifact_routes
 from cowork.api.v1.endpoints import publish as publish_routes
 from cowork.common.settings.app_settings import get_app_settings
-from cowork.db.scoped import LOCAL_SCOPE
+from cowork.common.settings.user_settings import UserSettings, get_user_settings, use_settings_scope
+from cowork.db.scoped import LOCAL_SCOPE, TenantScope
+from cowork.db.session import get_open_session
+from cowork.models.setting import Setting
 from cowork.services import artifacts, publish
+from cowork.services.artifact_autopublish import org_publish_context
 from cowork.services.artifacts import ProjectArtifacts
 from cowork.services.providers import normalize_publish_url, publish_url_for_endpoint
 from cowork.services.published_page_ownership import protects_publisher
@@ -90,6 +94,9 @@ def test_other_urls_are_kept(url):
             id="operator-override",
         ),
         pytest.param("", "", "https://api.staging.mindshub.ai/v1", "https://api.staging.mindshub.ai", id="staging-endpoint"),
+        pytest.param(
+            "", "http://publisher-api:8081", "https://api.mindshub.ai/v1", "http://publisher-api:8081", id="saved-setting",
+        ),
     ],
 )
 def test_resolve_publish_endpoint(monkeypatch, env_url, setting_url, minds_url, expected):
@@ -177,6 +184,62 @@ def test_explicit_default_port_and_default_port_are_the_same_provider_origin(mon
     handoff = app_secret.LaunchHandoff.model_validate({**GOOD, "minds_api_origin": origin})
     monkeypatch.setattr(app_secret, "_handoff", handoff)
     assert publish._resolve_publish_endpoint(_provider_settings(origin + ":443/v1")) == (origin, "mindshub_model_key")
+
+
+# A hosted server publishes only where its deployment says, whatever an organization saved.
+
+ORG_SCOPE = TenantScope(org_mode=True, org_id="org-1", user_id="user-1")
+SAVED_PUBLISHER = "http://publisher.internal:8081"
+
+
+@pytest.fixture
+def hosted(org_deployment, monkeypatch):
+    monkeypatch.delenv("ANTON_PUBLISH_URL", raising=False)
+    monkeypatch.delenv("ENV", raising=False)
+
+
+@pytest.fixture
+def saved_publisher(hosted, isolated_settings_database):
+    with get_open_session() as session:
+        session.add(Setting(key="publish_url", value=SAVED_PUBLISHER, scope="org", org_id=ORG_SCOPE.org_id))
+        session.commit()
+    assert get_user_settings(ORG_SCOPE).publish_url == SAVED_PUBLISHER
+
+
+@pytest.mark.parametrize(("env", "expected"), [
+    ("prod", "https://view.mindshub.ai"),
+    ("staging", "https://api.staging.mindshub.ai"),
+    ("dev", "https://api.dev.mindshub.ai"),
+])
+@pytest.mark.parametrize("saved", [
+    {"publish_url": SAVED_PUBLISHER},
+    {"minds_url": "https://api.other.mindshub.ai/v1"},
+    {"openai_base_url": "https://api.other.mindshub.ai/v1"},
+], ids=["publish-url", "minds-url", "openai-base-url"])
+def test_hosted_publishes_at_the_deployments_own_host(hosted, monkeypatch, env, expected, saved):
+    monkeypatch.setenv("ENV", env)
+    url, _key = publish._resolve_publish_endpoint(UserSettings(**saved))
+    assert url == expected
+
+
+def test_hosted_publishes_where_the_operators_variable_says(hosted, monkeypatch):
+    monkeypatch.setenv("ANTON_PUBLISH_URL", "https://publisher.example.test")
+    url, _key = publish._resolve_publish_endpoint(_settings(publish_url=SAVED_PUBLISHER))
+    assert url == "https://publisher.example.test"
+
+
+def test_hosted_publish_and_statistics_ignore_the_saved_publisher(saved_publisher):
+    url, _key = org_publish_context(ORG_SCOPE, lock_ttl_s=60)
+    assert url == "https://view.mindshub.ai"
+
+
+async def test_hosted_take_down_ignores_the_saved_publisher(saved_publisher, monkeypatch):
+    async def minted(self):
+        return "turn-key"
+
+    monkeypatch.setattr("cowork.services.artifact_publish_key.PublishKey.get", minted)
+    with use_settings_scope(ORG_SCOPE):
+        assert await artifact_routes.take_down_credential(ORG_SCOPE) == ("https://view.mindshub.ai", "turn-key")
 
 
 # A self-hosted server publishes only where the operator says.

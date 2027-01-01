@@ -89,6 +89,49 @@ def test_standalone_server_keeps_its_saved_and_pending_destinations(engine, noth
         assert service.load_pending({"minds_url": "http://next.example:9002"}).minds_url == "http://next.example:9002"
 
 
+@pytest.mark.parametrize("saved_url", ["http://gateway.internal:8080", "https://gateway.example/v1"])
+def test_hosted_server_calls_mindshub_at_its_own_address(
+    org_deployment, isolated_settings_database, monkeypatch, saved_url
+):
+    from cowork.common.settings.user_settings import get_user_settings
+    from cowork.db.session import get_open_session
+    from cowork.handlers.addon_route import _jev_target
+    from cowork.services.providers import build_llm_client
+    from cowork.services.quick_edit import anton_quick_edit, decisions_for
+
+    monkeypatch.delenv("ENV", raising=False)
+    scope = _org(ORG_A, "user-1")
+    with get_open_session() as session:
+        service = SettingService(session, scope)
+        service.save_all({
+            "minds_url": saved_url, "minds_api_key": "test-key",
+            "planning_provider": "minds_cloud", "coding_provider": "minds_cloud", "router_provider": "minds_cloud",
+        })
+        pending = service.load_pending({"minds_url": saved_url})
+    own = "https://api.mindshub.ai/v1"
+    settings = get_user_settings(scope)
+    client = build_llm_client(settings=settings)
+    target, _model = _jev_target(scope)
+
+    assert (settings.minds_url, pending.minds_url) == (own, own)
+    assert {p._base_url for p in (client.planning_provider, client.coding_provider, client.router_provider)} == {own}
+    assert target.url == f"{own}/decisions"
+    assert decisions_for(anton_quick_edit(), settings).base_url == own
+
+
+def test_hosted_server_keeps_an_organizations_own_decision_model(org_deployment, isolated_settings_database):
+    from cowork.db.session import get_open_session
+    from cowork.handlers.addon_route import _jev_target
+
+    scope = _org(ORG_A, "user-1")
+    url = "https://decisions.example.com/v1/decisions"
+    with get_open_session() as session:
+        SettingService(session, scope).save_all({"decision_model_url": url, "decision_model_api_key": "test-key"})
+
+    target, _model = _jev_target(scope)
+    assert (target.url, target.mindshub_gateway) == (url, False)
+
+
 def test_desktop_write_and_read_report_the_same_destinations(private_inference_launch, isolated_settings_database):
     from fastapi.testclient import TestClient
 
