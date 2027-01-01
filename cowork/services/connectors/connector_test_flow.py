@@ -26,6 +26,8 @@ WAITING_FOR_APPROVAL = "Waiting for you to allow a private address."
 WAITING_FOR_CONFIRMATION = "Waiting for you to confirm the test result."
 NOT_ALLOWED = "Not saved: you did not allow the private address."
 CANCELLED = "Not saved: you cancelled the test result."
+CONNECTION_CHANGED = "The saved connection changed after this test. Submit the form again to test it as it is now."
+CONNECTION_GONE = "The saved connection this step adds to is gone. Connect it again first."
 # Any end the member did not choose: a new form, a closed panel, a cleared form.
 ENDED = "Not saved: the connection test ended before it was answered."
 
@@ -90,12 +92,16 @@ async def save_confirmed(entry: PendingTest) -> tuple[str, str | None, str | Non
     Returns:
         The saved slug, its user label, and a note when the definition could
         not be kept.
+
+    Raises:
+        ConnectionChangedError, ConnectionNotFoundError: when the connection a
+            follow-up step adds to changed or went away while the test waited.
     """
     vault = vault_for_scope(entry.scope)
     slug = entry.grant_slug or persist_connection(
         entry.connector_id, entry.method, entry.extends_name or entry.name, entry.credentials,
         label=entry.label, user_label=entry.user_label, extends=bool(entry.extends_name),
-        spec_form=entry.form_spec, vault=vault, scope=entry.scope,
+        spec_form=entry.form_spec, tested_fields=entry.tested_fields, vault=vault, scope=entry.scope,
     )
     record = vault.read_record(entry.connector_id, slug) or {}
     user_label = str(record.get("fields", {}).get("_user_label", "")).strip() or None

@@ -32,6 +32,8 @@ from cowork.services.connectors.custom_connectors import (
 from cowork.services.connectors.connections import ConnectionsService
 from cowork.services.connectors.connector_test_flow import (
     CANCELLED,
+    CONNECTION_CHANGED,
+    CONNECTION_GONE,
     ENDED,
     NOT_ALLOWED,
     advance,
@@ -42,7 +44,12 @@ from cowork.services.connectors.connector_test_flow import (
 )
 from cowork.services.connectors.connector_test_run import ConnectorTestError
 from cowork.services.connectors.layered_vault import SHARED_CONNECTION_REFUSAL
-from cowork.services.connectors.persist import connection_a_new_save_replaces, vault_for_scope
+from cowork.services.connectors.persist import (
+    ConnectionChangedError,
+    ConnectionNotFoundError,
+    connection_a_new_save_replaces,
+    vault_for_scope,
+)
 from cowork.services.connectors.sealed_vault import (
     RecordTooLargeError,
     ReservedFieldError,
@@ -213,6 +220,10 @@ async def confirm_route(answer: ConnectorTestAnswer, scope: TenantScopeDep) -> d
             reason = reserved_field_refusal(connection=entry.connector_id)
         else:
             reason = too_large_refusal(connection=entry.connector_id)
+        await record_outcome(entry, f"Not saved: {reason}")
+        return {"patch": failed_patch(entry.form_id, reason)}
+    except (ConnectionChangedError, ConnectionNotFoundError) as stale:
+        reason = CONNECTION_GONE if isinstance(stale, ConnectionNotFoundError) else CONNECTION_CHANGED
         await record_outcome(entry, f"Not saved: {reason}")
         return {"patch": failed_patch(entry.form_id, reason)}
     except Exception:

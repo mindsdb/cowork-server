@@ -41,6 +41,8 @@ class PendingTest:
     #: The values saved on confirm: the submission's own.
     credentials: dict[str, Any]
     secret_names: list[str]
+    #: The saved fields a follow-up step's test sends; confirm saves only while they are unchanged.
+    tested_fields: dict[str, Any] = field(default_factory=dict)
     label: str = ""
     user_label: str = ""
     extends_name: str | None = None

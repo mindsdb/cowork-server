@@ -414,6 +414,50 @@ class TestAFollowUpStepKeepsOneConnection:
         assert row.spec == definition
 
 
+    async def _waiting_follow_up(self, saved) -> str:
+        """A confirm id for a new secret, tested with the saved client ID."""
+        fields = {"client_id": "planner-client", "client_secret": SECRET, "region": "eu"}
+        saved.vault.save("planner", "planner-1", fields, secure_keys=["client_secret"])
+        _stored(saved.engine, {k: v for k, v in PLANNER_FORM.items() if k not in ("engine", "connector")})
+        return _confirm_id(await connect(_follow_up("planner-1"), {"client_secret": "rotated-secret"}, saved))
+
+    @pytest.mark.asyncio
+    async def test_a_saved_field_that_changed_since_the_test_saves_nothing(self, api, saved, caplog):
+        confirm_id = await self._waiting_follow_up(saved)
+        other = {"client_id": "other-client", "client_secret": "other-secret", "region": "eu"}
+        saved.vault.save("planner", "planner-1", other, secure_keys=["client_secret"])
+
+        answer = await submissions_endpoint.confirm_route(ConnectorTestAnswer(confirm_id=confirm_id), LOCAL_SCOPE)
+
+        assert saved.vault.read_record("planner", "planner-1")["fields"] == other
+        assert answer["patch"]["form_error"] == connector_test_flow.CONNECTION_CHANGED
+        assert saved.turns[-1]["text"] == f"Not saved: {connector_test_flow.CONNECTION_CHANGED}"
+        assert "Could not save" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_connection_deleted_since_the_test_is_not_created_again(self, api, saved, caplog):
+        confirm_id = await self._waiting_follow_up(saved)
+        saved.vault.delete("planner", "planner-1")
+
+        answer = await submissions_endpoint.confirm_route(ConnectorTestAnswer(confirm_id=confirm_id), LOCAL_SCOPE)
+
+        assert saved.vault.list_connections() == []
+        assert answer["patch"]["form_error"] == connector_test_flow.CONNECTION_GONE
+        assert "Could not save" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_saved_field_the_test_did_not_send_may_change(self, api, saved):
+        confirm_id = await self._waiting_follow_up(saved)
+        moved = {"client_id": "planner-client", "client_secret": SECRET, "region": "us"}
+        saved.vault.save("planner", "planner-1", moved, secure_keys=["client_secret"])
+
+        answer = await submissions_endpoint.confirm_route(ConnectorTestAnswer(confirm_id=confirm_id), LOCAL_SCOPE)
+
+        assert answer["saved_slug"] == "planner-1"
+        fields = saved.vault.read_record("planner", "planner-1")["fields"]
+        assert (fields["client_id"], fields["client_secret"], fields["region"]) == ("planner-client", "rotated-secret", "us")
+
+
 class TestAnOldConnectorCanBeBuiltAgain:
     """Saved before connection tests, it is refused where it would render, and
     a handcrafted form may replace it, through both the agent and the submit route."""
