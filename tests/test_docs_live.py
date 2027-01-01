@@ -423,6 +423,18 @@ async def test_an_edit_cut_off_before_its_answer_is_there_after_opening_again(fo
     await writer.stop()
 
 
+@pytest.mark.parametrize("leave", [Editor.leave, lambda ann: ann.send("close")], ids=["hang up", "doc.close"])
+async def test_an_edit_sent_right_before_leaving_is_saved(folder, leave):
+    ann = Editor(folder)
+    await ann.open()
+    await ann.idle()
+    handler._sessions[ann.connection]._docs[ann.doc["id"]].wake()  # so that it ends before the edit's task starts
+    ann.type("A")
+    leave(ann)
+    await until(lambda: texts(folder)[0] == "Aone two")
+    await writer.stop()
+
+
 async def test_a_token_opens_once_and_only_for_whom_and_what_it_was_made(folder, monkeypatch):
     monkeypatch.setenv("COWORK_TENANCY_MODE", "org")
     get_app_settings.cache_clear()
