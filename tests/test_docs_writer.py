@@ -135,7 +135,8 @@ async def test_an_edit_is_saved_and_followed_up_when_its_sender_goes_away(made, 
         await asyncio.sleep(0.05)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    await until(lambda: heard["doc"])
+    # The follow-up runs after the edit is announced.
+    await until(lambda: followed)
     assert task.cancelled() and _texts(made.folder)[0] == "Agent." and followed == ["turn-1"]
 
 
