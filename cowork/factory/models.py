@@ -514,6 +514,10 @@ class AskRow(FactoryModel, table=True):
 
     launch_failure_reason: str | None = None
     launch_failure_folder: str | None = None
+    #: On a ``coordinator_replace`` ask the user's Replace accepted, the launch checks that click accepted and the
+    #: reason desktop main's start of the successor is held, as ``coordinator_lifecycle.ReplaceStart``; NULL on
+    #: every other ask and on an offer nobody accepted.
+    replace_start: dict[str, Any] | None = Field(default=None, sa_column=sa.Column(NULLABLE_JSON_DOCUMENT))
 
 
 class FactoryRuleTurn(FactoryModel, table=True):

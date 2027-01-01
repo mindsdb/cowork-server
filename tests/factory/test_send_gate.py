@@ -24,7 +24,7 @@ from cowork.factory.message_sessions import save_message_sessions
 from cowork.factory.models import FactoryEventRow, FactoryHostedTab, FactorySessionSendDecision, MailMessage
 from cowork.factory.send_gate import SendGateRequest, SendTarget, decide_send
 from cowork.factory.write_path import read_transaction, write_transaction
-from tests.factory.test_coordinator_replacement import reserve, reviewed_replacement, window  # noqa: F401
+from tests.factory.test_coordinator_replacement import reserve, accepted_replacement, window  # noqa: F401
 from tests.factory.test_factory_mcp import end, launch
 from tests.factory.test_hosted_tab_relaunch import exited
 from tests.factory.test_launch_go import OWNER, store  # noqa: F401
@@ -298,7 +298,7 @@ async def test_an_agent_whose_relaunch_ended_with_no_process_leaves_its_name_fre
 
 async def test_a_replacement_coordinator_cut_by_a_quit_leaves_its_name_free(window, store):  # noqa: F811
     """Cowork can quit while the replacement starts. Its launch is then cancelled, and no later start runs it."""
-    body = await reviewed_replacement(window, store)
+    body = await accepted_replacement(window, store)
     scope = SessionScope(db_uri=store.db_uri, user_id=OWNER, project_id=store.project_id, work_item_id=None,
                          harness="claude_code", flow_agent="build", launch_mode="own_login")
     scope = replace(scope, launch_seq=launch(scope, SENDER, SENDER).row.seq)

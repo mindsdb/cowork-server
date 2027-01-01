@@ -12,7 +12,7 @@ no work item.
 import re
 import unicodedata
 
-from pydantic import AwareDatetime, BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
@@ -21,7 +21,7 @@ from cowork.factory.contract import HostedHarness, LaunchMode
 from cowork.factory.coordinator_lifecycle import LifecycleCard, current_launch, left_stopped, read_card
 from cowork.factory.events import SessionLaunchingData
 from cowork.factory.mail import user_mail_in_transaction
-from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow
+from cowork.factory.models import AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, PageVersionRow
 from cowork.factory.send_record_contracts import COORDINATOR_PREPARE_LINE, COORDINATOR_SUGGEST_LINE
 from cowork.factory.session_launches import agent_names, coordinator_launch_in_transaction, hosted_launch_mode
 from cowork.factory.session_rows import read_session_row_in_transaction
@@ -52,6 +52,17 @@ class CoordinatorProject(BaseModel):
     name: str
 
 
+class CoordinatorStartedFrom(BaseModel):
+    """The old coordinator's resume page and the version a Replace started its successor from
+    (``coordinator_successors.confirm_replacement_spawn``). Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    page_id: str
+    version: int
+    #: The old coordinator's name, which wrote that version.
+    writer_name: str
+    written_at: AwareDatetime
+
+
 class FactoryCoordinatorSession(BaseModel):
     """The project's coordinator (``project_coordinator_launch``). Mirrored in cowork's
     src/shared/factory-contract.ts."""
@@ -71,6 +82,9 @@ class FactoryCoordinatorSession(BaseModel):
     #: True while the coordinator is ``stopped`` and the user closed this stop's Restart card with Leave it
     #: stopped, so the desktop leaves it stopped on entering Factory or picking the project. False in any other state.
     left_stopped: bool = False
+    #: The note a Replace started this coordinator from, for the panel's first line and its Open note; None for a
+    #: coordinator nobody replaced into its place.
+    started_from: CoordinatorStartedFrom | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FactoryCoordinatorReply(BaseModel):
@@ -246,6 +260,24 @@ def project_coordinator_launch(*, session: Session, owner: str, project_id: str)
             or coordinator_launch_in_transaction(session=session, user_id=owner, project_id=project_id))
 
 
+def _started_from(*, session: Session, owner: str, project_id: str, session_id: str) -> CoordinatorStartedFrom | None:
+    """The note version the confirmed Replace that launched ``session_id`` started it from."""
+    claim = session.exec(select(AskRow).where(
+        AskRow.user_id == owner, AskRow.project_id == project_id, AskRow.launch_session_id == session_id,
+        col(AskRow.go_used_at).is_not(None),
+        col(AskRow.note_continuation)["replacement_ask_id"].as_string().is_not(None),
+    ).limit(1)).first()
+    binding = claim.note_continuation if claim else None
+    if not binding or not binding.get("note_page_id") or not binding.get("note_version"):
+        return None
+    version = session.get(PageVersionRow, (binding["note_page_id"], binding["note_version"]))
+    predecessor = session.get(FactorySessionRow, binding["target_session_id"])
+    if version is None or predecessor is None:
+        return None
+    return CoordinatorStartedFrom(page_id=version.page_id, version=version.version,
+                                  writer_name=predecessor.projection["name"], written_at=version.created_at)
+
+
 def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoordinator:
     """The project's coordinator name, the owner's coordinator there (``FactoryCoordinatorSession`` says which), its
     lifecycle card, its replies and the agents started from its proposals, from one snapshot."""
@@ -266,6 +298,8 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         card = read_card(session=session, owner=owner, project_id=project.project_id, session_id=launch.session_id)
         record = session.get(FactorySessionRow, launch.session_id)
         stayed_stopped = record is not None and left_stopped(session, record)
+        started_from = _started_from(session=session, owner=owner, project_id=project.project_id,
+                                     session_id=launch.session_id)
     # The go check refuses a session ID that launched before, and its launch
     # event writes the agent's row in the same write, so the row is there.
     # Should a store lack it, the panel answers from the launch alone.
@@ -278,6 +312,7 @@ def read_coordinator(*, db_uri: str, owner: str, project_id: str) -> FactoryCoor
         harness=launch.harness,
         launch_mode=launch_mode,
         left_stopped=stayed_stopped,
+        started_from=started_from,
     )
     return FactoryCoordinator(
         project_id=project.project_id, name=project.name, coordinator=running, lifecycle=card, replies=replies, started=started,

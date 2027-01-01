@@ -205,7 +205,7 @@ async def test_replace_on_idle_requests_fresh_note_once(store):
         write_note(store=store, agent=agent, text="New handoff", coordinator=True)
         append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
         ready = await card(client, store)
-        assert (ready["ask_id"], ready["stage"], ready["note"]["markdown"]) == (opened["ask_id"], "review", "New handoff")
+        assert (ready["ask_id"], ready["stage"], ready["note"]["markdown"]) == (opened["ask_id"], "starting", "New handoff")
         [review] = read_factory_state(db_uri=store.db_uri, owner_user_id=OWNER).open_asks
         assert not review.coordinator_writing
         append_event(db_uri=store.db_uri, event=ev.TurnStarted(
@@ -215,14 +215,17 @@ async def test_replace_on_idle_requests_fresh_note_once(store):
         assert (await answer(client, store, opened, "replace")).status_code == 409
 
 
-async def _restore(client, store, agent) -> None:
-    """Quit Cowork and open it again: the coordinator comes back idle on its conversation, with no turn since."""
+async def _restore(client, store, agent):
+    """Quit Cowork and open it again: the coordinator comes back idle on its conversation, with no turn since.
+    Returns the agent on its new launch."""
     await exited(client=client, agent=agent, quitting=True)
     restored = await relaunch(client=client, session_id=agent.session_id, intent="restore", seq=agent.launch_seq)
     assert restored.status_code == 200, restored.text
-    await spawned(client=client, agent=agent, seq=restored.json()["launch_seq"])
+    agent = replace(agent, launch_seq=restored.json()["launch_seq"])
+    await spawned(client=client, agent=agent, seq=agent.launch_seq)
     started(store=store, agent=agent)
     assert state_of(store=store, session_id=agent.session_id) == "idle"
+    return agent
 
 
 async def test_replace_on_a_restored_coordinator_names_its_conversation_and_no_turn_and_its_note_finishes_it(store):
@@ -252,10 +255,12 @@ async def test_replace_on_a_restored_coordinator_names_its_conversation_and_no_t
         write_note(store=store, agent=agent, text="New handoff", coordinator=True)
         append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
         ready = await card(client, store)
-        assert (ready["ask_id"], ready["stage"], ready["note"]["markdown"]) == (opened["ask_id"], "review", "New handoff")
+        assert (ready["ask_id"], ready["stage"], ready["note"]["markdown"]) == (opened["ask_id"], "starting", "New handoff")
 
 
-async def test_a_quit_during_a_replace_drops_its_stop_and_withdraws_its_card(store):
+async def test_a_quit_during_a_replace_asks_the_restored_coordinator_for_its_note_again(store):
+    """A quit cuts the wrap-up off, but the user's Replace stands: the restored coordinator gets the request once
+    it can take one, its note starts the successor, and a second quit and restore does the same, once."""
     async with _client() as client:
         agent = await coordinator(client, store, datetime.now(UTC))
         append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
@@ -264,15 +269,73 @@ async def test_a_quit_during_a_replace_drops_its_stop_and_withdraws_its_card(sto
         selected = await answer(client, store, opened, "replace")
         assert selected.status_code == 200 and selected.json()["commands"]
         assert state_of(store=store, session_id=agent.session_id) == "stopping"
+        for _ in range(2):
+            agent = await _restore(client, store, agent)
+            writing = await card(client, store)
+            assert (writing["ask_id"], writing["stage"]) == (opened["ask_id"], "writing")
+            ready = await client.post(STOP_READY_PATH, headers=DESKTOP)
+            command, = ready.json()["commands"]
+            assert (command["how"], command["harness_session_id"]) == ("wrap_up", agent.conversation)
+        for outcome in ("authorized", "dispatched"):
+            receipt = await client.post(STOP_OBSERVATION_PATH, headers=DESKTOP, json={
+                "session_id": agent.session_id, "attempt_id": command["attempt_id"], "outcome": outcome,
+                "at": datetime.now(UTC).isoformat(),
+            })
+            assert receipt.status_code == 204, receipt.text
+        scope = hook_scope(store=store, agent=agent)
+        append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+            **scope, data=ev.TurnStartedData(turn_index=2, opened_by="wrap_up", prompt=WRAP_UP_TEXT),
+        ))
+        write_note(store=store, agent=agent, text="After the quit", coordinator=True)
+        append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
+        done = await card(client, store)
+        assert (done["ask_id"], done["stage"], done["note"]["markdown"]) == (opened["ask_id"], "starting", "After the quit")
+        # Only one wrap-up ever ran: the restores claimed the same request again rather than adding one.
+        assert (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()["commands"] == []
+
+
+async def test_a_quit_while_the_coordinator_writes_its_note_asks_the_restored_one_again(store):
+    """The wrap-up turn ran when Cowork quit: the restored coordinator gets the request again, and its note starts
+    the successor."""
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
+                                                             data=ev.CompactedData(trigger="auto")))
+        opened = await card(client, store)
+        selected = await answer(client, store, opened, "replace")
+        for restored in (False, True):
+            command, = selected.json()["commands"] if not restored else (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()["commands"]
+            for outcome in ("authorized", "dispatched"):
+                receipt = await client.post(STOP_OBSERVATION_PATH, headers=DESKTOP, json={
+                    "session_id": agent.session_id, "attempt_id": command["attempt_id"], "outcome": outcome,
+                    "at": datetime.now(UTC).isoformat(),
+                })
+                assert receipt.status_code == 204, receipt.text
+            scope = hook_scope(store=store, agent=agent)
+            append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+                **scope, data=ev.TurnStartedData(turn_index=2, opened_by="wrap_up", prompt=WRAP_UP_TEXT),
+            ))
+            if not restored:
+                agent = await _restore(client, store, agent)
+                assert (await card(client, store))["stage"] == "writing"
+        write_note(store=store, agent=agent, text="After the quit", coordinator=True)
+        append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
+        done = await card(client, store)
+        assert (done["ask_id"], done["stage"], done["note"]["markdown"]) == (opened["ask_id"], "starting", "After the quit")
+
+
+async def test_a_stop_now_during_a_restored_replace_cancels_it(store):
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        append_event(db_uri=store.db_uri, event=ev.Compacted(**hook_scope(store=store, agent=agent),
+                                                             data=ev.CompactedData(trigger="auto")))
+        opened = await card(client, store)
+        assert (await answer(client, store, opened, "replace")).status_code == 200
         await _restore(client, store, agent)
-        with read_transaction(db_uri=store.db_uri) as db:
-            row = db.get(FactorySessionRow, agent.session_id).projection
-        assert (row["state"], row["stop_attempt"], row["turn_index"]) == ("idle", None, None)
+        stopped = await client.post(STOP_NOW_PATH, headers=DESKTOP, json={"session_id": agent.session_id})
+        assert stopped.status_code == 200, stopped.text
         assert await card(client, store) is None
         assert _closed(store, opened["ask_id"])[0] == "withdrawn"
-        # The stop went with the quit, so the poll gives desktop main nothing to type.
-        ready = await client.post(STOP_READY_PATH, headers=DESKTOP)
-        assert (ready.json()["commands"], ready.json()["pending"]) == ([], False)
 
 
 class _CoordinatorHooks:
@@ -340,7 +403,7 @@ async def test_the_coordinators_permission_before_and_during_an_accepted_replace
         hooks.send("Stop", prompt_id="p3", last_assistant_message="Wrote the note")
         ready = await card(client, store)
         assert (ready["ask_id"], ready["stage"], ready["note"]["markdown"]) == (
-            offered["ask_id"], "review", "Hand off the build",
+            offered["ask_id"], "starting", "Hand off the build",
         )
 
 

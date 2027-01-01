@@ -1354,7 +1354,8 @@ SESSION_PROPOSE = Tool(
         " card starts, which can be another than yours. The card takes neither the"
         " start line nor the picks you sent, so never tell the user it has them. To propose replacing yourself, set flow_agent to coordinator and"
         " replaces to your own name or session ID. Omit work_item_id, start_line, and the work-item settings."
-        " The user reviews the successor's start line and settings in the coordinator panel."
+        " The user's Replace on that card starts your successor from the resume note you write, with no other"
+        " review, so write a full one."
     ),
     input_model=SessionProposeInput,
     allowed_agents=frozenset({"coordinator"}),
@@ -1529,7 +1530,8 @@ RESUME_CARD_WRITE = Tool(
     name="resume_card_write",
     description=(
         "Write your resume card: where you stand, what's open and your next step. Each call saves a new version of"
-        " your own card; Cowork shows it to the user before anyone continues from it."
+        " your own card. A Resume shows it to the user before anyone continues from it. A coordinator's card that"
+        " the user's Replace asked for starts its successor as written."
     ),
     input_model=ResumeCardWriteInput,
     allowed_agents=frozenset(get_args(FlowAgent)),

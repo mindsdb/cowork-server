@@ -30,7 +30,7 @@ from cowork.factory.work_items import create_work_item
 from cowork.factory.write_path import read_transaction
 from cowork.models.project import Project
 from tests.factory.test_coordinator import _start
-from tests.factory.test_coordinator_replacement import reserve, reviewed_replacement
+from tests.factory.test_coordinator_replacement import reserve, accepted_replacement
 from tests.factory.test_hosted_tab_relaunch import (
     Agent, exited, launched, open_permission, relaunch, restorable, spawned, stop_now,
 )
@@ -182,7 +182,7 @@ async def test_only_the_coordinators_cards_leave_the_inbox(window, store):
 
 
 async def test_a_replacement_still_starting_is_ended_with_its_project_and_leaves_no_card(window, store):
-    body = await reviewed_replacement(window, store)
+    body = await accepted_replacement(window, store)
     new = await reserve(window, store, body)
     assert (await delete_project(window, store.project_id)).status_code == 204
     owed = (await ready(window))["ending_coordinators"]

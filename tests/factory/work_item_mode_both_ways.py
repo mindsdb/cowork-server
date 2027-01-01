@@ -83,7 +83,7 @@ from cowork.factory.worktree_edit_rules import NO_EDIT_RULES
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory.claude_hook_driver import hook_asks, launch
 from tests.factory.test_codex_tab import PID, codex_check
-from tests.factory.test_coordinator_replacement import post_review, reviewed_replacement
+from tests.factory.test_coordinator_replacement import post_review, accepted_replacement
 from tests.factory.test_handoff_answers import _branch_start, _gate, _start_item
 from tests.factory.test_hosted_tab_relaunch import relaunch, seq_headers
 from tests.factory.test_launch_go import DESKTOP, OWNER, WINDOW, Store, check
@@ -834,7 +834,7 @@ async def _coordinator_replacement(
     codex = isinstance(cell, CodexCoordinatorCell)
     project_id = add_project(name=f"{cell.group}-{at}")
     project = replace(store, project_id=project_id)
-    body = await reviewed_replacement(client, project, codex=codex)
+    body = await accepted_replacement(client, project, codex=codex)
     previous = _launch_go(store.db_uri, body["target_session_id"])
     if cell.previous != "as_recorded":
         # A Codex go never records a permission mode.

@@ -881,6 +881,11 @@ NextAgentRefusalCode = Literal[
 FACTORY_COORDINATOR_PATH = "/api/v1/factory/coordinator"
 REPLACED_SESSION_HEADER = "X-Factory-Replaced-Session"
 FACTORY_COORDINATOR_LIFECYCLE_PATH = FACTORY_COORDINATOR_PATH + "/lifecycle"
+#: GET lists the signed-in owner's accepted Replaces whose successor desktop main should start now, in every project
+#: (``coordinator_lifecycle.ready_replacements``), and POST ``/hold`` keeps why such a start was held. Mirrored in
+#: cowork src/shared/factory-contract.ts.
+FACTORY_COORDINATOR_REPLACEMENTS_PATH = FACTORY_COORDINATOR_PATH + "/replacements"
+FACTORY_COORDINATOR_REPLACEMENT_HOLD_PATH = FACTORY_COORDINATOR_REPLACEMENTS_PATH + "/hold"
 
 #: A sub-session's start, from the popover on another agent's work (``cowork.factory.sub_sessions``): GET on the agent
 #: reads what the popover opens on, and POST starts it. Mirrored in cowork src/shared/factory-contract.ts.
@@ -3055,6 +3060,7 @@ FACTORY_SIGNED_IN_ROUTES: tuple[FactorySignedInRoute, ...] = (
     FactorySignedInRoute(method="POST", path="/api/v1/factory/asks/{ask_id}/undo"),
     FactorySignedInRoute(method="POST", path=FACTORY_COORDINATOR_PATH),
     FactorySignedInRoute(method="POST", path=FACTORY_COORDINATOR_LIFECYCLE_PATH),
+    FactorySignedInRoute(method="POST", path=FACTORY_COORDINATOR_REPLACEMENT_HOLD_PATH),
     FactorySignedInRoute(method="DELETE", path="/api/v1/factory/default-picks/{harness}"),
     FactorySignedInRoute(method="PUT", path="/api/v1/factory/default-picks/{harness}"),
     FactorySignedInRoute(method="PUT", path="/api/v1/factory/inbox/in-view"),

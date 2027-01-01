@@ -104,7 +104,6 @@ class ResumeEdit(BaseModel):
 class ResumeConfirm(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
-    replacement_ask_id: str | None = Field(default=None, min_length=1, max_length=255)
     coordinator_prompt: str | None = Field(default=None, min_length=1)
     # Only the review dialog shows the cards in this exact preview revision.
     reviewed: bool = False
@@ -484,21 +483,13 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
             from cowork.factory.coordinator_lifecycle import current_launch, read_card
 
             agent = before.agent
-            if (request.edits or request.missing_transcript or request.replacement_ask_id or before.coordinator
+            if (request.edits or request.missing_transcript or before.coordinator
                     or agent.flow_agent != "coordinator" or agent.harness not in HOSTED_HARNESSES
                     or agent.state != "stopped" or not request.coordinator_prompt.strip()):
                 raise ResumeError("resume_changed")
             current = current_launch(session=session, owner=owner, project_id=agent.project_id)
             card = read_card(session=session, owner=owner, project_id=agent.project_id, session_id=session_id)
             if current is None or current.session_id != session_id or card is None or card.kind != "coordinator_restart":
-                raise ResumeError("resume_changed")
-        if request.replacement_ask_id:
-            from cowork.factory.coordinator_lifecycle import reviewing_replacement
-
-            if (request.missing_transcript or before.agent.flow_agent != "coordinator"
-                    or before.agent.state != "stopped" or before.agent.note is None
-                    or not reviewing_replacement(session=session, owner=owner, project_id=before.agent.project_id,
-                                                 session_id=session_id, ask_id=request.replacement_ask_id)):
                 raise ResumeError("resume_changed")
         targets = {t.session_id: t for t in (before.agent, before.coordinator) if t is not None}
         for edit in request.edits:
@@ -545,7 +536,7 @@ def confirm_resume(*, db_uri: str, owner: str, session_id: str, request: ResumeC
             if target.note is None:
                 stored = _owned(session=session, owner=owner, session_id=target.session_id)
                 stored.projection = {**stored.projection, "continuation_line_digest": start_lines.get(target.session_id)}
-            if target.state != "done" and not request.replacement_ask_id:
+            if target.state != "done":
                 mark_resume_confirmed_in_transaction(session=session, owner=owner, session_id=target.session_id,
                                                      turn_seq=target.turn_seq, expected_input=request.coordinator_prompt or target.input)
     for page_id in (*edited, *confirmed):
