@@ -780,6 +780,8 @@ class FactoryWorkItemRow(FactoryModel, table=True):
     dropped_from: str | None = None
     undo_token: str | None = Field(default=None, index=True)
     snoozed_until: datetime | None = Field(sa_type=UTCDateTime)
+    no_ticket_at: datetime | None = Field(default=None, sa_type=UTCDateTime)
+    no_ticket_by: str | None = None
     created_at: datetime = Field(sa_type=UTCDateTime)
     updated_at: datetime = Field(sa_type=UTCDateTime)
     sources: list[dict[str, Any]] = Field(sa_type=JSON_DOCUMENT)

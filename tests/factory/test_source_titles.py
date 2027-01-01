@@ -376,7 +376,7 @@ async def test_plans_ticket_titles_the_work_item(create, providers, factory_home
 
     made = await create(text)
     scope = SimpleNamespace(db_uri=factory_home.db_uri, user_id=OWNER, work_item_id=made.item.id)
-    monkeypatch.setattr(handoff_answers, "after_linear_ticket_created", lambda **_: None)
+    monkeypatch.setattr(handoff_answers, "after_linear_ticket_decision", lambda **_: None)
     with write_transaction(db_uri=factory_home.db_uri) as db:
         db.add(LinearWriteReceipt(work_item_id=made.item.id, target="ticket", ask_id="a", provider_id=str(uuid4())))
     source = SourceLink(provider="linear", ref="ENG-1235", url=f"{WORKSPACE}/ENG-1235/slug")

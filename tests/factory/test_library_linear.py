@@ -994,8 +994,8 @@ def test_the_list_shows_each_state_without_a_provider_or_a_connection(
     def opened(*args, **kwargs):
         raise AssertionError("the list opened a connection")
 
-    for module, name in ((sync, "_connection"), (linear_writes, "_connection"), (sync, "LibraryDocumentProvider"),
-                         (sync, "DocumentProvider"), (sync, "check_target")):
+    for module, name in ((sync, "linear_connection"), (linear_writes, "linear_connection"),
+                         (sync, "LibraryDocumentProvider"), (sync, "DocumentProvider"), (sync, "check_target")):
         monkeypatch.setattr(module, name, opened)
     assert row()["linear_sync"] == shown.model_dump(mode="json")
     assert set(row()["linear_sync"]) == {"state", "last_synced_at", "error", "error_image"}

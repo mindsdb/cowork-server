@@ -15,7 +15,7 @@ LINEAR_DESCRIPTION_MAX_CHARS = 65_536
 
 LinearWriteKind = Literal["ticket", "sub_issues", "update"]
 LinearDecision = Literal["create_ticket", "create_sub_issues", "update_issue"]
-#: The decision each card's Create or Update records. Not now records ``not_now`` on every card.
+#: The decision each card's Create or Update records. Neither No ticket nor Not now grants permission.
 LINEAR_DECISIONS: Mapping[LinearWriteKind, LinearDecision] = {
     "ticket": "create_ticket", "sub_issues": "create_sub_issues", "update": "update_issue",
 }

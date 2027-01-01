@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Literal
+from typing import Any, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -23,7 +23,8 @@ from cowork.factory.connector_reads import (
     _PROVIDER_ERRORS, LINEAR_CONNECTION_UNUSABLE, linear_issue_team, linear_team_refusal,
 )
 from cowork.factory.linear_contracts import (
-    LinearChange, LinearRefusal, LinearRelationChange, LinearTextChange, LinearUpdateInput, RelationEdit, canonical_ref,
+    LinearChange, LinearRefusal, LinearRelationChange, LinearTextChange, LinearTicketCard, LinearUpdateInput,
+    RelationEdit, canonical_ref,
 )
 from cowork.factory.work_item_contracts import SourceLink
 
@@ -213,7 +214,7 @@ class LinearProvider:
         self.sources = [source for source in sources if source.provider == "linear"]
         self.integrations = DeveloperIntegrationService(LOCAL_SCOPE)
 
-    def __enter__(self) -> LinearProvider:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -309,7 +310,9 @@ class LinearProvider:
             raise refusal("linear_failed: Linear did not confirm the write")
         return answer
 
-    def _team(self) -> _Team:
+    @_refuses_unexpected_replies
+    def resolve_team(self) -> _Team:
+        """Look up the configured team key on this connection."""
         teams = self._query(
             "query FactoryLinearTeam($key: String!) { "
             "teams(first: 1, filter: {key: {eq: $key}}) { nodes { id key name } } }",
@@ -322,7 +325,7 @@ class LinearProvider:
     def team_name(self) -> str | None:
         """The team's name for the card, or None when Linear doesn't give it, since the key names the team too."""
         try:
-            return self._team().name
+            return self.resolve_team().name
         except LinearConnectionUnusable:
             # The card would open on an account that can't make the write.
             raise
@@ -330,7 +333,7 @@ class LinearProvider:
             return None
 
     @_refuses_unexpected_replies
-    def reserved(self, id: str) -> ReservedIssue | None:
+    def reserved_issue(self, id: str) -> _Issue | None:
         """The issue that a create at the reserved UUID ``id`` left, in whatever team it is now, or None. Only the
         work item that reserved ``id`` creates there, so the issue is its own wherever a person moved it."""
         nodes = self._query(_ISSUES, filter={"id": {"eq": id}})["issues"]["nodes"]
@@ -339,10 +342,17 @@ class LinearProvider:
         issue = _Issue.model_validate(nodes[0])
         if issue.id != id:
             raise LinearRefusal("out_of_scope")
+        return issue
+
+    def reserved(self, id: str) -> ReservedIssue | None:
+        issue = self.reserved_issue(id)
+        if issue is None:
+            return None
         return ReservedIssue(source=issue.source(), team=issue.team.key, archived=issue.archived)
 
     @_refuses_unexpected_replies
-    def create(self, *, id: str, title: str, description: str, priority: int, parent: str | None) -> SourceLink:
+    def create(self, *, id: str, title: str, description: str, priority: int, parent: str | None,
+               approved_team_id: str | None = None, reviewed: LinearTicketCard | None = None) -> SourceLink:
         """Create the issue at its reserved UUID, or take over the one an earlier approval already left there.
 
         Only this work item reserves ``id``, so an issue there is its own, whatever text Linear made of it. It gets the
@@ -350,6 +360,8 @@ class LinearProvider:
         parent_id = self._linked_issue(parent).id if parent else None
         existing = self._find(id)
         if existing is not None:
+            if approved_team_id is not None and existing.team.id != approved_team_id:
+                raise LinearRefusal("linear_changed")
             if (existing.parent or {}).get("id") != parent_id:
                 raise LinearRefusal("out_of_scope")
             if existing.archived:
@@ -362,14 +374,25 @@ class LinearProvider:
             if existing.priority != priority:
                 changed["priority"] = priority
             if changed:
+                # Properties can retry an uncertain create unchanged. Editing an issue already in Linear
+                # requires a fresh review of the fields that are about to be replaced.
+                if approved_team_id is not None and (
+                    reviewed is None or existing.title != reviewed.title or existing.priority != reviewed.priority
+                    or _normalized(existing.description or "") != _normalized(reviewed.description)
+                ):
+                    raise LinearRefusal("linear_changed")
                 self._mutate(_UPDATE, "issueUpdate", id=existing.id, input=changed)
             return existing.source()
-        fields = {"id": id, "teamId": self._team().id, "title": title, "description": description, "priority": priority}
+        if reviewed is not None:
+            raise LinearRefusal("linear_changed")
+        team_id = approved_team_id or self.resolve_team().id
+        fields = {"id": id, "teamId": team_id, "title": title, "description": description, "priority": priority}
         if parent_id:
             fields["parentId"] = parent_id
         result = self._mutate(_CREATE, "issueCreate", input=fields)
         created = _Issue.model_validate(result["issue"])
-        if created.id != id or created.team.key != self.team or (created.parent or {}).get("id") != parent_id:
+        if (created.id != id or created.team.key != self.team or created.team.id != team_id
+                or (created.parent or {}).get("id") != parent_id):
             raise LinearRefusal("linear_failed: Linear returned a different issue")
         return created.source()
 

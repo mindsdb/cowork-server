@@ -474,6 +474,10 @@ def _assert_shared_shape(factory_home, *, kept: dict[str, set[tuple]], leases: l
 def _assert_upgraded(factory_home, *, epoch_before: int) -> dict[str, str]:
     ids = item_ids(factory_home)
     assert sorted(ids) == sorted(item.title for item in ITEMS)
+    # An upgrade never fabricates a person's ticket choice, including on an in-progress item.
+    assert factory_home.rows(sql="SELECT no_ticket_at, no_ticket_by FROM factory_work_items") == [
+        (None, None) for _ in ITEMS
+    ]
     assert all(canonical_work_item_id(work_item_id=item_id) == item_id for item_id in ids.values())
     retry, typo, docs = (ids[item.title] for item in ITEMS)
     _assert_shared_shape(factory_home, kept=SEEDED_LINKS, leases=SEEDED_LEASES)

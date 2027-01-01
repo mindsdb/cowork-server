@@ -365,12 +365,12 @@ def done_stage_session(*, session: Session, item: WorkItem, stage: StageSignOff 
 
 def takes_linear_ticket(*, session: Session, item: WorkItem) -> bool:
     """Whether a signed draft of ``item`` can still become a Linear ticket: its kind of work has Start work's
-    ``create_ticket`` step, it has no Linear issue yet, and its Project names one Linear connection with a team.
+    ``create_ticket`` step, it has no ticket or No ticket decision, and its Project names a Linear team.
 
     Sign off asks this before it marks the ticket due, and every later read asks it again, since the person may
     change the kind, the connection or the team after their Sign off. A Project that is gone, or whose connections
     can't be read, takes no ticket, so the work item still hands off without one."""
-    if ("start_work" not in flow_agents(item.work_kind)
+    if (item.no_ticket_at is not None or "start_work" not in flow_agents(item.work_kind)
             or not step_allowed(work_kind=item.work_kind, flow_agent="start_work", step="create_ticket")
             or any(source.provider == "linear" for source in item.sources)):
         return False
@@ -460,7 +460,7 @@ def _require_start_draft(*, session: Session, item: WorkItem, subject_session_id
             'Open the draft with step_done(agent_step="sign_off", summary=...) and wait for the person to sign off.'
         ))
     if linear_ticket_pending(session=session, item=item, signed=signed):
-        raise HandoffError("linear_ticket_due", hint="Create the signed ticket through its own approval before handing off.")
+        raise HandoffError("linear_ticket_due", hint="Wait for the person to create the ticket or choose No ticket.")
     return signed
 
 

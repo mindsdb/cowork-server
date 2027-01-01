@@ -216,7 +216,7 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     body = route["requestBody"]
     content = body["content"]["application/json"]
     (permission, question, draft_pr, linear_ticket, claude_plan, handoff, plan, skill_stop, first, not_now, proposal,
-     rules, retry, memory, changes, kept, kept_again, kept_answer) = content["schema"]["anyOf"]
+     rules, retry, memory, changes, kept, kept_again, kept_answer, no_ticket) = content["schema"]["anyOf"]
     # A kept card takes Dismiss here, and a Codex engine agent's also takes Ask again and Answer. A hosted tab's go
     # through a send record.
     assert kept["required"] == ["decision"] and kept["properties"]["decision"]["const"] == "dismiss"
@@ -228,6 +228,9 @@ def test_openapi_publishes_the_answer_shapes(sidecar):
     assert content["examples"]["draft_pr"]["value"] == {"decision": "allow_once"}
     # A Linear ticket's go carries the text the person approved, edits included.
     assert linear_ticket["required"] == ["decision", "title", "description"]
+    assert no_ticket["properties"]["decision"]["const"] == "no_ticket"
+    assert no_ticket["required"] == ["decision"] and no_ticket["additionalProperties"] is False
+    assert content["examples"]["no_ticket"]["value"] == {"decision": "no_ticket"}
     ticket = content["examples"]["linear_ticket"]["value"]
     assert LinearTicketAnswer.model_validate(ticket).model_dump(exclude_unset=True) == ticket
     assert claude_plan["required"] == ["decision"]

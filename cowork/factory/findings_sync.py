@@ -45,7 +45,7 @@ from cowork.factory.linear_contracts import LinearRefusal
 from cowork.factory.linear_documents import DocumentBody, DocumentIdentity, DocumentProvider
 from cowork.factory.linear_library_provider import LibraryDocumentProvider, TargetKind
 from cowork.factory.linear_provider import LinearConnectionUnusable, LinearMutationRejected
-from cowork.factory.linear_writes import _connection
+from cowork.factory.linear_writes import linear_connection
 from cowork.factory.models import FindingsSyncRow, LibraryPageRow, PageVersionRow
 from cowork.factory.notifier import notifier_for
 from cowork.factory.work_item_contracts import SourceLink
@@ -54,6 +54,9 @@ from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transac
 from cowork.factory.write_path import read_transaction, write_transaction
 
 logger = logging.getLogger(__name__)
+
+#: Server-only metadata on a Properties grant. Existing grants and the window's SyncTarget omit it.
+_APPROVED_TEAM_ID = "_approved_team_id"
 
 
 class SyncTarget(DocumentIdentity):
@@ -110,11 +113,12 @@ def _version(db: Session, page_id: str, version: int) -> str:
 
 
 def _provider_config(db: Session, scope: Scope) -> tuple[CodeProject, str, str]:
-    return _connection(db=db, project_id=scope.page.project_id)
+    return linear_connection(db=db, project_id=scope.page.project_id)
 
 
 @contextmanager
-def _destination(db_uri: str, owner: str, item_id: str) -> Iterator[tuple[SyncTarget, DocumentProvider]]:
+def _destination(db_uri: str, owner: str, item_id: str, *,
+                 approved_team_id: str | None = None) -> Iterator[tuple[SyncTarget, DocumentProvider]]:
     with read_transaction(db_uri=db_uri) as db:
         scope = _scope(db, owner, item_id)
         if scope.source is None:
@@ -122,7 +126,13 @@ def _destination(db_uri: str, owner: str, item_id: str) -> Iterator[tuple[SyncTa
         source = scope.source
         page_id, project_id = scope.page.page_id, scope.page.project_id
         project, name, team = _provider_config(db, scope)
+        if approved_team_id is None:
+            # A stopped or interrupted grant still belongs to the team that received the ticket.
+            ticket = Ticket(project_id=project_id, url=source.url)
+            approved_team_id = next((row.destination[_APPROVED_TEAM_ID] for row in page_rows(db, page_id)
+                                     if _APPROVED_TEAM_ID in row.destination and ticket.is_destination_of(row)), None)
     with DocumentProvider(project=project, connection=name, team=team, sources=[source]) as provider:
+        provider.approved_team_id = approved_team_id
         identity = provider.identify(source.ref)
         yield SyncTarget(**identity.model_dump(), owner_user_id=owner, work_item_id=item_id,
                          project_id=project_id, page_id=page_id, ticket=source.ref, ticket_url=source.url,
@@ -174,7 +184,9 @@ def is_approved(row: FindingsSyncRow, target: Target) -> bool:
     """Whether the row's approval names this destination."""
     if isinstance(target, PageSyncTarget):
         return "kind" in row.destination and PageSyncTarget.model_validate(row.destination).is_same_place(target)
-    return row.destination == target.model_dump()
+    shown = row.destination.copy()
+    shown.pop(_APPROVED_TEAM_ID, None)
+    return shown == target.model_dump()
 
 
 def check_target(db: Session, target: Target) -> Scope:
@@ -268,7 +280,7 @@ def _findings_document_id(target: SyncTarget) -> str:
 
 
 def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: bool,
-                shown: SyncTarget | None) -> SyncState:
+                shown: SyncTarget | None, approved_team_id: str | None = None) -> SyncState:
     with linear_write_lock(work_item_id=work_item_id, target="findings"):
         # Stopping an active publication must work even when the old connection has gone offline.
         if not enabled:
@@ -277,7 +289,7 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                 scope = _scope(db, owner_user_id, work_item_id)
                 row = enabled_row(db, scope.page.page_id)
                 if row is not None:
-                    if shown and shown.model_dump() != row.destination:
+                    if shown and not is_approved(row, shown):
                         raise LinearRefusal("destination_changed")
                     row.enabled = False
                     row.last_error = None
@@ -288,7 +300,7 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                 return stopped
         if shown is None:
             raise LinearRefusal("destination_changed")
-        with _destination(db_uri, owner_user_id, work_item_id) as (target, provider):
+        with _destination(db_uri, owner_user_id, work_item_id, approved_team_id=approved_team_id) as (target, provider):
             if target != shown:
                 raise LinearRefusal("destination_changed")
             with write_transaction(db_uri=db_uri) as db:
@@ -297,11 +309,14 @@ def set_consent(*, db_uri: str, owner_user_id: str, work_item_id: str, enabled: 
                 if previous is not None:
                     previous.enabled = False
                     db.add(previous)
+                destination = target.model_dump()
+                if provider.approved_team_id is not None:
+                    destination[_APPROVED_TEAM_ID] = provider.approved_team_id
                 row = db.get(FindingsSyncRow, (target.page_id, target.issue_id))
                 if row is None:
                     row = FindingsSyncRow(page_id=target.page_id, issue_id=target.issue_id,
-                                          document_id=_findings_document_id(target), destination=target.model_dump())
-                row.destination = target.model_dump()
+                                          document_id=_findings_document_id(target), destination=destination)
+                row.destination = destination
                 row.enabled = enabled
                 row.last_error = None
                 db.add(row)

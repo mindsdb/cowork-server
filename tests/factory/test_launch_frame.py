@@ -343,7 +343,7 @@ def test_start_work_with_no_kind_picks_one_with_its_sign_off(harness):
     line = line_starting(frame, "To hand off:")
     assert "read the work item again with `work_item_get`" in line
     assert "send it as work_kind with the sign-off summary" in line
-    assert "wait for the ticket before Cowork offers the next agent" in line
+    assert "wait for the ticket decision before Cowork offers the next agent" in line
     assert "Start Build" not in line and "next set to" not in line
 
 
@@ -357,6 +357,8 @@ def test_start_work_learns_that_its_ticket_stop_needs_a_linear_team_and_a_title_
     stop = stop_line(frame, "create_ticket")
     assert ("This stop comes after Sign off, and only when the Project has a Linear team and the work item has no "
             "Linear ticket.") in stop
+    assert "Skip this step whenever no_ticket_at is set." in stop
+    assert "On no_ticket, end your turn and never request the ticket again." in stop
     assert "call `linear_issue_create` with a short title you write for it, the full draft as description" in stop
     assert ("Otherwise, as in a Project with no Linear team, Cowork offers the next agent at Sign off."
             ) in line_starting(frame, "To hand off:")
@@ -391,7 +393,7 @@ def test_hand_off_names_the_following_agent(flow_agent, kind, following, harness
         assert f'call `step_done` with a summary and next set to "{following}", and no agent_step.' in line
         assert "Cowork offers Start" not in line
     elif flow_agent == "start_work" and kind != "general":
-        assert "wait for the ticket before Cowork offers the next agent" in line
+        assert "wait for the ticket decision before Cowork offers the next agent" in line
         assert f"The next agent is {following.capitalize()}." in line
     elif following is not None:
         assert f"On Sign off, Cowork offers Start {following.capitalize()}." in line
@@ -612,7 +614,7 @@ def test_an_anton_writer_or_start_work_signs_off_with_step_done_and_cowork_offer
     assert '`step_done` with agent_step "sign_off"' in stop_line(frame, "sign_off")
     hand_off = line_starting(frame, "To hand off:")
     if flow_agent == "start_work" and kind != "general":
-        assert "wait for the ticket before Cowork offers the next agent" in hand_off
+        assert "wait for the ticket decision before Cowork offers the next agent" in hand_off
         assert f"The next agent is {FLOW_AGENT_LABELS[following]}." in hand_off
     else:
         assert f"submit the sign-off summary and end your turn. On Sign off, Cowork offers Start {FLOW_AGENT_LABELS[following]}." in hand_off

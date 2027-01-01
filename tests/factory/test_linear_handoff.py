@@ -17,15 +17,17 @@ from cowork.factory.schemas import StartSignOff
 from cowork.factory.session_launches import active_launch_in_transaction, launch_scope
 from cowork.factory.snapshot import read_factory_state
 from cowork.factory.work_items import get_work_item
-from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.factory.write_path import dispose_engines_for, read_transaction, write_transaction
 from cowork.models.project import Project
+from tests.factory import test_auto_mode as auto
 from tests.factory import test_factory_mcp as mcp
 from tests.factory import test_start_box as start_box
 from tests.factory.draft_pr_world import BRIDGE
-from tests.factory.test_handoff_answers import _only_card, _start_item, _submit_draft
+from tests.factory.test_handoff_answers import _branch_start, _launch_writer, _only_card, _release, _start_item, _submit_draft
 from tests.factory.test_handoffs import asks, end_event, running
 from tests.factory.test_launch_go import DESKTOP, OWNER
 from tests.factory.test_linear_provider import LinearService
+from tests.factory.test_no_repository_selected import add_repository  # noqa: F401
 from tests.factory.test_start_draft_sign_off import answer, note, start_from
 
 caller = mcp.caller
@@ -105,6 +107,10 @@ async def test_create_follows_local_signoff_and_precedes_build(
     assert record["note"]["markdown"].count(draft) == 1
     if decision == "deny":
         assert result == "ask_denied" and linear_project.posts == []
+        signed, denied = asks(scope)
+        assert denied.decision == "not_now" and "no_ticket_at" not in record
+        with read_transaction(db_uri=scope.db_uri) as db:
+            assert handoffs.linear_ticket_pending(session=db, item=item, signed=signed)
         assert record["sources"] == [] and [row.kind for row in asks(scope)] == ["sign_off", "reaches_people"]
     else:
         write, = linear_project.posts
@@ -113,6 +119,159 @@ async def test_create_follows_local_signoff_and_precedes_build(
         assert record["sources"] == [{"provider": "linear", "ref": result["id"], "url": result["url"]}]
         _, _, successor = asks(scope)
         assert successor.proposal["flow_agent"] == "build" and successor.summary == draft
+
+
+async def _choose_no_ticket(*, web, client, scope, token):
+    tool = asyncio.create_task(mcp.library_call(client, token, "linear_issue_create", **TICKET))
+    card = await external_card(scope, tool)
+    url = f"/api/v1/factory/asks/{card.ask_id}/answer"
+    refused = await web.post(url, headers=start_box.START, json={"decision": "no_ticket", "by_auto": True})
+    assert refused.status_code == 422
+    posted = await web.post(url, headers=start_box.START, json={"decision": "no_ticket"})
+    assert posted.status_code == 200, posted.text
+    assert await asyncio.wait_for(tool, timeout=10) == "no_ticket"
+    return url
+
+
+async def test_no_ticket_offers_build_once(caller, api, factory_work_item_project, linear_project):
+    """An answer, a second click and a repeated tool call leave one approved draft and one Build offer."""
+    item, scope, sid, token, client = running(caller, factory_work_item_project, harness="claude_code")
+    client.headers["X-Cowork-MCP-Client"] = BRIDGE
+    async with api as web:
+        await mcp.library_call(client, token, "step_done", agent_step="sign_off", summary=DRAFT)
+        draft, = asks(scope)
+        assert (await answer(web, draft, "sign_off")).status_code == 200
+        url = await _choose_no_ticket(web=web, client=client, scope=scope, token=token)
+        assert (await web.post(url, headers=start_box.START, json={"decision": "no_ticket"})).status_code == 409
+        repeat = mcp.library_call(client, token, "linear_issue_create", **TICKET)
+        assert await asyncio.wait_for(repeat, 10) == "no_ticket"
+        signed, choice, successor = asks(scope)
+        assert signed.decision == "sign_off" and signed.handoff["linear_ticket_due"]
+        assert choice.decision == "no_ticket" and "published" not in choice.linear_write
+        assert offered(scope) == ["build"] and successor.summary == DRAFT
+        assert start_sign_off(db_uri=scope.db_uri, item_id=item.id) == StartSignOff(
+            session_id=sid, linear_ticket_due=False,
+        )
+        status = await mcp.library_call(client, token, "work_item_get", work_item_id=item.id)
+        assert status["no_ticket_at"] and not status["sources"] and status["note"]["markdown"].count(DRAFT) == 1
+        assert "no_ticket_by" not in status
+        stored = get_work_item(db_uri=scope.db_uri, owner_user_id=scope.user_id, work_item_id=item.id)
+        assert stored.no_ticket_by == scope.user_id and stored.no_ticket_at is not None
+        with read_transaction(db_uri=scope.db_uri) as db:
+            assert not handoffs.linear_ticket_pending(session=db, item=stored, signed=signed)
+            assert not handoffs.hand_off_due_after_sign_off(session=db, item=stored, subject_session_id=sid)
+        late = await mcp.library_call(client, token, "step_done", next="build", summary=DRAFT)
+        assert late == {"gate_ask_id": successor.ask_id}
+        assert (await answer(web, successor, "not_now", memory_level="normal")).status_code == 200
+        assert offered(scope) == []
+        again = await mcp.library_call(client, token, "step_done", next="build", summary=DRAFT)
+        assert again == late and offered(scope) == []
+
+        _, other, _, other_token, _ = running(caller, factory_work_item_project, harness="claude_code")
+        await mcp.library_call(client, other_token, "step_done", agent_step="sign_off", summary=DRAFT)
+        other_draft, = asks(other)
+        assert (await answer(web, other_draft, "sign_off")).status_code == 200
+        other_signed, = asks(other)
+        assert other_signed.handoff["linear_ticket_due"] and not offered(other)
+    assert not linear_project.posts
+
+
+@pytest.mark.parametrize("change_kind", [False, True])
+async def test_no_ticket_survives_a_new_plan_before_build(caller, api, body, factory_home, linear_project, change_kind):
+    """Defer Build and start a fresh Plan. Only the new draft needs the person's approval."""
+    uri, client = factory_home.db_uri, caller[2]
+    client.headers["X-Cowork-MCP-Client"] = BRIDGE
+    async with api as web:
+        item_id, first = await _start_item(web, body, None if change_kind else "feature")
+        scope, token = agent(db_uri=uri, session_id=first)
+        item = get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id)
+        gate = _submit_draft(db_uri=uri, item=item, sid=first, draft=DRAFT,
+                             work_kind="feature" if change_kind else None)
+        assert (await answer(web, gate, "sign_off")).status_code == 200
+        await _choose_no_ticket(web=web, client=client, scope=scope, token=token)
+        choice = get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id)
+        assert (await answer(web, _only_card(factory_home), "not_now")).status_code == 200
+        assert (await web.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)).status_code == 204
+        path = f"{FACTORY_WORK_ITEMS_PATH}/{item_id}/next-agent"
+        if change_kind:
+            changed = await web.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=start_box.START,
+                                      json={"work_kind": "small_fix"})
+            assert changed.status_code == 200, changed.text
+        again = await web.post(path, headers=start_box.START, json={"flow_agent": "start_work"})
+        assert again.status_code == 201, again.text
+        second = await start_from(web, _only_card(factory_home))
+        scope, token = agent(db_uri=uri, session_id=second)
+        assert "sign_off" not in await mcp.library_call(client, token, "work_item_get", work_item_id=item_id)
+        revised = f"{DRAFT} Cover empty results."
+        item = get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id)
+        gate = _submit_draft(db_uri=uri, item=item, sid=second, draft=revised)
+        assert gate.handoff.then.next_agent == "build"
+        assert (await answer(web, gate, "sign_off")).status_code == 200
+        build = _only_card(factory_home)
+        assert build.proposal.flow_agent == "build" and build.summary == revised
+        assert await mcp.library_call(client, token, "linear_issue_create", **TICKET) == "no_ticket"
+        assert len([row for row in asks(scope) if row.linear_write]) == 1
+        assert get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id).no_ticket_at == choice.no_ticket_at
+    assert not linear_project.posts
+
+
+@pytest.mark.parametrize("case", ["manual", "eligible", "auto_create", "personal", "missing_repository"])
+async def test_no_ticket_and_create_preserve_build_start_checks(
+    caller, api, body, factory_home, linear_project, add_repository, case,
+):
+    uri, client = factory_home.db_uri, caller[2]
+    client.headers["X-Cowork-MCP-Client"] = BRIDGE
+    async with api as web:
+        own = auto.OWN_SIGN_IN if case == "personal" else auto.OWN_MINDSHUB
+        await auto._own_picks(web, own, kind="feature")
+        item_id, first = await _start_item(web, {**body, "pick": auto.MINDSHUB}, "feature")
+        if case != "manual":
+            await auto._set_mode(web, item_id, "auto")
+        if case != "missing_repository":
+            add_repository("parser")
+            picked = await web.patch(f"{FACTORY_WORK_ITEMS_PATH}/{item_id}", headers=start_box.START, json={
+                "repositories": [{"resource_id": "parser", "base_branch": "staging"}],
+            })
+            assert picked.status_code == 200, picked.text
+        scope, token = agent(db_uri=uri, session_id=first)
+        item = get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id)
+        gate = _submit_draft(db_uri=uri, item=item, sid=first, draft=DRAFT)
+        assert (await answer(web, gate, "sign_off")).status_code == 200
+        if case == "missing_repository":
+            # Plan also checks for a repository at sign-off. Let two arrive while its ticket waits.
+            add_repository("parser")
+            add_repository("client")
+        if case == "auto_create":
+            assert (await create_ticket(web, client, scope=scope, token=token))["id"] == "ENG-1"
+        else:
+            await _choose_no_ticket(web=web, client=client, scope=scope, token=token)
+        build = _only_card(factory_home)
+        assert build.proposal.flow_agent == "build"
+        assert bool(build.proposal.repositories) == (case != "missing_repository")
+        if case in ("eligible", "auto_create"):
+            assert build.auto.decision == "start"
+            started = await auto._send_auto(web, build)
+            assert started.status_code == 200, started.text
+        else:
+            assert build.auto is None
+            if case == "personal":
+                assert build.auto_start_hold == "kind_own_login"
+        if case == "manual":
+            # Plan can end just after the click. Its end must leave exactly the same Build card open.
+            assert (await web.post(SESSION_END_PATH.format(session_id=first), headers=DESKTOP)).status_code == 204
+            assert _only_card(factory_home).ask_id == build.ask_id
+            started = await _branch_start(web, build, pick=auto._opened_on(build))
+            assert started.status_code == 200, started.text
+            writer = await _launch_writer(web, build)
+            before = get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id)
+            # Read through new connections during Build, independently of the sign-off's in-memory objects.
+            dispose_engines_for(db_uri=uri)
+            saved = get_work_item(db_uri=uri, owner_user_id=OWNER, work_item_id=item_id)
+            assert saved.flow_step == "build" and saved.session_ids[-1] == writer
+            assert saved.no_ticket_at and saved.no_ticket_at == before.no_ticket_at and saved.no_ticket_by == OWNER
+            assert not saved.sources and not read_factory_state(db_uri=uri).open_asks
+            await _release(web, writer)
+    assert len(linear_project.posts) == int(case == "auto_create")
 
 
 async def test_general_with_a_team_keeps_its_local_handoff(caller, api, factory_work_item_project, linear_project):
@@ -285,11 +444,11 @@ async def test_a_ticket_created_as_its_plan_ends_offers_build_in_place_of_the_en
     assert offered(scope) == ["build"]
 
 
-async def test_a_plan_that_runs_again_creates_the_ticket_from_the_draft_signed_before_it(
-    caller, api, body, factory_home, linear_project,
+@pytest.mark.parametrize("decision", ["allow_once", "no_ticket"])
+async def test_a_plan_that_runs_again_uses_the_draft_signed_before_it(
+    caller, api, body, factory_home, linear_project, decision,
 ):
-    """The person signed the draft, so the Plan's run again creates the ticket from it with no second Sign off, and
-    Build's ask opens on the new Plan's session."""
+    """The new Plan can offer the ticket with no second Sign off. Build's ask opens on that Plan's session."""
     uri, client = factory_home.db_uri, caller[2]
     client.headers["X-Cowork-MCP-Client"] = BRIDGE
     async with api as web:
@@ -310,8 +469,12 @@ async def test_a_plan_that_runs_again_creates_the_ticket_from_the_draft_signed_b
         assert "linear_ticket_due" in early
         step = await mcp.library_call(client, token, "step_done", agent_step="create_ticket")
         assert step == {"agent_step": "create_ticket"}
-        created = await create_ticket(web, client, scope=scope, token=token)
-        assert created["id"] == "ENG-1" and len(linear_project.posts) == 1
+        if decision == "no_ticket":
+            await _choose_no_ticket(web=web, client=client, scope=scope, token=token)
+            assert not linear_project.posts
+        else:
+            created = await create_ticket(web, client, scope=scope, token=token)
+            assert created["id"] == "ENG-1" and len(linear_project.posts) == 1
 
         build = _only_card(factory_home)
         assert (build.session_id, build.proposal.flow_agent, build.summary) == (second, "build", DRAFT)

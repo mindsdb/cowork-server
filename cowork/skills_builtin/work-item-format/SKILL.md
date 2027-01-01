@@ -61,4 +61,6 @@ Plan's signed-off draft becomes the work-item description. Keep that as the sing
 
 ## Filing and moving a ticket
 
+If `work_item_get` shows `no_ticket_at` and no linked Linear issue, skip filing. Use the signed plan and leave ticket creation to the person in Properties.
+
 File a ticket, or move its status, with the Linear tools you have through the user's Linear connector, each write after that tool's ask (Allow once), and write the ticket in the shape above. When you have no Linear write tool, hand back the signed-off draft from Plan or the work item's findings page with the other role's draft for the user to file. Never say a ticket was filed or moved unless the tool returned it.

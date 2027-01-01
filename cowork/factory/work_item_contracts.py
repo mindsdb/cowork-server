@@ -288,6 +288,9 @@ class WorkItem(WorkItemFields):
     combined_into: str | None = None
     combined_from: list[str] = Field(default_factory=list)
     snoozed_until: AwareDatetime | None = None
+    #: The original decision stays in Activity even if the person links a Linear ticket later.
+    no_ticket_at: AwareDatetime | None = None
+    no_ticket_by: NonemptyText | None = None
     created_at: AwareDatetime
     updated_at: AwareDatetime
     closed_reason: Literal["done", "dropped"] | None = None

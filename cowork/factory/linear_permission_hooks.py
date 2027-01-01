@@ -96,7 +96,7 @@ class LinearHookWait:
                     and row.decision == LINEAR_DECISIONS[row.linear_write["kind"]]):
                 # Only the native call is admitted. The tool consumes the stored window-approved payload.
                 return HookAnswer.of(PermissionDecision(behavior="allow"))
-            return _deny("ask_denied")
+            return _deny("no_ticket" if row.decision == "no_ticket" else "ask_denied")
 
     def _card_to_tab(self, ask_id: str) -> None:
         """The harness's own prompt now asks whether to let the call through, as after its hold ran out, so nothing

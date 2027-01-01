@@ -377,7 +377,7 @@ class Handoff(BaseModel):
     #: (``cowork.factory.sign_off_line``). Also set on a Codex tab writer's plan the person approved or sent back with
     #: Keep planning, whose answer's line the window types into the tab (``cowork.factory.plan_line``).
     continue_line: bool = Field(default=False, exclude_if=lambda value: not value)
-    #: The signed local draft still needs its own approved Linear issue before Plan can hand off.
+    #: The sign-off left a Linear ticket decision due. For the current obligation see handoffs.linear_ticket_pending.
     linear_ticket_due: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The note the user typed with Send back, which Send back stores when it answers a sign-off, so the answered
     #: sign-off shows what the agent was asked to redo, or with Keep planning on a Codex tab writer's plan, which the
