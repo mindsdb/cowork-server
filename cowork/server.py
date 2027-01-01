@@ -80,6 +80,11 @@ from cowork.principal import TrustedHeaderMiddleware
 from cowork.services.live_apps import live_app_slot_paths
 from cowork.services.product_permissions import ProductPermissionUnavailable, report_permission_unavailable
 from cowork.schemas.refusals import TURN_IN_PROGRESS, Refusal
+from cowork.services.connectors.connector_test_run import (
+    check_started_certificates,
+    private_allowlist,
+    started_certificates,
+)
 from cowork.services.connectors.layered_vault import SharedConnectionError
 from cowork.services.connectors.sealed_vault import RecordTooLargeError, ReservedFieldError, SealedRecordError
 from cowork.streaming import ServerShuttingDown, TurnInProgress, registry
@@ -1117,6 +1122,11 @@ def create_app() -> FastAPI:
         master_key_path_set="master_key_path" in settings.model_fields_set,
         code_sandbox=settings.code_sandbox,
     )
+    # The operator's private allowlist and certificate file for connection
+    # tests, fixed as the server starts: agent code can write the environment later.
+    private_allowlist()
+    started_certificates()
+    check_started_certificates()
 
     from cowork.deployment_identity import initialize_deployment_identity
 

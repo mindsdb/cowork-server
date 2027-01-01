@@ -46,6 +46,10 @@ class ConnectionNotFoundError(LookupError):
     """An ``extends`` save named a connection that does not exist."""
 
 
+class ConnectionChangedError(Exception):
+    """An ``extends`` save's connection no longer holds the values the caller tested."""
+
+
 class ConnectionExistsError(Exception):
     """A ``create_only`` save named a connection that already exists."""
 
@@ -254,6 +258,7 @@ def persist_connection(
     create_only: bool = False,
     default_label: str | None = None,
     default_fields: dict[str, str] | None = None,
+    tested_fields: dict[str, str] | None = None,
     vault=None,
     scope: "TenantScope | None" = None,
 ) -> str:
@@ -305,6 +310,10 @@ def persist_connection(
     refresh/re-auth reaching this same save path must not clobber a value the
     user already upgraded to ``"write"``).
 
+    ``tested_fields`` is for an ``extends`` save after a test: the saved fields
+    that test sent, compared with the record under the same lock as the write.
+    Raises ``ConnectionChangedError`` when one differs, and saves nothing.
+
     ``scope`` names the vault saved into and the record lock the save takes
     (own_vault_root); a caller passing ``vault`` passes the scope it built
     that vault for.
@@ -350,6 +359,8 @@ def persist_connection(
                     f"No {connector_id} connection named {base_slug!r} to add these fields to."
                 )
             stored = {k: v for k, v in target.get("fields", {}).items() if not k.startswith("_")}
+            if any(stored.get(field) != value for field, value in (tested_fields or {}).items()):
+                raise ConnectionChangedError(f"The {connector_id} connection {base_slug!r} changed after it was tested.")
             cred = {**stored, **cred}
         cred, is_edit = resolve_keep_sentinels(cred, target)
         payload = {**cred, "_connector_id": connector_id}

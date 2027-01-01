@@ -11,8 +11,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
-from cowork.api.v1.permissions import AuthenticatedInOrgMode, SingleUserOnly, WindowProof, require
-from cowork.db.scoped import TenantScope, get_tenant_scope, tenant_scope_required
+from cowork.api.v1.permissions import AuthenticatedInOrgMode, DesktopOnly, SingleUserOnly, WindowProof, require
+from cowork.db.scoped import TenantScope, get_tenant_scope
 from cowork.db.units import run_db
 from cowork.handlers.datasource_relay import relay_cloud_submission
 from cowork.handlers.probe import ProbeHandler
@@ -22,25 +22,36 @@ from cowork.services.connectors.catalog import ConnectorCatalog
 from cowork.services.connectors.datasource_capabilities import load_datasource_capabilities
 from cowork.services.connectors.custom_connectors import (
     NEEDS_REBUILD_FOR_MEMBER,
+    NO_CUSTOM_IN_ORG,
     UnstorableFormError,
     check_handcrafted_form,
+    custom_test_is_code_checked,
     handcrafted_form_allowed,
     has_test_requests,
 )
 from cowork.services.connectors.connections import ConnectionsService
 from cowork.services.connectors.connector_test_flow import (
     CANCELLED,
+    CONNECTION_CHANGED,
+    CONNECTION_GONE,
     ENDED,
     NOT_ALLOWED,
+    NOT_LISTED_NOW,
+    NOT_SAVED_NOW,
     advance,
-    failed_patch,
+    end_unconfirmed,
     record_outcome,
     save_confirmed,
     saved_patch,
 )
 from cowork.services.connectors.connector_test_run import ConnectorTestError
 from cowork.services.connectors.layered_vault import SHARED_CONNECTION_REFUSAL
-from cowork.services.connectors.persist import connection_a_new_save_replaces, vault_for_scope
+from cowork.services.connectors.persist import (
+    ConnectionChangedError,
+    ConnectionNotFoundError,
+    connection_a_new_save_replaces,
+    vault_for_scope,
+)
 from cowork.services.connectors.sealed_vault import (
     RecordTooLargeError,
     ReservedFieldError,
@@ -63,10 +74,6 @@ router = APIRouter(dependencies=[Depends(require(AuthenticatedInOrgMode))])
 TenantScopeDep = Annotated[TenantScope, Depends(get_tenant_scope)]
 _DATABASE_CATEGORY = "database"
 _GONE = "This test result is no longer waiting. Submit the form again."
-_NO_CUSTOM_IN_ORG = (
-    "Custom connectors cannot be connected in an organization yet. "
-    "Use a connector from Connect Apps and Data."
-)
 _NO_TOKEN_FORM_IN_ORG = "This sign-in method is not available in the hosted app yet."
 
 
@@ -184,14 +191,13 @@ async def allow_private_route(answer: ConnectorTestAnswer, scope: TenantScopeDep
     try:
         return await advance(entry)
     except ConnectorTestError as exc:
-        await record_outcome(entry, f"Not saved: {exc.reason}")
-        return {"patch": failed_patch(entry.form_id, exc.reason)}
+        return {"patch": await end_unconfirmed(entry, exc.reason)}
 
 
 @router.post(
     "/confirm",
     name="submission_confirm",
-    dependencies=[Depends(require(SingleUserOnly)), Depends(require(WindowProof))],
+    dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))],
 )
 async def confirm_route(answer: ConnectorTestAnswer, scope: TenantScopeDep) -> dict:
     """Save the connection whose test result the member confirmed.
@@ -215,20 +221,21 @@ async def confirm_route(answer: ConnectorTestAnswer, scope: TenantScopeDep) -> d
             reason = reserved_field_refusal(connection=entry.connector_id)
         else:
             reason = too_large_refusal(connection=entry.connector_id)
-        await record_outcome(entry, f"Not saved: {reason}")
-        return {"patch": failed_patch(entry.form_id, reason)}
+        return {"patch": await end_unconfirmed(entry, reason)}
+    except (ConnectionChangedError, ConnectionNotFoundError) as stale:
+        reason = CONNECTION_GONE if isinstance(stale, ConnectionNotFoundError) else CONNECTION_CHANGED
+        return {"patch": await end_unconfirmed(entry, reason)}
     except Exception:
         logger.exception("Could not save a confirmed %s connection", entry.connector_id)
-        reason = "Cowork could not save the connection. Submit the form again."
-        await record_outcome(entry, f"Not saved: {reason}")
-        return {"patch": failed_patch(entry.form_id, reason)}
+        reason = NOT_LISTED_NOW if entry.grant_slug else NOT_SAVED_NOW
+        return {"patch": await end_unconfirmed(entry, reason)}
     await record_outcome(entry, f"Saved as `{slug}`." + (note or ""))
     return {"patch": saved_patch(entry.form_id, slug), "saved_slug": slug, "user_label": user_label}
 
 
 @router.post(
     "/cancel", name="submission_cancel", status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require(SingleUserOnly)), Depends(require(WindowProof))],
+    dependencies=[Depends(require(DesktopOnly)), Depends(require(WindowProof))],
 )
 async def cancel_route(answer: ConnectorTestAnswer, scope: TenantScopeDep, reason: str | None = None) -> None:
     """Drop a waiting test and the values it holds. Idempotent: an unknown id
@@ -246,7 +253,7 @@ async def cancel_route(answer: ConnectorTestAnswer, scope: TenantScopeDep, reaso
     else:
         entry, text = pending_tests.pop(answer.confirm_id, "confirm", scope), CANCELLED if declined else ENDED
     if entry is not None:
-        await record_outcome(entry, text)
+        await end_unconfirmed(entry, text)
 
 
 @router.post("/replaces", name="submission_replaces")
@@ -304,7 +311,7 @@ async def submit_form(req: SubmitFormRequest, scope: TenantScope, *, mindshub_be
     if scope.org_mode and (is_custom or (known is None and req.form_spec)):
         # Nothing tests a custom connector in an organization yet; refused
         # before anything is checked or staged, so no value is kept.
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_NO_CUSTOM_IN_ORG)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NO_CUSTOM_IN_ORG)
     if known is not None and stamped and extends_name is not None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -315,7 +322,7 @@ async def submit_form(req: SubmitFormRequest, scope: TenantScope, *, mindshub_be
         known=known is not None, custom=is_custom, extends=extends_name is not None,
         stored_test_request=stored_test_request,
     )
-    if stamped and stored_test_request is False and not tenant_scope_required():
+    if stamped and stored_test_request is False and custom_test_is_code_checked():
         # Saved before connection tests existed: it can never pass one.
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=NEEDS_REBUILD_FOR_MEMBER)
     if not stamped and not handcrafted:

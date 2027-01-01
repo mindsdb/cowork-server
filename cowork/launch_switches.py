@@ -108,8 +108,8 @@ _SWITCHES_BY_FOLDED_NAME = {switch.lower(): switch for switch in SECURITY_SWITCH
 # (SCRUBBED_LAUNCH_ENV, src/main/launch-guard.ts in the cowork repository)
 # drops each name below that it inherited, apart from the PDF export
 # settings, COWORK_MINDS_AUTH_ORIGIN and the page check's browser and app,
-# which it sets itself, and the proxy names, so the server gets the build's
-# own.
+# which it sets itself, the proxy names, and the connection test's private
+# allowlist, which it passes on.
 LAUNCH_ONLY_NAMES = (
     # PDF export: the render service gets the artifact's content.
     EXPORT_PDF_ENGINE_VAR,
@@ -141,6 +141,9 @@ LAUNCH_ONLY_NAMES = (
     # Python's ssl module writes each TLS session's keys to this file, which
     # would let the agent read every call's traffic.
     "SSLKEYLOGFILE",
+    # The private addresses a connector's connection test may reach
+    # (cowork.services.connectors.connector_test_run.ALLOWLIST_ENV).
+    "COWORK_CONNECTOR_TEST_PRIVATE_ALLOWLIST",
     # OpenSSL reads its config file, which can load a module of the agent's,
     # when it first starts. psycopg's own OpenSSL starts at the first TLS
     # connection to Postgres, after the startup load.
@@ -201,6 +204,7 @@ _BLANK_IS_UNSET_FOLDED_NAMES = frozenset(
         "HTTPS_PROXY",
         "ALL_PROXY",
         "SSLKEYLOGFILE",
+        "COWORK_CONNECTOR_TEST_PRIVATE_ALLOWLIST",
     )
 )
 # The launch-only names a settings class reads from its own .env files, so a

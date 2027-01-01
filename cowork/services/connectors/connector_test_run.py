@@ -23,15 +23,22 @@ import logging
 import posixpath
 import re
 import socket
+import ssl
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
 import httpx
+import psutil
+from anton.config.settings import AntonSettings
+from anton.core.utils.write_check import HttpWriteRule, http_write_rule_matches, parse_http_write_rules
 
 from cowork.common.launch_environment import launch_value
 from cowork.common.settings.app_settings import get_app_settings
+from cowork.db.scoped import tenant_scope_required
 from cowork.services.connectors.custom_connectors import PLACEHOLDER
 from cowork.services.connectors.egress import (
     connection_attempts,
@@ -54,7 +61,23 @@ _PREVIEW_ITEM_CHARS = 500
 _MASK_MIN = 4
 #: Secrets shorter than this are not searched for: they match too much data.
 _ECHO_MIN = 6
-_TOKEN_KEYS = frozenset({"access_token", "id_token", "token_type", "accesstoken", "idtoken", "tokentype"})
+#: Names no answer may hold a value under. These three sets are in ``_plain_name`` form.
+_TOKEN_KEYS = frozenset({"accesstoken", "idtoken", "refreshtoken", "tokentype"})
+#: Names whose value is a credential; ``key`` and ``id`` are left out, since rows use them.
+_CREDENTIAL_NAMES = frozenset({
+    "token", "apikey", "apitoken", "authtoken", "sessiontoken", "bearertoken", "jwt", "clientsecret", "secret", "password",
+    "secretkey", "privatekey", "accesskey",
+})
+#: Names that describe a credential or an answer, so a value under one is not data on its own.
+_DETAIL_NAMES = frozenset({
+    "expiresin", "expiresat", "expires", "issuedat", "createdat", "updatedat", "scope", "scopes",
+    "type", "status", "success", "ok", "message", "code",
+})
+#: Text that is one unbroken credential, maybe after ``Bearer`` or a short prefix, never a web address.
+_BARE_CREDENTIAL = re.compile(r"(?:bearer\s+|[a-z0-9]{1,8}[|:](?!//))?[a-z0-9._~+/=-]{20,}", re.IGNORECASE)
+#: Text written as form fields. A lone name whose value is only ``=`` is a base64 credential's padding.
+_FORM_FIELDS = re.compile(r"[\w.%~+-]+=[^&\s=][^&\s]*|[\w.%~+-]+=[^&\s]*(?:&[\w.%~+-]+=[^&\s]*)+")
+_ONLY_CREDENTIALS = "The data step's answer holds no data besides credentials."
 _RESOLVER: Callable[..., list[tuple]] = socket.getaddrinfo
 
 #: Ranges a member may allow for one test. Everything else that is not public
@@ -136,7 +159,8 @@ def private_allowlist() -> tuple[frozenset[str], tuple[ipaddress.IPv4Network | i
     Read once and only from the process environment the server started with
     (``launch_value``, which also holds what a local launch moved out of
     ``os.environ``): never from ``<COWORK_HOME>/.env`` or settings, which code
-    the agent runs can write.
+    the agent runs can write. The server reads it as it starts
+    (``create_app``), so nothing written to the environment later changes it.
     """
     hosts: set[str] = set()
     networks = []
@@ -149,6 +173,103 @@ def private_allowlist() -> tuple[frozenset[str], tuple[ipaddress.IPv4Network | i
         except ValueError:
             hosts.add(_normal_host(entry))
     return frozenset(hosts), tuple(networks)
+
+
+CA_FILE_ENV = "SSL_CERT_FILE"
+_CERTIFICATE_BEGIN = b"-----BEGIN CERTIFICATE-----"
+_CERTIFICATE_END = b"-----END CERTIFICATE-----"
+
+
+@dataclass(frozen=True)
+class StartedCertificates:
+    """The certificate file named when the server started: its path and its
+    PEM text, or None for the text when it could not be read."""
+
+    path: str
+    pem: str | None
+
+
+@functools.cache
+def started_certificates() -> StartedCertificates | None:
+    """The operator's certificate file as it was when the server started, or
+    None when no file is named.
+
+    Read once, with its text (``create_app``), like ``private_allowlist``: the
+    start drops a name ``<COWORK_HOME>/.env`` added. An unreadable file
+    is kept as a path with no text, so a single-user install, which never
+    uses the file, still starts.
+
+    The file is read as bytes and only its certificate blocks are kept, since
+    OpenSSL skips a comment line or a byte-order mark around them that
+    ``cadata`` as text would refuse. A block that is not ASCII is kept as it
+    is, so a damaged certificate fails to load here as it does in OpenSSL. A
+    block that never ends makes the whole file unusable, as it does there.
+    """
+    path = launch_value(CA_FILE_ENV)
+    if not path:
+        return None
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return StartedCertificates(path, None)
+    blocks = []
+    for part in data.split(_CERTIFICATE_BEGIN)[1:]:
+        body, end, _after = part.partition(_CERTIFICATE_END)
+        if not end:
+            return StartedCertificates(path, "")
+        blocks.append((_CERTIFICATE_BEGIN + body + end).decode("latin-1"))
+    return StartedCertificates(path, "\n".join(blocks))
+
+
+def _trust_context(certificates: StartedCertificates) -> ssl.SSLContext:
+    """The built-in authorities plus the started file's certificates.
+
+    Raises ValueError when the file could not be read or holds no certificate.
+    """
+    if certificates.pem is None:
+        raise ValueError(f"{CA_FILE_ENV} names a file that cannot be read: {certificates.path}")
+    context = httpx.create_ssl_context(trust_env=False)
+    try:
+        context.load_verify_locations(cadata=certificates.pem)
+    except (ssl.SSLError, TypeError, ValueError) as error:
+        # No block at all, a damaged one, or bytes inside one that are not PEM.
+        raise ValueError(f"{CA_FILE_ENV} names a file with no usable certificate in it: {certificates.path}") from error
+    return context
+
+
+def check_started_certificates() -> None:
+    """Stop the start of a deployment that trusts identity headers when its
+    ``SSL_CERT_FILE`` cannot be used, rather than fail later inside a test.
+    A single-user install and org mode never use the file and are not checked.
+
+    Raises:
+        ValueError: naming ``SSL_CERT_FILE``, saying whether the file cannot
+            be read or holds no certificate.
+    """
+    settings = get_app_settings()
+    certificates = started_certificates()
+    if certificates is not None and settings.tenancy_mode != "org" and settings.trust_identity_headers:
+        _trust_context(certificates)
+
+
+@functools.cache
+def _shared_tls_context() -> ssl.SSLContext | None:
+    """The shared deployment's context, built once from the started text."""
+    certificates = started_certificates()
+    return None if certificates is None else _trust_context(certificates)
+
+
+def _tls_verify() -> ssl.SSLContext | bool:
+    """How a test verifies an API's certificate.
+
+    On a shared deployment the operator's own certificate file, as it was at
+    the start, is trusted beside the built-in authorities, since its APIs may
+    sit behind a private one. A single-user install keeps the built-in
+    authorities alone.
+    """
+    if not tenant_scope_required():
+        return True
+    return _shared_tls_context() or True
 
 
 def approval_key(step: str, method: str, scheme: str, host: str, port: int) -> str:
@@ -241,9 +362,9 @@ def _fill_json(value: Any, values: Mapping[str, str]) -> Any:
     return value
 
 
-def _fill_url(url: str, values: Mapping[str, str]) -> httpx.URL:
-    """The step's URL with path and query values percent-encoded, parsed once."""
-    return httpx.URL(_fill(url, values, encode=lambda v: quote(v, safe="")))
+def _fill_url(url: str, values: Mapping[str, str]) -> str:
+    """The text of the step's URL with path and query values percent-encoded."""
+    return _fill(url, values, encode=lambda v: quote(v, safe=""))
 
 
 def placeholder_names(step: Mapping[str, Any]) -> set[str]:
@@ -292,6 +413,8 @@ class _Step:
     name: str
     method: str
     url: httpx.URL
+    #: The URL's text before httpx rewrites it, which a write rule is matched against.
+    url_text: str
     #: The path as the form wrote it, placeholders kept: what the member is shown.
     shown_path: str
     headers: dict[str, str]
@@ -320,14 +443,15 @@ def _build_step(name: str, step: Mapping[str, Any], values: Mapping[str, str]) -
     form = {k: _fill(v, values) for k, v in step["form"].items()} if step.get("form") is not None else None
     body = _fill_json(step.get("json_body"), values) if step.get("json_body") is not None else None
     try:
-        url = _fill_url(step["url"], values)
+        url_text = _fill_url(step["url"], values)
+        url = httpx.URL(url_text)
         url_host(url)
     except (httpx.InvalidURL, UnicodeError) as exc:
         raise ConnectorTestError(f"The {name} step's url is not a valid URL.") from exc
     if url.port is not None and not 1 <= url.port <= 65535:
         raise ConnectorTestError(f"The {name} step's url has a port outside 1 to 65535.")
     shown_path = urlsplit(PLACEHOLDER.sub(lambda m: f"{{{{{m.group(1)}}}}}", str(step["url"]))).path or "/"
-    return _Step(name, step["method"], url, shown_path, headers, auth, form, body)
+    return _Step(name, step["method"], url, url_text, shown_path, headers, auth, form, body)
 
 
 def _encodings(value: str) -> set[str]:
@@ -382,14 +506,9 @@ def _walk(value: Any) -> Iterable[str]:
             yield from _walk(v)
 
 
-def _has_token_object(value: Any) -> bool:
-    """Whether any object in ``value`` carries a token key, snake or camel case."""
-    if isinstance(value, dict):
-        keys = {str(k).lower() for k in value}
-        return bool(_TOKEN_KEYS & keys) or any(_has_token_object(v) for v in value.values())
-    if isinstance(value, list):
-        return any(_has_token_object(v) for v in value)
-    return False
+def _plain_name(key: Any) -> str:
+    """A field's name in lower case without ``_`` or ``-``, so snake, kebab and camel case compare equal."""
+    return re.sub("[_-]", "", str(key)).lower()
 
 
 def _is_empty(value: Any) -> bool:
@@ -421,6 +540,57 @@ def _holds_no_data(value: Any) -> bool:
     lists = [v for v in value.values() if isinstance(v, list)]
     others = [v for v in value.values() if not isinstance(v, list)]
     return bool(lists) and all(_is_empty(v) for v in lists) and all(_is_blank(v) for v in others)
+
+
+def _leaf_kinds(value: Any, kind: str = "data") -> Iterable[str]:
+    """What an answer's values are. A filled token key is ``token`` at any depth,
+    and every other credential name is ``credential``, filled or not. Any other
+    filled value is ``detail`` under a detail name, else ``data``."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = _plain_name(key)
+            if name in _TOKEN_KEYS or name in _CREDENTIAL_NAMES:
+                filled = not (_is_blank(item) or _is_empty(item))
+                yield "token" if filled and name in _TOKEN_KEYS else "credential"
+                yield from (inner for inner in _leaf_kinds(item) if inner == "token")
+            else:
+                yield from _leaf_kinds(item, "detail" if name in _DETAIL_NAMES else "data")
+    elif isinstance(value, list):
+        for item in value:
+            yield from _leaf_kinds(item, kind)
+    elif not _is_blank(value):
+        yield kind
+
+
+def _read_answer(text: str) -> Any:
+    """An answer's value: its JSON, a list when it is one JSON value per line, else the text itself."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        lines = [line for line in text.split("\n") if line.strip()]
+    if len(lines) > 1:
+        try:
+            return [json.loads(line) for line in lines]
+        except (ValueError, RecursionError):
+            return text
+    return text
+
+
+def _credential_refusal(answer: Any) -> str | None:
+    """Why ``answer`` is a credential and not data, or None when it may be data.
+
+    Text is judged as its form fields when it is written as such, else as one
+    value; an object or a list by the names its filled values are under.
+    """
+    if isinstance(answer, str):
+        text = answer.strip()
+        if not _FORM_FIELDS.fullmatch(text):
+            return _ONLY_CREDENTIALS if _BARE_CREDENTIAL.fullmatch(text) else None
+        answer = dict(parse_qsl(text, keep_blank_values=True))
+    kinds = set(_leaf_kinds(answer))
+    if "token" in kinds:
+        return "The data step's answer is a token, not data."
+    return _ONLY_CREDENTIALS if "credential" in kinds and "data" not in kinds else None
 
 
 def _mask(value: Any, guard: _Guard, counter: list[int]) -> Any:
@@ -485,24 +655,18 @@ def judge(
         raise ConnectorTestError(
             "The data step's answer was too large to check. Ask for fewer rows, for example with a page size or limit."
         )
-    text = body.decode("utf-8", errors="replace")
+    text = body.decode("utf-8", errors="replace").removeprefix("\ufeff")
     if not text.strip():
         raise ConnectorTestError("The data step got an empty answer.")
-    try:
-        parsed: Any = json.loads(text)
-        is_json = True
-    except ValueError:
-        parsed, is_json = text, False
-    if is_json:
-        if _holds_no_data(parsed):
-            raise ConnectorTestError("The data step's answer holds no data.")
-        if isinstance(parsed, dict) and (parsed.get("error") or parsed.get("errors")):
-            raise ConnectorTestError("The data step's answer is an error.")
-        if _has_token_object(parsed):
-            raise ConnectorTestError("The data step's answer is a token, not data.")
-        if any(guard.echoes(s) for s in _walk(parsed)):
-            raise ConnectorTestError("The data step's answer repeats a credential, so it was not shown.")
-    elif guard.echoes(text) or guard.echoes(html.unescape(text)):
+    parsed = _read_answer(text)
+    if _holds_no_data(parsed):
+        raise ConnectorTestError("The data step's answer holds no data.")
+    if isinstance(parsed, dict) and (parsed.get("error") or parsed.get("errors")):
+        raise ConnectorTestError("The data step's answer is an error.")
+    refusal = _credential_refusal(parsed)
+    if refusal is not None:
+        raise ConnectorTestError(refusal)
+    if guard.echoes(text) or any(guard.echoes(s) for s in _walk(parsed)):
         raise ConnectorTestError("The data step's answer repeats a credential, so it was not shown.")
     counter = [0]
     masked = _mask(parsed, guard, counter)
@@ -513,6 +677,270 @@ def judge(
         status, token_host, data_host, content_type, len(body), False, _item_count(masked), keys,
         None if item is None else shown[:_PREVIEW_ITEM_CHARS], counter[0],
     )
+
+
+def _own_addresses() -> frozenset[IPAddress]:
+    """The addresses of this server's network interfaces, read at each call."""
+    own: set[IPAddress] = set()
+    for addresses in psutil.net_if_addrs().values():
+        for entry in addresses:
+            if entry.family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            # An IPv6 link-local address carries its interface as a "%" suffix.
+            own.add(ipaddress.ip_address(entry.address.split("%", 1)[0]))
+    return frozenset(own)
+
+
+def _is_this_server(address: IPAddress, own: frozenset[IPAddress]) -> bool:
+    """Whether ``address`` is the machine a shared deployment runs on, at any
+    port: loopback, the unspecified address, or one of its interfaces'."""
+    # An IPv4-mapped address is dialled as the IPv4 one, like a translated one.
+    judged = getattr(address, "ipv4_mapped", None) or _judged(address)
+    return judged.is_loopback or judged.is_unspecified or judged in own or address in own
+
+
+def held_write_rules() -> tuple[HttpWriteRule, ...]:
+    """The write-approval rules a cell's check would apply on this deployment.
+
+    Read through anton's own settings at each call, as a turn builds them, so a
+    rule the server runs with applies at the next test. None while
+    ``ANTON_WRITE_APPROVAL`` is off, since nothing is held then. Only a shared
+    deployment reads them: a single-user install lets the person confirm.
+    """
+    if not tenant_scope_required():
+        return ()
+    settings = AntonSettings()
+    if settings.write_approval is not True:
+        return ()
+    return parse_http_write_rules(settings.write_approval_http)
+
+
+_UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+_ESCAPE = re.compile(r"%(.{0,2})")
+
+
+def _written_path(url: httpx.URL) -> str:
+    """The path as the URL's text spells it: empty when it has none, with no query or fragment."""
+    text = str(url)
+    start = len(f"{url.scheme}://")
+    end = next((i for i in range(start, len(text)) if text[i] in "/?#"), len(text))
+    return re.split(r"[?#]", text[end:], maxsplit=1)[0]
+
+
+def _is_plain_path(path: str) -> bool:
+    """Whether ``path`` is written in one way only: no escape that decodes to
+    an unreserved character, ``/``, ``;``, ``%``, a backslash or a control
+    character, no escapes that are not UTF-8 text, no ``;`` path parameter,
+    and no empty or dot segment.
+
+    A server may read those spellings as the same resource as the plain one,
+    while anton matches the text it is given.
+    """
+    for escape in _ESCAPE.findall(path):
+        if len(escape) < 2 or not all(c in "0123456789abcdefABCDEF" for c in escape):
+            return False
+        decoded = chr(int(escape, 16))
+        if decoded in _UNRESERVED | {"/", "\\", ";", "%"} or decoded < " " or decoded == "\x7f":
+            return False
+    if "\\" in path or ";" in path:
+        return False
+    try:
+        unquote(path, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    segments = path.split("/")[1:]
+    return all(segments[:-1]) and all(unquote(part) not in (".", "..") for part in segments)
+
+
+#: Characters that end a host's text or make a label a glob: a non-ASCII label
+#: holding one has no single wire spelling.
+_NOT_IN_A_LABEL = frozenset("*?#%@:[]\\ ")
+#: The dots IDNA splits a host at.
+_LABEL_DOT = re.compile("[.\u3002\uff0e\uff61]")
+_LABEL_MAX = 63
+
+
+#: The glob for a label that cannot be converted: the rule holds more hosts, never fewer.
+_ANY_LABEL = "*"
+
+
+def _ascii_label(label: str) -> str:
+    """One host label as httpx puts it on the wire."""
+    if label.isascii():
+        return label
+    if _NOT_IN_A_LABEL & set(label):
+        return _ANY_LABEL
+    try:
+        return httpx.URL(f"https://{label}").raw_host.decode("ascii")
+    except (httpx.InvalidURL, UnicodeError):
+        return _ANY_LABEL
+
+
+def _unicode_label(label: str) -> str:
+    """One host label with its ``xn--`` form decoded."""
+    if not label.startswith("xn--"):
+        return label
+    if _NOT_IN_A_LABEL & set(label):
+        return _ANY_LABEL
+    if len(label) > _LABEL_MAX:
+        return label
+    try:
+        return label.removeprefix("xn--").encode("ascii").decode("punycode")
+    except UnicodeError:
+        return label
+
+
+#: The two forms a rule and a step's host are compared in. Each converts every
+#: label, so a rule and an address never differ only in how a name is spelled.
+_HOST_FORMS: tuple[Callable[[str], str], ...] = (_ascii_label, _unicode_label)
+
+
+def _host_in_form(host: str, form: Callable[[str], str]) -> str:
+    """``host``, or a rule's host glob, with every label in ``form``, lower-cased
+    and without a trailing dot."""
+    labels = _LABEL_DOT.split(unicodedata.normalize("NFC", host.lower()))
+    return ".".join(form(label) for label in labels).rstrip(".")
+
+
+def _authority_in_form(authority: str, form: Callable[[str], str]) -> str:
+    """A rule's host and port with the host in ``form``, an IPv6 host in its
+    short form, a port without leading zeros, and no userinfo."""
+    authority = authority.rpartition("@")[2]
+    if authority.startswith("["):
+        host, bracket, port = authority.partition("]")
+        host = f"[{_short_ip(host.removeprefix('['))}{bracket}"
+    else:
+        host, _colon, port = authority.partition(":")
+        host = _host_in_form(host, form)
+    port = port.removeprefix(":")
+    if port.isdecimal():
+        port = str(int(port))
+    return f"{host}:{port}" if port else host
+
+
+def _short_ip(host: str) -> str:
+    """An IPv6 address in its short form; any other text as it is."""
+    try:
+        return ipaddress.IPv6Address(host).compressed
+    except ValueError:
+        return host
+
+
+def _decoded(text: str) -> list[str]:
+    """``text`` unescaped, in full and with ``%3F`` and ``%23`` left escaped,
+    since anton cuts a URL at a ``?`` or ``#``; each as decoded and composed."""
+    plain = [unquote(text), unquote(re.sub("%(?=3[Ff]|23)", "%25", text))]
+    return plain + [unicodedata.normalize("NFC", each) for each in plain]
+
+
+#: Runs of escapes, unescaped together so a character of several bytes stays whole.
+_ESCAPES = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+#: Where the private-use characters that stand for a special character begin.
+_STAND_INS = 0xF0000
+
+
+def _stand_in(text: str) -> str:
+    """``text`` with each character a glob or a URL reads specially (``*``,
+    ``?``, ``#`` and whitespace) as its own private-use character, which
+    anton's matcher compares like any letter."""
+    return "".join(chr(_STAND_INS + ord(c)) if c in "*?#" or c.isspace() else c for c in text)
+
+
+def _decoded_literally(text: str) -> list[str]:
+    """``text`` unescaped, with a special character that came out of an escape
+    standing for itself; as decoded and composed."""
+    plain = _ESCAPES.sub(lambda run: _stand_in(unquote(run.group())), text)
+    return [plain, unicodedata.normalize("NFC", plain)]
+
+
+def _rule_spellings(rule: HttpWriteRule) -> list[HttpWriteRule]:
+    """``rule`` as the operator wrote it, then its other spellings: the
+    host in each form, and each of those decoded and in composed Unicode. Only
+    a ``*`` or ``?`` the operator wrote unescaped is a wildcard.
+
+    A spelling may only add what is held. ``**`` in the host part can reach
+    into the path, so there only the text before it is rewritten.
+    """
+    globs = [rule.url_glob]
+    scheme, separator, rest = rule.url_glob.partition("://")
+    if separator:
+        authority = re.split(r"/|\*\*", rest, maxsplit=1)[0]
+        after = rest[len(authority):]
+        # What the host ends with before ``**`` is not a trailing dot or an empty port.
+        end = authority[-1:] if after.startswith("**") and authority.endswith((".", ":")) else ""
+        globs += [scheme + separator + _authority_in_form(authority, form) + end + after for form in _HOST_FORMS]
+    globs += [decoded for glob in globs for decoded in _decoded_literally(glob)]
+    # A rule cannot hold a space, which a host's Unicode form can bring too.
+    globs = [re.sub(r"\s", lambda space: _stand_in(space.group()), glob) for glob in globs]
+    return [HttpWriteRule(method=rule.method, url_glob=glob) for glob in dict.fromkeys(globs)]
+
+
+def _authorities(url: httpx.URL) -> list[str]:
+    """``url``'s scheme, host and port as a rule may name them: the host in
+    each form with and without a trailing dot, no userinfo, and with and
+    without the default port."""
+    ports = [url.port] if url.port is not None else [None, {"https": 443, "http": 80}.get(url.scheme)]
+    wire = url_host(url)
+    if ":" in wire:
+        hosts = [f"[{_short_ip(wire)}]"]
+    else:
+        hosts = [_host_in_form(wire, form) + dot for form in _HOST_FORMS for dot in ("", ".")]
+    return [f"{url.scheme}://{host}{f':{port}' if port else ''}" for host in hosts for port in ports]
+
+
+def _url_spellings(step: _Step) -> list[str]:
+    """The step's URL as written, then its other spellings: the path decoded
+    and as written, with and without a trailing slash, under every spelling of
+    the authority. anton matches the text it is given. A ``*`` in an address
+    is never a wildcard, so it stands for itself however it is written."""
+    written = _written_path(step.url)
+    paths = {written, *_decoded(written), *(_stand_in(path) for path in _decoded_literally(written))}
+    paths |= {path.rstrip("/") if path.endswith("/") else path + "/" for path in paths}
+    return [step.url_text, *(authority + path for authority in _authorities(step.url) for path in paths)]
+
+
+def _concerns(rule: HttpWriteRule, step: _Step) -> bool:
+    """Whether ``rule`` could hold some request of ``step``'s method to its
+    scheme, host and port, whatever the path. A rule whose authority cannot
+    be read apart from its path counts as concerning every step."""
+    if rule.method not in ("*", step.method.upper()):
+        return False
+    scheme, separator, rest = rule.url_glob.partition("://")
+    authority_glob = scheme + separator + rest.split("/", 1)[0]
+    if not separator or "**" in authority_glob:
+        return True
+    host_rule = HttpWriteRule(method="*", url_glob=authority_glob)
+    return any(http_write_rule_matches(host_rule, method=step.method, url=a) for a in _authorities(step.url))
+
+
+def refuse_held_step(step: _Step, rules: tuple[HttpWriteRule, ...]) -> None:
+    """Refuse a step a write-approval rule would hold: a connection test shows
+    no approval card, so it cannot send what needs one.
+
+    Whatever anton holds for the rule and the URL as written is refused; the
+    other spellings of both only add to that. An address must be written
+    plainly only where a rule could hold a request of this method to this
+    host: elsewhere there is nothing to slip past, and an API may want an
+    escaped ``/`` in its path.
+
+    Raises:
+        ConnectorTestError: naming the step, never the URL.
+    """
+    spelled = [spelling for rule in rules for spelling in _rule_spellings(rule)]
+    held = any(
+        http_write_rule_matches(rule, method=step.method, url=url) for url in _url_spellings(step) for rule in spelled
+    )
+    if not held and not any(_concerns(rule, step) for rule in spelled):
+        return
+    if not _is_plain_path(_written_path(step.url)):
+        raise ConnectorTestError(
+            f"The {step.name} step's address is written in a way a connection test does not accept."
+        )
+    if held:
+        raise ConnectorTestError(
+            f"The {step.name} step sends a request that needs an approval, and a connection test "
+            "cannot ask for one, so this connector cannot be connected here."
+        )
 
 
 async def _judge_host(
@@ -526,19 +954,34 @@ async def _judge_host(
     host = url_host(step.url)
     port = step.url.port or (443 if step.url.scheme == "https" else 80)
     key = approval_key(step.name, step.method, step.url.scheme, host, port)
-    if key in approved:
+    shared = tenant_scope_required()
+    # A person's approval counts only on their own install.
+    if key in approved and not shared:
         addresses = tuple(ipaddress.ip_address(a) for a in approved[key])
         allowed = True
     else:
         addresses = await _resolve(host, resolver)
         hosts, networks = private_allowlist()
-        allowed = host in hosts or all(any(_judged(a) in n or a in n for n in networks) for a in addresses)
+        in_ranges = all(any(_judged(a) in n or a in n for n in networks) for a in addresses)
+        # On a shared deployment a name alone would trust its DNS answer, so every
+        # address must be listed too; listed names then narrow which hosts may use them.
+        allowed = in_ranges and (not hosts or host in hosts) if shared else host in hosts or in_ranges
+    # On a shared deployment "this computer" is the server, so nothing on it is
+    # a person's own to test, on any port, listed by the operator or not.
+    own = _own_addresses() if shared else None
     for address in addresses:
-        if _reaches_this_server(address, port):
+        if _reaches_this_server(address, port) or (own is not None and _is_this_server(address, own)):
             raise ConnectorTestError(f"The {step.name} step points at Cowork itself.")
         if not is_public_address(address) and not _offerable(address):
             raise ConnectorTestError(f"The {step.name} step points at an address no test may reach ({address}).")
     private = [a for a in addresses if not is_public_address(a)]
+    if private and not allowed and shared:
+        # The request leaves from inside the operator's network, so only the
+        # operator's list opens a private address; nobody is asked.
+        raise ConnectorTestError(
+            f"The {step.name} step points at a private address ({host}) that the operator "
+            "has not allowed for connection tests."
+        )
     if private and not allowed:
         return addresses, PrivateHost(
             step.name, step.method, step.url.scheme, host, port, step.shown_path,
@@ -577,7 +1020,9 @@ async def _send_once(
         kwargs["json"] = step.json_body
     # trust_env stays off: an environment proxy would carry the request to a
     # host nobody vetted. No redirects, for the same reason.
-    async with httpx.AsyncClient(follow_redirects=False, trust_env=False, transport=transport) as client:
+    async with httpx.AsyncClient(
+        follow_redirects=False, trust_env=False, transport=transport, verify=_tls_verify(),
+    ) as client:
         attempts = connection_attempts(list(addresses), total_seconds=_REQUEST_SECONDS)
         for index, (address, connect_seconds) in enumerate(attempts):
             request = client.build_request(
@@ -701,6 +1146,9 @@ async def _run_test_request(
     data_probe = _build_step("data", data_spec, pending)
     outcome = ConnectorTestOutcome()
     dial: dict[str, tuple[IPAddress, ...]] = {}
+    rules = held_write_rules()
+    for step in [*steps, data_probe]:
+        refuse_held_step(step, rules)
     for step in [*steps, data_probe]:
         addresses, private = await _judge_host(step, approved, resolver)
         if private is not None:
@@ -730,6 +1178,7 @@ async def _run_test_request(
         filled["token"] = token
         token_host = url_host(token_step.url)
     data_step = _build_step("data", data_spec, filled)
+    refuse_held_step(data_step, rules)
     if token_spec and _endpoint(data_step.url) == _endpoint(steps[0].url):
         raise ConnectorTestError("The data step asks the token URL again; it must fetch data.")
     status, body, over_cap, content_type = await _send(data_step, dial["data"], transport)
