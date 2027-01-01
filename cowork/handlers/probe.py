@@ -439,7 +439,8 @@ class ProbeHandler:
                 sent = placeholder_names(test_request["data"]) | placeholder_names(test_request.get("token") or {})
                 entry = PendingTest(
                     kind="confirm", scope=self.scope, connector_id=connector_id, method=method, name=name,
-                    conversation_id=conversation_id, form_id=form_id, form_spec=form_spec,
+                    conversation_id=str(db_conversation_id) if db_conversation_id else None,
+                    form_id=form_id, form_spec=form_spec,
                     test_request=test_request, test_values=probe_credentials, credentials=credentials,
                     secret_names=sorted(set(spec_secret_fields(connector_id, method, form_spec)) | from_saved),
                     tested_fields={name: probe_credentials[name] for name in sent & from_saved},

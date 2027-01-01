@@ -334,6 +334,39 @@ class TestWhyAWaitingTestEnded:
             await allow_private_route(ConnectorTestAnswer(approval_id=ask["approval_id"]), LOCAL_SCOPE)
 
 
+class TestADraftConversation:
+    """The form can be submitted from a conversation that is not saved yet,
+    under an id that is not a UUID. Every answer then still works, and no line
+    is recorded, since there is no conversation to hold it."""
+
+    @pytest.fixture(autouse=True)
+    def _draft(self, saved):
+        saved.conversation_id = "draft"
+
+    @pytest.mark.asyncio
+    async def test_confirm_saves_once_and_answers(self, api, saved):
+        [preview] = of(await connect(PLANNER_FORM, VALUES, saved), "connector.test_preview")
+        response = await _post(CONFIRM_URL, {"confirm_id": preview["confirm_id"]})
+        [connection] = saved.vault.list_connections()
+        assert response.status_code == 200 and response.json()["saved_slug"] == connection["name"]
+        assert saved.turns == []
+
+    @pytest.mark.asyncio
+    async def test_cancel_answers(self, api, saved):
+        [preview] = of(await connect(PLANNER_FORM, VALUES, saved), "connector.test_preview")
+        assert (await _post(CANCEL_URL, {"confirm_id": preview["confirm_id"]})).status_code == 204
+        assert saved.vault.list_connections() == [] and saved.turns == []
+
+    @pytest.mark.asyncio
+    async def test_a_failure_after_allowing_a_private_address_answers(self, api, saved, monkeypatch):
+        monkeypatch.setattr(connector_test_run, "_RESOLVER", lambda host, port, type=None: [(None, None, None, "", ("10.0.0.5", 443))])
+        api.rows = {"rows": []}
+        [ask] = of(await connect(PLANNER_FORM, VALUES, saved), "connector.private_host_request")
+        answer = await allow_private_route(ConnectorTestAnswer(approval_id=ask["approval_id"]), LOCAL_SCOPE)
+        answer = await allow_private_route(ConnectorTestAnswer(approval_id=answer["private_host_request"]["approval_id"]), LOCAL_SCOPE)
+        assert answer["patch"]["form_error"] == "The data step's answer holds no data."
+
+
 GRANT_FORM = with_test_request({
     "form_id": "fm_dddddddddd", "engine": "planner", "title": "Connect Planner",
     "methods": [{
