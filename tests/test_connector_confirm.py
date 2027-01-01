@@ -37,6 +37,7 @@ from cowork.services.connectors.connector_test_flow import CANCELLED, ENDED, NOT
 from cowork.services.connectors.pending_tests import PendingTest, PendingTests
 from cowork.services.connectors.persist import own_vault_for_scope, vault_for_scope
 from cowork.services.connectors.sealed_vault import SEALED_FIELD, SealedDataVault
+from tests._connector_test_request import with_test_request
 # The mock API and the local vault, database and saved turn are the probe stream's own fixtures.
 from tests.test_probe_test_request import ISSUED, PLANNER_FORM, SECRET, VALUES, api, connect, of, saved
 
@@ -168,7 +169,7 @@ class TestTheMemberAnswers:
         events = await connect(PLANNER_FORM, VALUES, saved)
         [cancelled] = of(events, "connector.test_preview")
         await cancel_route(ConnectorTestAnswer(confirm_id=cancelled["confirm_id"]), LOCAL_SCOPE)
-        assert saved.turns[-1]["text"] == CANCELLED
+        assert saved.turns[-1]["text"] == f"Not saved: {CANCELLED}"
         recorded["private"] = await self._private_flow(api, saved, monkeypatch)
         _check_fixture(recorded)
 
@@ -207,7 +208,7 @@ class TestTheMemberAnswers:
 
         await cancel_route(ConnectorTestAnswer(approval_id=ask["approval_id"]), LOCAL_SCOPE)
 
-        assert saved.turns[-1]["text"] == NOT_ALLOWED and api.requests == []
+        assert saved.turns[-1]["text"] == f"Not saved: {NOT_ALLOWED}" and api.requests == []
         with pytest.raises(HTTPException):
             await allow_private_route(ConnectorTestAnswer(approval_id=ask["approval_id"]), LOCAL_SCOPE)
 
@@ -311,7 +312,7 @@ class TestWhyAWaitingTestEnded:
 
         assert (await _post(CANCEL_URL + query, body)).status_code == 204
 
-        assert saved.turns[-1]["text"] == text
+        assert saved.turns[-1]["text"] == f"Not saved: {text}"
         assert (await _post(CONFIRM_URL, body)).status_code == 404
         assert saved.vault.list_connections() == []
 
@@ -328,9 +329,86 @@ class TestWhyAWaitingTestEnded:
 
         assert (await _post(CANCEL_URL + query, {"approval_id": ask["approval_id"]})).status_code == 204
 
-        assert saved.turns[-1]["text"] == text and api.requests == []
+        assert saved.turns[-1]["text"] == f"Not saved: {text}" and api.requests == []
         with pytest.raises(HTTPException):
             await allow_private_route(ConnectorTestAnswer(approval_id=ask["approval_id"]), LOCAL_SCOPE)
+
+
+GRANT_FORM = with_test_request({
+    "form_id": "fm_dddddddddd", "engine": "planner", "title": "Connect Planner",
+    "methods": [{
+        "id": "oauth", "label": "Sign in", "submit_action": "oauth_launch",
+        "oauth": {"auth_url": "https://planner.example.com/auth", "token_url": "https://planner.example.com/token"},
+    }],
+}, field="access_token")
+
+
+class TestAGrantStaysSavedWhenItsTestIsNotConfirmed:
+    """A provider's grant is saved before its test. However the test ends, the
+    conversation and the form say that it stays and that only the connector's
+    definition was skipped."""
+
+    async def _waiting(self, saved, kind: str) -> tuple[dict, str]:
+        """The event a grant's test waits on, and the slug its connection was saved under."""
+        events = await connect(GRANT_FORM, {"access_token": "granted-token"}, saved, method="oauth")
+        [waiting] = of(events, kind)
+        [connection] = saved.vault.list_connections()
+        return waiting, connection["name"]
+
+    def _check(self, saved, slug: str, reason: str) -> None:
+        """The line names the saved connection, which is still there, and no definition was kept."""
+        assert saved.turns[-1]["text"] == (
+            f"The connection stays saved as `{slug}`. It was not added to your connectors list: {reason}"
+        )
+        assert [c["name"] for c in saved.vault.list_connections()] == [slug]
+        with Session(saved.engine) as session:
+            assert session.exec(select(CustomConnector)).all() == []
+
+    def _check_patch(self, patch: dict, slug: str, reason: str) -> None:
+        """The form ends as saved, with the reason, and waits for nothing."""
+        assert patch["title"] == f"Saved — {slug}" and patch["_is_success"] is True
+        assert patch["subtitle"] == f"It was not added to your connectors list: {reason}" and patch["form_error"] is None
+        assert patch["_awaiting_confirmation"] is False and patch["_awaiting_private_approval"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("why", "reason"), [("declined", CANCELLED), ("ended", ENDED)])
+    async def test_a_cancelled_preview(self, api, saved, why, reason):
+        waiting, slug = await self._waiting(saved, "connector.test_preview")
+        await cancel_route(ConnectorTestAnswer(confirm_id=waiting["confirm_id"]), LOCAL_SCOPE, reason=why)
+        self._check(saved, slug, reason)
+
+    @pytest.mark.asyncio
+    async def test_a_private_address_that_is_not_allowed(self, api, saved, monkeypatch):
+        monkeypatch.setattr(connector_test_run, "_RESOLVER", lambda host, port, type=None: [(None, None, None, "", ("10.0.0.5", 443))])
+        waiting, slug = await self._waiting(saved, "connector.private_host_request")
+        await cancel_route(ConnectorTestAnswer(approval_id=waiting["approval_id"]), LOCAL_SCOPE)
+        self._check(saved, slug, NOT_ALLOWED)
+
+    @pytest.mark.asyncio
+    async def test_a_test_that_fails_once_the_address_is_allowed(self, api, saved, monkeypatch):
+        monkeypatch.setattr(connector_test_run, "_RESOLVER", lambda host, port, type=None: [(None, None, None, "", ("10.0.0.5", 443))])
+        api.rows = {"rows": []}
+        waiting, slug = await self._waiting(saved, "connector.private_host_request")
+
+        answer = await allow_private_route(ConnectorTestAnswer(approval_id=waiting["approval_id"]), LOCAL_SCOPE)
+
+        self._check(saved, slug, "The data step's answer holds no data.")
+        self._check_patch(answer["patch"], slug, "The data step's answer holds no data.")
+
+    @pytest.mark.asyncio
+    async def test_a_confirm_that_fails(self, api, saved, monkeypatch):
+        waiting, slug = await self._waiting(saved, "connector.test_preview")
+
+        def unreadable(connector_id, name):
+            raise OSError("the vault cannot be read")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(saved.vault, "read_record", unreadable)
+            answer = await confirm_route(ConnectorTestAnswer(confirm_id=waiting["confirm_id"]), LOCAL_SCOPE)
+
+        reason = "Cowork could not save the connection. Submit the form again."
+        self._check(saved, slug, reason)
+        self._check_patch(answer["patch"], slug, reason)
 
 
 @pytest.fixture(autouse=True)

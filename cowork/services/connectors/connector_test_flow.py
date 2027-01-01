@@ -24,12 +24,12 @@ logger = logging.getLogger(__name__)
 
 WAITING_FOR_APPROVAL = "Waiting for you to allow a private address."
 WAITING_FOR_CONFIRMATION = "Waiting for you to confirm the test result."
-NOT_ALLOWED = "Not saved: you did not allow the private address."
-CANCELLED = "Not saved: you cancelled the test result."
+NOT_ALLOWED = "you did not allow the private address."
+CANCELLED = "you cancelled the test result."
 CONNECTION_CHANGED = "The saved connection changed after this test. Submit the form again to test it as it is now."
 CONNECTION_GONE = "The saved connection this step adds to is gone. Connect it again first."
 # Any end the member did not choose: a new form, a closed panel, a cleared form.
-ENDED = "Not saved: the connection test ended before it was answered."
+ENDED = "the connection test ended before it was answered."
 
 
 async def advance(entry: PendingTest) -> dict[str, Any]:
@@ -125,6 +125,37 @@ def failed_patch(form_id: str, reason: str) -> dict[str, Any]:
     return {
         "form_id": form_id, "subtitle": "Update the form and try again.", "status_text": None,
         "form_error": reason, "_is_probing": False, "_is_success": False,
+        "_awaiting_confirmation": False, "_awaiting_private_approval": False,
+    }
+
+
+def grant_saved_patch(form_id: str, slug: str) -> dict[str, Any]:
+    """The form patch for a connection saved from a provider's grant."""
+    return {
+        "form_id": form_id,
+        "title": f"Saved — {slug}",
+        "subtitle": "Stored in the vault after the provider's authorization.",
+        "status_text": None,
+        "_is_probing": False,
+        "_is_success": True,
+        "actions": [{"id": "dismiss", "label": "Close", "kind": "cancel"}],
+    }
+
+
+async def end_unconfirmed(entry: PendingTest, reason: str) -> dict[str, Any]:
+    """Record that ``entry``'s test ended without a confirmed result, and
+    return the form patch that says so.
+
+    A provider's grant was saved before its test, so there the connection
+    stays and only the connector's definition is skipped.
+    """
+    if entry.grant_slug is None:
+        await record_outcome(entry, f"Not saved: {reason}")
+        return failed_patch(entry.form_id, reason)
+    skipped = f"It was not added to your connectors list: {reason}"
+    await record_outcome(entry, f"The connection stays saved as `{entry.grant_slug}`. {skipped}")
+    return {
+        **grant_saved_patch(entry.form_id, entry.grant_slug), "subtitle": skipped, "form_error": None,
         "_awaiting_confirmation": False, "_awaiting_private_approval": False,
     }
 

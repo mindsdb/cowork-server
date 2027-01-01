@@ -26,6 +26,7 @@ from cowork.services.connectors.connector_test_flow import (
     WAITING_FOR_APPROVAL,
     WAITING_FOR_CONFIRMATION,
     advance,
+    grant_saved_patch,
 )
 from cowork.services.connectors.connector_test_run import ConnectorTestError, placeholder_names, request_endpoints
 from cowork.services.connectors.custom_connectors import (
@@ -142,19 +143,6 @@ _GRANT_UNLISTED = (
     "\n\nThe connection is saved, but it was not added to your connectors list "
     "because its connection test did not pass: {reason}\n"
 )
-
-
-def _grant_saved_patch(form_id: str, slug: str) -> dict:
-    """The form patch for a connection saved from a provider's grant."""
-    return {
-        "form_id": form_id,
-        "title": f"Saved — {slug}",
-        "subtitle": "Stored in the vault after the provider's authorization.",
-        "status_text": None,
-        "_is_probing": False,
-        "_is_success": True,
-        "actions": [{"id": "dismiss", "label": "Close", "kind": "cancel"}],
-    }
 
 
 class ProbeHandler:
@@ -399,7 +387,7 @@ class ProbeHandler:
                     return
                 yield _delta(f"Saved as `{slug}` (authorized with the provider).\n\n")
                 if extends_name:
-                    yield _patch_delta(_grant_saved_patch(form_id, slug))
+                    yield _patch_delta(grant_saved_patch(form_id, slug))
                     yield await _completed(db_conversation_id, {"status": "success", "user_label": saved_user_label})
                     return
                 grant_slug, grant_user_label = slug, saved_user_label
@@ -468,7 +456,7 @@ class ProbeHandler:
                     reason = exc.reason
                     if grant_slug:
                         yield _delta(_GRANT_UNLISTED.format(reason=reason))
-                        yield _patch_delta(_grant_saved_patch(form_id, grant_slug))
+                        yield _patch_delta(grant_saved_patch(form_id, grant_slug))
                         yield await _completed(db_conversation_id, {"status": "success", "user_label": grant_user_label})
                         return
                     yield _delta(f"\n\n{reason} Update the form and try again.\n")

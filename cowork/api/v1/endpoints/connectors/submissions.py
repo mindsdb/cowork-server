@@ -37,7 +37,7 @@ from cowork.services.connectors.connector_test_flow import (
     ENDED,
     NOT_ALLOWED,
     advance,
-    failed_patch,
+    end_unconfirmed,
     record_outcome,
     save_confirmed,
     saved_patch,
@@ -189,8 +189,7 @@ async def allow_private_route(answer: ConnectorTestAnswer, scope: TenantScopeDep
     try:
         return await advance(entry)
     except ConnectorTestError as exc:
-        await record_outcome(entry, f"Not saved: {exc.reason}")
-        return {"patch": failed_patch(entry.form_id, exc.reason)}
+        return {"patch": await end_unconfirmed(entry, exc.reason)}
 
 
 @router.post(
@@ -220,17 +219,14 @@ async def confirm_route(answer: ConnectorTestAnswer, scope: TenantScopeDep) -> d
             reason = reserved_field_refusal(connection=entry.connector_id)
         else:
             reason = too_large_refusal(connection=entry.connector_id)
-        await record_outcome(entry, f"Not saved: {reason}")
-        return {"patch": failed_patch(entry.form_id, reason)}
+        return {"patch": await end_unconfirmed(entry, reason)}
     except (ConnectionChangedError, ConnectionNotFoundError) as stale:
         reason = CONNECTION_GONE if isinstance(stale, ConnectionNotFoundError) else CONNECTION_CHANGED
-        await record_outcome(entry, f"Not saved: {reason}")
-        return {"patch": failed_patch(entry.form_id, reason)}
+        return {"patch": await end_unconfirmed(entry, reason)}
     except Exception:
         logger.exception("Could not save a confirmed %s connection", entry.connector_id)
         reason = "Cowork could not save the connection. Submit the form again."
-        await record_outcome(entry, f"Not saved: {reason}")
-        return {"patch": failed_patch(entry.form_id, reason)}
+        return {"patch": await end_unconfirmed(entry, reason)}
     await record_outcome(entry, f"Saved as `{slug}`." + (note or ""))
     return {"patch": saved_patch(entry.form_id, slug), "saved_slug": slug, "user_label": user_label}
 
@@ -255,7 +251,7 @@ async def cancel_route(answer: ConnectorTestAnswer, scope: TenantScopeDep, reaso
     else:
         entry, text = pending_tests.pop(answer.confirm_id, "confirm", scope), CANCELLED if declined else ENDED
     if entry is not None:
-        await record_outcome(entry, text)
+        await end_unconfirmed(entry, text)
 
 
 @router.post("/replaces", name="submission_replaces")
