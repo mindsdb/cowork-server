@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, quote_plus, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
 import httpx
 import psutil
@@ -61,7 +61,19 @@ _PREVIEW_ITEM_CHARS = 500
 _MASK_MIN = 4
 #: Secrets shorter than this are not searched for: they match too much data.
 _ECHO_MIN = 6
-_TOKEN_KEYS = frozenset({"access_token", "id_token", "token_type", "accesstoken", "idtoken", "tokentype"})
+#: Names an answer may not hold anywhere. These three sets are in ``_plain_name`` form.
+_TOKEN_KEYS = frozenset({"accesstoken", "idtoken", "refreshtoken", "tokentype"})
+#: Names whose value is a credential; ``key`` and ``id`` are left out, since rows use them.
+_CREDENTIAL_NAMES = frozenset({
+    "token", "apikey", "apitoken", "authtoken", "sessiontoken", "bearertoken", "jwt", "clientsecret", "secret", "password",
+})
+#: Names that describe a credential or an answer, so a value under one is not data on its own.
+_ENVELOPE_NAMES = frozenset({
+    "expiresin", "expiresat", "expires", "issuedat", "scope", "scopes", "type", "status", "success", "ok", "message", "code",
+})
+#: A bare answer that reads as one credential, and one written as form fields.
+_BARE_CREDENTIAL = re.compile(r"[A-Za-z0-9._~+/=-]{20,}")
+_FORM_FIELDS = re.compile(r"[\w.%~+-]+=[^&\s]*(?:&[\w.%~+-]+=[^&\s]*)*")
 _RESOLVER: Callable[..., list[tuple]] = socket.getaddrinfo
 
 #: Ranges a member may allow for one test. Everything else that is not public
@@ -490,10 +502,15 @@ def _walk(value: Any) -> Iterable[str]:
             yield from _walk(v)
 
 
+def _plain_name(key: Any) -> str:
+    """A field's name in lower case without ``_`` or ``-``, so snake, kebab and camel case compare equal."""
+    return re.sub("[_-]", "", str(key)).lower()
+
+
 def _has_token_object(value: Any) -> bool:
-    """Whether any object in ``value`` carries a token key, snake or camel case."""
+    """Whether any object in ``value`` carries a token key, in any case style."""
     if isinstance(value, dict):
-        keys = {str(k).lower() for k in value}
+        keys = {_plain_name(k) for k in value}
         return bool(_TOKEN_KEYS & keys) or any(_has_token_object(v) for v in value.values())
     if isinstance(value, list):
         return any(_has_token_object(v) for v in value)
@@ -529,6 +546,39 @@ def _holds_no_data(value: Any) -> bool:
     lists = [v for v in value.values() if isinstance(v, list)]
     others = [v for v in value.values() if not isinstance(v, list)]
     return bool(lists) and all(_is_empty(v) for v in lists) and all(_is_blank(v) for v in others)
+
+
+def _leaf_kinds(value: Any, kind: str = "data") -> Iterable[str]:
+    """What each filled value is: ``credential`` under a credential name,
+    however deep, ``envelope`` directly under an envelope name, else ``data``."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = _plain_name(key)
+            if kind == "credential" or name in _CREDENTIAL_NAMES:
+                yield from _leaf_kinds(item, "credential")
+            elif name in _ENVELOPE_NAMES and not isinstance(item, (dict, list)):
+                yield from _leaf_kinds(item, "envelope")
+            else:
+                yield from _leaf_kinds(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _leaf_kinds(item, kind)
+    elif not _is_blank(value):
+        yield kind
+
+
+def _is_only_credentials(value: Any) -> bool:
+    """Whether an answer holds a credential and no data: a new token, key or
+    secret, alone or beside what describes it. Text counts when it is one
+    unbroken credential or form fields that hold only such values."""
+    if isinstance(value, str):
+        text = value.strip()
+        if _FORM_FIELDS.fullmatch(text):
+            fields = dict(parse_qsl(text))
+            return _has_token_object(fields) or _is_only_credentials(fields)
+        return _BARE_CREDENTIAL.fullmatch(text) is not None
+    kinds = set(_leaf_kinds(value))
+    return "credential" in kinds and "data" not in kinds
 
 
 def _mask(value: Any, guard: _Guard, counter: list[int]) -> Any:
@@ -612,6 +662,8 @@ def judge(
             raise ConnectorTestError("The data step's answer repeats a credential, so it was not shown.")
     elif guard.echoes(text) or guard.echoes(html.unescape(text)):
         raise ConnectorTestError("The data step's answer repeats a credential, so it was not shown.")
+    if _is_only_credentials(parsed):
+        raise ConnectorTestError("The data step's answer holds only credentials, not data.")
     counter = [0]
     masked = _mask(parsed, guard, counter)
     keys = list(masked) if isinstance(masked, dict) else []

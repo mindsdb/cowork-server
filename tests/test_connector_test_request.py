@@ -31,6 +31,8 @@ from tests._tls_origin import certificates
 SECRET = "s3cr3t-Value/with+chars@x"
 CLIENT_ID = "planner-client"
 ISSUED = "tok_issued_0123456789abcdef"
+#: A credential the data step issues, which the test has not seen before.
+FRESH = "fresh_issued_9876543210fedcba"
 ROWS = [{"sku": "A-1", "qty": 4, "price": 12.5}, {"sku": "B-2", "qty": 1, "price": 3.0}]
 
 CLIENT_REQUEST = {
@@ -992,6 +994,53 @@ class TestTheAnswerMustLookLikeData:
     ], ids=["keycloak", "azure v1", "salesforce", "nested"])
     async def test_a_token_is_not_data(self, body):
         await refused("a token, not data", api=Api(data=body))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [
+        {"refresh_token": FRESH}, {"refreshToken": FRESH, "expires_in": 3600}, {"rows": ROWS, "refresh-token": FRESH},
+    ], ids=["alone", "camel case with its expiry", "beside rows"])
+    async def test_a_fresh_refresh_token_is_not_data(self, body):
+        await refused("a token, not data", api=Api(data=body))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [
+        {"token": FRESH, "expires_in": 3600, "scope": "read"}, {"status": "ok", "token": FRESH},
+        {"success": True, "data": {"token": FRESH}}, {"apiKey": FRESH}, [{"jwt": FRESH}],
+        {"token": {"value": FRESH, "id": 7}}, {"session_token": FRESH, "message": "signed in"},
+        FRESH,
+    ], ids=["token with its details", "beside a status", "nested", "api key", "in a list", "parts of a token",
+            "beside a message", "bare json string"])
+    async def test_an_answer_of_credentials_alone_is_not_data(self, body):
+        await refused("holds only credentials", api=Api(raw=json.dumps(body).encode()))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [
+        FRESH, f"access_token={FRESH}&token_type=bearer", f"token={FRESH}&expires_in=3600\n",
+    ], ids=["bare token", "form-encoded access token", "form-encoded token"])
+    async def test_credentials_in_plain_text_are_not_data(self, body):
+        await refused("holds only credentials", api=Api(raw=body.encode()))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [
+        {"items": ROWS, "next_page_token": FRESH}, {"rows": ROWS, "nextToken": FRESH}, {"rows": ROWS, "token": FRESH},
+        [{"key": "PROJ-1"}], {"status": "ok"}, {"scope": "read", "expires_in": 3600}, {"status": {"id": 7}, "token": FRESH},
+        "3 orders waiting to be shipped",
+    ], ids=["page token", "camel page token", "token beside rows", "issue key", "status alone", "details without a token",
+            "record named status", "sentence"])
+    async def test_data_beside_a_token_still_passes(self, body):
+        outcome, _ = await run(api=Api(raw=json.dumps(body).encode()))
+        assert outcome.preview is not None
+
+    @pytest.mark.asyncio
+    async def test_plain_text_rows_still_pass(self):
+        outcome, _ = await run(api=Api(raw=b"sku,qty\nA-1,2\nA-2,5\n"))
+        assert outcome.preview is not None
+
+    @pytest.mark.asyncio
+    async def test_a_credential_under_an_unknown_name_is_left_to_the_person(self):
+        """A known limit: nothing tells this value from data, so the preview shows it."""
+        outcome, _ = await run(api=Api(data={"result": FRESH}))
+        assert outcome.preview is not None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status", [401, 403, 404, 500])
