@@ -2,7 +2,9 @@
 
 A Codex · MindsHub agent that writes code runs in Ask for approval once its
 plan has the go, or read only on a Read only Project, and an agent in
-``NO_CODE_AGENTS`` runs read only. ``engine_mode`` is the one statement of that
+``NO_CODE_AGENTS`` runs read only. A sub-session has no plan of its own: it
+starts in Ask for approval when its parent may write, and else runs read only.
+``engine_mode`` is the one statement of that
 rule, which the go's task and its plan's go read. The ask carries the Code
 Project's own mode for a writer, which the window sends back and the go
 compares (``go_records.engine_go_holds``).

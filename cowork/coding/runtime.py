@@ -26,7 +26,7 @@ from cowork.factory.engine_mcp import engine_mcp_server, engine_scope
 from cowork.factory.launch_memory import engine_memory_instructions
 from cowork.factory.library import agent_images_folder
 from cowork.factory.project_extra_folders import launch_extra_folders
-from cowork.factory.worktrees import managed_engine_workspace_paths
+from cowork.factory.worktrees import engine_writes_own_folders, managed_engine_workspace_paths
 from cowork.factory.worktree_ports import engine_ports
 
 logger = logging.getLogger(__name__)
@@ -332,6 +332,9 @@ class RuntimeManager:
                         factory_mcp=mcp,
                         factory_ports=ports,
                         factory_workspaces=managed_engine_workspace_paths(session.id, session.workspaces, db_uri=self._factory_db_uri) if mcp else (),
+                        factory_writes_own_folders=mcp is not None and engine_writes_own_folders(
+                            db_uri=self._factory_db_uri, session_id=session.id,
+                        ),
                         fork_from_thread_id=fork_from_thread_id,
                     ),
                     credentials=credentials,

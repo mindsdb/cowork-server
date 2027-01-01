@@ -99,13 +99,14 @@ def _sender_bypasses(*, sender: FactorySessionRow | None, tab: FactoryHostedTab 
 
 
 def _asked_report(*, mail: MailMessage, sender: FactorySessionRow | None, receiver_id: str) -> bool:
-    """Whether ``mail`` is the one report the person asked a sub-session to send its parent. Their press, which only
-    the window can make, lets that report wake a parent in Bypass permissions."""
+    """Whether ``mail`` is a report the person asked a sub-session to send its parent. Their press, which only the
+    window can make, lets the one message of the turn it opened wake a parent in Bypass permissions
+    (``session_state.ReportAsk``)."""
     if sender is None:
         return False
     row = SessionProjection.model_validate(sender.projection)
     return (row.sub_session is not None and row.sub_session.parent_session_id == receiver_id
-            and row.sub_session_report is not None and row.sub_session_report.mail_id == mail.id)
+            and mail.id in row.asked_reports)
 
 
 def _wake_sender(*, sender: FactorySessionRow | None, other_session: bool) -> tuple[str | None, WakeSenderFallback | None]:

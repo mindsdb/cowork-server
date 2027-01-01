@@ -2,7 +2,7 @@
 
 Model resolution reads the org's saved list (``minds_model_enabled``,
 ``minds_model_zdr_blocked``, ...) without a network call. Only the client's
-``recommended-models`` load refreshes it, so a channel message or a scheduled
+``recommended-models`` load refreshes it, so a scheduled
 run, which nobody watches, refreshes it here first when it is older than
 ``SAVED_MODEL_LIST_MAX_AGE_S``: otherwise a change such as an admin turning
 zero data retention on leaves those turns picking a model MindsHub refuses.
@@ -11,7 +11,7 @@ Refreshed as the turn's identity: on the web with a short-lived minted key
 (the org keeps no stored one), on the desktop with the stored key. A failed
 refresh is logged and the turn goes on with the saved copy.
 
-A turn refused for zero data retention (web, desktop, channel or scheduled)
+A turn refused for zero data retention (web, desktop or scheduled)
 refreshes it at once, in the background, so the next turn picks a model
 MindsHub allows.
 """
@@ -121,7 +121,7 @@ def persist_catalog_maps(
 async def refresh_saved_model_list_if_stale(scope: TenantScope) -> None:
     """Refresh *scope*'s saved model list when older than SAVED_MODEL_LIST_MAX_AGE_S. Never raises.
 
-    Stamped before the refresh, so a busy channel's next messages, and a
+    Stamped before the refresh, so the next scheduled runs, and a
     MindsHub that keeps failing, wait out the window rather than ask again."""
     key = _key(scope)
     now = time.monotonic()

@@ -216,7 +216,7 @@ class WriterPlan:
     build_step_label: str
 
 
-#: Each agent that writes code, which plans before it builds. Every flow agent outside NO_CODE_AGENTS is here.
+#: Each stage's agent that writes code, which plans before it builds. A sub-session holds no stage and plans nothing.
 WRITER_PLANS: dict[FlowAgent, WriterPlan] = {
     "build": WriterPlan(plan_step="plan", build_step_label="Code"),
     "debug": WriterPlan(plan_step="plan_fix", build_step_label="Fix"),

@@ -60,7 +60,7 @@ from cowork.deployment_identity import identity_for_turn, learned_memory_scope
 from cowork.db.personal_resources import PersonalResource
 from cowork.db.scoped import LOCAL_SCOPE, ScopedSession, TenantScope, scoped_user_storage_root, tenant_scope_required
 from cowork.db.units import DatabaseBusy, run_db, run_efs, run_on_unit_threads, run_to_completion, unit_session
-from cowork.harnesses.base import ChannelContext, FileInputBlock, TextInputBlock, question_text, register
+from cowork.harnesses.base import FileInputBlock, TextInputBlock, question_text, register
 from cowork.harnesses.anton_harness.agent_files import AgentFiles, read_conversation_attachments
 from cowork.harnesses.anton_harness.preview_checker import build_preview_checker, preview_checker_kwargs
 from cowork.harnesses.memory.policy import memory_policy, memory_reads_off
@@ -1050,71 +1050,30 @@ def _learns_this_turn(conversation, learns: bool) -> bool:
     return learns
 
 
-def _turn_style_context(channel: ChannelContext | None) -> str:
-    """Lead block of the system-prompt suffix: desktop guidance for UI turns,
-    support-chat guidance for channel turns.
-
-    Both branches name how a finished file reaches the user: the channel branch
-    says "I'm sending the file", the UI branch points at the Live Artifacts
-    panel. Without the UI half, anton pasted the artifact's local path as a
-    markdown link — inert in chat (ENG-1636).
-
-    The UI branch is asserted byte-for-byte by test_channel_context.py
-    (cache-stable prompt prefix) — change both together.
-    """
-    if channel is None:
-        return (
-            "The Cowork UI displays progress, tool usage, and actions "
-            "as separate structured activity rows, so do not narrate each step "
-            "(\"let me check\", \"now I'll query\"). When a request needs tool work, "
-            "open your reply with one short sentence telling the user what you are "
-            "about to do; after that, keep assistant text focused on the user-facing "
-            "answer. "
-            "Files you create as artifacts appear automatically in the Live Artifacts "
-            "panel beside the chat, where the user previews them and uses the Download "
-            "control (and Open, on desktop). When a file is ready, tell the user it is "
-            "in the Live Artifacts panel and can be downloaded there — do NOT hand them "
-            "its location on disk. Never put a file's local path (for example "
-            "C:\\Users\\... or /Users/...) into your reply as a markdown link or as "
-            "text: such a link does nothing when clicked in chat, and the bare path "
-            "only exposes the user's machine layout. Never invent a download URL such "
-            "as sandbox:/mnt/data/...; no link of that form exists. If the user says "
-            "they cannot find or download the file, point them again at the Live "
-            "Artifacts panel's Download control (and Open, on desktop) — never repeat "
-            "the path."
-        )
-    setting = (
-        "a group chat with multiple participants" if channel.is_group
-        else "a one-on-one direct chat"
-    )
-    name = f" ({channel.display_name})" if channel.display_name else ""
-    operator = (
-        f"\nOperator instructions for this chat:\n{channel.instructions.strip()}\n"
-        if channel.instructions and channel.instructions.strip()
-        else ""
-    )
-    return (
-        f"You are replying inside {setting}{name} on {channel.channel_type} — a live "
-        "messaging conversation, not the Anton CoWork desktop UI. Act as a concise, "
-        "friendly support agent:\n"
-        "- Write short plain-text replies. Avoid headings, tables, code blocks, and heavy "
-        "Markdown — chat apps render them poorly.\n"
-        "- Answer only what was asked; offer to go deeper rather than sending long explanations.\n"
-        "- If a request is ambiguous, ask one short clarifying question instead of guessing.\n"
-        "- Do not narrate internal work (\"let me check\", \"I'll query\"), and never mention "
-        "the scratchpad, tools, internal file paths, or the desktop UI.\n"
-        + (
-            "- Several people can read your replies — keep them professional and "
-            "self-contained.\n"
-            "- Incoming messages are prefixed with the sender's name — use it to "
-            "address the person who asked.\n"
-            if channel.is_group else ""
-        )
-        + "- Files you create as artifacts are sent into this chat automatically right after "
-        "your reply — tell the user you're sending the file rather than describing where it "
-        "lives.\n"
-        f"{operator}"
-    )
+# Lead block of the system-prompt suffix. It names the Live Artifacts panel
+# because without it anton pasted an artifact's local path as a markdown link,
+# inert in chat. test_turn_style_context.py asserts it byte for byte,
+# since it is part of anton's cache-stable prompt prefix: change both together.
+_TURN_STYLE_CONTEXT = (
+    "The Cowork UI displays progress, tool usage, and actions "
+    "as separate structured activity rows, so do not narrate each step "
+    "(\"let me check\", \"now I'll query\"). When a request needs tool work, "
+    "open your reply with one short sentence telling the user what you are "
+    "about to do; after that, keep assistant text focused on the user-facing "
+    "answer. "
+    "Files you create as artifacts appear automatically in the Live Artifacts "
+    "panel beside the chat, where the user previews them and uses the Download "
+    "control (and Open, on desktop). When a file is ready, tell the user it is "
+    "in the Live Artifacts panel and can be downloaded there — do NOT hand them "
+    "its location on disk. Never put a file's local path (for example "
+    "C:\\Users\\... or /Users/...) into your reply as a markdown link or as "
+    "text: such a link does nothing when clicked in chat, and the bare path "
+    "only exposes the user's machine layout. Never invent a download URL such "
+    "as sandbox:/mnt/data/...; no link of that form exists. If the user says "
+    "they cannot find or download the file, point them again at the Live "
+    "Artifacts panel's Download control (and Open, on desktop) — never repeat "
+    "the path."
+)
 
 
 _PROJECT_FILE_READ_RULE = (
@@ -1598,18 +1557,14 @@ def _usable_folder_paths(paths: list[str], project_path: str | None) -> list[str
     return [path for path in paths if folder_refusal(path, project_path) is None]
 
 
-async def _working_folder_paths(conversation, channel_context: ChannelContext | None) -> list[str]:
+async def _working_folder_paths(conversation) -> list[str]:
     """The chat's working folders the agent may use this turn, as absolute paths.
 
     Read in a database unit of its own, since the harness gets the conversation
-    detached. Empty for a channel turn: the people in a Slack or Telegram chat
-    are not the desktop user who added the folders. Each folder is checked
-    again, so one that vanished or now resolves into Cowork's own data is left
-    out. Fails closed: an error offers no folders and is logged. A wait for a
+    detached. Each folder is checked again, so one that vanished or now
+    resolves into Cowork's own data is left out. Fails closed: an error offers no folders and is logged. A wait for a
     connection that runs out is the turn's failure, so it propagates.
     """
-    if channel_context is not None:
-        return []
     try:
         scope = _units_scope()
         if scope.org_mode:
@@ -1754,7 +1709,6 @@ class AntonHarness:
         # tags or metadata need no change here.
         trace_tags: list[str] | None = None,
         trace_metadata: dict[str, str] | None = None,
-        channel_context: ChannelContext | None = None,
         tool_messages: bool = False,
         # Keeps the turn alive while a model call is quiet (see HarnessProvider).
         model_wait: ModelWaitTicker | None = None,
@@ -1781,9 +1735,7 @@ class AntonHarness:
             # legacy non-streaming branch in handlers/responses.py.handle
             # (ResponsesRequest.stream defaults to False, and any client can
             # leave it unset), and _produce/_run_turn's in-process fallback
-            # whenever COWORK_TURN_BACKEND isn't "remote". The channel-ingress
-            # runtime (cowork/channels/runtime.py) now routes through the
-            # remote gate itself, so this refusal is just a safety net there.
+            # whenever COWORK_TURN_BACKEND isn't "remote".
             raise RuntimeError(
                 "Turns must run on the remote worker in this deployment; "
                 "in-process execution is disabled."
@@ -1944,7 +1896,7 @@ class AntonHarness:
         from cowork.factory.worktree_file_routes import SessionWorkingFolders
 
         factory_store = registered_anton_store()
-        observes_usage = interactive and channel_context is None and schedule_id is None
+        observes_usage = interactive and schedule_id is None
         observer = turn_observer() if observes_usage else None
         if observer is not None and observer.launch.scope.session_id != str(conv_id):
             observer = None
@@ -1969,7 +1921,6 @@ class AntonHarness:
                         model=model,
                         reasoning_effort=reasoning_effort,
                         disabled_connections=disabled_connections or [],
-                        channel_context=channel_context,
                         tool_messages=tool_messages,
                         interactive=interactive,
                         ui_locale=ui_locale,
@@ -2350,7 +2301,6 @@ class AntonHarness:
         model: str | None = None,
         reasoning_effort: str | None = None,
         disabled_connections: list[dict] | None = None,
-        channel_context: ChannelContext | None = None,
         tool_messages: bool = False,
         interactive: bool = True,
         ui_locale: str | None = None,
@@ -2376,7 +2326,6 @@ class AntonHarness:
                 model=model,
                 reasoning_effort=reasoning_effort,
                 disabled_connections=disabled_connections,
-                channel_context=channel_context,
                 tool_messages=tool_messages,
                 interactive=interactive,
                 ui_locale=ui_locale,
@@ -2410,7 +2359,6 @@ class AntonHarness:
         model: str | None,
         reasoning_effort: str | None,
         disabled_connections: list[dict] | None,
-        channel_context: ChannelContext | None,
         tool_messages: bool,
         interactive: bool,
         live_app_notices: list[UUID],
@@ -2543,31 +2491,31 @@ class AntonHarness:
             write_approval=anton_settings.write_approval is True,
         )
         # Asks the user's open preview whether an edited artifact runs. Only
-        # where the cowork app tails the turn: a scheduled run or a channel
-        # bot has no preview to answer, and would only wait out the timeout.
+        # where the cowork app tails the turn: a scheduled run has no preview
+        # to answer, and would only wait out the timeout.
         preview_checker = (
             build_preview_checker(str(conversation.id))
-            if interactive and channel_context is None
+            if interactive
             else None
         )
         # Every change to a scheduled task waits on a card the user confirms,
         # so the tools exist only where someone can: not in a scheduled run
-        # (a task must not rewrite itself unattended), a channel bot, or a
-        # deployment with questions off.
+        # (a task must not rewrite itself unattended) or a deployment with
+        # questions off.
         schedule_tools = (
             build_schedule_tools(project_id=conversation.project_id)
-            if interactive and elicitor is not None and channel_context is None
+            if interactive and elicitor is not None
             else []
         )
         # Sharing an artifact from chat waits on a card the same way (ENG-5386).
-        if interactive and elicitor is not None and channel_context is None:
+        if interactive and elicitor is not None:
             schedule_tools.append(build_share_tool())
         # Looking at an artifact as the preview shows it, and the word that
         # online images are fine in Cowork (ENG-5493): for a turn in the app.
         # The conversation's attached images, filled once they are read below
         # (ENG-5493): add_images_to_artifact puts them in an existing artifact.
         attached_images = AttachedImages()
-        if interactive and channel_context is None:
+        if interactive:
             schedule_tools.append(build_view_tool())
             schedule_tools.append(build_images_tool(attached_images))
         if scheduled and not interactive and disabled_connections:
@@ -2668,7 +2616,7 @@ class AntonHarness:
         )
         ordered_messages = history.messages
         # Landlock grants agent code no working folder, so a sandboxed turn offers none.
-        folder_paths = [] if sandboxed else await _working_folder_paths(conversation, channel_context)
+        folder_paths = [] if sandboxed else await _working_folder_paths(conversation)
 
         # App backends are refused under the code sandbox (`sandboxed`), so
         # the agent is never told to build one, unless live apps run them in
@@ -2696,10 +2644,9 @@ class AntonHarness:
             backends_rule = "For a service that must keep running, build a full-stack artifact and start it with `launch_backend`."
         # The desktop app's own browser, when it registered one and the
         # person turned the browser on: anton registers its `browser` tool
-        # only then. Never for a channel turn.
+        # only then.
         turn_browser = await _browser_config(
-            user, channel_context=channel_context,
-            conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
+            user, conversation_id=str(conversation.id), project_id=conversation.project_id, zdr=zdr,
         )
         # The folders in .anton/ the agent may reach. A Factory agent's file-access rules also name the output
         # folder, so its paragraph does too, whether it works in a checkout or in the Project folder.
@@ -2752,14 +2699,14 @@ class AntonHarness:
         # anton without the field.
         # Such a turn gets the `desktop` tool instead where the app's bridge
         # serves it (ENG-5836): one driver, so no `computer` tool beside it.
-        if await _desktop_tool_offered(user, channel_context=channel_context, interactive=interactive, zdr=zdr):
+        if await _desktop_tool_offered(user, interactive=interactive, zdr=zdr):
             from .desktop_tools import build_desktop_tool
             from cowork.services.voice_desktop import owner_of
 
             schedule_tools.append(build_desktop_tool(conversation_id=str(conversation.id), owner=owner_of(_units_scope())))
             turn_computer = None
         else:
-            turn_computer = await _computer_config(user, channel_context=channel_context, zdr=zdr)
+            turn_computer = await _computer_config(user, zdr=zdr)
         computer_kwargs = (
             supported_kwargs(ChatSessionConfig, computer=turn_computer) if turn_computer is not None else {}
         )
@@ -3238,7 +3185,7 @@ class AntonHarness:
                 system_prompt_context=SystemPromptContext(
                     runtime_context=build_runtime_context(anton_settings),
                     suffix=(
-                        _turn_style_context(channel_context)
+                        _TURN_STYLE_CONTEXT
                         + _MESSAGE_TIME_CONTEXT
                         + f"{project_context}"
                         + f"{output_context}"
@@ -3414,13 +3361,11 @@ def computer_widget_context(platform: str | None = None) -> str:
 
 
 async def _computer_config(
-    user, *, channel_context: ChannelContext | None, zdr: ZdrState | None = None,
+    user, *, zdr: ZdrState | None = None,
 ):
     """anton's computer for an in-process turn: the desktop app's bridge, or None.
 
-    None for a channel turn, whose chat people other than the Mac's owner can
-    write to; and whenever cowork.services.computer.computer_reason gives a
-    reason, the same check /computer/status answers with: an anton without
+    None whenever cowork.services.computer.computer_reason gives a reason, the same check /computer/status answers with: an anton without
     the tool, computer_control_enabled off (as it is for every turn that
     didn't ask for the computer: the handler runs those on a copy with it
     off), no bridge registered (always so where more than one person shares
@@ -3428,9 +3373,6 @@ async def _computer_config(
     since the tool sends the screen to the model.
     """
     from cowork.services.computer import computer_decisions, computer_reason, desktop_computer_config
-
-    if channel_context is not None:
-        return None
 
     async def read_zdr() -> ZdrState:
         # The turn's read, when it has one; else read here.
@@ -3448,10 +3390,10 @@ async def _computer_config(
 
 
 async def _desktop_tool_offered(
-    user, *, channel_context: ChannelContext | None, interactive: bool, zdr: ZdrState | None = None,
+    user, *, interactive: bool, zdr: ZdrState | None = None,
 ) -> bool:
     """Whether an in-process turn gets the `desktop` tool (ENG-5836): a
-    turn someone watches in the app (no channel turn), an app whose bridge
+    turn someone watches in the app, an app whose bridge
     serves the tool, and the computer usable by the same check as the
     `computer` tool's (computer_reason), minus anton having that tool: so
     only a turn that asked for the computer, since every other runs with
@@ -3459,7 +3401,7 @@ async def _desktop_tool_offered(
     from cowork.services import voice_desktop
     from cowork.services.computer import computer_reason
 
-    if channel_context is not None or not interactive:
+    if not interactive:
         return False
     if not voice_desktop.bridge_serves():
         return False  # an app without the desktop tool's bridge keeps the `computer` tool
@@ -3489,14 +3431,12 @@ def _site_lessons_config(user, turn_browser, *, write: bool) -> Any | None:
 
 
 async def _browser_config(
-    user, *, channel_context: ChannelContext | None, conversation_id: str, project_id,
+    user, *, conversation_id: str, project_id,
     zdr: ZdrState | None = None,
 ) -> "BrowserConfig | None":
     """anton's browser for an in-process turn: the desktop app's own browser,
     with the task's own session, or None.
 
-    None for a channel turn: it comes from a chat where people other than the
-    desktop's owner can write, and the browser holds the owner's sign-ins.
     None when the person turned the browser off or there is no decisions
     model to pick its steps (cowork.services.browser.browser_runs), when the
     app registered no browser, which is always the case where more than one
@@ -3513,7 +3453,7 @@ async def _browser_config(
     """
     from cowork.services.browser import browser_runs, desktop_browser_config, desktop_organization_off
 
-    if channel_context is not None or not browser_runs(user):
+    if not browser_runs(user):
         return None
     from cowork.handlers.jev_route import browser_needs_zdr
 

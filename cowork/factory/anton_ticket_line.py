@@ -218,15 +218,17 @@ def _retire(*, db_uri: str, owner: str, ask_id: str) -> None:
             db.add(ask)
 
 
-async def _start_turn(*, read: ReadDelivery, recipient: Delivery) -> RunHandle | None:
-    """Start the chat's turn on the line, as the person's own send there would run. Raises ``_Changed`` when the
-    recipient changed, or a send of the person's arrived, while the turn started."""
+async def _start_turn(*, read: ReadDelivery, recipient: Delivery, starting: Callable[[], None] | None) -> RunHandle | None:
+    """Start the chat's turn on the line, as the person's own send there would run. ``starting`` runs right before the
+    turn. Raises ``_Changed`` when the recipient changed, or a send of the person's arrived, while the turn started."""
     from cowork.handlers.responses import ResponsesHandler
 
     async def confirm() -> None:
         if (await asyncio.to_thread(read) != recipient
                 or registry.pending_start_count(conversation_id=recipient.session_id)):
             raise _Changed
+        if starting is not None:
+            await asyncio.to_thread(starting)
 
     # Deleting the chat during this send must win.
     handler = ResponsesHandler(principal=None, interactive=True, adopt_missing_conversation=False)
@@ -241,7 +243,7 @@ async def _start_turn(*, read: ReadDelivery, recipient: Delivery) -> RunHandle |
 
 
 async def send_when_free(*, read: ReadDelivery, settle: Callable[[Delivery], bool],
-                         agent_warmup: asyncio.Task | None) -> bool:
+                         agent_warmup: asyncio.Task | None, starting: Callable[[], None] | None = None) -> bool:
     """Send the line ``read`` returns once its chat is free. Every try reads it again, and stops when it returns none
     or ``settle`` finds the line already in the chat, since the turn it waited for may have created the ticket,
     stopped the agent or revised the draft. False when the chat stayed busy."""
@@ -259,7 +261,7 @@ async def send_when_free(*, read: ReadDelivery, settle: Callable[[Delivery], boo
             continue
         await wait_for_agent_runtime(agent_warmup)
         try:
-            handle = await _start_turn(read=read, recipient=recipient)
+            handle = await _start_turn(read=read, recipient=recipient, starting=starting)
         except (TurnInProgress, _Changed):
             await asyncio.sleep(_RETRY_SECONDS)
             continue
