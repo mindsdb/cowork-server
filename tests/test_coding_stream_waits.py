@@ -20,7 +20,7 @@ from cowork.coding.contracts import (
     WorkspaceKind,
 )
 from cowork.coding.control_errors import WaitStopped
-from cowork.coding.control_models import RUNTIME_PROTOCOL_VERSION, ComputerCapabilities
+from cowork.coding.control_models import RUNTIME_PROTOCOL_VERSION, ComputerCapabilities, RuntimeCommand
 from cowork.coding.control_service import ControlPlaneService
 from cowork.coding.project_models import CodeProject, RepositoryResource
 from cowork.coding.service import CodingService
@@ -79,7 +79,9 @@ def capabilities() -> ComputerCapabilities:
     )
 
 
-def test_wait_for_command_raises_wait_stopped_soon_after_stop(tmp_path: Path) -> None:
+def test_wait_for_command_raises_wait_stopped_at_the_first_poll_after_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     control = ControlPlaneService(tmp_path, capabilities())
     remote, _ = control.register_runtime(control.issue_registration_token(), "Remote", capabilities())
     snapshot = control.create_task_run(
@@ -97,23 +99,34 @@ def test_wait_for_command_raises_wait_stopped_soon_after_stop(tmp_path: Path) ->
     )
     command = control.queue_command(snapshot.run.id, "operation", {"operation": "terminal_page"}, "operation-1")
     stop = threading.Event()
-    stopped: list[float] = []
+    polling = threading.Event()
+    polls: list[str] = []
+    stopped: list[WaitStopped] = []
+    get_command = control.store.get_command
+
+    def poll(command_id: str) -> RuntimeCommand:
+        polls.append(command_id)
+        polling.set()
+        return get_command(command_id)
+
+    monkeypatch.setattr(control.store, "get_command", poll)
 
     def wait() -> None:
         try:
             control.wait_for_command(snapshot.run.id, command.id, 15.0, stop=stop)
-        except WaitStopped:
-            stopped.append(time.monotonic())
+        except WaitStopped as err:
+            stopped.append(err)
 
     waiter = threading.Thread(target=wait)
     waiter.start()
-    time.sleep(0.1)
-    stopped_at = time.monotonic()
+    assert polling.wait(timeout=10)
     stop.set()
-    waiter.join(timeout=2)
+    polls_at_stop = len(polls)
+    waiter.join(timeout=10)
 
     assert stopped, "wait_for_command did not raise WaitStopped"
-    assert stopped[0] - stopped_at < 0.2
+    # Counted, not timed: a slow runner delays a poll but adds none.
+    assert len(polls) - polls_at_stop <= 1
 
 
 async def test_an_idle_event_stream_holds_no_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
