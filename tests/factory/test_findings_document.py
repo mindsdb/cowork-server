@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from markdown_it import MarkdownIt
 from sqlmodel import select
 
 from cowork.factory import library
@@ -249,14 +250,234 @@ def shared_build(store):
         library.save_page_version(**scope, page_id=page_id, base_version=read().version,
                                   markdown=markdown, summary=None, save_id=str(uuid4()))
 
-    def save(markdown, version=None):
+    def save(markdown, version=None, *, stage="build"):
         return library.write_page(
-            **scope, project_id=project, session_id="build", work_item_id=item.id, flow_agent="build", harness="anton",
+            **scope, project_id=project, session_id=stage, work_item_id=item.id, flow_agent=stage, harness="anton",
             kind="findings", title="Build report", page_id=page_id if version else None,
             base_version=version, markdown=markdown,
         )
 
     return item, read, edit, save
+
+
+@pytest.mark.parametrize("stage", ["build", "review"])
+@pytest.mark.parametrize("omit_decisions", [False, True])
+def test_agent_save_replaces_the_findings_summary(store, shared_build, stage, omit_decisions):
+    scope, _ = store
+    item, read, _, save = shared_build
+    if stage == "review":
+        join_work_item(**scope, work_item_id=item.id, session_id=stage)
+    old = "# Export draft\n\nTLDR; Checking the export.\n\n- **For you:** 2 steps"
+    new = "# Export ready\n\nTLDR; The export passed.\n\n- **For you:** nothing"
+    findings = "## Findings\n\n### Build\n\nExported the sample."
+    decisions = "## Decisions\n\n- Keep the old field."
+    first = save(f"{old}\n\n{findings}\n\n{decisions}")
+    update = f"{new}\n\n{findings}"
+    if not omit_decisions:
+        update += f"\n\n{decisions}"
+    save(update, first.version, stage=stage)
+    text = read().body_markdown
+    assert text.partition("## ")[0].strip() == new
+    assert text.count("TLDR;") == text.count("**For you:**") == 1
+    assert text.count(findings) == text.count(decisions) == 1
+
+
+@pytest.mark.parametrize(("status", "prs"), [
+    ("Waiting for\n  approval.", "- **PRs:** none"),
+    ("Waiting.", "- **PRs:**\n  - [Export](https://example.org) is open."),
+])
+def test_summary_update_replaces_the_whole_field_list(shared_build, status, prs):
+    _, read, _, save = shared_build
+    old = (
+        f"TLDR; Checking.\n\n- **Status:** {status}\n- **Work item:** Draft\n- **Agent:** Plan\n"
+        f"{prs}\n- **For you:** 2 steps\n- **Evidence:** pending"
+    )
+    new = (
+        "TLDR; Done.\n\n- **Status:** Complete.\n- **Work item:** Export\n- **Agent:** Build\n"
+        "- **PRs:**\n  - [Export](https://example.org) is merged.\n- **For you:** nothing\n- **Evidence:** 42 rows"
+    )
+    findings = "\n\n## Findings\n\n### Build\n\nExported the sample."
+    first = save(old + findings)
+    save(new + findings, first.version)
+    assert read().body_markdown == new + findings
+
+
+def test_agent_can_save_the_summary_and_findings_separately(shared_build):
+    _, read, _, save = shared_build
+    first = save("TLDR; Checking.\n\n## Findings\n\n### Build\n\nStarted.")
+    checks = "## Findings\n\n### Build\n\nTests passed."
+    second = save(checks, first.version)
+    assert read().body_markdown.strip() == f"TLDR; Checking.\n\n{checks}"
+    save("TLDR; Verified.", second.version)
+    assert read().body_markdown.strip() == f"TLDR; Verified.\n\n{checks}"
+
+
+@pytest.mark.parametrize("report", ["Evidence: build 42 passed.", "- **Evidence:** build 42 passed."])
+def test_replacing_the_summary_keeps_a_plain_report_above_the_first_section(shared_build, report):
+    _, read, edit, save = shared_build
+    edit(f"{report}\n\n## Change log\n\nLogged.")
+    for summary in ("TLDR; Checking.", "TLDR; Verified.\n\n- **Evidence:** All checks passed.", "TLDR; Done."):
+        save(f"{summary}\n\n## Findings\n\n### Build\n\nNew checks.", read().version)
+        text = read().body_markdown
+        assert text.startswith(summary) and text.count("TLDR;") == 1
+        assert text.partition("## ")[0].count(report) == 1
+        assert text.count("Logged.") == 1
+    assert "All checks passed." not in text
+
+
+def test_an_echoed_evidence_bullet_stays_a_report_on_later_saves(shared_build):
+    _, read, edit, save = shared_build
+    report = "- **Evidence:** 42 rows"
+    log = "\n\n## Change log\n\nLogged."
+    edit(report + log)
+    for update in (f"TLDR; Checking.\n\n{report}{log}", f"TLDR; Checked.\n\n{report}{log}", "TLDR; Done."):
+        save(update, read().version)
+        assert read().body_markdown.count(report) == 1
+
+
+@pytest.mark.parametrize("mention", [
+    "<!-- Do not ship. -->", "~~~\nDo not ship.\n~~~", "The message said Do not ship.", "Do not ship.",
+    "Intro\u2028word\n\nDo not ship.",
+])
+def test_only_a_complete_visible_paragraph_can_stand_in_for_an_earlier_report(shared_build, mention):
+    _, read, edit, save = shared_build
+    log = "\n\n## Change log\n\nLogged."
+    edit("TLDR; Draft.\n\nDo not ship." + log)
+    save(f"TLDR; Done.\n\n{mention}{log}", read().version)
+    text = read().body_markdown
+    assert mention in text
+    visible = [token.content for token in MarkdownIt("commonmark").parse(text) if token.type == "inline"]
+    assert visible.count("Do not ship.") == 1
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_a_report_can_move_into_its_stage_but_a_summary_mention_keeps_it_in_place(shared_build, moved):
+    _, read, edit, save = shared_build
+    edit("Plan verified.\n\n## Change log\n\nLogged.")
+    section = "## Findings\n\n### Plan\n\n" + ("Plan verified." if moved else "Other details.")
+    save(f"TLDR; Plan verified.\n\n{section}", read().version)
+    text = read().body_markdown
+    assert section in text and text.splitlines().count("Plan verified.") == 1
+
+
+@pytest.mark.parametrize("marker", ["TLDR; Done.\n\n", ""])
+def test_the_writer_can_correct_and_retry_an_unshared_report(shared_build, marker):
+    _, read, _, save = shared_build
+    first = save("TLDR; Draft.\n\nBuild failed.")
+    update = marker + "Build passed."
+    saved = save(update, first.version)
+    expected = (marker or "TLDR; Draft.\n\n") + "Build passed."
+    assert read().body_markdown == expected
+    assert save(update, saved.version).version == saved.version
+    assert read().body_markdown == expected
+
+
+@pytest.mark.parametrize("sections", ["", "\n\n## Change log\n\nLogged."])
+def test_saving_only_a_summary_does_not_transfer_the_previous_writers_report(store, shared_build, sections):
+    scope, _ = store
+    item, read, _, save = shared_build
+    join_work_item(**scope, work_item_id=item.id, session_id="review")
+    save("Build failed." + sections)
+    for update in ("TLDR; One.", "TLDR; Two.", "TLDR; Three.\n\nReview started.", "TLDR; Done.\n\nReview passed."):
+        saved = save(update, read().version, stage="review")
+    text = read().body_markdown
+    assert text.count("Build failed.") == text.count("Review passed.") == 1
+    assert "Review started." not in text and "### Review\n\nReview passed." in text
+    assert save(update, saved.version, stage="review").version == saved.version
+    assert read().body_markdown == text
+
+
+def test_a_standalone_report_with_a_summary_revises_only_its_stage(shared_build):
+    _, read, _, save = shared_build
+    plan = "### Plan\n\nPrevious checks."
+    first = save(f"## Findings\n\n{plan}\n\n### Build\n\nBuild failed.")
+    update = "TLDR; Done.\n\nBuild passed."
+    saved = save(update, first.version)
+    text = read().body_markdown
+    assert text.startswith("TLDR; Done.") and text.count(plan) == 1
+    assert "Build failed." not in text and text.count("Build passed.") == 1
+    assert "### Build\n\nBuild passed." in text.partition("## Findings")[2]
+    assert save(update, saved.version).version == saved.version
+    assert read().body_markdown == text
+
+
+@pytest.mark.parametrize("prefix", ["# Export\n\n", "\n\n"])
+def test_summary_omission_keeps_one_title_and_saving_the_same_update_twice_is_a_noop(shared_build, prefix):
+    _, read, _, save = shared_build
+    first = save("# Export\n\nTLDR; Finished.\n\n## Findings\n\n### Build\n\nDone.")
+    update = prefix + "## Findings\n\n### Build\n\nChecked."
+    saved = save(update, first.version)
+    assert read().body_markdown == "# Export\n\nTLDR; Finished.\n\n## Findings\n\n### Build\n\nChecked."
+    assert save(update, saved.version).version == saved.version
+
+
+def test_changing_the_gap_below_a_title_does_not_duplicate_a_resubmitted_report(shared_build):
+    _, read, edit, save = shared_build
+    body = "Original report.\n\n## Change log\n\nLogged."
+    edit(f"# Export\n\n{body}")
+    save(f"# Export\nTLDR; Done.\n\n{body}", read().version)
+    text = read().body_markdown
+    assert text.count("# Export") == text.count("Original report.") == text.count("TLDR; Done.") == 1
+
+
+@pytest.mark.parametrize("prefix", ["", "# Export\n\n", "---\ntitle: Export\n---\n\n# Export\n\n"])
+def test_a_leading_byte_order_mark_stays_at_the_start_across_summary_edits(shared_build, prefix):
+    _, read, edit, save = shared_build
+    findings = "\n\n## Findings\n\n### Build\n\nReady."
+    edit(f"\ufeff{prefix}TLDR; Draft.{findings}")
+    update = f"{prefix}TLDR; Done.{findings}"
+    save(update, read().version)
+    assert read().body_markdown == "\ufeff" + update
+
+
+def test_a_closed_comment_before_the_summary_survives_the_update(shared_build):
+    _, read, _, save = shared_build
+    body = "# Export\n\n<!-- keep -->\n\nTLDR; Draft.\n\n## Findings\n\n### Build\n\nReady."
+    first = save(body)
+    update = body.replace("Draft.", "Done.")
+    save(update, first.version)
+    assert read().body_markdown == update
+
+
+@pytest.mark.parametrize("report", [
+    "~~~md\nTLDR; Example.\n~~~", "<!--\nTLDR; Comment.\n-->", "<!--\nTLDR; example --> more.", "    TLDR; Code.",
+])
+def test_an_example_is_not_a_summary(shared_build, report):
+    _, read, edit, save = shared_build
+    edit(f"{report}\n\n## Findings\n\n### Build\n\nStarted.")
+    save("TLDR; Done.\n\n## Findings\n\n### Build\n\nPassed.", read().version)
+    assert read().body_markdown == f"TLDR; Done.\n\n{report}\n\n## Findings\n\n### Build\n\nPassed."
+
+
+def test_summary_before_the_first_section_keeps_markdown_boundaries(shared_build):
+    _, read, _, save = shared_build
+    first = save("TLDR; Checking.")
+    save("## Findings\n\n### Build\n\nStarted.", first.version)
+    assert read().body_markdown == "TLDR; Checking.\n\n## Findings\n\n### Build\n\nStarted."
+
+
+def test_restored_code_is_not_a_continuation_of_the_last_field(shared_build):
+    _, read, edit, save = shared_build
+    edit("    result = 42\n\n## Change log\n\nLogged.")
+    for status in ("Draft.", "Done."):
+        save(f"TLDR; Checking.\n\n- **Status:** {status}\n", read().version)
+        assert f"{status}\n\n    result = 42" in read().body_markdown
+
+
+def test_revising_only_the_summary_title_keeps_the_new_title(shared_build):
+    _, read, _, save = shared_build
+    body = "TLDR; Checked.\n\n## Findings\n\n### Build\n\nReady."
+    first = save(f"# Draft\n\n{body}")
+    save(f"# Final\n\n{body}", first.version)
+    assert read().body_markdown == f"# Final\n\n{body}"
+
+
+def test_unfinished_example_in_a_summary_update_cannot_hide_the_signed_plan(shared_build):
+    _, read, edit, save = shared_build
+    plan = "## Signed plan\n\n> Approved."
+    edit(f"TLDR; Started.\n\n{plan}")
+    save("TLDR; Done.\n\n~~~md\nsample", read().version)
+    assert read().body_markdown == f"TLDR; Done.\n\n~~~md\nsample\n~~~\n\n{plan}"
 
 
 def test_second_standalone_save_revises_only_build_and_keeps_answered_questions(shared_build):
@@ -336,17 +557,23 @@ def test_partial_update_keeps_the_legacy_preamble_and_refuses_an_unlabelled_over
     assert "New checks." in text and "Logged." in text
 
 
-@pytest.mark.parametrize("empty", [False, True])
-def test_managed_only_changes_never_count_as_a_stage_report(shared_build, store, empty):
+@pytest.mark.parametrize("change", ["append", "remove", "title-spacing"])
+def test_managed_only_changes_never_count_as_a_stage_report(shared_build, store, change):
     from cowork.factory.handoffs import _report_written
 
     scope, _ = store
     item, read, edit, save = shared_build
-    if not empty:
-        edit("## Decisions\n\nDo X.\n\n## Findings\n\n## Change log\n\nLogged.")
+    if change == "title-spacing":
+        edit("# Results\n\nTLDR; Draft.\n\n## Signed plan\n\n> Approved.")
+        proposed = "# Results\nTLDR; Draft.\n\n## Signed plan\n\n> Proposed."
+    elif change == "append":
+        body = "## Decisions\n\nDo X.\n\n## Findings\n\n## Change log\n\nLogged."
+        edit(body)
+        proposed = body + "\n\n**2026-12-23 10:15** · Build: Wrong.\n"
+    else:
+        proposed = read().body_markdown.removesuffix("## Change log\n")
     old = read()
-    proposed = (old.body_markdown.removesuffix("## Change log\n") if empty
-                else old.body_markdown + "\n\n**2026-12-23 10:15** · Build: Wrong.\n")
+    assert proposed != old.body_markdown
     assert save(proposed, old.version).version == old.version
     assert read().body_markdown == old.body_markdown
     with read_transaction(db_uri=scope["db_uri"]) as db:
@@ -426,6 +653,52 @@ def test_revised_signed_plan_replaces_only_its_own_text_and_publishes_the_file(s
     assert ("> Edited plan note" in revised) == edited
     assert "Keep this manual note." in revised
     assert sign("Revised plan", "plan:second") == revised
+
+
+def test_the_opening_can_be_selected_across_a_title_and_a_revised_summary(store, shared_build):
+    from cowork.factory.findings_document import passage_writer
+    from cowork.factory.library_contracts import Anchor
+
+    scope, _ = store
+    item, read, _, save = shared_build
+    join_work_item(**scope, work_item_id=item.id, session_id="review")
+    first = save("# Export\n\nTLDR; Ready for testing.")
+    save("# Export\n\nTLDR; Ready for release.", first.version, stage="review")
+    page = read()
+    with read_transaction(db_uri=scope["db_uri"]) as db:
+        for line, quote in ((1, "Export TLDR; Ready"), (3, "TLDR; Ready")):
+            anchor = Anchor(page_id=page.page_id, version=page.version, quote=quote, prefix="", suffix="", block_line=line)
+            row = db.get(LibraryPageRow, page.page_id)
+            assert passage_writer(session=db, page=row, anchor=anchor) == "review"
+
+
+def test_tray_keeps_the_writer_of_a_plain_report_when_review_adds_a_title(store, shared_build):
+    from cowork.capability_tokens import SessionScope
+    from cowork.factory import tray
+    from cowork.factory.library_contracts import Anchor
+    from cowork.factory.tray_contracts import TrayNoteCreate
+    from tests.factory.test_factory_mcp import launch
+
+    scope, project = store
+    item, read, _, save = shared_build
+    join_work_item(**scope, work_item_id=item.id, session_id="review")
+    for stage in ("build", "review"):
+        token = SessionScope(db_uri=scope["db_uri"], user_id=scope["owner_user_id"], project_id=project,
+                             work_item_id=item.id, harness="anton", flow_agent=stage, launch_mode=None)
+        launch(token, stage, f"Agent {stage}")
+    report = "Exported 42 rows."
+    first = save(report)
+    save("# Export\n\nTLDR; Verified.\n\n## Findings\n\n### Review\n\nPassed.", first.version, stage="review")
+    page = read()
+
+    def note(quote):
+        anchor = Anchor(page_id=page.page_id, version=page.version, quote=quote, prefix="", suffix="",
+                        block_line=page.body_markdown.splitlines().index(quote) + 1)
+        tray.create_note(**scope, create=TrayNoteCreate(page_id=page.page_id, anchor=anchor, note="Why?", request_id=uuid4()))
+        return tray.list_notes(**scope, page_id=page.page_id).writer
+
+    assert note(report).session_id == "build"
+    assert note("TLDR; Verified.") is None
 
 
 def test_tray_keeps_the_author_of_an_earlier_passage_and_peer_reads_are_scoped(store):

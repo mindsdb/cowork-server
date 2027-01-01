@@ -75,7 +75,7 @@ from cowork.factory.library_contracts import (
 from cowork.factory.findings_asks import same_question, sync_page_asks_in_transaction, withdraw_page_asks_in_transaction
 from cowork.factory.findings_document import contributed_lines, findings_page_id, item_findings_id, latest_contributors, shared_findings
 from cowork.factory.findings_section import (
-    _visible_lines, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
+    _visible_lines, contains_report, read_needs_your_word, section_body, sections, unclosed_block_end, with_answer,
 )
 from cowork.factory.library_linear_state import Ticket, page_syncs
 from cowork.factory.library_listing import folder_tree_page, listed
@@ -2350,19 +2350,150 @@ def _findings_place(*, session: Session, session_id: str, flow_agent: FlowAgent)
     return (link.title, link.parent_title) if link is not None else (FLOW_AGENT_LABELS[flow_agent], None)
 
 
+_SUMMARY_LINE = re.compile(r" {0,3}(?:\*\*)?TLDR;(?:\*\*)?(?:[ \t]|$)")
+_SUMMARY_FIELD = re.compile(
+    r"(?:(?P<bullet> {0,3}[-+*][ \t]+)(?:\*\*)?| {0,3}\*\*)(?:Status|Work item|Agent|PRs|For you|Evidence)(?:\*\*)?:"
+)
+
+
+class _FindingsOpening(NamedTuple):
+    metadata: str
+    title: str
+    comments: str
+    summary: str
+    report: str
+
+
+def _findings_opening(*, parts: list[tuple[str, str]]) -> _FindingsOpening:
+    """Separate the optional opening summary from plain reports before the first level-two heading."""
+    from cowork.factory.library_folder import front_matter_end
+
+    opening = []
+    for name, text in parts:
+        if name.startswith("## "):
+            break
+        opening.append(text)
+    lines = "".join(opening).splitlines(keepends=True)
+    start = front_matter_end(lines=lines)
+    index = start
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index < len(lines) and re.match(r" {0,3}#[ \t]", lines[index]):
+        index += 1
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+    # Skip only complete, standalone comments before a visible marker. Without
+    # the marker these lines belong to the report, including any examples.
+    marker = index
+    while marker < len(lines) and re.match(r" {0,3}<!--", lines[marker]):
+        while marker < len(lines) and "-->" not in lines[marker]:
+            marker += 1
+        if marker == len(lines) or lines[marker].partition("-->")[2].strip():
+            marker = index
+            break
+        marker += 1
+        while marker < len(lines) and not lines[marker].strip():
+            marker += 1
+    if marker == len(lines) or not _SUMMARY_LINE.match(lines[marker].rstrip("\r\n")):
+        marker = end = index
+    else:
+        end = marker + 1
+        while end < len(lines):
+            if not lines[end].strip():
+                end += 1
+                continue
+            field = _SUMMARY_FIELD.match(lines[end])
+            if field is None:
+                break
+            end += 1
+            # Wrapped text and nested lists continue at the list item's content column.
+            if bullet := field["bullet"]:
+                indent = len(bullet.expandtabs(4))
+                while end < len(lines) and lines[end].strip() and lines[end].expandtabs(4).startswith(" " * indent):
+                    end += 1
+    return _FindingsOpening("".join(lines[:start]), "".join(lines[start:index]),
+                            "".join(lines[index:marker]), "".join(lines[marker:end]), "".join(lines[end:]))
+
+
+_REPORT_BREAK = "***\n\n"
+
+
+def _merge_findings_opening(*, old: _FindingsOpening, new: _FindingsOpening, rest: str, inherited: bool = False) -> str:
+    """Keep any separate report below the summary, even if the summary quotes it."""
+    title = new.title if new.summary or new.title.strip() else old.title
+    summary = new.summary or old.summary
+    report = new.report
+    prior = old.report.removeprefix(_REPORT_BREAK) if old.summary else old.report
+    # A full-page save may have copied a legacy field into the new summary.
+    # Restore it below the boundary only once, even if the writer omitted the rule.
+    if _SUMMARY_FIELD.match(prior) and summary.rstrip().endswith("\n" + prior.rstrip()):
+        summary = summary.rstrip().removesuffix(prior.rstrip())
+    if prior and not old.summary and old.title.strip() != title.strip():
+        prior = old.title + prior
+    if prior and not (
+        contains_report(markdown=report, report=prior) or contains_report(markdown=rest, report=prior)
+    ):
+        prior = _appended_text(markdown=prior)
+        report = prior + _line_ends_before_an_append(head=prior) + report
+    # A restored bullet such as "- Evidence: ..." must remain a report when
+    # the next save parses the opening again. Blank lines also occur inside a summary.
+    if summary and report and not report.startswith(_REPORT_BREAK) and (
+        _SUMMARY_FIELD.match(report) or inherited or old.report.startswith(_REPORT_BREAK)
+    ):
+        report = _REPORT_BREAK + report
+    if summary and report:
+        summary += _line_ends_before_an_append(head=summary)
+    if report and rest:
+        report = _appended_text(markdown=report)
+    opening = (new.metadata or old.metadata) + title
+    for part in (new.comments or old.comments, summary, report, rest):
+        if part and opening and not opening.endswith(("\r", "\n")):
+            opening += "\n\n"
+        opening += part
+    return opening
+
+
 def _agent_findings_markdown(
     *, head: str, markdown: str, stage: str, after: str | None, same_writer: bool, blank: bool,
 ) -> str:
     """Keep other stages and human edits when a report supplies only part of the shared page."""
+    if head == markdown:
+        return head
+    bom = "\ufeff" if head.startswith("\ufeff") or markdown.startswith("\ufeff") else ""
+    return bom + _merge_findings_body(
+        head=head.removeprefix(bom), markdown=markdown.removeprefix(bom), stage=stage, after=after,
+        same_writer=same_writer, blank=blank,
+    )
+
+
+def _merge_findings_body(
+    *, head: str, markdown: str, stage: str, after: str | None, same_writer: bool, blank: bool,
+) -> str:
     saved: dict[str, deque[str]] = {}
     before = list(sections(markdown=head))
     for heading, text in before:
         if heading.startswith("## "):
             saved.setdefault(heading, deque()).append(text)
     incoming = list(sections(markdown=markdown))
+    old = _findings_opening(parts=before)
+    new = _findings_opening(parts=incoming)
     if not any(name.startswith("## ") for name, _ in incoming):
-        if (blank or same_writer and not saved) and markdown.strip():
+        if blank and markdown.strip():
             return markdown
+        # A summary-only save can make the next writer the head actor without
+        # making them the owner of the plain report below the separator.
+        own_draft = same_writer and not saved and not (old.summary and old.report.startswith(_REPORT_BREAK))
+        if own_draft and new.report.strip():
+            if not old.summary and not new.summary:
+                return markdown
+            return _merge_findings_opening(old=old._replace(report=""), new=new, rest="")
+        if new.summary:
+            rest = head.removeprefix("".join(old))
+            if (new.report.strip() and new.report.rstrip() != old.report.rstrip()
+                    and unclosed_block_end(new.report) is None):
+                rest = _standalone_report(head=rest, markdown=new.report, stage=stage, after=after, same_writer=same_writer)
+                new = new._replace(report="")
+            return _merge_findings_opening(old=old, new=new, rest=rest, inherited=not rest and not same_writer)
         return _standalone_report(head=head, markdown=markdown, stage=stage, after=after, same_writer=same_writer)
     result = []
     appended = ""
@@ -2401,13 +2532,16 @@ def _agent_findings_markdown(
 
     if not appended.strip():
         report = editable(incoming)
-        if not report or report == editable(before):
+        title_changed = bool(new.summary and new.title.strip() != old.title.strip())
+        if not report or (not title_changed and report == editable(before)):
             return head
 
     body = "".join(result)
     # An older writer's original report may still precede the first H2,
     # even after a hand-off has added its own sections below the report.
-    if not same_writer or saved:
+    if old.summary or new.summary:
+        body = _merge_findings_opening(old=old, new=new, rest=body.removeprefix("".join(new)))
+    elif not same_writer or saved:
         preamble = []
         for name, text in before:
             if name.startswith("## "):

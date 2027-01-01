@@ -109,15 +109,42 @@ def _visible_lines(*, lines: list[str], start: int = 0) -> Iterator[tuple[int, s
 
 _SETEXT = re.compile(r" {0,3}-+[ \t]*")
 _STAGE = re.compile(r" {0,3}###(?:[ \t]|$)")
-_INLINE = MarkdownIt("commonmark").enable("strikethrough")
+_MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
 
 
 def _label(text: str) -> str:
     """Match displayed section names even when the writer styled the words in Linear."""
     if any(char in text for char in "*_~[<&\\`"):
-        inline, = _INLINE.parseInline(text)
+        inline, = _MARKDOWN.parseInline(text)
         return "".join(t.content for t in inline.children or () if t.type in ("text", "code_inline"))
     return text
+
+
+def contains_report(*, markdown: str, report: str) -> bool:
+    """An intact report can move into a stage. A mention inside another block cannot replace it."""
+    report = report.rstrip()
+    if not report or report == markdown.rstrip():
+        return True
+    if report not in markdown:
+        return False
+    # Restrict both ends to top-level block boundaries. The source between them
+    # must still match, including any fence or comment belonging to the original.
+    offsets = [0, *(match.end() for match in _LINE_BREAK.finditer(markdown)), len(markdown)]
+    starts, ends = set(), set()
+    for token in _MARKDOWN.parse(markdown):
+        if token.level == 0 and token.map:
+            first, last = token.map
+            starts.add(offsets[first])
+            end = offsets[last]
+            while end > offsets[first] and markdown[end - 1].isspace():
+                end -= 1
+            ends.add(end)
+    start = markdown.find(report)
+    while start >= 0:
+        if start in starts and start + len(report) in ends:
+            return True
+        start = markdown.find(report, start + 1)
+    return False
 
 
 def section_headings(*, lines: list[str], stages: bool = False) -> Iterator[tuple[int, str]]:

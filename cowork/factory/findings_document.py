@@ -81,8 +81,12 @@ def _passage_sections(body: bytes) -> dict[tuple[str, str], tuple[str, dict[int,
         else:
             continue
         text = " ".join(text.split())
-        if heading in ("h1", "h2"):
+        # Before the first named section, the title can change without moving
+        # an earlier writer's report. Keep it in the same index as the opening.
+        if heading == "h2" or (heading == "h1" and section):
             section, stage = text, ""
+        elif heading == "h1":
+            stage = ""
         elif heading == "h3":
             stage = text
         heading = None
@@ -110,6 +114,7 @@ def _passages_writer(*, session: Session, page: LibraryPageRow, anchors: Sequenc
     )
     active = dict(enumerate(anchors))
     targets: dict[int, tuple[str, str]] = {}
+    opening_blocks: dict[int, str] = {}
     writers: list[str | None] = [None] * len(anchors)
     rows = session.exec(versions.execution_options(yield_per=1))
     try:
@@ -133,6 +138,16 @@ def _passages_writer(*, session: Session, page: LibraryPageRow, anchors: Sequenc
                     continue
                 if text.find(anchor.quote, start + 1) >= 0:
                     return None
+                if targets[index] == ("", ""):
+                    # A new summary can reuse a few words from the old one. Follow only intact blocks.
+                    if anchor.end_quote:
+                        end = text.index(anchor.end_quote, end) + len(anchor.end_quote)
+                    left = max(offset for offset in starts.values() if offset <= start)
+                    right = next((offset - 1 for offset in starts.values() if offset >= end), len(text))
+                    block = text[left:right]
+                    if opening_blocks.setdefault(index, block) != block:
+                        del active[index]
+                        continue
                 if version == anchor.version:
                     line = max(line for line, offset in starts.items() if offset <= start)
                     if line != anchor.block_line:
