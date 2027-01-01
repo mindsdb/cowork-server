@@ -559,7 +559,7 @@ async def test_an_oauth_grant_the_sealed_vault_refuses_says_why_and_logs_no_erro
     assert "Could not save" not in said and "save failed" not in said
     assert "Saved as" not in probed
     assert _frames(probed, "response.completed")[-1]["response"]["status"] == "failed"
-    assert [r for r in caplog.records if r.name == probe_handler.logger.name and r.levelno >= logging.ERROR] == []
+    assert [r for r in caplog.records if r.name == ProbeHandler.__module__ and r.levelno >= logging.ERROR] == []
     assert FLAG not in probed and FLAG not in caplog.text
     assert own_vault_for_scope(BOB).list_connections() == []
 
