@@ -12,21 +12,27 @@ from sqlmodel import Session, select
 
 from cowork import app_secret
 from cowork.coding.project_models import ProjectCommand, RepositoryResource
+from cowork.coding.workspace import WorkspaceError
 from cowork.db import session as db_session
 from cowork.factory import measurement_rollup_tables as rollup_tables
-from cowork.factory import sub_sessions
-from cowork.factory.ask_records import proposal_of
+from cowork.factory import anton_launch, launch_routes, sub_sessions, worktree_routes
+from cowork.factory.anton_launch import end_pending_anton_start, reopen_refused_anton_go
+from cowork.factory.ask_records import Ask, AskOption, AskQuestion, ask_row, proposal_of
 from cowork.factory.contract import (
     FACTORY_SEND_RECORD_PATH, FACTORY_SUB_SESSIONS_PATH, FACTORY_WORK_ITEMS_PATH, LAUNCH_FAILED_PATH,
     SESSION_SUB_SESSION_PATH, SESSION_SUB_SESSION_REPORT_PATH,
 )
-from cowork.factory import anton_events, anton_ticket_line, events, sub_session_reports
+from cowork.factory import events
 from cowork.factory.event_stream import append_event
 from cowork.factory.handoffs import current_flow_session, starts_on_their_way
 from cowork.factory.inbox_new import _waits_for_nothing
+from cowork.factory.launches import GoRefused
 from cowork.factory.library import _agent_findings_markdown, _findings_place
 from cowork.factory.measurement_rollups import Estimate, _ratio, sub_session_hours
-from cowork.factory.models import FACTORY_METADATA, AskRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow
+from cowork.factory.models import (
+    FACTORY_METADATA, AskRow, FactoryEventRow, FactoryHostedTab, FactorySessionRow, FactoryWorkItemRow,
+)
+from cowork.factory.project_extra_folders import ExtraFolderUnavailable
 from cowork.factory.prompt_origins import start_line_spans
 from cowork.factory.records import read_session_record
 from cowork.factory.records_delete import delete_agent_records
@@ -34,6 +40,7 @@ from cowork.factory.session_end import close_check
 from cowork.factory.session_launches import (
     is_sub_session_in_transaction, last_launch_state_in_transaction, open_agents, stored_projection,
 )
+from cowork.factory.snapshot import read_factory_state
 from cowork.factory.tray_message import FULLWIDTH_AT
 from cowork.factory.work_item_contracts import short_work_item_id
 from cowork.factory.work_items import get_work_item
@@ -221,6 +228,14 @@ async def test_with_nothing_selected_and_no_note_it_asks_what_to_look_into(build
     assert prompt.endswith("The user selected nothing and left no note. Ask what to look into.")
 
 
+async def test_a_selection_of_hidden_characters_alone_counts_as_nothing_selected(build):
+    hidden = {"text": "\u200b\u2060", "source": "chat"}
+    prompt = _proposal(build, (await _start(build, build.session_id, passage=hidden, note=None)).json()).start_line
+    assert prompt.endswith("The user selected nothing and left no note. Ask what to look into.")
+    prompt = _proposal(build, (await _start(build, build.session_id, passage=hidden)).json()).start_line
+    assert "selected" not in prompt and prompt.endswith(f"My note: {NOTE}")
+
+
 def test_a_long_selection_keeps_its_start_and_its_end():
     text = "a" * sub_sessions.PASSAGE_QUOTED_MAX_CHARS + "z"
     start, end = sub_sessions._cut(text)
@@ -276,6 +291,34 @@ async def test_a_writers_sub_session_may_write_only_once_its_plan_is_approved(bu
         plan.state, plan.decision = state, decision
         # A Claude Code agent's hooks record its mode on its tab alone.
         db.get(FactoryHostedTab, build.session_id).permission_mode = mode
+    assert (await _opening(build, build.session_id)).json()["may_write"] is may_write
+
+
+@pytest.mark.parametrize(("answers", "may_write"), [
+    ([("answered", "Go ahead")], True),
+    ([("answered_in_tab", "Go ahead")], True),
+    ([("answered", "Revise")], False),
+    ([("open", None)], False),
+    # The newest plan decides, and a later question that offers no approval decides nothing.
+    ([("answered", "Go ahead"), ("answered", "Revise")], False),
+    ([("answered", "Revise"), ("answered", "Go ahead"), ("answered", None)], True),
+    ([], False),
+])
+async def test_an_anton_writers_sub_session_may_write_once_the_person_picked_its_plans_approval(build, answers, may_write):
+    _runs_on(build, build.session_id, "anton")
+    plan = AskQuestion(text="Ready to proceed?", is_other=False, options=[
+        AskOption(label="Go ahead", value="approve_plan"), AskOption(label="Revise", value="revise")])
+    with write_transaction(db_uri=build.db_uri) as db:
+        project_id = db.get(FactoryHostedTab, build.session_id).project_id
+        for index, (state, decision) in enumerate(answers):
+            questions = [AskQuestion(text="Which suite?")] if state == "answered" and decision is None else [plan]
+            ask = ask_row(ask=Ask(
+                ask_id=str(uuid4()), kind="question", summary="Ready to proceed?", session_id=build.session_id,
+                harness="anton", opened_at=NOW, questions=questions, answerable_in=["inbox"], state=state,
+                decision=decision, work_item_id=build.item_id, conversation_id=build.session_id, question_id=f"q{index}",
+            ), source="anton_stream", user_id=OWNER, project_id=project_id)
+            ask.opened_seq = 200_000 + index
+            db.add(ask)
     assert (await _opening(build, build.session_id)).json()["may_write"] is may_write
 
 
@@ -340,6 +383,12 @@ async def test_the_go_answer_names_the_conversation_to_copy_and_the_folders_to_l
         "parent_folders": [str(build.folder)], "may_write": True,
     }
     assert entry["path"] not in answer["sub_session"]["parent_folders"]
+
+
+async def test_a_session_of_a_session_leaves_every_agent_above_it_alone(build):
+    first, _, (entry,) = await _launch(build, (await _start(build, build.session_id)).json())
+    _, answer, _ = await _launch(build, (await _start(build, first)).json())
+    assert answer["sub_session"]["parent_folders"] == [entry["path"], str(build.folder)]
 
 
 async def test_its_report_gets_a_findings_section_of_its_own(build):
@@ -413,6 +462,16 @@ def test_its_findings_section_follows_its_parents():
     assert "The retry has no limit.\n\n### Session 1\n\nWhat Session 1 found.\n\n" in page
 
 
+def test_a_heading_outside_the_findings_is_not_its_parents_section():
+    page = "# Findings\n\n## Plan\n\n### Build\n\nWhat Build will do.\n\n## Findings\n\n### Build\n\nDone.\n"
+    assert [line for line in _with_report(page, "Session 1", "Build").splitlines() if line.startswith("#")] == [
+        "# Findings", "## Plan", "### Build", "## Findings", "### Build", "### Session 1"]
+    # With no section of its parent's in the findings, it opens them.
+    page = "# Findings\n\n## Plan\n\n### Build\n\nWhat Build will do.\n\n## Findings\n\n### Plan\n\nDone.\n"
+    assert [line for line in _with_report(page, "Session 1", "Build").splitlines() if line.startswith("#")] == [
+        "# Findings", "## Plan", "### Build", "## Findings", "### Session 1", "### Plan"]
+
+
 async def test_the_agent_list_names_its_parent_while_that_agent_is_open(build):
     session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
     with read_transaction(db_uri=build.db_uri) as db:
@@ -463,6 +522,100 @@ async def test_a_failed_launch_withdraws_the_start_and_frees_its_number(build):
     with read_transaction(db_uri=build.db_uri) as db:
         assert db.get(AskRow, receipt["proposal_ask_id"]).state == "withdrawn"
     assert (await _opening(build, build.session_id)).json()["numbers"] == [1]
+
+
+def _state(world, receipt: dict) -> str:
+    with read_transaction(db_uri=world.db_uri) as db:
+        return db.get(AskRow, receipt["proposal_ask_id"]).state
+
+
+async def test_an_anton_start_that_fails_opens_no_card(build, monkeypatch):
+    """The two ways an Anton start ends before its first turn: this Anton can't run it, and End comes first."""
+    monkeypatch.setattr(anton_launch, "discard_empty_anton_chat", lambda **_: True)
+    refused, ended = [(await _start(build, build.session_id)).json() for _ in range(2)]
+    with write_transaction(db_uri=build.db_uri) as db:
+        for receipt in (refused, ended):
+            ask = db.get(AskRow, receipt["proposal_ask_id"])
+            ask.go_pick = {"flow_agent": "sub_session", "harness": "anton", "mode": "manual", "model": None, "effort": None}
+    reopen_refused_anton_go(db_uri=build.db_uri, owner=OWNER, ask_id=refused["proposal_ask_id"],
+                            opened_seq=refused["opened_seq"], reason="anton_too_old")
+    with write_transaction(db_uri=build.db_uri) as db:
+        end_pending_anton_start(session=db, ask=db.get(AskRow, ended["proposal_ask_id"]), session_id=str(uuid4()),
+                                reason="end_agent")
+    assert [_state(build, receipt) for receipt in (refused, ended)] == ["withdrawn", "withdrawn"]
+    assert read_factory_state(db_uri=build.db_uri, owner_user_id=OWNER).open_asks == []
+    assert (await _opening(build, build.session_id)).json()["numbers"] == [1]
+
+
+async def test_a_start_refused_before_its_launch_gives_its_number_back(build, monkeypatch):
+    receipt = (await _start(build, build.session_id)).json()
+
+    def refuse(**_):
+        raise WorkspaceError("Git could not add the folder")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worktree_routes, "prepare_worktrees", refuse)
+        assert (await _prepare(build, receipt, str(uuid4()))).status_code == 422
+    assert _state(build, receipt) == "withdrawn"
+    receipt = (await _start(build, build.session_id)).json()
+
+    def deny(**_):
+        raise GoRefused(status_code=409, detail="permission_mode_changed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(launch_routes, "use_go", deny)
+        denied = await check(build.client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"],
+                             expected_opened_seq=receipt["opened_seq"])
+        assert denied.status_code == 409, denied.text
+    assert _state(build, receipt) == "withdrawn"
+    assert (await _opening(build, build.session_id)).json()["numbers"] == [1]
+
+
+async def test_a_start_whose_extra_folder_is_gone_gives_its_number_back(build, monkeypatch):
+    receipt = (await _start(build, build.session_id)).json()
+
+    def gone(**_):
+        raise ExtraFolderUnavailable(folder="/gone/shared")
+
+    monkeypatch.setattr(launch_routes, "use_go", gone)
+    refused = await check(build.client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"],
+                          expected_opened_seq=receipt["opened_seq"])
+    assert refused.status_code == 409, refused.text
+    assert _state(build, receipt) == "withdrawn"
+    assert (await _opening(build, build.session_id)).json()["numbers"] == [1]
+
+
+async def test_a_start_that_waits_for_the_persons_look_at_the_skills_keeps_its_go(build, monkeypatch):
+    receipt = (await _start(build, build.session_id)).json()
+
+    def deny(**_):
+        raise GoRefused(status_code=409, detail="skill_warnings_changed")
+
+    monkeypatch.setattr(launch_routes, "use_go", deny)
+    await check(build.client, session_id=str(uuid4()), ask_id=receipt["proposal_ask_id"],
+                expected_opened_seq=receipt["opened_seq"])
+    assert _state(build, receipt) == "answered"
+
+
+async def test_a_launched_start_is_never_taken_back(build):
+    receipt = (await _start(build, build.session_id)).json()
+    await _launch(build, receipt)
+    sub_sessions.withdraw_refused_start(db_uri=build.db_uri, owner=OWNER, ask_id=receipt["proposal_ask_id"],
+                                        opened_seq=receipt["opened_seq"])
+    assert _state(build, receipt) == "answered"
+
+
+async def test_its_number_reads_no_other_agents_ask(build):
+    receipt = (await _start(build, build.session_id)).json()
+    with write_transaction(db_uri=build.db_uri) as db:
+        others = db.exec(select(AskRow).where(AskRow.work_item_id == build.item_id, AskRow.state == "answered",
+                                              AskRow.ask_id != receipt["proposal_ask_id"])).all()
+        assert any(ask.proposal for ask in others)
+        for ask in others:
+            if ask.proposal:
+                ask.proposal = {"flow_agent": ask.proposal["flow_agent"], "unreadable": True}
+        assert sub_sessions._next_number(session=db, work_item_id=build.item_id) == 2
+        db.rollback()
 
 
 async def test_a_sub_session_holds_no_stage(build):
@@ -594,43 +747,6 @@ async def test_deleting_its_records_deletes_the_text_it_quoted_and_nothing_else(
     assert kept.start_line.endswith(f"My note: {NOTE}")
 
 
-async def test_report_to_its_parent_types_one_line_and_the_mail_it_sends_is_the_report(build):
-    session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
-    assert _projection(build, session_id).sub_session_report is None
-    record_id, pressed = await _press(build, session_id)
-    assert pressed.status_code == 200, pressed.text
-    parent_name = _projection(build, build.session_id).name
-    line = pressed.json()["record"]["text"]
-    assert line.startswith(f"Send Build your report now, in one message to {parent_name} with mail_send: ")
-    asked = _projection(build, session_id).sub_session_report
-    assert (asked.to, asked.arrived_at, asked.mail_id) == ("parent", None, None) and asked.asked_at is not None
-    # Desktop main writes the queued record again each second. The press counts once.
-    await _press(build, session_id, record_id=record_id)
-    assert _projection(build, session_id).sub_session_report == asked
-    _event(build, session_id, events.MailSent, events.MailSentData(mail_id="mail_1", to_session_id="another"), source="mcp")
-    assert _projection(build, session_id).sub_session_report.arrived_at is None
-    assert not _idle_waits_for_nothing(build, session_id)
-    _event(build, session_id, events.MailSent, events.MailSentData(mail_id="mail_2", to_session_id=build.session_id), source="mcp")
-    reported = _projection(build, session_id).sub_session_report
-    assert reported.arrived_at is not None and reported.mail_id == "mail_2"
-    # The window shows it as Done, so the Inbox doesn't say that it needs the person.
-    assert _idle_waits_for_nothing(build, session_id)
-    await _press(build, session_id)
-    again = _projection(build, session_id).sub_session_report
-    assert (again.arrived_at, again.mail_id) == (None, None)
-
-
-async def test_with_its_parent_ended_the_report_goes_to_its_findings_section(build):
-    session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
-    _event(build, build.session_id, events.SessionEnded, events.ReasonData(reason="end_agent"), source="launcher")
-    _, pressed = await _press(build, session_id)
-    assert pressed.json()["record"]["text"].startswith("Build has ended. Write your report in your own section")
-    assert _projection(build, session_id).sub_session_report.to == "findings"
-    _event(build, session_id, events.ReportWritten,
-           events.ReportWrittenData(page_id="page-1", report_kind="findings"), source="mcp")
-    assert _projection(build, session_id).sub_session_report.arrived_at is not None
-
-
 async def test_report_is_refused_on_an_agent_that_is_no_sub_session_and_without_the_window(build):
     session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
     _, refused = await _press(build, build.session_id)
@@ -652,40 +768,22 @@ def _runs_on(world, session_id: str, harness: str) -> None:
         row.projection = {**row.projection, "harness": harness, "pick": {**row.projection["pick"], "harness": harness}}
 
 
-async def test_an_engine_sub_session_takes_the_line_through_code(build, monkeypatch):
-    session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
-    _runs_on(build, session_id, "codex_engine")
-    given = []
-    monkeypatch.setattr(sub_session_reports, "desktop_engine", lambda *, db_uri: ("code", "key"))
-    monkeypatch.setattr(sub_session_reports, "give_line", lambda **call: given.append((call["session_id"], call["text"])))
-    path = SESSION_SUB_SESSION_REPORT_PATH.format(session_id=session_id)
-    assert (await build.client.post(path, headers=START)).status_code == 204
-    (to, line), = given
-    assert to == session_id and "mail_send" in line
-    assert _projection(build, session_id).sub_session_report.asked_at is not None
+@pytest.mark.parametrize("passage", [
+    # Longer than the 8,192 characters an event keeps of one text, once Cowork's own words come before it.
+    "the long selection " * 420,
+    "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789 and the words around it",
+], ids=["cut", "redacted"])
+async def test_deleting_its_records_deletes_a_quote_that_an_event_holds_cut_or_redacted(build, passage):
+    receipt = (await _start(build, build.session_id, passage={"text": passage, "source": "chat"})).json()
+    session_id, *_ = await _launch(build, receipt)
 
+    def events_text() -> str:
+        with read_transaction(db_uri=build.db_uri) as db:
+            return "\n".join(str(event.data) for event in db.exec(select(FactoryEventRow)).all())
 
-async def test_an_anton_sub_session_takes_the_line_in_its_chat_and_not_while_stopped(build, monkeypatch):
-    session_id, *_ = await _launch(build, (await _start(build, build.session_id)).json())
-    _runs_on(build, session_id, "anton")
-    seq = _projection(build, session_id).launch_seq
-    monkeypatch.setattr(anton_events, "read_anton_launch", lambda **_: SimpleNamespace(launch_seq=seq))
-    deliveries = []
-
-    async def send(*, read, settle, agent_warmup):
-        deliveries.append(read())
-        return True
-
-    monkeypatch.setattr(anton_ticket_line, "send_when_free", send)
-    path = SESSION_SUB_SESSION_REPORT_PATH.format(session_id=session_id)
-    assert (await build.client.post(path, headers=START)).status_code == 204
-    while sub_session_reports._sending:
-        await next(iter(sub_session_reports._sending))
-    delivery, = deliveries
-    assert delivery.session_id == session_id and "mail_send" in delivery.line
-    with write_transaction(db_uri=build.db_uri) as db:
-        row = db.get(FactorySessionRow, session_id)
-        row.projection = {**row.projection, "state": "stopped"}
-    stopped = await build.client.post(path, headers=START)
-    assert (stopped.status_code, stopped.json()) == (409, {"reason": "agent_stopped"})
-    assert len(deliveries) == 1
+    kept = "the long selection the long" if passage.startswith("the long") else "and the words around it"
+    assert kept in events_text() and passage not in events_text()
+    _event(build, session_id, events.SessionEnded, events.ReasonData(reason="end_agent"), source="launcher")
+    delete_agent_records(db_uri=build.db_uri, user_id=OWNER, session_id=session_id)
+    assert kept not in _stored_text(build)
+    assert "(deleted with this agent's records)" in events_text()

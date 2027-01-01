@@ -180,6 +180,7 @@ from cowork.factory.start import (
 from cowork.factory.send_records import close_send_records_at_records_delete
 from cowork.factory.store_folders import store_folders
 from cowork.factory.sub_sessions import forget_passage
+from cowork.factory.worktrees import forget_kept_work
 from cowork.factory.tray_joins import close_sends_at_records_delete
 from cowork.factory.write_path import (
     ScrubFailed,
@@ -498,6 +499,9 @@ class SessionDeletion(BaseModel):
     work_item_ids: frozenset[str] = frozenset()
     #: Only the run's attributed item can lose part of its Close snapshot.
     deleted_run_item_id: str | None = None
+    #: It is a sub-session that no relaunch can bring back, so the Git references that keep its commits and files go
+    #: after the commit (``worktrees.forget_kept_work``).
+    drops_kept_work: bool = False
 
     @property
     def deleted_anything(self) -> bool:
@@ -759,6 +763,7 @@ def delete_session_records(*, session: Session, session_id: str, user_id: str) -
         closed_launch_seq=closed_launch.seq if closed_launch is not None else None,
         work_item_ids=frozenset(work_item_ids - {None}),
         deleted_run_item_id=deleted_run_item_id,
+        drops_kept_work=inactive and kept_launch is None and row is not None and row.sub_session is not None,
     )
 
 
@@ -1507,6 +1512,12 @@ def _after_delete(
             remove_skill_snapshot, coding_root=hosted_root, session_id=deletion.session_id,
         ))
         for deletion in deletions if deletion.skill_snapshot_now(other_store=other_store)
+    )
+    steps.extend(
+        _Step(session_id=deletion.session_id, run=partial(
+            forget_kept_work, db_uri=db_uri, owner_user_id=deletion.user_id, session_id=deletion.session_id,
+        ))
+        for deletion in deletions if deletion.drops_kept_work
     )
     if engine_agents:
         # One step for every engine agent of the store, so Codex starts once for all their threads and its

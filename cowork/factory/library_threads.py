@@ -238,6 +238,19 @@ def _conversation(*, session: Session, page: LibraryPageRow, thread_id: str) -> 
     raise tray.TrayError(code="not_found")
 
 
+class PassageWriter(BaseModel):
+    """The agent that wrote a selected passage of a page. Mirrored in cowork's src/shared/factory-contract.ts."""
+
+    #: None when a person wrote it, or no single agent did.
+    session_id: str | None
+
+
+def read_passage_writer(*, db_uri: str, owner_user_id: str, page_id: str, anchor: Anchor) -> PassageWriter:
+    with read_transaction(db_uri=db_uri) as session:
+        page = tray._owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
+        return PassageWriter(session_id=findings_writer(session=session, page=page, anchors=[anchor]))
+
+
 def list_threads(*, db_uri: str, owner_user_id: str, page_id: str) -> list[LibraryThread]:
     with read_transaction(db_uri=db_uri) as session:
         page = tray._owned_page(session=session, owner_user_id=owner_user_id, page_id=page_id)
