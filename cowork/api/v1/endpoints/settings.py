@@ -229,6 +229,18 @@ def _reject_own_model_in_org(scope: TenantScope, updates: dict[str, Any]) -> Non
         )
 
 
+def _reject_publish_url_in_org(scope: TenantScope, updates: dict[str, Any]) -> None:
+    """400 on saving a ``publish_url`` in org mode: a hosted server publishes
+    only at its deployment's own host (``publish._resolve_publish_endpoint``).
+    Blank and a DELETE still clear a stored one."""
+    value = (updates or {}).get("publish_url")
+    if scope.org_mode and value not in (None, "***") and str(value).strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This server publishes to its own host, so an organization can't set publish_url.",
+        )
+
+
 async def _reject_unservable_models(
     scope: TenantScope,
     updates: dict[str, Any],
@@ -423,6 +435,7 @@ async def bulk_upsert_settings(
     live_keys = [k for k, v in (body.values or {}).items() if v is not None and v != "***"]
     _require_org_admin_for(live_keys, scope, principal)
     _reject_own_model_in_org(scope, body.values or {})
+    _reject_publish_url_in_org(scope, body.values or {})
     # Before anything is staged, so a bad model id 400s with nothing written —
     # same all-or-nothing contract as the field validation below.
     _reject_approvals_off_stamp(keys=live_keys)
@@ -457,6 +470,7 @@ async def upsert_setting(
 ) -> SettingResponse:
     _require_org_admin_for([key], scope, principal)
     _reject_own_model_in_org(scope, {key: body.value})
+    _reject_publish_url_in_org(scope, {key: body.value})
     _reject_approvals_off_stamp(keys=[key])
     _reject_malformed_role_defaults({key: body.value})
     _reject_decision_model_url_without_host(updates={key: body.value})

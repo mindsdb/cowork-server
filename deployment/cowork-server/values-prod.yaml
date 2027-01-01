@@ -103,6 +103,11 @@ deployment:
     - name: COWORK_TURN_MINDS_BASE_URL
       value: "https://api.mindshub.ai/v1"
 
+    # Where artifacts publish, and where their statistics and take-downs go. An
+    # organization's stored publish_url is ignored on a hosted server.
+    - name: ANTON_PUBLISH_URL
+      value: "https://view.mindshub.ai"
+
     # Per-task time limit for web turns, in seconds: at it anton asks
     # "Keep going / Stop here" and ends with a summary. 0 or unset turns it
     # off. Needs auth's turn-key extension and the controller's time-limited

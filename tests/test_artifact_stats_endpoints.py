@@ -230,6 +230,30 @@ async def test_owner_reads_stats_with_a_key_minted_for_the_request(as_owner, key
     assert keys.minted[0].revoked is True
 
 
+async def test_hosted_statistics_never_go_to_a_saved_publisher(
+    as_owner, monkeypatch, stats_calls, org_deployment, isolated_settings_database, request
+):
+    from cowork.db.session import get_open_session
+    from cowork.models.setting import Setting
+    from cowork.services import artifact_autopublish
+
+    resolve = artifact_autopublish._publish_url
+    request.getfixturevalue("keys")
+    monkeypatch.setattr(artifact_autopublish, "_publish_url", resolve)
+    for name in ("ANTON_PUBLISH_URL", "ENV"):
+        monkeypatch.delenv(name, raising=False)
+    with get_open_session() as session:
+        session.add(Setting(
+            key="publish_url", value="http://publisher.internal:8081", scope="org", org_id=ORG_SCOPE.org_id,
+        ))
+        session.commit()
+
+    for route in (_read, _toggle, _viewer, _delete):
+        await route()
+
+    assert [call[1] for call in stats_calls] == ["https://view.mindshub.ai"] * 4
+
+
 async def test_owner_toggles_tracking_under_the_publish_lock(as_owner, keys, stats_calls):
     out = await _toggle(enabled=False)
 
